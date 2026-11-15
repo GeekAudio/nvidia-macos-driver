@@ -34,11 +34,18 @@ def body(src):
 HARNESS = r'''
 #include <cstdio>
 typedef int IOReturn;
+static constexpr unsigned kNVRMDdcProbeFirstDelayMs = 350;
 static const IOReturn kIOReturnSuccess = 0, kIOReturnError = (IOReturn)0xe00002bc;
+#define OSSafeReleaseNULL(p) do { delete p; p = nullptr; } while (0)
+struct IOWorkLoop { int addEventSource(void *) { return 0; } };
+struct IOCommandGate { static IOCommandGate *commandGate(void *) { return new IOCommandGate; } };
 #define FBLOG(...) (printf(__VA_ARGS__), printf("\n"))
 #define FBLOGV(...) (printf(__VA_ARGS__), printf("\n"))
 static unsigned long long mach_absolute_time() { return 1; }
 struct NVRMNVDAFramebuffer {
+    void *fDdcBrightness = nullptr; IOCommandGate *fDdcBrightnessGate = nullptr;
+    void scheduleDdcProbe(unsigned) {}
+    IOWorkLoop *getWorkLoop() { return nullptr; }
     bool modeOk; unsigned long long fEnableAbs = 0; bool fHotplugBorn = true, fConnectFired = false; unsigned fIndex = 0;
     bool fProxy = false;   // an NVIDIA head, not the proxy for another GPU's panel (which returns before the mode set)
     int notified = 0, audio = 0;

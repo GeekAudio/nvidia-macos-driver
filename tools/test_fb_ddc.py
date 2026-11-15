@@ -30,12 +30,13 @@ fixture = r'''
 #include <cstring>
 #include <vector>
 #include "nvrm_ddc_abi.h"
+#include "nvrm-fb-safety.h"
 using IOReturn = int;
 using UInt32 = uint32_t;
 using UInt64 = uint64_t;
 using IOOptionBits = uint32_t;
 enum { kIOReturnSuccess=0, kIOReturnUnsupported=-1, kIOReturnUnsupportedMode=-2, kIOReturnBadArgument=-3,
-       kIOReturnNoDevice=-4, kIOReturnNotReady=-9, kIOReturnBusy=-10 };
+       kIOReturnNoDevice=-4, kIOReturnNotReady=-9, kIOReturnBusy=-10, kMillisecondScale=1000 };
 enum { kIOI2CNoTransactionType=0, kIOI2CSimpleTransactionType=1, kIOI2CDDCciReplyTransactionType=2, kIOI2CUseSubAddressCommFlag=2 };
 struct IOI2CBusTiming; struct IOI2CRequest {
     IOOptionBits sendTransactionType, replyTransactionType; uint32_t sendAddress, replyAddress; uint8_t sendSubAddress, replySubAddress;
@@ -50,10 +51,11 @@ static void IOSleep(unsigned ms) {
     gSlept += ms;
     if (gWhileWaiting) gWhileWaiting();
 }
+static void clock_interval_to_deadline(unsigned ms, int, uint64_t *deadline) { *deadline = ms; }
 struct Call { unsigned op, addr, len; std::vector<unsigned char> w; };
 static std::vector<Call> gCalls; static IOReturn gFail = 0; static std::vector<unsigned char> gReply;
 struct NVRMDisplayGate {
-    NVRMDisplayGate() { ++gDisplayDepth; }
+    explicit NVRMDisplayGate(void * = nullptr) { ++gDisplayDepth; }
     ~NVRMDisplayGate() { --gDisplayDepth; }
     bool valid() { return true; }
 };
@@ -69,6 +71,9 @@ struct FB {
     INVALIDATE_DDC
     IOReturn ddcPowerGated(void *, void *, void *, void *);
     IOReturn ddcRequest(UInt32 bus, IOI2CRequest &rq);
+    uint64_t fDdcWriteAfter = 0;
+    UInt32 fDdcSinkGeneration = 1, fDdcFastReadGeneration = 0;
+    bool fDdcPowered = true; void *fDdcSinkLock = nullptr;
     IOReturn ddcTransfer(unsigned op, unsigned addr, unsigned char *d, unsigned len) {
         assert(gDisplayDepth == 1);
         Call c{op, addr, len, {}};
@@ -109,6 +114,26 @@ int main() {
     assert(gCalls[1].op == kNvrmDdcRead && gCalls[1].addr == 0x37);
     assert(gSlept >= 40);                              // the monitor gets its 40 ms before the reply is read
     assert(q.replyBytes == 11);                        // 0x88 & 0x7f = 8 payload + 3 framing bytes
+    assert(fb.fDdcWriteAfter == 140);
+    unsigned char edid[128] = {};
+    edid[8] = 0x21; edid[9] = 0x63; edid[10] = 0x51; edid[11] = 0x27;
+    assert(nvrmDdcFastBrightnessRead(edid, sizeof edid, 0x400));
+    assert(!nvrmDdcFastBrightnessRead(edid, sizeof edid, 0x800));
+    assert(!nvrmDdcFastBrightnessRead(edid, 12, 0x400));
+    edid[10] = 0x52;
+    assert(!nvrmDdcFastBrightnessRead(edid, sizeof edid, 0x400));
+    unsigned char brightness[] = {0x51, 0x82, 0x01, 0x10, 0xac};
+    auto readBrightness = [&] {
+        IOI2CRequest get = req(brightness, sizeof brightness, r, sizeof r);
+        assert(fb.doI2CRequest(0, nullptr, &get) == kIOReturnSuccess);
+        return fb.fDdcWriteAfter;
+    };
+    fb.fDdcFastReadGeneration = fb.fDdcSinkGeneration;
+    assert(readBrightness() == 140);                   // a short read cannot cut an outstanding deadline
+    fb.fDdcWriteAfter = 0;
+    assert(readBrightness() == 40);
+    ++fb.fDdcSinkGeneration;
+    assert(readBrightness() == 140);                   // an unplug invalidates the old display's timing
     // set VCP: write only, no reply, no wait
     gCalls.clear(); gSlept = 0; IOI2CRequest s = req(w, 6, nullptr, 0);
     assert(requestResult(fb, 0, s) == kIOReturnSuccess && gCalls.size() == 1 && gSlept == 0);
@@ -189,5 +214,5 @@ int main() {
 with tempfile.TemporaryDirectory() as d:
     d = pathlib.Path(d)
     (d / 't.cpp').write_text(fixture.replace('INVALIDATE_DDC', invalidate) + methods + checks)
-    subprocess.run(['clang++', '-std=c++17', '-Wall', f'-I{root}/kexts/NVRMFB', str(d / 't.cpp'), '-o', str(d / 't')], check=True)
+    subprocess.run(['clang++', '-std=c++17', '-Wall', f'-I{root}/kexts/NVRMFB', f'-I{root}/kexts/NVRMFB/fb', str(d / 't.cpp'), '-o', str(d / 't')], check=True)
     subprocess.run([str(d / 't')], check=True)

@@ -48,6 +48,12 @@ static inline int nvrmFlipLatchMode(int setting, int autoDefer, unsigned long lo
     return setting;
 }
 
+static inline bool nvrmDdcFastBrightnessRead(const unsigned char *edid, unsigned size, unsigned connectorType)
+{
+    return connectorType == 0x400 && size >= 128 &&
+           edid[8] == 0x21 && edid[9] == 0x63 && edid[10] == 0x51 && edid[11] == 0x27;
+}
+
 // ---- Variable refresh rate (adaptive sync) ----
 // IOGraphics' model, from its public types: a display's IODisplayTimingRange carries kIORangeSupportsVRR, each detailed timing
 // carries verticalBlankingExtension (the most blanking lines the display can stretch a frame by; 0 = none), and the

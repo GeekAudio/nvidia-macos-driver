@@ -42,6 +42,14 @@ static int gKmsPmState = kKmsPmRunning;
 static const uint32_t kKmsPmWaitMs = 30000;
 static const char *const kKmsPmName[] = { "running", "suspended", "lost" };
 
+// Log both sides of NV04_CONTROL during a wake modeset, including calls that never return.
+// The deadline and counters are owned by gKmsLock. Only the modeset thread may consume the trace budget.
+static bool gKmsWakeTraceEnabled;
+static uint64_t gKmsWakeTraceDeadline;
+static IOThread gKmsWakeTraceThread;
+static unsigned gKmsWakeTraceModeset, gKmsWakeTraceControl;
+static constexpr unsigned kKmsWakeTraceMaxControls = 512;
+
 // Called with gKmsLock held. True once NVKMS may touch the GPU. tryOnly fails at once while suspended (the flips,
 // like nvkms_ioctl_from_kapi_try_pmlock); otherwise wait up to waitMs for the resume (0 = no limit). LOST never waits.
 static bool kms_pm_wait_locked(bool tryOnly, uint32_t waitMs)
@@ -146,7 +154,20 @@ static NvBool kms_ioctl_common(struct nvkms_per_open *popen, NvU32 cmd, NvU64 ad
     const uint64_t t0 = mach_absolute_time();
     IOLockLock(gKmsLock);
     haveOpen = popen->data != NULL;
-    if (haveOpen && (pmReady = kms_pm_wait_locked(tryPm, kKmsPmWaitMs))) ret = nvKmsIoctl(popen->data, cmd, address, size);
+    if (haveOpen && (pmReady = kms_pm_wait_locked(tryPm, kKmsPmWaitMs))) {
+        const bool trace = cmd == kKmsCmdSetMode && gKmsWakeTraceDeadline &&
+                           mach_absolute_time() < gKmsWakeTraceDeadline;
+        if (trace) {
+            ++gKmsWakeTraceModeset;
+            __atomic_store_n(&gKmsWakeTraceThread, IOThreadSelf(), __ATOMIC_RELAXED);
+            kprintf("NVKMS wake: modeset %u begin\n", gKmsWakeTraceModeset);
+        }
+        ret = nvKmsIoctl(popen->data, cmd, address, size);
+        if (trace) {
+            __atomic_store_n(&gKmsWakeTraceThread, nullptr, __ATOMIC_RELAXED);
+            kprintf("NVKMS wake: modeset %u end accepted %u\n", gKmsWakeTraceModeset, (unsigned)ret);
+        }
+    }
     pmState = gKmsPmState;
     IOLockUnlock(gKmsLock);
     if (!ret) {
@@ -175,6 +196,8 @@ NvBool nvkms_xnu_load(void)
     if (!gKmsTimerWorker) gKmsTimerWorker = thread_call_allocate_with_options(
         kms_timer_drain, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     if (!gKmsTimerWorker) return NV_FALSE;
+    uint32_t wakeTrace = 0;
+    gKmsWakeTraceEnabled = PE_parse_boot_argn("nvrmwakectrl", &wakeTrace, sizeof wakeTrace) && wakeTrace;
     IOLockLock(gKmsLock);
     NvBool ok = nvKmsModuleLoad();
     IOLockUnlock(gKmsLock);
@@ -199,6 +222,7 @@ void nvkms_xnu_suspend(NvU32 gpuId)
     IOLockLock(gKmsLock);
     const bool wasRunning = gKmsPmState == kKmsPmRunning;
     gKmsPmState = kKmsPmSuspended;
+    gKmsWakeTraceDeadline = 0;
     if (wasRunning) nvKmsSuspend(gpuId);
     IOLockUnlock(gKmsLock);
     kprintf("NVRM-xnu: NVKMS suspended (gpu 0x%x, was %s)\n", gpuId, wasRunning ? "running" : "not running");
@@ -207,7 +231,14 @@ void nvkms_xnu_resume(NvU32 gpuId, NvBool gpuOk)
 {
     if (!gKmsLoaded) return;
     IOLockLock(gKmsLock);
-    if (gpuOk && gKmsPmState == kKmsPmSuspended) nvKmsResume(gpuId);
+    if (gpuOk && gKmsPmState == kKmsPmSuspended) {
+        nvKmsResume(gpuId);
+        if (gKmsWakeTraceEnabled) {
+            gKmsWakeTraceModeset = gKmsWakeTraceControl = 0;
+            clock_interval_to_deadline(30000, kMillisecondScale, &gKmsWakeTraceDeadline);
+            kprintf("NVKMS wake: tracing modeset control calls for GPU 0x%x\n", gpuId);
+        }
+    }
     gKmsPmState = gpuOk ? kKmsPmRunning : kKmsPmLost;
     IOLockWakeup(gKmsLock, &gKmsPmState, false);
     IOLockUnlock(gKmsLock);
@@ -267,7 +298,25 @@ void nvkms_call_rm(void *ops)
         // GPU is in standby. NVKMS's own suspend and resume run on the PM thread, which the gate lets through.
         NvXnuPmUse pmUse;
         if (pmUse.allowed()) {
+            unsigned call = 0;
+            uint64_t start = 0;
+            if (o->op == NV04_CONTROL) {
+                IOThread traceThread = __atomic_load_n(&gKmsWakeTraceThread, __ATOMIC_RELAXED);
+                if (traceThread && traceThread == IOThreadSelf() && gKmsWakeTraceControl < kKmsWakeTraceMaxControls) {
+                    call = ++gKmsWakeTraceControl;
+                    if (call == kKmsWakeTraceMaxControls) kprintf("NVKMS wake: control trace limit reached\n");
+                    start = mach_absolute_time();
+                    kprintf("NVKMS wake: modeset %u control %u begin cmd 0x%x\n",
+                            gKmsWakeTraceModeset, call, o->params.control.cmd);
+                }
+            }
             rm_kernel_rmapi_op(NULL, ops);
+            if (call) {
+                uint64_t elapsed;
+                absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
+                kprintf("NVKMS wake: modeset %u control %u end status 0x%x after %llu us\n",
+                        gKmsWakeTraceModeset, call, o->params.control.status, (unsigned long long)(elapsed / 1000));
+            }
         } else {
             // An unadmitted background KAPI request reached RM during RTD3.
             switch (o->op) {

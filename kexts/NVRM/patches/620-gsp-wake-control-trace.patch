@@ -1,0 +1,38 @@
+--- a/src/nvidia/src/kernel/vgpu/rpc.c
++++ b/src/nvidia/src/kernel/vgpu/rpc.c
+@@ -11422,6 +11422,12 @@
+ #define RPC_LOCK_DEBUG_DUMP_STACK()
+ #endif
+ 
++#if defined(NV_DARWIN)
++extern NvU64 nv_xnu_wake_gsp_begin(NvU32 gpuInstance, NvU32 sequence, NvU32 cmd,
++                                    NvHandle hClient, NvHandle hObject, NvU32 size, NvBool large);
++extern void nv_xnu_wake_gsp_end(NvU64 id, NvU32 cmd, NV_STATUS transport, NV_STATUS reply);
++#endif
++
+ NV_STATUS rpcRmApiControl_GSP
+ (
+     RM_API *pRmApi,
+@@ -11620,6 +11626,11 @@
+         //
+     }
+ 
++    // Trace only wire-bound controls. Validation and local cache hits exit above.
++#if defined(NV_DARWIN)
++    NvU64 traceId = nv_xnu_wake_gsp_begin(pGpu->gpuInstance, pRpc->sequence, rpc_params->cmd,
++                                          hClient, hObject, paramsSize, large_message_copy != NULL);
++#endif
+     // Issue RPC
+     if (large_message_copy)
+     {
+@@ -11635,6 +11646,10 @@
+     //    status: The status of the RPC transfer. If NV_OK, we got something back
+     //    rpc_params->status: Status returned by the actual ctrl handler on GSP
+     //
++#if defined(NV_DARWIN)
++    if (traceId != 0)
++        nv_xnu_wake_gsp_end(traceId, cmd, status, (status == NV_OK) ? rpc_params->status : 0);
++#endif
+     if (status == NV_OK)
+     {
+         // Skip copyout if we got an error from the GSP control handler

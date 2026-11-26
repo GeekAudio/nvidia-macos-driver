@@ -8,6 +8,25 @@ retain the same behavior. Completion contexts are adjusted to 620; NVIDIA's
 removed while the OS timer handle clear remains. The older instructions below
 describe the origin of those repairs, not the current build target.
 
+## GSP controls during display wake
+
+With the diagnostic NVRM loaded, run `sudo sysctl -w debug.nvrm_wake_control_trace=2` to trace
+display modesets across successive wakes. Set it to `1` for the next successful resume only,
+or `0` to disarm future wakes. The default is off. The equivalent boot argument is
+`nvrmwakectrl=1` or `nvrmwakectrl=2`.
+
+Read the retained records with:
+
+```sh
+/usr/bin/log show --last 1d --style compact --predicate 'process == "kernel" AND eventMessage BEGINSWITH "NVKMS wake: GSP_RM_CONTROL "'
+```
+
+A `begin` records the inner `cmd` before the synchronous send and wait. Match its `id`
+to an `end` in the same boot. A nonzero `transport` or `reply` is a returned error.
+A `begin` without an `end` identifies a request with no recorded return. Power loss can
+truncate the log. Each wake selects SET_MODE calls starting within 30 seconds after GPU resume
+and traces each selected call until it returns.
+
 ## Hardware vblank after partial modesets
 
 `620-vblank-restore-unchanged-heads.patch` restores RG semaphore interrupts on

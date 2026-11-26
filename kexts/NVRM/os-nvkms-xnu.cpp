@@ -48,19 +48,43 @@ static int gKmsWakeTraceArmed;
 static uint64_t gKmsWakeTraceDeadline;
 static IOThread gKmsWakeTraceThread;
 static unsigned gKmsWakeTraceModeset, gKmsWakeTraceControl;
+static NvU64 gKmsWakeGspId; // Owned by the selected modeset thread under gKmsLock, unique across wakes.
 static constexpr unsigned kKmsWakeTraceMaxControls = 512;
+
+// Called with RM locks held. Never acquire gKmsLock here. Only its current owner can emit a begin.
+extern "C" NvU64 nv_xnu_wake_gsp_begin(NvU32 gpuInstance, NvU32 sequence, NvU32 cmd,
+                                       NvHandle hClient, NvHandle hObject, NvU32 size, NvBool large)
+{
+    IOThread owner = __atomic_load_n(&gKmsWakeTraceThread, __ATOMIC_RELAXED);
+    if (!owner || owner != IOThreadSelf()) return 0;
+    const NvU64 id = ++gKmsWakeGspId;
+    kprintf("NVKMS wake: GSP_RM_CONTROL begin id=%llu cmd=0x%08x modeset=%u gpu=%u seq=%u client=0x%x object=0x%x bytes=%u large=%u\n",
+            (unsigned long long)id, cmd, gKmsWakeTraceModeset, gpuInstance, sequence, hClient, hObject, size, (unsigned)large);
+    return id;
+}
+
+extern "C" void nv_xnu_wake_gsp_end(NvU64 id, NvU32 cmd, NV_STATUS transport, NV_STATUS reply)
+{
+    if (transport == NV_OK) {
+        kprintf("NVKMS wake: GSP_RM_CONTROL end id=%llu cmd=0x%08x transport=0x0 reply=0x%x\n",
+                (unsigned long long)id, cmd, reply);
+    } else {
+        kprintf("NVKMS wake: GSP_RM_CONTROL end id=%llu cmd=0x%08x transport=0x%x reply=unavailable\n",
+                (unsigned long long)id, cmd, transport);
+    }
+}
 
 static int kms_wake_trace_sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     int armed = __atomic_load_n(&gKmsWakeTraceArmed, __ATOMIC_RELAXED);
     const int error = sysctl_handle_int(oidp, &armed, 0, req);
     if (error || !req->newptr) return error;
-    if (armed != 0 && armed != 1) return EINVAL;
+    if (armed < 0 || armed > 2) return EINVAL;
     __atomic_store_n(&gKmsWakeTraceArmed, armed, __ATOMIC_RELAXED);
     return 0;
 }
 SYSCTL_PROC(_debug, OID_AUTO, nvrm_wake_control_trace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-            nullptr, 0, kms_wake_trace_sysctl, "I", "1 = trace NVKMS controls on the next successful resume");
+            nullptr, 0, kms_wake_trace_sysctl, "I", "Trace wake modeset controls: 0 off, 1 next resume, 2 every resume");
 
 // Called with gKmsLock held. True once NVKMS may touch the GPU. tryOnly fails at once while suspended (the flips,
 // like nvkms_ioctl_from_kapi_try_pmlock); otherwise wait up to waitMs for the resume (0 = no limit). LOST never waits.
@@ -209,7 +233,8 @@ NvBool nvkms_xnu_load(void)
         kms_timer_drain, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     if (!gKmsTimerWorker) return NV_FALSE;
     uint32_t wakeTrace = 0;
-    gKmsWakeTraceArmed = PE_parse_boot_argn("nvrmwakectrl", &wakeTrace, sizeof wakeTrace) && wakeTrace;
+    if (PE_parse_boot_argn("nvrmwakectrl", &wakeTrace, sizeof wakeTrace))
+        gKmsWakeTraceArmed = (wakeTrace == 2) ? 2 : (wakeTrace != 0);
     IOLockLock(gKmsLock);
     NvBool ok = nvKmsModuleLoad();
     IOLockUnlock(gKmsLock);
@@ -246,7 +271,10 @@ void nvkms_xnu_resume(NvU32 gpuId, NvBool gpuOk)
     IOLockLock(gKmsLock);
     if (gpuOk && gKmsPmState == kKmsPmSuspended) {
         nvKmsResume(gpuId);
-        if (__atomic_exchange_n(&gKmsWakeTraceArmed, 0, __ATOMIC_RELAXED)) {
+        // Consume a one-shot atomically. On mismatch the compare-exchange returns the current mode in 'armed'.
+        int armed = 1;
+        __atomic_compare_exchange_n(&gKmsWakeTraceArmed, &armed, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        if (armed != 0) {
             gKmsWakeTraceModeset = gKmsWakeTraceControl = 0;
             clock_interval_to_deadline(30000, kMillisecondScale, &gKmsWakeTraceDeadline);
             kprintf("NVKMS wake: tracing modeset control calls for GPU 0x%x\n", gpuId);

@@ -44,11 +44,23 @@ static const char *const kKmsPmName[] = { "running", "suspended", "lost" };
 
 // Log both sides of NV04_CONTROL during a wake modeset, including calls that never return.
 // The deadline and counters are owned by gKmsLock. Only the modeset thread may consume the trace budget.
-static bool gKmsWakeTraceEnabled;
+static int gKmsWakeTraceArmed;
 static uint64_t gKmsWakeTraceDeadline;
 static IOThread gKmsWakeTraceThread;
 static unsigned gKmsWakeTraceModeset, gKmsWakeTraceControl;
 static constexpr unsigned kKmsWakeTraceMaxControls = 512;
+
+static int kms_wake_trace_sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int armed = __atomic_load_n(&gKmsWakeTraceArmed, __ATOMIC_RELAXED);
+    const int error = sysctl_handle_int(oidp, &armed, 0, req);
+    if (error || !req->newptr) return error;
+    if (armed != 0 && armed != 1) return EINVAL;
+    __atomic_store_n(&gKmsWakeTraceArmed, armed, __ATOMIC_RELAXED);
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrm_wake_control_trace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, kms_wake_trace_sysctl, "I", "1 = trace NVKMS controls on the next successful resume");
 
 // Called with gKmsLock held. True once NVKMS may touch the GPU. tryOnly fails at once while suspended (the flips,
 // like nvkms_ioctl_from_kapi_try_pmlock); otherwise wait up to waitMs for the resume (0 = no limit). LOST never waits.
@@ -197,13 +209,14 @@ NvBool nvkms_xnu_load(void)
         kms_timer_drain, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     if (!gKmsTimerWorker) return NV_FALSE;
     uint32_t wakeTrace = 0;
-    gKmsWakeTraceEnabled = PE_parse_boot_argn("nvrmwakectrl", &wakeTrace, sizeof wakeTrace) && wakeTrace;
+    gKmsWakeTraceArmed = PE_parse_boot_argn("nvrmwakectrl", &wakeTrace, sizeof wakeTrace) && wakeTrace;
     IOLockLock(gKmsLock);
     NvBool ok = nvKmsModuleLoad();
     IOLockUnlock(gKmsLock);
     kprintf("NVRM-xnu: nvKmsModuleLoad -> %u\n", ok);
     if (!ok) return NV_FALSE;
     gKmsLoaded = true;
+    sysctl_register_oid(&sysctl__debug_nvrm_wake_control_trace);
     sysctl_register_oid(&sysctl__debug_nvrm_kms_timer_depth);
     sysctl_register_oid(&sysctl__debug_nvrm_kms_timer_max_depth);
     sysctl_register_oid(&sysctl__debug_nvrm_kms_timer_executed);
@@ -233,7 +246,7 @@ void nvkms_xnu_resume(NvU32 gpuId, NvBool gpuOk)
     IOLockLock(gKmsLock);
     if (gpuOk && gKmsPmState == kKmsPmSuspended) {
         nvKmsResume(gpuId);
-        if (gKmsWakeTraceEnabled) {
+        if (__atomic_exchange_n(&gKmsWakeTraceArmed, 0, __ATOMIC_RELAXED)) {
             gKmsWakeTraceModeset = gKmsWakeTraceControl = 0;
             clock_interval_to_deadline(30000, kMillisecondScale, &gKmsWakeTraceDeadline);
             kprintf("NVKMS wake: tracing modeset control calls for GPU 0x%x\n", gpuId);

@@ -37,6 +37,7 @@
 #include "nvmtl_icb_record.h"
 #include "nvmtl_copy_compat.h"
 #include "nvmtl_sampler_state.h"
+#include "../kexts/NVRM/nvrm_surfshare_abi.h"
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
 static uint32_t g_cbuf_limit, g_cbuf_dynamic_limit, g_cbuf_stage_limit;
@@ -2818,6 +2819,13 @@ uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending)
 {
     if (!pnvk_surface_dirty || !g_dev) return 0x80000002u;
     return pnvk_surface_dirty(g_dev, surfaceID, 0x80000000u | (pending ? 1u : 0u));
+}
+uint32_t nvmtl_vk_surface_gpu_mark_trace(uint32_t surfaceID, int pending)
+{
+    if (!pnvk_surface_dirty || !g_dev) return 0;
+    const uint32_t status = pnvk_surface_dirty(g_dev, surfaceID,
+        NVRM_SS_PLANE_GPU_MARK | NVRM_SS_PLANE_GPU_MARK_TRACE | (pending ? 1u : 0u));
+    return status & 0x80000000u ? 0 : status;
 }
 /* 1 when NVAccel publishes NVAccelSurfaceWait: its page-off waits for a surface WindowServer's GPU is still writing */
 int nvmtl_vk_accel_surface_wait(void)
@@ -7314,14 +7322,15 @@ static void nvmtl_dt_collect(nvk_cmdbuf *c)
     free(c->dt); c->dt = NULL;
 }
 
-void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tgIn[3])
+int nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tgIn[3])
 {
+    int dispatched = 0;
     const int dt_slot = nvmtl_dt_begin(c, threads, tgIn);
     uint32_t tg[3], groups[3];
-    for (int d = 0; d < 3; d++) { if (!tgIn[d] || !threads[d]) return; tg[d] = tgIn[d]; groups[d] = (threads[d] + tg[d] - 1) / tg[d]; }
-    if (!(p = nvmtl_align_guard_pick(c, p))) { c->skipped++; return; }
+    for (int d = 0; d < 3; d++) { if (!tgIn[d] || !threads[d]) return 0; tg[d] = tgIn[d]; groups[d] = (threads[d] + tg[d] - 1) / tg[d]; }
+    if (!(p = nvmtl_align_guard_pick(c, p))) { c->skipped++; return 0; }
     VkDescriptorSet s[3] = { nvmtl_snapshot_set_c(c, 0, p), nvmtl_snapshot_set_c(c, 1, p), g_heapSet };
-    if (!s[0] || !s[1]) { c->nobind = 1; return; }
+    if (!s[0] || !s[1]) { c->nobind = 1; return 0; }
     c->nobind = 0;
     int bound = 0;
     for (uint32_t mask = 0; mask < 8; mask++) {
@@ -7361,11 +7370,13 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
             pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, NVMTL_DISPATCH_PC_BYTES, pc);
             nvmtl_fx_note_dispatch(c, p);
             pvkCmdDispatch(c->cb, n[0], n[1], n[2]);
+            dispatched = 1;
             nvmtl_order_barrier(c);
     nvmtl_dwit_mark(c, c->fx.total);
         }
     }
     nvmtl_dt_end(c, dt_slot);
+    return dispatched;
 }
 // Indirect grid witness (diagnostic builds; NVMTL_INDIRECT_WITNESS=0/1 overrides): before every indirect compute dispatch
 // the 12-byte grid it is about to read is copied ON THE GPU into a host-visible ring, so a device loss can print the grid
@@ -8430,18 +8441,19 @@ static int nvmtl_fetch_split(nvk_cmdbuf *c, uint32_t count, uint32_t instances)
     }
     return count > 3 || instances > 1;
 }
-void nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t instances, uint32_t baseInstance)
+int nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t instances, uint32_t baseInstance)
 {
-    if (c->nobind) return;
+    if (c->nobind || !count) return 0;
     const uint32_t n = instances ? instances : 1;
     if (nvmtl_fetch_split(c, count, n)) {
         for (uint32_t k = 0; k < n; k++) for (uint32_t i = 0; i + 3 <= count; i += 3) {
             if (k || i) nvmtl_fetch_barrier(c);
             NVMTL_SEMU_DRAW(c, pvkCmdDraw(c->cb, 3, 1, first + i, baseInstance + k));
         }
-        return;
+        return 1;
     }
     NVMTL_SEMU_DRAW(c, pvkCmdDraw(c->cb, count, n, first, baseInstance));
+    return 1;
 }
 void nvmtl_vk_cmd_set_scissor(nvk_cmdbuf *c, int32_t x, int32_t y, uint32_t w, uint32_t h)
 {
@@ -8537,21 +8549,22 @@ static void nvmtl_bind_index(nvk_cmdbuf *c, const nvk_buffer *idx, size_t offset
     pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, offset, (VkIndexType)type);
     c->dyn_ib = idx->buf; c->dyn_ib_off = offset; c->dyn_ib_type = type;
 }
-void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, uint32_t count, int is32,
+int nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, uint32_t count, int is32,
                                uint32_t instances, int32_t baseVertex, uint32_t baseInstance)
 {
-    if (!nvmtl_index_range_ok(idx, offset)) return;
+    if (!count || !nvmtl_index_range_ok(idx, offset)) return 0;
     nvmtl_bind_index(c, idx, offset, is32);
-    if (c->nobind) return;
+    if (c->nobind) return 0;
     const uint32_t n = instances ? instances : 1;
     if (nvmtl_fetch_split(c, count, n)) {
         for (uint32_t k = 0; k < n; k++) for (uint32_t i = 0; i + 3 <= count; i += 3) {
             if (k || i) nvmtl_fetch_barrier(c);
             NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexed(c->cb, 3, 1, i, baseVertex, baseInstance + k));
         }
-        return;
+        return 1;
     }
     NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexed(c->cb, count, n, 0, baseVertex, baseInstance));
+    return 1;
 }
 
 void nvmtl_vk_cmd_set_blend_color(nvk_cmdbuf *c, const float rgba[4])
@@ -9983,8 +9996,8 @@ int nvmtl_vk_copy_image_to_buffer_layer(nvk_queue *q, nvk_image *img, uint32_t x
     return nvmtl_vk_submit_wait(&c);
 }
 
-void nvmtl_vk_cmd_draw_indirect(nvk_cmdbuf *c, nvk_buffer *b, size_t off)
-{ if (c->nobind) return; NVMTL_SEMU_DRAW(c, pvkCmdDrawIndirect(c->cb, (VkBuffer)b->buf, off, 1, 0)); }
+int nvmtl_vk_cmd_draw_indirect(nvk_cmdbuf *c, nvk_buffer *b, size_t off)
+{ if (c->nobind) return 0; NVMTL_SEMU_DRAW(c, pvkCmdDrawIndirect(c->cb, (VkBuffer)b->buf, off, 1, 0)); return 1; }
 int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac, uint32_t istride, float scale, uint64_t cpx, uint64_t pix,
                               uint32_t start, uint32_t count, uint32_t instances, uint32_t baseInstance, nvk_buffer *ind, size_t indoff)
 {
@@ -10011,14 +10024,15 @@ int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac
     if (ind) pvkCmdDrawIndirect(c->cb, (VkBuffer)ind->buf, indoff, 1, 0);
     else pvkCmdDraw(c->cb, count, instances ? instances : 1, start, baseInstance);
     { static int told; if (!told++) nvlog("tess: first patch draw in this process (%s)", ind ? "indirect" : "direct"); }
-    return 0;
+    return 1;
 }
-void nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t idxOff, int is32, nvk_buffer *b, size_t off)
+int nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t idxOff, int is32, nvk_buffer *b, size_t off)
 {
-    if (!nvmtl_index_range_ok(idx, idxOff)) return;
+    if (!nvmtl_index_range_ok(idx, idxOff)) return 0;
     nvmtl_bind_index(c, idx, idxOff, is32);
-    if (c->nobind) return;
+    if (c->nobind) return 0;
     NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexedIndirect(c->cb, (VkBuffer)b->buf, off, 1, 0));
+    return 1;
 }
 void nvmtl_vk_cmd_dispatch_indirect(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off)
 {

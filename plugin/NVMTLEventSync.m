@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
 
+#import <mach/mach_time.h>
+
 @interface NVMTLQueueReservation : NSObject { @public __weak NVMTLCommandBuffer *buffer; } @end
 @implementation NVMTLQueueReservation @end
 @interface NVMTLSubmissionPart : NSObject {
@@ -168,10 +170,13 @@ static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableAr
 }
 // Publishes what was waiting, after the marks are released. Returns NO when one of cb's own textures could not be
 // published (its command buffer fails, as before); another command buffer's has already completed, so that is logged.
-static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
+static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb, NSMutableArray *publishedTextures) {
     BOOL ok = YES;
     for (NVMTLDeferredPublication *d in settled) {
-        if (d->dirtied ? [d->texture nvmtlSurfaceOutDirtied:YES] : [d->texture nvmtlSurfaceOut]) continue;
+        if (d->dirtied ? [d->texture nvmtlSurfaceOutDirtied:YES] : [d->texture nvmtlSurfaceOut]) {
+            if (publishedTextures) [publishedTextures addObject:d->texture];
+            continue;
+        }
         if (cb && d->owner == cb) ok = NO;
         else nvlog("WindowServer surface %u: publication after its last write refused", (unsigned)IOSurfaceGetID(d->texture->_surf));
     }
@@ -228,7 +233,13 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     }
     @synchronized (nvmtl_ws_lock()) {
         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
-        for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES); }
+        for (NSNumber *n in ids) {
+            [nvmtl_ws_pending_holds addObject:n];
+            if (nvmtl_frame_trace_enabled()) {
+                const uint32_t sid = n.unsignedIntValue;
+                nvmtl_frame_trace_mark(cb, sid, nvmtl_vk_surface_gpu_mark_trace(sid, YES));
+            } else nvmtl_ws_mark(n.unsignedIntValue, YES);
+        }
     }
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
@@ -268,7 +279,7 @@ static void nvmtl_ws_mark_ready(NVMTLCommandBuffer *cb) {
     NSMutableArray *settled = [NSMutableArray new];
     for (NSNumber *n in ids) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    (void)nvmtl_ws_publish_settled(settled, nil);
+    (void)nvmtl_ws_publish_settled(settled, nil, nil);
 }
 static void nvmtl_surface_finish_writes(NVMTLCommandBuffer *cb) {
     nvmtl_ws_mark_ready(cb);
@@ -782,6 +793,8 @@ static void nvmtl_gsub_ahead_pass1(void) {
                 result = nvmtl_gsub_finish(part);
             }
         }
+        const uint64_t gpuDoneTick = nvmtl_frame_trace_enabled() ? mach_absolute_time() : 0;
+        nvmtl_frame_trace_gpu_fence(self, _nextPart, result, gpuDoneTick);
         if (result == -2) {
             _gpuUsesUncertain = YES;
             if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
@@ -793,12 +806,18 @@ static void nvmtl_gsub_ahead_pass1(void) {
             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
             // surface work below, which takes the surface's own lock
             NSMutableArray *settled = [NSMutableArray new];
-            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
-            if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+            NSMutableArray *tracePublished = nvmtl_frame_trace_enabled() ? [NSMutableArray new] : nil;
+            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) {
+                if (![texture nvmtlSurfaceOut]) published = NO;
+                else if (tracePublished) [tracePublished addObject:texture];
+            }
+            if (!nvmtl_ws_publish_settled(settled, self, tracePublished)) published = NO;
+            nvmtl_frame_trace_publish(self, _nextPart, tracePublished);
             // the written copy-backed buffers are a subset of the part's copy inputs, prepared before every submission
             if (part->copyInputs.count)
                 for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
         }
+        nvmtl_frame_trace_gpu_done(self, _nextPart, result, published, gpuDoneTick);
         if (!published) {
             [self nvmtlFinishExecution:result == -2 && nvmtl_vk_device_removed() ? nvmtl_device_removed_error() :
                 [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal

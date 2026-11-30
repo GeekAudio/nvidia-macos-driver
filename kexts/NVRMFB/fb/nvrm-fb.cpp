@@ -470,6 +470,75 @@ void NVRMBacklightHandler::persistFire(thread_call_param_t p, thread_call_param_
 // counted as a failed start (nvrm_off.h).
 static int gGuardCleared;
 static void fbGuardCleared(const char *why);
+
+struct NVRMFrameTraceInfo {
+    UInt64 flip;
+    UInt32 sid;
+    UInt32 writer;
+    void *surface;
+};
+static NVRMFrameTraceInfo nvrmFrameTraceRequest(struct NVRMFlipRequest *request, bool allowed)
+{
+    NVRMFrameTraceInfo info = {};
+    if (!allowed || !request || !(request->flags & NVRM_FLIP_FLAG_FRAME_TRACE)) return info;
+    // The extension is an opt-in v2 tail. Volatile member reads remain inside this branch, so legacy v2 callers
+    // with only the original 40-byte prefix are never read past their allocation.
+    volatile struct NVRMFlipRequest *tail = request;
+    info.sid = tail->surfaceID;
+    info.writer = tail->writerToken;
+    info.flip = tail->traceFlip;
+    return info;
+}
+struct NVRMFrameTraceSlot {
+    volatile UInt64 flip;
+    volatile UInt32 sid;
+    volatile UInt32 writer;
+};
+// The traced flip path holds NVRMDisplayGate and its primary-head gate from prepare through notifier polling, so a
+// second submit cannot replace this per-instance/per-head payload. Latch snapshots identity before the one-shot cookie CAS.
+static void nvrmFrameTraceEmit(const char *event, UInt64 t, UInt32 sid, UInt32 writer, unsigned head, UInt64 flip)
+{
+    if (!flip) return;
+    const char *identity = sid && writer ? "writer" : "unknown";
+    IOLog("NMFRAME event=%s t=%llu sid=%u writer=%u head=%u flip=%llu identity=%s\n", event,
+          (unsigned long long)t, (unsigned)sid, (unsigned)writer, head, (unsigned long long)flip, identity);
+    kprintf("NMFRAME event=%s t=%llu sid=%u writer=%u head=%u flip=%llu identity=%s\n", event,
+            (unsigned long long)t, (unsigned)sid, (unsigned)writer, head, (unsigned long long)flip, identity);
+}
+static bool nvrmFrameTracePrepare(NVRMFrameTraceSlot *slots, unsigned head, UInt32 sid, UInt32 writer, UInt64 flip)
+{
+    if (!slots || head >= 8 || !flip) return false;
+    volatile UInt64 *slotFlip = &slots[head].flip;
+    UInt64 empty = 0;
+    const UInt64 preparing = ~0ull;
+    if (!__atomic_compare_exchange_n(slotFlip, &empty, preparing, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return false;
+    __atomic_store_n(&slots[head].sid, sid, __ATOMIC_RELAXED);
+    __atomic_store_n(&slots[head].writer, writer, __ATOMIC_RELAXED);
+    __atomic_store_n(slotFlip, flip, __ATOMIC_RELEASE);
+    return true;
+}
+static void nvrmFrameTraceCancel(NVRMFrameTraceSlot *slots, unsigned head, UInt64 flip)
+{
+    if (!slots || head >= 8) return;
+    (void)nvrm_frame_trace_claim(&slots[head].flip, flip);
+}
+static void nvrmFrameTraceAccepted(NVRMFrameTraceSlot *slots, unsigned head, UInt64 flip, UInt64 t)
+{
+    if (!slots || head >= 8 || __atomic_load_n(&slots[head].flip, __ATOMIC_ACQUIRE) != flip) return;
+    const UInt32 sid = __atomic_load_n(&slots[head].sid, __ATOMIC_RELAXED);
+    const UInt32 writer = __atomic_load_n(&slots[head].writer, __ATOMIC_RELAXED);
+    nvrmFrameTraceEmit("swap", t, sid, writer, head, flip);
+}
+static void nvrmFrameTraceLatch(NVRMFrameTraceSlot *slots, unsigned head, UInt64 t)
+{
+    if (!slots || head >= 8) return;
+    const UInt64 flip = __atomic_load_n(&slots[head].flip, __ATOMIC_ACQUIRE);
+    if (!flip || flip == ~0ull) return;
+    const UInt32 sid = __atomic_load_n(&slots[head].sid, __ATOMIC_RELAXED);
+    const UInt32 writer = __atomic_load_n(&slots[head].writer, __ATOMIC_RELAXED);
+    if (!nvrm_frame_trace_claim(&slots[head].flip, flip)) return;
+    nvrmFrameTraceEmit("latch", t, sid, writer, head, flip);
+}
 class NVRMNVDAFramebuffer : public IOFramebuffer {
     OSDeclareDefaultStructors(NVRMNVDAFramebuffer)
     struct NvKmsKapiFunctionsTable *fKms = nullptr; NvU32 fGpuId = 0; nvrm_phys_for_va_t fPhysForVa = nullptr;
@@ -676,11 +745,14 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     unsigned fSurN = 0;
     bool fSurActive = false, fSurBuilding = false, fSurQuarantined = false, fHidden = false;
     NvU32 fSubmissionHeads = 0;
+    // This framebuffer instance owns its per-head cookies; static head-only state would collide across GPUs.
+    NVRMFrameTraceSlot fNmFrameTraceSlots[8] = {};
     bool surroundActive() const { return __atomic_load_n(&fSurActive, __ATOMIC_ACQUIRE); }
     bool inSurroundMode(IODisplayModeID mode) const
         { return surroundActive() && mode == (IODisplayModeID)fSurTiming.detailedTimingModeID; }
     static inline volatile SInt32 sFlipLatched[8] = {};
-    bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut, bool pure = false, UInt64 cookie = 0);
+    bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut,
+                      bool pure = false, UInt64 cookie = 0, UInt32 sid = 0, UInt32 writer = 0, UInt64 traceFlip = 0);
     bool fSubmissionSeen = false, fSubmissionFaulted = false;
     // When the tracked flip was committed, so a flip still pending can be told late (another period will do) from
     // stuck (kFlipStuckUs since its submit, the head is faulted).
@@ -694,7 +766,8 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     uint64_t fEnableAbs = 0;    // when enableController ran, for the first-primary-flip timing line
     bool fFirstPrimaryLogged = false;   // a login screen that never gets one is the black-screen-with-cursor signature
     NvBool submitConfig(struct NvKmsKapiRequestedModeSetConfig *cfg, struct NvKmsKapiModeSetReplyConfig *rep, NvBool commit,
-                        bool bootstrap = false, bool cursorOnly = false, bool frame = false, int hdrMode = -1);
+                        bool bootstrap = false, bool cursorOnly = false, bool frame = false, int hdrMode = -1,
+                        const NVRMFrameTraceInfo *frameTrace = nullptr);
     thread_call_t fReflip = nullptr;
     unsigned fReflips = 0; int fReflipRc = -99;
     unsigned fVblReg = 0;
@@ -2130,6 +2203,11 @@ bool NVRMNVDAFramebuffer::waitFlipDone(uint64_t limitUs)
             NvBool headPending = NV_TRUE;
             if (!fKms->getFlipPendingStatus(fDev, head, NVKMS_KAPI_LAYER_PRIMARY_IDX, &headPending))
                 return false;
+            if (headPending == NV_FALSE) {
+                const UInt64 traceFlip = __atomic_load_n(&fNmFrameTraceSlots[head].flip, __ATOMIC_ACQUIRE);
+                if (traceFlip && traceFlip != ~0ull)
+                    nvrmFrameTraceLatch(fNmFrameTraceSlots, head, mach_absolute_time());
+            }
             pending |= headPending != NV_FALSE;
         }
         if (!pending) return true;
@@ -2242,7 +2320,8 @@ void NVRMNVDAFramebuffer::flipFaultLog(const char *why)
 }
 NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig *cfg,
                                             struct NvKmsKapiModeSetReplyConfig *rep, NvBool commit, bool bootstrap,
-                                            bool cursorOnly, bool frame, int hdrMode)
+                                            bool cursorOnly, bool frame, int hdrMode,
+                                            const NVRMFrameTraceInfo *frameTrace)
 {
     if (!fKms || !fDev || !cfg || !rep || fHead >= 8 || fSubmissionFaulted || fHidden) return NV_FALSE;
     const bool surround = fSurActive || fSurBuilding;
@@ -2313,9 +2392,29 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
         submissionHeads = 1u << fHead;
     }
     const bool tracked = submissionHeads != 0;
+    NvU32 traceHeads = 0;
+    if (tracked && frameTrace && frameTrace->flip && frameTrace->surface) {
+        NvU32 heads = submissionHeads;
+        while (heads) {
+            const unsigned h = (unsigned)__builtin_ctz(heads);
+            heads &= heads - 1;
+            const auto *primary = &cfg->headRequestedConfig[h].layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
+            if (primary->config.surface != frameTrace->surface) continue;
+            if (nvrmFrameTracePrepare(fNmFrameTraceSlots, h, frameTrace->sid, frameTrace->writer, frameTrace->flip))
+                traceHeads |= 1u << h;
+        }
+    }
     const uint64_t submit0 = mach_absolute_time();
     const NvBool accepted = fKms->applyModeSetConfig(fDev, cfg, rep, NV_TRUE);
     if (!accepted || rep->flipResult != NV_KMS_FLIP_RESULT_SUCCESS) {
+        if (traceHeads && frameTrace && frameTrace->flip) {
+            NvU32 heads = traceHeads;
+            while (heads) {
+                const unsigned h = (unsigned)__builtin_ctz(heads);
+                heads &= heads - 1;
+                nvrmFrameTraceCancel(fNmFrameTraceSlots, h, frameTrace->flip);
+            }
+        }
         // A rejected request queued nothing (INVALID_PARAMS fails validation, IN_PROGRESS refuses before queuing), so
         // no surface is in flight and this call alone fails. Latching here turned one refused 8x8 cursor image at
         // login into no zero-copy flips and no mode or refresh changes on every head until reboot.
@@ -2354,6 +2453,15 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
     if (cursorOnly) return NV_TRUE;
     fSubmissionHeads = submissionHeads;
     if (!tracked) { fSubmissionSeen = false; return NV_TRUE; }
+    if (traceHeads && frameTrace && frameTrace->flip) {
+        const UInt64 swapAbs = mach_absolute_time();
+        NvU32 heads = traceHeads;
+        while (heads) {
+            const unsigned h = (unsigned)__builtin_ctz(heads);
+            heads &= heads - 1;
+            nvrmFrameTraceAccepted(fNmFrameTraceSlots, h, frameTrace->flip, swapAbs);
+        }
+    }
     if (!fFirstPrimaryLogged) {
         fFirstPrimaryLogged = true;
         uint64_t ns = 0;
@@ -4762,11 +4870,13 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         struct NVRMFlipRequest *f = (struct NVRMFlipRequest *)param1;
         if (!f || f->version != NVRM_FLIP_ABI_VERSION) return kIOReturnBadArgument;
         int rc = -1;
-        const bool home = (f->flags & 1u) != 0;
+        const bool home = (f->flags & NVRM_FLIP_FLAG_HOME) != 0;
+        const NVRMFrameTraceInfo frameTraceRequest = nvrmFrameTraceRequest(f, !home);
         const bool pureHome = home && fModeSet;
         if (pureHome) { fHomePure++; if (fHomePure <= 4) FBLOG("home flip #%u: pure (head %u already lit, no modeset)", fHomePure, fHead); }
         bool ok = flipToMemory(home ? nullptr : (struct NvKmsKapiMemory *)f->kapiMemory,
-                               f->width, f->height, f->pitch, &rc, !home || pureHome, f->allocationCookie);
+                               f->width, f->height, f->pitch, &rc, !home || pureHome, f->allocationCookie,
+                               frameTraceRequest.sid, frameTraceRequest.writer, frameTraceRequest.flip);
         f->flipResult = rc;
         // Busy: the previous flip is still on its way to the panel; the caller keeps its frame and presents the next.
         return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : kIOReturnIOError;
@@ -4775,8 +4885,10 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         struct NVRMFlipRequest *f = (struct NVRMFlipRequest *)param1;
         if (!f || f->version != NVRM_FLIP_ABI_VERSION) return kIOReturnBadArgument;
         int rc = -1;
+        const NVRMFrameTraceInfo frameTraceRequest = nvrmFrameTraceRequest(f, true);
         bool ok = flipToMemory((struct NvKmsKapiMemory *)f->kapiMemory,
-                               f->width, f->height, f->pitch, &rc, false, f->allocationCookie);
+                               f->width, f->height, f->pitch, &rc, false, f->allocationCookie,
+                               frameTraceRequest.sid, frameTraceRequest.writer, frameTraceRequest.flip);
         f->flipResult = rc;
         return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : kIOReturnIOError;
     }
@@ -4796,7 +4908,8 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
 }
 
 bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h,
-                                   unsigned pitch, int *rcOut, bool pure, UInt64 cookie)
+                                   unsigned pitch, int *rcOut, bool pure, UInt64 cookie,
+                                   UInt32 sid, UInt32 writer, UInt64 traceFlip)
 {
     NVRMDisplayGate gate; if (!gate.valid() || fSubmissionFaulted) return false;
     retain();
@@ -4901,7 +5014,16 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
     if (!lean)
         lr->flags.srcXYChanged = lr->flags.srcWHChanged = lr->flags.dstXYChanged = lr->flags.dstWHChanged = NV_TRUE;
     const uint64_t ft0 = mach_absolute_time();
-    NvBool ok = submitConfig(cfg, rep, NV_TRUE, false, false, true);
+    NVRMFrameTraceInfo frameTrace = {};
+    const NVRMFrameTraceInfo *frameTracePtr = nullptr;
+    if (traceFlip) {
+        frameTrace.flip = traceFlip;
+        frameTrace.sid = sid;
+        frameTrace.writer = writer;
+        frameTrace.surface = surf;
+        frameTracePtr = &frameTrace;
+    }
+    NvBool ok = submitConfig(cfg, rep, NV_TRUE, false, false, true, -1, frameTracePtr);
     if (pure) { const SInt64 us = (SInt64)((mach_absolute_time() - ft0) / 1000);
         OSAddAtomic64(us, &gFlipUsSum); OSAddAtomic64(1, &gFlipN); if (us > gFlipUsMax) gFlipUsMax = us; }
     // IN_PROGRESS on a refusal is the previous flip still on its way (submitConfig's late path, or NVKMS's own answer

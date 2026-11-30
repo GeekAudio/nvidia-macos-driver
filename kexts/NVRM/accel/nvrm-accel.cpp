@@ -39,8 +39,9 @@ class NVMemoryMap;
 static unsigned long long nvAccelGpuVaAlloc(IOAccelMemoryMap *map,
                                            unsigned long long len, unsigned long long align);
 static void               nvAccelGpuVaFree(IOAccelMemoryMap *map);
-static bool               nvAccelFlipTo(IOAccelResource2 *res);
-static bool               nvAccelCopyToScanout(IOAccelResource2 *res);
+static bool               nvAccelFlipTo(IOAccelResource2 *res, unsigned long long traceFlip = 0);
+static bool               nvAccelCopyToScanout(IOAccelResource2 *res, unsigned long long traceFlip = 0);
+unsigned long long        nvAccelFrameTraceFlip();
 void                      nvAccelSwapProbe(IOAccelResource2 *a1, IOAccelResource2 *a2);
 bool                      nvAccelResHasContent(IOAccelResource2 *res);
 static void               nvAccelWriteStamp(int index, unsigned int value);
@@ -1452,6 +1453,9 @@ static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head, bool strict = fals
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
 static bool nvSurfWaitReady(unsigned int id);
 static void nvAccelIopHome(IOService *fb, unsigned head);
+static unsigned int nvSurfWriterCurrent(unsigned int id);
+static bool nvAccelFrameTraceEnabled();
+static bool nvAccelFrameTraceLogAllowed();
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 {
     if (!gNvIop) return (IOReturn)0xe00002c7;
@@ -1468,6 +1472,11 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     OSObject  *ro = txn->getPlaneResource(0, 0);
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
 
+    // Keep the writer observed before any wait, page-off or HOME operation. Only a completed
+    // copy to the NVIDIA scanout aperture consumes this snapshot. Other routes return earlier.
+    const bool traceCopy = nvAccelFrameTraceEnabled() && fb->metaCast("NVRMNVDAFramebuffer");
+    const unsigned copySid = traceCopy && s ? s->getSurfaceID() : 0;
+    unsigned copyWriter = copySid ? nvSurfWriterCurrent(copySid) : 0;
     const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false, from10 = false;
     NVResource *res = OSDynamicCast(NVResource, ro);
     NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
@@ -1500,6 +1509,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         // (1.13-1.14.1), nvaccel_iop_blank about half of every copied frame, never on machines whose frames all flip.
         // Such a frame now keeps the previous picture on the panel instead.
         const bool gpuReady = nvSurfWaitReady(s->getSurfaceID());
+        if (!gpuReady) copyWriter = 0;
         if ((intelFrame.active() || gopPanel) && !gpuReady) return kIOReturnSuccess;
         const int directMode = __atomic_load_n(&gIopDirect, __ATOMIC_ACQUIRE);
         if (intelFrame.active() && (directMode == 1 || directMode == 2)) {
@@ -1584,6 +1594,14 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         }
     }
     if (intelFrame.active() && intelFrame.finish(NMINTELFB_CPU_READY) != kIOReturnSuccess) return kIOReturnSuccess;
+    const unsigned long long copyCookie = traceCopy ? nvAccelFrameTraceFlip() : 0;
+    if (copyCookie && nvAccelFrameTraceLogAllowed()) {
+        __asm__ volatile("sfence" ::: "memory");  // write-combining aperture
+        const unsigned long long copyTick = mach_absolute_time();
+        if (copyWriter && nvSurfWriterCurrent(copySid) != copyWriter) copyWriter = 0;
+        ALOG("NMFRAME event=copy t=%llu sid=%u writer=%u head=%u flip=%llu head_space=pipe",
+             copyTick, copySid, copyWriter, head, copyCookie);
+    }
     if (from10) OSAddAtomic64(1, &gCntIopL10r);
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);
@@ -1687,7 +1705,14 @@ static SInt64 gCntIopCopySkip;
 NVACCEL_CNT(nvaccel_iop_copy_skip,    gCntIopCopySkip,    "frames kept on the panel because the surface's newest pixels were not yet in system memory");
 static int    gIopFlip = 0;
 static SInt64 gCntIopFlip, gCntIopFlipHome, gCntIopFlipNo[8];
+static int gNmFrameTrace = 0;
+static volatile SInt64 gNmFrameFlipSeq = 1;
+static volatile SInt32 gNmFrameTraceFlips = 0;
+static volatile SInt32 gNmFrameTraceLines = 0;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_flip, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gIopFlip, 0, "1 = scan the composited IOSurface out of its own VRAM (no copy)");
+static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, nvaccel_nmframe_trace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gNmFrameTrace, 0, nvAccelNmFrameTraceSysctl, "I", "1 = emit up to 4096 opt-in NMFRAME swaps; toggle only when GPU marks are quiescent (EBUSY otherwise); overflow/timeout holds block until READY or reboot; writer=0 means unknown/ambiguous/table pressure");
 NVACCEL_CNT(nvaccel_iop_flips,        gCntIopFlip,        "frames scanned out of the surface's own VRAM (zero copy)");
 NVACCEL_CNT(nvaccel_iop_flip_home,    gCntIopFlipHome,    "flips back to the boot scanout before a copied frame");
 NVACCEL_CNT(nvaccel_iop_flip_lock,    gCntIopFlipNo[3],   "copied because the accelerator lock was busy");
@@ -1732,15 +1757,223 @@ struct NVSurfPending { unsigned int id; unsigned int seq; };
 static NVSurfPending gSurfPend[32];
 static unsigned int gSurfPendSeq;
 static IOLock *gSurfPendLock;
+// IDs evicted from the wait table remain here until their READY mark arrives. This table is bounded; if it fills,
+// writer attribution is poisoned for the rest of the boot rather than treating an untracked hold as quiescent.
+static const unsigned kSurfPendOverflowSlots = 64;
+static unsigned int gSurfPendOverflow[kSurfPendOverflowSlots];
+static bool gSurfPendOverflowUnknown;
 static IOLock *nvSurfLock()
 {
     if (!gSurfPendLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSurfPendLock)) IOLockFree(l); }
     return gSurfPendLock;
 }
+// Caller holds gSurfPendLock.
+static void nvSurfPendOverflowAddLocked(unsigned int id)
+{
+    if (!id || gSurfPendOverflowUnknown) return;
+    unsigned empty = kSurfPendOverflowSlots;
+    for (unsigned i = 0; i < kSurfPendOverflowSlots; i++) {
+        if (gSurfPendOverflow[i] == id) return;
+        if (!gSurfPendOverflow[i] && empty == kSurfPendOverflowSlots) empty = i;
+    }
+    if (empty < kSurfPendOverflowSlots) gSurfPendOverflow[empty] = id;
+    else gSurfPendOverflowUnknown = true;
+}
+// Caller holds gSurfPendLock.
+static bool nvSurfPendOverflowRemoveLocked(unsigned int id)
+{
+    bool removed = false;
+    for (unsigned i = 0; i < kSurfPendOverflowSlots; i++) {
+        if (gSurfPendOverflow[i] == id) { gSurfPendOverflow[i] = 0; removed = true; }
+    }
+    return removed;
+}
+static bool nvSurfTraceIdentitySafe(unsigned int id)
+{
+    IOLock *l = nvSurfLock();
+    if (!l || !id) return false;
+    IOLockLock(l);
+    bool safe = !gSurfPendOverflowUnknown;
+    for (unsigned i = 0; safe && i < kSurfPendOverflowSlots; i++)
+        if (gSurfPendOverflow[i] == id) safe = false;
+    IOLockUnlock(l);
+    return safe;
+}
+
+// Writer tokens are independent of IOSurface IDs: WindowServer reuses surface IDs and can have several command buffers
+// in flight. The bounded table retains the last unambiguous token after READY. Overlapping writers or an untraced write
+// invalidate the token until all pending marks drain; an absent token is reported as zero instead of guessed.
+static const unsigned kNmFrameWriterSlots = 512;
+struct NVSurfWriter {
+    unsigned int id;
+    unsigned int token;
+    unsigned int pending;
+    unsigned int ambiguous;
+    unsigned long long age;
+};
+static NVSurfWriter gSurfWriter[kNmFrameWriterSlots];
+static IOSimpleLock *gSurfWriterLock;
+static unsigned int gSurfWriterNextToken;
+static unsigned long long gSurfWriterAge;
+static IOSimpleLock *nvSurfWriterLock()
+{
+    if (!gSurfWriterLock) {
+        IOSimpleLock *l = IOSimpleLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSurfWriterLock)) IOSimpleLockFree(l);
+    }
+    return gSurfWriterLock;
+}
+static int nvSurfWriterSlotLocked(unsigned int id, bool create)
+{
+    int empty = -1, oldest = -1;
+    unsigned long long oldestAge = ~0ull;
+    for (unsigned i = 0; i < kNmFrameWriterSlots; i++) {
+        NVSurfWriter &r = gSurfWriter[i];
+        if (r.id == id) return (int)i;
+        if (!r.id && empty < 0) empty = (int)i;
+        if (r.id && !r.pending && r.age < oldestAge) { oldest = (int)i; oldestAge = r.age; }
+    }
+    if (!create) return -1;
+    const int slot = empty >= 0 ? empty : oldest;
+    if (slot >= 0) {
+        gSurfWriter[slot] = {};
+        gSurfWriter[slot].id = id;
+    }
+    return slot;
+}
+static unsigned int nvSurfWriterTokenLocked()
+{
+    // Avoid reusing any token still represented in the bounded table, including READY entries.
+    for (unsigned tries = 0; tries <= kNmFrameWriterSlots; tries++) {
+        gSurfWriterNextToken = gSurfWriterNextToken >= 0x7fffffffu ? 1u : gSurfWriterNextToken + 1u;
+        bool used = false;
+        for (unsigned i = 0; i < kNmFrameWriterSlots; i++)
+            if (gSurfWriter[i].token == gSurfWriterNextToken) { used = true; break; }
+        if (!used) return gSurfWriterNextToken;
+    }
+    return 0;
+}
+static unsigned int nvSurfWriterMark(unsigned int id, bool pending, bool traced)
+{
+    IOSimpleLock *l = nvSurfWriterLock();
+    if (!l || !id) return 0;
+    unsigned int token = 0;
+    IOSimpleLockLock(l);
+    const int slot = nvSurfWriterSlotLocked(id, pending);
+    if (slot >= 0) {
+        NVSurfWriter &r = gSurfWriter[slot];
+        r.age = ++gSurfWriterAge;
+        if (pending) {
+            if (r.pending) {
+                // GPU_MARK is a boolean hold: the plugin emits one READY only after its counted set drains.
+                r.token = 0;
+                r.ambiguous = 1;
+            } else {
+                r.pending = 1;
+                r.token = traced ? nvSurfWriterTokenLocked() : 0;
+                r.ambiguous = !traced || !r.token;
+            }
+            if (traced && !r.ambiguous) token = r.token;
+        } else if (r.pending) {
+            r.pending = 0;
+            r.ambiguous = 0;  // a zero token remains zero until a new traced writer is marked
+        }
+    }
+    IOSimpleLockUnlock(l);
+    return token;
+}
+static unsigned int nvSurfWriterCurrent(unsigned int id)
+{
+    IOSimpleLock *l = gSurfWriterLock;
+    if (!l || !id || !__atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE) || !gSurfGpuOn ||
+        !nvSurfTraceIdentitySafe(id)) return 0;
+    unsigned int token = 0;
+    IOSimpleLockLock(l);
+    const int slot = nvSurfWriterSlotLocked(id, false);
+    if (slot >= 0 && !gSurfWriter[slot].ambiguous) token = gSurfWriter[slot].token;
+    IOSimpleLockUnlock(l);
+    return token;
+}
+static void nvSurfWriterReset()
+{
+    IOSimpleLock *l = gSurfWriterLock;
+    if (!l) return;
+    IOSimpleLockLock(l);
+    for (unsigned i = 0; i < kNmFrameWriterSlots; i++) gSurfWriter[i] = {};
+    gSurfWriterAge = 0;
+    IOSimpleLockUnlock(l);
+}
+static void nvSurfWriterInvalidate(unsigned int id)
+{
+    IOSimpleLock *l = gSurfWriterLock;
+    if (!l || !id) return;
+    IOSimpleLockLock(l);
+    const int slot = nvSurfWriterSlotLocked(id, false);
+    if (slot >= 0) {
+        gSurfWriter[slot].token = 0;
+        gSurfWriter[slot].pending = 0;
+        gSurfWriter[slot].ambiguous = 0;
+    }
+    IOSimpleLockUnlock(l);
+}
+static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS
+{
+    int value = __atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value != 0 && value != 1) return EINVAL;
+    IOLock *pendingLock = nvSurfLock();
+    if (!pendingLock) return EBUSY;  // without the pending table we cannot prove capture-start quiescence
+    IOLockLock(pendingLock);
+    for (unsigned i = 0; i < 32; i++) if (gSurfPend[i].id) {
+        IOLockUnlock(pendingLock);
+        return EBUSY;
+    }
+    if (gSurfPendOverflowUnknown) {
+        IOLockUnlock(pendingLock);
+        return EBUSY;
+    }
+    for (unsigned i = 0; i < kSurfPendOverflowSlots; i++) if (gSurfPendOverflow[i]) {
+        IOLockUnlock(pendingLock);
+        return EBUSY;
+    }
+    const int prior = __atomic_exchange_n(&gNmFrameTrace, value, __ATOMIC_ACQ_REL);
+    if (prior != value) {
+        nvSurfWriterReset();
+        __atomic_store_n(&gNmFrameTraceFlips, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gNmFrameTraceLines, 0, __ATOMIC_RELEASE);
+    }
+    IOLockUnlock(pendingLock);
+    return 0;
+}
+static bool nvAccelFrameTraceEnabled()
+{
+    return __atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE) != 0;
+}
+unsigned long long nvAccelFrameTraceFlip()
+{
+    if (!nvAccelFrameTraceEnabled()) return 0;
+    SInt32 count = __atomic_load_n(&gNmFrameTraceFlips, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (count >= 4096) return 0;
+        SInt32 expected = count;
+        if (__atomic_compare_exchange_n(&gNmFrameTraceFlips, &expected, count + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            break;
+        count = expected;
+    }
+    return (unsigned long long)OSAddAtomic64(1, (volatile SInt64 *)&gNmFrameFlipSeq);
+}
+static bool nvAccelFrameTraceLogAllowed()
+{
+    if (!__atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE)) return false;
+    return OSAddAtomic(1, (volatile SInt32 *)&gNmFrameTraceLines) < 8192;
+}
 static void nvSurfMark(unsigned int id, bool pending)
 {
     IOLock *l = nvSurfLock();
     if (!l || !id) return;
+    unsigned int evicted = 0;
+    bool overflowUnknown = false;
     IOLockLock(l);
     unsigned slot = 32, oldest = 0;
     for (unsigned i = 0; i < 32; i++) {
@@ -1749,13 +1982,24 @@ static void nvSurfMark(unsigned int id, bool pending)
         if (gSurfPend[i].seq < gSurfPend[oldest].seq) oldest = i;
     }
     if (pending) {
-        if (slot == 32) slot = oldest;   // 32 surfaces in flight at once is not a compositor; the oldest mark goes
+        if (slot == 32) {
+            slot = oldest;   // 32 surfaces in flight at once is not a compositor; the oldest mark goes
+            evicted = gSurfPend[slot].id;
+            nvSurfPendOverflowAddLocked(evicted);
+        }
         gSurfPend[slot].id = id; gSurfPend[slot].seq = ++gSurfPendSeq;
     } else if (slot < 32 && gSurfPend[slot].id == id) {
         gSurfPend[slot].id = 0;
+        (void)nvSurfPendOverflowRemoveLocked(id);
         IOLockWakeup(l, gSurfPend, false);
+    } else {
+        // READY for an ID evicted from the 32-entry wait table still proves that its hold drained.
+        if (nvSurfPendOverflowRemoveLocked(id)) IOLockWakeup(l, gSurfPend, false);
     }
+    overflowUnknown = gSurfPendOverflowUnknown;
     IOLockUnlock(l);
+    if (evicted && evicted != id) nvSurfWriterInvalidate(evicted);
+    if (overflowUnknown) nvSurfWriterReset();
     OSAddAtomic64(1, &gCntSurfMarks);
 }
 static bool nvSurfWaitReady(unsigned int id)
@@ -1764,17 +2008,21 @@ static bool nvSurfWaitReady(unsigned int id)
     if (!l || !id || !gSurfGpuOn) return true;   // switched off: marks left from before never hold a swap
     uint64_t start = mach_absolute_time(), deadline = 0;
     clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
-    bool waited = false, ready = true;
+    bool waited = false, ready = true, timedOut = false;
     IOLockLock(l);
     for (;;) {
         unsigned i = 0;
         while (i < 32 && gSurfPend[i].id != id) i++;
         if (i == 32) break;
-        if (mach_absolute_time() >= deadline) { gSurfPend[i].id = 0; ready = false; break; }
+        if (mach_absolute_time() >= deadline) {
+            nvSurfPendOverflowAddLocked(id);  // timeout is not proof that the old writer stopped
+            gSurfPend[i].id = 0; ready = false; timedOut = true; break;
+        }
         waited = true;
         IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
     }
     IOLockUnlock(l);
+    if (timedOut) nvSurfWriterInvalidate(id);  // a timeout cannot certify which writer reached the source
     if (waited) {
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
         if ((int)(ns / 1000) > gSurfWaitMaxUs) gSurfWaitMaxUs = (int)(ns / 1000);
@@ -1782,8 +2030,33 @@ static bool nvSurfWaitReady(unsigned int id)
     }
     return ready;
 }
+static int nvAccelSurfaceGpuOnSysctl SYSCTL_HANDLER_ARGS
+{
+    int value = __atomic_load_n(&gSurfGpuOn, __ATOMIC_ACQUIRE);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    value = value != 0;
+    IOLock *l = nvSurfLock();
+    if (!l) return EBUSY;
+    IOLockLock(l);
+    const int prior = __atomic_exchange_n(&gSurfGpuOn, value, __ATOMIC_ACQ_REL);
+    if (prior != value) {
+        if (!value) {
+            for (unsigned i = 0; i < 32; i++) {
+                nvSurfPendOverflowAddLocked(gSurfPend[i].id);
+                gSurfPend[i].id = 0;
+            }
+            IOLockWakeup(l, gSurfPend, false);
+        }
+        nvSurfWriterReset();
+    }
+    IOLockUnlock(l);
+    return 0;
+}
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "1 = WindowServer swaps wait for GPU completion here (same value as nvaccel_surface_gpu_on)");
-SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_on, CTLFLAG_RW | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "0 = WindowServer waits for its own composites again (the plugin re-asks every second)");
+static int nvAccelSurfaceGpuOnSysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, nvaccel_surface_gpu_on, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gSurfGpuOn, 0, nvAccelSurfaceGpuOnSysctl, "I", "0 = WindowServer waits for its own composites again; clears pending marks and NMFRAME writer identity");
 NVACCEL_CNT(nvaccel_surface_gpu_marks,    gCntSurfMarks,    "pending/ready marks from WindowServer");
 NVACCEL_CNT(nvaccel_surface_gpu_waits,    gCntSurfWaits,    "swaps that waited here for their composite to finish");
 NVACCEL_CNT(nvaccel_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite did not finish within 100 ms");
@@ -1850,6 +2123,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_l10r);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_skip);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_flips);
+    sysctl_register_oid(&sysctl__debug_nvaccel_nmframe_trace);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_home);  sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_lock);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_novram); sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_stale);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_unwritten); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_unwritten);
@@ -2069,12 +2343,23 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
 // WindowServer sandbox denies sysctl writes. Only WindowServer's own marks are taken, so no other process can hold a swap.
 static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
 {
-    if (!gSurfGpuOn) return NVRM_SS_OFF;
     char nm[32] = { 0 };
     proc_selfname(nm, sizeof nm);
     if (strcmp(nm, "WindowServer")) return NVRM_SS_OFF;
-    if (p->surfaceID) nvSurfMark(p->surfaceID, (p->plane & 1u) != 0);
-    return 0;
+    if (!p->surfaceID) return 0;
+    const bool pending = (p->plane & 1u) != 0;
+    if (!gSurfGpuOn) {
+        // A READY can still drain a hold captured before nvaccel_surface_gpu_on was disabled. Pending marks while off
+        // remain ordinary plugin-owned waits; recording only READY has no presentation-path effect.
+        if (!pending) nvSurfMark(p->surfaceID, false);
+        return NVRM_SS_OFF;
+    }
+    nvSurfMark(p->surfaceID, pending);
+    // The extra plane bit is opt-in diagnostics only. Existing GPU_MARK callers keep status=0; traced pending marks
+    // receive a bounded writer token, while READY always returns the ordinary success status.
+    if (!__atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE)) return 0;
+    const bool traced = (p->plane & NVRM_SS_PLANE_GPU_MARK_TRACE) != 0;
+    return nvSurfWriterMark(p->surfaceID, pending, traced && nvSurfTraceIdentitySafe(p->surfaceID));
 }
 static IOReturn nvAccelSurfVram(struct NVRMSurfShareEsc *p, task_t task, unsigned cmd)
 {
@@ -2449,6 +2734,24 @@ static int nvAccelFlipOutcome(IOReturn rr)
 {
     return rr == kIOReturnSuccess ? kNvFlipShown : rr == kIOReturnBusy ? kNvFlipKept : kNvFlipRefused;
 }
+static void nvAccelFrameTraceValidateWriter(struct NVRMFlipRequest *f, unsigned sid)
+{
+    if (!f || !(f->flags & NVRM_FLIP_FLAG_FRAME_TRACE) || !f->writerToken) return;
+    if (nvSurfWriterCurrent(sid) != f->writerToken) f->writerToken = 0;
+}
+static void nvAccelFrameTraceCheckAfter(struct NVRMFlipRequest *f, unsigned head)
+{
+    if (!f || !(f->flags & NVRM_FLIP_FLAG_FRAME_TRACE) || !f->traceFlip) return;
+    const unsigned oldWriter = f->writerToken;
+    const bool valid = oldWriter && f->surfaceID && nvSurfWriterCurrent(f->surfaceID) == oldWriter;
+    if (!valid) f->writerToken = 0;
+    if (nvAccelFrameTraceLogAllowed()) {
+        const unsigned long long checkTick = mach_absolute_time();
+        ALOG("NMFRAME event=writer_check t=%llu sid=%u writer=%u head=%u flip=%llu valid=%u%s",
+             checkTick, f->surfaceID, valid ? oldWriter : 0u, head, f->traceFlip,
+             valid ? 1u : 0u, valid ? "" : oldWriter ? " reason=changed_during_flip" : " reason=unavailable_or_ambiguous");
+    }
+}
 static bool nvAccelIopAsyncBusy(const void *pipe)
 {
     for (unsigned h = 0; h < kNvMaxFB; h++)
@@ -2461,10 +2764,14 @@ static void nvAccelIopAsyncRun(void *p0, void *)
     const unsigned head = (unsigned)(e - gIopAs);
     IOSurface *s = e->s; e->s = nullptr;
   again:
-    nvSurfWaitReady(s->getSurfaceID());   // WindowServer did not wait for this composite; the flip does, off its thread
+    const unsigned int sid = s->getSurfaceID();
+    nvAccelFrameTraceValidateWriter(&e->f, sid);  // enqueue snapshot must still name this surface's current writer
+    nvSurfWaitReady(sid);   // WindowServer did not wait for this composite; the flip does, off its thread
+    nvAccelFrameTraceValidateWriter(&e->f, sid);  // a newer writer may have arrived while the worker waited
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
     IOReturn rr = sym ? e->fb->callPlatformFunction(sym, false, &e->f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
     if (sym) sym->release();
+    nvAccelFrameTraceCheckAfter(&e->f, head);
     const int outcome = nvAccelFlipOutcome(rr);
     if (outcome == kNvFlipShown) {
         gIopAsyncRefuseRun = 0;
@@ -2586,11 +2893,20 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     if (!W || !H || P < 4 * W || H * P > bytes) return nvAccelIopFlipNo(6);
     struct NVRMFlipRequest f; nvSVZero(&f, sizeof f);
     f.version = NVRM_FLIP_ABI_VERSION; f.kapiMemory = kmem; f.allocationCookie = vm->fAllocationCookie; f.width = (unsigned)W; f.height = (unsigned)H; f.pitch = (unsigned)P;
+    f.traceFlip = nvAccelFrameTraceFlip();
+    if (f.traceFlip) {
+        f.flags |= NVRM_FLIP_FLAG_FRAME_TRACE;
+        f.surfaceID = s->getSurfaceID();
+        f.writerToken = nvSurfWriterCurrent(f.surfaceID);  // snapshot at transaction enqueue, before an async worker
+    }
     if (gIopAsync && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f);
+    nvAccelFrameTraceValidateWriter(&f, s->getSurfaceID());
     nvSurfWaitReady(s->getSurfaceID());
+    nvAccelFrameTraceValidateWriter(&f, s->getSurfaceID());
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
     IOReturn rr = sym ? fb->callPlatformFunction(sym, false, &f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
     if (sym) sym->release();
+    nvAccelFrameTraceCheckAfter(&f, head);
     if (nvAccelFlipOutcome(rr) == kNvFlipKept) { OSAddAtomic64(1, &gCntIopLate); return true; }   // the frame on the panel stays
     if (rr != kIOReturnSuccess) {
         if (gIopFlipLogs < 8) { gIopFlipLogs++; ALOG("iop: flip REFUSED (0x%x, flipResult %d) head %u %llux%llu pitch %llu -- copying",
@@ -3004,7 +3320,7 @@ static unsigned nvFlipWhy = 0;
 
 #define NVSCANOUT_COPY_MAX 120
 static unsigned nvScanoutCopies = 0;
-static bool nvAccelCopyToScanout(IOAccelResource2 *res)
+static bool nvAccelCopyToScanout(IOAccelResource2 *res, unsigned long long traceFlip)
 {
     if (nvScanoutCopies >= NVSCANOUT_COPY_MAX) return false;
     if (!res) return false;
@@ -3041,6 +3357,15 @@ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
         volatile unsigned int *dp = d + (unsigned long)y * dpr;
         for (unsigned x = 0; x < words; x++) dp[x] = sp[x];
     }
+    if (traceFlip) {
+        __asm__ volatile("sfence" ::: "memory");
+        const unsigned head = gNvHeadsPiped ? (unsigned)__builtin_ctz(gNvHeadsPiped) : 0xffffffffu;
+        if (nvAccelFrameTraceLogAllowed()) {
+            const unsigned long long copyTick = mach_absolute_time();
+            ALOG("NMFRAME event=copy t=%llu sid=0 writer=0 head=%u flip=%llu identity=unknown",
+                 copyTick, head, traceFlip);
+        }
+    }
     nvScanoutCopies++;
     if (nvScanoutCopies <= 3 || nvScanoutCopies == NVSCANOUT_COPY_MAX)
         ALOG("*** COPIED THE COMPOSITED FRAME ONTO THE PANEL *** #%u: %ux%u, %u rows x %u bytes, "
@@ -3051,7 +3376,7 @@ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
     return true;
 }
 
-static bool nvAccelFlipTo(IOAccelResource2 *res)
+static bool nvAccelFlipTo(IOAccelResource2 *res, unsigned long long traceFlip)
 {
     if (!res) { NVFLIPWHY("nvAccelFlipTo: no resource"); return false; }
     NVAccel *a = NVAccel::gAccel;
@@ -3077,6 +3402,10 @@ static bool nvAccelFlipTo(IOAccelResource2 *res)
     f.version = NVRM_FLIP_ABI_VERSION;
     f.kapiMemory = vm->fRmHandle; f.allocationCookie = vm->fAllocationCookie;
     f.width = w; f.height = h; f.pitch = pitch;
+    if (traceFlip) {
+        f.flags |= NVRM_FLIP_FLAG_FRAME_TRACE;
+        f.traceFlip = traceFlip;
+    }
 
     const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_FLIP_FN);
     if (!sym) { NVFLIPWHY("nvAccelFlipTo: OSSymbol allocation failed"); return false; }

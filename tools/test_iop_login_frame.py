@@ -39,7 +39,9 @@ enum { kIOReturnSuccess, kIOReturnBadArgument, kIOReturnUnsupported,
        kIOReturnNotAttached, kIOReturnOverrun, kIOReturnNoMemory,
        kIOReturnVMError, kIOReturnNotReady, kIOReturnBusy };
 constexpr unsigned kNvMaxFB = 5, kIOMapReadOnly = 1;
-#define ALOG(...) ((void)0)
+static std::string copyLog;
+#define ALOG(format, ...) do { if (strstr(format, "NMFRAME event=copy")) { \
+    char row[256]; snprintf(row, sizeof row, format, __VA_ARGS__); copyLog = row; } } while (0)
 #define NVIOPLOG(...) ((void)0)
 #define NVIOP_FAIL(rc, ...) do { ++gCntIopFail; return (rc); } while (0)
 static SInt64 gCntIopFail, gCntIopEmpty, gCntIopSrcRes, gCntIopSrcSurf,
@@ -50,11 +52,14 @@ static void OSIncrementAtomic(SInt32 *p) { ++*p; }
 static uint64_t mach_absolute_time() { return 1000; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = t; }
 
+struct OSClassName { const char *getClassName() const { return "OSObject"; } };
+static OSClassName gOSObjectClassName;
 struct OSObject {
     unsigned refs = 1;
     virtual ~OSObject() = default;
     void retain() { ++refs; }
     void release() { assert(refs > 1); --refs; }
+    OSClassName *getMetaClass() const { return &gOSObjectClassName; }
 };
 #define OSDynamicCast(T, p) dynamic_cast<T *>(p)
 struct OSSymbol {
@@ -90,7 +95,7 @@ struct IOSurface {
     unsigned long long getBytesPerRow() const { return pitch; }
     IOMemoryDescriptor *getMemoryDescriptor() const { return md; }
 };
-struct NVVidMemory { void *fKva = nullptr; unsigned long long fBytes = 0; };
+struct NVVidMemory { void *fKva = nullptr; unsigned long long fBytes = 0; bool fScanout = false; };
 struct NVResource : OSObject { unsigned char fields[0x100] = {}; NVVidMemory *memory = nullptr; };
 static NVVidMemory *nvres_vidmem(NVResource *r) { return r->memory; }
 struct IOAccelDisplayPipeTransaction2 {
@@ -104,7 +109,7 @@ struct IOService : OSObject {
     unsigned completed = NMINTELFB_CANCEL;
     IOReturn endResult = kIOReturnSuccess;
     NMIntelFBFrame frame = {};
-    bool metaCast(const char *name) { return (intel && !strcmp(name, "NMIntelFB")) || (gop && !strcmp(name, NVRM_GOP_PANEL)); }
+    bool metaCast(const char *name) { return (!intel && !gop && !strcmp(name, "NVRMNVDAFramebuffer")) || (intel && !strcmp(name, "NMIntelFB")) || (gop && !strcmp(name, NVRM_GOP_PANEL)); }
     virtual IOReturn copyFrame(const NvrmGopCopy *) { assert(false); return kIOReturnUnsupported; }
     IOReturn callPlatformFunction(const OSSymbol *s, bool, void *p, void *, void *, void *) {
         if (!strcmp(s->name, NVRM_GOP_COPY)) {
@@ -159,6 +164,15 @@ struct NVAccel {
 NVAccel *NVAccel::gAccel;
 static bool ready = true, current = true, allowFlip = false, directDone = false;
 static int waits, copyChecks, homes, memcpyCalls;
+static bool traceOn, changeWriter;
+static unsigned writerReads, cookies;
+static bool nvAccelFrameTraceEnabled() { return traceOn; }
+static unsigned long long nvAccelFrameTraceFlip() { ++cookies; return 12; }
+static bool nvAccelFrameTraceLogAllowed() { return traceOn; }
+static unsigned nvSurfWriterCurrent(unsigned sid) {
+    assert(sid == 77);
+    return ++writerReads == 2 && changeWriter ? 18 : 17;
+}
 static bool nvSurfWaitReady(unsigned id) { assert(id == 77); ++waits; return ready; }
 static bool nvAccelSurfCopyReady(IOSurface *, unsigned head, bool strict) {
     assert(strict == (head == kNvrmGopSlot));
@@ -256,7 +270,15 @@ int main(int argc, char **argv) {
     memcpy(fields + 0xb8, &s.pitch, sizeof s.pitch);
     IOAccelDisplayPipeTransaction2 txn{test == "resource" ? nullptr : &s,
                                      test == "resource" ? &resource : nullptr};
+    traceOn = test == "trace-copy" || test == "trace-copy-rewritten" || test == "bgra-flip";
+    changeWriter = test == "trace-copy-rewritten";
     const IOReturn result = pipe.performTransaction(&txn);
+    if (traceOn && test != "bgra-flip") {
+        CHECK(cookies == 1 && writerReads == 2);
+        CHECK(copyLog.find(changeWriter ? "sid=77 writer=0 head=0" : "sid=77 writer=17 head=0") != std::string::npos);
+    } else {
+        CHECK(cookies == 0 && copyLog.empty());
+    }
     CHECK(result == expected);
     CHECK(src == original);
     CHECK(dst.front() == guard && dst.back() == guard);
@@ -288,7 +310,7 @@ int main(int argc, char **argv) {
 '''
 
 CASES = (
-    "l10r", "l10r-exact", "source-wide", "l10r-flip-refused",
+    "trace-copy", "trace-copy-rewritten", "l10r", "l10r-exact", "source-wide", "l10r-flip-refused",
     "bgra", "bgra-flip", "resource", "intel-bgra", "intel-bgra-direct",
     "intel", "intel-memcpy", "intel-direct", "intel-legacy", "intel-finish-refused",
     "unknown-format", "short-source", "unaligned-source", "zero-width", "oversized-width",

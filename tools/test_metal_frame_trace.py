@@ -19,14 +19,17 @@ COMPOSITOR = [
     "write t=8 pid=12 session=31 cb=6 part=0 draw=4 sid=42 seed=8 plane=0 pub=0 writer=11",
 ]
 CHECK = "writer_check t=11 sid=42 writer=11 head=0 flip=2 valid=1"
+BUFFERED_COPY = "copy t=8 head=0 sid=42 writer=11 flip=2 route=buffered"
+COPY_CHECK = "copy_check t=9 sid=42 writer=11 head=0 flip=2 valid=1 copy_end=8"
 HEAD = [
     "swap t=9 head=0 flip=2 sid=42 writer=11",
     "latch t=10 head=0 flip=2 sid=42 writer=11",
 ]
 
 
-def report(events, check=CHECK):
+def report(events, check=CHECK, copy_check=None):
     events = events + ([check] if check else [])
+    events += [copy_check] if copy_check else []
     return list(Capture("prefix NMFRAME event=" + line for line in events).report())
 
 
@@ -92,6 +95,67 @@ class FrameTraceTests(unittest.TestCase):
         self.assertEqual(copy["paths"][0]["metal"][-1]["srcplane"], 0)
         self.assertNotIn("latch", copy)
 
+    def test_buffered_copy_without_flip_never_attributes_a_displayed_pts(self):
+        events = [BUFFERED_COPY,
+                  "copy t=9 head=0 sid=42 writer=11 route=buffered"]
+        rows = report([SOURCE] + APP + COMPOSITOR + events, check=None)
+        orphans = [row for row in rows if row.get("status") == "buffered_copy_without_observed_flip"]
+        self.assertEqual([row["flip"] for row in orphans], [2, 0])
+        for orphan in orphans:
+            self.assertNotIn("paths", orphan)
+            self.assertIn("missing_or_conflicting_copy_check", orphan["gaps"])
+
+    def test_buffered_copy_links_to_its_actual_flip_in_either_check_order(self):
+        earlier = [SOURCE] + APP + COMPOSITOR + [BUFFERED_COPY, COPY_CHECK,
+            "swap t=10 head=0 flip=2 sid=42 writer=11",
+            "latch t=11 head=0 flip=2 sid=42 writer=11"]
+        later = [SOURCE] + APP + COMPOSITOR + [
+            "copy t=9 head=0 sid=42 writer=11 flip=2 route=buffered",
+            "swap t=10 head=0 flip=2 sid=42 writer=11",
+            "latch t=11 head=0 flip=2 sid=42 writer=11",
+            "copy_check t=12 sid=42 writer=11 head=0 flip=2 valid=1 copy_end=9"]
+        for events in (earlier, later):
+            with self.subTest(events=events):
+                row, = report(events, check=None)
+                self.assertEqual(row["status"], "linked")
+                self.assertEqual(row["paths"][0]["source"]["pts"], 1001)
+                self.assertLessEqual(row["buffered_copy"][0]["t"], row["swap"][0]["t"])
+                self.assertGreaterEqual(row["copy_check"][0]["t"], row["buffered_copy"][0]["t"])
+
+    def test_replaced_queued_copy_does_not_follow_the_new_slot_contents(self):
+        events = [SOURCE] + APP + COMPOSITOR + [
+            "copy t=8 head=0 sid=42 writer=11 flip=2 route=buffered",
+            "copy_check t=9 sid=42 writer=11 head=0 flip=2 valid=1 copy_end=8",
+            "copy t=12 head=0 sid=42 writer=11 flip=3 route=buffered",
+            "copy_check t=13 sid=42 writer=11 head=0 flip=3 valid=1 copy_end=12",
+            "swap t=14 head=0 flip=3 sid=42 writer=11",
+            "latch t=15 head=0 flip=3 sid=42 writer=11"]
+        rows = report(events, check=None)
+        linked = [row for row in rows if row.get("status") == "linked"]
+        orphaned = [row for row in rows if row.get("status") == "buffered_copy_without_observed_flip"]
+        self.assertEqual([row["flip"] for row in linked], [3])
+        self.assertEqual([row["buffered_copy"][0]["flip"] for row in orphaned], [2])
+        self.assertNotIn("paths", orphaned[0])
+
+    def test_buffered_copy_requires_matching_head_surface_and_copy_end(self):
+        prefix = [SOURCE] + APP + COMPOSITOR
+        tail = [
+            "swap t=10 head=0 flip=2 sid=42 writer=11",
+            "latch t=11 head=0 flip=2 sid=42 writer=11"]
+        invalid = [
+            (BUFFERED_COPY.replace("sid=42", "sid=99"), COPY_CHECK.replace("sid=42", "sid=99")),
+            (BUFFERED_COPY.replace("writer=11", "writer=0"), COPY_CHECK.replace("writer=11", "writer=0")),
+            (BUFFERED_COPY, COPY_CHECK.replace("valid=1", "valid=0")),
+            (BUFFERED_COPY, COPY_CHECK.replace("copy_end=8", "copy_end=7")),
+            (BUFFERED_COPY, COPY_CHECK.replace("t=9", "t=7")),
+            (BUFFERED_COPY.replace("head=0", "head=1"), COPY_CHECK.replace("head=0", "head=1")),
+        ]
+        for copied, checked in invalid:
+            with self.subTest(copied=copied, checked=checked):
+                rows = report(prefix + [copied] + tail, check=None, copy_check=checked)
+                row = next(row for row in rows if row.get("head") == 0 and row.get("flip") == 2)
+                self.assertEqual(row["status"], "incomplete")
+
     def test_writer_must_be_confirmed_through_each_latch(self):
         events = [SOURCE] + APP + COMPOSITOR + HEAD
         for check in (None, CHECK.replace("valid=1", "valid=0"), CHECK.replace("t=11", "t=9"),
@@ -129,6 +193,7 @@ class FrameTraceTests(unittest.TestCase):
                         self.assertFalse(set(FIELDS[k].split()) - provided, (name, k, tail))
                         covered.add(k)
         self.assertEqual(covered, set(FIELDS))
+        self.assertIn("route=buffered", (root / "kexts/NVRMFB/fb/nvrm-fb.cpp").read_text())
 
     def test_truncated_recognized_event_fails(self):
         with self.assertRaisesRegex(ValueError, "line 1"):

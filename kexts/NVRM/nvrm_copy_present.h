@@ -12,6 +12,7 @@
 #define NVRM_COPY_PRESENT_FN "nvPresentCopiedFrame"
 #define NVRM_COPY_PRESENT_VRAM_FN "nvPresentCopiedVramFrame"
 #define NVRM_COPY_PRESENT_ABI_VERSION 1u
+#define NVRM_COPY_FRAME_TRACE_VERSION 1u
 
 // Kernel-only, synchronous. The caller owns the mapping until the call returns.
 struct NVRMCopyPresentRequest {
@@ -24,4 +25,17 @@ struct NVRMCopyVramPresentRequest {
     unsigned version, width, height, pitch;
     void *sourceMemory;
     unsigned long long allocationCookie;
+};
+
+// Optional param2 to the kernel-only copy-present platform functions. Keeping this
+// separate from both request prefixes preserves the version-1 request ABI.
+// copyTick and copied are outputs written before the synchronous call returns.
+struct NVRMCopyFrameTrace {
+    unsigned version;
+    unsigned surfaceID;
+    unsigned writerToken;
+    unsigned copied;
+    unsigned head;
+    unsigned long long flip;
+    unsigned long long copyTick;
 };

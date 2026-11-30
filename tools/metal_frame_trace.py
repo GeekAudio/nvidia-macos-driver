@@ -17,6 +17,7 @@ FIELDS = {
     "gpu_done": "t pid session cb part ok",
     "mark": "t pid session cb sid writer",
     "writer_check": "t sid writer head flip valid",
+    "copy_check": "t sid writer head flip valid copy_end",
     "copy": "t head sid writer",
     "swap": "t head flip sid writer",
     "latch": "t head flip sid writer",
@@ -43,6 +44,7 @@ def records(lines):
             event["drawkind"] = pairs.get("drawkind", "unknown")
         if kind == "copy":
             event["head_space"] = pairs.get("head_space", "pipe")
+            event["route"] = pairs.get("route", "")
             if "flip" in pairs:
                 event["flip"] = int(pairs["flip"], 0)
         if kind == "edge":
@@ -59,7 +61,9 @@ class Capture:
         self.completed = defaultdict(list)
         self.marks = defaultdict(list)
         self.checks = defaultdict(list)
+        self.copy_checks = defaultdict(list)
         self.copies = []
+        self.buffered_copies = defaultdict(list)
         self.flips = defaultdict(lambda: {"swap": [], "latch": []})
         seen = set()
         for kind, e in records(lines):
@@ -83,8 +87,13 @@ class Capture:
                 self.marks[e["sid"], e["writer"]].append(e)
             elif kind == "writer_check":
                 self.checks[e["flip"]].append(e)
+            elif kind == "copy_check":
+                self.copy_checks[e["head"], e["flip"]].append(e)
             elif kind == "copy":
-                self.copies.append(e)
+                if e["route"] == "buffered":
+                    self.buffered_copies[e["head"], e.get("flip", 0)].append(e)
+                else:
+                    self.copies.append(e)
             else:
                 self.flips[e["head"], e["flip"]][kind].append(e)
 
@@ -179,8 +188,27 @@ class Capture:
         linked = set()
         for (head, flip), pair in sorted(self.flips.items()):
             swaps, latches = pair["swap"], pair["latch"]
+            copies = self.buffered_copies.get((head, flip), [])
+            copy_checks = self.copy_checks.get((head, flip), [])
             row = {"head": head, "flip": flip, **pair, "paths": []}
             gaps = set()
+            copy_valid = False
+            if copies:
+                row["buffered_copy"] = copies
+                row["copy_check"] = copy_checks
+                if len(copies) != 1:
+                    gaps.add("missing_or_conflicting_buffered_copy")
+                elif len(copy_checks) != 1:
+                    gaps.add("missing_or_conflicting_copy_check")
+                else:
+                    copied, check = copies[0], copy_checks[0]
+                    if (check["valid"] != 1 or not copied["writer"]
+                            or (check["sid"], check["writer"], check["head"], check["flip"])
+                            != (copied["sid"], copied["writer"], head, flip)
+                            or check["copy_end"] != copied["t"] or check["t"] < copied["t"]):
+                        gaps.add("invalid_copy_writer_check")
+                    else:
+                        copy_valid = True
             if len(swaps) != 1 or len(latches) != 1:
                 gaps.add("missing_or_conflicting_flip_evidence")
             else:
@@ -189,16 +217,24 @@ class Capture:
                         or swap["t"] > latch["t"]):
                     gaps.add("invalid_flip_order_or_changed_writer")
                 else:
-                    # The caller validates its writer after the FB call returns.
-                    # A single return may cover several latched physical heads.
-                    checks = self.checks.get(flip, [])
-                    row["writer_check"] = checks
-                    if (len(checks) != 1 or checks[0]["valid"] != 1 or not latch["writer"]
-                            or (checks[0]["sid"], checks[0]["writer"]) != (latch["sid"], latch["writer"])
-                            or checks[0]["t"] < latch["t"]):
-                        gaps.add("missing_early_or_invalid_writer_check")
+                    if copies:
+                        copied = copies[0] if len(copies) == 1 else None
+                        if (not copied or not copy_valid or
+                                (copied["sid"], copied["writer"], copied["head"], copied.get("flip"))
+                                != (swap["sid"], swap["writer"], head, flip) or copied["t"] > swap["t"]):
+                            gaps.add("invalid_buffered_copy_flip_order_or_identity")
+                        else:
+                            row["paths"], gaps = self.trace_writer(latch)
                     else:
-                        row["paths"], gaps = self.trace_writer(latch)
+                        # Direct flips validate their source writer after the latch observation.
+                        checks = self.checks.get(flip, [])
+                        row["writer_check"] = checks
+                        if (len(checks) != 1 or checks[0]["valid"] != 1 or not latch["writer"]
+                                or (checks[0]["sid"], checks[0]["writer"]) != (latch["sid"], latch["writer"])
+                                or checks[0]["t"] < latch["t"]):
+                            gaps.add("missing_early_or_invalid_writer_check")
+                        else:
+                            row["paths"], gaps = self.trace_writer(latch)
             sources = {tuple(p["source"].items()) for p in row["paths"]}
             linked.update(sources)
             row["gaps"] = sorted(gaps)
@@ -212,6 +248,20 @@ class Capture:
         for copy in self.copies:
             paths, gaps = self.trace_writer(copy)
             yield {"copy": copy, "status": "copy_without_flip", "paths": paths, "gaps": sorted(gaps)}
+        for key, copies in self.buffered_copies.items():
+            if key not in self.flips:
+                head, flip = key
+                checks = self.copy_checks.get(key, [])
+                gaps = {"missing_or_conflicting_flip_evidence"}
+                if len(copies) != 1:
+                    gaps.add("missing_or_conflicting_buffered_copy")
+                if len(checks) != 1:
+                    gaps.add("missing_or_conflicting_copy_check")
+                # A buffered copy is only a private back-buffer snapshot. Without the matching
+                # physical-head swap/latch it proves neither an actual scanout nor a displayed PTS.
+                yield {"head": head, "flip": flip, "buffered_copy": copies,
+                       "copy_check": checks, "status": "buffered_copy_without_observed_flip",
+                       "gaps": sorted(gaps)}
         reads = self.direct_reads()
         for version, versions in self.sources.items():
             for src in versions:

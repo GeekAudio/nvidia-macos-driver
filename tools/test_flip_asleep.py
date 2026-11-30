@@ -55,7 +55,7 @@ sync_flip = definition(
     "static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe)\n{",
 )
 legacy_flip_to = definition(
-    acc, "static bool nvAccelFlipTo(IOAccelResource2 *res)\n{"
+    acc, "static bool nvAccelFlipTo(IOAccelResource2 *res, unsigned long long traceFlip)\n{"
 )
 
 fixture = r'''
@@ -77,6 +77,26 @@ enum {
 };
 #define NV_KMS_FLIP_RESULT_IN_PROGRESS 17 // host sentinel used to exercise busy classification
 #define FBLOG(...) do { } while (0)
+#define ALOG(...) do { } while (0)
+
+struct NVRMFrameTraceInfo {
+    UInt64 flip;
+    unsigned sid;
+    unsigned writer;
+    void *surface;
+};
+static NVRMFrameTraceInfo nvrmFrameTraceRequest(NVRMFlipRequest *request, bool allowed) {
+    NVRMFrameTraceInfo info = {};
+    if (allowed && request && (request->flags & NVRM_FLIP_FLAG_FRAME_TRACE)) {
+        info.sid = request->surfaceID;
+        info.writer = request->writerToken;
+        info.flip = request->traceFlip;
+    }
+    return info;
+}
+static unsigned nvSurfWriterCurrent(unsigned) { return 0; }
+static bool nvAccelFrameTraceLogAllowed() { return false; }
+static UInt64 mach_absolute_time() { return 1; }
 
 struct NvKmsKapiMemory {};
 struct FakeSymbol {
@@ -132,7 +152,7 @@ public:
         return kIOReturnUnsupported;
     }
     bool flipToMemory(NvKmsKapiMemory *mem, unsigned, unsigned, unsigned,
-                      int *rcOut, bool pure, UInt64) {
+                      int *rcOut, bool pure, UInt64, unsigned, unsigned, UInt64) {
         assert(gGateHeld);  // the shared display gate must span submission
         ++flipCalls;
         lastMemory = mem;

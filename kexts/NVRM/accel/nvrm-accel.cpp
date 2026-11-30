@@ -1553,13 +1553,15 @@ bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
 
 static void nvAccelSurfScanoutSync(IOSurface *s);
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head, bool strict);
-static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s);
+static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s,
+                                       NVRMCopyFrameTrace *trace);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
 static bool nvSurfWaitReady(unsigned int id);
 static IOReturn nvAccelIopHome(IOService *fb, unsigned head);
 static unsigned int nvSurfWriterCurrent(unsigned int id);
 static bool nvAccelFrameTraceEnabled();
 static bool nvAccelFrameTraceLogAllowed();
+static void nvAccelFrameTraceCheckCopy(const NVRMCopyFrameTrace *trace);
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 {
     if (!gNvIop) return (IOReturn)0xe00002c7;
@@ -1583,6 +1585,13 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     const bool traceCopy = nvAccelFrameTraceEnabled() && fb->metaCast("NVRMNVDAFramebuffer");
     const unsigned copySid = traceCopy && s ? s->getSurfaceID() : 0;
     unsigned copyWriter = copySid ? nvSurfWriterCurrent(copySid) : 0;
+    NVRMCopyFrameTrace copyTrace = {};
+    if (traceCopy && buffered && copySid) {
+        copyTrace.version = NVRM_COPY_FRAME_TRACE_VERSION;
+        copyTrace.surfaceID = copySid;
+        copyTrace.writerToken = copyWriter;
+        copyTrace.flip = nvAccelFrameTraceFlip();
+    }
     const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false, from10 = false;
     NVResource *res = OSDynamicCast(NVResource, ro);
     NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
@@ -1617,8 +1626,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         const bool gpuReady = nvSurfWaitReady(s->getSurfaceID());
         if (!gpuReady) copyWriter = 0;
         if ((intelFrame.active() || gopPanel || buffered) && !gpuReady) return kIOReturnSuccess;
+        if (copyTrace.version == NVRM_COPY_FRAME_TRACE_VERSION) copyTrace.writerToken = copyWriter;
         if (buffered && fb->getProperty(NVRM_COPY_PRESENT_VRAM_PROPERTY) == kOSBooleanTrue) {
-            const IOReturn result = nvAccelPresentVramCopy(a, fb, s);
+            const IOReturn result = nvAccelPresentVramCopy(a, fb, s, &copyTrace);
+            nvAccelFrameTraceCheckCopy(&copyTrace);
             if (result != kIOReturnUnsupported) {
                 if (result == kIOReturnSuccess) {
                     OSAddAtomic64(1, &gCntIopSrcSurf);
@@ -1680,8 +1691,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
             from10 ? NV_IOP_FMT_L10R : NV_IOP_FMT_BGRA, w, h, pitch, src};
         const OSSymbol *present = OSSymbol::withCStringNoCopy(NVRM_COPY_PRESENT_FN);
         if (!present) return kIOReturnSuccess;
-        const IOReturn result = fb->callPlatformFunction(present, false, &request, nullptr, nullptr, nullptr);
+        if (copyTrace.flip) copyTrace.writerToken = copyWriter;
+        const IOReturn result = fb->callPlatformFunction(present, false, &request, &copyTrace, nullptr, nullptr);
         present->release();
+        nvAccelFrameTraceCheckCopy(&copyTrace);
         if (result == kIOReturnSuccess) {
             if (from10) OSAddAtomic64(1, &gCntIopL10r);
             OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
@@ -2103,6 +2116,18 @@ static bool nvAccelFrameTraceLogAllowed()
 {
     if (!__atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE)) return false;
     return OSAddAtomic(1, (volatile SInt32 *)&gNmFrameTraceLines) < 8192;
+}
+static void nvAccelFrameTraceCheckCopy(const NVRMCopyFrameTrace *trace)
+{
+    if (!trace || trace->version != NVRM_COPY_FRAME_TRACE_VERSION || !trace->copied ||
+        !trace->flip || !trace->copyTick || !trace->surfaceID) return;
+    const unsigned writer = trace->writerToken;
+    const bool valid = writer && nvSurfWriterCurrent(trace->surfaceID) == writer;
+    if (nvAccelFrameTraceLogAllowed()) {
+        const unsigned long long checkTick = mach_absolute_time();
+        ALOG("NMFRAME event=copy_check t=%llu sid=%u writer=%u head=%u flip=%llu valid=%u copy_end=%llu",
+             checkTick, trace->surfaceID, writer, trace->head, trace->flip, valid ? 1u : 0u, trace->copyTick);
+    }
 }
 static void nvSurfMark(unsigned int id, bool pending)
 {
@@ -3126,7 +3151,8 @@ static void nvAccelSurfScanoutSync(IOSurface *s)
 // page-off fails. Legacy scanout holds at most four frames per head. Buffered
 // presentation can keep the prior complete frame until the new copy is ready.
 static unsigned gIopCopyHeld[kNvMaxFB];
-static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s)
+static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s,
+                                       NVRMCopyFrameTrace *trace)
 {
     const auto width = s->getWidth(), height = s->getHeight(), pitch = s->getBytesPerRow();
     const unsigned id = s->getSurfaceID();
@@ -3153,7 +3179,7 @@ static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s)
     // family lock before entering the framebuffer's allocation and display gate.
     const OSSymbol *present = OSSymbol::withCStringNoCopy(NVRM_COPY_PRESENT_VRAM_FN);
     if (!present) return kIOReturnUnsupported;
-    const IOReturn result = fb->callPlatformFunction(present, false, &request, nullptr, nullptr, nullptr);
+    const IOReturn result = fb->callPlatformFunction(present, false, &request, trace, nullptr, nullptr);
     present->release();
     return result;
 }

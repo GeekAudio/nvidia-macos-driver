@@ -554,10 +554,11 @@ static void nvrmFrameTraceEmit(const char *event, UInt64 t, UInt32 sid, UInt32 w
 {
     if (!flip) return;
     const char *identity = sid && writer ? "writer" : "unknown";
-    IOLog("NMFRAME event=%s t=%llu sid=%u writer=%u head=%u flip=%llu identity=%s\n", event,
-          (unsigned long long)t, (unsigned)sid, (unsigned)writer, head, (unsigned long long)flip, identity);
-    kprintf("NMFRAME event=%s t=%llu sid=%u writer=%u head=%u flip=%llu identity=%s\n", event,
-            (unsigned long long)t, (unsigned)sid, (unsigned)writer, head, (unsigned long long)flip, identity);
+    const char *route = strcmp(event, "copy") == 0 ? " route=buffered" : "";
+    IOLog("NMFRAME event=%s t=%llu sid=%u writer=%u head=%u flip=%llu identity=%s%s\n", event,
+          (unsigned long long)t, (unsigned)sid, (unsigned)writer, head, (unsigned long long)flip, identity, route);
+    kprintf("NMFRAME event=%s t=%llu sid=%u writer=%u head=%u flip=%llu identity=%s%s\n", event,
+            (unsigned long long)t, (unsigned)sid, (unsigned)writer, head, (unsigned long long)flip, identity, route);
 }
 static bool nvrmFrameTracePrepare(NVRMFrameTraceSlot *slots, unsigned head, UInt32 sid, UInt32 writer, UInt64 flip)
 {
@@ -788,6 +789,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
         NvU32 width, height, pitch;
         NvU64 barBytes;
         struct NvKmsKapiMemory *quarantinedSource;
+        NVRMCopyFrameTrace trace;
     };
     CopyScanout fCopyScanout[3] = {};
     struct NvKmsKapiSurface *fCopyRetiring = nullptr;
@@ -803,10 +805,11 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool copyPresentReady();
     IOReturn copyVramToScanout(CopyScanout &back, struct NvKmsKapiMemory *source, UInt64 length);
     void copyPixelsToScanout(CopyScanout &back, const NVRMCopyPresentRequest &request);
-    IOReturn submitCopiedScanout(CopyScanout &back);
+    IOReturn submitCopiedScanout(CopyScanout &back, const NVRMCopyFrameTrace *trace = nullptr);
     static void copyPresentFire(thread_call_param_t, thread_call_param_t);
     IOReturn presentCopiedFrame(const NVRMCopyPresentRequest &request,
-                               struct NvKmsKapiMemory *source = nullptr, UInt64 cookie = 0);
+                               struct NvKmsKapiMemory *source = nullptr, UInt64 cookie = 0,
+                               NVRMCopyFrameTrace *trace = nullptr);
     NVRMHeadGateState fPrimaryGate;
     NVRMHeadGateState &primaryGate();
     static void surroundCheck();
@@ -5254,7 +5257,8 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
     if (functionName && functionName->isEqualTo(NVRM_COPY_PRESENT_FN)) {
         const auto *request = static_cast<const NVRMCopyPresentRequest *>(param1);
         if (!request || request->version != NVRM_COPY_PRESENT_ABI_VERSION) return kIOReturnBadArgument;
-        return presentCopiedFrame(*request);
+        return presentCopiedFrame(*request, nullptr, 0,
+                                  static_cast<NVRMCopyFrameTrace *>(param2));
     }
     if (functionName && functionName->isEqualTo(NVRM_COPY_PRESENT_VRAM_FN)) {
         const auto *vram = static_cast<const NVRMCopyVramPresentRequest *>(param1);
@@ -5263,7 +5267,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         const NVRMCopyPresentRequest request = {vram->version, NV_IOP_FMT_BGRA, vram->width,
                                                vram->height, vram->pitch, nullptr};
         return presentCopiedFrame(request, static_cast<struct NvKmsKapiMemory *>(vram->sourceMemory),
-                                  vram->allocationCookie);
+                                  vram->allocationCookie, static_cast<NVRMCopyFrameTrace *>(param2));
     }
     if (functionName && functionName->isEqualTo("NVRMGpuPower")) {   // from NVRM: 0 standby, 1 resumed, 2 lost
         const uintptr_t st = (uintptr_t)param1;
@@ -5405,7 +5409,8 @@ bool NVRMNVDAFramebuffer::copyFlipPending()
     return false;
 }
 
-IOReturn NVRMNVDAFramebuffer::submitCopiedScanout(CopyScanout &back)
+IOReturn NVRMNVDAFramebuffer::submitCopiedScanout(CopyScanout &back,
+                                                 const NVRMCopyFrameTrace *copyTrace)
 {
     auto *cfg = static_cast<struct NvKmsKapiRequestedModeSetConfig *>(IOMalloc(sizeof(NvKmsKapiRequestedModeSetConfig)));
     auto *rep = static_cast<struct NvKmsKapiModeSetReplyConfig *>(IOMalloc(sizeof(NvKmsKapiModeSetReplyConfig)));
@@ -5433,7 +5438,16 @@ IOReturn NVRMNVDAFramebuffer::submitCopiedScanout(CopyScanout &back)
     layer.config.minPresentInterval = 1;
     layer.config.tearing = NV_FALSE;
     layer.flags.surfaceChanged = NV_TRUE;
-    const bool accepted = submitConfig(cfg, rep, NV_TRUE, false, false, true, -1, true);
+    NVRMFrameTraceInfo frameTrace = {};
+    const NVRMFrameTraceInfo *frameTracePtr = nullptr;
+    if (copyTrace && copyTrace->version == NVRM_COPY_FRAME_TRACE_VERSION && copyTrace->copied && copyTrace->flip) {
+        frameTrace.flip = copyTrace->flip;
+        frameTrace.sid = copyTrace->surfaceID;
+        frameTrace.writer = copyTrace->writerToken;
+        frameTrace.surface = back.surface;
+        frameTracePtr = &frameTrace;
+    }
+    const bool accepted = submitConfig(cfg, rep, NV_TRUE, false, false, true, -1, true, frameTracePtr);
     const bool busy = rep->flipResult == NV_KMS_FLIP_RESULT_IN_PROGRESS;
     IOFree(cfg, sizeof *cfg);
     IOFree(rep, sizeof *rep);
@@ -5464,6 +5478,7 @@ void NVRMNVDAFramebuffer::copyPresentFire(thread_call_param_t p0, thread_call_pa
     if (!me->copyPresentReady() ||
         back.width != me->fW || back.height != me->fH || back.pitch != me->fPitch) {
         me->fCopyQueued = nullptr;
+        back.trace = {};
         OSAddAtomic64(1, &gCopyPresentBusy);
         return;
     }
@@ -5471,6 +5486,7 @@ void NVRMNVDAFramebuffer::copyPresentFire(thread_call_param_t p0, thread_call_pa
     if (me->copyFlipPending()) {
         if (mach_absolute_time() >= me->fCopyQueuedDeadline) {
             me->fCopyQueued = nullptr;
+            back.trace = {};
             OSAddAtomic64(1, &gCopyPresentBusy);
             return;
         }
@@ -5480,7 +5496,9 @@ void NVRMNVDAFramebuffer::copyPresentFire(thread_call_param_t p0, thread_call_pa
         return;
     }
     me->fCopyQueued = nullptr;
-    if (me->submitCopiedScanout(back) == kIOReturnSuccess)
+    const IOReturn result = me->submitCopiedScanout(back, back.trace.copied ? &back.trace : nullptr);
+    back.trace = {};
+    if (result == kIOReturnSuccess)
         OSAddAtomic64(1, &gCopyPresentDeferred);
 }
 
@@ -5519,8 +5537,12 @@ IOReturn NVRMNVDAFramebuffer::copyVramToScanout(CopyScanout &back, struct NvKmsK
 }
 
 IOReturn NVRMNVDAFramebuffer::presentCopiedFrame(const NVRMCopyPresentRequest &request,
-                                                struct NvKmsKapiMemory *source, UInt64 cookie)
+                                                struct NvKmsKapiMemory *source, UInt64 cookie,
+                                                NVRMCopyFrameTrace *trace)
 {
+    NVRMCopyFrameTrace *frameTrace = trace && trace->version == NVRM_COPY_FRAME_TRACE_VERSION &&
+        trace->flip && trace->surfaceID ? trace : nullptr;
+    if (frameTrace) { frameTrace->copied = 0; frameTrace->copyTick = 0; }
     if (!fCopyPresent) return kIOReturnUnsupported;
     NVRMDisplayGate gate;
     if (!gate.valid()) return kIOReturnNotReady;
@@ -5565,25 +5587,45 @@ IOReturn NVRMNVDAFramebuffer::presentCopiedFrame(const NVRMCopyPresentRequest &r
     }
     if (source) {
         const IOReturn copied = copyVramToScanout(*back, source, length);
-        if (copied != kIOReturnSuccess || !copyPresentReady()) {
-            if (back == fCopyQueued && (back->quarantinedSource || copied == kIOReturnSuccess))
+        if (copied != kIOReturnSuccess) {
+            if (back == fCopyQueued && back->quarantinedSource) {
                 fCopyQueued = nullptr;
-            return copied == kIOReturnSuccess ? kIOReturnNotReady : copied;
+                back->trace = {};
+            }
+            return copied;
         }
     } else {
         copyPixelsToScanout(*back, request);
+    }
+    if (frameTrace) {
+        frameTrace->copyTick = mach_absolute_time();
+        frameTrace->copied = 1;
+        frameTrace->head = fHead;
+        nvrmFrameTraceEmit("copy", frameTrace->copyTick, frameTrace->surfaceID,
+                           frameTrace->writerToken, fHead, frameTrace->flip);
+        back->trace = *frameTrace;
+    } else {
+        back->trace = {};
+    }
+    if (source && !copyPresentReady()) {
+        if (back == fCopyQueued) fCopyQueued = nullptr;
+        back->trace = {};
+        return kIOReturnNotReady;
     }
     if (fCopyQueued) OSAddAtomic64(1, &gCopyPresentBusy);
     if (pending && copyFlipPending()) {
         // Only the private scanout is retained after the caller returns.
         fCopyQueued = back;
+        back->trace = frameTrace ? *frameTrace : NVRMCopyFrameTrace{};
         fCopyQueuedDeadline = mach_absolute_time() + vblPeriodAbs();
         scheduleCall(fCopyPresentCall, 0);
         OSAddAtomic64(1, &gCopyPresentQueued);
         return kIOReturnBusy;
     }
     fCopyQueued = nullptr;
-    return submitCopiedScanout(*back);
+    const IOReturn result = submitCopiedScanout(*back, frameTrace);
+    back->trace = {};
+    return result;
 }
 
 void NVRMNVDAFramebuffer::copyPixelsToScanout(CopyScanout &back, const NVRMCopyPresentRequest &request)

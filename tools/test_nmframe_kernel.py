@@ -106,6 +106,7 @@ using SInt64 = int64_t;
 using IOReturn = int;
 static constexpr IOReturn kIOReturnSuccess = 0;
 static constexpr IOReturn kIOReturnBusy = -1;
+static constexpr IOReturn kIOReturnNotReady = -2;  // distinct host sentinel for the asleep outcome
 struct IOSimpleLock { unsigned lockDepth = 0; };
 static IOSimpleLock gFakeSimpleLock;
 static IOSimpleLock *IOSimpleLockAlloc() { return &gFakeSimpleLock; }
@@ -153,6 +154,7 @@ int main() {
 
     assert(nvAccelFlipOutcome(kIOReturnSuccess) == kNvFlipShown);
     assert(nvAccelFlipOutcome(kIOReturnBusy) == kNvFlipKept);
+    assert(nvAccelFlipOutcome(kIOReturnNotReady) == kNvFlipAsleep);
     assert(nvAccelFlipOutcome(1) == kNvFlipRefused);
     std::puts("PASS writer lifetime, overlap invalidation/recovery, and busy outcome");
 }
@@ -235,7 +237,7 @@ assert [(r["event"], r["sid"], r["writer"], r["head"], r["flip"]) for r in slot_
 submit = extract_function(fb, "NvBool NVRMNVDAFramebuffer::submitConfig(")
 event_callback = extract_function(fb, "static void eventCallback(")
 waiter = extract_function(fb, "bool NVRMNVDAFramebuffer::waitFlipDone(")
-home = extract_function(accel, "static void nvAccelIopHome(IOService *fb, unsigned head)\n{")
+home = extract_function(accel, "static IOReturn nvAccelIopHome(IOService *fb, unsigned head)\n{")
 copy_present = extract_function(accel, "static bool nvAccelCopyToScanout(IOAccelResource2 *res, unsigned long long traceFlip)\n{")
 
 apply = submit.index("const NvBool accepted = fKms->applyModeSetConfig(fDev, cfg, rep, NV_TRUE);")

@@ -148,6 +148,8 @@ extern id gNVMTLMainDevice;
   CFTimeInterval _legacyKernelStart, _legacyKernelEnd;
   uint64_t _cbtSeq, _cbtCreate, _cbtCommit, _cbtWait0; unsigned _cbtND; char _cbtK[40];   // NVMTL_CB_TIME (dev)
   nvmtl_gpu_interval _gpuTiming; BOOL _gpuTimingSeen, _gpuTimingInvalid;
+  uint64_t _frameTraceCB, _frameTraceDraws;
+  NSMutableDictionary *_frameTraceWrites, *_frameTraceWriters;
   NSMutableArray *_parts, *_scheduledHandlers;
   NSUInteger _nextPart;
   NSUInteger _nextSubmit;
@@ -172,6 +174,11 @@ extern id gNVMTLMainDevice;
 - (BOOL)nvmtlSubmitAhead;
 - (void)nvmtlFinishCallbacks;
 @end
+BOOL nvmtl_frame_trace_enabled(void);
+void nvmtl_frame_trace_mark(NVMTLCommandBuffer *cb, uint32_t surfaceID, uint32_t writer);
+void nvmtl_frame_trace_publish(NVMTLCommandBuffer *cb, NSUInteger completedPart, NSArray<NVMTLTexture *> *textures);
+void nvmtl_frame_trace_gpu_fence(NVMTLCommandBuffer *cb, NSUInteger part, int result, uint64_t gpuDoneTick);
+void nvmtl_frame_trace_gpu_done(NVMTLCommandBuffer *cb, NSUInteger part, int result, BOOL published, uint64_t gpuDoneTick);
 @interface NVMTLDepthStencilState : NSObject <MTLDepthStencilState> { @public int _write; int _compare;
   int _stencil; uint32_t _sf[6], _sb[6]; } @end
 @interface NVMTLSamplerState : NSObject <MTLSamplerState> { @public nvk_sampler _s; NSDictionary *_pixelState; uint64_t _resid; } @end
@@ -216,6 +223,7 @@ int nvmtl_gpu_icb_on(void);
 #endif
 @interface NVMTLComputeCommandEncoder : NSObject <MTLComputeCommandEncoder> {
   @public NVMTLCommandBuffer *_cb; NVMTLComputePipelineState *_ps; NSMutableArray *_scratch; NSMutableDictionary *_samplers;
+  uint32_t _framePart; __strong NVMTLTexture *_frameTextures[NVMTL_NBUFAT], *_frameWriteTextures[NVMTL_NBUFAT];
   NSMutableDictionary *_tgLen;
   // The binding table, by Metal buffer index: the buffer, its offset and, for setBytes, the inline length and base.
   // Plain arrays: WAS an NSMutableDictionary of NSArrays, three allocations on every setBuffer (a large part of the
@@ -232,6 +240,9 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 #define NVMTL_NBUFAT 32   /* buffer argument indices an encoder tracks (Metal has 31) */
 @interface NVMTLRenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
   @public NVMTLCommandBuffer *_cb; NVMTLTexture *_target; float _clear[4]; BOOL _begun;
+  uint32_t _framePart; __strong NVMTLTexture *_frameVertexTextures[NVMTL_NBUFAT], *_frameFragmentTextures[NVMTL_NBUFAT];
+  __strong NVMTLTexture *_frameResolves[NVMTL_NCOL];
+  __strong NVMTLTexture *_frameDepth, *_frameDepthResolve;
   NVMTLTexture *_resolve; uint32_t _passSamples;
   int _cull; uint32_t _passFmt; int _passDepth;
   uint32_t _load; BOOL _hasVP, _hasSC; float _vp[6]; uint32_t _sc[4];

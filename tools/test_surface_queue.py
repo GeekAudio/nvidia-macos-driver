@@ -37,6 +37,16 @@ static void nvmtl_busy_write(IOSurfaceRef s,NSUInteger p,uint64_t seq,int done){
 static unsigned IOSurfaceGetID(IOSurfaceRef s){return s->id;}
 static unsigned IOSurfaceGetSeed(IOSurfaceRef s){return s->seed;}
 @class NVMTLCommandBuffer;
+static int frameTracing, tracedMarks;
+static BOOL nvmtl_frame_trace_enabled(void) { return frameTracing; }
+static uint32_t nvmtl_vk_surface_gpu_mark_trace(uint32_t sid, int pending) {
+    nvmtl_vk_surface_gpu_mark(sid, pending);
+    return 17;
+}
+static void nvmtl_frame_trace_mark(NVMTLCommandBuffer *cb, uint32_t sid, uint32_t writer) {
+    assert(cb && sid == 4 && writer == 17);
+    tracedMarks++;
+}
 @interface NVMTLTexture:NSObject{@public IOSurfaceRef _surf; BOOL _vramOn;NSUInteger _plane;struct {void *img;} _surfaceLinear;}@end
 @implementation NVMTLTexture
 - (BOOL)nvmtlSurfaceOut{return YES;}
@@ -118,7 +128,9 @@ int main(void){@autoreleasepool{
  // two command buffers in flight write the same surface: the kernel has one pending bit, so the older one finishing
  // first must not release it while the newer one still writes
  [markLog removeAllObjects];
+ frameTracing=1;
  COMMIT(w1);COMMIT(w2);
+ assert(tracedMarks==2 && markLog.count==2);
  assert([nvmtl_ws_pending_holds countForObject:@4]==2);
  nvmtl_surface_finish_writes(w1);
  assert(![markLog containsObject:@"4:0"]&&[nvmtl_ws_pending_holds countForObject:@4]==1);

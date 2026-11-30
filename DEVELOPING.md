@@ -1,7 +1,8 @@
 # Developing the driver
 
 This is the guide for working on the driver's source. To report a bug, see `CONTRIBUTING.md`. For how the parts fit
-together, read `docs/HOW-IT-WORKS.md` first.
+together, read `docs/HOW-IT-WORKS.md` first. To match a video PTS to a Metal submission and a physical display head,
+see the [frame tracing guide](docs/METAL-FRAME-TRACE.md).
 
 ## How changes get in
 

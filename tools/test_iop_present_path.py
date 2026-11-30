@@ -41,7 +41,13 @@ typedef int IOReturn; typedef int32_t SInt32; typedef int64_t SInt64;
 enum : int { kIOReturnSuccess = 0, kIOReturnBusy = (int)0xe00002d5, kIOReturnIOError = (int)0xe00002ca, kIOReturnNoMemory = (int)0xe00002bd, kIOReturnNotReady = (int)0xe00002d4 };
 #define ALOG(...) ((void)0)
 #define NVRM_FLIP_ABI_VERSION 1
-struct NVRMFlipRequest { unsigned int version, flags; void *kapiMemory; unsigned int width, height, pitch; int flipResult; unsigned long long allocationCookie; };
+ #define NVRM_FLIP_FLAG_FRAME_TRACE 0x80000000u
+struct NVRMFlipRequest {
+    unsigned int version, flags; void *kapiMemory; unsigned int width, height, pitch; int flipResult;
+    unsigned long long allocationCookie, traceFlip; unsigned int surfaceID, writerToken;
+};
+static unsigned nvSurfWriterCurrent(unsigned) { return 0; }
+static bool nvAccelFrameTraceLogAllowed() { return true; }
 static void nvSVZero(void *p, size_t n) { memset(p, 0, n); }
 struct OSObject { int rc = 1; virtual ~OSObject() {} void retain() { rc++; } void release() { rc--; } };
 struct OSNumber : OSObject { uint64_t v = 0; uint64_t unsigned64BitValue() const { return v; } };

@@ -15,7 +15,10 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurface.h>
 #include <VideoToolbox/VideoToolbox.h>
+#include <mach/mach_time.h>
+#include <os/log.h>
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <dispatch/dispatch.h>
@@ -68,6 +71,26 @@ enum { CODEC_HEV1 = 0x68657631, CODEC_AVC3 = 0x61766333 };  // 'hev1', 'avc3': s
 static bool gDLog; static FILE *gDLogF;
 #define DLOG(...) do { if (gDLog) { FILE *lf_ = gDLogF ? gDLogF : stderr; fprintf(lf_, "nvdecvt: " __VA_ARGS__); fputc('\n', lf_); fflush(lf_); } } while (0)
 
+static pthread_mutex_t gTraceSessionLock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t gTraceSessionLast;
+static pthread_once_t gFrameTraceLogOnce = PTHREAD_ONCE_INIT;
+static os_log_t gFrameTraceLog;
+static uint64_t frame_trace_new_session(void)
+{
+    uint64_t id = mach_absolute_time();
+    pthread_mutex_lock(&gTraceSessionLock);
+    if (id <= gTraceSessionLast) id = gTraceSessionLast + 1;
+    gTraceSessionLast = id;
+    pthread_mutex_unlock(&gTraceSessionLock);
+    return id;
+}
+static void frame_trace_log_init(void) { gFrameTraceLog = os_log_create("org.nvenc.videodecoder", "source-frame"); }
+static bool frame_trace_enabled(void)
+{
+    const char *v = getenv("NVMTL_FRAME_TRACE");
+    return v && !strcmp(v, "1");
+}
+
 typedef struct {
     pthread_mutex_t lock;
     VTVideoDecoderSession session;
@@ -84,10 +107,12 @@ typedef struct {
     CVPixelBufferPoolRef ownPool;   // our own pool, made with the client's destination attributes (see set_output)
     CFDictionaryRef colour;         // colour attachments for the output (from the format description)
     unsigned frames, errors;
+    bool traceEnabled;
+    uint64_t traceSession, traceFrame;
     double tIn, tEngine, tPool, tCopy, tEmit, tOut, tLast;   // ms: inside decodeFrame, engine wait, pool, untile, emit; between calls
     uint8_t *tmp; size_t tmpCap;    // a non-contiguous sample, flattened
     // asynchronous output (T8.09): pictures waiting for the output thread (copy, emit, release), in decode order
-    struct OutJob { VTVideoDecoderFrame frame; OSStatus res; VTDecodeInfoFlags fl; CVPixelBufferRef pb; int surf, rel; unsigned w, h, cx, cy, usCopy, usEmit; } q[4];
+    struct OutJob { VTVideoDecoderFrame frame; OSStatus res; VTDecodeInfoFlags fl; CVPixelBufferRef pb; DecSource source; int surf, rel; unsigned w, h, cx, cy, usCopy, usEmit; } q[4];
     unsigned qh, qt; bool async, thrOn, stop; pthread_t thr; pthread_cond_t cv;
 } DState;
 typedef struct OutJob OutJob;
@@ -418,6 +443,8 @@ static OSStatus d_startSession(VTVideoDecoderRef o, VTVideoDecoderSession sessio
     DState *s = dstate(o);
     pthread_mutex_lock(&s->lock);
     s->session = session; s->fmt = (CMVideoFormatDescriptionRef)CFRetain(fmt);
+    s->traceEnabled = frame_trace_enabled();
+    s->traceSession = s->traceEnabled ? frame_trace_new_session() : 0; s->traceFrame = 0;
     if (s->codec == CODEC_VP9) { OSStatus r = start_vp9(s, session, fmt); pthread_mutex_unlock(&s->lock); return r; }
     if (s->codec == CODEC_AV1) { OSStatus r = start_av1(s, session, fmt); pthread_mutex_unlock(&s->lock); return r; }
     if (s->codec == kCMVideoCodecType_HEVC) { OSStatus r = start_hevc(s, session, fmt); pthread_mutex_unlock(&s->lock); return r; }
@@ -592,9 +619,30 @@ static void out_release(DState *s, const OutJob *j)   // lock held
     else h264dec_release(&s->dec, j->rel);
 }
 
+// The PTS belongs to the input CMSampleBuffer. The emitted IOSurface is the pixel buffer out_copy just filled and
+// unlocked; log it before handing that exact buffer to VideoToolbox. A zero scale marks a non-numeric PTS.
+static void frame_trace_source(DState *s, const OutJob *j)
+{
+    if (!s->traceEnabled || (s->codec != kCMVideoCodecType_H264 && s->codec != kCMVideoCodecType_HEVC)
+        || !j->pb || j->surf < 0 || j->res || (j->fl & kVTDecodeInfo_FrameDropped)) return;
+    pthread_once(&gFrameTraceLogOnce, frame_trace_log_init);
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(j->pb);
+    const uint32_t sid = surface ? IOSurfaceGetID(surface) : 0;
+    const uint32_t seed = surface ? IOSurfaceGetSeed(surface) : 0;
+    const uint64_t frame = __atomic_fetch_add(&s->traceFrame, 1, __ATOMIC_RELAXED);
+    const bool validPts = j->source.pts_timescale > 0;
+    os_log_info(gFrameTraceLog,
+                "NMFRAME event=source origin=vt t=%{public}llu pid=%{public}d session=%{public}llu frame=%{public}llu sid=%{public}u seed=%{public}u pts=%{public}lld scale=%{public}d epoch=%{public}lld",
+                (unsigned long long)mach_absolute_time(), (int)getpid(), (unsigned long long)s->traceSession,
+                (unsigned long long)frame, sid, seed,
+                (long long)(validPts ? j->source.pts_value : 0), validPts ? j->source.pts_timescale : 0,
+                (long long)(validPts ? j->source.pts_epoch : 0));
+}
+
 static void out_emit(DState *s, OutJob *j)
 {
     const double te = nowms();
+    frame_trace_source(s, j);
     VTDecoderSessionEmitDecodedFrame(s->session, j->frame, j->res, j->fl, j->pb);
     if (j->pb) CVPixelBufferRelease(j->pb);
     j->pb = NULL; j->usEmit = (unsigned)((nowms() - te) * 1000);
@@ -718,14 +766,14 @@ static OSStatus decode_av1(DState *s, VTVideoDecoderFrame frame, const uint8_t *
 
 // HEVC: one sample is one access unit (one picture), emitted in decode order like H.264's. A picture not to be output
 // (pic_output_flag 0, or a RASL picture after the CRA decoding started at, which is skipped) is reported dropped.
-static OSStatus decode_hevc(DState *s, VTVideoDecoderFrame frame, const uint8_t *p, size_t len)
+static OSStatus decode_hevc(DState *s, VTVideoDecoderFrame frame, const uint8_t *p, size_t len, DecSource source)
 {
     HevcDec *d = s->hevc; int r = 0; OSStatus res = noErr;
     size_t pos = 0; const uint8_t *nal; size_t n;
     while (r >= 0 && hevc_next_lenpfx(p, len, s->nalLen, &pos, &nal, &n)) { int q = hevcdec_nal(d, nal, n); if (q) r = q; }
     if (r >= 0) { int q = hevcdec_flush(d); if (q) r = q; }
     if (r < 0) res = kVTVideoDecoderBadDataErr;
-    OutJob j = { .frame = frame, .surf = -1, .rel = -1 }; bool out = false;
+    OutJob j = { .frame = frame, .source = source, .surf = -1, .rel = -1 }; bool out = false;
     if (!res && r == 1) {
         s->tEngine += d->engine_ms;
         out = d->cur_output; j.rel = d->cur_surf;
@@ -803,6 +851,12 @@ static OSStatus d_decodeFrame(VTVideoDecoderRef o, VTVideoDecoderFrame frame, CM
     if (info) *info = 0;
     const double tA = nowms();
     pthread_mutex_lock(&s->lock);
+    const bool trace = s->traceEnabled && (s->codec == kCMVideoCodecType_H264 || s->codec == kCMVideoCodecType_HEVC);
+    DecSource source = { 0 };
+    if (trace && sb) {
+        const CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+        if (CMTIME_IS_NUMERIC(pts)) { source.pts_value = pts.value; source.pts_timescale = pts.timescale; source.pts_epoch = pts.epoch; }
+    }
     // asynchronous output when the client allows it (NVDEC_SYNC=1: never)
     s->async = (flags & kVTDecodeFrame_EnableAsynchronousDecompression) && s->opened && !getenv("NVDEC_SYNC") && out_async_ok(s);
     if (s->async && info) *info |= kVTDecodeInfo_Asynchronous;
@@ -819,7 +873,7 @@ static OSStatus d_decodeFrame(VTVideoDecoderRef o, VTVideoDecoderFrame frame, CM
         res = res ? res : s->codec == CODEC_AV1 ? decode_av1(s, frame, (const uint8_t *)p, len) :
                           is_mpeg12(s->codec) ? decode_mpeg2(s, frame, (const uint8_t *)p, len) :
                           s->codec == kCMVideoCodecType_MPEG4Video ? decode_mpeg4(s, frame, (const uint8_t *)p, len) :
-                          s->codec == kCMVideoCodecType_HEVC ? decode_hevc(s, frame, (const uint8_t *)p, len) : decode_vp9(s, frame, (const uint8_t *)p, len);
+                          s->codec == kCMVideoCodecType_HEVC ? decode_hevc(s, frame, (const uint8_t *)p, len, source) : decode_vp9(s, frame, (const uint8_t *)p, len);
         if (res) s->errors++;
         s->tLast = nowms(); s->tIn += s->tLast - tA;
         pthread_mutex_unlock(&s->lock);
@@ -827,6 +881,7 @@ static OSStatus d_decodeFrame(VTVideoDecoderRef o, VTVideoDecoderFrame frame, CM
     }
     int r = 0;
     if (!res) {
+        h264dec_set_source(&s->dec, source);
         size_t pos = 0; const uint8_t *nal; size_t n;
         while (r >= 0 && h264_next_lenpfx((const uint8_t *)p, len, s->nalLen, &pos, &nal, &n)) { int q = h264dec_nal(&s->dec, nal, n); if (q) r = q; }
         if (r >= 0) { int q = h264dec_flush(&s->dec); if (q) r = q; }   // one sample is one access unit
@@ -863,7 +918,7 @@ static OSStatus d_decodeFrame(VTVideoDecoderRef o, VTVideoDecoderFrame frame, CM
                 free(ks); free(vs);
             } else DLOG("CVPixelBufferIsCompatibleWithAttributes %s", compat ? "found, no destination attributes" : "not found");
         }
-        OutJob j = { .frame = frame, .surf = -1, .rel = s->dec.cur_surf, .pb = pb };
+        OutJob j = { .frame = frame, .source = s->dec.cur_source, .surf = -1, .rel = s->dec.cur_surf, .pb = pb };
         if (cst || !pb) res = kVTVideoDecoderMalfunctionErr;
         else { s->tPool += nowms() - tp; j.surf = s->dec.cur_surf; j.w = (unsigned)CVPixelBufferGetWidth(pb); j.h = (unsigned)CVPixelBufferGetHeight(pb); }
         pb = NULL; s->frames++;

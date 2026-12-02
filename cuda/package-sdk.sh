@@ -969,13 +969,13 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --cubin "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.sm_86.cubin" ||
     fail 'cuDNN pooling PTX/cubin ABI verification failed'
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
-    nvk_cudnn_activation_f32 7
+    nvk_cudnn_activation_f32_v2 7
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
-    a7ec884c115214cd67a3b304f0364a318bfe1b97bfe1242d10695090762efbd1
+    791cf0b7e6d37c964a3980284671261680b78dabd50028bdd6c517a8143345ba
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.sm_86.cubin" \
-    8cb22f957f7a45405a13427f4ae3b64619ae9f19797451b5ff20535f74f5da07
+    faaa173c5ed72bdedcf2ec52b978b4798e565cf7b0fe9d5782cd7382c6595bcf
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
-    --entry nvk_cudnn_activation_f32 --parameter-size 128 \
+    --entry nvk_cudnn_activation_f32_v2 --parameter-size 136 \
     --ptx "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
     --cubin "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.sm_86.cubin" ||
     fail 'cuDNN activation PTX/cubin ABI verification failed'

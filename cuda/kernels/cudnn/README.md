@@ -72,17 +72,17 @@ SHA-256:
 
 ## Legacy activation forward and backward
 
-`cudnnActivationForward` and `cudnnActivationBackward` currently execute FP32
-ReLU on rank-4 tensor descriptors with positive element strides. Forward and
-backward support alpha/beta accumulation and exact in-place operation when the
-input and output descriptor metadata match. The `CUDNN_PROPAGATE_NAN` and
-`CUDNN_NOT_PROPAGATE_NAN` options control NaN inputs; zero beta does not read
-the old destination. ReLU uses `x > 0` for its mask and returns positive zero
-for either signed zero input. Other activation modes and data types return an
-unsupported status. Descriptor creation, configuration, query, and destruction
-are included.
+`cudnnActivationForward` and `cudnnActivationBackward` execute FP32 sigmoid,
+ReLU, tanh, clipped ReLU, ELU and Swish on positive-stride rank-4 tensors.
+Clipped ReLU uses the descriptor's ceiling, ELU uses its alpha, and Swish
+uses its separate beta parameter (default 1). The two ReLU modes respect
+the descriptor's NaN policy. Both calls support alpha/beta accumulation.
+Zero beta skips the destination read. In-place forward and in-place
+backward (dy = dx) require matching descriptor metadata. The clipped ReLU
+mask uses the open interval (0, ceiling). ELU uses the positive-side
+derivative at zero. Standalone IDENTITY and other data types are unsupported.
 
-The `nvk_cudnn_activation_f32` entry takes one 128-byte parameter block by
+The `nvk_cudnn_activation_f32_v2` entry takes one 136-byte parameter block by
 value, uses a flat 128-thread launch, and computes offsets from the four
 descriptor strides. Rebuild its sm_86 image with the NVPTX backend and
 nvJitLink:
@@ -98,10 +98,10 @@ numerical validation is recorded separately in the compatibility report.
 
 SHA-256:
 
-- Activation CUDA C: `02a7c37175afb45c4c6e2ec355b3a80a41d801e7f53a2a22346941f34b349da9`
-- Activation PTX: `a7ec884c115214cd67a3b304f0364a318bfe1b97bfe1242d10695090762efbd1`
-- Activation sm_86 cubin: `8cb22f957f7a45405a13427f4ae3b64619ae9f19797451b5ff20535f74f5da07`
-- Activation ABI header: `55664c05393c2ee727af6c9952313285e9b41d9a9603e21857f66e1b05b1ce0f`
+- Activation CUDA C: `2e459a46930edb38c94733d4c1323c4f4d3cdee6ef038ef8f3a38b2c0af295c7`
+- Activation PTX: `791cf0b7e6d37c964a3980284671261680b78dabd50028bdd6c517a8143345ba`
+- Activation sm_86 cubin: `faaa173c5ed72bdedcf2ec52b978b4798e565cf7b0fe9d5782cd7382c6595bcf`
+- Activation ABI header: `2aa4234125a5c64d495f5f2a407a3e9d4e13684a8b8bbb90a16721756a7a141c`
 
 ## Rebuild
 

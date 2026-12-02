@@ -218,6 +218,12 @@ cudnnGetActivationDescriptor(
     cudnnActivationMode_t *mode, cudnnNanPropagation_t *relu_nan_opt,
     double *coef);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnSetActivationDescriptorSwishBeta(cudnnActivationDescriptor_t activation_desc,
+                                      double swish_beta);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetActivationDescriptorSwishBeta(cudnnActivationDescriptor_t activation_desc,
+                                      double *swish_beta);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnActivationForward(cudnnHandle_t handle,
                        cudnnActivationDescriptor_t activation_desc,
                        const void *alpha,

@@ -196,6 +196,19 @@ static int check_descriptor_lifecycle(void) {
       mode != CUDNN_ACTIVATION_RELU ||
       nan_option != CUDNN_NOT_PROPAGATE_NAN || coef != 0.0)
     goto cleanup;
+  double swish_beta = 0.0;
+  const double precise_beta = 1.0 + 0x1p-40;
+  if (cudnnGetActivationDescriptorSwishBeta(descriptor, &swish_beta) !=
+          CUDNN_STATUS_SUCCESS || swish_beta != 1.0 ||
+      cudnnSetActivationDescriptorSwishBeta(descriptor, precise_beta) !=
+          CUDNN_STATUS_SUCCESS ||
+      cudnnSetActivationDescriptor(descriptor, CUDNN_ACTIVATION_SWISH,
+                                   CUDNN_PROPAGATE_NAN, 99.0) != CUDNN_STATUS_SUCCESS ||
+      cudnnGetActivationDescriptorSwishBeta(descriptor, &swish_beta) !=
+          CUDNN_STATUS_SUCCESS || swish_beta != precise_beta ||
+      cudnnGetActivationDescriptorSwishBeta(descriptor, NULL) != CUDNN_STATUS_BAD_PARAM ||
+      cudnnSetActivationDescriptorSwishBeta(NULL, 0.0) != CUDNN_STATUS_BAD_PARAM)
+    goto cleanup;
   if (cudnnDestroyActivationDescriptor(descriptor) != CUDNN_STATUS_SUCCESS)
     goto cleanup;
   if (cudnnDestroyActivationDescriptor(descriptor) != CUDNN_STATUS_BAD_PARAM)
@@ -209,6 +222,96 @@ cleanup:
   if (!passed)
     fprintf(stderr, "activation descriptor lifecycle check failed\n");
   return passed;
+}
+
+// Use host libm in double precision. Gradients below are central differences
+// of this forward-only reference, sampled away from piecewise boundaries.
+static double reference_activation(cudnnActivationMode_t mode, double x,
+                                   double parameter) {
+  switch (mode) {
+  case CUDNN_ACTIVATION_SIGMOID: return 1.0 / (1.0 + exp(-x));
+  case CUDNN_ACTIVATION_TANH: return tanh(x);
+  case CUDNN_ACTIVATION_CLIPPED_RELU: return fmin(fmax(x, 0.0), parameter);
+  case CUDNN_ACTIVATION_ELU: return x >= 0.0 ? x : parameter * expm1(x);
+  case CUDNN_ACTIVATION_SWISH: return x / (1.0 + exp(-parameter * x));
+  default: return NAN;
+  }
+}
+
+static int upload_tensor(DeviceTensor *tensor, const float *values,
+                         const int strides[4]) {
+  fill_tensor(tensor, values, strides);
+  return cudaMemcpy(tensor->device, tensor->storage, sizeof(tensor->storage),
+                    cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+static int check_activation_modes(
+    cudnnHandle_t handle, cudnnActivationDescriptor_t activation,
+    cudaStream_t stream, cudnnTensorDescriptor_t nchw, cudnnTensorDescriptor_t nhwc,
+    DeviceTensor *x, DeviceTensor *y, DeviceTensor *dy, DeviceTensor *dx) {
+  const struct {
+    cudnnActivationMode_t mode;
+    double parameter;
+    const char *name;
+  } cases[] = {
+      {CUDNN_ACTIVATION_SIGMOID, 0, "sigmoid"}, {CUDNN_ACTIVATION_TANH, 0, "tanh"},
+      {CUDNN_ACTIVATION_CLIPPED_RELU, 2, "clipped ReLU"},
+      {CUDNN_ACTIVATION_ELU, 1.75, "ELU"},
+      {CUDNN_ACTIVATION_SWISH, 1, "Swish default"},
+      {CUDNN_ACTIVATION_SWISH, 0, "Swish beta=0"},
+      {CUDNN_ACTIVATION_SWISH, 1.5, "Swish beta=1.5"},
+      {CUDNN_ACTIVATION_SWISH, -0.75, "Swish beta=-0.75"}};
+  const float input[kElements] = {-80, -3, -1, -0.25f, -1e-4f, 0.125f,
+                                   0.5f, 1.125f, 1.75f, 2.5f, 4, 80};
+  const float grad[kElements] = {1, -1.5f, 0.25f, 2, -0.5f, 0.75f,
+                                  -2.5f, 1.25f, 3, -2, 0.5f, 2};
+  const float one = 1, zero = 0, alpha = -0.75f, beta = 0.25f;
+  float old[kElements], previous[kElements], expected[kElements];
+  const double step = 1e-6;
+  char label[100];
+  for (int i = 0; i < kElements; ++i) {
+    old[i] = (i - 5) * 0.125f;
+    previous[i] = NAN;
+  }
+  if (!upload_tensor(x, input, kNchwStrides) || !upload_tensor(dy, grad, kNchwStrides))
+    return 0;
+  for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+    const cudnnActivationMode_t mode = cases[k].mode;
+    const double parameter = cases[k].parameter;
+    CHECK_CUDNN(cudnnSetActivationDescriptor(activation, mode, CUDNN_PROPAGATE_NAN,
+                                             mode == CUDNN_ACTIVATION_SWISH ? 99 : parameter));
+    if (mode == CUDNN_ACTIVATION_SWISH && parameter != 1)
+      CHECK_CUDNN(cudnnSetActivationDescriptorSwishBeta(activation, parameter));
+    if (!upload_tensor(y, previous, kNhwcStrides) || !upload_tensor(dx, old, kNhwcStrides))
+      return 0;
+    CHECK_CUDNN(cudnnActivationForward(handle, activation, &one, nchw, x->device + kGuardCount,
+                                       &zero, nhwc, y->device + kGuardCount));
+    CHECK_CUDNN(cudnnActivationBackward(handle, activation, &alpha, nhwc, y->device + kGuardCount,
+                                        nchw, dy->device + kGuardCount, nchw, x->device + kGuardCount,
+                                        &beta, nhwc, dx->device + kGuardCount));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    if (!read_tensor(y) || !read_tensor(dx) || !check_guards(y, "y") || !check_guards(dx, "dx"))
+      return 0;
+    for (int i = 0; i < kElements; ++i)
+      expected[i] = (float)reference_activation(mode, input[i], parameter);
+    snprintf(label, sizeof(label), "%s forward", cases[k].name);
+    if (!compare_tensor(y, expected, kNhwcStrides, label))
+      return 0;
+    for (int i = 0; i < kElements; ++i) {
+      double upper = reference_activation(mode, input[i] + step, parameter);
+      double lower = reference_activation(mode, input[i] - step, parameter);
+      expected[i] = (float)(alpha * grad[i] * (upper - lower) / (2 * step) + beta * old[i]);
+    }
+    snprintf(label, sizeof(label), "%s backward finite differences", cases[k].name);
+    if (!compare_tensor(dx, expected, kNhwcStrides, label))
+      return 0;
+  }
+  return read_tensor(x) && check_guards(x, "x") &&
+         compare_tensor(x, input, kNchwStrides, "preserved x") &&
+         read_tensor(dy) && check_guards(dy, "dy") &&
+         compare_tensor(dy, grad, kNchwStrides, "preserved dy");
+cleanup:
+  return 0;
 }
 
 int main(void) {
@@ -476,10 +579,10 @@ int main(void) {
     goto cleanup;
   }
 
-  if (cudnnSetActivationDescriptor(activation, CUDNN_ACTIVATION_TANH,
+  if (cudnnSetActivationDescriptor(activation, CUDNN_ACTIVATION_IDENTITY,
                                    CUDNN_NOT_PROPAGATE_NAN, 0.0) !=
       CUDNN_STATUS_SUCCESS) {
-    fprintf(stderr, "activation: could not set unsupported TANH mode\n");
+    fprintf(stderr, "activation: could not set standalone IDENTITY mode\n");
     goto cleanup;
   }
   memcpy(unsupported_before, y_device.storage, sizeof(unsupported_before));
@@ -498,6 +601,9 @@ int main(void) {
 
   puts("PASS cuDNN FP32 ReLU activation: descriptor, NHWC/NCHW strides, "
        "alpha/beta, mask, NaN policies, +/-0, beta-zero NaN target, guards");
+  if (!check_activation_modes(handle, activation, stream, x_desc, y_desc,
+                              &x_device, &y_device, &dy_device, &dx_device))
+    goto cleanup;
   passed = 1;
 cleanup:
   if (dx_device.device)

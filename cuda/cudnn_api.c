@@ -25,7 +25,7 @@
 #define CUDNN_KERNEL_ENV "NVK_CUDNN_CUBIN"
 #define CUDNN_SOFTMAX_KERNEL_NAME "nvk_cudnn_softmax_f32"
 #define CUDNN_SOFTMAX_KERNEL_ENV "NVK_CUDNN_SOFTMAX_CUBIN"
-#define CUDNN_ACTIVATION_KERNEL_NAME "nvk_cudnn_activation_f32"
+#define CUDNN_ACTIVATION_KERNEL_NAME "nvk_cudnn_activation_f32_v2"
 #define CUDNN_ACTIVATION_KERNEL_ENV "NVK_CUDNN_ACTIVATION_CUBIN"
 #define CUDNN_POOLING_KERNEL_NAME "nvk_cudnn_pooling_f32"
 #define CUDNN_POOLING_KERNEL_ENV "NVK_CUDNN_POOLING_CUBIN"
@@ -62,6 +62,7 @@ struct cudnnActivationStruct {
   cudnnActivationMode_t mode;
   cudnnNanPropagation_t nan_propagation;
   double coef;
+  double swish_beta;
   bool configured;
   struct cudnnActivationStruct *next;
 };
@@ -914,6 +915,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreateActivationDescriptor(
     status = CUDNN_STATUS_ALLOC_FAILED;
     goto done;
   }
+  desc->swish_beta = 1.0;
   desc->next = g_activations;
   g_activations = desc;
   *activation_desc = desc;
@@ -993,6 +995,36 @@ cudnnGetActivationDescriptor(const cudnnActivationDescriptor_t candidate,
   status = CUDNN_STATUS_SUCCESS;
 done:
   nvk_cudnn_error_record(status, "cudnnGetActivationDescriptor", NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnSetActivationDescriptorSwishBeta(cudnnActivationDescriptor_t candidate,
+                                      double swish_beta) {
+  cudnnStatus_t status = require_owner();
+  if (status == CUDNN_STATUS_SUCCESS) {
+    cudnnActivationDescriptor_t desc = find_activation(candidate);
+    if (desc)
+      desc->swish_beta = swish_beta;
+    else
+      status = CUDNN_STATUS_BAD_PARAM;
+  }
+  nvk_cudnn_error_record(status, "cudnnSetActivationDescriptorSwishBeta", NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetActivationDescriptorSwishBeta(cudnnActivationDescriptor_t candidate,
+                                      double *swish_beta) {
+  cudnnStatus_t status = require_owner();
+  if (status == CUDNN_STATUS_SUCCESS) {
+    cudnnActivationDescriptor_t desc = find_activation(candidate);
+    if (desc && swish_beta)
+      *swish_beta = desc->swish_beta;
+    else
+      status = CUDNN_STATUS_BAD_PARAM;
+  }
+  nvk_cudnn_error_record(status, "cudnnGetActivationDescriptorSwishBeta", NULL);
   return status;
 }
 
@@ -1940,7 +1972,11 @@ static void activation_copy_dimensions(const cudnnTensorDescriptor_t desc,
 
 static cudnnStatus_t activation_launch(cudnnHandle_t handle,
                                        nvk_cudnn_activation_params *params,
-                                       size_t elements) {
+                                       size_t elements,
+                                       const struct cudnnActivationStruct *activation) {
+  params->mode = (uint32_t)activation->mode;
+  params->parameter = (float)(activation->mode == CUDNN_ACTIVATION_SWISH
+                                  ? activation->swish_beta : activation->coef);
   cudnnStatus_t status = ensure_activation_state(handle);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -1976,7 +2012,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationForward(
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (activation->mode != CUDNN_ACTIVATION_RELU) {
+  if (activation->mode == CUDNN_ACTIVATION_IDENTITY) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
@@ -2032,7 +2068,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationForward(
       activation->nan_propagation == CUDNN_PROPAGATE_NAN;
   params.alpha = alpha_value;
   params.beta = beta_value;
-  status = activation_launch(handle, &params, elements);
+  status = activation_launch(handle, &params, elements, activation);
 done:
   nvk_cudnn_error_record(status, "cudnnActivationForward", NULL);
   return status;
@@ -2064,7 +2100,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationBackward(
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (activation->mode != CUDNN_ACTIVATION_RELU) {
+  if (activation->mode == CUDNN_ACTIVATION_IDENTITY) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
@@ -2146,7 +2182,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationBackward(
       activation->nan_propagation == CUDNN_PROPAGATE_NAN;
   memcpy(&params.alpha, alpha, sizeof(params.alpha));
   memcpy(&params.beta, beta, sizeof(params.beta));
-  status = activation_launch(handle, &params, elements);
+  status = activation_launch(handle, &params, elements, activation);
 done:
   nvk_cudnn_error_record(status, "cudnnActivationBackward", NULL);
   return status;

@@ -26,6 +26,6 @@ mkdir -p "$(dirname "$OUTPUT")"
 "$LLC" -march=nvptx64 -mcpu=sm_86 -mattr=+ptx71 -O=2 \
     "$TEMP_DIR/device.ll" -o "$OUTPUT"
 grep -Fqx '.target sm_86' "$OUTPUT"
-grep -Eq '^[[:space:]]*\.visible[[:space:]]+\.entry[[:space:]]+nvk_cudnn_activation_f32' "$OUTPUT"
-grep -Eq '\.param[[:space:]]+\.align[[:space:]]+8[[:space:]]+\.b8[[:space:]]+args\[128\]' "$OUTPUT"
+grep -Eq '^[[:space:]]*\.visible[[:space:]]+\.entry[[:space:]]+nvk_cudnn_activation_f32_v2' "$OUTPUT"
+grep -Eq '\.param[[:space:]]+\.align[[:space:]]+8[[:space:]]+\.b8[[:space:]]+[[:alnum:]_]+\[136\]' "$OUTPUT"
 shasum -a 256 "$OUTPUT"

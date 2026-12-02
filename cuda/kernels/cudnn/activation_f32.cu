@@ -2,8 +2,96 @@
 
 #include <stdint.h>
 
+#define DEVICE_INLINE static __attribute__((device, always_inline)) inline
+
+DEVICE_INLINE float activation_exp(float x) {
+  float result;
+  asm("ex2.approx.f32 %0, %1;" : "=f"(result) : "f"(x * 1.4426950408889634f));
+  return result;
+}
+
+DEVICE_INLINE float activation_tanh(float x) {
+  const float magnitude = __builtin_fabsf(x);
+  if (magnitude < 0.125f) {
+    const float t = x * x;
+    return x + (x * t) * (-1.0f / 3.0f + t * (2.0f / 15.0f - t * (17.0f / 315.0f)));
+  }
+  const float e = activation_exp(-2.0f * magnitude);
+  return __builtin_copysignf((1.0f - e) / (1.0f + e), x);
+}
+
+DEVICE_INLINE float sigmoid(float x) {
+  const float e = activation_exp(-__builtin_fabsf(x));
+  return (x < 0.0f ? e : 1.0f) / (1.0f + e);
+}
+
+DEVICE_INLINE float activate(const nvk_cudnn_activation_params *p, float x) {
+  switch (p->mode) {
+  case NVK_ACT_SIGMOID:
+    return sigmoid(x);
+  case NVK_ACT_TANH:
+    return activation_tanh(x);
+  case NVK_ACT_ELU: {
+    if (x >= 0.0f)
+      return x;
+    // Avoid subtracting two near-equal FP32 values around zero.
+    if (x > -0.125f) {
+      const float tail = 1.0f / 6 + x * (1.0f / 24 + x * (1.0f / 120 + x / 720));
+      return p->parameter * (x + x * x * (0.5f + x * tail));
+    }
+    return p->parameter * (activation_exp(x) - 1.0f);
+  }
+  case NVK_ACT_SWISH: {
+    if (p->parameter == 0.0f)
+      return 0.5f * x;
+    const float z = p->parameter * x;
+    if (z == -__builtin_inff())
+      return __builtin_copysignf(0.0f, x);
+    return x * sigmoid(z);
+  }
+  default: // ReLU and clipped ReLU
+    if (x != x)
+      return p->nan_propagation ? x : 0.0f;
+    if (x <= 0.0f)
+      return 0.0f;
+    return p->mode == NVK_ACT_CLIPPED_RELU && x > p->parameter ? p->parameter : x;
+  }
+}
+
+DEVICE_INLINE float backward(const nvk_cudnn_activation_params *p,
+                             float x, float dy, uint64_t y_offset) {
+  const float *y = (const float *)(uintptr_t)p->y;
+  switch (p->mode) {
+  case NVK_ACT_SIGMOID: {
+    const float v = y[y_offset];
+    return (v * (1.0f - v)) * dy;
+  }
+  case NVK_ACT_TANH: {
+    const float v = y[y_offset];
+    return ((1.0f - v) * (1.0f + v)) * dy;
+  }
+  case NVK_ACT_ELU:
+    return x >= 0.0f ? dy : (p->parameter * activation_exp(x)) * dy;
+  case NVK_ACT_SWISH: {
+    if (p->parameter == 0.0f)
+      return 0.5f * dy;
+    const float z = p->parameter * x;
+    if (__builtin_isinf(z))
+      return z > 0.0f ? dy : 0.0f;
+    const float e = activation_exp(-__builtin_fabsf(z));
+    const float inv = 1.0f / (1.0f + e);
+    const float v = z < 0.0f ? e * inv : inv;
+    return (v + z * (e * inv * inv)) * dy;
+  }
+  default:
+    if (x != x)
+      return p->nan_propagation ? x : 0.0f;
+    return x > 0.0f && (p->mode != NVK_ACT_CLIPPED_RELU || x < p->parameter) ? dy : 0.0f;
+  }
+}
+
 extern "C" __global__ void
-nvk_cudnn_activation_f32(nvk_cudnn_activation_params args) {
+nvk_cudnn_activation_f32_v2(nvk_cudnn_activation_params args) {
   const nvk_cudnn_activation_params *params = &args;
   const uint64_t count = (uint64_t)params->dimensions[0] *
                          params->dimensions[1] * params->dimensions[2] *
@@ -38,12 +126,7 @@ nvk_cudnn_activation_f32(nvk_cudnn_activation_params args) {
 
   if (params->direction == NVK_CUDNN_ACTIVATION_FORWARD) {
     const float input = x[x_offset];
-    float activated;
-    if (input != input)
-      activated = params->nan_propagation ? input : 0.0f;
-    else
-      activated = input > 0.0f ? input : 0.0f;
-
+    const float activated = activate(params, input);
     const float old_output = params->beta == 0.0f ? 0.0f
                                                   : params->beta * dst[dst_offset];
     result = params->alpha * activated + old_output;
@@ -54,12 +137,11 @@ nvk_cudnn_activation_f32(nvk_cudnn_activation_params args) {
                                (uint64_t)w * params->dy_strides[3];
     const float input = x[x_offset];
     const float *dy = (const float *)(uintptr_t)params->dy;
-    float gradient;
-    if (input != input)
-      gradient = params->nan_propagation ? input : 0.0f;
-    else
-      gradient = input > 0.0f ? dy[dy_offset] : 0.0f;
-
+    const uint64_t y_offset = (uint64_t)n * params->y_strides[0] +
+                              (uint64_t)c * params->y_strides[1] +
+                              (uint64_t)h * params->y_strides[2] +
+                              (uint64_t)w * params->y_strides[3];
+    const float gradient = backward(params, input, dy[dy_offset], y_offset);
     const float old_gradient = params->beta == 0.0f ? 0.0f
                                                     : params->beta * dst[dst_offset];
     result = params->alpha * gradient + old_gradient;

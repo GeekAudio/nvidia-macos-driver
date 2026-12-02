@@ -1,0 +1,39 @@
+# CUDA Compatibility Status
+
+This report describes the experimental SDK in this directory. It is a narrow CUDA-compatible interface backed by the project's NVK Vulkan driver; it is not the NVIDIA CUDA Toolkit or a complete implementation of its APIs and libraries.
+
+The recorded hardware evidence is from an Intel x86-64 macOS 26.7.4 system with a GeForce RTX 3080 (`sm_86`). Other macOS releases, Apple Silicon, other GPU vendors, and other NVIDIA architectures have no result recorded here.
+
+NVIDIA identifies CUDA 10.2 as the final CUDA Toolkit release for macOS. Current toolkit component matrices do not list macOS. This SDK builds its host libraries with the macOS toolchain and runs prebuilt CUDA device images through NVK. [CUDA 10.2 release notes](https://docs.nvidia.com/cuda/archive/10.2/cuda-toolkit-release-notes/index.html) · [CUDA component platforms](https://docs.nvidia.com/cuda/archive/13.1.2/cuda-toolkit-release-notes/index.html#cuda-toolkit-major-components)
+
+## Implemented interface
+
+| Component | Current scope | Limits |
+| --- | --- | --- |
+| GPU and device images | NVK imports compatible CUDA ELF cubins through `VK_NVX_binary_import`. Checked-in fixtures target `sm_86`. | Only the RTX 3080 `sm_86` path is hardware-tested. This Vulkan extension is not ratified, and cubin compatibility is specific to the image, NVK build, and GPU. |
+| CUDA Driver API (`libcuda_nvk.dylib`) | Device queries, one current context, device memory, synchronous copies, module/function lookup, and synchronous kernel launch using `kernelParams`. See [`cuda_subset.h`](cuda_subset.h). | One owner thread, one active context created with zero flags, and the default stream. This is not the complete Driver API. |
+| CUDA Runtime API (`libcudart_nvk.dylib`) | Basic device selection/query, allocation/free, copies, memset, synchronization, error queries, and host launch stubs for registered prebuilt fatbins. | Synchronous operations and the default stream only. No stream/event API, asynchronous copies, NVRTC, or general CUDA Runtime coverage. |
+| PTX and Clang | `cuModuleLoad` accepts PTX file paths; `cuModuleLoadDataEx` accepts in-memory PTX with zero JIT options. Both use the sidecar `ptxjit` helper and a compatible x86-64 Linux `libnvJitLink.so.12`. Uncompressed `sm_86` cubin fatbins are also accepted. Clang can compile selected device sources to PTX and compile host-only `<<< >>>` stubs against an embedded cubin fatbin. | PTX JIT is optional and bounded (16 MiB PTX, 256 MiB output, 60 seconds). Clang's NVPTX path is narrow and does not provide a macOS CUDA Toolkit or general `nvcc` replacement. Compressed and PTX-only fatbins remain unsupported. See [`kernels/README.md`](kernels/README.md). |
+| cuBLAS-compatible library (`libcublas_nvk.dylib`) | `cublasSgemm_v2` and `cublasGemmEx` use the checked-in FP32 GEMM cubin. `GemmEx` accepts FP32, FP16, or BF16 inputs, FP32 accumulation, host scalars, and the default algorithm. | This is a small GEMM subset. Other cuBLAS routines, compute modes, algorithms, pointer modes, and general library compatibility are not implemented. |
+| cuDNN-compatible library (`libcudnn_nvk.dylib`) | Legacy cuDNN 9 C subset for handle/descriptors and FP32 convolution forward, backward-data, and backward-filter. Uses contiguous NCHW input/output, OIHW filters, groups, both forward modes, stride, symmetric padding, dilation, and alpha/beta. Forward uses implicit GEMM with zero workspace; backward uses `ALGO_1`. | Forward passed three numerical cases and negative/error checks on `sm_86`, and compiled against official cuDNN 9.28.1 headers. Backward-data and backward-filter each passed two shapes against CPU references with max absolute error 0, including with official headers. The FP32 1x1 training check reached exact zero loss on all four samples after 25 weight updates. Other operations, data types/layouts, algorithms, and the full cuDNN training ecosystem are not implemented or established. |
+
+The headers in `include/` declare the implemented source-compatible subsets; they do not represent full NVIDIA SDK headers. The cuDNN declarations use the legacy C ABI and enum values from the official cuDNN 9.28.1 headers. A successful compile against those declarations does not imply support for other cuDNN APIs.
+
+## Features outside this scope
+
+This SDK does not provide the full CUDA Toolkit, a native macOS `nvcc`, NVRTC, asynchronous streams/events, compressed or PTX-only fatbins, or all CUDA Driver/Runtime APIs. It does not provide general cuBLAS or the full cuDNN training ecosystem: only the documented GEMM and convolution entry points are implemented. cuFFT, cuSPARSE, cuSOLVER, a CUDA-enabled PyTorch backend, and CUDA support for llama.cpp are not provided. The Qwen3-8B chat and benchmark previously verified on this host used the separate Vulkan/NVK backend; they are not CUDA inference results.
+
+`VK_NVX_binary_import` is registered by Vulkan but marked **not ratified** by Khronos. NVIDIA's cubin compatibility guarantees are tied to NVIDIA-produced binaries. Treat results as specific to the tested NVK library, cubin, architecture, and workload. [Vulkan extension reference](https://docs.vulkan.org/refpages/latest/refpages/source/VK_NVX_binary_import.html) · [CUDA binary compatibility](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/cuda-platform.html#binary-compatibility)
+
+## Evidence and how to verify
+
+The recorded RTX 3080 runs passed Driver API vector-add for lengths 1, 64, 65, and 4099 with intact guards. Those lengths also passed with an ELF cubin loaded from memory, an uncompressed NVIDIA cubin fatbin loaded from memory, and Clang-generated PTX loaded from memory. The imported GEMM fixture passed all four transpose combinations; all 399 elements matched the CPU reference exactly, including the initial-output contribution. Runtime vector-add passed the same four lengths. Runtime plus cuBLAS SGEMM passed nine N/T/C transpose pairs and its offset-pointer, padding, zero-K/zero-beta, bounds, and last-error checks. `cublasGemmEx` passed FP32, FP16, and BF16 input/output combinations across the supported transpose cases, with rounded outputs and guards. The cuDNN 9 forward subset passed three numerical reference cases and negative/error checks. Backward-data and backward-filter using `ALGO_1` each passed two CPU-reference shapes with max absolute error 0, also with official cuDNN 9.28.1 headers; cases include batch/grouping, filter flip, beta-zero with NaN initial output, stride, padding, and dilation. The FP32 1x1 training check fits y = 3x from an initial weight of zero with a learning rate of 0.05. The GPU performs convolution and weight updates. The host computes the loss and output gradients. Across three runs the loss fell from 45 to 0.0439453125 at step 5, then to 2.84217e-13 at step 24. At step 25 the weight was exactly 3 and each of the four predictions matched its target exactly. The Clang host launch stub passed its 65-element check.
+
+```sh
+make -C cuda
+make -C cuda probe
+make -C cuda test
+NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 make -C cuda test-ptx
+```
+
+The test target requires the installed NVK ICD, a supported NVIDIA GPU, and the checked-in `sm_86` images. Optional kernel rebuild paths and their provenance are documented under [`kernels/`](kernels/README.md). Broader support claims should name the API/toolkit target and include hardware tests for each claimed API, data type, launch form, and library routine. Claim PyTorch CUDA only after a CUDA-enabled build reports `torch.cuda.is_available()` and passes GPU operator checks without fallback. [CUDA component matrix](https://docs.nvidia.com/cuda/archive/13.1.2/cuda-toolkit-release-notes/index.html#cuda-toolkit-major-components) · [PyTorch installation matrix](https://pytorch.org/get-started/locally/)

@@ -578,6 +578,20 @@ cuda_vk_context_device_id(const CudaVkContext *context)
     return context ? context->properties.deviceID : 0;
 }
 
+int
+cuda_vk_device_info(const CudaVkContext *context,
+                    VkPhysicalDeviceProperties *properties,
+                    VkPhysicalDeviceMemoryProperties *memory_properties)
+{
+    if (!context)
+        return -1;
+    if (properties)
+        *properties = context->properties;
+    if (memory_properties)
+        *memory_properties = context->memory_properties;
+    return 0;
+}
+
 void
 cuda_vk_context_destroy(CudaVkContext *context)
 {
@@ -839,6 +853,98 @@ cuda_vk_buffer_download(CudaVkBuffer *buffer,
 
     if (size != 0)
         memcpy(destination, (uint8_t *)buffer->mapped + offset, size);
+    return 0;
+}
+
+int
+cuda_vk_buffer_copy(CudaVkBuffer *destination,
+                    size_t destination_offset,
+                    CudaVkBuffer *source,
+                    size_t source_offset,
+                    size_t size,
+                    char *error,
+                    size_t error_capacity)
+{
+    if (!buffer_range_valid(destination, destination_offset, size) ||
+        !buffer_range_valid(source, source_offset, size) ||
+        destination->context != source->context)
+        return set_error(error, error_capacity,
+                         "device-to-device copy range or context is invalid");
+
+    CudaVkContext *context = source->context;
+    if (context->poisoned || context->destroy_requested)
+        return context_unavailable_error(context, error, error_capacity);
+    if (size == 0 ||
+        (destination == source && destination_offset == source_offset))
+        return 0;
+
+    if ((source->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
+        VkMappedMemoryRange range = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = source->memory,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        VkResult result = context->vk.InvalidateMappedMemoryRanges(
+            context->device, 1, &range);
+        if (result != VK_SUCCESS)
+            return vk_error(error, error_capacity,
+                            "vkInvalidateMappedMemoryRanges", result);
+    }
+
+    uint8_t *source_bytes = (uint8_t *)source->mapped + source_offset;
+    uint8_t *destination_bytes = (uint8_t *)destination->mapped + destination_offset;
+    if (destination == source)
+        memmove(destination_bytes, source_bytes, size);
+    else
+        memcpy(destination_bytes, source_bytes, size);
+
+    if ((destination->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
+        VkMappedMemoryRange range = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = destination->memory,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        VkResult result = context->vk.FlushMappedMemoryRanges(
+            context->device, 1, &range);
+        if (result != VK_SUCCESS)
+            return vk_error(error, error_capacity,
+                            "vkFlushMappedMemoryRanges", result);
+    }
+    return 0;
+}
+
+int
+cuda_vk_buffer_fill(CudaVkBuffer *buffer,
+                    size_t offset,
+                    uint8_t value,
+                    size_t size,
+                    char *error,
+                    size_t error_capacity)
+{
+    if (!buffer_range_valid(buffer, offset, size))
+        return set_error(error, error_capacity,
+                         "device fill range is outside the Vulkan buffer");
+    if (buffer->context->poisoned || buffer->context->destroy_requested)
+        return context_unavailable_error(buffer->context, error, error_capacity);
+    if (size == 0)
+        return 0;
+
+    memset((uint8_t *)buffer->mapped + offset, value, size);
+    if ((buffer->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
+        VkMappedMemoryRange range = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = buffer->memory,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        VkResult result = buffer->context->vk.FlushMappedMemoryRanges(
+            buffer->context->device, 1, &range);
+        if (result != VK_SUCCESS)
+            return vk_error(error, error_capacity,
+                            "vkFlushMappedMemoryRanges", result);
+    }
     return 0;
 }
 

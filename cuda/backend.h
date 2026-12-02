@@ -29,6 +29,12 @@ void cuda_vk_context_destroy(CudaVkContext *context);
 const char *cuda_vk_context_device_name(const CudaVkContext *context);
 uint32_t cuda_vk_context_vendor_id(const CudaVkContext *context);
 uint32_t cuda_vk_context_device_id(const CudaVkContext *context);
+int cuda_vk_device_info(const CudaVkContext *context,
+                       VkPhysicalDeviceProperties *properties,
+                       VkPhysicalDeviceMemoryProperties *memory_properties);
+/* Internal device-query bridge for the public CUDA Driver stubs. */
+int nvkCuDeviceGetVulkanInfo(VkPhysicalDeviceProperties *properties,
+                             VkPhysicalDeviceMemoryProperties *memory_properties);
 int cuda_vk_synchronize(CudaVkContext *context, char *error, size_t error_capacity);
 
 /* Device-address buffers use host-visible memory so CPU copies are simple and
@@ -53,6 +59,19 @@ int cuda_vk_buffer_download(CudaVkBuffer *buffer,
                             size_t size,
                             char *error,
                             size_t error_capacity);
+int cuda_vk_buffer_copy(CudaVkBuffer *destination,
+                        size_t destination_offset,
+                        CudaVkBuffer *source,
+                        size_t source_offset,
+                        size_t size,
+                        char *error,
+                        size_t error_capacity);
+int cuda_vk_buffer_fill(CudaVkBuffer *buffer,
+                        size_t offset,
+                        uint8_t value,
+                        size_t size,
+                        char *error,
+                        size_t error_capacity);
 
 int cuda_vk_module_create(CudaVkContext *context,
                           const void *cubin,

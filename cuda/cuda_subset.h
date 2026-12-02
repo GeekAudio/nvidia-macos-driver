@@ -4,25 +4,43 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Experimental CUDA Driver API subset backed by the packaged HighDelay NVK
- * ICD. The thread that first calls cuInit owns stateful calls. Calls to the
- * stateful API from other threads return CUDA_ERROR_NOT_SUPPORTED. The error
- * name and string helpers are thread-independent. This prototype permits one
- * current context (created with flags == 0), the default stream, synchronous copies and
- * launches, and direct ELF64 cubin files with EM_CUDA (190) and matching
- * NVK-supported SASS. PTX, fatbins, packed launch parameters, non-default
- * streams, and the CUDA Runtime API are outside this interface. */
+/* Experimental subset of the CUDA Driver API backed by the packaged NVK ICD.
+ * This is not the complete NVIDIA Driver API. The thread that first calls
+ * cuInit owns stateful calls; calls from other threads return
+ * CUDA_ERROR_NOT_SUPPORTED. It permits one current context (created with
+ * flags == 0), synchronous copies and launches on the default stream, and
+ * compatible ELF64 CUDA cubins (EM_CUDA 190). It also accepts uncompressed
+ * sm_86 cubin fatbins. Optional bounded PTX loading from a file or memory
+ * uses the sidecar nvJitLink helper; cuModuleLoadDataEx accepts zero JIT
+ * options only. PTX JIT is not part of the default build. */
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 typedef int CUresult;
 typedef int CUdevice;
+typedef int CUjit_option;
 typedef uint64_t CUdeviceptr;
 typedef struct CUctx_st *CUcontext;
 typedef struct CUmod_st *CUmodule;
 typedef struct CUfunc_st *CUfunction;
 typedef void *CUstream;
+
+/* CUDA's stable device-attribute numbers for the small subset implemented
+ * here. Attributes without a verified mapping return NOT_SUPPORTED. */
+typedef enum CUdevice_attribute_enum {
+    CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK = 1,
+    CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X = 2,
+    CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y = 3,
+    CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z = 4,
+    CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X = 5,
+    CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y = 6,
+    CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z = 7,
+    CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK = 8,
+    CU_DEVICE_ATTRIBUTE_WARP_SIZE = 10,
+    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75,
+    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76
+} CUdevice_attribute;
 
 enum {
     CUDA_SUCCESS = 0,
@@ -33,6 +51,8 @@ enum {
     CUDA_ERROR_NO_DEVICE = 100,
     CUDA_ERROR_INVALID_DEVICE = 101,
     CUDA_ERROR_INVALID_IMAGE = 200,
+    CUDA_ERROR_INVALID_PTX = 218,
+    CUDA_ERROR_JIT_COMPILER_NOT_FOUND = 221,
     CUDA_ERROR_FILE_NOT_FOUND = 301,
     CUDA_ERROR_INVALID_CONTEXT = 201,
     CUDA_ERROR_INVALID_HANDLE = 400,
@@ -45,6 +65,9 @@ CUresult cuInit(unsigned int flags);
 CUresult cuDeviceGetCount(int *count);
 CUresult cuDeviceGet(CUdevice *device, int ordinal);
 CUresult cuDeviceGetName(char *name, int length, CUdevice device);
+CUresult cuDeviceGetAttribute(int *value, CUdevice_attribute attribute, CUdevice device);
+CUresult cuDeviceComputeCapability(int *major, int *minor, CUdevice device);
+CUresult cuDeviceTotalMem_v2(size_t *bytes, CUdevice device);
 
 CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device);
 CUresult cuCtxDestroy_v2(CUcontext context);
@@ -56,9 +79,28 @@ CUresult cuMemAlloc_v2(CUdeviceptr *device_pointer, size_t bytes);
 CUresult cuMemFree_v2(CUdeviceptr device_pointer);
 CUresult cuMemcpyHtoD_v2(CUdeviceptr destination, const void *source, size_t bytes);
 CUresult cuMemcpyDtoH_v2(void *destination, CUdeviceptr source, size_t bytes);
+CUresult cuMemcpyDtoD_v2(CUdeviceptr destination, CUdeviceptr source, size_t bytes);
+CUresult cuMemsetD8(CUdeviceptr destination, unsigned char value, unsigned int bytes);
+CUresult cuMemsetD8_v2(CUdeviceptr destination, unsigned char value, size_t bytes);
+CUresult cuMemGetAddressRange_v2(CUdeviceptr *base, size_t *size, CUdeviceptr pointer);
 
 CUresult cuModuleLoad(CUmodule *module, const char *path);
+CUresult cuModuleLoadData(CUmodule *module, const void *image);
+CUresult cuModuleLoadDataEx(CUmodule *module,
+                            const void *image,
+                            unsigned int num_options,
+                            CUjit_option *options,
+                            void **option_values);
+/* Internal loader used by the Runtime stub with a bounded embedded cubin. */
+CUresult nvkCuModuleLoadCubin(CUmodule *module, const void *image, size_t image_size);
 CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *name);
+/* Private Runtime bridge exposing cubin-verified legacy launch parameter
+ * offsets and sizes. These are not CUDA Driver API functions. */
+CUresult nvkCuFunctionGetParameterCount(CUfunction function, uint32_t *count);
+CUresult nvkCuFunctionGetParameterInfo(CUfunction function,
+                                       uint32_t ordinal,
+                                       uint32_t *offset,
+                                       uint32_t *size);
 CUresult cuLaunchKernel(CUfunction function,
                         unsigned int grid_x, unsigned int grid_y, unsigned int grid_z,
                         unsigned int block_x, unsigned int block_y, unsigned int block_z,
@@ -78,6 +120,10 @@ CUresult cuGetErrorString(CUresult error, const char **description);
 #define cuMemFree cuMemFree_v2
 #define cuMemcpyHtoD cuMemcpyHtoD_v2
 #define cuMemcpyDtoH cuMemcpyDtoH_v2
+#define cuMemcpyDtoD cuMemcpyDtoD_v2
+#define cuMemsetD8 cuMemsetD8_v2
+#define cuMemGetAddressRange cuMemGetAddressRange_v2
+#define cuDeviceTotalMem cuDeviceTotalMem_v2
 #endif
 
 #ifdef __cplusplus

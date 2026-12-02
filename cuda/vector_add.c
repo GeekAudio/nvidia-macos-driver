@@ -18,10 +18,36 @@ static int check(CUresult result, const char *operation)
 
 #define TRY(call) do { if (!check((call), #call)) goto done; } while (0)
 
+static int load_from_memory(CUmodule *module, const char *path)
+{
+    FILE *file = fopen(path, "rb");
+    unsigned char *image = NULL;
+    int ok = 0;
+    if (!file) {
+        perror(path);
+        return 0;
+    }
+    if (fseek(file, 0, SEEK_END) != 0) goto done;
+    long length = ftell(file);
+    if (length <= 0 || length > 256L * 1024 * 1024 || fseek(file, 0, SEEK_SET) != 0)
+        goto done;
+    image = malloc((size_t)length + 1);
+    if (!image || fread(image, 1, (size_t)length, file) != (size_t)length)
+        goto done;
+    image[length] = 0;  /* PTX is passed as a NUL-terminated string. */
+    ok = check(cuModuleLoadDataEx(module, image, 0, NULL, NULL), "cuModuleLoadDataEx");
+done:
+    if (!ok) fprintf(stderr, "Cannot load module from memory: %s\n", path);
+    free(image);
+    fclose(file);
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s --probe | vector_add.sm_86.cubin\n", argv[0]);
+    int from_memory = argc == 3 && strcmp(argv[1], "--memory") == 0;
+    if (!from_memory && (argc != 2 || strcmp(argv[1], "--memory") == 0)) {
+        fprintf(stderr, "usage: %s --probe | [--memory] vector_add_module\n", argv[0]);
         return EXIT_FAILURE;
     }
 
@@ -47,11 +73,24 @@ int main(int argc, char **argv)
     fflush(stdout);
     TRY(cuCtxCreate_v2(&ctx, 0, dev));
     if (strcmp(argv[1], "--probe") == 0) {
+        size_t bytes = 0;
+        int threads_per_block = 0;
+        int major = 0, minor = 0;
+        TRY(cuDeviceTotalMem_v2(&bytes, dev));
+        TRY(cuDeviceGetAttribute(&threads_per_block, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, dev));
+        printf("Device-local memory: %zu MiB; maximum threads per block: %d\n",
+               bytes / (1024 * 1024), threads_per_block);
+        if (cuDeviceComputeCapability(&major, &minor, dev) == CUDA_SUCCESS)
+            printf("Compute capability: %d.%d\n", major, minor);
         status = EXIT_SUCCESS;
         goto done;
     }
 
-    TRY(cuModuleLoad(&module, argv[1]));
+    if (from_memory) {
+        if (!load_from_memory(&module, argv[2])) goto done;
+    } else {
+        TRY(cuModuleLoad(&module, argv[1]));
+    }
     TRY(cuModuleGetFunction(&add, module, "vector_add"));
     TRY(cuMemAlloc_v2(&da, sizeof(a)));
     TRY(cuMemAlloc_v2(&db, sizeof(b)));

@@ -1,0 +1,278 @@
+#ifndef NVK_CUDNN_COMPAT_CUDNN_H
+#define NVK_CUDNN_COMPAT_CUDNN_H
+
+/* Legacy cuDNN API subset with enum values and signatures matching the
+ * cuDNN 9.28.1 public headers. This compatibility library is not NVIDIA
+ * cuDNN and intentionally does not define vendor CUDNN_VERSION macros. */
+#include <cuda_runtime_api.h>
+#include <stddef.h>
+
+#if defined(_WIN32)
+#define CUDNNWINAPI __stdcall
+#define CUDNNAPI __declspec(dllexport)
+#else
+#define CUDNNWINAPI
+#define CUDNNAPI __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+  CUDNN_STATUS_SUCCESS = 0,
+  CUDNN_STATUS_NOT_INITIALIZED = 1001,
+  CUDNN_STATUS_SUBLIBRARY_VERSION_MISMATCH = 1002,
+  CUDNN_STATUS_SERIALIZATION_VERSION_MISMATCH = 1003,
+  CUDNN_STATUS_DEPRECATED = 1004,
+  CUDNN_STATUS_LICENSE_ERROR = 1005,
+  CUDNN_STATUS_RUNTIME_IN_PROGRESS = 1006,
+  CUDNN_STATUS_RUNTIME_FP_OVERFLOW = 1007,
+  CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED = 1008,
+
+  CUDNN_STATUS_BAD_PARAM = 2000,
+  CUDNN_STATUS_INVALID_VALUE = 2001,
+  CUDNN_STATUS_BAD_PARAM_NULL_POINTER = 2002,
+  CUDNN_STATUS_BAD_PARAM_MISALIGNED_POINTER = 2003,
+  CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED = 2004,
+  CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND = 2005,
+  CUDNN_STATUS_BAD_PARAM_SIZE_INSUFFICIENT = 2006,
+  CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH = 2007,
+  CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH = 2008,
+  CUDNN_STATUS_BAD_PARAM_DUPLICATED_ENTRIES = 2009,
+  CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE = 2010,
+  CUDNN_STATUS_BAD_PARAM_CUDA_GRAPH_MISMATCH = 2011,
+  CUDNN_STATUS_BAD_PARAM_DESCRIPTOR_TYPE = 2012,
+
+  CUDNN_STATUS_NOT_SUPPORTED = 3000,
+  CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN = 3001,
+  CUDNN_STATUS_NOT_SUPPORTED_SHAPE = 3002,
+  CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE = 3003,
+  CUDNN_STATUS_NOT_SUPPORTED_LAYOUT = 3004,
+  CUDNN_STATUS_NOT_SUPPORTED_INCOMPATIBLE_CUDA_DRIVER = 3005,
+  CUDNN_STATUS_NOT_SUPPORTED_INCOMPATIBLE_CUDART = 3006,
+  CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH = 3007,
+  CUDNN_STATUS_NOT_SUPPORTED_RUNTIME_PREREQUISITE_MISSING = 3008,
+  CUDNN_STATUS_NOT_SUPPORTED_SUBLIBRARY_UNAVAILABLE = 3009,
+  CUDNN_STATUS_NOT_SUPPORTED_SHARED_MEMORY_INSUFFICIENT = 3010,
+  CUDNN_STATUS_NOT_SUPPORTED_PADDING = 3011,
+  CUDNN_STATUS_NOT_SUPPORTED_BAD_LAUNCH_PARAM = 3012,
+  CUDNN_STATUS_NOT_SUPPORTED_CUDA_GRAPH_NATIVE_API = 3013,
+  CUDNN_STATUS_NOT_SUPPORTED_INVALID_DYNAMIC_SHAPE = 3014,
+
+  CUDNN_STATUS_INTERNAL_ERROR = 4000,
+  CUDNN_STATUS_INTERNAL_ERROR_COMPILATION_FAILED = 4001,
+  CUDNN_STATUS_INTERNAL_ERROR_UNEXPECTED_VALUE = 4002,
+  CUDNN_STATUS_INTERNAL_ERROR_HOST_ALLOCATION_FAILED = 4003,
+  CUDNN_STATUS_INTERNAL_ERROR_DEVICE_ALLOCATION_FAILED = 4004,
+  CUDNN_STATUS_INTERNAL_ERROR_BAD_LAUNCH_PARAM = 4005,
+  CUDNN_STATUS_INTERNAL_ERROR_TEXTURE_CREATION_FAILED = 4006,
+
+  CUDNN_STATUS_EXECUTION_FAILED = 5000,
+  CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER = 5001,
+  CUDNN_STATUS_EXECUTION_FAILED_CUBLAS = 5002,
+  CUDNN_STATUS_EXECUTION_FAILED_CUDART = 5003,
+  CUDNN_STATUS_EXECUTION_FAILED_CURAND = 5004,
+
+  /* Deprecated aliases retained by cuDNN 9.28.1. */
+  CUDNN_STATUS_ALLOC_FAILED =
+      CUDNN_STATUS_INTERNAL_ERROR_HOST_ALLOCATION_FAILED,
+  CUDNN_STATUS_ARCH_MISMATCH = CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH,
+  CUDNN_STATUS_MAPPING_ERROR =
+      CUDNN_STATUS_INTERNAL_ERROR_TEXTURE_CREATION_FAILED,
+  CUDNN_STATUS_RUNTIME_PREREQUISITE_MISSING =
+      CUDNN_STATUS_NOT_SUPPORTED_RUNTIME_PREREQUISITE_MISSING,
+  CUDNN_STATUS_VERSION_MISMATCH = CUDNN_STATUS_SUBLIBRARY_VERSION_MISMATCH
+} cudnnStatus_t;
+
+#define CUDNN_STATUS_FULL_ERROR_CODE(category, specific_err)                   \
+  ((cudnnStatus_t)(0 + (category) + (specific_err)))
+#define CUDNN_STATUS_CATEGORY(full_error_code) ((full_error_code) / 1000 * 1000)
+#define CUDNN_STATUS_SPECIFIC_ERROR(full_error_code) ((full_error_code) % 1000)
+
+typedef enum {
+  CUDNN_DATA_FLOAT = 0,
+  CUDNN_DATA_DOUBLE = 1,
+  CUDNN_DATA_HALF = 2,
+  CUDNN_DATA_INT8 = 3,
+  CUDNN_DATA_INT32 = 4,
+  CUDNN_DATA_INT8x4 = 5,
+  CUDNN_DATA_UINT8 = 6,
+  CUDNN_DATA_UINT8x4 = 7,
+  CUDNN_DATA_INT8x32 = 8,
+  CUDNN_DATA_BFLOAT16 = 9,
+  CUDNN_DATA_INT64 = 10,
+  CUDNN_DATA_BOOLEAN = 11,
+  CUDNN_DATA_FP8_E4M3 = 12,
+  CUDNN_DATA_FP8_E5M2 = 13,
+  CUDNN_DATA_FAST_FLOAT_FOR_FP8 = 14,
+  CUDNN_DATA_FP8_E8M0 = 15,
+  CUDNN_DATA_FP4_E2M1 = 16,
+  CUDNN_DATA_INT4 = 17,
+  CUDNN_DATA_UINT4 = 18,
+  CUDNN_DATA_UINT32 = 19,
+  CUDNN_DATA_COMPLEX_FP32 = 20,
+  CUDNN_DATA_COMPLEX_FP64 = 21,
+  CUDNN_DATA_BYTE_BOOLEAN = 22,
+  CUDNN_DATA_FP8_E5M3 = 23
+} cudnnDataType_t;
+
+typedef enum {
+  CUDNN_TENSOR_NCHW = 0,
+  CUDNN_TENSOR_NHWC = 1,
+  CUDNN_TENSOR_NCHW_VECT_C = 2
+} cudnnTensorFormat_t;
+
+typedef enum {
+  CUDNN_CONVOLUTION = 0,
+  CUDNN_CROSS_CORRELATION = 1
+} cudnnConvolutionMode_t;
+
+typedef enum {
+  CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM = 0,
+  CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM = 1,
+  CUDNN_CONVOLUTION_FWD_ALGO_GEMM = 2,
+  CUDNN_CONVOLUTION_FWD_ALGO_DIRECT = 3,
+  CUDNN_CONVOLUTION_FWD_ALGO_FFT = 4,
+  CUDNN_CONVOLUTION_FWD_ALGO_FFT_TILING = 5,
+  CUDNN_CONVOLUTION_FWD_ALGO_WINOGRAD = 6,
+  CUDNN_CONVOLUTION_FWD_ALGO_WINOGRAD_NONFUSED = 7,
+  CUDNN_CONVOLUTION_FWD_ALGO_COUNT = 8
+} cudnnConvolutionFwdAlgo_t;
+
+typedef enum {
+  CUDNN_DEFAULT_MATH = 0,
+  CUDNN_TENSOR_OP_MATH = 1,
+  CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION = 2,
+  CUDNN_FMA_MATH = 3
+} cudnnMathType_t;
+
+typedef struct cudnnContext *cudnnHandle_t;
+typedef struct cudnnTensorStruct *cudnnTensorDescriptor_t;
+typedef struct cudnnFilterStruct *cudnnFilterDescriptor_t;
+typedef struct cudnnConvolutionStruct *cudnnConvolutionDescriptor_t;
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreate(cudnnHandle_t *handle);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t handle);
+CUDNNAPI const char *CUDNNWINAPI cudnnGetErrorString(cudnnStatus_t status);
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnCreateTensorDescriptor(cudnnTensorDescriptor_t *tensor_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnDestroyTensorDescriptor(cudnnTensorDescriptor_t tensor_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensor4dDescriptor(
+    cudnnTensorDescriptor_t tensor_desc, cudnnTensorFormat_t format,
+    cudnnDataType_t data_type, int n, int c, int h, int w);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensor4dDescriptorEx(
+    cudnnTensorDescriptor_t tensor_desc, cudnnDataType_t data_type, int n,
+    int c, int h, int w, int n_stride, int c_stride, int h_stride,
+    int w_stride);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensor4dDescriptor(
+    const cudnnTensorDescriptor_t tensor_desc, cudnnDataType_t *data_type,
+    int *n, int *c, int *h, int *w, int *n_stride, int *c_stride, int *h_stride,
+    int *w_stride);
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnCreateFilterDescriptor(cudnnFilterDescriptor_t *filter_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnDestroyFilterDescriptor(cudnnFilterDescriptor_t filter_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetFilter4dDescriptor(
+    cudnnFilterDescriptor_t filter_desc, cudnnDataType_t data_type,
+    cudnnTensorFormat_t format, int k, int c, int h, int w);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFilter4dDescriptor(
+    const cudnnFilterDescriptor_t filter_desc, cudnnDataType_t *data_type,
+    cudnnTensorFormat_t *format, int *k, int *c, int *h, int *w);
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnCreateConvolutionDescriptor(cudnnConvolutionDescriptor_t *conv_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnDestroyConvolutionDescriptor(cudnnConvolutionDescriptor_t conv_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolution2dDescriptor(
+    cudnnConvolutionDescriptor_t conv_desc, int pad_h, int pad_w, int stride_h,
+    int stride_w, int dilation_h, int dilation_w, cudnnConvolutionMode_t mode,
+    cudnnDataType_t compute_type);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolution2dDescriptor(
+    const cudnnConvolutionDescriptor_t conv_desc, int *pad_h, int *pad_w,
+    int *stride_h, int *stride_w, int *dilation_h, int *dilation_w,
+    cudnnConvolutionMode_t *mode, cudnnDataType_t *compute_type);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionGroupCount(
+    cudnnConvolutionDescriptor_t conv_desc, int group_count);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionGroupCount(
+    cudnnConvolutionDescriptor_t conv_desc, int *group_count);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolution2dForwardOutputDim(
+    const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnTensorDescriptor_t input_desc,
+    const cudnnFilterDescriptor_t filter_desc, int *n, int *c, int *h, int *w);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardWorkspaceSize(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
+    const cudnnFilterDescriptor_t w_desc,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnTensorDescriptor_t y_desc, cudnnConvolutionFwdAlgo_t algo,
+    size_t *size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnConvolutionForward(cudnnHandle_t handle, const void *alpha,
+                        const cudnnTensorDescriptor_t x_desc, const void *x,
+                        const cudnnFilterDescriptor_t w_desc, const void *w,
+                        const cudnnConvolutionDescriptor_t conv_desc,
+                        cudnnConvolutionFwdAlgo_t algo, void *workspace,
+                        size_t workspace_size_in_bytes, const void *beta,
+                        const cudnnTensorDescriptor_t y_desc, void *y);
+
+/* Official cuDNN 9.28.1 convolution backward algorithm values. This subset
+ * currently implements only the deterministic ALGO_1 variants. */
+typedef enum {
+  CUDNN_CONVOLUTION_BWD_FILTER_ALGO_0 = 0,
+  CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1 = 1,
+  CUDNN_CONVOLUTION_BWD_FILTER_ALGO_FFT = 2,
+  CUDNN_CONVOLUTION_BWD_FILTER_ALGO_3 = 3,
+  CUDNN_CONVOLUTION_BWD_FILTER_ALGO_WINOGRAD = 4,
+  CUDNN_CONVOLUTION_BWD_FILTER_ALGO_WINOGRAD_NONFUSED = 5,
+  CUDNN_CONVOLUTION_BWD_FILTER_ALGO_FFT_TILING = 6,
+  CUDNN_CONVOLUTION_BWD_FILTER_ALGO_COUNT = 7
+} cudnnConvolutionBwdFilterAlgo_t;
+
+typedef enum {
+  CUDNN_CONVOLUTION_BWD_DATA_ALGO_0 = 0,
+  CUDNN_CONVOLUTION_BWD_DATA_ALGO_1 = 1,
+  CUDNN_CONVOLUTION_BWD_DATA_ALGO_FFT = 2,
+  CUDNN_CONVOLUTION_BWD_DATA_ALGO_FFT_TILING = 3,
+  CUDNN_CONVOLUTION_BWD_DATA_ALGO_WINOGRAD = 4,
+  CUDNN_CONVOLUTION_BWD_DATA_ALGO_WINOGRAD_NONFUSED = 5,
+  CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT = 6
+} cudnnConvolutionBwdDataAlgo_t;
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetConvolutionBackwardDataWorkspaceSize(
+    cudnnHandle_t handle, const cudnnFilterDescriptor_t w_desc,
+    const cudnnTensorDescriptor_t dy_desc,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnTensorDescriptor_t dx_desc,
+    cudnnConvolutionBwdDataAlgo_t algo, size_t *size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardData(
+    cudnnHandle_t handle, const void *alpha,
+    const cudnnFilterDescriptor_t w_desc, const void *w,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    cudnnConvolutionBwdDataAlgo_t algo, void *workspace,
+    size_t workspace_size_in_bytes, const void *beta,
+    const cudnnTensorDescriptor_t dx_desc, void *dx);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetConvolutionBackwardFilterWorkspaceSize(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
+    const cudnnTensorDescriptor_t dy_desc,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnFilterDescriptor_t dw_desc,
+    cudnnConvolutionBwdFilterAlgo_t algo, size_t *size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardFilter(
+    cudnnHandle_t handle, const void *alpha,
+    const cudnnTensorDescriptor_t x_desc, const void *x,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    cudnnConvolutionBwdFilterAlgo_t algo, void *workspace,
+    size_t workspace_size_in_bytes, const void *beta,
+    const cudnnFilterDescriptor_t dw_desc, void *dw);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

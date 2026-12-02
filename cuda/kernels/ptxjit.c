@@ -15,6 +15,8 @@ typedef int (*jl_get_t)(jl_handle, void *);
 typedef int (*jl_destroy_t)(jl_handle *);
 
 enum { JL_INPUT_PTX = 2 };
+#define PTX_MAX_SIZE (16u * 1024u * 1024u)
+#define CUBIN_MAX_SIZE (256u * 1024u * 1024u)
 static jl_create_t jl_create;
 static jl_add_t jl_add;
 static jl_complete_t jl_complete;
@@ -53,6 +55,11 @@ static unsigned char *read_file(const char *path, size_t *size_out) {
         return NULL;
     }
     size_t size = (size_t)end;
+    if (size == 0 || size > PTX_MAX_SIZE) {
+        fprintf(stderr, "ptxjit: PTX must contain 1 to %u bytes\n", PTX_MAX_SIZE);
+        fclose(file);
+        return NULL;
+    }
     unsigned char *data = malloc(size + 1);
     if (!data || fread(data, 1, size, file) != size) {
         fprintf(stderr, "ptxjit: failed to read %s\n", path);
@@ -142,7 +149,7 @@ int main(int argc, char **argv) {
     } else {
         size_t cubin_size = 0;
         result = jl_cubin_size(handle, &cubin_size);
-        if (result || cubin_size == 0) {
+        if (result || cubin_size == 0 || cubin_size > CUBIN_MAX_SIZE) {
             fprintf(stderr, "ptxjit: could not get linked cubin size (code %d)\n", result);
             print_error_log(handle);
             exit_code = 1;

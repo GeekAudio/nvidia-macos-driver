@@ -1,6 +1,7 @@
 #include "cuda_subset.h"
 
 #include "backend.h"
+#include "ptx_loader.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -31,10 +32,16 @@ struct CUmod_st {
     struct CUmod_st *next;
 };
 
+struct CudaKernelParameter {
+    uint32_t offset;
+    uint32_t size;
+};
+
 struct CUfunc_st {
     CUmodule module;
     CudaVkFunction *vk;
     uint32_t parameter_count;
+    struct CudaKernelParameter parameters[CUDA_KERNEL_MAX_PARAMETERS];
     bool live;
     struct CUfunc_st *next;
 };
@@ -244,18 +251,22 @@ static int find_elf_section(const uint8_t *image,
 /* CUDA's kernelParams form is a pointer array, but Vulkan's NVX launch also
  * needs the array length. NVIDIA stores that count as EIATTR_KPARAM_INFO
  * records in each cubin function's .nv.info.<name> section. */
-static CUresult read_kernel_parameter_count(const uint8_t *image,
-                                            size_t image_size,
-                                            const char *name,
-                                            uint32_t *parameter_count)
+static CUresult read_kernel_parameters(const uint8_t *image,
+                                       size_t image_size,
+                                       const char *name,
+                                       struct CudaKernelParameter *parameters,
+                                       uint32_t *parameter_count)
 {
     char section_name[512];
     struct ElfSectionView section = {0};
     bool seen_ordinals[CUDA_KERNEL_MAX_PARAMETERS] = {false};
     uint32_t count = 0;
 
-    if (strlen(name) > sizeof(section_name) - sizeof(".nv.info."))
+    if (!parameters || !parameter_count ||
+        strlen(name) > sizeof(section_name) - sizeof(".nv.info."))
         return CUDA_ERROR_INVALID_VALUE;
+    memset(parameters, 0,
+           CUDA_KERNEL_MAX_PARAMETERS * sizeof(parameters[0]));
     snprintf(section_name, sizeof(section_name), ".text.%s", name);
     if (!find_elf_section(image, image_size, section_name, &section))
         return CUDA_ERROR_NOT_FOUND;
@@ -278,9 +289,22 @@ static CUresult read_kernel_parameter_count(const uint8_t *image,
                 if (payload_size != 12 || count == CUDA_KERNEL_MAX_PARAMETERS)
                     return CUDA_ERROR_INVALID_IMAGE;
                 const uint16_t ordinal = read_u16_le(section.bytes + offset + 4);
+                const uint16_t parameter_offset = read_u16_le(section.bytes + offset + 6);
+                const uint32_t flags = read_u32_le(section.bytes + offset + 8);
+                const uint32_t size_words = (flags >> 20) & 0xfffu;
                 if (ordinal >= CUDA_KERNEL_MAX_PARAMETERS || seen_ordinals[ordinal])
                     return CUDA_ERROR_INVALID_IMAGE;
                 seen_ordinals[ordinal] = true;
+                parameters[ordinal].offset = parameter_offset;
+                /* The current Driver launch path needs only the ordinal count.
+                 * Preserve that path when the exact legacy argument size cannot
+                 * be decoded; cudaLaunch rejects unknown sizes explicitly. */
+                if (size_words != 0) {
+                    const uint32_t candidate_size = size_words * 4u;
+                    if ((uint64_t)parameter_offset + candidate_size <=
+                        (uint64_t)UINT16_MAX + 1u)
+                        parameters[ordinal].size = candidate_size;
+                }
                 ++count;
             }
             offset += payload_size;
@@ -297,6 +321,18 @@ static CUresult read_kernel_parameter_count(const uint8_t *image,
     for (uint32_t ordinal = 0; ordinal < count; ++ordinal)
         if (!seen_ordinals[ordinal])
             return CUDA_ERROR_INVALID_IMAGE;
+    for (uint32_t left = 0; left < count; ++left) {
+        const uint64_t left_end = (uint64_t)parameters[left].offset + parameters[left].size;
+        for (uint32_t right = left + 1; right < count; ++right) {
+            if (parameters[left].offset == parameters[right].offset)
+                return CUDA_ERROR_INVALID_IMAGE;
+            if (parameters[left].size == 0 || parameters[right].size == 0)
+                continue;
+            const uint64_t right_end = (uint64_t)parameters[right].offset + parameters[right].size;
+            if (parameters[left].offset < right_end && parameters[right].offset < left_end)
+                return CUDA_ERROR_INVALID_IMAGE;
+        }
+    }
     *parameter_count = count;
     return CUDA_SUCCESS;
 }
@@ -462,6 +498,22 @@ CUresult cuDeviceGetName(char *name, int length, CUdevice device)
         device_name = "NVIDIA GPU via NVK";
     snprintf(name, (size_t)length, "%s", device_name);
     return CUDA_SUCCESS;
+}
+
+CUresult nvkCuDeviceGetVulkanInfo(VkPhysicalDeviceProperties *properties,
+                                  VkPhysicalDeviceMemoryProperties *memory_properties)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    CUresult result = ensure_vulkan_context();
+    if (result != CUDA_SUCCESS)
+        return result;
+    return cuda_vk_device_info(g_vk_context, properties, memory_properties) == 0
+               ? CUDA_SUCCESS
+               : CUDA_ERROR_UNKNOWN;
 }
 
 CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
@@ -657,42 +709,175 @@ CUresult cuMemcpyDtoH_v2(void *destination, CUdeviceptr source, size_t bytes)
     return CUDA_SUCCESS;
 }
 
-CUresult cuModuleLoad(CUmodule *module, const char *path)
+CUresult cuMemcpyDtoD_v2(CUdeviceptr destination, CUdeviceptr source, size_t bytes)
 {
     CUcontext context;
-    CUmodule created;
-    uint8_t *image = NULL;
-    size_t image_size = 0;
+    struct CudaAllocation *destination_allocation;
+    struct CudaAllocation *source_allocation;
+    size_t destination_offset;
+    size_t source_offset;
     char error[512] = {0};
     CUresult owner_result = require_owner_thread();
     if (owner_result != CUDA_SUCCESS)
         return owner_result;
-    CUresult result = current_context(&context);
 
+    CUresult result = current_context(&context);
     if (result != CUDA_SUCCESS)
         return result;
-    if (!module || !path)
+    if (!destination || !source)
         return CUDA_ERROR_INVALID_VALUE;
 
-    result = read_cubin_file(path, &image, &image_size);
+    result = find_buffer_range(context, destination, bytes,
+                               &destination_allocation, &destination_offset);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = find_buffer_range(context, source, bytes,
+                               &source_allocation, &source_offset);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (cuda_vk_buffer_copy(destination_allocation->vk, destination_offset,
+                            source_allocation->vk, source_offset, bytes,
+                            error, sizeof(error)) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    return CUDA_SUCCESS;
+}
+
+static CUresult memset_device_range(CUdeviceptr destination,
+                                   unsigned char value,
+                                   size_t bytes)
+{
+    CUcontext context;
+    struct CudaAllocation *allocation;
+    size_t offset;
+    char error[512] = {0};
+    CUresult result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!destination)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = find_buffer_range(context, destination, bytes, &allocation, &offset);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (cuda_vk_buffer_fill(allocation->vk, offset, value, bytes,
+                            error, sizeof(error)) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    return CUDA_SUCCESS;
+}
+
+#undef cuMemsetD8
+CUresult cuMemsetD8(CUdeviceptr destination, unsigned char value, unsigned int bytes)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    return memset_device_range(destination, value, bytes);
+}
+
+CUresult cuMemsetD8_v2(CUdeviceptr destination, unsigned char value, size_t bytes)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    return memset_device_range(destination, value, bytes);
+}
+
+CUresult cuMemGetAddressRange_v2(CUdeviceptr *base, size_t *size, CUdeviceptr pointer)
+{
+    CUcontext context;
+    struct CudaAllocation *allocation;
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+
+    CUresult result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if ((!base && !size) || !pointer)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = find_buffer_range(context, pointer, 1, &allocation, NULL);
+    if (result != CUDA_SUCCESS)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (base)
+        *base = allocation->address;
+    if (size)
+        *size = allocation->size;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuModuleLoad(CUmodule *module, const char *path)
+{
+    uint8_t *image = NULL;
+    size_t image_size = 0;
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!module || !path)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult context_result = current_context(NULL);
+    if (context_result != CUDA_SUCCESS)
+        return context_result;
+
+    CUresult result = read_cubin_file(path, &image, &image_size);
+    if (result == CUDA_ERROR_INVALID_IMAGE) {
+        char error[512] = {0};
+        if (nvk_ptx_compile_file(path, &image, &image_size,
+                                 error, sizeof(error)) != 0) {
+            if (error[0])
+                fprintf(stderr, "cuda_subset: PTX compilation failed: %s\n", error);
+            return CUDA_ERROR_INVALID_IMAGE;
+        }
+        result = nvkCuModuleLoadCubin(module, image, image_size);
+        free(image);
+        return result;
+    }
     if (result != CUDA_SUCCESS)
         return result;
 
+    result = nvkCuModuleLoadCubin(module, image, image_size);
+    free(image);
+    return result;
+}
+
+CUresult nvkCuModuleLoadCubin(CUmodule *module,
+                              const void *image,
+                              size_t image_size)
+{
+    CUcontext context;
+    CUmodule created;
+    char error[512] = {0};
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+
+    CUresult result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!module || !image || image_size == 0 || image_size > CUDA_CUBIN_MAX_SIZE)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!valid_cubin_elf(image, image_size))
+        return CUDA_ERROR_INVALID_IMAGE;
+
     created = calloc(1, sizeof(*created));
-    if (!created) {
-        free(image);
+    if (!created)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+
+    uint8_t *image_copy = malloc(image_size);
+    if (!image_copy) {
+        free(created);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    if (cuda_vk_module_create(context->vk, image, image_size, &created->vk,
+    memcpy(image_copy, image, image_size);
+
+    if (cuda_vk_module_create(context->vk, image_copy, image_size, &created->vk,
                                error, sizeof(error)) != 0) {
         fprintf(stderr, "cuda_subset: cubin load failed: %s\n",
                 error[0] ? error : "unknown NVK backend error");
-        free(image);
+        free(image_copy);
         free(created);
         return CUDA_ERROR_INVALID_IMAGE;
     }
     created->context = context;
-    created->image = image;
+    created->image = image_copy;
     created->image_size = image_size;
     created->live = true;
     created->next = g_modules;
@@ -723,8 +908,9 @@ CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *
     created = calloc(1, sizeof(*created));
     if (!created)
         return CUDA_ERROR_OUT_OF_MEMORY;
-    result = read_kernel_parameter_count(live_module->image, live_module->image_size,
-                                         name, &created->parameter_count);
+    result = read_kernel_parameters(live_module->image, live_module->image_size,
+                                    name, created->parameters,
+                                    &created->parameter_count);
     if (result != CUDA_SUCCESS) {
         free(created);
         return result;
@@ -741,6 +927,40 @@ CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *
     created->next = g_functions;
     g_functions = created;
     *function = created;
+    return CUDA_SUCCESS;
+}
+
+CUresult nvkCuFunctionGetParameterCount(CUfunction function, uint32_t *count)
+{
+    if (!count)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    CUfunction live_function = find_live_function(function);
+    if (!live_function)
+        return CUDA_ERROR_INVALID_HANDLE;
+    *count = live_function->parameter_count;
+    return CUDA_SUCCESS;
+}
+
+CUresult nvkCuFunctionGetParameterInfo(CUfunction function,
+                                       uint32_t ordinal,
+                                       uint32_t *offset,
+                                       uint32_t *size)
+{
+    if (!offset || !size)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    CUfunction live_function = find_live_function(function);
+    if (!live_function)
+        return CUDA_ERROR_INVALID_HANDLE;
+    if (ordinal >= live_function->parameter_count)
+        return CUDA_ERROR_INVALID_VALUE;
+    *offset = live_function->parameters[ordinal].offset;
+    *size = live_function->parameters[ordinal].size;
     return CUDA_SUCCESS;
 }
 
@@ -906,6 +1126,8 @@ static const char *error_name(CUresult error)
     case CUDA_ERROR_NO_DEVICE: return "CUDA_ERROR_NO_DEVICE";
     case CUDA_ERROR_INVALID_DEVICE: return "CUDA_ERROR_INVALID_DEVICE";
     case CUDA_ERROR_INVALID_IMAGE: return "CUDA_ERROR_INVALID_IMAGE";
+    case CUDA_ERROR_INVALID_PTX: return "CUDA_ERROR_INVALID_PTX";
+    case CUDA_ERROR_JIT_COMPILER_NOT_FOUND: return "CUDA_ERROR_JIT_COMPILER_NOT_FOUND";
     case CUDA_ERROR_FILE_NOT_FOUND: return "CUDA_ERROR_FILE_NOT_FOUND";
     case CUDA_ERROR_INVALID_CONTEXT: return "CUDA_ERROR_INVALID_CONTEXT";
     case CUDA_ERROR_INVALID_HANDLE: return "CUDA_ERROR_INVALID_HANDLE";
@@ -927,6 +1149,8 @@ static const char *error_description(CUresult error)
     case CUDA_ERROR_NO_DEVICE: return "no usable NVIDIA device was found through the NVK Vulkan backend";
     case CUDA_ERROR_INVALID_DEVICE: return "the requested CUDA device index is invalid";
     case CUDA_ERROR_INVALID_IMAGE: return "the module is not a compatible ELF cubin or its kernel metadata is invalid";
+    case CUDA_ERROR_INVALID_PTX: return "the PTX module is invalid or could not be compiled";
+    case CUDA_ERROR_JIT_COMPILER_NOT_FOUND: return "the optional PTX JIT compiler is unavailable";
     case CUDA_ERROR_FILE_NOT_FOUND: return "the cubin file does not exist";
     case CUDA_ERROR_INVALID_CONTEXT: return "there is no current CUDA context or the context is invalid";
     case CUDA_ERROR_INVALID_HANDLE: return "the module or function handle is invalid";

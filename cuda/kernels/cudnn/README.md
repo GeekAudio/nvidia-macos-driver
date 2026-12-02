@@ -1,0 +1,55 @@
+# FP32 2D convolution kernels
+
+These files provide narrow cuDNN-compatible FP32 forward and gradient kernels. They use contiguous NCHW tensors and OIHW filters. Both implement groups, stride, symmetric padding, dilation, and alpha/beta accumulation. A zero beta skips the read of the destination tensor.
+
+## Forward
+
+`conv2d_f32.cu` provides `nvk_cudnn_conv2d_f32`, with one thread gathering each output element. Mode 0 performs cross-correlation. Mode 1 reverses the filter in both spatial dimensions for mathematical convolution.
+
+## Backward
+
+`conv2d_backward_f32.cu` provides one entry, `nvk_cudnn_conv2d_backward_f32`. Each thread gathers one destination gradient element. The shared 104-byte parameter structure remains `conv2d_f32_abi.h`:
+
+- `mode & 1`: 0 for cross-correlation, 1 for convolution with the spatial filter flip.
+- `mode & 2`: 0 computes dX; 2 computes dW.
+- dX mode: `x` points to the dX destination, `w` to the forward weights, and `y` to dY.
+- dW mode: `x` points to the forward input, `w` to the dW destination, and `y` to dY.
+
+The host must bound each tensor and the selected gradient destination to fewer than 2^32 elements. Flat indices and divisions are 32-bit; tensor address offsets use 64-bit arithmetic. The dX inverse-stride coordinates use unsigned 32-bit arithmetic with underflow and divisibility checks. Coordinate spans must fit the host's validated signed 32-bit bounds.
+
+## Rebuild
+
+The PTX is generated from CUDA C with Clang/LLVM 21.1.8's NVPTX backend. nvJitLink 12.9.86 links each PTX input into a compact sm_86 cubin. The runtime imports the prebuilt cubin through `VK_NVX_binary_import`; it does not require a CUDA compiler or JIT linker.
+
+With a Clang and `llc` build that has NVPTX support, plus nvJitLink 12.9.86:
+
+```sh
+# Forward
+CLANG=clang LLC=llc ./cuda/kernels/cudnn/build_ptx.sh
+./cuda/kernels/cudnn/build_cubin.sh ./cuda/build/ptxjit /path/to/libnvJitLink.so.12
+
+# Backward
+CLANG=clang LLC=llc ./cuda/kernels/cudnn/build_ptx.sh \
+  ./cuda/kernels/cudnn/conv2d_backward_f32.cu \
+  ./cuda/kernels/cudnn/conv2d_backward_f32.ptx
+./cuda/kernels/cudnn/build_cubin.sh ./cuda/build/ptxjit \
+  /path/to/libnvJitLink.so.12 \
+  ./cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin \
+  ./cuda/kernels/cudnn/conv2d_backward_f32.ptx
+```
+
+Each cubin has one visible kernel parameter matching the shared ABI and no text relocations or 64-bit integer division helper.
+
+## Validation and limits
+
+Three small forward-convolution cases passed comparison against a CPU reference on sm_86. Two backward cases ran on sm_86 and covered both dX and dW; each reported maximum error 0. Larger shapes, performance, other GPU architectures, other data types, and non-contiguous layouts remain unvalidated. These kernels do not implement the complete cuDNN API.
+
+SHA-256:
+
+- Forward CUDA C: `f2ff6be0a063db79e6b899e12c292056266f6f59769a9a70512172ef00464f9f`
+- Forward PTX: `307320c42be73cc7a4ea35497a138315e199a3525087fa39382a59c7a519162e`
+- Forward sm_86 cubin: `37a6756774a9e1fa258f0e85ac6b81b372209c96182865fde1e6474fb0b0e81e`
+- Backward CUDA C: `305f58c26e1b213666e7f92ac8a146ee19e1463a9b0ab6efc25e8ab84306678c`
+- Backward PTX: `6a6026f011944d5aa5262957549def9c773a230e71d3b02a09d8e871639e7882`
+- Backward sm_86 cubin: `318efbab2b69e29cf0209b21971d32e6c318cb6937ab283f556c8b92105386fd`
+- Shared ABI header: `50dca5a064ef418fec804c1162168396b3f10f3fe83b2f4f39b00931632fa262`

@@ -1,0 +1,478 @@
+#!/bin/bash
+set -euo pipefail
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+REPO_ROOT=$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)
+BUILD_DIR="$REPO_ROOT/cuda/build"
+OUTPUT_DIR="$REPO_ROOT/cuda/build/out"
+ALLOW_DIRTY=0
+
+usage() {
+    cat <<'EOF'
+Usage: cuda/package-sdk.sh [--build-dir DIR] [--output-dir DIR] [--allow-dirty]
+
+Package an already-built x86_64 NVK CUDA compatibility SDK without building
+the driver, fetching tools, or running GPU tests. Dirty SDK inputs need the
+explicit --allow-dirty option and receive a unique dirty revision suffix.
+EOF
+}
+
+while (($#)); do
+    case "$1" in
+        --build-dir)
+            (($# >= 2)) || { usage >&2; exit 2; }
+            BUILD_DIR=$2
+            shift 2
+            ;;
+        --output-dir)
+            (($# >= 2)) || { usage >&2; exit 2; }
+            OUTPUT_DIR=$2
+            shift 2
+            ;;
+        --allow-dirty)
+            ALLOW_DIRTY=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'package-sdk.sh: unknown argument: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+resolve_directory() {
+    local requested=$1
+    if [[ $requested != /* ]]; then
+        requested="$PWD/$requested"
+    fi
+    (CDPATH='' cd -- "$requested" && pwd -P)
+}
+
+fail() {
+    printf 'package-sdk.sh: %s\n' "$*" >&2
+    exit 1
+}
+
+BUILD_DIR=$(resolve_directory "$BUILD_DIR") || fail 'build directory does not exist'
+mkdir -p "$OUTPUT_DIR"
+OUTPUT_DIR=$(resolve_directory "$OUTPUT_DIR") || fail 'cannot resolve output directory'
+
+git_commit=$(git -C "$REPO_ROOT" rev-parse HEAD)
+[[ $git_commit =~ ^[0-9a-f]{40}$ ]] || fail 'cannot determine the source commit'
+git_short=${git_commit:0:12}
+
+# Track the source and packaging inputs for this SDK.
+git_input_paths=(
+    LICENSE
+    cuda/
+    dlss/elfhost.c
+    dlss/elfhost.h
+    dlss/lnxlibc.c
+    dlss/lnxlibc.h
+)
+dirty_inputs=$(git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=all \
+    --ignore-submodules=all -- "${git_input_paths[@]}")
+git_dirty=0
+[[ -z $dirty_inputs ]] || git_dirty=1
+
+if ((git_dirty && !ALLOW_DIRTY)); then
+    printf 'Dirty SDK inputs:\n%s\n' "$dirty_inputs" >&2
+    fail 'SDK inputs are dirty; commit them or pass --allow-dirty for a clearly labeled local snapshot'
+fi
+
+if ((git_dirty)); then
+    dirty_suffix="$(date -u '+dirty-%Y%m%dT%H%M%SZ')-pid$$"
+    revision="$git_short-$dirty_suffix"
+    tree_state=dirty
+else
+    revision=$git_short
+    tree_state=clean
+fi
+
+package_name="nvk-cuda-sdk-sm86-macos-x86_64-$revision"
+archive_name="$package_name.tar.gz"
+archive_path="$OUTPUT_DIR/$archive_name"
+checksum_path="$archive_path.sha256"
+[[ ! -e $archive_path && ! -L $archive_path ]] || fail "refusing to replace $archive_path"
+[[ ! -e $checksum_path && ! -L $checksum_path ]] || fail "refusing to replace $checksum_path"
+
+for tool in clang codesign lipo otool shasum sort tar; do
+    command -v "$tool" >/dev/null 2>&1 || fail "required macOS tool is missing: $tool"
+done
+
+required_build_files=(
+    libcuda_nvk.dylib
+    libcudart_nvk.dylib
+    libcublas_nvk.dylib
+    libcudnn_nvk.dylib
+    ptxjit
+    vector_add
+    matmul
+    runtime_matmul
+    gemm_ex
+    runtime_vector_add
+    cudnn_forward
+    cudnn_backward
+    clang_host_vector_add
+    make_nvfatbin
+)
+for name in "${required_build_files[@]}"; do
+    [[ -f $BUILD_DIR/$name && ! -L $BUILD_DIR/$name ]] || fail "missing built file: $BUILD_DIR/$name"
+done
+
+stage=$(mktemp -d "${TMPDIR:-/tmp}/nvk-cuda-sdk-stage.XXXXXX")
+temporary_archive="$OUTPUT_DIR/.$archive_name.tmp.$$"
+temporary_checksum="$OUTPUT_DIR/.$archive_name.sha256.tmp.$$"
+published_archive=
+
+cleanup() {
+    rm -rf "$stage"
+    rm -f "$temporary_archive" "$temporary_checksum"
+    if [[ -n $published_archive && -e $published_archive && ! -e $checksum_path ]]; then
+        rm -f "$published_archive"
+    fi
+}
+trap cleanup EXIT
+
+package_root="$stage/$package_name"
+mkdir -p \
+    "$package_root/bin" \
+    "$package_root/include" \
+    "$package_root/examples" \
+    "$package_root/tests" \
+    "$package_root/dlss" \
+    "$package_root/cuda/kernels/macuda" \
+    "$package_root/cuda/kernels/cudnn" \
+    "$package_root/licenses/macuda"
+
+copy_built() {
+    local name=$1
+    install -m 755 "$BUILD_DIR/$name" "$package_root/bin/$name"
+}
+
+copy_source() {
+    local source=$1
+    local destination=$2
+    local mode=${3:-644}
+    [[ -f $REPO_ROOT/$source && ! -L $REPO_ROOT/$source ]] ||
+        fail "missing or non-regular SDK input: $source"
+    install -m "$mode" "$REPO_ROOT/$source" "$package_root/$destination"
+}
+
+for name in "${required_build_files[@]}"; do
+    copy_built "$name"
+done
+
+for link in libcuda libcudart libcublas libcudnn; do
+    ln -s "${link}_nvk.dylib" "$package_root/bin/$link.dylib"
+    [[ $(readlink "$package_root/bin/$link.dylib") == "${link}_nvk.dylib" &&
+        -e $package_root/bin/$link.dylib ]] || fail "invalid compatibility symlink: $link.dylib"
+done
+
+copy_source cuda/cuda_subset.h include/cuda_subset.h
+copy_source cuda/cuda_subset.h include/cuda.h
+copy_source cuda/include/cuda_runtime.h include/cuda_runtime.h
+copy_source cuda/include/cuda_runtime_api.h include/cuda_runtime_api.h
+copy_source cuda/include/cublas_v2.h include/cublas_v2.h
+copy_source cuda/include/cudnn.h include/cudnn.h
+
+copy_source cuda/vector_add.c examples/vector_add.c
+copy_source cuda/matmul.c examples/matmul.c
+copy_source cuda/runtime_vector_add.cpp examples/runtime_vector_add.cpp
+copy_source cuda/tests/runtime_matmul.c tests/runtime_matmul.c
+copy_source cuda/tests/gemm_ex.c tests/gemm_ex.c
+copy_source cuda/tests/cudnn_forward.c tests/cudnn_forward.c
+copy_source cuda/tests/cudnn_backward.c tests/cudnn_backward.c
+copy_source cuda/tests/clang_host_stub.cu tests/clang_host_stub.cu
+copy_source cuda/tests/clang_host_compat.h tests/clang_host_compat.h
+copy_source cuda/tests/make_nvfatbin.c tests/make_nvfatbin.c
+
+copy_source cuda/kernels/README.md cuda/kernels/README.md
+copy_source cuda/kernels/ptxjit.c cuda/kernels/ptxjit.c
+copy_source cuda/kernels/rebuild-fixture-nvjitlink.sh cuda/kernels/rebuild-fixture-nvjitlink.sh 755
+copy_source cuda/kernels/vector_add.cu cuda/kernels/vector_add.cu
+copy_source cuda/kernels/vector_add.ptx cuda/kernels/vector_add.ptx
+copy_source cuda/kernels/vector_add.clang.ptx cuda/kernels/vector_add.clang.ptx
+copy_source cuda/kernels/compile-cu-sm86-ptx.sh cuda/kernels/compile-cu-sm86-ptx.sh 755
+copy_source cuda/kernels/build-cu-app.sh cuda/kernels/build-cu-app.sh 755
+copy_source cuda/kernels/vector_add.sm_86.cubin cuda/kernels/vector_add.sm_86.cubin
+copy_source cuda/kernels/vector_add.sm_86.nvfatbin cuda/kernels/vector_add.sm_86.nvfatbin
+copy_source cuda/kernels/macuda/LICENSE licenses/macuda/LICENSE
+copy_source cuda/kernels/macuda/README.md cuda/kernels/macuda/README.md
+copy_source cuda/kernels/macuda/gemm.sm_86.cubin cuda/kernels/macuda/gemm.sm_86.cubin
+copy_source cuda/kernels/macuda/tinyblas_gemm_f32.cu cuda/kernels/macuda/tinyblas_gemm_f32.cu
+copy_source cuda/kernels/cudnn/README.md cuda/kernels/cudnn/README.md
+copy_source cuda/kernels/cudnn/build_cubin.sh cuda/kernels/cudnn/build_cubin.sh 755
+copy_source cuda/kernels/cudnn/build_ptx.sh cuda/kernels/cudnn/build_ptx.sh 755
+copy_source cuda/kernels/cudnn/conv2d_f32.cu cuda/kernels/cudnn/conv2d_f32.cu
+copy_source cuda/kernels/cudnn/conv2d_f32.ptx cuda/kernels/cudnn/conv2d_f32.ptx
+copy_source cuda/kernels/cudnn/conv2d_f32.sm_86.cubin cuda/kernels/cudnn/conv2d_f32.sm_86.cubin
+copy_source cuda/kernels/cudnn/conv2d_f32_abi.h cuda/kernels/cudnn/conv2d_f32_abi.h
+copy_source cuda/kernels/cudnn/conv2d_backward_f32.cu cuda/kernels/cudnn/conv2d_backward_f32.cu
+copy_source cuda/kernels/cudnn/conv2d_backward_f32.ptx cuda/kernels/cudnn/conv2d_backward_f32.ptx
+copy_source cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin
+copy_source dlss/elfhost.c dlss/elfhost.c
+copy_source dlss/elfhost.h dlss/elfhost.h
+copy_source dlss/lnxlibc.c dlss/lnxlibc.c
+copy_source dlss/lnxlibc.h dlss/lnxlibc.h
+copy_source LICENSE LICENSE
+
+verify_sha256() {
+    local path=$1
+    local expected=$2
+    local actual
+    [[ -f $path && ! -L $path ]] || fail "missing fixture: $path"
+    actual=$(shasum -a 256 "$path" | awk '{print $1}')
+    [[ $actual == "$expected" ]] || fail "fixture SHA-256 mismatch: $path ($actual)"
+}
+
+verify_nvptx_fixture() {
+    local path=$1
+    local kernel=$2
+    grep -Fqx '.target sm_86' "$path" || fail "fixture is not targeted at sm_86: $path"
+    grep -Eq '^\.version 7\.[0-9]+$' "$path" || fail "fixture has no supported PTX version: $path"
+    grep -Fq ".visible .entry $kernel(" "$path" || fail "fixture is missing kernel entry $kernel: $path"
+}
+
+verify_sha256 "$REPO_ROOT/cuda/kernels/vector_add.clang.ptx" \
+    4c2b8926166d29acd648e3cc6ea9bff06a26d94edc2c400baec8db0fb80474e6
+verify_sha256 "$REPO_ROOT/cuda/kernels/vector_add.sm_86.nvfatbin" \
+    343cbe0dbc4ce0e84d7cad4952cc3cf20882d16915feb4410c56a1cd678b096a
+verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/vector_add.clang.ptx" vector_add
+verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/conv2d_f32.ptx" nvk_cudnn_conv2d_f32
+verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/conv2d_backward_f32.ptx" nvk_cudnn_conv2d_backward_f32
+
+cat > "$package_root/VERSION" <<EOF
+package=NVK CUDA compatibility SDK
+source_commit=$git_commit
+sdk_inputs=$tree_state
+architecture=x86_64
+target_gpu=RTX 3080 sm_86
+EOF
+
+cat > "$package_root/README.txt" <<'EOF'
+NVK CUDA Compatibility SDK for Intel macOS
+
+This experimental SDK provides a limited CUDA Driver API, CUDA Runtime API,
+cuBLAS-compatible matrix multiplication library, and cuDNN-compatible FP32 2D
+forward and backward convolution calls. It is for native
+x86_64 macOS host programs that load compatible NVIDIA sm_86 cubins. Its GPU
+backend is the NVIDIA NVK Vulkan ICD supplied by the installed GeekAudio /
+HighDelay driver. It is not an NVIDIA CUDA Toolkit and does not include NVCC,
+NVRTC, NVIDIA driver libraries, or a model.
+
+Requirements
+
+- Intel x86_64 macOS.
+- An installed NVK driver with a compatible NVIDIA GPU and
+  VK_NVX_binary_import. RTX 3080 / GA102 sm_86 is the tested configuration.
+- Xcode Command Line Tools to compile native macOS host programs.
+
+Use the test programs
+
+From this extracted directory, run:
+
+  ./bin/vector_add ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/matmul ./cuda/kernels/macuda/gemm.sm_86.cubin
+  ./bin/runtime_vector_add ./cuda/kernels/vector_add.sm_86.cubin
+  NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin ./bin/runtime_matmul
+  NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin ./bin/gemm_ex
+  NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin ./bin/cudnn_forward
+  NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin \
+    NVK_CUDNN_BACKWARD_CUBIN=./cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin \
+    ./bin/cudnn_backward
+  ./bin/clang_host_vector_add
+
+Each executable has an @loader_path runpath to the libraries in ./bin.
+The cuBLAS and cuDNN tests use the fixture paths set in the commands above.
+The driver library opens the installed NVK ICD directly. It uses
+/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib by default; set
+CUDA_VK_ICD_LIBRARY to another installed NVK library when needed. VK_DRIVER_FILES
+does not select the ICD for this direct library lookup.
+
+The Clang host-launch sample embeds the checked-in NVIDIA-generated fatbin and
+submits its kernel through the Runtime API. cuda/kernels/vector_add.clang.ptx
+is a separate PTX image generated from vector_add.cu for inspection; the sample
+uses the prebuilt cubin embedded in the fatbin. The package includes build
+scripts and sources, but no LLVM toolchain or NVIDIA .so files.
+
+Build one CUDA source into an executable
+
+The optional script compiles the supplied .cu device source with Clang/LLVM,
+links its sm_86 PTX using nvJitLink, wraps the cubin with NVIDIA nvFatbin, and
+builds a macOS host executable. It needs an LLVM build with NVPTX support plus
+compatible Linux x86_64 libnvJitLink.so.12 and libnvfatbin.so.12 files supplied
+by you. The SDK does not download or bundle those tools or libraries.
+
+  OUTPUT_DIR=$(mktemp -d)
+  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 \
+  NVK_CUDA_NVFATBIN=/path/to/libnvfatbin.so.12 \
+  CLANG=/path/to/llvm/bin/clang LLC=/path/to/llvm/bin/llc \
+  HOST_CLANG=clang++ \
+    ./cuda/kernels/build-cu-app.sh \
+    ./tests/clang_host_stub.cu "$OUTPUT_DIR/vector_add"
+
+To create a fatbin directly from an existing cubin, provide NVIDIA's
+libnvfatbin.so.12 to the small helper. The shared library remains external:
+
+  ./bin/make_nvfatbin /path/to/libnvfatbin.so.12 \
+    ./cuda/kernels/vector_add.sm_86.cubin \
+    "$OUTPUT_DIR/vector_add.sm_86.nvfatbin" vector_add
+
+Link a native host application
+
+Use these headers with the matching libraries in ./bin. Keep the SDK at its
+final location before compiling, then embed that location as an rpath. For
+example:
+
+  clang++ -I/path/to/sdk/include app.cpp \
+    -L/path/to/sdk/bin -lcudart -lcublas -lcuda \
+    -Wl,-rpath,/path/to/sdk/bin -o app
+
+The implementation supports synchronous default-stream calls on one owner
+thread. The cuBLAS subset provides FP32, FP16, and BF16 GEMM. The cuDNN subset
+provides FP32 NCHW/OIHW forward convolution and backward-data / backward-filter
+operations using ALGO_1. The headers describe supported entry points.
+Unsupported options return an error. Kernel inputs can be prebuilt sm_86 cubins. The included PTX
+fixture can be compiled at module load if a compatible NVIDIA Linux x86_64
+nvJitLink 12.9 library is supplied separately through NVK_CUDA_NVJITLINK.
+That optional PTX path does not include or install NVIDIA software.
+
+Build and licensing
+
+This archive contains built libraries, matching headers, examples, tests,
+fixtures, and checksums. It does not contain the driver source or CUDA compiler
+toolchain. The root LICENSE governs this repository component.
+licenses/macuda/LICENSE covers the separately identified macuda GEMM fixture.
+See cuda/kernels/README.md and cuda/kernels/macuda/README.md for fixture
+provenance and source details. tests/clang_host_stub.cu and
+tests/clang_host_compat.h are the Clang host-launch source. tests/make_nvfatbin.c
+and dlss/ contain the small helper's source; the NVIDIA fatbin and Clang PTX
+fixtures are under cuda/kernels/.
+
+Verify file integrity with:
+
+  shasum -a 256 -c SHA256SUMS
+EOF
+
+for name in libcuda_nvk.dylib libcudart_nvk.dylib libcublas_nvk.dylib libcudnn_nvk.dylib; do
+    case "$name" in
+        libcuda_nvk.dylib) identifier=org.geekaudio.nvk-cuda.libcuda ;;
+        libcudart_nvk.dylib) identifier=org.geekaudio.nvk-cuda.cudart ;;
+        libcublas_nvk.dylib) identifier=org.geekaudio.nvk-cuda.cublas ;;
+        libcudnn_nvk.dylib) identifier=org.geekaudio.nvk-cuda.cudnn ;;
+    esac
+    codesign --force --sign - --identifier "$identifier" "$package_root/bin/$name" >/dev/null
+done
+
+for name in ptxjit vector_add matmul runtime_matmul gemm_ex runtime_vector_add \
+    cudnn_forward cudnn_backward clang_host_vector_add make_nvfatbin; do
+    codesign --force --sign - --identifier "org.geekaudio.nvk-cuda.$name" \
+        "$package_root/bin/$name" >/dev/null
+done
+
+for name in "${required_build_files[@]}"; do
+    path="$package_root/bin/$name"
+    lipo "$path" -verify_arch x86_64 >/dev/null || fail "$name is not an x86_64 Mach-O file"
+    codesign --verify --strict "$path" >/dev/null || fail "signature verification failed: $name"
+    install_name=$(otool -D "$path" 2>/dev/null | sed -n '2s/^[[:space:]]*//p' || true)
+    case "$name" in
+        libcuda_nvk.dylib|libcudart_nvk.dylib|libcublas_nvk.dylib|libcudnn_nvk.dylib)
+            [[ $install_name == "@rpath/$name" ]] ||
+                fail "$name has an unexpected install_name: ${install_name:-<none>}"
+            ;;
+    esac
+    dependency_list=$(otool -L "$path" |
+        sed -n '2,$s/^[[:space:]]*\([^ ]*\) .*/\1/p' |
+        awk -v own="$install_name" '$1 != own { print $1 }')
+    if printf '%s\n' "$dependency_list" | grep -q '@rpath/'; then
+        otool -l "$path" | grep -q '@loader_path' ||
+            fail "$name has @rpath dependencies but no relocatable @loader_path runpath"
+    fi
+
+    while IFS= read -r dependency; do
+        case "$dependency" in
+            /usr/lib/*|/System/Library/*)
+                ;;
+            @rpath/*)
+                dependency_name=${dependency##*/}
+                [[ -e $package_root/bin/$dependency_name ]] ||
+                    fail "$name refers to an unbundled dylib: $dependency"
+                ;;
+            *)
+                fail "$name has a non-portable dependency: $dependency"
+                ;;
+        esac
+    done < <(otool -L "$path" | sed -n '2,$s/^[[:space:]]*\(.*\) (compatibility version.*$/\1/p')
+done
+
+while IFS= read -r relative_file; do
+    codesign --verify --strict "$package_root/$relative_file" >/dev/null ||
+        fail "staged signature verification failed: $relative_file"
+done < <(
+    cd "$package_root"
+    printf '%s\n' bin/libcuda_nvk.dylib bin/libcudart_nvk.dylib bin/libcublas_nvk.dylib \
+        bin/libcudnn_nvk.dylib bin/ptxjit bin/vector_add bin/matmul bin/runtime_matmul \
+        bin/gemm_ex bin/runtime_vector_add bin/cudnn_forward bin/cudnn_backward \
+        bin/clang_host_vector_add bin/make_nvfatbin
+)
+
+(
+    cd "$package_root"
+    find . -type f ! -name SHA256SUMS -print | LC_ALL=C sort |
+        while IFS= read -r relative_file; do
+            shasum -a 256 "${relative_file#./}"
+        done
+) > "$package_root/SHA256SUMS"
+
+(
+    cd "$package_root"
+    shasum -a 256 -c SHA256SUMS
+) >/dev/null || fail 'staged content checksum verification failed'
+
+COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata \
+    -czf "$temporary_archive" -C "$stage" "$package_name"
+tar -tzf "$temporary_archive" > "$stage/archive-files.txt" || fail 'cannot read generated archive'
+if grep -E '(^|/)\._|(^|/)\.DS_Store$' "$stage/archive-files.txt" >/dev/null; then
+    fail 'archive contains AppleDouble or Finder metadata'
+fi
+if ! grep -q "^$package_name/SHA256SUMS$" "$stage/archive-files.txt"; then
+    fail 'archive is missing SHA256SUMS'
+fi
+for relative_file in \
+    bin/cudnn_backward \
+    bin/clang_host_vector_add \
+    bin/make_nvfatbin \
+    tests/clang_host_stub.cu \
+    tests/clang_host_compat.h \
+    tests/cudnn_backward.c \
+    cuda/kernels/vector_add.clang.ptx \
+    cuda/kernels/vector_add.sm_86.nvfatbin \
+    cuda/kernels/build-cu-app.sh \
+    cuda/kernels/rebuild-fixture-nvjitlink.sh \
+    cuda/kernels/ptxjit.c \
+    dlss/elfhost.c \
+    dlss/elfhost.h \
+    dlss/lnxlibc.c \
+    dlss/lnxlibc.h \
+    cuda/kernels/cudnn/conv2d_backward_f32.cu \
+    cuda/kernels/cudnn/conv2d_backward_f32.ptx \
+    cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin; do
+    if ! grep -Fqx "$package_name/$relative_file" "$stage/archive-files.txt"; then
+        fail "archive is missing required SDK input: $relative_file"
+    fi
+done
+
+shasum -a 256 "$temporary_archive" | sed "s|$temporary_archive|$archive_name|" > "$temporary_checksum"
+mv "$temporary_archive" "$archive_path"
+published_archive=$archive_path
+mv "$temporary_checksum" "$checksum_path"
+published_archive=
+
+printf 'Created %s\n' "$archive_path"
+printf 'SHA-256 %s\n' "$(awk '{print $1}' "$checksum_path")"

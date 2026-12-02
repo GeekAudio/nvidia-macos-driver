@@ -10,6 +10,7 @@
 #define CUDA_VK_DEFAULT_ICD_LIBRARY "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib"
 #define CUDA_VK_WAIT_NS (30ull * 1000ull * 1000ull * 1000ull)
 #define CUDA_VK_MAX_KERNEL_PARAMETERS 256u
+#define CUDA_VK_MAX_PENDING_SUBMISSIONS 1024u
 
 struct CudaVkFunctions {
     PFN_vkDestroyInstance DestroyInstance;
@@ -34,6 +35,7 @@ struct CudaVkFunctions {
     PFN_vkCreateFence CreateFence;
     PFN_vkDestroyFence DestroyFence;
     PFN_vkWaitForFences WaitForFences;
+    PFN_vkGetFenceStatus GetFenceStatus;
     PFN_vkQueueSubmit QueueSubmit;
 
     PFN_vkCreateBuffer CreateBuffer;
@@ -70,6 +72,13 @@ struct CudaVkContext {
     VkPhysicalDeviceFeatures2 features;
     VkPhysicalDeviceBufferDeviceAddressFeatures address_features;
     struct CudaVkFunctions vk;
+    struct CudaVkSubmission *submission_head;
+    struct CudaVkSubmission *submission_tail;
+    uint64_t submitted_serial;
+    uint64_t completed_serial;
+    size_t pending_submission_count;
+    int retiring_submissions;
+    int finalizing;
     int poisoned;
     int destroy_requested;
     size_t child_count;
@@ -96,6 +105,16 @@ struct CudaVkModule {
 struct CudaVkFunction {
     CudaVkModule *module;
     VkCuFunctionNVX handle;
+    size_t live_submissions;
+    int destroy_requested;
+};
+
+struct CudaVkSubmission {
+    struct CudaVkSubmission *next;
+    CudaVkFunction *function;
+    VkCommandBuffer command_buffer;
+    VkFence fence;
+    uint64_t serial;
 };
 
 static int
@@ -220,6 +239,7 @@ load_device_dispatch(CudaVkContext *context, char *error, size_t capacity)
     D(CreateFence, PFN_vkCreateFence, "vkCreateFence");
     D(DestroyFence, PFN_vkDestroyFence, "vkDestroyFence");
     D(WaitForFences, PFN_vkWaitForFences, "vkWaitForFences");
+    D(GetFenceStatus, PFN_vkGetFenceStatus, "vkGetFenceStatus");
     D(QueueSubmit, PFN_vkQueueSubmit, "vkQueueSubmit");
     D(CreateBuffer, PFN_vkCreateBuffer, "vkCreateBuffer");
     D(DestroyBuffer, PFN_vkDestroyBuffer, "vkDestroyBuffer");
@@ -395,19 +415,34 @@ choose_memory_type(CudaVkContext *context, uint32_t type_bits, uint32_t *index,
 }
 
 static void context_finalize(CudaVkContext *context);
+static int wait_for_serial(CudaVkContext *context,
+                           uint64_t serial,
+                           int wait,
+                           char *error,
+                           size_t error_capacity);
 
 static void
 context_release_child(CudaVkContext *context)
 {
     if (context->child_count > 0)
         context->child_count--;
-    if (context->destroy_requested && context->child_count == 0)
+    if (context->destroy_requested && context->child_count == 0 &&
+        !context->retiring_submissions && !context->finalizing)
         context_finalize(context);
 }
 
 static void
 context_finalize(CudaVkContext *context)
 {
+    if (context->finalizing)
+        return;
+    context->finalizing = 1;
+    if (!context->poisoned) {
+        if (context->pending_submission_count != 0 &&
+            wait_for_serial(context, context->submitted_serial, 1,
+                            NULL, 0) != 0)
+            context->poisoned = 1;
+    }
     if (!context->poisoned) {
         if (context->device != VK_NULL_HANDLE && context->command_pool != VK_NULL_HANDLE)
             context->vk.DestroyCommandPool(context->device, context->command_pool, NULL);
@@ -432,6 +467,93 @@ module_finalize(CudaVkModule *module)
         context->vk.DestroyCuModuleNVX(context->device, module->handle, NULL);
     free(module);
     context_release_child(context);
+}
+
+static void
+function_finalize(CudaVkFunction *function)
+{
+    CudaVkModule *module = function->module;
+    CudaVkContext *context = module->context;
+    if (!context->poisoned && function->handle != VK_NULL_HANDLE)
+        context->vk.DestroyCuFunctionNVX(context->device, function->handle, NULL);
+    free(function);
+    if (module->live_functions > 0)
+        module->live_functions--;
+    if (module->destroy_requested && module->live_functions == 0)
+        module_finalize(module);
+}
+
+static void
+retire_submission(CudaVkContext *context)
+{
+    struct CudaVkSubmission *submission = context->submission_head;
+    CudaVkFunction *function = submission->function;
+    context->submission_head = submission->next;
+    if (!context->submission_head)
+        context->submission_tail = NULL;
+    context->pending_submission_count--;
+    context->completed_serial = submission->serial;
+    context->vk.DestroyFence(context->device, submission->fence, NULL);
+    context->vk.FreeCommandBuffers(context->device, context->command_pool, 1,
+                                   &submission->command_buffer);
+    free(submission);
+    if (function->live_submissions > 0)
+        function->live_submissions--;
+    if (function->destroy_requested && function->live_submissions == 0)
+        function_finalize(function);
+}
+
+static int
+wait_for_serial(CudaVkContext *context,
+                uint64_t serial,
+                int wait,
+                char *error,
+                size_t error_capacity)
+{
+    if (serial > context->submitted_serial)
+        return set_error(error, error_capacity,
+                         "submission serial %llu has not been submitted",
+                         (unsigned long long)serial);
+    if (serial <= context->completed_serial)
+        return 0;
+
+    context->retiring_submissions = 1;
+    while (context->submission_head &&
+           context->submission_head->serial <= serial) {
+        struct CudaVkSubmission *submission = context->submission_head;
+        VkResult result;
+        if (wait) {
+            result = context->vk.WaitForFences(context->device, 1,
+                                                &submission->fence, VK_TRUE,
+                                                CUDA_VK_WAIT_NS);
+        } else {
+            result = context->vk.GetFenceStatus(context->device,
+                                                 submission->fence);
+            if (result == VK_NOT_READY)
+                break;
+        }
+        if (result != VK_SUCCESS) {
+            context->poisoned = 1;
+            context->retiring_submissions = 0;
+            return vk_error(error, error_capacity,
+                            wait ? "GPU kernel completion wait"
+                                 : "GPU kernel completion query",
+                            result);
+        }
+        retire_submission(context);
+    }
+    context->retiring_submissions = 0;
+
+    if (context->destroy_requested && context->child_count == 0 &&
+        !context->finalizing) {
+        context_finalize(context);
+        return 0;
+    }
+    if (wait && context->completed_serial < serial)
+        return set_error(error, error_capacity,
+                         "submission serial %llu has no completion fence",
+                         (unsigned long long)serial);
+    return 0;
 }
 
 int
@@ -609,9 +731,40 @@ cuda_vk_synchronize(CudaVkContext *context, char *error, size_t error_capacity)
         return set_error(error, error_capacity, "Vulkan context is null");
     if (context->poisoned || context->destroy_requested)
         return context_unavailable_error(context, error, error_capacity);
-    /* Every submission waits for its fence in cuda_vk_launch, so this backend
-     * has no queued work left when its callers request a CUDA synchronization. */
+    return wait_for_serial(context, context->submitted_serial, 1,
+                           error, error_capacity);
+}
+
+int
+cuda_vk_completed_serial(CudaVkContext *context,
+                         uint64_t *completed_serial,
+                         char *error,
+                         size_t error_capacity)
+{
+    if (!context || !completed_serial)
+        return set_error(error, error_capacity,
+                         "completion query needs a context and output serial");
+    if (context->poisoned || context->destroy_requested)
+        return context_unavailable_error(context, error, error_capacity);
+    if (wait_for_serial(context, context->submitted_serial, 0,
+                        error, error_capacity) != 0)
+        return -1;
+    *completed_serial = context->completed_serial;
     return 0;
+}
+
+int
+cuda_vk_wait_serial(CudaVkContext *context,
+                    uint64_t submission_serial,
+                    char *error,
+                    size_t error_capacity)
+{
+    if (!context)
+        return set_error(error, error_capacity, "Vulkan context is null");
+    if (context->poisoned || context->destroy_requested)
+        return context_unavailable_error(context, error, error_capacity);
+    return wait_for_serial(context, submission_serial, 1,
+                           error, error_capacity);
 }
 
 int
@@ -720,6 +873,9 @@ cuda_vk_buffer_destroy(CudaVkBuffer *buffer)
     if (!buffer)
         return;
     CudaVkContext *context = buffer->context;
+    if (!context->poisoned &&
+        wait_for_serial(context, context->submitted_serial, 1, NULL, 0) != 0)
+        context->poisoned = 1;
     if (!context->poisoned) {
         if (buffer->mapped)
             context->vk.UnmapMemory(context->device, buffer->memory);
@@ -808,6 +964,9 @@ cuda_vk_buffer_upload(CudaVkBuffer *buffer,
     if (buffer->context->poisoned || buffer->context->destroy_requested)
         return context_unavailable_error(buffer->context, error, error_capacity);
 
+    if (size != 0 &&
+        cuda_vk_synchronize(buffer->context, error, error_capacity) != 0)
+        return -1;
     if (size != 0)
         memcpy((uint8_t *)buffer->mapped + offset, source, size);
     if ((buffer->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
@@ -838,6 +997,9 @@ cuda_vk_buffer_download(CudaVkBuffer *buffer,
     if (buffer->context->poisoned || buffer->context->destroy_requested)
         return context_unavailable_error(buffer->context, error, error_capacity);
 
+    if (size != 0 &&
+        cuda_vk_synchronize(buffer->context, error, error_capacity) != 0)
+        return -1;
     if ((buffer->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
         VkMappedMemoryRange range = {
             .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
@@ -877,6 +1039,8 @@ cuda_vk_buffer_copy(CudaVkBuffer *destination,
     if (size == 0 ||
         (destination == source && destination_offset == source_offset))
         return 0;
+    if (cuda_vk_synchronize(context, error, error_capacity) != 0)
+        return -1;
 
     if ((source->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
         VkMappedMemoryRange range = {
@@ -930,6 +1094,8 @@ cuda_vk_buffer_fill(CudaVkBuffer *buffer,
         return context_unavailable_error(buffer->context, error, error_capacity);
     if (size == 0)
         return 0;
+    if (cuda_vk_synchronize(buffer->context, error, error_capacity) != 0)
+        return -1;
 
     memset((uint8_t *)buffer->mapped + offset, value, size);
     if ((buffer->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
@@ -1033,34 +1199,32 @@ cuda_vk_function_destroy(CudaVkFunction *function)
 {
     if (!function)
         return;
-    CudaVkModule *module = function->module;
-    CudaVkContext *context = module->context;
-    if (!context->poisoned && function->handle != VK_NULL_HANDLE)
-        context->vk.DestroyCuFunctionNVX(context->device, function->handle, NULL);
-    free(function);
-    if (module->live_functions > 0)
-        module->live_functions--;
-    if (module->destroy_requested && module->live_functions == 0)
-        module_finalize(module);
+    function->destroy_requested = 1;
+    if (function->live_submissions == 0)
+        function_finalize(function);
 }
 
 int
-cuda_vk_launch(CudaVkFunction *function,
-               uint32_t grid_x,
-               uint32_t grid_y,
-               uint32_t grid_z,
-               uint32_t block_x,
-               uint32_t block_y,
-               uint32_t block_z,
-               uint32_t shared_memory_bytes,
-               size_t parameter_count,
-               const void *const *params,
-               char *error,
-               size_t error_capacity)
+cuda_vk_launch_async(CudaVkFunction *function,
+                     uint32_t grid_x,
+                     uint32_t grid_y,
+                     uint32_t grid_z,
+                     uint32_t block_x,
+                     uint32_t block_y,
+                     uint32_t block_z,
+                     uint32_t shared_memory_bytes,
+                     size_t parameter_count,
+                     const void *const *params,
+                     uint64_t *submission_serial,
+                     char *error,
+                     size_t error_capacity)
 {
+    if (submission_serial)
+        *submission_serial = 0;
     if (!function || grid_x == 0 || grid_y == 0 || grid_z == 0 ||
-        block_x == 0 || block_y == 0 || block_z == 0)
-        return set_error(error, error_capacity, "launch dimensions, function, and parameters are required");
+        block_x == 0 || block_y == 0 || block_z == 0 || !submission_serial)
+        return set_error(error, error_capacity,
+                         "launch dimensions, function, parameters, and serial output are required");
     if (parameter_count > CUDA_VK_MAX_KERNEL_PARAMETERS)
         return set_error(error, error_capacity,
                          "kernel parameter count %zu exceeds the supported limit %u",
@@ -1074,12 +1238,33 @@ cuda_vk_launch(CudaVkFunction *function,
     CudaVkContext *context = function->module->context;
     if (context->poisoned || context->destroy_requested)
         return context_unavailable_error(context, error, error_capacity);
+    if (function->destroy_requested || function->module->destroy_requested)
+        return set_error(error, error_capacity, "CUDA function or module is closing");
+    if (context->submitted_serial == UINT64_MAX)
+        return set_error(error, error_capacity, "CUDA submission serial space is exhausted");
     if (validate_launch_limits(context,
                                grid_x, grid_y, grid_z,
                                block_x, block_y, block_z,
                                shared_memory_bytes,
                                error, error_capacity) != 0)
         return -1;
+
+    /* Reclaim completed objects without blocking normal submissions. Bound
+     * retained Vulkan objects so a long-running stream cannot grow without
+     * limit if the application never queries or synchronizes its work. */
+    if (wait_for_serial(context, context->submitted_serial, 0,
+                        error, error_capacity) != 0)
+        return -1;
+    if (context->pending_submission_count >= CUDA_VK_MAX_PENDING_SUBMISSIONS) {
+        uint64_t oldest_serial = context->submission_head->serial;
+        if (wait_for_serial(context, oldest_serial, 1,
+                            error, error_capacity) != 0)
+            return -1;
+    }
+
+    struct CudaVkSubmission *submission = calloc(1, sizeof(*submission));
+    if (!submission)
+        return set_error(error, error_capacity, "out of memory tracking GPU submission");
 
     VkCommandBuffer command_buffer = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo allocate_info = {
@@ -1089,8 +1274,10 @@ cuda_vk_launch(CudaVkFunction *function,
         .commandBufferCount = 1,
     };
     VkResult result = context->vk.AllocateCommandBuffers(context->device, &allocate_info, &command_buffer);
-    if (result != VK_SUCCESS)
+    if (result != VK_SUCCESS) {
+        free(submission);
         return vk_error(error, error_capacity, "vkAllocateCommandBuffers", result);
+    }
 
     VkCommandBufferBeginInfo begin_info = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -1099,6 +1286,7 @@ cuda_vk_launch(CudaVkFunction *function,
     result = context->vk.BeginCommandBuffer(command_buffer, &begin_info);
     if (result != VK_SUCCESS) {
         context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
+        free(submission);
         return vk_error(error, error_capacity, "vkBeginCommandBuffer", result);
     }
 
@@ -1139,6 +1327,7 @@ cuda_vk_launch(CudaVkFunction *function,
     result = context->vk.EndCommandBuffer(command_buffer);
     if (result != VK_SUCCESS) {
         context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
+        free(submission);
         return vk_error(error, error_capacity, "vkEndCommandBuffer", result);
     }
 
@@ -1149,6 +1338,7 @@ cuda_vk_launch(CudaVkFunction *function,
     result = context->vk.CreateFence(context->device, &fence_info, NULL, &fence);
     if (result != VK_SUCCESS) {
         context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
+        free(submission);
         return vk_error(error, error_capacity, "vkCreateFence", result);
     }
 
@@ -1161,22 +1351,62 @@ cuda_vk_launch(CudaVkFunction *function,
     if (result != VK_SUCCESS) {
         if (result == VK_ERROR_DEVICE_LOST) {
             context->poisoned = 1;
+            submission->function = function;
+            submission->command_buffer = command_buffer;
+            submission->fence = fence;
+            submission->serial = ++context->submitted_serial;
+            if (context->submission_tail)
+                context->submission_tail->next = submission;
+            else
+                context->submission_head = submission;
+            context->submission_tail = submission;
+            context->pending_submission_count++;
+            function->live_submissions++;
         } else {
             context->vk.DestroyFence(context->device, fence, NULL);
             context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
+            free(submission);
         }
         return vk_error(error, error_capacity, "vkQueueSubmit", result);
     }
 
-    result = context->vk.WaitForFences(context->device, 1, &fence, VK_TRUE, CUDA_VK_WAIT_NS);
-    if (result != VK_SUCCESS) {
-        context->poisoned = 1;
-        /* Keep potentially in-flight Vulkan objects intact. The process should
-         * terminate to let the OS tear down a wedged GPU context safely. */
-        return vk_error(error, error_capacity, "GPU kernel completion wait", result);
-    }
-
-    context->vk.DestroyFence(context->device, fence, NULL);
-    context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
+    submission->function = function;
+    submission->command_buffer = command_buffer;
+    submission->fence = fence;
+    submission->serial = ++context->submitted_serial;
+    if (context->submission_tail)
+        context->submission_tail->next = submission;
+    else
+        context->submission_head = submission;
+    context->submission_tail = submission;
+    context->pending_submission_count++;
+    function->live_submissions++;
+    *submission_serial = submission->serial;
     return 0;
+}
+
+int
+cuda_vk_launch(CudaVkFunction *function,
+               uint32_t grid_x,
+               uint32_t grid_y,
+               uint32_t grid_z,
+               uint32_t block_x,
+               uint32_t block_y,
+               uint32_t block_z,
+               uint32_t shared_memory_bytes,
+               size_t parameter_count,
+               const void *const *params,
+               char *error,
+               size_t error_capacity)
+{
+    if (!function)
+        return set_error(error, error_capacity, "kernel function is null");
+    uint64_t submission_serial = 0;
+    if (cuda_vk_launch_async(function, grid_x, grid_y, grid_z,
+                             block_x, block_y, block_z,
+                             shared_memory_bytes, parameter_count, params,
+                             &submission_serial, error, error_capacity) != 0)
+        return -1;
+    return cuda_vk_wait_serial(function->module->context, submission_serial,
+                               error, error_capacity);
 }

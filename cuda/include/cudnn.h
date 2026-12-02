@@ -154,6 +154,10 @@ typedef struct cudnnConvolutionStruct *cudnnConvolutionDescriptor_t;
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreate(cudnnHandle_t *handle);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t handle);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetStream(cudnnHandle_t handle,
+                                                 cudaStream_t stream_id);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetStream(cudnnHandle_t handle,
+                                                 cudaStream_t *stream_id);
 CUDNNAPI const char *CUDNNWINAPI cudnnGetErrorString(cudnnStatus_t status);
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI

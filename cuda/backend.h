@@ -37,6 +37,32 @@ int nvkCuDeviceGetVulkanInfo(VkPhysicalDeviceProperties *properties,
                              VkPhysicalDeviceMemoryProperties *memory_properties);
 int cuda_vk_synchronize(CudaVkContext *context, char *error, size_t error_capacity);
 
+/* Kernel submissions share one Vulkan compute queue. serial is a monotonically
+ * increasing, context-wide queue position. Waiting or querying a later serial
+ * covers all earlier submissions. Calls from a single host thread are
+ * serialized by CUDA's current runtime layer. */
+int cuda_vk_launch_async(CudaVkFunction *function,
+                         uint32_t grid_x,
+                         uint32_t grid_y,
+                         uint32_t grid_z,
+                         uint32_t block_x,
+                         uint32_t block_y,
+                         uint32_t block_z,
+                         uint32_t shared_memory_bytes,
+                         size_t parameter_count,
+                         const void *const *params,
+                         uint64_t *submission_serial,
+                         char *error,
+                         size_t error_capacity);
+int cuda_vk_completed_serial(CudaVkContext *context,
+                             uint64_t *completed_serial,
+                             char *error,
+                             size_t error_capacity);
+int cuda_vk_wait_serial(CudaVkContext *context,
+                        uint64_t submission_serial,
+                        char *error,
+                        size_t error_capacity);
+
 /* Device-address buffers use host-visible memory so CPU copies are simple and
  * synchronous. Upload and download perform the Vulkan visibility operations. */
 int cuda_vk_buffer_create(CudaVkContext *context,

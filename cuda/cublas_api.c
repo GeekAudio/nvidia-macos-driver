@@ -356,9 +356,13 @@ cublasSetStream_v2(cublasHandle_t candidate, cudaStream_t stream)
     cublasStatus_t status = validate_handle(candidate, &handle);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
-    if (stream)
-        return CUBLAS_STATUS_NOT_SUPPORTED;
-    handle->stream = NULL;
+    if (stream) {
+        unsigned int flags = 0;
+        CUresult result = cuStreamGetFlags((CUstream)stream, &flags);
+        if (result != CUDA_SUCCESS)
+            return map_driver_error(result);
+    }
+    handle->stream = stream;
     return CUBLAS_STATUS_SUCCESS;
 }
 
@@ -501,7 +505,7 @@ gemm_ex(cublasHandle_t candidate,
         CUresult result = cuLaunchKernel(handle->gemm,
                                          grid_x, grid_y, 1,
                                          16, 16, 1,
-                                         0, NULL, parameters, NULL);
+                                         0, (CUstream)handle->stream, parameters, NULL);
         return map_driver_error(result);
     }
 }

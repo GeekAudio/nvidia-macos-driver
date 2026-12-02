@@ -24,7 +24,7 @@ ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
 ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcudnn.dylib
 
 .PHONY: all test test-ptx probe
-all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/ptxjit $(OUT)/make_nvfatbin
+all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/stream_events $(OUT)/library_streams $(OUT)/ptxjit $(OUT)/make_nvfatbin
 
 $(OUT):
 	mkdir -p "$@"
@@ -77,7 +77,7 @@ $(OUT)/runtime_vector_add: runtime_vector_add.cpp $(OUT)/libcudart.dylib
 	$(CXX) $(CPPFLAGS) $(CFLAGS) -std=c++17 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart $(LDFLAGS) -o "$@"
 
-$(CLANG_HOST_STUB): tests/clang_host_stub.cu tests/clang_host_compat.h $(CLANG_HOST_FATBIN) include/cuda_runtime.h include/cuda_runtime_api.h | $(OUT)
+$(CLANG_HOST_STUB) $(OUT)/stream_events.o: $(OUT)/%.o: tests/%.cu tests/clang_host_compat.h $(CLANG_HOST_FATBIN) include/cuda_runtime.h include/cuda_runtime_api.h | $(OUT)
 	$(CXX) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -x cuda --cuda-host-only --cuda-gpu-arch=sm_86 \
 	    -nocudainc -nocudalib -Iinclude -I. -include tests/clang_host_compat.h \
 	    -Xclang -fcuda-include-gpubinary -Xclang "$(CLANG_HOST_FATBIN)" \
@@ -85,6 +85,13 @@ $(CLANG_HOST_STUB): tests/clang_host_stub.cu tests/clang_host_compat.h $(CLANG_H
 
 $(CLANG_HOST_TEST): $(CLANG_HOST_STUB) $(RUNTIME) $(LIB)
 	$(CXX) "$<" $(LOCAL_LINK) -lcudart_nvk $(LDFLAGS) -o "$@"
+
+$(OUT)/stream_events: $(OUT)/stream_events.o $(RUNTIME) $(LIB)
+	$(CXX) "$<" $(LOCAL_LINK) -lcudart_nvk $(LDFLAGS) -o "$@"
+
+$(OUT)/library_streams: tests/library_streams.c include/cublas_v2.h include/cudnn.h include/cuda_runtime_api.h $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcudnn.dylib
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcudart -lcublas -lcudnn $(LDFLAGS) -o "$@"
 
 $(OUT)/ptxjit: kernels/ptxjit.c $(ELF_HOST) $(ELF_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I../dlss kernels/ptxjit.c $(ELF_HOST) -liconv $(LDFLAGS) -o "$@"
@@ -107,6 +114,8 @@ test: all
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" "$(OUT)/cudnn_forward"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" "$(OUT)/cudnn_backward"
 	"$(CLANG_HOST_TEST)"
+	"$(OUT)/stream_events"
+	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" "$(OUT)/library_streams"
 
 # Requires the caller to supply NVK_CUDA_NVJITLINK.
 test-ptx: $(VECTOR) $(OUT)/ptxjit

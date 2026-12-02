@@ -23,6 +23,24 @@ struct CUctx_st {
     bool live;
 };
 
+struct CUstream_st {
+    CUstream handle;
+    CUcontext context;
+    unsigned int flags;
+    int priority;
+    uint64_t last_submission;
+    struct CUstream_st *next;
+};
+
+struct CUevent_st {
+    CUevent handle;
+    CUcontext context;
+    unsigned int flags;
+    uint64_t submission;
+    bool recorded;
+    struct CUevent_st *next;
+};
+
 struct CUmod_st {
     CUcontext context;
     CudaVkModule *vk;
@@ -65,6 +83,95 @@ static CUcontext g_current_context;
 static CUmodule g_modules;
 static CUfunction g_functions;
 static struct CudaAllocation *g_allocations;
+static CUstream g_streams;
+static CUevent g_events;
+/* Logical work visible to the legacy NULL stream. Nonblocking stream work is
+ * kept out unless an explicit event wait makes it a dependency. */
+static uint64_t g_default_submission;
+/* Blocking streams inherit preceding operations explicitly enqueued on NULL.
+ * They do not inherit independent work from other blocking streams. */
+static uint64_t g_legacy_barrier;
+static uintptr_t g_next_handle_token = (uintptr_t)0x10000u;
+
+static CUresult stream_get_last_submission(CUstream stream,
+                                           CUcontext context,
+                                           uint64_t *serial);
+static uint64_t record_stream_operation(CUstream handle, uint64_t dependency);
+
+static void *allocate_handle_token(void)
+{
+    if (g_next_handle_token == UINTPTR_MAX)
+        return NULL;
+    uintptr_t token = g_next_handle_token++;
+    return (void *)token;
+}
+
+static CUstream find_live_stream(CUstream candidate)
+{
+    for (CUstream stream = g_streams; stream; stream = stream->next)
+        if (stream->handle == candidate)
+            return stream;
+    return NULL;
+}
+
+static CUevent find_live_event(CUevent candidate)
+{
+    for (CUevent event = g_events; event; event = event->next)
+        if (event->handle == candidate)
+            return event;
+    return NULL;
+}
+
+static CUresult validate_stream_for_context(CUstream candidate, CUcontext context)
+{
+    if (!candidate)
+        return context && context == g_context && context->live
+                   ? CUDA_SUCCESS : CUDA_ERROR_INVALID_CONTEXT;
+    CUstream stream = find_live_stream(candidate);
+    if (!stream)
+        return CUDA_ERROR_INVALID_HANDLE;
+    return stream->context == context ? CUDA_SUCCESS : CUDA_ERROR_INVALID_CONTEXT;
+}
+
+static CUresult validate_event_for_context(CUevent candidate, CUcontext context,
+                                           CUevent *event_out)
+{
+    CUevent event = find_live_event(candidate);
+    if (!event)
+        return CUDA_ERROR_INVALID_HANDLE;
+    if (event->context != context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    if (event_out)
+        *event_out = event;
+    return CUDA_SUCCESS;
+}
+
+static CUresult query_submission(CUcontext context, uint64_t serial)
+{
+    char error[512] = {0};
+    uint64_t completed = 0;
+    if (serial == 0)
+        return CUDA_SUCCESS;
+    if (cuda_vk_completed_serial(context->vk, &completed, error, sizeof(error)) != 0) {
+        fprintf(stderr, "cuda_subset: GPU completion query failed: %s\n",
+                error[0] ? error : "unknown Vulkan backend error");
+        return CUDA_ERROR_UNKNOWN;
+    }
+    return completed >= serial ? CUDA_SUCCESS : CUDA_ERROR_NOT_READY;
+}
+
+static CUresult wait_for_submission(CUcontext context, uint64_t serial)
+{
+    char error[512] = {0};
+    if (serial == 0)
+        return CUDA_SUCCESS;
+    if (cuda_vk_wait_serial(context->vk, serial, error, sizeof(error)) != 0) {
+        fprintf(stderr, "cuda_subset: GPU completion wait failed: %s\n",
+                error[0] ? error : "unknown Vulkan backend error");
+        return CUDA_ERROR_UNKNOWN;
+    }
+    return CUDA_SUCCESS;
+}
 
 static void establish_owner_thread(void)
 {
@@ -545,6 +652,8 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
     created->live = true;
     g_context = created;
     g_current_context = created;
+    g_default_submission = 0;
+    g_legacy_barrier = 0;
     *context = created;
     return CUDA_SUCCESS;
 }
@@ -591,6 +700,358 @@ CUresult cuCtxSynchronize(void)
     if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0)
         return CUDA_ERROR_UNKNOWN;
     return CUDA_SUCCESS;
+}
+
+CUresult cuStreamCreate(CUstream *stream, unsigned int flags)
+{
+    return cuStreamCreateWithPriority(stream, flags, 0);
+}
+
+CUresult cuStreamCreateWithPriority(CUstream *stream,
+                                    unsigned int flags,
+                                    int priority)
+{
+    CUcontext context;
+    CUresult result;
+    if (!stream)
+        return CUDA_ERROR_INVALID_VALUE;
+    *stream = NULL;
+    result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if ((flags & ~(unsigned int)CU_STREAM_NON_BLOCKING) != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (priority != 0)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    CUstream created = calloc(1, sizeof(*created));
+    if (!created)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    created->context = context;
+    created->flags = flags;
+    created->priority = 0;
+    created->handle = allocate_handle_token();
+    if (!created->handle) {
+        free(created);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    created->next = g_streams;
+    g_streams = created;
+    *stream = created->handle;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamDestroy_v2(CUstream candidate)
+{
+    CUcontext context;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUstream *link = &g_streams;
+    while (*link && (*link)->handle != candidate)
+        link = &(*link)->next;
+    if (!*link)
+        return CUDA_ERROR_INVALID_HANDLE;
+    CUstream stream = *link;
+    if (stream->context != context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    /* Vulkan retains submitted command buffers independently of this handle.
+     * Destroy therefore invalidates the host token without waiting. */
+    *link = stream->next;
+    free(stream);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamQuery(CUstream candidate)
+{
+    CUcontext context;
+    uint64_t serial;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = stream_get_last_submission(candidate, context, &serial);
+    if (result != CUDA_SUCCESS)
+        return result;
+    return query_submission(context, serial);
+}
+
+CUresult cuStreamSynchronize(CUstream candidate)
+{
+    CUcontext context;
+    uint64_t serial;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = stream_get_last_submission(candidate, context, &serial);
+    if (result != CUDA_SUCCESS)
+        return result;
+    return wait_for_submission(context, serial);
+}
+
+CUresult cuStreamGetFlags(CUstream candidate, unsigned int *flags)
+{
+    CUcontext context;
+    CUresult result;
+    if (!flags)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUstream stream = find_live_stream(candidate);
+    result = validate_stream_for_context(candidate, context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    *flags = stream ? stream->flags : CU_STREAM_DEFAULT;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamGetPriority(CUstream candidate, int *priority)
+{
+    CUcontext context;
+    CUresult result;
+    if (!priority)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUstream stream = find_live_stream(candidate);
+    result = validate_stream_for_context(candidate, context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    *priority = stream ? stream->priority : 0;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamWaitEvent(CUstream stream_candidate,
+                           CUevent event_candidate,
+                           unsigned int flags)
+{
+    CUcontext context;
+    CUevent event;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = validate_stream_for_context(stream_candidate, context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = validate_event_for_context(event_candidate, context, &event);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (flags != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (event->recorded)
+        record_stream_operation(stream_candidate, event->submission);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuEventCreate(CUevent *event_out, unsigned int flags)
+{
+    CUcontext context;
+    CUresult result;
+    if (!event_out)
+        return CUDA_ERROR_INVALID_VALUE;
+    *event_out = NULL;
+    result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    const unsigned int supported_flags =
+        CU_EVENT_DEFAULT | CU_EVENT_DISABLE_TIMING;
+    const unsigned int recognized_flags =
+        CU_EVENT_DEFAULT | CU_EVENT_BLOCKING_SYNC |
+        CU_EVENT_DISABLE_TIMING | CU_EVENT_INTERPROCESS;
+    if ((flags & ~recognized_flags) != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    if ((flags & ~supported_flags) != 0)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    CUevent created = calloc(1, sizeof(*created));
+    if (!created)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    created->context = context;
+    created->flags = flags;
+    created->handle = allocate_handle_token();
+    if (!created->handle) {
+        free(created);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    created->next = g_events;
+    g_events = created;
+    *event_out = created->handle;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuEventDestroy_v2(CUevent candidate)
+{
+    CUcontext context;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUevent *link = &g_events;
+    while (*link && (*link)->handle != candidate)
+        link = &(*link)->next;
+    if (!*link)
+        return CUDA_ERROR_INVALID_HANDLE;
+    CUevent event = *link;
+    if (event->context != context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    *link = event->next;
+    free(event);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuEventRecord(CUevent candidate, CUstream stream_candidate)
+{
+    CUcontext context;
+    CUevent event;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = validate_stream_for_context(stream_candidate, context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = validate_event_for_context(candidate, context, &event);
+    if (result != CUDA_SUCCESS)
+        return result;
+    event->submission = record_stream_operation(stream_candidate, 0);
+    event->recorded = true;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuEventQuery(CUevent candidate)
+{
+    CUcontext context;
+    CUevent event;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = validate_event_for_context(candidate, context, &event);
+    if (result != CUDA_SUCCESS)
+        return result;
+    return event->recorded ? query_submission(context, event->submission)
+                           : CUDA_SUCCESS;
+}
+
+CUresult cuEventSynchronize(CUevent candidate)
+{
+    CUcontext context;
+    CUevent event;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = validate_event_for_context(candidate, context, &event);
+    if (result != CUDA_SUCCESS)
+        return result;
+    return event->recorded ? wait_for_submission(context, event->submission)
+                           : CUDA_SUCCESS;
+}
+
+CUresult cuEventElapsedTime(float *milliseconds,
+                            CUevent start_candidate,
+                            CUevent end_candidate)
+{
+    CUcontext context;
+    CUevent start, end;
+    CUresult result;
+    if (!milliseconds)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = validate_event_for_context(start_candidate, context, &start);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = validate_event_for_context(end_candidate, context, &end);
+    if (result != CUDA_SUCCESS)
+        return result;
+    (void)start;
+    (void)end;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+static CUresult validate_stream_handle(CUstream stream, CUcontext context)
+{
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!context || context != g_context || !context->live)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    return validate_stream_for_context(stream, context);
+}
+
+static CUresult stream_get_last_submission(CUstream stream,
+                                      CUcontext context,
+                                      uint64_t *serial)
+{
+    CUresult result;
+    if (!serial)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = validate_stream_handle(stream, context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUstream state = find_live_stream(stream);
+    *serial = state ? state->last_submission : g_default_submission;
+    return CUDA_SUCCESS;
+}
+
+/* Callers have already validated the handle on the context's owner thread.
+ * A marker records the dependencies of its stream even when it needs no new
+ * Vulkan submission. A wait snapshots the event at the time of the call. */
+static uint64_t record_stream_operation(CUstream handle, uint64_t dependency)
+{
+    if (!handle) {
+        if (dependency > g_default_submission)
+            g_default_submission = dependency;
+        g_legacy_barrier = g_default_submission;
+        return g_legacy_barrier;
+    }
+    CUstream stream = find_live_stream(handle);
+    bool blocking = (stream->flags & CU_STREAM_NON_BLOCKING) == 0;
+    if (blocking && dependency < g_legacy_barrier)
+        dependency = g_legacy_barrier;
+    if (dependency > stream->last_submission)
+        stream->last_submission = dependency;
+    if (blocking && g_default_submission < stream->last_submission)
+        g_default_submission = stream->last_submission;
+    return stream->last_submission;
 }
 
 CUresult cuMemAlloc_v2(CUdeviceptr *device_pointer, size_t bytes)
@@ -973,6 +1434,7 @@ CUresult cuLaunchKernel(CUfunction function,
     CUcontext context;
     CUfunction live_function;
     char error[512] = {0};
+    uint64_t serial = 0;
     CUresult owner_result = require_owner_thread();
     if (owner_result != CUDA_SUCCESS)
         return owner_result;
@@ -987,7 +1449,10 @@ CUresult cuLaunchKernel(CUfunction function,
         return CUDA_ERROR_INVALID_CONTEXT;
     if (!grid_x || !grid_y || !grid_z || !block_x || !block_y || !block_z)
         return CUDA_ERROR_INVALID_VALUE;
-    if (stream || extra)
+    result = validate_stream_for_context(stream, context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (extra)
         return CUDA_ERROR_NOT_SUPPORTED;
     if (live_function->parameter_count && !kernel_parameters)
         return CUDA_ERROR_INVALID_VALUE;
@@ -995,23 +1460,21 @@ CUresult cuLaunchKernel(CUfunction function,
         if (!kernel_parameters[index])
             return CUDA_ERROR_INVALID_VALUE;
 
-    if (cuda_vk_launch(live_function->vk,
-                        grid_x, grid_y, grid_z,
-                        block_x, block_y, block_z,
-                        shared_memory_bytes,
-                        live_function->parameter_count,
-                        (const void *const *)kernel_parameters,
-                        error, sizeof(error)) != 0) {
+    if (cuda_vk_launch_async(live_function->vk,
+                             grid_x, grid_y, grid_z,
+                             block_x, block_y, block_z,
+                             shared_memory_bytes,
+                             live_function->parameter_count,
+                             (const void *const *)kernel_parameters,
+                             &serial, error, sizeof(error)) != 0) {
         fprintf(stderr, "cuda_subset: kernel launch failed: %s\n",
                 error[0] ? error : "unknown NVK backend error");
         return CUDA_ERROR_UNKNOWN;
     }
-    if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0) {
-        fprintf(stderr, "cuda_subset: kernel synchronization failed: %s\n",
-                error[0] ? error : "unknown NVK backend error");
-        return CUDA_ERROR_UNKNOWN;
-    }
-    return CUDA_SUCCESS;
+    record_stream_operation(stream, serial);
+    /* Preserve the synchronous default-stream behavior. Explicit streams return
+     * after a real queue submission and expose completion through the CUDA API. */
+    return stream ? CUDA_SUCCESS : wait_for_submission(context, serial);
 }
 
 static void unload_module(CUmodule module)
@@ -1081,6 +1544,27 @@ CUresult cuCtxDestroy_v2(CUcontext context)
         return CUDA_ERROR_UNKNOWN;
     }
 
+    CUstream *stream_link = &g_streams;
+    while (*stream_link) {
+        CUstream stream = *stream_link;
+        if (stream->context != context) {
+            stream_link = &stream->next;
+            continue;
+        }
+        *stream_link = stream->next;
+        free(stream);
+    }
+    CUevent *event_link = &g_events;
+    while (*event_link) {
+        CUevent event = *event_link;
+        if (event->context != context) {
+            event_link = &event->next;
+            continue;
+        }
+        *event_link = event->next;
+        free(event);
+    }
+
     CUmodule *module_link = &g_modules;
     while (*module_link) {
         CUmodule module = *module_link;
@@ -1109,6 +1593,8 @@ CUresult cuCtxDestroy_v2(CUcontext context)
     context->live = false;
     g_vk_context = NULL;
     g_context = NULL;
+    g_default_submission = 0;
+    g_legacy_barrier = 0;
     if (g_current_context == context)
         g_current_context = NULL;
     free(context);
@@ -1132,6 +1618,7 @@ static const char *error_name(CUresult error)
     case CUDA_ERROR_INVALID_CONTEXT: return "CUDA_ERROR_INVALID_CONTEXT";
     case CUDA_ERROR_INVALID_HANDLE: return "CUDA_ERROR_INVALID_HANDLE";
     case CUDA_ERROR_NOT_FOUND: return "CUDA_ERROR_NOT_FOUND";
+    case CUDA_ERROR_NOT_READY: return "CUDA_ERROR_NOT_READY";
     case CUDA_ERROR_NOT_SUPPORTED: return "CUDA_ERROR_NOT_SUPPORTED";
     case CUDA_ERROR_UNKNOWN: return "CUDA_ERROR_UNKNOWN";
     default: return NULL;
@@ -1155,7 +1642,8 @@ static const char *error_description(CUresult error)
     case CUDA_ERROR_INVALID_CONTEXT: return "there is no current CUDA context or the context is invalid";
     case CUDA_ERROR_INVALID_HANDLE: return "the module or function handle is invalid";
     case CUDA_ERROR_NOT_FOUND: return "the requested kernel function was not found";
-    case CUDA_ERROR_NOT_SUPPORTED: return "this prototype supports one context, the default stream, and the kernelParams launch form";
+    case CUDA_ERROR_NOT_READY: return "the requested stream or event work has not completed";
+    case CUDA_ERROR_NOT_SUPPORTED: return "the requested CUDA Driver API operation is outside the implemented subset";
     case CUDA_ERROR_UNKNOWN: return "the NVK Vulkan backend reported an error";
     default: return "unknown CUDA subset error";
     }

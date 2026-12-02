@@ -8,8 +8,9 @@
  * This is not the complete NVIDIA Driver API. The thread that first calls
  * cuInit owns stateful calls; calls from other threads return
  * CUDA_ERROR_NOT_SUPPORTED. It permits one current context (created with
- * flags == 0), synchronous copies and launches on the default stream, and
- * compatible ELF64 CUDA cubins (EM_CUDA 190). It also accepts uncompressed
+ * flags == 0), synchronous memory operations, and streams ordered on one
+ * shared Vulkan queue. Events use completion serials on that queue. Modules
+ * accept compatible ELF64 CUDA cubins (EM_CUDA 190) and uncompressed
  * sm_86 cubin fatbins. Optional bounded PTX loading from a file or memory
  * uses the sidecar nvJitLink helper; cuModuleLoadDataEx accepts zero JIT
  * options only. PTX JIT is not part of the default build. */
@@ -24,7 +25,8 @@ typedef uint64_t CUdeviceptr;
 typedef struct CUctx_st *CUcontext;
 typedef struct CUmod_st *CUmodule;
 typedef struct CUfunc_st *CUfunction;
-typedef void *CUstream;
+typedef struct CUstream_st *CUstream;
+typedef struct CUevent_st *CUevent;
 
 /* CUDA's stable device-attribute numbers for the small subset implemented
  * here. Attributes without a verified mapping return NOT_SUPPORTED. */
@@ -57,8 +59,18 @@ enum {
     CUDA_ERROR_INVALID_CONTEXT = 201,
     CUDA_ERROR_INVALID_HANDLE = 400,
     CUDA_ERROR_NOT_FOUND = 500,
+    CUDA_ERROR_NOT_READY = 600,
     CUDA_ERROR_NOT_SUPPORTED = 801,
     CUDA_ERROR_UNKNOWN = 999
+};
+
+enum {
+    CU_STREAM_DEFAULT = 0x0,
+    CU_STREAM_NON_BLOCKING = 0x1,
+    CU_EVENT_DEFAULT = 0x0,
+    CU_EVENT_BLOCKING_SYNC = 0x1,
+    CU_EVENT_DISABLE_TIMING = 0x2,
+    CU_EVENT_INTERPROCESS = 0x4
 };
 
 CUresult cuInit(unsigned int flags);
@@ -74,6 +86,22 @@ CUresult cuCtxDestroy_v2(CUcontext context);
 CUresult cuCtxGetCurrent(CUcontext *context);
 CUresult cuCtxSetCurrent(CUcontext context);
 CUresult cuCtxSynchronize(void);
+
+CUresult cuStreamCreate(CUstream *stream, unsigned int flags);
+CUresult cuStreamCreateWithPriority(CUstream *stream, unsigned int flags, int priority);
+CUresult cuStreamDestroy_v2(CUstream stream);
+CUresult cuStreamQuery(CUstream stream);
+CUresult cuStreamSynchronize(CUstream stream);
+CUresult cuStreamGetFlags(CUstream stream, unsigned int *flags);
+CUresult cuStreamGetPriority(CUstream stream, int *priority);
+CUresult cuStreamWaitEvent(CUstream stream, CUevent event, unsigned int flags);
+
+CUresult cuEventCreate(CUevent *event, unsigned int flags);
+CUresult cuEventDestroy_v2(CUevent event);
+CUresult cuEventRecord(CUevent event, CUstream stream);
+CUresult cuEventQuery(CUevent event);
+CUresult cuEventSynchronize(CUevent event);
+CUresult cuEventElapsedTime(float *milliseconds, CUevent start, CUevent end);
 
 CUresult cuMemAlloc_v2(CUdeviceptr *device_pointer, size_t bytes);
 CUresult cuMemFree_v2(CUdeviceptr device_pointer);
@@ -116,6 +144,8 @@ CUresult cuGetErrorString(CUresult error, const char **description);
 #ifndef CUDA_SUBSET_NO_V2_SOURCE_ALIASES
 #define cuCtxCreate cuCtxCreate_v2
 #define cuCtxDestroy cuCtxDestroy_v2
+#define cuStreamDestroy cuStreamDestroy_v2
+#define cuEventDestroy cuEventDestroy_v2
 #define cuMemAlloc cuMemAlloc_v2
 #define cuMemFree cuMemFree_v2
 #define cuMemcpyHtoD cuMemcpyHtoD_v2

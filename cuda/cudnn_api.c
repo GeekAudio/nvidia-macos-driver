@@ -55,6 +55,7 @@ struct cudnnContext {
   CUdeviceptr params;
   CUmodule backward_module;
   CUfunction backward_function;
+  cudaStream_t stream;
   struct cudnnContext *next;
 };
 
@@ -464,6 +465,34 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
     return backward_cleanup_status;
   return map_driver_error(free_result != CUDA_SUCCESS ? free_result
                                                       : module_result);
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetStream(cudnnHandle_t candidate,
+                                                  cudaStream_t stream) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (stream) {
+    unsigned int flags = 0;
+    CUresult result = cuStreamGetFlags((CUstream)stream, &flags);
+    if (result != CUDA_SUCCESS)
+      return map_driver_error(result);
+  }
+  handle->stream = stream;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetStream(cudnnHandle_t candidate,
+                                                  cudaStream_t *stream_out) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!stream_out)
+    return CUDNN_STATUS_BAD_PARAM;
+  *stream_out = handle->stream;
+  return CUDNN_STATUS_SUCCESS;
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
@@ -918,8 +947,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionForward(
   CUdeviceptr params_device = handle->params;
   void *kernel_params[] = {&params_device};
   unsigned int grid = (unsigned int)((outputs + 127) / 128);
-  result = cuLaunchKernel(handle->function, grid, 1, 1, 128, 1, 1, 0, NULL,
-                          kernel_params, NULL);
+  result = cuLaunchKernel(handle->function, grid, 1, 1, 128, 1, 1, 0,
+                          (CUstream)handle->stream, kernel_params, NULL);
   return map_driver_error(result);
 }
 
@@ -1070,7 +1099,7 @@ static cudnnStatus_t launch_backward(cudnnHandle_t handle,
   void *kernel_params[] = {&params_device};
   unsigned int grid = (unsigned int)((outputs + 127) / 128);
   result = cuLaunchKernel(handle->backward_function, grid, 1, 1, 128, 1, 1, 0,
-                          NULL, kernel_params, NULL);
+                          (CUstream)handle->stream, kernel_params, NULL);
   return map_driver_error(result);
 }
 

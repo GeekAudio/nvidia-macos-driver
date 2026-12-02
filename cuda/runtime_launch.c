@@ -155,6 +155,8 @@ static cudaError_t map_driver_error(CUresult result)
         return cudaErrorDeviceUninitialized;
     case CUDA_ERROR_INVALID_HANDLE:
         return cudaErrorInvalidResourceHandle;
+    case CUDA_ERROR_NOT_READY:
+        return cudaErrorNotReady;
     case CUDA_ERROR_NOT_SUPPORTED:
         return cudaErrorNotSupported;
     default:
@@ -368,9 +370,6 @@ cudaError_t cudaConfigureCall(dim3 grid,
     if (!grid.x || !grid.y || !grid.z || !block.x || !block.y || !block.z ||
         shared_memory_bytes > UINT_MAX)
         return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
-    if (stream != NULL)
-        return nvkCudaRuntimeSetLastError(cudaErrorNotSupported);
-
     g_legacy_launch.configured = true;
     g_legacy_launch.grid = grid;
     g_legacy_launch.block = block;
@@ -423,11 +422,6 @@ cudaError_t cudaLaunch(const char *host_stub)
         result = cudaErrorInvalidValue;
         goto done;
     }
-    if (g_legacy_launch.stream != NULL) {
-        result = cudaErrorNotSupported;
-        goto done;
-    }
-
     result = cuda_runtime_ensure_context();
     if (result != cudaSuccess)
         goto done;
@@ -526,7 +520,7 @@ cudaError_t cudaLaunch(const char *host_stub)
                                    g_legacy_launch.block.y,
                                    g_legacy_launch.block.z,
                                    (unsigned int)g_legacy_launch.shared_memory_bytes,
-                                   NULL,
+                                   g_legacy_launch.stream,
                                    parameter_count ? ordered_arguments : NULL,
                                    NULL);
     result = map_driver_error(driver_result);
@@ -556,9 +550,6 @@ cudaError_t cudaLaunchKernel(const void *function,
         return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
     if (shared_memory_bytes > UINT_MAX)
         return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
-    if (stream != NULL)
-        return nvkCudaRuntimeSetLastError(cudaErrorNotSupported);
-
     result = cuda_runtime_ensure_context();
     if (result != cudaSuccess)
         return nvkCudaRuntimeSetLastError(result);
@@ -584,7 +575,7 @@ cudaError_t cudaLaunchKernel(const void *function,
                                             grid.x, grid.y, grid.z,
                                             block.x, block.y, block.z,
                                             (unsigned int)shared_memory_bytes,
-                                            NULL, arguments, NULL);
+                                            stream, arguments, NULL);
     pthread_mutex_unlock(&g_registration_lock);
 
     result = map_driver_error(driver_result);

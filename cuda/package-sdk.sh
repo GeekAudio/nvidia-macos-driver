@@ -119,6 +119,8 @@ required_build_files=(
     cudnn_forward
     cudnn_backward
     clang_host_vector_add
+    stream_events
+    library_streams
     make_nvfatbin
 )
 for name in "${required_build_files[@]}"; do
@@ -189,6 +191,8 @@ copy_source cuda/tests/gemm_ex.c tests/gemm_ex.c
 copy_source cuda/tests/cudnn_forward.c tests/cudnn_forward.c
 copy_source cuda/tests/cudnn_backward.c tests/cudnn_backward.c
 copy_source cuda/tests/clang_host_stub.cu tests/clang_host_stub.cu
+copy_source cuda/tests/stream_events.cu tests/stream_events.cu
+copy_source cuda/tests/library_streams.c tests/library_streams.c
 copy_source cuda/tests/clang_host_compat.h tests/clang_host_compat.h
 copy_source cuda/tests/make_nvfatbin.c tests/make_nvfatbin.c
 
@@ -287,6 +291,8 @@ From this extracted directory, run:
     NVK_CUDNN_BACKWARD_CUBIN=./cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin \
     ./bin/cudnn_backward
   ./bin/clang_host_vector_add
+  ./bin/stream_events
+  ./bin/library_streams
 
 Each executable has an @loader_path runpath to the libraries in ./bin.
 The cuBLAS and cuDNN tests use the fixture paths set in the commands above.
@@ -334,8 +340,9 @@ example:
     -L/path/to/sdk/bin -lcudart -lcublas -lcuda \
     -Wl,-rpath,/path/to/sdk/bin -o app
 
-The implementation supports synchronous default-stream calls on one owner
-thread. The cuBLAS subset provides FP32, FP16, and BF16 GEMM. The cuDNN subset
+The implementation supports one owner thread. Explicit streams queue kernels
+on one NVK compute queue and support event-based ordering and completion.
+The default stream and host buffer copies remain synchronous. The cuBLAS subset provides FP32, FP16, and BF16 GEMM. The cuDNN subset
 provides FP32 NCHW/OIHW forward convolution and backward-data / backward-filter
 operations using ALGO_1. The headers describe supported entry points.
 Unsupported options return an error. Kernel inputs can be prebuilt sm_86 cubins. The included PTX
@@ -371,7 +378,7 @@ for name in libcuda_nvk.dylib libcudart_nvk.dylib libcublas_nvk.dylib libcudnn_n
 done
 
 for name in ptxjit vector_add matmul runtime_matmul gemm_ex runtime_vector_add \
-    cudnn_forward cudnn_backward clang_host_vector_add make_nvfatbin; do
+    cudnn_forward cudnn_backward clang_host_vector_add stream_events library_streams make_nvfatbin; do
     codesign --force --sign - --identifier "org.geekaudio.nvk-cuda.$name" \
         "$package_root/bin/$name" >/dev/null
 done
@@ -419,7 +426,7 @@ done < <(
     printf '%s\n' bin/libcuda_nvk.dylib bin/libcudart_nvk.dylib bin/libcublas_nvk.dylib \
         bin/libcudnn_nvk.dylib bin/ptxjit bin/vector_add bin/matmul bin/runtime_matmul \
         bin/gemm_ex bin/runtime_vector_add bin/cudnn_forward bin/cudnn_backward \
-        bin/clang_host_vector_add bin/make_nvfatbin
+        bin/clang_host_vector_add bin/stream_events bin/library_streams bin/make_nvfatbin
 )
 
 (

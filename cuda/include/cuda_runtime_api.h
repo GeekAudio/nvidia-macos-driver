@@ -28,12 +28,19 @@ typedef enum cudaError {
     cudaErrorInvalidDevicePointer = 17,
     cudaErrorInvalidDevice = 101,
     cudaErrorInvalidMemcpyDirection = 21,
+    cudaErrorNotReady = 600,
     cudaErrorInvalidResourceHandle = 400,
     cudaErrorDeviceUninitialized = 201,
     cudaErrorInvalidKernelImage = 200,
     cudaErrorUnknown = 999,
     cudaErrorNotSupported = 801
 } cudaError_t;
+
+#if defined(__cplusplus)
+static_assert(cudaErrorNotReady == 600, "CUDA Runtime cudaErrorNotReady ABI");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(cudaErrorNotReady == 600, "CUDA Runtime cudaErrorNotReady ABI");
+#endif
 
 typedef enum cudaMemcpyKind {
     cudaMemcpyHostToHost = 0,
@@ -59,9 +66,21 @@ typedef enum cudaDeviceAttr {
     cudaDevAttrComputeCapabilityMinor = 76
 } cudaDeviceAttr;
 
-/* Streams are opaque. This implementation accepts only the default stream
- * for synchronous work. */
+/* Streams and events are opaque CUDA Runtime handles. */
 typedef struct CUstream_st *cudaStream_t;
+typedef struct CUevent_st *cudaEvent_t;
+
+enum cudaStreamFlags {
+    cudaStreamDefault = 0x00,
+    cudaStreamNonBlocking = 0x01
+};
+
+enum cudaEventFlags {
+    cudaEventDefault = 0x00,
+    cudaEventBlockingSync = 0x01,
+    cudaEventDisableTiming = 0x02,
+    cudaEventInterprocess = 0x04
+};
 
 cudaError_t CUDARTAPI cudaGetDeviceCount(int *count);
 cudaError_t CUDARTAPI cudaGetDevice(int *device);
@@ -78,6 +97,31 @@ cudaError_t CUDARTAPI cudaMemcpy(void *destination,
                                  cudaMemcpyKind kind);
 cudaError_t CUDARTAPI cudaMemset(void *device_pointer, int value, size_t bytes);
 cudaError_t CUDARTAPI cudaDeviceSynchronize(void);
+
+cudaError_t CUDARTAPI cudaStreamCreate(cudaStream_t *stream);
+cudaError_t CUDARTAPI cudaStreamCreateWithFlags(cudaStream_t *stream,
+                                                unsigned int flags);
+cudaError_t CUDARTAPI cudaStreamDestroy(cudaStream_t stream);
+cudaError_t CUDARTAPI cudaStreamQuery(cudaStream_t stream);
+cudaError_t CUDARTAPI cudaStreamSynchronize(cudaStream_t stream);
+cudaError_t CUDARTAPI cudaStreamWaitEvent(cudaStream_t stream,
+                                          cudaEvent_t event,
+                                          unsigned int flags);
+
+cudaError_t CUDARTAPI cudaEventCreate(cudaEvent_t *event);
+cudaError_t CUDARTAPI cudaEventCreateWithFlags(cudaEvent_t *event,
+                                               unsigned int flags);
+cudaError_t CUDARTAPI cudaEventDestroy(cudaEvent_t event);
+cudaError_t CUDARTAPI cudaEventRecord(cudaEvent_t event, cudaStream_t stream);
+cudaError_t CUDARTAPI cudaEventQuery(cudaEvent_t event);
+cudaError_t CUDARTAPI cudaEventSynchronize(cudaEvent_t event);
+cudaError_t CUDARTAPI cudaEventElapsedTime(float *milliseconds,
+                                           cudaEvent_t start,
+                                           cudaEvent_t end);
+
+cudaError_t CUDARTAPI cudaStreamGetFlags(cudaStream_t stream,
+                                         unsigned int *flags);
+cudaError_t CUDARTAPI cudaStreamGetPriority(cudaStream_t stream, int *priority);
 
 cudaError_t CUDARTAPI cudaGetLastError(void);
 cudaError_t CUDARTAPI cudaPeekAtLastError(void);

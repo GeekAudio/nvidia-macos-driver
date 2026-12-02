@@ -33,6 +33,30 @@ typedef enum cublasPointerMode_t {
     CUBLAS_POINTER_MODE_DEVICE = 1
 } cublasPointerMode_t;
 
+typedef enum cublasFillMode_t {
+    CUBLAS_FILL_MODE_LOWER = 0,
+    CUBLAS_FILL_MODE_UPPER = 1,
+    CUBLAS_FILL_MODE_FULL = 2
+} cublasFillMode_t;
+
+/* Shared with CUDA library_types.h and used by cuBLAS/cuBLASLt GetProperty. */
+typedef enum libraryPropertyType_t {
+    MAJOR_VERSION = 0,
+    MINOR_VERSION = 1,
+    PATCH_LEVEL = 2
+} libraryPropertyType;
+#ifndef __cplusplus
+typedef enum libraryPropertyType_t libraryPropertyType_t;
+#endif
+
+#ifndef CUBLAS_VER_MAJOR
+#define CUBLAS_VER_MAJOR 12
+#define CUBLAS_VER_MINOR 9
+#define CUBLAS_VER_PATCH 1
+#define CUBLAS_VER_BUILD 4
+#define CUBLAS_VERSION (CUBLAS_VER_MAJOR * 10000 + CUBLAS_VER_MINOR * 100 + CUBLAS_VER_PATCH)
+#endif
+
 /* Values match cudaDataType in NVIDIA CUDA 12.9 library_types.h. */
 typedef enum cudaDataType_t {
     CUDA_R_16F = 2,

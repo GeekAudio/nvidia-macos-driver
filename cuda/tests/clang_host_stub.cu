@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include <cstdio>
+#include <cstring>
 
 extern "C" __global__ void vector_add(const unsigned int *left,
                                       const unsigned int *right,
@@ -37,6 +38,25 @@ int main()
         right[index] = (index ^ 0x87654321u) * 17u;
         output[index] = 0;
     }
+
+    static_assert(sizeof(cudaFuncAttributes) == 144, "CUDA 12.9 function ABI");
+    static_assert(offsetof(cudaFuncAttributes, reserved) == 76, "CUDA 12.9 field offset");
+    cudaFuncAttributes attr = {};
+    const void *fn = reinterpret_cast<const void *>(&vector_add);
+    if (!check(cudaFuncGetAttributes(&attr, fn), "registered function attributes") ||
+        attr.ptxVersion != 86 || attr.binaryVersion != 86 || attr.numRegs != 12 ||
+        attr.constSizeBytes != 380 || attr.localSizeBytes || attr.sharedSizeBytes ||
+        attr.maxThreadsPerBlock != 1024 || attr.maxDynamicSharedSizeBytes <= 0)
+        return 1;
+    cudaFuncAttributes saved = attr;
+    if (cudaFuncGetAttributes(&attr, &saved) != cudaErrorInvalidDeviceFunction ||
+        std::memcmp(&attr, &saved, sizeof(attr)) != 0 ||
+        cudaGetLastError() != cudaErrorInvalidDeviceFunction)
+        return 1;
+    std::printf("PASS registered vector_add attributes PTX=%d binary=%d registers=%d"
+                " maxThreads=%d maxDynamicShared=%d\n",
+                attr.ptxVersion, attr.binaryVersion, attr.numRegs, attr.maxThreadsPerBlock,
+                attr.maxDynamicSharedSizeBytes);
 
     do {
         if (!check(cudaMalloc(&device_left, sizeof(left)), "cudaMalloc(left)"))

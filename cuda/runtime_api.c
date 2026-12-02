@@ -58,6 +58,49 @@ static cudaError_t from_driver(CUresult result)
     }
 }
 
+static cudaError_t query_function_attributes(CUfunction function, void *destination)
+{
+    int values[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES + 1] = {0};
+    for (int attr = CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK;
+         attr <= CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES; ++attr) {
+        CUresult result = cuFuncGetAttribute(&values[attr], (CUfunction_attribute)attr,
+                                             function);
+        /* External cubins can omit the assembler command line. This Runtime
+         * field has no unknown value. In that case it retains the SDK
+         * default; the individual Driver query reports NOT_SUPPORTED. */
+        if (attr == CU_FUNC_ATTRIBUTE_CACHE_MODE_CA && result == CUDA_ERROR_NOT_SUPPORTED)
+            continue;
+        if (result != CUDA_SUCCESS)
+            return from_driver(result);
+    }
+
+    /* GA102 has no thread-block cluster configuration. The unconfigured
+     * carveout hint is cudaSharedmemCarveoutDefault (-1). */
+    struct cudaFuncAttributes attributes = {
+        .sharedSizeBytes = (size_t)values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES],
+        .constSizeBytes = (size_t)values[CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES],
+        .localSizeBytes = (size_t)values[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES],
+        .maxThreadsPerBlock = values[CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK],
+        .numRegs = values[CU_FUNC_ATTRIBUTE_NUM_REGS],
+        .ptxVersion = values[CU_FUNC_ATTRIBUTE_PTX_VERSION],
+        .binaryVersion = values[CU_FUNC_ATTRIBUTE_BINARY_VERSION],
+        .cacheModeCA = values[CU_FUNC_ATTRIBUTE_CACHE_MODE_CA],
+        .maxDynamicSharedSizeBytes = values[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES],
+        .preferredShmemCarveout = -1
+    };
+    *(struct cudaFuncAttributes *)destination = attributes;
+    return cudaSuccess;
+}
+
+cudaError_t CUDARTAPI cudaFuncGetAttributes(struct cudaFuncAttributes *attributes,
+                                           const void *function)
+{
+    if (!attributes || !function)
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+    return nvkCudaRuntimeSetLastError(
+        nvkCudaRuntimeWithFunction(function, query_function_attributes, attributes));
+}
+
 static cudaError_t from_device_pointer_result(CUresult result)
 {
     if (result == CUDA_ERROR_INVALID_VALUE)
@@ -877,6 +920,7 @@ const char *CUDARTAPI cudaGetErrorName(cudaError_t error)
     switch (error) {
     case cudaSuccess: return "cudaSuccess";
     case cudaErrorInvalidValue: return "cudaErrorInvalidValue";
+    case cudaErrorInvalidConfiguration: return "cudaErrorInvalidConfiguration";
     case cudaErrorMemoryAllocation: return "cudaErrorMemoryAllocation";
     case cudaErrorInitializationError: return "cudaErrorInitializationError";
     case cudaErrorCudartUnloading: return "cudaErrorCudartUnloading";
@@ -900,6 +944,7 @@ const char *CUDARTAPI cudaGetErrorString(cudaError_t error)
     switch (error) {
     case cudaSuccess: return "no error";
     case cudaErrorInvalidValue: return "one or more arguments are outside the supported range";
+    case cudaErrorInvalidConfiguration: return "invalid configuration argument";
     case cudaErrorMemoryAllocation: return "device memory allocation failed";
     case cudaErrorInitializationError: return "the CUDA driver compatibility layer could not initialize";
     case cudaErrorCudartUnloading: return "CUDA Runtime calls are unavailable during process shutdown";

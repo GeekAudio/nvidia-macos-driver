@@ -6,6 +6,33 @@
  * not an NVIDIA CUDA release. */
 #include <stddef.h>
 
+#if defined(__has_include)
+#if __has_include(<vector_types.h>)
+#include <vector_types.h>
+#endif
+#endif
+
+#ifndef __VECTOR_TYPES_H__
+#define __VECTOR_TYPES_H__
+typedef struct uint3 {
+    unsigned int x;
+    unsigned int y;
+    unsigned int z;
+} uint3;
+
+typedef struct dim3 {
+    unsigned int x;
+    unsigned int y;
+    unsigned int z;
+#ifdef __cplusplus
+    constexpr dim3(unsigned int vx = 1, unsigned int vy = 1, unsigned int vz = 1)
+        : x(vx), y(vy), z(vz) {}
+    constexpr dim3(uint3 value) : x(value.x), y(value.y), z(value.z) {}
+    constexpr operator uint3() const { return uint3{x, y, z}; }
+#endif
+} dim3;
+#endif
+
 #if defined(_WIN32)
 #define CUDARTAPI __stdcall
 #else
@@ -20,6 +47,7 @@ extern "C" {
 typedef enum cudaError {
     cudaSuccess = 0,
     cudaErrorInvalidValue = 1,
+    cudaErrorInvalidConfiguration = 9,
     cudaErrorMemoryAllocation = 2,
     cudaErrorInitializationError = 3,
     cudaErrorCudartUnloading = 4,
@@ -51,8 +79,12 @@ enum cudaDriverEntryPointQueryResult {
 
 #if defined(__cplusplus)
 static_assert(cudaErrorNotReady == 600, "CUDA Runtime cudaErrorNotReady ABI");
+static_assert(cudaErrorInvalidConfiguration == 9,
+              "CUDA Runtime cudaErrorInvalidConfiguration ABI");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(cudaErrorNotReady == 600, "CUDA Runtime cudaErrorNotReady ABI");
+_Static_assert(cudaErrorInvalidConfiguration == 9,
+               "CUDA Runtime cudaErrorInvalidConfiguration ABI");
 #endif
 
 typedef enum cudaMemcpyKind {
@@ -229,11 +261,143 @@ _Static_assert(offsetof(cudaDeviceProp, reserved) == 780,
                "CUDA 12.9 reserved fields offset");
 #endif
 
+/* CUDA 12.9 public function attributes on x86_64. */
+struct cudaFuncAttributes {
+    size_t sharedSizeBytes;
+    size_t constSizeBytes;
+    size_t localSizeBytes;
+    int maxThreadsPerBlock;
+    int numRegs;
+    int ptxVersion;
+    int binaryVersion;
+    int cacheModeCA;
+    int maxDynamicSharedSizeBytes;
+    int preferredShmemCarveout;
+    int clusterDimMustBeSet;
+    int requiredClusterWidth;
+    int requiredClusterHeight;
+    int requiredClusterDepth;
+    int clusterSchedulingPolicyPreference;
+    int nonPortableClusterSizeAllowed;
+    int reserved[16];
+};
+cudaError_t CUDARTAPI cudaFuncGetAttributes(struct cudaFuncAttributes *attributes,
+                                           const void *function);
+
 /* Streams and events are opaque CUDA Runtime handles. */
 typedef struct CUstream_st *cudaStream_t;
 typedef struct CUevent_st *cudaEvent_t;
 typedef struct CUgraph_st *cudaGraph_t;
 typedef struct CUgraphNode_st *cudaGraphNode_t;
+typedef struct CUgraphDeviceUpdatableNode_st *cudaGraphDeviceNode_t;
+
+enum cudaAccessProperty {
+    cudaAccessPropertyNormal = 0,
+    cudaAccessPropertyStreaming = 1,
+    cudaAccessPropertyPersisting = 2
+};
+
+struct cudaAccessPolicyWindow {
+    void *base_ptr;
+    size_t num_bytes;
+    float hitRatio;
+    enum cudaAccessProperty hitProp;
+    enum cudaAccessProperty missProp;
+};
+
+enum cudaSynchronizationPolicy {
+    cudaSyncPolicyAuto = 1,
+    cudaSyncPolicySpin = 2,
+    cudaSyncPolicyYield = 3,
+    cudaSyncPolicyBlockingSync = 4
+};
+
+enum cudaClusterSchedulingPolicy {
+    cudaClusterSchedulingPolicyDefault = 0,
+    cudaClusterSchedulingPolicySpread = 1,
+    cudaClusterSchedulingPolicyLoadBalancing = 2
+};
+
+enum cudaLaunchMemSyncDomain {
+    cudaLaunchMemSyncDomainDefault = 0,
+    cudaLaunchMemSyncDomainRemote = 1
+};
+
+typedef struct cudaLaunchMemSyncDomainMap_st {
+    unsigned char default_;
+    unsigned char remote;
+} cudaLaunchMemSyncDomainMap;
+
+typedef enum cudaLaunchAttributeID {
+    cudaLaunchAttributeIgnore = 0,
+    cudaLaunchAttributeAccessPolicyWindow = 1,
+    cudaLaunchAttributeCooperative = 2,
+    cudaLaunchAttributeSynchronizationPolicy = 3,
+    cudaLaunchAttributeClusterDimension = 4,
+    cudaLaunchAttributeClusterSchedulingPolicyPreference = 5,
+    cudaLaunchAttributeProgrammaticStreamSerialization = 6,
+    cudaLaunchAttributeProgrammaticEvent = 7,
+    cudaLaunchAttributePriority = 8,
+    cudaLaunchAttributeMemSyncDomainMap = 9,
+    cudaLaunchAttributeMemSyncDomain = 10,
+    cudaLaunchAttributePreferredClusterDimension = 11,
+    cudaLaunchAttributeLaunchCompletionEvent = 12,
+    cudaLaunchAttributeDeviceUpdatableKernelNode = 13,
+    cudaLaunchAttributePreferredSharedMemoryCarveout = 14
+} cudaLaunchAttributeID;
+
+typedef union cudaLaunchAttributeValue {
+    char pad[64];
+    struct cudaAccessPolicyWindow accessPolicyWindow;
+    int cooperative;
+    enum cudaSynchronizationPolicy syncPolicy;
+    struct { unsigned int x, y, z; } clusterDim;
+    enum cudaClusterSchedulingPolicy clusterSchedulingPolicyPreference;
+    int programmaticStreamSerializationAllowed;
+    struct { cudaEvent_t event; int flags; int triggerAtBlockStart; } programmaticEvent;
+    int priority;
+    cudaLaunchMemSyncDomainMap memSyncDomainMap;
+    enum cudaLaunchMemSyncDomain memSyncDomain;
+    struct { unsigned int x, y, z; } preferredClusterDim;
+    struct { cudaEvent_t event; int flags; } launchCompletionEvent;
+    struct { int deviceUpdatable; cudaGraphDeviceNode_t devNode; } deviceUpdatableKernelNode;
+    unsigned int sharedMemCarveout;
+} cudaLaunchAttributeValue;
+
+typedef struct cudaLaunchAttribute_st {
+    cudaLaunchAttributeID id;
+    char pad[8 - sizeof(cudaLaunchAttributeID)];
+    cudaLaunchAttributeValue val;
+} cudaLaunchAttribute;
+
+typedef struct cudaLaunchConfig_st {
+    dim3 gridDim;
+    dim3 blockDim;
+    size_t dynamicSmemBytes;
+    cudaStream_t stream;
+    cudaLaunchAttribute *attrs;
+    unsigned int numAttrs;
+} cudaLaunchConfig_t;
+
+#if defined(__cplusplus)
+static_assert(sizeof(cudaLaunchAttributeValue) == 64,
+              "CUDA 12.9 launch attribute value ABI");
+static_assert(sizeof(cudaLaunchAttribute) == 72,
+              "CUDA 12.9 launch attribute ABI");
+static_assert(offsetof(cudaLaunchAttribute, val) == 8,
+              "CUDA 12.9 launch attribute value offset");
+static_assert(sizeof(cudaLaunchConfig_t) == 56,
+              "CUDA 12.9 launch configuration ABI");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(cudaLaunchAttributeValue) == 64,
+               "CUDA 12.9 launch attribute value ABI");
+_Static_assert(sizeof(cudaLaunchAttribute) == 72,
+               "CUDA 12.9 launch attribute ABI");
+_Static_assert(offsetof(cudaLaunchAttribute, val) == 8,
+               "CUDA 12.9 launch attribute value offset");
+_Static_assert(sizeof(cudaLaunchConfig_t) == 56,
+               "CUDA 12.9 launch configuration ABI");
+#endif
 
 typedef enum cudaStreamCaptureStatus {
     cudaStreamCaptureStatusNone = 0,
@@ -280,6 +444,10 @@ cudaError_t CUDARTAPI cudaDeviceGetAttribute(int *value,
 cudaError_t CUDARTAPI cudaGetDeviceProperties_v2(struct cudaDeviceProp *prop,
                                                   int device);
 #define cudaGetDeviceProperties cudaGetDeviceProperties_v2
+
+cudaError_t CUDARTAPI cudaLaunchKernelExC(const cudaLaunchConfig_t *config,
+                                          const void *function,
+                                          void **arguments);
 
 cudaError_t CUDARTAPI cudaMalloc(void **device_pointer, size_t bytes);
 cudaError_t CUDARTAPI cudaFree(void *device_pointer);

@@ -64,6 +64,16 @@ typedef struct CudaLegacyLaunch {
 
 static _Thread_local CudaLegacyLaunch g_legacy_launch;
 
+typedef struct CudaLaunchConfiguration {
+    dim3 grid;
+    dim3 block;
+    size_t shared_memory_bytes;
+    cudaStream_t stream;
+    struct CudaLaunchConfiguration *previous;
+} CudaLaunchConfiguration;
+
+static _Thread_local CudaLaunchConfiguration *g_launch_configurations;
+
 static uint32_t read_u32_le(const uint8_t *bytes)
 {
     return (uint32_t)bytes[0] |
@@ -354,6 +364,40 @@ static cudaError_t resolve_kernel_function_locked(CudaRegistration *registration
     return cudaSuccess;
 }
 
+/* Invoke internal queries while registration_lock keeps the owning module alive. */
+cudaError_t nvkCudaRuntimeWithFunction(
+    const void *host_function,
+    cudaError_t (*operation)(CUfunction function, void *data),
+    void *data)
+{
+    CudaRegistration *registration = NULL;
+    CudaKernelRegistration *kernel = NULL;
+    cudaError_t result;
+
+    if (!host_function || !operation)
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+
+    result = cuda_runtime_ensure_context();
+    if (result != cudaSuccess)
+        return nvkCudaRuntimeSetLastError(result);
+
+    pthread_mutex_lock(&g_registration_lock);
+    for (registration = g_registrations; registration; registration = registration->next) {
+        kernel = find_kernel_locked(registration, host_function);
+        if (kernel)
+            break;
+    }
+    if (!registration || !kernel) {
+        result = cudaErrorInvalidDeviceFunction;
+    } else {
+        result = resolve_kernel_function_locked(registration, kernel);
+        if (result == cudaSuccess)
+            result = operation(kernel->function, data);
+    }
+    pthread_mutex_unlock(&g_registration_lock);
+    return nvkCudaRuntimeSetLastError(result);
+}
+
 static void clear_legacy_launch(void)
 {
     for (size_t index = 0; index < g_legacy_launch.argument_count; ++index)
@@ -580,4 +624,83 @@ cudaError_t cudaLaunchKernel(const void *function,
 
     result = map_driver_error(driver_result);
     return nvkCudaRuntimeSetLastError(result);
+}
+
+unsigned CUDARTAPI __cudaPushCallConfiguration(dim3 grid,
+                                               dim3 block,
+                                               size_t shared_memory_bytes,
+                                               struct CUstream_st *stream)
+{
+    CudaLaunchConfiguration *configuration;
+    cudaError_t error = cudaSuccess;
+
+    if (!grid.x || !grid.y || !grid.z || !block.x || !block.y || !block.z) {
+        error = cudaErrorInvalidConfiguration;
+    } else if (shared_memory_bytes > UINT_MAX) {
+        error = cudaErrorInvalidValue;
+    } else {
+        configuration = malloc(sizeof(*configuration));
+        if (!configuration) {
+            error = cudaErrorMemoryAllocation;
+        } else {
+            configuration->grid = grid;
+            configuration->block = block;
+            configuration->shared_memory_bytes = shared_memory_bytes;
+            configuration->stream = stream;
+            configuration->previous = g_launch_configurations;
+            g_launch_configurations = configuration;
+        }
+    }
+
+    nvkCudaRuntimeSetLastError(error);
+    return (unsigned)error;
+}
+
+cudaError_t CUDARTAPI __cudaPopCallConfiguration(dim3 *grid,
+                                                 dim3 *block,
+                                                 size_t *shared_memory_bytes,
+                                                 void *stream)
+{
+    CudaLaunchConfiguration *configuration = g_launch_configurations;
+
+    if (!grid || !block || !shared_memory_bytes || !stream)
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+    if (!configuration)
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidConfiguration);
+
+    *grid = configuration->grid;
+    *block = configuration->block;
+    *shared_memory_bytes = configuration->shared_memory_bytes;
+    *(cudaStream_t *)stream = configuration->stream;
+    g_launch_configurations = configuration->previous;
+    free(configuration);
+    return nvkCudaRuntimeSetLastError(cudaSuccess);
+}
+
+cudaError_t CUDARTAPI cudaLaunchKernelExC(const cudaLaunchConfig_t *config,
+                                          const void *function,
+                                          void **arguments)
+{
+    if (!config || !function)
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+    if (!config->gridDim.x || !config->gridDim.y || !config->gridDim.z ||
+        !config->blockDim.x || !config->blockDim.y || !config->blockDim.z)
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidConfiguration);
+    if (config->dynamicSmemBytes > UINT_MAX)
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+    if (config->numAttrs && !config->attrs)
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+
+    for (unsigned int index = 0; index < config->numAttrs; ++index) {
+        const int attribute = (int)config->attrs[index].id;
+        if (attribute == cudaLaunchAttributeIgnore)
+            continue;
+        if (attribute >= cudaLaunchAttributeAccessPolicyWindow &&
+            attribute <= cudaLaunchAttributePreferredSharedMemoryCarveout)
+            return nvkCudaRuntimeSetLastError(cudaErrorNotSupported);
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+    }
+
+    return cudaLaunchKernel(function, config->gridDim, config->blockDim,
+                            arguments, config->dynamicSmemBytes, config->stream);
 }

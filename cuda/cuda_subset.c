@@ -67,8 +67,8 @@ struct CUfunc_st {
     CudaVkFunction *vk;
     uint32_t parameter_count;
     struct CudaKernelParameter parameters[CUDA_KERNEL_MAX_PARAMETERS];
-    int resource_values[5];
-    CUresult resource_status[5];
+    int resource_values[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES + 1];
+    CUresult resource_status[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES + 1];
     CUresult resource_scan_status;
     bool live;
     struct CUfunc_st *next;
@@ -1132,6 +1132,69 @@ static CUresult read_kernel_max_threads(const uint8_t *image,
     return CUDA_SUCCESS;
 }
 
+/* ABI 8 uses NVIDIA-owned ELF notes for the virtual architecture and
+ * assembler invocation. Each recognized section holds a single ELF64 note. */
+static const uint8_t *cuda_note_descriptor(const uint8_t *image, size_t image_size,
+                                           const char *name, uint32_t type,
+                                           uint32_t *descriptor_size)
+{
+    struct ElfSectionView section = {0};
+    if (!find_elf_section(image, image_size, name, &section) ||
+        section.type != 7 || section.size < 24 || !section.bytes)
+        return NULL;
+    const uint8_t *note = section.bytes;
+    uint32_t size = read_u32_le(note + 4);
+    if (read_u32_le(note) != sizeof("NVIDIA Corp") ||
+        read_u32_le(note + 8) != type ||
+        memcmp(note + 12, "NVIDIA Corp", sizeof("NVIDIA Corp")) != 0 ||
+        size > section.size - 24)
+        return NULL;
+    *descriptor_size = size;
+    return note + 24;
+}
+
+/* tkinfo v2 contains four offsets into its bounded NUL-separated string
+ * table. Only the command line of the actual ptxas record describes dlcm. */
+static bool ptxas_cache_mode(const uint8_t *image, size_t image_size, int *ca)
+{
+    uint32_t size = 0;
+    const uint8_t *note = cuda_note_descriptor(image, image_size, ".note.nv.tkinfo",
+                                               2000, &size);
+    if (!note || size <= 24 || read_u32_le(note) != 2)
+        return false;
+    const char *strings = (const char *)note + 24;
+    size_t room = size - 24;
+    uint32_t tool = read_u32_le(note + 8), args = read_u32_le(note + 20);
+    if (tool >= room || sizeof("ptxas") > room - tool ||
+        memcmp(strings + tool, "ptxas", sizeof("ptxas")) || args >= room ||
+        !memchr(strings + args, 0, room - args))
+        return false;
+
+    *ca = 0;
+    const char *cursor = strings + args;
+    while (*cursor) {
+        cursor += strspn(cursor, " \t");
+        size_t count = strcspn(cursor, " \t");
+        if (!count)
+            break;
+        if ((count == 5 && !memcmp(cursor, "-dlcm", 5)) ||
+            (count == 16 && !memcmp(cursor, "--def-load-cache", 16))) {
+            cursor += count;
+            cursor += strspn(cursor, " \t");
+            count = strcspn(cursor, " \t");
+            if (!count)
+                return false;
+            *ca = count == 2 && !memcmp(cursor, "ca", 2);
+        } else if ((count > 6 && !memcmp(cursor, "-dlcm=", 6)) ||
+                   (count > 17 && !memcmp(cursor, "--def-load-cache=", 17))) {
+            const char *value = (const char *)memchr(cursor, '=', count) + 1;
+            *ca = cursor + count - value == 2 && !memcmp(value, "ca", 2);
+        }
+        cursor += count;
+    }
+    return true;
+}
+
 static CUresult read_kernel_resources(const uint8_t *image,
                                       size_t image_size,
                                       const char *name,
@@ -1155,7 +1218,7 @@ static CUresult read_kernel_resources(const uint8_t *image,
         strlen(name) > sizeof(section_name) - sizeof(".nv.constant0."))
         return CUDA_ERROR_INVALID_VALUE;
 
-    for (size_t index = 0; index < 5; ++index)
+    for (int index = 0; index <= CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES; ++index)
         function->resource_status[index] = CUDA_ERROR_NOT_SUPPORTED;
 
     snprintf(section_name, sizeof(section_name), ".text.%s", name);
@@ -1186,6 +1249,45 @@ static CUresult read_kernel_resources(const uint8_t *image,
         function->resource_status[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] = CUDA_SUCCESS;
     } else if (section.type == 8) {
         return CUDA_ERROR_INVALID_IMAGE;
+    }
+
+    /* Module admission already checks the physical architecture. ABI 7
+     * records the PTX target independently, so sm_52 PTX can produce sm_86 SASS. */
+    const uint32_t flags = read_u32_le(image + 0x30);
+    function->resource_values[CU_FUNC_ATTRIBUTE_BINARY_VERSION] =
+        image[8] == NVK_CUDA_ELF_ABI_VERSION_V1
+            ? (int)(flags & NVK_EF_CUDA_SM_MASK)
+            : (int)((flags & NVK_EF_CUDA_SM_V2_MASK) >> 8);
+    function->resource_status[CU_FUNC_ATTRIBUTE_BINARY_VERSION] = CUDA_SUCCESS;
+    if (image[8] == NVK_CUDA_ELF_ABI_VERSION_V1) {
+        function->resource_values[CU_FUNC_ATTRIBUTE_PTX_VERSION] =
+            (int)((flags & NVK_EF_CUDA_VIRTUAL_SM_MASK) >> 16);
+        function->resource_status[CU_FUNC_ATTRIBUTE_PTX_VERSION] = CUDA_SUCCESS;
+    } else {
+        uint32_t note_size = 0;
+        const uint8_t *note = cuda_note_descriptor(image, image_size, ".note.nv.cuinfo",
+                                                   1000, &note_size);
+        if (note && note_size == 8 && read_u16_le(note) == 2) {
+            function->resource_values[CU_FUNC_ATTRIBUTE_PTX_VERSION] = read_u16_le(note + 2);
+            function->resource_status[CU_FUNC_ATTRIBUTE_PTX_VERSION] = CUDA_SUCCESS;
+        }
+    }
+    if (ptxas_cache_mode(image, image_size,
+                         &function->resource_values[CU_FUNC_ATTRIBUTE_CACHE_MODE_CA]))
+        function->resource_status[CU_FUNC_ATTRIBUTE_CACHE_MODE_CA] = CUDA_SUCCESS;
+
+    int shared_limit = 0;
+    bool shared_limit_known =
+        function->resource_status[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] == CUDA_SUCCESS &&
+        cuDeviceGetAttribute(&shared_limit, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+                             0) == CUDA_SUCCESS && shared_limit > 0;
+    if (shared_limit_known) {
+        int static_bytes = function->resource_values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES];
+        if (static_bytes <= shared_limit) {
+            function->resource_values[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] =
+                shared_limit - static_bytes;
+            function->resource_status[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = CUDA_SUCCESS;
+        }
     }
 
     result = read_function_constant_bytes(image, image_size, name,
@@ -1221,10 +1323,9 @@ static CUresult read_kernel_resources(const uint8_t *image,
      * per-block shared-memory budget. */
     if (result == CUDA_SUCCESS &&
         function->resource_status[CU_FUNC_ATTRIBUTE_NUM_REGS] == CUDA_SUCCESS &&
-        function->resource_status[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] == CUDA_SUCCESS &&
+        function->resource_status[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] == CUDA_SUCCESS &&
         register_count > 0 && register_count <= 64) {
         int max_threads = 0;
-        int shared_limit = 0;
         int compute_major = 0;
         int compute_minor = 0;
         result = cuDeviceGetAttribute(&compute_major,
@@ -1237,20 +1338,8 @@ static CUresult read_kernel_resources(const uint8_t *image,
         if (result == CUDA_SUCCESS && (compute_major != 8 || compute_minor != 6))
             result = CUDA_ERROR_NOT_SUPPORTED;
         if (result == CUDA_SUCCESS)
-            result = cuDeviceGetAttribute(&shared_limit,
-                                          CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
-                                          0);
-        if (result == CUDA_SUCCESS) {
-            const int shared_bytes =
-                function->resource_values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES];
-            if (shared_limit <= 0 || shared_bytes < 0 ||
-                shared_bytes > shared_limit) {
-                result = CUDA_ERROR_NOT_SUPPORTED;
-            } else {
-                result = read_kernel_max_threads(image, image_size, name,
-                                                 device_max_threads, &max_threads);
-            }
-        }
+            result = read_kernel_max_threads(image, image_size, name,
+                                             device_max_threads, &max_threads);
         if (result == CUDA_SUCCESS) {
             function->resource_values[CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK] =
                 max_threads;
@@ -2974,7 +3063,7 @@ CUresult cuFuncGetAttribute(int *value,
     if (live_function->module->context != context)
         return CUDA_ERROR_INVALID_CONTEXT;
     if (attribute < CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK ||
-        attribute > CU_FUNC_ATTRIBUTE_NUM_REGS)
+        attribute > CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)
         return CUDA_ERROR_INVALID_VALUE;
     if (live_function->resource_scan_status != CUDA_SUCCESS)
         return live_function->resource_scan_status;
@@ -3046,6 +3135,10 @@ CUresult cuLaunchKernel(CUfunction function,
     result = validate_stream_for_context(stream, context);
     if (result != CUDA_SUCCESS)
         return result;
+    if (shared_memory_bytes && live_function->resource_scan_status == CUDA_SUCCESS &&
+        live_function->resource_status[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] == CUDA_SUCCESS &&
+        shared_memory_bytes > (unsigned int)live_function->resource_values[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES])
+        return CUDA_ERROR_INVALID_VALUE;
     if (extra)
         return CUDA_ERROR_NOT_SUPPORTED;
     if (live_function->parameter_count && !kernel_parameters)

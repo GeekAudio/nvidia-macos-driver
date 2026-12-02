@@ -70,9 +70,72 @@ int cuda_vk_buffer_create(CudaVkContext *context,
                           CudaVkBuffer **out,
                           char *error,
                           size_t error_capacity);
+/* Host allocations are persistently mapped Vulkan buffers that require both
+ * HOST_VISIBLE and HOST_COHERENT memory. They may be used directly as queued
+ * transfer endpoints and remain valid until cuda_vk_buffer_destroy. */
+int cuda_vk_buffer_create_pinned(CudaVkContext *context,
+                                 size_t size,
+                                 CudaVkBuffer **out,
+                                 void **mapped,
+                                 char *error,
+                                 size_t error_capacity);
+/* Cache helpers operate on the requested pinned-buffer range without waiting
+ * for queued GPU work. Coherent allocations make both operations no-ops. */
+int cuda_vk_buffer_host_flush(CudaVkBuffer *buffer,
+                              size_t offset,
+                              size_t size,
+                              char *error,
+                              size_t error_capacity);
+int cuda_vk_buffer_host_invalidate(CudaVkBuffer *buffer,
+                                   size_t offset,
+                                   size_t size,
+                                   char *error,
+                                   size_t error_capacity);
 void cuda_vk_buffer_destroy(CudaVkBuffer *buffer);
 uint64_t cuda_vk_buffer_address(const CudaVkBuffer *buffer);
 size_t cuda_vk_buffer_size(const CudaVkBuffer *buffer);
+/* Pageable uploads copy into an owned, mapped staging buffer before returning.
+ * Asynchronous downloads require a pinned endpoint so the backend never retains
+ * a caller-owned pageable destination pointer. All transfers share the kernel
+ * queue and serial space. */
+int cuda_vk_buffer_upload_async(CudaVkBuffer *destination,
+                                size_t destination_offset,
+                                const void *source,
+                                size_t size,
+                                uint64_t *submission_serial,
+                                char *error,
+                                size_t error_capacity);
+int cuda_vk_buffer_upload_from_host_async(CudaVkBuffer *destination,
+                                          size_t destination_offset,
+                                          CudaVkBuffer *host_source,
+                                          size_t source_offset,
+                                          size_t size,
+                                          uint64_t *submission_serial,
+                                          char *error,
+                                          size_t error_capacity);
+int cuda_vk_buffer_download_to_host_async(CudaVkBuffer *source,
+                                          size_t source_offset,
+                                          CudaVkBuffer *host_destination,
+                                          size_t destination_offset,
+                                          size_t size,
+                                          uint64_t *submission_serial,
+                                          char *error,
+                                          size_t error_capacity);
+int cuda_vk_buffer_copy_async(CudaVkBuffer *destination,
+                             size_t destination_offset,
+                             CudaVkBuffer *source,
+                             size_t source_offset,
+                             size_t size,
+                             uint64_t *submission_serial,
+                             char *error,
+                             size_t error_capacity);
+int cuda_vk_buffer_fill_async(CudaVkBuffer *buffer,
+                              size_t offset,
+                              uint8_t value,
+                              size_t size,
+                              uint64_t *submission_serial,
+                              char *error,
+                              size_t error_capacity);
 int cuda_vk_buffer_upload(CudaVkBuffer *buffer,
                           size_t offset,
                           const void *source,

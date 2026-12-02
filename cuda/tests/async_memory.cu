@@ -1,0 +1,732 @@
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+
+extern "C" __global__ void vector_add(const unsigned int *left,
+                                      const unsigned int *right,
+                                      unsigned int *output,
+                                      unsigned int count)
+{
+    unsigned int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < count)
+        output[index] = left[index] + right[index];
+}
+
+namespace {
+
+constexpr unsigned int word_guard = 0xa5b6c7d8u;
+constexpr unsigned char byte_guard = 0xd3u;
+constexpr unsigned int block_size = 64;
+constexpr unsigned int count = 257;
+
+bool check(cudaError_t error, const char *operation)
+{
+    if (error == cudaSuccess)
+        return true;
+    std::fprintf(stderr, "%s failed: %s (%d)\n", operation,
+                 cudaGetErrorString(error), static_cast<int>(error));
+    return false;
+}
+
+bool expect(cudaError_t actual, cudaError_t expected, const char *operation)
+{
+    if (actual == expected)
+        return true;
+    std::fprintf(stderr, "%s returned %s (%d), expected %s (%d)\n",
+                 operation, cudaGetErrorString(actual), static_cast<int>(actual),
+                 cudaGetErrorString(expected), static_cast<int>(expected));
+    return false;
+}
+
+#define TRY(call)                                                              \
+    do {                                                                       \
+        if (!check((call), #call))                                              \
+            goto cleanup;                                                      \
+    } while (false)
+
+bool test_copy_kernel_chain()
+{
+    constexpr size_t storage_words = count + 2;
+    constexpr size_t storage_bytes = storage_words * sizeof(unsigned int);
+    unsigned int host_left[storage_words];
+    unsigned int host_right[storage_words];
+    unsigned int host_result[storage_words];
+    unsigned int result[storage_words] = {};
+    unsigned int *pinned_left = nullptr;
+    unsigned int *pinned_right = nullptr;
+    unsigned int *pinned_result = nullptr;
+    unsigned int *device_left = nullptr;
+    unsigned int *device_right = nullptr;
+    unsigned int *device_temporary = nullptr;
+    unsigned int *device_output = nullptr;
+    cudaStream_t upload = nullptr;
+    cudaStream_t compute = nullptr;
+    cudaStream_t copy = nullptr;
+    cudaEvent_t uploaded = nullptr;
+    cudaEvent_t computed = nullptr;
+    cudaEvent_t copied = nullptr;
+    bool passed = false;
+
+    for (size_t index = 0; index < storage_words; ++index) {
+        host_left[index] = word_guard;
+        host_right[index] = word_guard;
+        host_result[index] = word_guard;
+    }
+    for (unsigned int index = 0; index < count; ++index) {
+        host_left[index + 1] = 0xffff0001u + index * 2654435761u;
+        host_right[index + 1] = (index ^ 0x87654321u) * 17u;
+    }
+
+    do {
+        TRY(cudaHostAlloc(reinterpret_cast<void **>(&pinned_left),
+                          storage_bytes, cudaHostAllocPortable));
+        TRY(cudaHostAlloc(reinterpret_cast<void **>(&pinned_right),
+                          storage_bytes, cudaHostAllocDefault));
+        TRY(cudaMallocHost(&pinned_result, storage_bytes));
+        std::memcpy(pinned_left, host_left, storage_bytes);
+        std::memcpy(pinned_right, host_right, storage_bytes);
+        std::memcpy(pinned_result, host_result, storage_bytes);
+
+        TRY(cudaMalloc(&device_left, storage_bytes));
+        TRY(cudaMalloc(&device_right, storage_bytes));
+        TRY(cudaMalloc(&device_temporary, storage_bytes));
+        TRY(cudaMalloc(&device_output, storage_bytes));
+        TRY(cudaMemcpy(device_left, host_left, storage_bytes,
+                       cudaMemcpyHostToDevice));
+        TRY(cudaMemcpy(device_right, host_right, storage_bytes,
+                       cudaMemcpyHostToDevice));
+        TRY(cudaMemcpy(device_temporary, host_result, storage_bytes,
+                       cudaMemcpyHostToDevice));
+        TRY(cudaMemcpy(device_output, host_result, storage_bytes,
+                       cudaMemcpyHostToDevice));
+
+        TRY(cudaStreamCreateWithFlags(&upload, cudaStreamNonBlocking));
+        TRY(cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking));
+        TRY(cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking));
+        TRY(cudaEventCreateWithFlags(&uploaded, cudaEventDisableTiming));
+        TRY(cudaEventCreateWithFlags(&computed, cudaEventDisableTiming));
+        TRY(cudaEventCreateWithFlags(&copied, cudaEventDisableTiming));
+
+        TRY(cudaMemcpyAsync(device_left + 1, pinned_left + 1,
+                            count * sizeof(unsigned int),
+                            cudaMemcpyHostToDevice, upload));
+        TRY(cudaMemcpyAsync(device_right + 1, pinned_right + 1,
+                            count * sizeof(unsigned int),
+                            cudaMemcpyHostToDevice, upload));
+        TRY(cudaEventRecord(uploaded, upload));
+        TRY(cudaStreamWaitEvent(compute, uploaded, 0));
+
+        vector_add<<<dim3((count + block_size - 1) / block_size),
+                     dim3(block_size), 0, compute>>>(
+            device_left + 1, device_right + 1, device_temporary + 1, count);
+        TRY(cudaGetLastError());
+        TRY(cudaEventRecord(computed, compute));
+        TRY(cudaStreamWaitEvent(copy, computed, 0));
+
+        TRY(cudaMemcpyAsync(device_output + 1, device_temporary + 1,
+                            count * sizeof(unsigned int),
+                            cudaMemcpyDeviceToDevice, copy));
+        TRY(cudaEventRecord(copied, copy));
+        TRY(cudaMemcpyAsync(pinned_result + 1, device_output + 1,
+                            count * sizeof(unsigned int),
+                            cudaMemcpyDeviceToHost, copy));
+        TRY(cudaEventSynchronize(copied));
+        TRY(cudaStreamSynchronize(copy));
+
+        if (std::memcmp(pinned_left, host_left, storage_bytes) != 0 ||
+            std::memcmp(pinned_right, host_right, storage_bytes) != 0) {
+            std::fprintf(stderr, "pinned H2D source or its guards changed\n");
+            goto cleanup;
+        }
+        TRY(cudaMemcpy(result, device_left, storage_bytes,
+                       cudaMemcpyDeviceToHost));
+        if (std::memcmp(result, host_left, storage_bytes) != 0) {
+            std::fprintf(stderr, "H2D destination data or guards differ\n");
+            goto cleanup;
+        }
+        TRY(cudaMemcpy(result, device_right, storage_bytes,
+                       cudaMemcpyDeviceToHost));
+        if (std::memcmp(result, host_right, storage_bytes) != 0) {
+            std::fprintf(stderr, "second H2D destination data or guards differ\n");
+            goto cleanup;
+        }
+        for (unsigned int index = 0; index < count; ++index)
+            host_result[index + 1] =
+                host_left[index + 1] + host_right[index + 1];
+        TRY(cudaMemcpy(result, device_temporary, storage_bytes,
+                       cudaMemcpyDeviceToHost));
+        if (std::memcmp(result, host_result, storage_bytes) != 0) {
+            std::fprintf(stderr, "kernel output data or guards differ\n");
+            goto cleanup;
+        }
+        TRY(cudaMemcpy(result, device_output, storage_bytes,
+                       cudaMemcpyDeviceToHost));
+        if (std::memcmp(result, host_result, storage_bytes) != 0) {
+            std::fprintf(stderr, "D2D destination data or guards differ\n");
+            goto cleanup;
+        }
+        std::memcpy(result, pinned_result, storage_bytes);
+
+        if (result[0] != word_guard || result[count + 1] != word_guard) {
+            std::fprintf(stderr, "asynchronous pipeline overwrote a word guard\n");
+            goto cleanup;
+        }
+        for (unsigned int index = 0; index < count; ++index) {
+            const unsigned int expected =
+                host_left[index + 1] + host_right[index + 1];
+            if (result[index + 1] != expected) {
+                std::fprintf(stderr,
+                             "pipeline result at %u: expected %08x, got %08x\n",
+                             index, expected, result[index + 1]);
+                goto cleanup;
+            }
+        }
+
+        passed = true;
+    } while (false);
+
+    if (passed)
+        std::printf("PASS pinned H2D -> vector_add -> D2D -> pinned D2H, "
+                    "%u results and guards\n", count);
+
+cleanup:
+    if (upload) (void)cudaStreamSynchronize(upload);
+    if (compute) (void)cudaStreamSynchronize(compute);
+    if (copy) (void)cudaStreamSynchronize(copy);
+    if (copied) (void)cudaEventDestroy(copied);
+    if (computed) (void)cudaEventDestroy(computed);
+    if (uploaded) (void)cudaEventDestroy(uploaded);
+    if (copy) (void)cudaStreamDestroy(copy);
+    if (compute) (void)cudaStreamDestroy(compute);
+    if (upload) (void)cudaStreamDestroy(upload);
+    if (device_output) (void)cudaFree(device_output);
+    if (device_temporary) (void)cudaFree(device_temporary);
+    if (device_right) (void)cudaFree(device_right);
+    if (device_left) (void)cudaFree(device_left);
+    if (pinned_result) (void)cudaFreeHost(pinned_result);
+    if (pinned_right) (void)cudaFreeHost(pinned_right);
+    if (pinned_left) (void)cudaFreeHost(pinned_left);
+    return passed;
+}
+
+bool test_unaligned_byte_copies_and_fills()
+{
+    constexpr size_t buffer_size = 127;
+    constexpr size_t host_size = 137;
+    constexpr unsigned int fill_count = 7;
+    const size_t offsets[fill_count] = {1, 3, 9, 19, 41, 73, 126};
+    const size_t lengths[fill_count] = {1, 2, 3, 7, 31, 37, 1};
+    unsigned char expected[buffer_size];
+    unsigned char host_source[host_size];
+    unsigned char host_destination[host_size];
+    unsigned char *pinned_source = nullptr;
+    unsigned char *pinned_destination = nullptr;
+    unsigned char *device_bytes = nullptr;
+    unsigned char *device_copy = nullptr;
+    cudaStream_t work = nullptr;
+    cudaStream_t readback = nullptr;
+    cudaEvent_t ready = nullptr;
+    cudaEvent_t filled = nullptr;
+    bool passed = false;
+
+    std::memset(expected, byte_guard, sizeof(expected));
+    std::memset(host_source, byte_guard, sizeof(host_source));
+    std::memset(host_destination, byte_guard, sizeof(host_destination));
+    for (size_t index = 0; index < sizeof(host_source); ++index)
+        host_source[index] = static_cast<unsigned char>((index * 37u + 11u) & 0xffu);
+
+    do {
+        TRY(cudaHostAlloc(reinterpret_cast<void **>(&pinned_source),
+                          sizeof(host_source), cudaHostAllocDefault));
+        TRY(cudaHostAlloc(reinterpret_cast<void **>(&pinned_destination),
+                          sizeof(host_destination), cudaHostAllocDefault));
+        std::memcpy(pinned_source, host_source, sizeof(host_source));
+        std::memcpy(pinned_destination, host_destination,
+                    sizeof(host_destination));
+
+        TRY(cudaMalloc(&device_bytes, buffer_size));
+        TRY(cudaMalloc(&device_copy, buffer_size));
+        TRY(cudaMemset(device_bytes, byte_guard, buffer_size));
+        TRY(cudaMemset(device_copy, byte_guard, buffer_size));
+        TRY(cudaStreamCreateWithFlags(&work, cudaStreamNonBlocking));
+        TRY(cudaStreamCreateWithFlags(&readback, cudaStreamNonBlocking));
+        TRY(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+        TRY(cudaEventCreateWithFlags(&filled, cudaEventDisableTiming));
+
+        for (unsigned int index = 0; index < fill_count; ++index) {
+            const unsigned char value =
+                static_cast<unsigned char>(0x20u + index * 9u);
+            TRY(cudaMemsetAsync(device_bytes + offsets[index], value,
+                                lengths[index], work));
+            std::memset(expected + offsets[index], value, lengths[index]);
+        }
+        TRY(cudaMemcpyAsync(device_bytes + 3, pinned_source + 5, 17,
+                            cudaMemcpyHostToDevice, work));
+        std::memcpy(expected + 3, host_source + 5, 17);
+        TRY(cudaMemcpyAsync(device_copy + 7, device_bytes + 3, 17,
+                            cudaMemcpyDeviceToDevice, work));
+        unsigned char copied_expected[17];
+        std::memcpy(copied_expected, expected + 3, sizeof(copied_expected));
+        TRY(cudaEventRecord(ready, work));
+        TRY(cudaStreamWaitEvent(readback, ready, 0));
+        TRY(cudaMemcpyAsync(pinned_destination + 9, device_copy + 7, 17,
+                            cudaMemcpyDeviceToHost, readback));
+        TRY(cudaEventRecord(filled, work));
+        TRY(cudaEventSynchronize(filled));
+        TRY(cudaStreamSynchronize(readback));
+
+        unsigned char actual[buffer_size];
+        unsigned char copied_actual[buffer_size];
+        TRY(cudaMemcpy(actual, device_bytes, sizeof(actual),
+                       cudaMemcpyDeviceToHost));
+        TRY(cudaMemcpy(copied_actual, device_copy, sizeof(copied_actual),
+                       cudaMemcpyDeviceToHost));
+        std::memcpy(host_destination, pinned_destination,
+                    sizeof(host_destination));
+        for (size_t index = 0; index < sizeof(actual); ++index) {
+            if (actual[index] != expected[index]) {
+                std::fprintf(stderr,
+                             "unaligned fill/copy byte %zu: expected %02x, got %02x\n",
+                             index, expected[index], actual[index]);
+                goto cleanup;
+            }
+        }
+        if (std::memcmp(host_destination + 9, copied_expected,
+                        sizeof(copied_expected)) != 0) {
+            std::fprintf(stderr, "unaligned D2H copy result or host guards differ\n");
+            goto cleanup;
+        }
+        for (size_t index = 0; index < sizeof(host_destination); ++index) {
+            if ((index < 9 || index >= 26) &&
+                host_destination[index] != byte_guard) {
+                std::fprintf(stderr,
+                             "unaligned D2H overwrote host guard byte %zu\n",
+                             index);
+                goto cleanup;
+            }
+        }
+        for (size_t index = 0; index < sizeof(copied_actual); ++index) {
+            const unsigned char expected_copy =
+                index >= 7 && index < 24 ? copied_expected[index - 7]
+                                         : byte_guard;
+            if (copied_actual[index] != expected_copy) {
+                std::fprintf(stderr,
+                             "unaligned D2D guard byte %zu: expected %02x, got %02x\n",
+                             index, expected_copy, copied_actual[index]);
+                goto cleanup;
+            }
+        }
+
+        /* Async copies must reject device ranges that cross the allocation
+         * boundary, a device pointer used as a host endpoint, and overlap. */
+        if (!expect(cudaMemcpyAsync(device_bytes + buffer_size - 1,
+                                   pinned_source, 2, cudaMemcpyHostToDevice,
+                                   work),
+                    cudaErrorInvalidValue, "out-of-range H2D")) {
+            goto cleanup;
+        }
+        if (!expect(cudaMemcpyAsync(device_copy, device_bytes, 8,
+                                   cudaMemcpyHostToDevice, work),
+                    cudaErrorInvalidValue, "device pointer passed as H2D source")) {
+            goto cleanup;
+        }
+        if (!expect(cudaMemcpyAsync(device_bytes, pinned_source, 8,
+                                   cudaMemcpyDeviceToHost, work),
+                    cudaErrorInvalidValue, "device pointer passed as D2H destination")) {
+            goto cleanup;
+        }
+        if (!expect(cudaMemcpyAsync(device_bytes + 1, device_bytes, 12,
+                                   cudaMemcpyDeviceToDevice, work),
+                    cudaErrorInvalidValue, "overlapping D2D")) {
+            goto cleanup;
+        }
+        if (!expect(cudaMemcpyAsync(nullptr, nullptr, 0, cudaMemcpyDefault,
+                                   work),
+                    cudaSuccess, "zero-byte copy")) {
+            goto cleanup;
+        }
+        if (!expect(cudaMemsetAsync(nullptr, 0, 0, work),
+                    cudaSuccess, "zero-byte memset")) {
+            goto cleanup;
+        }
+        if (!expect(cudaMemcpyAsync(nullptr, pinned_source, 1,
+                                   cudaMemcpyHostToDevice, work),
+                    cudaErrorInvalidValue, "null positive-length copy")) {
+            goto cleanup;
+        }
+        if (!expect(cudaMemsetAsync(nullptr, 0, 1, work),
+                    cudaErrorInvalidValue, "null positive-length memset")) {
+            goto cleanup;
+        }
+        if (!expect(cudaGetLastError(), cudaErrorInvalidValue,
+                    "invalid async call last-error status")) {
+            goto cleanup;
+        }
+
+        passed = true;
+    } while (false);
+
+    if (passed)
+        std::printf("PASS unaligned async D8 fills and byte copies, "
+                    "range/direction/overlap checks, guards\n");
+
+cleanup:
+    if (work) (void)cudaStreamSynchronize(work);
+    if (readback) (void)cudaStreamSynchronize(readback);
+    if (filled) (void)cudaEventDestroy(filled);
+    if (ready) (void)cudaEventDestroy(ready);
+    if (readback) (void)cudaStreamDestroy(readback);
+    if (work) (void)cudaStreamDestroy(work);
+    if (device_copy) (void)cudaFree(device_copy);
+    if (device_bytes) (void)cudaFree(device_bytes);
+    if (pinned_destination) (void)cudaFreeHost(pinned_destination);
+    if (pinned_source) (void)cudaFreeHost(pinned_source);
+    return passed;
+}
+
+bool test_default_stream_and_pageable_staging()
+{
+    constexpr size_t copy_size = 73;
+    unsigned char source[copy_size];
+    unsigned char destination[copy_size] = {};
+    unsigned char *pinned = nullptr;
+    unsigned char *device = nullptr;
+    cudaStream_t nonblocking = nullptr;
+    cudaEvent_t uploaded = nullptr;
+    cudaEvent_t downloaded = nullptr;
+    bool passed = false;
+
+    for (size_t index = 0; index < copy_size; ++index)
+        source[index] = static_cast<unsigned char>((index * 19u + 3u) & 0xffu);
+
+    do {
+        TRY(cudaHostAlloc(reinterpret_cast<void **>(&pinned), copy_size,
+                          cudaHostAllocDefault));
+        std::memcpy(pinned, source, copy_size);
+        TRY(cudaMalloc(&device, copy_size));
+        TRY(cudaStreamCreateWithFlags(&nonblocking, cudaStreamNonBlocking));
+        TRY(cudaEventCreateWithFlags(&uploaded, cudaEventDisableTiming));
+        TRY(cudaEventCreateWithFlags(&downloaded, cudaEventDisableTiming));
+
+        TRY(cudaMemcpyAsync(device, pinned, copy_size, cudaMemcpyHostToDevice,
+                            nonblocking));
+        TRY(cudaEventRecord(uploaded, nonblocking));
+        TRY(cudaStreamWaitEvent(nullptr, uploaded, 0));
+        TRY(cudaMemcpyAsync(destination, device, copy_size,
+                            cudaMemcpyDefault, nullptr));
+        TRY(cudaEventRecord(downloaded, nullptr));
+        TRY(cudaEventSynchronize(downloaded));
+        if (std::memcmp(destination, source, copy_size) != 0) {
+            std::fprintf(stderr, "default-stream event dependency copy differs\n");
+            goto cleanup;
+        }
+
+        /* Pageable buffers use staging owned by the driver until the stream
+         * completes. The host preserves these arrays through synchronization. */
+        std::memset(destination, 0, sizeof(destination));
+        TRY(cudaMemcpyAsync(device, source, copy_size, cudaMemcpyDefault,
+                            nonblocking));
+        TRY(cudaEventRecord(uploaded, nonblocking));
+        TRY(cudaEventSynchronize(uploaded));
+        TRY(cudaMemcpyAsync(destination, device, copy_size,
+                            cudaMemcpyDefault, nonblocking));
+        TRY(cudaEventRecord(uploaded, nonblocking));
+        TRY(cudaEventSynchronize(uploaded));
+        if (std::memcmp(destination, source, copy_size) != 0) {
+            std::fprintf(stderr, "pageable staged copies differ\n");
+            goto cleanup;
+        }
+
+        passed = true;
+    } while (false);
+
+    if (passed)
+        std::printf("PASS explicit default-stream wait and pageable async copies\n");
+
+cleanup:
+    if (nonblocking) (void)cudaStreamSynchronize(nonblocking);
+    if (downloaded) (void)cudaEventDestroy(downloaded);
+    if (uploaded) (void)cudaEventDestroy(uploaded);
+    if (nonblocking) (void)cudaStreamDestroy(nonblocking);
+    if (device) (void)cudaFree(device);
+    if (pinned) (void)cudaFreeHost(pinned);
+    return passed;
+}
+
+bool test_pending_pinned_free()
+{
+    constexpr size_t copy_size = 4u * 1024u * 1024u;
+    unsigned char *expected =
+        static_cast<unsigned char *>(std::malloc(copy_size));
+    unsigned char *actual =
+        static_cast<unsigned char *>(std::malloc(copy_size));
+    unsigned char *pinned = nullptr;
+    unsigned char *device = nullptr;
+    unsigned char *pending_device = nullptr;
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ready = nullptr;
+    bool passed = false;
+
+    if (!expected || !actual)
+        goto cleanup;
+    for (size_t index = 0; index < copy_size; ++index)
+        expected[index] = static_cast<unsigned char>((index * 23u + 5u) & 0xffu);
+
+    do {
+        TRY(cudaHostAlloc(reinterpret_cast<void **>(&pinned), copy_size,
+                          cudaHostAllocDefault));
+        std::memcpy(pinned, expected, copy_size);
+        TRY(cudaMalloc(&device, copy_size));
+        TRY(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        TRY(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+        for (unsigned int index = 0; index < 4; ++index) {
+            TRY(cudaMemcpyAsync(device, pinned, copy_size,
+                                cudaMemcpyHostToDevice, stream));
+        }
+        TRY(cudaEventRecord(ready, stream));
+        /* Freeing active pinned storage must make its in-flight use safe. */
+        TRY(cudaFreeHost(pinned));
+        pinned = nullptr;
+        TRY(cudaEventSynchronize(ready));
+        TRY(cudaMemcpy(actual, device, copy_size, cudaMemcpyDeviceToHost));
+        if (std::memcmp(actual, expected, copy_size) != 0) {
+            std::fprintf(stderr, "free-after-pending pinned H2D data differs\n");
+            goto cleanup;
+        }
+
+        TRY(cudaMalloc(&pending_device, copy_size));
+        TRY(cudaMemsetAsync(pending_device, 0x6d, copy_size, stream));
+        TRY(cudaEventRecord(ready, stream));
+        TRY(cudaFree(pending_device));
+        pending_device = nullptr;
+        TRY(cudaEventSynchronize(ready));
+        passed = true;
+    } while (false);
+
+    if (passed)
+        std::printf("PASS pinned host free with an in-flight copy\n");
+
+cleanup:
+    if (stream) (void)cudaStreamSynchronize(stream);
+    if (ready) (void)cudaEventDestroy(ready);
+    if (stream) (void)cudaStreamDestroy(stream);
+    if (pending_device) (void)cudaFree(pending_device);
+    if (device) (void)cudaFree(device);
+    if (pinned) (void)cudaFreeHost(pinned);
+    std::free(actual);
+    std::free(expected);
+    return passed;
+}
+
+bool test_pinned_host_to_host_ordering_and_bounds()
+{
+    constexpr size_t payload_size = 1u << 20;
+    constexpr size_t storage_size = payload_size + 2;
+    unsigned char *pinned_readback = nullptr;
+    unsigned char *pinned_explicit = nullptr;
+    unsigned char *pinned_inferred = nullptr;
+    unsigned char *pinned_sync = nullptr;
+    unsigned char *device = nullptr;
+    cudaStream_t stream = nullptr;
+    bool passed = false;
+
+    do {
+        TRY(cudaHostAlloc(reinterpret_cast<void **>(&pinned_readback),
+                          storage_size, cudaHostAllocDefault));
+        TRY(cudaHostAlloc(reinterpret_cast<void **>(&pinned_explicit),
+                          storage_size, cudaHostAllocDefault));
+        TRY(cudaHostAlloc(reinterpret_cast<void **>(&pinned_inferred),
+                          storage_size, cudaHostAllocDefault));
+        TRY(cudaHostAlloc(reinterpret_cast<void **>(&pinned_sync),
+                          storage_size, cudaHostAllocDefault));
+        std::memset(pinned_readback, byte_guard, storage_size);
+        std::memset(pinned_explicit, byte_guard, storage_size);
+        std::memset(pinned_inferred, byte_guard, storage_size);
+        std::memset(pinned_sync, byte_guard, storage_size);
+
+        TRY(cudaMalloc(&device, payload_size));
+        TRY(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+
+        /* The readback is pending in this stream when the CPU H2H copy is
+         * issued. It must wait for the D2H before consuming the pinned bytes. */
+        TRY(cudaMemsetAsync(device, 0x6a, payload_size, stream));
+        TRY(cudaMemcpyAsync(pinned_readback + 1, device, payload_size,
+                            cudaMemcpyDeviceToHost, stream));
+        TRY(cudaMemcpyAsync(pinned_explicit + 1, pinned_readback + 1,
+                            payload_size, cudaMemcpyHostToHost, stream));
+        for (size_t index = 0; index < payload_size; ++index) {
+            if (pinned_explicit[index + 1] != 0x6a) {
+                std::fprintf(stderr,
+                             "same-stream explicit H2H read stale byte %zu\n",
+                             index);
+                goto cleanup;
+            }
+        }
+
+        /* The same ordering requirement applies when cudaMemcpyDefault infers
+         * host-to-host from the two pinned endpoint ranges. */
+        TRY(cudaMemsetAsync(device, 0x39, payload_size, stream));
+        TRY(cudaMemcpyAsync(pinned_readback + 1, device, payload_size,
+                            cudaMemcpyDeviceToHost, stream));
+        TRY(cudaMemcpyAsync(pinned_inferred + 1, pinned_readback + 1,
+                            payload_size, cudaMemcpyDefault, stream));
+        for (size_t index = 0; index < payload_size; ++index) {
+            if (pinned_inferred[index + 1] != 0x39) {
+                std::fprintf(stderr,
+                             "same-stream inferred H2H read stale byte %zu\n",
+                             index);
+                goto cleanup;
+            }
+        }
+
+        /* The synchronous API uses the legacy NULL stream and must likewise
+         * see a D2H queued there before it copies from the pinned host range. */
+        TRY(cudaMemsetAsync(device, 0xc4, payload_size, nullptr));
+        TRY(cudaMemcpyAsync(pinned_readback + 1, device, payload_size,
+                            cudaMemcpyDeviceToHost, nullptr));
+        TRY(cudaMemcpy(pinned_sync + 1, pinned_readback + 1, payload_size,
+                       cudaMemcpyDefault));
+        for (size_t index = 0; index < payload_size; ++index) {
+            if (pinned_sync[index + 1] != 0xc4) {
+                std::fprintf(stderr,
+                             "legacy-stream inferred H2H read stale byte %zu\n",
+                             index);
+                goto cleanup;
+            }
+        }
+
+        if (pinned_readback[0] != byte_guard ||
+            pinned_readback[storage_size - 1] != byte_guard ||
+            pinned_explicit[0] != byte_guard ||
+            pinned_explicit[storage_size - 1] != byte_guard ||
+            pinned_inferred[0] != byte_guard ||
+            pinned_inferred[storage_size - 1] != byte_guard ||
+            pinned_sync[0] != byte_guard ||
+            pinned_sync[storage_size - 1] != byte_guard) {
+            std::fprintf(stderr, "pinned H2H copy changed an endpoint guard\n");
+            goto cleanup;
+        }
+
+        /* Interior pointers are valid, but a range that crosses either
+         * pinned allocation boundary must fail before touching host memory. */
+        if (!expect(cudaMemcpyAsync(pinned_explicit + 1,
+                                   pinned_readback + storage_size - 1, 2,
+                                   cudaMemcpyHostToHost, stream),
+                    cudaErrorInvalidValue, "pinned H2H source overrun")) {
+            goto cleanup;
+        }
+        if (!expect(cudaMemcpyAsync(pinned_inferred + storage_size - 1,
+                                   pinned_readback + 1, 2,
+                                   cudaMemcpyDefault, stream),
+                    cudaErrorInvalidValue, "pinned H2H destination overrun")) {
+            goto cleanup;
+        }
+        if (pinned_explicit[0] != byte_guard ||
+            pinned_explicit[storage_size - 1] != byte_guard ||
+            pinned_inferred[0] != byte_guard ||
+            pinned_inferred[storage_size - 1] != byte_guard) {
+            std::fprintf(stderr, "rejected pinned H2H copy changed a guard\n");
+            goto cleanup;
+        }
+
+        /* Address 1 is deliberately unregistered and unmapped on macOS. Both
+         * synchronous and asynchronous H2H calls must reject it safely. */
+        void *invalid_host_destination = reinterpret_cast<void *>(
+            static_cast<std::uintptr_t>(1));
+        const void *invalid_host_source = invalid_host_destination;
+        if (!expect(cudaMemcpy(pinned_sync + 1, invalid_host_source, 1,
+                               cudaMemcpyHostToHost),
+                    cudaErrorInvalidValue, "unmapped synchronous H2H source")) {
+            goto cleanup;
+        }
+        if (!expect(cudaMemcpyAsync(invalid_host_destination,
+                                   pinned_readback + 1, 1,
+                                   cudaMemcpyDefault, stream),
+                    cudaErrorInvalidValue, "unmapped inferred H2H destination")) {
+            goto cleanup;
+        }
+
+        passed = true;
+    } while (false);
+
+    if (passed)
+        std::printf("PASS pinned H2H stream ordering, interior bounds, guards, "
+                    "and invalid host pointer checks\n");
+
+cleanup:
+    if (stream) (void)cudaStreamSynchronize(stream);
+    if (stream) (void)cudaStreamDestroy(stream);
+    if (device) (void)cudaFree(device);
+    if (pinned_sync) (void)cudaFreeHost(pinned_sync);
+    if (pinned_inferred) (void)cudaFreeHost(pinned_inferred);
+    if (pinned_explicit) (void)cudaFreeHost(pinned_explicit);
+    if (pinned_readback) (void)cudaFreeHost(pinned_readback);
+    return passed;
+}
+
+bool test_pinned_allocation_contract()
+{
+    unsigned char stack_memory[32] = {};
+    void *allocation = nullptr;
+    bool passed = false;
+
+    if (!expect(cudaHostAlloc(&allocation, sizeof(stack_memory),
+                              cudaHostAllocMapped),
+                cudaErrorNotSupported, "unsupported mapped host flag"))
+        goto cleanup;
+    if (allocation != nullptr) {
+        std::fprintf(stderr, "failed cudaHostAlloc returned a host pointer\n");
+        goto cleanup;
+    }
+    if (!expect(cudaHostAlloc(&allocation, sizeof(stack_memory), 0x80000000u),
+                cudaErrorInvalidValue, "unknown host allocation flag"))
+        goto cleanup;
+    if (allocation != nullptr) {
+        std::fprintf(stderr, "invalid cudaHostAlloc returned a host pointer\n");
+        goto cleanup;
+    }
+    if (!expect(cudaFreeHost(stack_memory), cudaErrorInvalidValue,
+                "free pageable stack memory"))
+        goto cleanup;
+    if (!expect(cudaHostAlloc(&allocation, sizeof(stack_memory),
+                              cudaHostAllocPortable),
+                cudaSuccess, "portable pinned allocation"))
+        goto cleanup;
+    if (!expect(cudaFreeHost(static_cast<unsigned char *>(allocation) + 1),
+                cudaErrorInvalidValue, "free interior host pointer"))
+        goto cleanup;
+    if (!expect(cudaGetLastError(), cudaErrorInvalidValue,
+                "pinned allocation error status"))
+        goto cleanup;
+    if (!expect(cudaFreeHost(allocation), cudaSuccess, "free pinned base"))
+        goto cleanup;
+    allocation = nullptr;
+    passed = true;
+
+cleanup:
+    if (allocation) (void)cudaFreeHost(allocation);
+    return passed;
+}
+
+} // namespace
+
+int main()
+{
+    if (!test_copy_kernel_chain())
+        return 1;
+    if (!test_unaligned_byte_copies_and_fills())
+        return 1;
+    if (!test_default_stream_and_pageable_staging())
+        return 1;
+    if (!test_pending_pinned_free())
+        return 1;
+    if (!test_pinned_host_to_host_ordering_and_bounds())
+        return 1;
+    if (!test_pinned_allocation_contract())
+        return 1;
+    std::puts("PASS CUDA async memory regression suite");
+    return 0;
+}

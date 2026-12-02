@@ -8,8 +8,10 @@
  * This is not the complete NVIDIA Driver API. The thread that first calls
  * cuInit owns stateful calls; calls from other threads return
  * CUDA_ERROR_NOT_SUPPORTED. It permits one current context (created with
- * flags == 0), synchronous memory operations, and streams ordered on one
- * shared Vulkan queue. Events use completion serials on that queue. Modules
+ * flags == 0), synchronous device memory operations plus queued async copies
+ * and fill, including pinned host allocations. Streams are ordered on one
+ * shared Vulkan queue, with API-level stream serial tracking. Events use
+ * completion serials on that queue. Modules
  * accept compatible ELF64 CUDA cubins (EM_CUDA 190) and uncompressed
  * sm_86 cubin fatbins. Optional bounded PTX loading from a file or memory
  * uses the sidecar nvJitLink helper; cuModuleLoadDataEx accepts zero JIT
@@ -27,6 +29,21 @@ typedef struct CUmod_st *CUmodule;
 typedef struct CUfunc_st *CUfunction;
 typedef struct CUstream_st *CUstream;
 typedef struct CUevent_st *CUevent;
+
+typedef enum CUpointer_attribute_enum {
+    CU_POINTER_ATTRIBUTE_CONTEXT = 1,
+    CU_POINTER_ATTRIBUTE_MEMORY_TYPE = 2,
+    CU_POINTER_ATTRIBUTE_RANGE_START_ADDR = 11,
+    CU_POINTER_ATTRIBUTE_RANGE_SIZE = 12
+} CUpointer_attribute;
+
+enum {
+    CU_MEMORYTYPE_HOST = 1,
+    CU_MEMORYTYPE_DEVICE = 2,
+    CU_MEMHOSTALLOC_PORTABLE = 0x01,
+    CU_MEMHOSTALLOC_DEVICEMAP = 0x02,
+    CU_MEMHOSTALLOC_WRITECOMBINED = 0x04
+};
 
 /* CUDA's stable device-attribute numbers for the small subset implemented
  * here. Attributes without a verified mapping return NOT_SUPPORTED. */
@@ -84,6 +101,7 @@ CUresult cuDeviceTotalMem_v2(size_t *bytes, CUdevice device);
 CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device);
 CUresult cuCtxDestroy_v2(CUcontext context);
 CUresult cuCtxGetCurrent(CUcontext *context);
+CUresult cuCtxGetId(CUcontext context, unsigned long long *id);
 CUresult cuCtxSetCurrent(CUcontext context);
 CUresult cuCtxSynchronize(void);
 
@@ -110,6 +128,19 @@ CUresult cuMemcpyDtoH_v2(void *destination, CUdeviceptr source, size_t bytes);
 CUresult cuMemcpyDtoD_v2(CUdeviceptr destination, CUdeviceptr source, size_t bytes);
 CUresult cuMemsetD8(CUdeviceptr destination, unsigned char value, unsigned int bytes);
 CUresult cuMemsetD8_v2(CUdeviceptr destination, unsigned char value, size_t bytes);
+CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination, const void *source,
+                              size_t bytes, CUstream stream);
+CUresult cuMemcpyDtoHAsync_v2(void *destination, CUdeviceptr source,
+                              size_t bytes, CUstream stream);
+CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr destination, CUdeviceptr source,
+                              size_t bytes, CUstream stream);
+CUresult cuMemsetD8Async(CUdeviceptr destination, unsigned char value,
+                         size_t bytes, CUstream stream);
+CUresult cuMemHostAlloc(void **pointer, size_t bytes, unsigned int flags);
+CUresult cuMemAllocHost_v2(void **pointer, size_t bytes);
+CUresult cuMemFreeHost(void *pointer);
+CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
+                               CUdeviceptr pointer);
 CUresult cuMemGetAddressRange_v2(CUdeviceptr *base, size_t *size, CUdeviceptr pointer);
 
 CUresult cuModuleLoad(CUmodule *module, const char *path);
@@ -152,6 +183,10 @@ CUresult cuGetErrorString(CUresult error, const char **description);
 #define cuMemcpyDtoH cuMemcpyDtoH_v2
 #define cuMemcpyDtoD cuMemcpyDtoD_v2
 #define cuMemsetD8 cuMemsetD8_v2
+#define cuMemAllocHost cuMemAllocHost_v2
+#define cuMemcpyHtoDAsync cuMemcpyHtoDAsync_v2
+#define cuMemcpyDtoHAsync cuMemcpyDtoHAsync_v2
+#define cuMemcpyDtoDAsync cuMemcpyDtoDAsync_v2
 #define cuMemGetAddressRange cuMemGetAddressRange_v2
 #define cuDeviceTotalMem cuDeviceTotalMem_v2
 #endif

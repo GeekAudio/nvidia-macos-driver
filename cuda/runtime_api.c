@@ -3,6 +3,10 @@
 #include "cuda_subset.h"
 #include "runtime_internal.h"
 
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_map.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -59,6 +63,198 @@ static cudaError_t from_device_pointer_result(CUresult result)
     if (result == CUDA_ERROR_INVALID_VALUE)
         return cudaErrorInvalidDevicePointer;
     return from_driver(result);
+}
+
+typedef enum RuntimeCopyPointerType {
+    RUNTIME_COPY_HOST_PAGEABLE,
+    RUNTIME_COPY_HOST_PINNED,
+    RUNTIME_COPY_DEVICE
+} RuntimeCopyPointerType;
+
+typedef struct RuntimeCopyPointerInfo {
+    RuntimeCopyPointerType type;
+    uintptr_t range_start;
+    size_t range_size;
+} RuntimeCopyPointerInfo;
+
+static cudaError_t classify_memcpy_pointer(const void *pointer,
+                                           RuntimeCopyPointerInfo *info)
+{
+    unsigned int memory_type = 0;
+    CUdeviceptr range_start = 0;
+    size_t range_size = 0;
+    CUdeviceptr device_pointer = (CUdeviceptr)(uintptr_t)pointer;
+    CUresult result;
+
+    if (!pointer || !info)
+        return cudaErrorInvalidValue;
+
+    result = cuPointerGetAttribute(&memory_type,
+                                   CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+                                   device_pointer);
+    if (result == CUDA_ERROR_INVALID_VALUE) {
+        /* CUDA's Driver API reports pageable host pointers as invalid CUDA
+         * pointers. Runtime callers may still use them as host endpoints. */
+        info->type = RUNTIME_COPY_HOST_PAGEABLE;
+        info->range_start = 0;
+        info->range_size = 0;
+        return cudaSuccess;
+    }
+    if (result != CUDA_SUCCESS)
+        return from_driver(result);
+
+    if (memory_type == CU_MEMORYTYPE_DEVICE) {
+        info->type = RUNTIME_COPY_DEVICE;
+        info->range_start = 0;
+        info->range_size = 0;
+        return cudaSuccess;
+    }
+    if (memory_type != CU_MEMORYTYPE_HOST)
+        return cudaErrorInvalidValue;
+
+    result = cuPointerGetAttribute(&range_start,
+                                   CU_POINTER_ATTRIBUTE_RANGE_START_ADDR,
+                                   device_pointer);
+    if (result != CUDA_SUCCESS)
+        return from_driver(result);
+    result = cuPointerGetAttribute(&range_size,
+                                   CU_POINTER_ATTRIBUTE_RANGE_SIZE,
+                                   device_pointer);
+    if (result != CUDA_SUCCESS)
+        return from_driver(result);
+
+    uintptr_t address = (uintptr_t)pointer;
+    if (range_start > UINTPTR_MAX || range_size == 0 ||
+        address < (uintptr_t)range_start ||
+        address - (uintptr_t)range_start >= range_size)
+        return cudaErrorInvalidValue;
+
+    info->type = RUNTIME_COPY_HOST_PINNED;
+    info->range_start = (uintptr_t)range_start;
+    info->range_size = range_size;
+    return cudaSuccess;
+}
+
+static cudaError_t validate_host_vm_range(const void *pointer,
+                                         size_t bytes,
+                                         vm_prot_t required_protection)
+{
+    uintptr_t begin = (uintptr_t)pointer;
+    if (!pointer || bytes == 0 || bytes > UINTPTR_MAX - begin)
+        return cudaErrorInvalidValue;
+
+    uintptr_t end = begin + bytes;
+    uintptr_t cursor = begin;
+    while (cursor < end) {
+        mach_vm_address_t region_address = (mach_vm_address_t)cursor;
+        mach_vm_size_t region_size = 0;
+        vm_region_basic_info_data_64_t information = {0};
+        mach_msg_type_number_t information_count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object_name = MACH_PORT_NULL;
+        kern_return_t status = mach_vm_region(
+            mach_task_self(), &region_address, &region_size,
+            VM_REGION_BASIC_INFO_64, (vm_region_info_t)&information,
+            &information_count, &object_name);
+        if (object_name != MACH_PORT_NULL)
+            (void)mach_port_deallocate(mach_task_self(), object_name);
+
+        if (status != KERN_SUCCESS || region_address > cursor ||
+            region_size == 0 ||
+            (information.protection & required_protection) !=
+                required_protection ||
+            region_size > UINTPTR_MAX - (uintptr_t)region_address)
+            return cudaErrorInvalidValue;
+
+        uintptr_t region_end = (uintptr_t)region_address + region_size;
+        if (cursor >= region_end)
+            return cudaErrorInvalidValue;
+        cursor = region_end < end ? region_end : end;
+    }
+    return cudaSuccess;
+}
+
+static cudaError_t validate_host_endpoint(const void *pointer,
+                                          size_t bytes,
+                                          bool destination,
+                                          const RuntimeCopyPointerInfo *info)
+{
+    if (!pointer || !info || info->type == RUNTIME_COPY_DEVICE)
+        return cudaErrorInvalidValue;
+
+    if (info->type == RUNTIME_COPY_HOST_PINNED) {
+        uintptr_t address = (uintptr_t)pointer;
+        if (address < info->range_start ||
+            address - info->range_start > info->range_size ||
+            bytes > info->range_size - (address - info->range_start))
+            return cudaErrorInvalidValue;
+    }
+
+    return validate_host_vm_range(pointer, bytes,
+                                  destination ? VM_PROT_WRITE : VM_PROT_READ);
+}
+
+static bool is_device_pointer(const RuntimeCopyPointerInfo *info)
+{
+    return info->type == RUNTIME_COPY_DEVICE;
+}
+
+static cudaError_t resolve_memcpy_kind(const RuntimeCopyPointerInfo *destination,
+                                       const RuntimeCopyPointerInfo *source,
+                                       cudaMemcpyKind *kind)
+{
+    if (!destination || !source || !kind)
+        return cudaErrorInvalidValue;
+
+    if (*kind == cudaMemcpyDefault) {
+        if (is_device_pointer(destination))
+            *kind = is_device_pointer(source) ? cudaMemcpyDeviceToDevice
+                                              : cudaMemcpyHostToDevice;
+        else
+            *kind = is_device_pointer(source) ? cudaMemcpyDeviceToHost
+                                              : cudaMemcpyHostToHost;
+    }
+
+    bool valid = false;
+    switch (*kind) {
+    case cudaMemcpyHostToHost:
+        valid = !is_device_pointer(destination) && !is_device_pointer(source);
+        break;
+    case cudaMemcpyHostToDevice:
+        valid = is_device_pointer(destination) && !is_device_pointer(source);
+        break;
+    case cudaMemcpyDeviceToHost:
+        valid = !is_device_pointer(destination) && is_device_pointer(source);
+        break;
+    case cudaMemcpyDeviceToDevice:
+        valid = is_device_pointer(destination) && is_device_pointer(source);
+        break;
+    default:
+        return cudaErrorInvalidMemcpyDirection;
+    }
+    return valid ? cudaSuccess : cudaErrorInvalidValue;
+}
+
+static cudaError_t validate_memcpy_host_endpoints(
+    void *destination,
+    const void *source,
+    size_t bytes,
+    cudaMemcpyKind kind,
+    const RuntimeCopyPointerInfo *destination_info,
+    const RuntimeCopyPointerInfo *source_info)
+{
+    cudaError_t error;
+    if (kind == cudaMemcpyHostToHost || kind == cudaMemcpyDeviceToHost) {
+        error = validate_host_endpoint(destination, bytes, true,
+                                       destination_info);
+        if (error != cudaSuccess)
+            return error;
+    }
+    if (kind == cudaMemcpyHostToHost || kind == cudaMemcpyHostToDevice) {
+        error = validate_host_endpoint(source, bytes, false, source_info);
+        if (error != cudaSuccess)
+            return error;
+    }
+    return cudaSuccess;
 }
 
 static cudaError_t initialize_runtime(void)
@@ -171,28 +367,89 @@ cudaError_t CUDARTAPI cudaFree(void *device_pointer)
     return remember_error(from_device_pointer_result(result));
 }
 
+cudaError_t CUDARTAPI cudaHostAlloc(void **host_pointer,
+                                    size_t bytes,
+                                    unsigned int flags)
+{
+    if (!host_pointer || bytes == 0)
+        return remember_error(cudaErrorInvalidValue);
+    *host_pointer = NULL;
+
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+
+    CUresult result = cuMemHostAlloc(host_pointer, bytes, flags);
+    return remember_error(from_driver(result));
+}
+
+cudaError_t CUDARTAPI cudaMallocHost(void **host_pointer, size_t bytes)
+{
+    return cudaHostAlloc(host_pointer, bytes, cudaHostAllocDefault);
+}
+
+cudaError_t CUDARTAPI cudaFreeHost(void *host_pointer)
+{
+    if (!host_pointer)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    return remember_error(from_driver(cuMemFreeHost(host_pointer)));
+}
+
 cudaError_t CUDARTAPI cudaMemcpy(void *destination,
                                   const void *source,
                                   size_t bytes,
                                   cudaMemcpyKind kind)
 {
+    RuntimeCopyPointerInfo destination_info;
+    RuntimeCopyPointerInfo source_info;
     if (kind < cudaMemcpyHostToHost || kind > cudaMemcpyDefault)
         return remember_error(cudaErrorInvalidMemcpyDirection);
-    if (kind == cudaMemcpyDefault)
-        return remember_error(cudaErrorNotSupported);
     if (bytes == 0)
         return cudaSuccess;
     if (!destination || !source)
         return remember_error(cudaErrorInvalidValue);
 
+    /* Before CUDA initialization no pinned allocations or streams exist.
+     * An explicit CPU copy need not open the GPU driver. */
     if (kind == cudaMemcpyHostToHost) {
-        memmove(destination, source, bytes);
-        return cudaSuccess;
+        CUcontext current;
+        if (cuCtxGetCurrent(&current) == CUDA_ERROR_NOT_INITIALIZED) {
+            cudaError_t error = validate_host_vm_range(source, bytes, VM_PROT_READ);
+            if (error == cudaSuccess)
+                error = validate_host_vm_range(destination, bytes, VM_PROT_WRITE);
+            if (error != cudaSuccess)
+                return remember_error(error);
+            memmove(destination, source, bytes);
+            return cudaSuccess;
+        }
     }
-
     cudaError_t error = cuda_runtime_ensure_context();
     if (error != cudaSuccess)
         return error;
+    error = classify_memcpy_pointer(destination, &destination_info);
+    if (error != cudaSuccess)
+        return remember_error(error);
+    error = classify_memcpy_pointer(source, &source_info);
+    if (error != cudaSuccess)
+        return remember_error(error);
+    error = resolve_memcpy_kind(&destination_info, &source_info, &kind);
+    if (error != cudaSuccess)
+        return remember_error(error);
+    error = validate_memcpy_host_endpoints(destination, source, bytes, kind,
+                                           &destination_info, &source_info);
+    if (error != cudaSuccess)
+        return remember_error(error);
+
+    if (kind == cudaMemcpyHostToHost) {
+        error = from_driver(cuStreamSynchronize(NULL));
+        if (error != cudaSuccess)
+            return remember_error(error);
+        memmove(destination, source, bytes);
+        return cudaSuccess;
+    }
 
     CUdeviceptr destination_device = (CUdeviceptr)(uintptr_t)destination;
     CUdeviceptr source_device = (CUdeviceptr)(uintptr_t)source;
@@ -215,6 +472,70 @@ cudaError_t CUDARTAPI cudaMemcpy(void *destination,
     return remember_error(from_device_pointer_result(result));
 }
 
+cudaError_t CUDARTAPI cudaMemcpyAsync(void *destination,
+                                      const void *source,
+                                      size_t bytes,
+                                      cudaMemcpyKind kind,
+                                      cudaStream_t stream)
+{
+    RuntimeCopyPointerInfo destination_info;
+    RuntimeCopyPointerInfo source_info;
+    if (kind < cudaMemcpyHostToHost || kind > cudaMemcpyDefault)
+        return remember_error(cudaErrorInvalidMemcpyDirection);
+    if (bytes == 0)
+        return cudaSuccess;
+    if (!destination || !source)
+        return remember_error(cudaErrorInvalidValue);
+
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    unsigned int ignored_flags = 0;
+    CUresult result = cuStreamGetFlags(stream, &ignored_flags);
+    if (result != CUDA_SUCCESS)
+        return remember_error(from_driver(result));
+
+    error = classify_memcpy_pointer(destination, &destination_info);
+    if (error != cudaSuccess)
+        return remember_error(error);
+    error = classify_memcpy_pointer(source, &source_info);
+    if (error != cudaSuccess)
+        return remember_error(error);
+    error = resolve_memcpy_kind(&destination_info, &source_info, &kind);
+    if (error != cudaSuccess)
+        return remember_error(error);
+    error = validate_memcpy_host_endpoints(destination, source, bytes, kind,
+                                           &destination_info, &source_info);
+    if (error != cudaSuccess)
+        return remember_error(error);
+
+    if (kind == cudaMemcpyHostToHost) {
+        result = cuStreamSynchronize(stream);
+        if (result != CUDA_SUCCESS)
+            return remember_error(from_driver(result));
+        memmove(destination, source, bytes);
+        return cudaSuccess;
+    }
+
+    CUdeviceptr destination_device = (CUdeviceptr)(uintptr_t)destination;
+    CUdeviceptr source_device = (CUdeviceptr)(uintptr_t)source;
+    switch (kind) {
+    case cudaMemcpyHostToDevice:
+        result = cuMemcpyHtoDAsync_v2(destination_device, source, bytes, stream);
+        break;
+    case cudaMemcpyDeviceToHost:
+        result = cuMemcpyDtoHAsync_v2(destination, source_device, bytes, stream);
+        break;
+    case cudaMemcpyDeviceToDevice:
+        result = cuMemcpyDtoDAsync_v2(destination_device, source_device,
+                                      bytes, stream);
+        break;
+    default:
+        return remember_error(cudaErrorInvalidMemcpyDirection);
+    }
+    return remember_error(from_driver(result));
+}
+
 cudaError_t CUDARTAPI cudaMemset(void *device_pointer, int value, size_t bytes)
 {
     if (bytes == 0)
@@ -229,6 +550,25 @@ cudaError_t CUDARTAPI cudaMemset(void *device_pointer, int value, size_t bytes)
     CUresult result = cuMemsetD8_v2((CUdeviceptr)(uintptr_t)device_pointer,
                                     (unsigned char)value,
                                     bytes);
+    return remember_error(from_device_pointer_result(result));
+}
+
+cudaError_t CUDARTAPI cudaMemsetAsync(void *device_pointer,
+                                      int value,
+                                      size_t bytes,
+                                      cudaStream_t stream)
+{
+    if (bytes == 0)
+        return cudaSuccess;
+    if (!device_pointer)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+
+    CUresult result = cuMemsetD8Async(
+        (CUdeviceptr)(uintptr_t)device_pointer,
+        (unsigned char)value, bytes, stream);
     return remember_error(from_device_pointer_result(result));
 }
 

@@ -1,0 +1,820 @@
+#define _DARWIN_C_SOURCE 1
+#include "cuda_subset.h"
+#include "include/cufft.h"
+
+#include <dlfcn.h>
+#include <limits.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define CUFFT_KERNEL_ENV "NVK_CUFFT_CUBIN"
+#define CUFFT_BLOCK_SIZE 128u
+#define CUFFT_MAX_FALLBACK_LENGTH 512u
+
+struct nvk_cufft_plan {
+    cufftHandle id;
+    int length;
+    int batch;
+    cufftType type;
+    CUcontext context;
+    cudaStream_t stream;
+    CUmodule module;
+    CUfunction bit_reverse;
+    CUfunction radix2_stage;
+    CUfunction dft_fallback;
+    CUfunction expand_real;
+    CUfunction pack_hermitian;
+    CUfunction expand_hermitian;
+    CUfunction extract_real;
+    CUdeviceptr roots;
+    CUdeviceptr scratch[2];
+    CUdeviceptr real_scratch;
+    size_t complex_bytes;
+    size_t real_bytes;
+    struct nvk_cufft_plan *next;
+};
+
+static CUcontext g_context;
+static uint32_t g_max_kernel_elements;
+static cufftHandle g_next_handle = 1;
+static struct nvk_cufft_plan *g_plans;
+
+/* Context destruction releases its modules and device allocations in the
+ * Driver. Once a new, non-reused public context handle is current, discard
+ * only the stale host registry nodes; never pass their freed GPU handles back
+ * to the Driver. */
+static void discard_plans_from_other_contexts(CUcontext current_context)
+{
+    struct nvk_cufft_plan **link = &g_plans;
+    while (*link) {
+        struct nvk_cufft_plan *plan = *link;
+        if (plan->context == current_context) {
+            link = &plan->next;
+            continue;
+        }
+        *link = plan->next;
+        free(plan);
+    }
+}
+
+static cufftResult map_driver_error(CUresult result)
+{
+    switch (result) {
+    case CUDA_SUCCESS:
+        return CUFFT_SUCCESS;
+    case CUDA_ERROR_OUT_OF_MEMORY:
+        return CUFFT_ALLOC_FAILED;
+    case CUDA_ERROR_FILE_NOT_FOUND:
+    case CUDA_ERROR_INVALID_IMAGE:
+    case CUDA_ERROR_INVALID_PTX:
+    case CUDA_ERROR_JIT_COMPILER_NOT_FOUND:
+    case CUDA_ERROR_NOT_SUPPORTED:
+        return CUFFT_NOT_SUPPORTED;
+    case CUDA_ERROR_INVALID_VALUE:
+    case CUDA_ERROR_INVALID_HANDLE:
+    case CUDA_ERROR_INVALID_CONTEXT:
+    case CUDA_ERROR_INVALID_DEVICE:
+        return CUFFT_INVALID_VALUE;
+    case CUDA_ERROR_NOT_INITIALIZED:
+    case CUDA_ERROR_DEINITIALIZED:
+        return CUFFT_SETUP_FAILED;
+    default:
+        return CUFFT_EXEC_FAILED;
+    }
+}
+
+static cufftResult map_runtime_error(cudaError_t error)
+{
+    switch (error) {
+    case cudaSuccess:
+        return CUFFT_SUCCESS;
+    case cudaErrorMemoryAllocation:
+        return CUFFT_ALLOC_FAILED;
+    case cudaErrorNotSupported:
+        return CUFFT_NOT_SUPPORTED;
+    case cudaErrorInvalidValue:
+    case cudaErrorInvalidDevicePointer:
+    case cudaErrorInvalidMemcpyDirection:
+    case cudaErrorInvalidResourceHandle:
+        return CUFFT_INVALID_VALUE;
+    default:
+        return CUFFT_SETUP_FAILED;
+    }
+}
+
+static cufftResult query_kernel_element_limit(int device,
+                                              uint32_t *limit_out)
+{
+    CUdevice driver_device = 0;
+    CUresult result = cuDeviceGet(&driver_device, device);
+    if (result != CUDA_SUCCESS)
+        return map_driver_error(result);
+    int max_grid_x = 0;
+    result = cuDeviceGetAttribute(&max_grid_x,
+                                  CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
+                                  driver_device);
+    if (result != CUDA_SUCCESS)
+        return map_driver_error(result);
+    if (max_grid_x <= 0)
+        return CUFFT_SETUP_FAILED;
+    uint64_t max_elements = (uint64_t)(unsigned int)max_grid_x *
+                            CUFFT_BLOCK_SIZE;
+    if (max_elements > UINT32_MAX)
+        max_elements = UINT32_MAX;
+    *limit_out = (uint32_t)max_elements;
+    return CUFFT_SUCCESS;
+}
+
+/* Let the Driver API enforce its owner-thread rule. Public context handles
+ * are stable and never reused, so an old plan can be invalidated when the
+ * caller destroys its context and creates a replacement on the same thread. */
+static cufftResult require_owner(void)
+{
+    int device = 0;
+    cudaError_t cuda_error = cudaGetDevice(&device);
+    if (cuda_error != cudaSuccess)
+        return map_runtime_error(cuda_error);
+    CUcontext current_context = NULL;
+    CUresult result = cuCtxGetCurrent(&current_context);
+    if (result != CUDA_SUCCESS || !current_context)
+        return result != CUDA_SUCCESS ? map_driver_error(result)
+                                      : CUFFT_SETUP_FAILED;
+
+    if (current_context != g_context) {
+        uint32_t element_limit = 0;
+        cufftResult status = query_kernel_element_limit(device, &element_limit);
+        if (status != CUFFT_SUCCESS)
+            return status;
+        g_context = current_context;
+        g_max_kernel_elements = element_limit;
+        discard_plans_from_other_contexts(current_context);
+    }
+    return CUFFT_SUCCESS;
+}
+
+static bool valid_length(int length)
+{
+    if (length <= 0)
+        return false;
+    unsigned int value = (unsigned int)length;
+    const bool power_of_two = (value & (value - 1u)) == 0;
+    /* int nx is the public limit. Its largest representable power of two is
+     * 2^30; actual plans are further bounded by uint32 kernel indexing and
+     * the device allocations below. */
+    return power_of_two || value <= CUFFT_MAX_FALLBACK_LENGTH;
+}
+
+static cufftResult checked_transform_geometry(int length, int batch,
+                                               uint32_t *elements_out,
+                                               size_t *complex_bytes_out,
+                                               size_t *real_bytes_out)
+{
+    if (length <= 0 || batch <= 0 || !valid_length(length))
+        return CUFFT_INVALID_SIZE;
+    uint64_t elements = (uint64_t)(unsigned int)length *
+                        (uint64_t)(unsigned int)batch;
+    if (elements > UINT32_MAX || elements > SIZE_MAX / sizeof(cufftComplex) ||
+        elements > SIZE_MAX / sizeof(cufftReal))
+        return CUFFT_INVALID_SIZE;
+    *elements_out = (uint32_t)elements;
+    *complex_bytes_out = (size_t)elements * sizeof(cufftComplex);
+    *real_bytes_out = (size_t)elements * sizeof(cufftReal);
+    return CUFFT_SUCCESS;
+}
+
+static struct nvk_cufft_plan *find_plan(cufftHandle id)
+{
+    for (struct nvk_cufft_plan *plan = g_plans; plan; plan = plan->next) {
+        if (plan->id == id)
+            return plan;
+    }
+    return NULL;
+}
+
+static cufftResult validate_plan(cufftHandle id, struct nvk_cufft_plan **out)
+{
+    cufftResult status = require_owner();
+    if (status != CUFFT_SUCCESS)
+        return status;
+    struct nvk_cufft_plan *plan = find_plan(id);
+    if (!plan)
+        return CUFFT_INVALID_PLAN;
+    if (plan->context != g_context)
+        return CUFFT_INVALID_PLAN;
+    *out = plan;
+    return CUFFT_SUCCESS;
+}
+
+static cufftResult check_device_span(const void *pointer, size_t bytes)
+{
+    if (!pointer || bytes == 0)
+        return CUFFT_INVALID_VALUE;
+    CUdeviceptr base = 0;
+    size_t allocation_size = 0;
+    CUdeviceptr address = (CUdeviceptr)(uintptr_t)pointer;
+    CUresult result = cuMemGetAddressRange_v2(&base, &allocation_size, address);
+    if (result != CUDA_SUCCESS)
+        return map_driver_error(result);
+    if (address < base)
+        return CUFFT_INVALID_VALUE;
+    uint64_t offset = address - base;
+    if (offset > allocation_size || bytes > allocation_size - (size_t)offset)
+        return CUFFT_INVALID_VALUE;
+    return CUFFT_SUCCESS;
+}
+
+static bool ranges_overlap(const void *left, size_t left_bytes,
+                           const void *right, size_t right_bytes)
+{
+    uintptr_t left_begin = (uintptr_t)left;
+    uintptr_t right_begin = (uintptr_t)right;
+    if (left_bytes > UINTPTR_MAX - left_begin ||
+        right_bytes > UINTPTR_MAX - right_begin)
+        return true;
+    uintptr_t left_end = left_begin + left_bytes;
+    uintptr_t right_end = right_begin + right_bytes;
+    return left_begin < right_end && right_begin < left_end;
+}
+
+static bool find_kernel_path(char *path, size_t capacity)
+{
+    const char *override = getenv(CUFFT_KERNEL_ENV);
+    if (override && *override) {
+        int length = snprintf(path, capacity, "%s", override);
+        return length >= 0 && (size_t)length < capacity && access(path, R_OK) == 0;
+    }
+
+    Dl_info info;
+    char library_path[PATH_MAX];
+    if (dladdr((const void *)(uintptr_t)cufftPlan1d, &info) == 0 ||
+        !info.dli_fname || strlen(info.dli_fname) >= sizeof(library_path))
+        return false;
+    memcpy(library_path, info.dli_fname, strlen(info.dli_fname) + 1);
+    char *slash = strrchr(library_path, '/');
+    if (!slash)
+        return false;
+    *slash = '\0';
+
+    static const char *const candidates[] = {
+        "../kernels/cufft/fft_kernels.sm_86.cubin",
+        "../cuda/kernels/cufft/fft_kernels.sm_86.cubin",
+        "kernels/cufft/fft_kernels.sm_86.cubin",
+        "../share/nvk-cuda/kernels/cufft/fft_kernels.sm_86.cubin",
+    };
+    for (size_t index = 0; index < sizeof(candidates) / sizeof(candidates[0]);
+         ++index) {
+        int length = snprintf(path, capacity, "%s/%s", library_path,
+                              candidates[index]);
+        if (length >= 0 && (size_t)length < capacity && access(path, R_OK) == 0)
+            return true;
+    }
+    return false;
+}
+
+static CUresult resolve_functions(struct nvk_cufft_plan *plan)
+{
+    struct function_entry {
+        const char *name;
+        CUfunction *destination;
+    } entries[] = {
+        {"nvk_cufft_bit_reverse", &plan->bit_reverse},
+        {"nvk_cufft_radix2_stage", &plan->radix2_stage},
+        {"nvk_cufft_dft_fallback", &plan->dft_fallback},
+        {"nvk_cufft_expand_real", &plan->expand_real},
+        {"nvk_cufft_pack_hermitian", &plan->pack_hermitian},
+        {"nvk_cufft_expand_hermitian", &plan->expand_hermitian},
+        {"nvk_cufft_extract_real", &plan->extract_real},
+    };
+    for (size_t index = 0; index < sizeof(entries) / sizeof(entries[0]); ++index) {
+        CUresult result = cuModuleGetFunction(entries[index].destination,
+                                              plan->module,
+                                              entries[index].name);
+        if (result != CUDA_SUCCESS)
+            return result;
+    }
+    return CUDA_SUCCESS;
+}
+
+static cufftResult load_plan_module(struct nvk_cufft_plan *plan)
+{
+    char path[PATH_MAX];
+    if (!find_kernel_path(path, sizeof(path)))
+        return CUFFT_NOT_SUPPORTED;
+    CUresult result = cuModuleLoad(&plan->module, path);
+    if (result != CUDA_SUCCESS)
+        return map_driver_error(result);
+    result = resolve_functions(plan);
+    if (result != CUDA_SUCCESS)
+        return map_driver_error(result);
+    return CUFFT_SUCCESS;
+}
+
+static CUresult allocate_device(CUdeviceptr *pointer, size_t bytes)
+{
+    *pointer = 0;
+    return cuMemAlloc_v2(pointer, bytes);
+}
+
+static void release_plan_resources(struct nvk_cufft_plan *plan)
+{
+    if (plan->roots)
+        (void)cuMemFree_v2(plan->roots);
+    if (plan->scratch[0])
+        (void)cuMemFree_v2(plan->scratch[0]);
+    if (plan->scratch[1])
+        (void)cuMemFree_v2(plan->scratch[1]);
+    if (plan->real_scratch)
+        (void)cuMemFree_v2(plan->real_scratch);
+    if (plan->module)
+        (void)cuModuleUnload(plan->module);
+}
+
+static cufftResult launch_kernel(struct nvk_cufft_plan *plan,
+                                 CUfunction function,
+                                 uint32_t element_count,
+                                 void **parameters)
+{
+    if (element_count == 0)
+        return CUFFT_INVALID_SIZE;
+    uint64_t blocks = ((uint64_t)element_count + CUFFT_BLOCK_SIZE - 1u) /
+                      CUFFT_BLOCK_SIZE;
+    if (blocks > UINT_MAX)
+        return CUFFT_INVALID_SIZE;
+    CUresult result = cuLaunchKernel(function, (unsigned int)blocks, 1, 1,
+                                     CUFFT_BLOCK_SIZE, 1, 1, 0,
+                                     (CUstream)plan->stream, parameters, NULL);
+    return map_driver_error(result);
+}
+
+static cufftResult launch_bit_reverse(struct nvk_cufft_plan *plan,
+                                      CUdeviceptr input,
+                                      CUdeviceptr output)
+{
+    CUdeviceptr input_arg = input;
+    CUdeviceptr output_arg = output;
+    uint32_t length = (uint32_t)plan->length;
+    uint32_t batch = (uint32_t)plan->batch;
+    void *parameters[] = {&input_arg, &output_arg, &length, &batch};
+    return launch_kernel(plan, plan->bit_reverse,
+                         (uint32_t)(plan->real_bytes / sizeof(cufftReal)),
+                         parameters);
+}
+
+static cufftResult launch_radix_stage(struct nvk_cufft_plan *plan,
+                                      CUdeviceptr input,
+                                      CUdeviceptr output,
+                                      uint32_t stage,
+                                      uint32_t inverse)
+{
+    CUdeviceptr input_arg = input;
+    CUdeviceptr output_arg = output;
+    CUdeviceptr roots_arg = plan->roots;
+    uint32_t length = (uint32_t)plan->length;
+    uint32_t batch = (uint32_t)plan->batch;
+    void *parameters[] = {&input_arg, &output_arg, &roots_arg, &length,
+                          &batch, &stage, &inverse};
+    uint32_t butterflies = (uint32_t)(((uint64_t)length * batch) / 2u);
+    return launch_kernel(plan, plan->radix2_stage, butterflies, parameters);
+}
+
+static cufftResult launch_dft(struct nvk_cufft_plan *plan,
+                              CUdeviceptr input,
+                              CUdeviceptr output,
+                              uint32_t inverse)
+{
+    CUdeviceptr input_arg = input;
+    CUdeviceptr output_arg = output;
+    CUdeviceptr roots_arg = plan->roots;
+    uint32_t length = (uint32_t)plan->length;
+    uint32_t batch = (uint32_t)plan->batch;
+    void *parameters[] = {&input_arg, &output_arg, &roots_arg, &length,
+                          &batch, &inverse};
+    return launch_kernel(plan, plan->dft_fallback,
+                         (uint32_t)((uint64_t)length * batch), parameters);
+}
+
+static cufftResult launch_expand_real(struct nvk_cufft_plan *plan,
+                                      CUdeviceptr input,
+                                      CUdeviceptr output)
+{
+    CUdeviceptr input_arg = input;
+    CUdeviceptr output_arg = output;
+    uint32_t length = (uint32_t)plan->length;
+    uint32_t batch = (uint32_t)plan->batch;
+    void *parameters[] = {&input_arg, &output_arg, &length, &batch};
+    return launch_kernel(plan, plan->expand_real,
+                         (uint32_t)((uint64_t)length * batch), parameters);
+}
+
+static cufftResult launch_pack_hermitian(struct nvk_cufft_plan *plan,
+                                         CUdeviceptr input,
+                                         CUdeviceptr output)
+{
+    CUdeviceptr input_arg = input;
+    CUdeviceptr output_arg = output;
+    uint32_t length = (uint32_t)plan->length;
+    uint32_t batch = (uint32_t)plan->batch;
+    void *parameters[] = {&input_arg, &output_arg, &length, &batch};
+    uint32_t half_elements = (uint32_t)(((uint64_t)length / 2u + 1u) * batch);
+    return launch_kernel(plan, plan->pack_hermitian, half_elements, parameters);
+}
+
+static cufftResult launch_expand_hermitian(struct nvk_cufft_plan *plan,
+                                           CUdeviceptr input,
+                                           CUdeviceptr output)
+{
+    CUdeviceptr input_arg = input;
+    CUdeviceptr output_arg = output;
+    uint32_t length = (uint32_t)plan->length;
+    uint32_t batch = (uint32_t)plan->batch;
+    void *parameters[] = {&input_arg, &output_arg, &length, &batch};
+    return launch_kernel(plan, plan->expand_hermitian,
+                         (uint32_t)((uint64_t)length * batch), parameters);
+}
+
+static cufftResult launch_extract_real(struct nvk_cufft_plan *plan,
+                                       CUdeviceptr input,
+                                       CUdeviceptr output)
+{
+    CUdeviceptr input_arg = input;
+    CUdeviceptr output_arg = output;
+    uint32_t length = (uint32_t)plan->length;
+    uint32_t batch = (uint32_t)plan->batch;
+    void *parameters[] = {&input_arg, &output_arg, &length, &batch};
+    return launch_kernel(plan, plan->extract_real,
+                         (uint32_t)((uint64_t)length * batch), parameters);
+}
+
+/* Read full-complex values from scratch[0], perform the planned transform,
+ * and leave the final contiguous batch in one of the two private buffers. */
+static cufftResult transform_full_spectrum(struct nvk_cufft_plan *plan,
+                                           uint32_t inverse,
+                                           CUdeviceptr *output)
+{
+    cufftResult status;
+    CUdeviceptr source = plan->scratch[0];
+    const bool power_of_two = (((uint32_t)plan->length &
+                                ((uint32_t)plan->length - 1u)) == 0);
+    if (!power_of_two) {
+        status = launch_dft(plan, source, plan->scratch[1], inverse);
+        if (status == CUFFT_SUCCESS)
+            *output = plan->scratch[1];
+        return status;
+    }
+
+    status = launch_bit_reverse(plan, source, plan->scratch[1]);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    source = plan->scratch[1];
+    uint32_t stages = 0;
+    for (uint32_t value = (uint32_t)plan->length; value > 1u; value >>= 1u)
+        ++stages;
+    for (uint32_t stage = 1; stage <= stages; ++stage) {
+        CUdeviceptr destination = source == plan->scratch[0]
+                                      ? plan->scratch[1]
+                                      : plan->scratch[0];
+        status = launch_radix_stage(plan, source, destination, stage, inverse);
+        if (status != CUFFT_SUCCESS)
+            return status;
+        source = destination;
+    }
+    *output = source;
+    return CUFFT_SUCCESS;
+}
+
+static cufftResult queue_copy(CUdeviceptr destination,
+                              CUdeviceptr source,
+                              size_t bytes,
+                              cudaStream_t stream)
+{
+    return map_driver_error(cuMemcpyDtoDAsync_v2(destination, source, bytes,
+                                                  (CUstream)stream));
+}
+
+static cufftResult copy_in_place_real_batches(struct nvk_cufft_plan *plan,
+                                             CUdeviceptr user_buffer,
+                                             bool to_padded_layout)
+{
+    const size_t row_bytes = (size_t)plan->length * sizeof(cufftReal);
+    const size_t padded_row_bytes =
+        ((size_t)plan->length / 2u + 1u) * 2u * sizeof(cufftReal);
+    for (int batch = 0; batch < plan->batch; ++batch) {
+        CUdeviceptr user_row = user_buffer + (CUdeviceptr)batch *
+            (CUdeviceptr)padded_row_bytes;
+        CUdeviceptr scratch_row = plan->real_scratch + (CUdeviceptr)batch *
+            (CUdeviceptr)row_bytes;
+        cufftResult status = to_padded_layout
+            ? queue_copy(user_row, scratch_row, row_bytes, plan->stream)
+            : queue_copy(scratch_row, user_row, row_bytes, plan->stream);
+        if (status != CUFFT_SUCCESS)
+            return status;
+    }
+    return CUFFT_SUCCESS;
+}
+
+cufftResult CUFFTAPI cufftPlan1d(cufftHandle *plan_out,
+                                int nx,
+                                cufftType type,
+                                int batch)
+{
+    if (!plan_out)
+        return CUFFT_INVALID_VALUE;
+    *plan_out = 0;
+    if (type != CUFFT_C2C && type != CUFFT_R2C && type != CUFFT_C2R)
+        return CUFFT_NOT_SUPPORTED;
+
+    uint32_t elements = 0;
+    size_t complex_bytes = 0;
+    size_t real_bytes = 0;
+    cufftResult status = checked_transform_geometry(nx, batch, &elements,
+                                                     &complex_bytes,
+                                                     &real_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = require_owner();
+    if (status != CUFFT_SUCCESS)
+        return status;
+    if (elements > g_max_kernel_elements)
+        return CUFFT_INVALID_SIZE;
+
+    struct nvk_cufft_plan *plan = calloc(1, sizeof(*plan));
+    if (!plan)
+        return CUFFT_ALLOC_FAILED;
+    plan->length = nx;
+    plan->batch = batch;
+    plan->type = type;
+    plan->context = g_context;
+    plan->complex_bytes = complex_bytes;
+    plan->real_bytes = real_bytes;
+
+    status = load_plan_module(plan);
+    if (status != CUFFT_SUCCESS)
+        goto fail;
+
+    CUresult result = allocate_device(&plan->roots,
+                                      (size_t)nx * sizeof(cufftComplex));
+    if (result != CUDA_SUCCESS) {
+        status = map_driver_error(result);
+        goto fail;
+    }
+    result = allocate_device(&plan->scratch[0], complex_bytes);
+    if (result != CUDA_SUCCESS) {
+        status = map_driver_error(result);
+        goto fail;
+    }
+    result = allocate_device(&plan->scratch[1], complex_bytes);
+    if (result != CUDA_SUCCESS) {
+        status = map_driver_error(result);
+        goto fail;
+    }
+    if (type == CUFFT_R2C || type == CUFFT_C2R) {
+        result = allocate_device(&plan->real_scratch, real_bytes);
+        if (result != CUDA_SUCCESS) {
+            status = map_driver_error(result);
+            goto fail;
+        }
+    }
+
+    cufftComplex *host_roots = malloc((size_t)nx * sizeof(*host_roots));
+    if (!host_roots) {
+        status = CUFFT_ALLOC_FAILED;
+        goto fail;
+    }
+    const double tau = 6.283185307179586476925286766559;
+    for (int index = 0; index < nx; ++index) {
+        double angle = -tau * (double)index / (double)nx;
+        host_roots[index].x = (float)cos(angle);
+        host_roots[index].y = (float)sin(angle);
+    }
+    result = cuMemcpyHtoD_v2(plan->roots, host_roots,
+                             (size_t)nx * sizeof(*host_roots));
+    free(host_roots);
+    if (result != CUDA_SUCCESS) {
+        status = map_driver_error(result);
+        goto fail;
+    }
+
+    if (g_next_handle <= 0 || g_next_handle == INT_MAX) {
+        status = CUFFT_ALLOC_FAILED;
+        goto fail;
+    }
+    plan->id = g_next_handle++;
+    plan->next = g_plans;
+    g_plans = plan;
+    *plan_out = plan->id;
+    return CUFFT_SUCCESS;
+
+fail:
+    release_plan_resources(plan);
+    free(plan);
+    return status;
+}
+
+cufftResult CUFFTAPI cufftSetStream(cufftHandle id, cudaStream_t stream)
+{
+    struct nvk_cufft_plan *plan = NULL;
+    cufftResult status = validate_plan(id, &plan);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    if (stream) {
+        unsigned int flags = 0;
+        CUresult result = cuStreamGetFlags((CUstream)stream, &flags);
+        if (result != CUDA_SUCCESS)
+            return CUFFT_INVALID_VALUE;
+    }
+    plan->stream = stream;
+    return CUFFT_SUCCESS;
+}
+
+cufftResult CUFFTAPI cufftExecC2C(cufftHandle id,
+                                 cufftComplex *input,
+                                 cufftComplex *output,
+                                 int direction)
+{
+    struct nvk_cufft_plan *plan = NULL;
+    cufftResult status = validate_plan(id, &plan);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    if (plan->type != CUFFT_C2C)
+        return CUFFT_INVALID_TYPE;
+    if (direction != CUFFT_FORWARD && direction != CUFFT_INVERSE)
+        return CUFFT_INVALID_VALUE;
+    status = check_device_span(input, plan->complex_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = check_device_span(output, plan->complex_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+
+    const bool in_place = input == output;
+    if (!in_place && ranges_overlap(input, plan->complex_bytes,
+                                    output, plan->complex_bytes))
+        return CUFFT_INVALID_VALUE;
+
+    CUdeviceptr input_address = (CUdeviceptr)(uintptr_t)input;
+    CUdeviceptr output_address = (CUdeviceptr)(uintptr_t)output;
+    const uint32_t inverse = direction == CUFFT_INVERSE ? 1u : 0u;
+    const bool power_of_two = (((uint32_t)plan->length &
+                                ((uint32_t)plan->length - 1u)) == 0);
+
+    if (!power_of_two) {
+        CUdeviceptr destination = in_place ? plan->scratch[0] : output_address;
+        status = launch_dft(plan, input_address, destination, inverse);
+        if (status == CUFFT_SUCCESS && in_place)
+            status = queue_copy(output_address, destination,
+                                plan->complex_bytes, plan->stream);
+        return status;
+    }
+
+    status = launch_bit_reverse(plan, input_address, plan->scratch[0]);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    CUdeviceptr source = plan->scratch[0];
+    uint32_t stages = 0;
+    for (uint32_t value = (uint32_t)plan->length; value > 1u; value >>= 1u)
+        ++stages;
+    for (uint32_t stage = 1; stage <= stages; ++stage) {
+        const bool last = stage == stages;
+        CUdeviceptr destination = last && !in_place
+            ? output_address
+            : (source == plan->scratch[0] ? plan->scratch[1]
+                                           : plan->scratch[0]);
+        status = launch_radix_stage(plan, source, destination, stage, inverse);
+        if (status != CUFFT_SUCCESS)
+            return status;
+        source = destination;
+    }
+    if (stages == 0)
+        source = plan->scratch[0];
+    return (in_place || stages == 0)
+        ? queue_copy(output_address, source, plan->complex_bytes, plan->stream)
+        : CUFFT_SUCCESS;
+}
+
+cufftResult CUFFTAPI cufftExecR2C(cufftHandle id,
+                                 cufftReal *input,
+                                 cufftComplex *output)
+{
+    struct nvk_cufft_plan *plan = NULL;
+    cufftResult status = validate_plan(id, &plan);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    if (plan->type != CUFFT_R2C)
+        return CUFFT_INVALID_TYPE;
+    if (!input || !output)
+        return CUFFT_INVALID_VALUE;
+
+    const size_t half = (size_t)plan->length / 2u + 1u;
+    const size_t output_bytes = half * (size_t)plan->batch *
+                                sizeof(cufftComplex);
+    const size_t padded_real_bytes = half * 2u * (size_t)plan->batch *
+                                     sizeof(cufftReal);
+    const bool in_place = (const void *)input == (const void *)output;
+    status = check_device_span(input, in_place ? padded_real_bytes
+                                               : plan->real_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = check_device_span(output, output_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    if (!in_place && ranges_overlap(input, plan->real_bytes,
+                                    output, output_bytes))
+        return CUFFT_INVALID_VALUE;
+
+    CUdeviceptr real_input = (CUdeviceptr)(uintptr_t)input;
+    if (in_place) {
+        status = copy_in_place_real_batches(plan, real_input, false);
+        if (status != CUFFT_SUCCESS)
+            return status;
+        real_input = plan->real_scratch;
+    }
+
+    status = launch_expand_real(plan, real_input, plan->scratch[0]);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    CUdeviceptr full_spectrum = 0;
+    status = transform_full_spectrum(plan, 0u, &full_spectrum);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    return launch_pack_hermitian(plan, full_spectrum,
+                                 (CUdeviceptr)(uintptr_t)output);
+}
+
+cufftResult CUFFTAPI cufftExecC2R(cufftHandle id,
+                                 cufftComplex *input,
+                                 cufftReal *output)
+{
+    struct nvk_cufft_plan *plan = NULL;
+    cufftResult status = validate_plan(id, &plan);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    if (plan->type != CUFFT_C2R)
+        return CUFFT_INVALID_TYPE;
+    if (!input || !output)
+        return CUFFT_INVALID_VALUE;
+
+    const size_t half = (size_t)plan->length / 2u + 1u;
+    const size_t input_bytes = half * (size_t)plan->batch *
+                               sizeof(cufftComplex);
+    const size_t padded_real_bytes = half * 2u * (size_t)plan->batch *
+                                     sizeof(cufftReal);
+    const bool in_place = (const void *)input == (const void *)output;
+    status = check_device_span(input, input_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = check_device_span(output, in_place ? padded_real_bytes
+                                                : plan->real_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    if (!in_place && ranges_overlap(input, input_bytes,
+                                    output, plan->real_bytes))
+        return CUFFT_INVALID_VALUE;
+
+    status = launch_expand_hermitian(plan,
+        (CUdeviceptr)(uintptr_t)input, plan->scratch[0]);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    CUdeviceptr full_spectrum = 0;
+    status = transform_full_spectrum(plan, 1u, &full_spectrum);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    CUdeviceptr real_output = in_place
+        ? plan->real_scratch
+        : (CUdeviceptr)(uintptr_t)output;
+    status = launch_extract_real(plan, full_spectrum, real_output);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    return in_place
+        ? copy_in_place_real_batches(plan,
+                                     (CUdeviceptr)(uintptr_t)output, true)
+        : CUFFT_SUCCESS;
+}
+
+cufftResult CUFFTAPI cufftDestroy(cufftHandle id)
+{
+    struct nvk_cufft_plan *plan = NULL;
+    cufftResult status = validate_plan(id, &plan);
+    if (status != CUFFT_SUCCESS)
+        return status;
+
+    CUresult sync_result = plan->stream
+        ? cuStreamSynchronize((CUstream)plan->stream)
+        : cuCtxSynchronize();
+    cufftResult sync_status = map_driver_error(sync_result);
+    if (sync_result != CUDA_SUCCESS && cuCtxSynchronize() != CUDA_SUCCESS)
+        return sync_status;
+
+    struct nvk_cufft_plan **link = &g_plans;
+    while (*link && *link != plan)
+        link = &(*link)->next;
+    if (*link)
+        *link = plan->next;
+    release_plan_resources(plan);
+    free(plan);
+    return sync_status;
+}

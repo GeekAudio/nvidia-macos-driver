@@ -19,6 +19,7 @@
 #define CUDA_KERNEL_MAX_PARAMETERS 256u
 
 struct CUctx_st {
+    CUcontext handle;
     CudaVkContext *vk;
     bool live;
 };
@@ -73,6 +74,15 @@ struct CudaAllocation {
     struct CudaAllocation *next;
 };
 
+struct CudaHostAllocation {
+    CUcontext context;
+    void *pointer;
+    size_t size;
+    unsigned int flags;
+    CudaVkBuffer *vk;
+    struct CudaHostAllocation *next;
+};
+
 static bool g_initialized;
 static pthread_once_t g_owner_once = PTHREAD_ONCE_INIT;
 static pthread_t g_owner_thread;
@@ -83,6 +93,7 @@ static CUcontext g_current_context;
 static CUmodule g_modules;
 static CUfunction g_functions;
 static struct CudaAllocation *g_allocations;
+static struct CudaHostAllocation *g_host_allocations;
 static CUstream g_streams;
 static CUevent g_events;
 /* Logical work visible to the legacy NULL stream. Nonblocking stream work is
@@ -531,6 +542,65 @@ static CUresult find_buffer_range(CUcontext context,
     return CUDA_ERROR_INVALID_VALUE;
 }
 
+static bool host_range_wraps(const void *pointer, size_t bytes)
+{
+    return bytes > UINTPTR_MAX - (uintptr_t)pointer;
+}
+
+static struct CudaHostAllocation *find_host_range(const void *pointer,
+                                                   size_t bytes,
+                                                   bool *intersects)
+{
+    uintptr_t begin = (uintptr_t)pointer;
+    uintptr_t end;
+    if (intersects)
+        *intersects = false;
+    if (!pointer || bytes > UINTPTR_MAX - begin)
+        return NULL;
+    end = begin + bytes;
+
+    for (struct CudaHostAllocation *item = g_host_allocations;
+         item; item = item->next) {
+        uintptr_t allocation_begin = (uintptr_t)item->pointer;
+        uintptr_t allocation_end;
+        if (item->size > UINTPTR_MAX - allocation_begin)
+            continue;
+        allocation_end = allocation_begin + item->size;
+        bool overlap = bytes == 0
+                           ? begin >= allocation_begin && begin <= allocation_end
+                           : begin < allocation_end && allocation_begin < end;
+        if (intersects && overlap)
+            *intersects = true;
+        bool starts_inside = begin >= allocation_begin && begin < allocation_end;
+        if (starts_inside && end <= allocation_end)
+            return item;
+    }
+    return NULL;
+}
+
+static bool host_pointer_intersects_device(CUcontext context,
+                                           const void *pointer,
+                                           size_t bytes)
+{
+    uintptr_t begin = (uintptr_t)pointer;
+    uintptr_t end;
+    if (!pointer || bytes > UINTPTR_MAX - begin)
+        return false;
+    end = begin + bytes;
+    for (struct CudaAllocation *item = g_allocations; item; item = item->next) {
+        if (!item->live || item->context != context ||
+            item->size > UINTPTR_MAX - (uintptr_t)item->address)
+            continue;
+        uintptr_t allocation_begin = (uintptr_t)item->address;
+        uintptr_t allocation_end = allocation_begin + item->size;
+        if (bytes == 0 ? begin >= allocation_begin && begin <= allocation_end
+                       : (begin < allocation_end && allocation_begin < end) ||
+                             begin == allocation_end)
+            return true;
+    }
+    return false;
+}
+
 CUresult cuInit(unsigned int flags)
 {
     if (flags != 0)
@@ -648,13 +718,18 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
     created = calloc(1, sizeof(*created));
     if (!created)
         return CUDA_ERROR_OUT_OF_MEMORY;
+    created->handle = allocate_handle_token();
+    if (!created->handle) {
+        free(created);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     created->vk = g_vk_context;
     created->live = true;
     g_context = created;
     g_current_context = created;
     g_default_submission = 0;
     g_legacy_barrier = 0;
-    *context = created;
+    *context = created->handle;
     return CUDA_SUCCESS;
 }
 
@@ -667,7 +742,23 @@ CUresult cuCtxGetCurrent(CUcontext *context)
         return CUDA_ERROR_INVALID_VALUE;
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
-    *context = g_current_context && g_current_context->live ? g_current_context : NULL;
+    *context = g_current_context ? g_current_context->handle : NULL;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuCtxGetId(CUcontext context, unsigned long long *id)
+{
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!id)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext state = context ? g_context : g_current_context;
+    if (!state || (context && context != state->handle))
+        return CUDA_ERROR_INVALID_CONTEXT;
+    *id = (unsigned long long)(uintptr_t)state->handle;
     return CUDA_SUCCESS;
 }
 
@@ -682,9 +773,9 @@ CUresult cuCtxSetCurrent(CUcontext context)
         g_current_context = NULL;
         return CUDA_SUCCESS;
     }
-    if (context != g_context || !context->live)
+    if (!g_context || context != g_context->handle)
         return CUDA_ERROR_INVALID_CONTEXT;
-    g_current_context = context;
+    g_current_context = g_context;
     return CUDA_SUCCESS;
 }
 
@@ -1097,6 +1188,173 @@ CUresult cuMemAlloc_v2(CUdeviceptr *device_pointer, size_t bytes)
     return CUDA_SUCCESS;
 }
 
+CUresult cuMemHostAlloc(void **pointer, size_t bytes, unsigned int flags)
+{
+    CUcontext context;
+    CudaVkBuffer *buffer = NULL;
+    void *mapped = NULL;
+    char error[512] = {0};
+    if (!pointer || bytes == 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    *pointer = NULL;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if ((flags & ~(unsigned int)(CU_MEMHOSTALLOC_PORTABLE |
+                                 CU_MEMHOSTALLOC_DEVICEMAP |
+                                 CU_MEMHOSTALLOC_WRITECOMBINED)) != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    if ((flags & ~(unsigned int)CU_MEMHOSTALLOC_PORTABLE) != 0)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    struct CudaHostAllocation *allocation = calloc(1, sizeof(*allocation));
+    if (!allocation)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    if (cuda_vk_buffer_create_pinned(context->vk, bytes, &buffer, &mapped,
+                                     error, sizeof(error)) != 0) {
+        fprintf(stderr, "cuda_subset: pinned host allocation failed: %s\n",
+                error[0] ? error : "unknown Vulkan backend error");
+        free(allocation);
+        return error[0] &&
+                       (strstr(error, "out of memory") ||
+                        strstr(error, "VK_ERROR_OUT_OF_HOST_MEMORY") ||
+                        strstr(error, "VK_ERROR_OUT_OF_DEVICE_MEMORY"))
+                   ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_ERROR_NOT_SUPPORTED;
+    }
+    allocation->context = context;
+    allocation->pointer = mapped;
+    allocation->size = bytes;
+    allocation->flags = flags;
+    allocation->vk = buffer;
+    allocation->next = g_host_allocations;
+    g_host_allocations = allocation;
+    *pointer = mapped;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemAllocHost_v2(void **pointer, size_t bytes)
+{
+    return cuMemHostAlloc(pointer, bytes, 0);
+}
+
+CUresult cuMemFreeHost(void *pointer)
+{
+    CUcontext context;
+    struct CudaHostAllocation **link;
+    char error[512] = {0};
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!pointer)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    for (link = &g_host_allocations; *link; link = &(*link)->next) {
+        struct CudaHostAllocation *allocation = *link;
+        if (allocation->pointer != pointer)
+            continue;
+        if (allocation->context != context)
+            return CUDA_ERROR_INVALID_CONTEXT;
+        if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0) {
+            fprintf(stderr, "cuda_subset: pinned host free could not synchronize: %s\n",
+                    error[0] ? error : "unknown Vulkan backend error");
+            return CUDA_ERROR_UNKNOWN;
+        }
+        *link = allocation->next;
+        cuda_vk_buffer_destroy(allocation->vk);
+        free(allocation);
+        return CUDA_SUCCESS;
+    }
+    return CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
+                               CUdeviceptr pointer)
+{
+    CUcontext context;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!data || !pointer)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    switch (attribute) {
+    case CU_POINTER_ATTRIBUTE_CONTEXT: {
+        struct CudaAllocation *device_allocation = NULL;
+        size_t offset = 0;
+        if (find_buffer_range(context, pointer, 1, &device_allocation, &offset) ==
+            CUDA_SUCCESS) {
+            (void)device_allocation;
+            (void)offset;
+            *(CUcontext *)data = context->handle;
+            return CUDA_SUCCESS;
+        }
+        struct CudaHostAllocation *host_allocation = find_host_range(
+            (const void *)(uintptr_t)pointer, 1, NULL);
+        if (host_allocation) {
+            if (host_allocation->context != context)
+                return CUDA_ERROR_INVALID_CONTEXT;
+            *(CUcontext *)data = context->handle;
+            return CUDA_SUCCESS;
+        }
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    case CU_POINTER_ATTRIBUTE_MEMORY_TYPE: {
+        struct CudaAllocation *device_allocation = NULL;
+        if (find_buffer_range(context, pointer, 1, &device_allocation, NULL) ==
+            CUDA_SUCCESS) {
+            *(unsigned int *)data = CU_MEMORYTYPE_DEVICE;
+            return CUDA_SUCCESS;
+        }
+        struct CudaHostAllocation *host_allocation = find_host_range(
+            (const void *)(uintptr_t)pointer, 1, NULL);
+        if (host_allocation) {
+            if (host_allocation->context != context)
+                return CUDA_ERROR_INVALID_CONTEXT;
+            *(unsigned int *)data = CU_MEMORYTYPE_HOST;
+            return CUDA_SUCCESS;
+        }
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    case CU_POINTER_ATTRIBUTE_RANGE_START_ADDR:
+    case CU_POINTER_ATTRIBUTE_RANGE_SIZE: {
+        struct CudaAllocation *device_allocation = NULL;
+        struct CudaHostAllocation *host_allocation = NULL;
+        uint64_t base = 0;
+        size_t size = 0;
+        if (find_buffer_range(context, pointer, 1, &device_allocation, NULL) ==
+            CUDA_SUCCESS) {
+            base = device_allocation->address;
+            size = device_allocation->size;
+        } else {
+            host_allocation = find_host_range(
+                (const void *)(uintptr_t)pointer, 1, NULL);
+            if (!host_allocation)
+                return CUDA_ERROR_INVALID_VALUE;
+            if (host_allocation->context != context)
+                return CUDA_ERROR_INVALID_CONTEXT;
+            base = (uintptr_t)host_allocation->pointer;
+            size = host_allocation->size;
+        }
+        if (attribute == CU_POINTER_ATTRIBUTE_RANGE_START_ADDR)
+            *(CUdeviceptr *)data = base;
+        else
+            *(size_t *)data = size;
+        return CUDA_SUCCESS;
+    }
+    default:
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+}
+
 CUresult cuMemFree_v2(CUdeviceptr device_pointer)
 {
     CUcontext context;
@@ -1201,6 +1459,221 @@ CUresult cuMemcpyDtoD_v2(CUdeviceptr destination, CUdeviceptr source, size_t byt
                             error, sizeof(error)) != 0)
         return CUDA_ERROR_UNKNOWN;
     return CUDA_SUCCESS;
+}
+
+static CUresult finish_async_copy(CUstream stream,
+                                  uint64_t serial,
+                                  int backend_result,
+                                  const char *operation,
+                                  const char *error)
+{
+    if (backend_result != 0) {
+        fprintf(stderr, "cuda_subset: %s failed: %s\n", operation,
+                error && error[0] ? error : "unknown Vulkan backend error");
+        return CUDA_ERROR_UNKNOWN;
+    }
+    record_stream_operation(stream, serial);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination,
+                             const void *source,
+                             size_t bytes,
+                             CUstream stream)
+{
+    CUcontext context;
+    struct CudaAllocation *device_allocation = NULL;
+    struct CudaHostAllocation *host_allocation = NULL;
+    size_t device_offset = 0;
+    size_t host_offset = 0;
+    bool host_intersects = false;
+    uint64_t serial = 0;
+    char error[512] = {0};
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = validate_stream_for_context(stream, context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (bytes == 0)
+        return CUDA_SUCCESS;
+    if (!destination || !source)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (host_range_wraps(source, bytes))
+        return CUDA_ERROR_INVALID_VALUE;
+
+    result = find_buffer_range(context, destination, bytes,
+                               &device_allocation, &device_offset);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (host_pointer_intersects_device(context, source, bytes))
+        return CUDA_ERROR_INVALID_VALUE;
+    host_allocation = find_host_range(source, bytes, &host_intersects);
+    if (!host_allocation && host_intersects)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (host_allocation && host_allocation->context != context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    if (host_allocation)
+        host_offset = (uintptr_t)source - (uintptr_t)host_allocation->pointer;
+
+    int backend_result = host_allocation
+        ? cuda_vk_buffer_upload_from_host_async(
+              device_allocation->vk, device_offset, host_allocation->vk,
+              host_offset, bytes, &serial, error, sizeof(error))
+        : cuda_vk_buffer_upload_async(
+              device_allocation->vk, device_offset, source, bytes, &serial,
+              error, sizeof(error));
+    return finish_async_copy(stream, serial, backend_result,
+                             "asynchronous host-to-device copy", error);
+}
+
+CUresult cuMemcpyDtoHAsync_v2(void *destination,
+                             CUdeviceptr source,
+                             size_t bytes,
+                             CUstream stream)
+{
+    CUcontext context;
+    struct CudaAllocation *device_allocation = NULL;
+    struct CudaHostAllocation *host_allocation = NULL;
+    size_t device_offset = 0;
+    size_t host_offset = 0;
+    bool host_intersects = false;
+    uint64_t serial = 0;
+    char error[512] = {0};
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = validate_stream_for_context(stream, context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (bytes == 0)
+        return CUDA_SUCCESS;
+    if (!destination || !source)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (host_range_wraps(destination, bytes))
+        return CUDA_ERROR_INVALID_VALUE;
+
+    result = find_buffer_range(context, source, bytes,
+                               &device_allocation, &device_offset);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (host_pointer_intersects_device(context, destination, bytes))
+        return CUDA_ERROR_INVALID_VALUE;
+    host_allocation = find_host_range(destination, bytes, &host_intersects);
+    if (!host_allocation && host_intersects)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (host_allocation && host_allocation->context != context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    if (host_allocation) {
+        host_offset = (uintptr_t)destination -
+                      (uintptr_t)host_allocation->pointer;
+        int backend_result = cuda_vk_buffer_download_to_host_async(
+            device_allocation->vk, device_offset, host_allocation->vk,
+            host_offset, bytes, &serial, error, sizeof(error));
+        return finish_async_copy(stream, serial, backend_result,
+                                 "asynchronous device-to-pinned-host copy",
+                                 error);
+    }
+
+    /* Pageable destinations cannot safely receive a DMA write while their
+     * contents are externally observable. Preserve byte-for-byte semantics
+     * and return with the destination populated. */
+    result = cuStreamSynchronize(stream);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (cuda_vk_buffer_download(device_allocation->vk, device_offset,
+                                destination, bytes, error, sizeof(error)) != 0) {
+        fprintf(stderr, "cuda_subset: pageable device-to-host copy failed: %s\n",
+                error[0] ? error : "unknown Vulkan backend error");
+        return CUDA_ERROR_UNKNOWN;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr destination,
+                             CUdeviceptr source,
+                             size_t bytes,
+                             CUstream stream)
+{
+    CUcontext context;
+    struct CudaAllocation *destination_allocation = NULL;
+    struct CudaAllocation *source_allocation = NULL;
+    size_t destination_offset = 0;
+    size_t source_offset = 0;
+    uint64_t serial = 0;
+    char error[512] = {0};
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = validate_stream_for_context(stream, context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (bytes == 0)
+        return CUDA_SUCCESS;
+    if (!destination || !source)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    result = find_buffer_range(context, destination, bytes,
+                               &destination_allocation, &destination_offset);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = find_buffer_range(context, source, bytes,
+                               &source_allocation, &source_offset);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (destination_allocation == source_allocation &&
+        destination_offset < source_offset + bytes &&
+        source_offset < destination_offset + bytes)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    int backend_result = cuda_vk_buffer_copy_async(
+        destination_allocation->vk, destination_offset,
+        source_allocation->vk, source_offset, bytes, &serial,
+        error, sizeof(error));
+    return finish_async_copy(stream, serial, backend_result,
+                             "asynchronous device-to-device copy", error);
+}
+
+CUresult cuMemsetD8Async(CUdeviceptr destination,
+                         unsigned char value,
+                         size_t bytes,
+                         CUstream stream)
+{
+    CUcontext context;
+    struct CudaAllocation *allocation = NULL;
+    size_t offset = 0;
+    uint64_t serial = 0;
+    char error[512] = {0};
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = validate_stream_for_context(stream, context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (bytes == 0)
+        return CUDA_SUCCESS;
+    if (!destination)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = find_buffer_range(context, destination, bytes, &allocation, &offset);
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    int backend_result = cuda_vk_buffer_fill_async(
+        allocation->vk, offset, value, bytes, &serial, error, sizeof(error));
+    return finish_async_copy(stream, serial, backend_result,
+                             "asynchronous device memset", error);
 }
 
 static CUresult memset_device_range(CUdeviceptr destination,
@@ -1525,7 +1998,7 @@ CUresult cuModuleUnload(CUmodule module)
     return CUDA_ERROR_INVALID_HANDLE;
 }
 
-CUresult cuCtxDestroy_v2(CUcontext context)
+CUresult cuCtxDestroy_v2(CUcontext handle)
 {
     char error[512] = {0};
 
@@ -1535,7 +2008,8 @@ CUresult cuCtxDestroy_v2(CUcontext context)
 
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
-    if (!context || context != g_context || !context->live)
+    CUcontext context = g_context;
+    if (!context || handle != context->handle)
         return CUDA_ERROR_INVALID_CONTEXT;
 
     if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0) {
@@ -1584,6 +2058,18 @@ CUresult cuCtxDestroy_v2(CUcontext context)
             continue;
         }
         *allocation_link = allocation->next;
+        cuda_vk_buffer_destroy(allocation->vk);
+        free(allocation);
+    }
+
+    struct CudaHostAllocation **host_link = &g_host_allocations;
+    while (*host_link) {
+        struct CudaHostAllocation *allocation = *host_link;
+        if (allocation->context != context) {
+            host_link = &allocation->next;
+            continue;
+        }
+        *host_link = allocation->next;
         cuda_vk_buffer_destroy(allocation->vk);
         free(allocation);
     }

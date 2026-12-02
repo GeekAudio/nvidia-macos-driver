@@ -110,6 +110,7 @@ required_build_files=(
     libcudart_nvk.dylib
     libcublas_nvk.dylib
     libcudnn_nvk.dylib
+    libcufft_nvk.dylib
     ptxjit
     vector_add
     matmul
@@ -121,6 +122,8 @@ required_build_files=(
     clang_host_vector_add
     stream_events
     library_streams
+    async_memory
+    fft
     make_nvfatbin
 )
 for name in "${required_build_files[@]}"; do
@@ -150,6 +153,7 @@ mkdir -p \
     "$package_root/dlss" \
     "$package_root/cuda/kernels/macuda" \
     "$package_root/cuda/kernels/cudnn" \
+    "$package_root/cuda/kernels/cufft" \
     "$package_root/licenses/macuda"
 
 copy_built() {
@@ -170,7 +174,7 @@ for name in "${required_build_files[@]}"; do
     copy_built "$name"
 done
 
-for link in libcuda libcudart libcublas libcudnn; do
+for link in libcuda libcudart libcublas libcudnn libcufft; do
     ln -s "${link}_nvk.dylib" "$package_root/bin/$link.dylib"
     [[ $(readlink "$package_root/bin/$link.dylib") == "${link}_nvk.dylib" &&
         -e $package_root/bin/$link.dylib ]] || fail "invalid compatibility symlink: $link.dylib"
@@ -182,6 +186,7 @@ copy_source cuda/include/cuda_runtime.h include/cuda_runtime.h
 copy_source cuda/include/cuda_runtime_api.h include/cuda_runtime_api.h
 copy_source cuda/include/cublas_v2.h include/cublas_v2.h
 copy_source cuda/include/cudnn.h include/cudnn.h
+copy_source cuda/include/cufft.h include/cufft.h
 
 copy_source cuda/vector_add.c examples/vector_add.c
 copy_source cuda/matmul.c examples/matmul.c
@@ -193,6 +198,8 @@ copy_source cuda/tests/cudnn_backward.c tests/cudnn_backward.c
 copy_source cuda/tests/clang_host_stub.cu tests/clang_host_stub.cu
 copy_source cuda/tests/stream_events.cu tests/stream_events.cu
 copy_source cuda/tests/library_streams.c tests/library_streams.c
+copy_source cuda/tests/async_memory.cu tests/async_memory.cu
+copy_source cuda/tests/fft.c tests/fft.c
 copy_source cuda/tests/clang_host_compat.h tests/clang_host_compat.h
 copy_source cuda/tests/make_nvfatbin.c tests/make_nvfatbin.c
 
@@ -220,6 +227,12 @@ copy_source cuda/kernels/cudnn/conv2d_f32_abi.h cuda/kernels/cudnn/conv2d_f32_ab
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.cu cuda/kernels/cudnn/conv2d_backward_f32.cu
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.ptx cuda/kernels/cudnn/conv2d_backward_f32.ptx
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin
+for fft_file in fft32_abi.h fft_kernels.cu fft_kernels.ptx fft_kernels.sm_86.cubin README.md; do
+    copy_source "cuda/kernels/cufft/$fft_file" "cuda/kernels/cufft/$fft_file"
+done
+for fft_script in build_cubin.sh build_ptx.sh; do
+    copy_source "cuda/kernels/cufft/$fft_script" "cuda/kernels/cufft/$fft_script" 755
+done
 copy_source dlss/elfhost.c dlss/elfhost.c
 copy_source dlss/elfhost.h dlss/elfhost.h
 copy_source dlss/lnxlibc.c dlss/lnxlibc.c
@@ -251,6 +264,10 @@ verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/vector_add.clang.ptx" vector_add
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/conv2d_f32.ptx" nvk_cudnn_conv2d_f32
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/conv2d_backward_f32.ptx" nvk_cudnn_conv2d_backward_f32
 
+verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cufft/fft_kernels.ptx" nvk_cufft_radix2_stage
+verify_sha256 "$REPO_ROOT/cuda/kernels/cufft/fft_kernels.sm_86.cubin" \
+    35542b0494b8a64eb71912d033ddd3ea67e3b04ef95d179b7a744246d6b6bc4b
+
 cat > "$package_root/VERSION" <<EOF
 package=NVK CUDA compatibility SDK
 source_commit=$git_commit
@@ -263,8 +280,8 @@ cat > "$package_root/README.txt" <<'EOF'
 NVK CUDA Compatibility SDK for Intel macOS
 
 This experimental SDK provides a limited CUDA Driver API, CUDA Runtime API,
-cuBLAS-compatible matrix multiplication library, and cuDNN-compatible FP32 2D
-forward and backward convolution calls. It is for native
+cuBLAS matrix multiplication, cuFFT single-precision 1D transforms, and
+cuDNN-compatible FP32 2D forward and backward convolution calls. It is for native
 x86_64 macOS host programs that load compatible NVIDIA sm_86 cubins. Its GPU
 backend is the NVIDIA NVK Vulkan ICD supplied by the installed GeekAudio /
 HighDelay driver. It is not an NVIDIA CUDA Toolkit and does not include NVCC,
@@ -293,9 +310,12 @@ From this extracted directory, run:
   ./bin/clang_host_vector_add
   ./bin/stream_events
   ./bin/library_streams
+  ./bin/async_memory
+  ./bin/fft
 
 Each executable has an @loader_path runpath to the libraries in ./bin.
-The cuBLAS and cuDNN tests use the fixture paths set in the commands above.
+The cuBLAS, cuDNN and cuFFT libraries locate their default fixtures relative
+to the installed libraries. NVK_CUFFT_CUBIN overrides the cuFFT image path.
 The driver library opens the installed NVK ICD directly. It uses
 /Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib by default; set
 CUDA_VK_ICD_LIBRARY to another installed NVK library when needed. VK_DRIVER_FILES
@@ -342,7 +362,12 @@ example:
 
 The implementation supports one owner thread. Explicit streams queue kernels
 on one NVK compute queue and support event-based ordering and completion.
-The default stream and host buffer copies remain synchronous. The cuBLAS subset provides FP32, FP16, and BF16 GEMM. The cuDNN subset
+Pinned host transfers, device copies and fills can be submitted on streams.
+Use an event or synchronize before accessing their results. Ordinary pageable
+host downloads complete before the call returns. The cuFFT subset executes
+batched, contiguous FP32 1D transforms on the GPU, including in-place real
+transforms with cuFFT padding. The cuBLAS subset provides FP32, FP16, and
+BF16 GEMM. The cuDNN subset
 provides FP32 NCHW/OIHW forward convolution and backward-data / backward-filter
 operations using ALGO_1. The headers describe supported entry points.
 Unsupported options return an error. Kernel inputs can be prebuilt sm_86 cubins. The included PTX
@@ -367,19 +392,13 @@ Verify file integrity with:
   shasum -a 256 -c SHA256SUMS
 EOF
 
-for name in libcuda_nvk.dylib libcudart_nvk.dylib libcublas_nvk.dylib libcudnn_nvk.dylib; do
+for name in "${required_build_files[@]}"; do
     case "$name" in
-        libcuda_nvk.dylib) identifier=org.geekaudio.nvk-cuda.libcuda ;;
-        libcudart_nvk.dylib) identifier=org.geekaudio.nvk-cuda.cudart ;;
-        libcublas_nvk.dylib) identifier=org.geekaudio.nvk-cuda.cublas ;;
-        libcudnn_nvk.dylib) identifier=org.geekaudio.nvk-cuda.cudnn ;;
+        libcuda_nvk.dylib) component=libcuda ;;
+        lib*_nvk.dylib) component=${name#lib}; component=${component%_nvk.dylib} ;;
+        *) component=$name ;;
     esac
-    codesign --force --sign - --identifier "$identifier" "$package_root/bin/$name" >/dev/null
-done
-
-for name in ptxjit vector_add matmul runtime_matmul gemm_ex runtime_vector_add \
-    cudnn_forward cudnn_backward clang_host_vector_add stream_events library_streams make_nvfatbin; do
-    codesign --force --sign - --identifier "org.geekaudio.nvk-cuda.$name" \
+    codesign --force --sign - --identifier "org.geekaudio.nvk-cuda.$component" \
         "$package_root/bin/$name" >/dev/null
 done
 
@@ -389,7 +408,7 @@ for name in "${required_build_files[@]}"; do
     codesign --verify --strict "$path" >/dev/null || fail "signature verification failed: $name"
     install_name=$(otool -D "$path" 2>/dev/null | sed -n '2s/^[[:space:]]*//p' || true)
     case "$name" in
-        libcuda_nvk.dylib|libcudart_nvk.dylib|libcublas_nvk.dylib|libcudnn_nvk.dylib)
+        lib*_nvk.dylib)
             [[ $install_name == "@rpath/$name" ]] ||
                 fail "$name has an unexpected install_name: ${install_name:-<none>}"
             ;;
@@ -417,17 +436,6 @@ for name in "${required_build_files[@]}"; do
         esac
     done < <(otool -L "$path" | sed -n '2,$s/^[[:space:]]*\(.*\) (compatibility version.*$/\1/p')
 done
-
-while IFS= read -r relative_file; do
-    codesign --verify --strict "$package_root/$relative_file" >/dev/null ||
-        fail "staged signature verification failed: $relative_file"
-done < <(
-    cd "$package_root"
-    printf '%s\n' bin/libcuda_nvk.dylib bin/libcudart_nvk.dylib bin/libcublas_nvk.dylib \
-        bin/libcudnn_nvk.dylib bin/ptxjit bin/vector_add bin/matmul bin/runtime_matmul \
-        bin/gemm_ex bin/runtime_vector_add bin/cudnn_forward bin/cudnn_backward \
-        bin/clang_host_vector_add bin/stream_events bin/library_streams bin/make_nvfatbin
-)
 
 (
     cd "$package_root"

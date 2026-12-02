@@ -1,0 +1,113 @@
+#ifndef _CUFFT_H_
+#define _CUFFT_H_
+
+#include "cuda_runtime_api.h"
+#include <stddef.h>
+
+#ifndef CUFFTAPI
+#if defined(_WIN32)
+#define CUFFTAPI __stdcall
+#elif defined(__GNUC__) && __GNUC__ >= 4
+#define CUFFTAPI __attribute__((visibility("default")))
+#else
+#define CUFFTAPI
+#endif
+#endif
+
+#if defined(_MSC_VER)
+#define NVK_CUFFT_ALIGN(N) __declspec(align(N))
+#elif defined(__GNUC__)
+#define NVK_CUFFT_ALIGN(N) __attribute__((aligned(N)))
+#else
+#define NVK_CUFFT_ALIGN(N)
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef int cufftHandle;
+typedef float cufftReal;
+typedef double cufftDoubleReal;
+typedef struct NVK_CUFFT_ALIGN(8) cufftComplex_t {
+    float x;
+    float y;
+} cufftComplex;
+typedef struct NVK_CUFFT_ALIGN(16) cufftDoubleComplex_t {
+    double x;
+    double y;
+} cufftDoubleComplex;
+
+#undef NVK_CUFFT_ALIGN
+
+typedef enum cufftResult_t {
+    CUFFT_SUCCESS = 0,
+    CUFFT_INVALID_PLAN = 1,
+    CUFFT_ALLOC_FAILED = 2,
+    CUFFT_INVALID_TYPE = 3,
+    CUFFT_INVALID_VALUE = 4,
+    CUFFT_INTERNAL_ERROR = 5,
+    CUFFT_EXEC_FAILED = 6,
+    CUFFT_SETUP_FAILED = 7,
+    CUFFT_INVALID_SIZE = 8,
+    CUFFT_UNALIGNED_DATA = 9,
+    CUFFT_INCOMPLETE_PARAMETER_LIST = 10,
+    CUFFT_INVALID_DEVICE = 11,
+    CUFFT_PARSE_ERROR = 12,
+    CUFFT_NO_WORKSPACE = 13,
+    CUFFT_NOT_IMPLEMENTED = 14,
+    CUFFT_LICENSE_ERROR = 15,
+    CUFFT_NOT_SUPPORTED = 16
+} cufftResult;
+typedef cufftResult cufftResult_t;
+
+typedef enum cufftType_t {
+    CUFFT_R2C = 0x2a,
+    CUFFT_C2R = 0x2c,
+    CUFFT_C2C = 0x29,
+    CUFFT_D2Z = 0x6a,
+    CUFFT_Z2D = 0x6c,
+    CUFFT_Z2Z = 0x69
+} cufftType;
+typedef cufftType cufftType_t;
+
+#define CUFFT_FORWARD (-1)
+#define CUFFT_INVERSE (1)
+
+cufftResult CUFFTAPI cufftPlan1d(cufftHandle *plan,
+                                 int nx,
+                                 cufftType type,
+                                 int batch);
+cufftResult CUFFTAPI cufftSetStream(cufftHandle plan,
+                                    cudaStream_t stream);
+cufftResult CUFFTAPI cufftDestroy(cufftHandle plan);
+cufftResult CUFFTAPI cufftExecC2C(cufftHandle plan,
+                                  cufftComplex *input,
+                                  cufftComplex *output,
+                                  int direction);
+cufftResult CUFFTAPI cufftExecR2C(cufftHandle plan,
+                                  cufftReal *input,
+                                  cufftComplex *output);
+cufftResult CUFFTAPI cufftExecC2R(cufftHandle plan,
+                                  cufftComplex *input,
+                                  cufftReal *output);
+
+#if defined(__cplusplus)
+static_assert(sizeof(cufftComplex) == 8, "cuFFT complex float ABI");
+static_assert(alignof(cufftComplex) == 8, "cuFFT complex float alignment ABI");
+static_assert(offsetof(cufftComplex, y) == 4, "cuFFT complex float ABI");
+static_assert(sizeof(cufftDoubleComplex) == 16, "cuFFT complex double ABI");
+static_assert(alignof(cufftDoubleComplex) == 16, "cuFFT complex double alignment ABI");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(cufftComplex) == 8, "cuFFT complex float ABI");
+_Static_assert(_Alignof(cufftComplex) == 8, "cuFFT complex float alignment ABI");
+_Static_assert(offsetof(cufftComplex, y) == 4, "cuFFT complex float ABI");
+_Static_assert(sizeof(cufftDoubleComplex) == 16, "cuFFT complex double ABI");
+_Static_assert(_Alignof(cufftDoubleComplex) == 16, "cuFFT complex double alignment ABI");
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

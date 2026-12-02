@@ -20,6 +20,102 @@ static int check(CUresult result, const char *operation)
     return 0;
 }
 
+static int check_parameter_info(CUfunction function)
+{
+    void *entry = NULL;
+    CUdriverProcAddressQueryResult query_status = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
+    if (!check(cuGetProcAddress_v2("cuFuncGetParamInfo", &entry, 12040,
+                                   CU_GET_PROC_ADDRESS_DEFAULT, &query_status),
+               "cuGetProcAddress_v2(cuFuncGetParamInfo)"))
+        return 0;
+    if (query_status != CU_GET_PROC_ADDRESS_SUCCESS ||
+        entry != (void *)cuFuncGetParamInfo) {
+        fprintf(stderr, "cuFuncGetParamInfo resolver did not return its public entry\n");
+        return 0;
+    }
+    entry = (void *)(uintptr_t)UINTPTR_MAX;
+    query_status = CU_GET_PROC_ADDRESS_SUCCESS;
+    if (!check(cuGetProcAddress_v2("cuFuncGetParamInfo", &entry, 12039,
+                                   CU_GET_PROC_ADDRESS_DEFAULT, &query_status),
+               "cuGetProcAddress_v2(cuFuncGetParamInfo old version)"))
+        return 0;
+    if (query_status != CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT || entry) {
+        fprintf(stderr, "cuFuncGetParamInfo resolver version gate was not applied\n");
+        return 0;
+    }
+
+    static const size_t expected_offsets[] = { 0, 8, 16, 24 };
+    static const size_t expected_sizes[] = { 8, 8, 8, 4 };
+    for (size_t index = 0;
+         index < sizeof(expected_offsets) / sizeof(expected_offsets[0]);
+         ++index) {
+        size_t offset = SIZE_MAX;
+        size_t size = SIZE_MAX;
+        if (!check(cuFuncGetParamInfo(function, index, &offset, &size),
+                   "cuFuncGetParamInfo"))
+            return 0;
+        if (offset != expected_offsets[index] || size != expected_sizes[index]) {
+            fprintf(stderr,
+                    "parameter %zu: expected offset=%zu size=%zu, got offset=%zu size=%zu\n",
+                    index, expected_offsets[index], expected_sizes[index], offset, size);
+            return 0;
+        }
+    }
+
+    size_t offset_only = SIZE_MAX;
+    if (!check(cuFuncGetParamInfo(function, 2, &offset_only, NULL),
+               "cuFuncGetParamInfo(offset only)"))
+        return 0;
+    if (offset_only != expected_offsets[2]) {
+        fprintf(stderr, "offset-only query expected %zu, got %zu\n",
+                expected_offsets[2], offset_only);
+        return 0;
+    }
+
+    size_t guarded_offset = 0x13579u;
+    size_t guarded_size = 0x2468u;
+    CUresult invalid_index = cuFuncGetParamInfo(function, SIZE_MAX,
+                                                &guarded_offset, &guarded_size);
+    if (invalid_index != CUDA_ERROR_INVALID_VALUE ||
+        guarded_offset != 0x13579u || guarded_size != 0x2468u) {
+        fprintf(stderr,
+                "out-of-range index changed output or returned unexpected status: result=%d offset=%zu size=%zu\n",
+                invalid_index, guarded_offset, guarded_size);
+        return 0;
+    }
+
+    CUresult null_function = cuFuncGetParamInfo(NULL, 0,
+                                                &guarded_offset, &guarded_size);
+    if (null_function != CUDA_ERROR_INVALID_VALUE ||
+        guarded_offset != 0x13579u || guarded_size != 0x2468u) {
+        fprintf(stderr,
+                "null function changed output or returned unexpected status: result=%d\n",
+                null_function);
+        return 0;
+    }
+    CUresult null_offset = cuFuncGetParamInfo(function, 0, NULL, &guarded_size);
+    if (null_offset != CUDA_ERROR_INVALID_VALUE || guarded_size != 0x2468u) {
+        fprintf(stderr,
+                "null offset changed size guard or returned unexpected status: result=%d size=%zu\n",
+                null_offset, guarded_size);
+        return 0;
+    }
+
+    CUfunction bogus_function = (CUfunction)(uintptr_t)UINTPTR_MAX;
+    CUresult invalid_function = cuFuncGetParamInfo(bogus_function, 0,
+                                                   &guarded_offset, &guarded_size);
+    if (invalid_function != CUDA_ERROR_INVALID_VALUE ||
+        guarded_offset != 0x13579u || guarded_size != 0x2468u) {
+        fprintf(stderr,
+                "bogus function changed output or returned unexpected status: result=%d\n",
+                invalid_function);
+        return 0;
+    }
+
+    puts("PASS Driver parameter offsets/sizes, optional size, SIZE_MAX and output guards");
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     CUdevice device = 0;
@@ -112,7 +208,8 @@ int main(int argc, char **argv)
                                     device), "cuDeviceGetAttribute") ||
         !check(cuModuleLoad(&module, cubin_path), "cuModuleLoad") ||
         !check(cuModuleGetFunction(&function, module, kernel_name),
-               "cuModuleGetFunction"))
+               "cuModuleGetFunction") ||
+        !check_parameter_info(function))
         goto done;
 
     const struct {
@@ -288,6 +385,18 @@ int main(int argc, char **argv)
     if (cuFuncGetAttribute(&stale_value, CU_FUNC_ATTRIBUTE_NUM_REGS,
                            function) != CUDA_ERROR_INVALID_HANDLE) {
         fprintf(stderr, "stale function handle was not rejected\n");
+        goto done;
+    }
+    size_t stale_offset = 0x13579u;
+    size_t stale_size = 0x2468u;
+    CUresult stale_param_result = cuFuncGetParamInfo(function, 0,
+                                                      &stale_offset,
+                                                      &stale_size);
+    if (stale_param_result != CUDA_ERROR_INVALID_VALUE ||
+        stale_offset != 0x13579u || stale_size != 0x2468u) {
+        fprintf(stderr,
+                "stale parameter query changed guards or returned %d\n",
+                stale_param_result);
         goto done;
     }
     puts("PASS stale function handle rejected");

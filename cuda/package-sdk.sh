@@ -329,11 +329,15 @@ required_build_files=(
     libcudnn_nvk.dylib
     libcufft_nvk.dylib
     libnvvm_nvk.dylib
+    libnvrtc_nvk.dylib
     ptxjit
     nvvm_compile
+    nvrtc_compile
     nvvm_abi
     nvvm_vector
     driver_link
+    driver_proc_address
+    nvrtc_compile_run
     vector_add
     function_resources
     matmul
@@ -360,6 +364,7 @@ required_build_files=(
     cudnn_graph
     cudnn_softmax
     cudnn_activation
+    cudnn_pooling
     clang_host_vector_add
     runtime_launch_config
     legacy_argument_sizes
@@ -419,7 +424,7 @@ for name in "${required_build_files[@]}"; do
     copy_built "$name"
 done
 
-for link in libcuda libcudart libcublas libcublasLt libcudnn libcufft libnvvm; do
+for link in libcuda libcudart libcublas libcublasLt libcudnn libcufft libnvvm libnvrtc; do
     ln -s "${link}_nvk.dylib" "$package_root/bin/$link.dylib"
     [[ $(readlink "$package_root/bin/$link.dylib") == "${link}_nvk.dylib" &&
         -e $package_root/bin/$link.dylib ]] || fail "invalid compatibility symlink: $link.dylib"
@@ -436,6 +441,7 @@ copy_source cuda/include/cudnn_graph.h include/cudnn_graph.h
 copy_source cuda/include/cudnn_backend.h include/cudnn_backend.h
 copy_source cuda/include/cufft.h include/cufft.h
 copy_source cuda/include/nvvm.h include/nvvm.h
+copy_source cuda/include/nvrtc.h include/nvrtc.h
 
 copy_source cuda/vector_add.c examples/vector_add.c
 copy_source cuda/matmul.c examples/matmul.c
@@ -490,6 +496,10 @@ copy_source cuda/tests/numba_jit.py tests/numba_jit.py
 copy_source cuda/tests/nvvm_compile.c tests/nvvm_compile.c
 copy_source cuda/tests/nvvm_vector.c tests/nvvm_vector.c
 copy_source cuda/tests/driver_link.c tests/driver_link.c
+copy_source cuda/driver_entrypoints.c cuda/driver_entrypoints.c
+copy_source cuda/tests/driver_proc_address.c tests/driver_proc_address.c
+copy_source cuda/tests/nvrtc_compile_run.c tests/nvrtc_compile_run.c
+copy_source cuda/tests/numba_nvrtc.py tests/numba_nvrtc.py
 copy_source cuda/tests/clang_host_stub.cu tests/clang_host_stub.cu
 copy_source cuda/tests/runtime_launch_config.c tests/runtime_launch_config.c
 copy_source cuda/tests/legacy_argument_sizes.cu tests/legacy_argument_sizes.cu
@@ -526,6 +536,16 @@ done
 copy_source cuda/kernels/README.md cuda/kernels/README.md
 copy_source cuda/kernels/ptxjit.c cuda/kernels/ptxjit.c
 copy_source cuda/cubin_elf.h cuda/cubin_elf.h
+copy_source cuda/nvrtc_api.c cuda/nvrtc_api.c
+copy_source cuda/nvrtc_transport.c cuda/nvrtc_transport.c
+copy_source cuda/nvrtc_compile_internal.h cuda/nvrtc_compile_internal.h
+copy_source cuda/nvrtc_wire.h cuda/nvrtc_wire.h
+copy_source cuda/kernels/nvrtc_compile.c cuda/kernels/nvrtc_compile.c
+copy_source cuda/kernels/nvrtc_vendor.c cuda/kernels/nvrtc_vendor.c
+copy_source cuda/kernels/nvrtc_vendor.h cuda/kernels/nvrtc_vendor.h
+copy_source cuda/kernels/nvvm_locale.c cuda/kernels/nvvm_locale.c
+copy_source cuda/kernels/nvvm_locale.h cuda/kernels/nvvm_locale.h
+copy_source cuda/kernels/cache-nvrtc.py bin/cache-nvrtc 755
 copy_source cuda/numba-cuda-python bin/numba-cuda-python 755
 [[ -x $package_root/bin/numba-cuda-python ]] || fail 'Numba runner is not executable'
 copy_source cuda/kernels/rebuild-fixture-nvjitlink.sh cuda/kernels/rebuild-fixture-nvjitlink.sh 755
@@ -568,6 +588,14 @@ done
 for pointwise_script in build_pointwise_ptx.sh build_pointwise_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$pointwise_script" "cuda/kernels/cudnn/$pointwise_script" 755
 done
+copy_source cuda/cudnn_pooling.c cuda/cudnn_pooling.c
+copy_source cuda/cudnn_pooling_internal.h cuda/cudnn_pooling_internal.h
+for pooling_file in pooling_f32_abi.h pooling_f32.cu pooling_f32.ptx pooling_f32.sm_86.cubin; do
+    copy_source "cuda/kernels/cudnn/$pooling_file" "cuda/kernels/cudnn/$pooling_file"
+done
+copy_source cuda/kernels/cudnn/rebuild-pooling-f32.sh \
+    cuda/kernels/cudnn/rebuild-pooling-f32.sh 755
+copy_source cuda/tests/cudnn_pooling.c tests/cudnn_pooling.c
 for fft_file in fft32_abi.h fft_kernels.cu fft_kernels.ptx fft_kernels.sm_86.cubin README.md; do
     copy_source "cuda/kernels/cufft/$fft_file" "cuda/kernels/cufft/$fft_file"
 done
@@ -915,6 +943,17 @@ verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.ptx" \
     50c375364e2ff659a3ab3fe641e1bd21361bd983cd2fef75706b5ce3ad7df309
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.sm_86.cubin" \
     54fb113d356e1bb1168854d4855ec8c911447f73256f874001d31c5014d627fa
+verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.ptx" \
+    nvk_cudnn_pooling_f32
+verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.ptx" \
+    dcd9d9d4b7d37b82125fc73db0ee02f1a5622ce5703b6e911ad90e7057833c24
+verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.sm_86.cubin" \
+    5672d5f95ff50ee0a1f9b90c461ef86b69fbf1713dfe0fb11b20fc71e4f90398
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_pooling_f32 --parameter-size 168 \
+    --ptx "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.ptx" \
+    --cubin "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.sm_86.cubin" ||
+    fail 'cuDNN pooling PTX/cubin ABI verification failed'
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
     nvk_cudnn_activation_f32 7
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
@@ -973,12 +1012,15 @@ NVK CUDA Compatibility SDK for Intel macOS
 
 This experimental SDK provides limited CUDA Driver and Runtime APIs, cuBLAS,
 descriptor-based cuBLASLt matrix multiplication, cuFFT single-precision 1D
-transforms, and cuDNN-compatible FP32 convolution, softmax and operation graphs.
+transforms, a limited NVRTC-compatible compiler API, and cuDNN-compatible FP32
+convolution, pooling, softmax and operation graphs.
 It is for native x86_64 macOS host programs that load compatible NVIDIA sm_86 cubins. Its GPU
 backend is a native NVIDIA NVK Vulkan ICD. An SDK-local renderer may be a
 self-built NVK build or the separately identified official NullMoth v3.1
-binary. It is not an NVIDIA CUDA Toolkit and does not
-include NVCC, NVRTC, NVIDIA CUDA driver libraries, or a model.
+binary. It is not an NVIDIA CUDA Toolkit and does not include NVCC, NVIDIA
+CUDA driver libraries, or a model. The NVRTC adapter loads matching NVIDIA
+12.9.86 Linux x86_64 NVRTC libraries from a user cache; it does not bundle
+those vendor binaries.
 
 Requirements
 
@@ -1014,6 +1056,10 @@ From this extracted directory, run:
   ./bin/device_va_guard
   ./bin/device_max_allocation_size
   ./bin/runtime_capabilities
+  ./bin/driver_proc_address ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/cache-nvrtc
+  ./bin/cache-nvrtc --verify
+  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/nvrtc_compile_run
   ./bin/occupancy
   ./bin/default_stream_handles
   ./bin/blas_handle
@@ -1022,6 +1068,8 @@ From this extracted directory, run:
   NVK_CUDNN_SOFTMAX_CUBIN=./cuda/kernels/cudnn/softmax_f32.sm_86.cubin ./bin/cudnn_softmax
   NVK_CUDNN_ACTIVATION_CUBIN=./cuda/kernels/cudnn/activation_f32.sm_86.cubin \
     ./bin/cudnn_activation
+  NVK_CUDNN_POOLING_CUBIN=./cuda/kernels/cudnn/pooling_f32.sm_86.cubin \
+    ./bin/cudnn_pooling
   NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin \
     NVK_CUDNN_BACKWARD_CUBIN=./cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin \
     ./bin/cudnn_backward
@@ -1112,9 +1160,19 @@ remain device-resident and are consumed in the selected stream. See
 The cuDNN subset
 provides FP32 NCHW/OIHW forward convolution and backward-data / backward-filter
 operations using ALGO_1, plus FP32 softmax forward/backward for INSTANCE and
-CHANNEL modes. The Backend API executes FP32 convolution, matrix
+CHANNEL modes and FP32 pooling forward/backward. The Backend API executes FP32 convolution, matrix
 multiplication and pointwise operation graphs. See tests/cudnn_graph.c for
 examples of batch broadcasting, pitched matrices and virtual intermediates.
+The checked-in pooling kernel rebuild script compiles and verifies its sm_86
+PTX/cubin ABI and fixture hashes. From the SDK root, supply LLVM and NVIDIA's
+Linux nvJitLink library; `ptxjit` is the SDK's bundled private link helper:
+
+  CLANG=/path/to/llvm/bin/clang LLC=/path/to/llvm/bin/llc \
+  PTXJIT="$PWD/bin/ptxjit" NVJITLINK=/path/to/libnvJitLink.so.12 \
+    ./cuda/kernels/cudnn/rebuild-pooling-f32.sh
+
+The script checks the kernel entry, its 168-byte parameter block, ELF64 CUDA
+ABI and sm_86 target, no external device calls, and the pinned PTX/cubin hashes.
 The Runtime `cudaLaunchKernelExC` path accepts no launch attributes or
 `cudaLaunchAttributeIgnore`; other known attributes return not-supported, and
 unknown IDs/configuration errors are rejected. Function attributes are read
@@ -1203,12 +1261,47 @@ explicit libdevice tests:
   NVK_CUDA_PYTHON="$PWD/.venv/bin/python" \
     ./bin/numba-cuda-python tests/numba_jit.py --libdevice --nextafter
 
-The test compiles and launches Numba kernels, checks a mixed float32/int32/
+That test compiles and launches Numba kernels, checks a mixed float32/int32/
 float64 CPU reference and guards, then exercises an explicit libdevice sin
 call. Run the NVVM ABI smoke test with the same official libdevice file:
 
   NVK_CUDA_LLVM_BIN=/path/to/llvm/bin \
     ./bin/nvvm_abi --libdevice /path/to/cuda/nvvm/libdevice/libdevice.10.bc
+
+Optional NVRTC compile and launch
+
+The SDK provides a limited NVRTC-compatible ABI adapter. It loads the matching
+official NVIDIA CUDA 12.9.86 Linux x86_64 NVRTC and builtins libraries from a
+private user cache; those vendor binaries are not part of the SDK archive.
+Populate or verify that cache with:
+
+  ./bin/cache-nvrtc
+  ./bin/cache-nvrtc --verify
+
+The default cache is ~/Library/Caches/GeekAudio/NVK-CUDA/nvrtc-12.9.86.
+The helper verifies the official wheel SHA-256 and each extracted library,
+header and license. To use an already downloaded wheel or another cache path:
+
+  ./bin/cache-nvrtc \
+    --wheel /path/to/nvidia_cuda_nvrtc_cu12-12.9.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl
+  ./bin/cache-nvrtc --cache-dir /path/to/nvrtc-12.9.86 --verify
+
+For a custom compiler cache, set NVK_CUDA_LIBNVRTC and NVK_CUDA_NVRTC_BUILTINS
+to the absolute paths of the matching libnvrtc.so.12 and libnvrtc-builtins.so.12.9.
+The sm_86 CUBIN path loads the compiled image directly. Loading virtual PTX
+requires the external nvJitLink library selected by NVK_CUDA_NVJITLINK.
+
+The native smoke test exercises the NVRTC C ABI. The Numba test uses upstream
+Numba 0.59.1 to compile CUDA C++ to PTX, load it through the Driver API, launch
+on a stream, and check the result and guards. Run it through the existing
+Numba wrapper, which creates a temporary CUDA_HOME alias for the SDK NVRTC
+library:
+
+  NVK_CUDA_LLVM_BIN="/path/to/llvm-21.1.8/bin" \
+  NVK_CUDA_LIBDEVICE="/path/to/libdevice.10.bc" \
+  NVK_CUDA_NVJITLINK="/path/to/libnvJitLink.so.12" \
+  NVK_CUDA_PYTHON="$PWD/.venv/bin/python" \
+    ./bin/numba-cuda-python tests/numba_nvrtc.py
 
 To run the vector kernel through NVIDIA's original Linux x86_64 libNVVM,
 provide the CUDA 12.9.86 library separately. The isolated worker loads it
@@ -1430,10 +1523,17 @@ for relative_file in \
     bin/verify_host_entries.py \
     bin/libnvvm_nvk.dylib \
     bin/libnvvm.dylib \
+    bin/libnvrtc_nvk.dylib \
+    bin/libnvrtc.dylib \
     bin/nvvm_compile \
+    bin/nvrtc_compile \
+    bin/nvrtc_compile_run \
+    bin/cache-nvrtc \
     bin/nvvm_abi \
     bin/nvvm_vector \
     bin/driver_link \
+    bin/driver_proc_address \
+    bin/cudnn_pooling \
     bin/libcublasLt_nvk.dylib \
     bin/libcublasLt.dylib \
     bin/cublaslt_matmul \
@@ -1478,18 +1578,40 @@ for relative_file in \
     include/cudnn_graph.h \
     include/cudnn_backend.h \
     include/nvvm.h \
+    include/nvrtc.h \
     bin/numba-cuda-python \
     tests/numba_jit.py \
+    tests/numba_nvrtc.py \
     tests/nvvm_compile.c \
     tests/nvvm_vector.c \
     tests/driver_link.c \
+    cuda/driver_entrypoints.c \
+    tests/driver_proc_address.c \
+    cuda/nvrtc_api.c \
+    cuda/nvrtc_transport.c \
+    cuda/nvrtc_compile_internal.h \
+    cuda/nvrtc_wire.h \
+    cuda/kernels/nvrtc_compile.c \
+    cuda/kernels/nvrtc_vendor.c \
+    cuda/kernels/nvrtc_vendor.h \
+    cuda/kernels/nvvm_locale.c \
+    cuda/kernels/nvvm_locale.h \
+    tests/nvrtc_compile_run.c \
     tests/cudnn_graph.c \
     tests/cudnn_softmax.c \
     tests/cudnn_activation.c \
+    cuda/cudnn_pooling.c \
+    cuda/cudnn_pooling_internal.h \
+    tests/cudnn_pooling.c \
     cuda/cudnn_api.c \
     tests/cudnn_frontend.cpp \
     tests/numba_cuda.py \
     cuda/kernels/cudnn/pointwise_f32.sm_86.cubin \
+    cuda/kernels/cudnn/pooling_f32_abi.h \
+    cuda/kernels/cudnn/pooling_f32.cu \
+    cuda/kernels/cudnn/pooling_f32.ptx \
+    cuda/kernels/cudnn/pooling_f32.sm_86.cubin \
+    cuda/kernels/cudnn/rebuild-pooling-f32.sh \
     bin/clang_host_vector_add \
     bin/runtime_launch_config \
     bin/legacy_argument_sizes \

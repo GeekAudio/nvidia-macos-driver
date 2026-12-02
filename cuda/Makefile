@@ -3,6 +3,8 @@ CXX = clang++
 CFLAGS ?= -O2 -g
 VULKAN_HEADERS ?= $(HOME)/Vulkan-Headers/include
 OUT ?= build
+NUMBA_CUDA_INCLUDE_PATH ?= $(abspath include)
+NVK_CUDA_NVJITLINK ?= $(HOME)/Library/Caches/GeekAudio/NVK-CUDA/nvJitLink-12.9.86/libnvJitLink.so.12
 LIB = $(OUT)/libcuda_nvk.dylib
 RUNTIME = $(OUT)/libcudart_nvk.dylib
 BLAS = $(OUT)/libcublas_nvk.dylib
@@ -11,6 +13,9 @@ DNN = $(OUT)/libcudnn_nvk.dylib
 FFT = $(OUT)/libcufft_nvk.dylib
 NVVM = $(OUT)/libnvvm_nvk.dylib
 NVVM_HEADERS = nvvm_compile_internal.h nvvm_wire.h include/nvvm.h
+NVRTC = $(OUT)/libnvrtc_nvk.dylib
+NVRTC_HEADERS = nvrtc_compile_internal.h nvrtc_wire.h include/nvrtc.h
+NVRTC_WORKER = $(OUT)/nvrtc_compile
 VECTOR = $(OUT)/vector_add
 GEMM = $(OUT)/matmul
 CLANG_HOST_STUB = $(OUT)/clang_host_stub.o
@@ -26,21 +31,22 @@ DNN_BACKWARD_KERNEL = kernels/cudnn/conv2d_backward_f32.sm_86.cubin
 DNN_POINTWISE_KERNEL = kernels/cudnn/pointwise_f32.sm_86.cubin
 DNN_SOFTMAX_KERNEL = kernels/cudnn/softmax_f32.sm_86.cubin
 DNN_ACTIVATION_KERNEL = kernels/cudnn/activation_f32.sm_86.cubin
-DNN_SOURCES = cudnn_api.c cudnn_error.c cudnn_backend.c cudnn_graph_plan.c cudnn_graph_execute.c cudnn_pointwise.c
-DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h kernels/cudnn/activation_f32_abi.h
+DNN_POOLING_KERNEL = kernels/cudnn/pooling_f32.sm_86.cubin
+DNN_SOURCES = cudnn_api.c cudnn_error.c cudnn_backend.c cudnn_graph_plan.c cudnn_graph_execute.c cudnn_pointwise.c cudnn_pooling.c
+DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
 WARNINGS = -Wall -Wextra -Werror
 LOCAL_LINK = -L"$(OUT)" -Wl,-rpath,@loader_path
-DRIVER_SOURCES = backend.c va_guard.c cuda_subset.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c
+DRIVER_SOURCES = backend.c va_guard.c cuda_subset.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c driver_entrypoints.c
 RUNTIME_SOURCES = runtime_api.c runtime_entrypoints.c runtime_launch.c runtime_pci.c runtime_pitched_alloc.c runtime_copy2d.c runtime_capabilities.c runtime_host_register.c runtime_occupancy.c fatbin_image.c
 ELF_HOST = ../dlss/elfhost.c ../dlss/lnxlibc.c
 ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
-ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libnvvm.dylib
+ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libnvvm.dylib $(OUT)/libnvrtc.dylib
 
-.PHONY: all test test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
+.PHONY: all test test-driver-proc-address test-cudnn-pooling test-nvrtc-compile-run test-numba-nvrtc test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
 all: $(OUT)/device_max_allocation_size
-all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublas_gemm_batched_ex $(OUT)/cublas_strsm_batched $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_activation $(OUT)/cudnn_graph $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/legacy_argument_sizes $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin $(OUT)/host_register
+all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublas_gemm_batched_ex $(OUT)/cublas_strsm_batched $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_activation $(OUT)/cudnn_graph $(OUT)/cudnn_pooling $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/legacy_argument_sizes $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin $(OUT)/host_register $(OUT)/driver_proc_address $(OUT)/nvrtc_compile_run $(NVRTC_WORKER)
 
 $(OUT):
 	mkdir -p "$@"
@@ -96,6 +102,29 @@ $(NVVM): Makefile nvvm_api.c nvvm_transport.c $(NVVM_HEADERS) | $(OUT)
 $(OUT)/libnvvm.dylib: $(NVVM)
 	ln -sfn libnvvm_nvk.dylib "$@"
 
+$(NVRTC): Makefile nvrtc_api.c nvrtc_transport.c $(NVRTC_HEADERS) $(NVRTC_WORKER) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
+	    -Wl,-install_name,@rpath/libnvrtc_nvk.dylib '-Wl,-exported_symbol,_nvrtc*' \
+	    nvrtc_api.c nvrtc_transport.c $(LDFLAGS) -o "$@"
+
+$(OUT)/libnvrtc.dylib: $(NVRTC)
+	ln -sfn libnvrtc_nvk.dylib "$@"
+
+$(NVRTC_WORKER): Makefile kernels/nvrtc_compile.c kernels/nvrtc_vendor.c kernels/nvrtc_vendor.h kernels/nvvm_locale.c kernels/nvvm_locale.h $(NVRTC_HEADERS) $(ELF_HOST) $(ELF_HEADERS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I. -Iinclude -Ikernels -I../dlss -D_DARWIN_C_SOURCE -std=gnu11 $(WARNINGS) \
+	    kernels/nvrtc_compile.c kernels/nvrtc_vendor.c kernels/nvvm_locale.c $(ELF_HOST) -liconv -pthread $(LDFLAGS) -o "$@"
+
+$(OUT)/nvrtc_compile_run: tests/nvrtc_compile_run.c include/nvrtc.h include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(NVRTC) $(RUNTIME) $(LIB) $(OUT)/libnvrtc.dylib $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib $(NVRTC_WORKER)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -pthread "$<" \
+	    $(LOCAL_LINK) -lnvrtc -lcudart -lcuda $(LDFLAGS) -o "$@"
+
+test-nvrtc-compile-run: $(OUT)/nvrtc_compile_run $(NVRTC_WORKER) $(OUT)/ptxjit
+	@test -f "$(NVK_CUDA_NVJITLINK)" || { echo 'set NVK_CUDA_NVJITLINK to a compatible nvJitLink library' >&2; exit 1; }
+	NVK_CUDA_NVJITLINK="$(NVK_CUDA_NVJITLINK)" NVK_CUDA_SDK_BIN="$(abspath $(OUT))" "$(OUT)/nvrtc_compile_run"
+
+test-numba-nvrtc: $(LIB) $(RUNTIME) $(NVVM) $(NVRTC) $(NVRTC_WORKER) $(OUT)/nvvm_compile $(OUT)/ptxjit tests/numba_nvrtc.py numba-cuda-python
+	NVK_CUDA_SDK_BIN="$(abspath $(OUT))" NUMBA_CUDA_INCLUDE_PATH="$(NUMBA_CUDA_INCLUDE_PATH)" NVK_CUDA_NVJITLINK="$(NVK_CUDA_NVJITLINK)" ./numba-cuda-python tests/numba_nvrtc.py
+
 $(OUT)/nvvm_compile: Makefile kernels/nvvm_compile.c kernels/nvvm_llvm.c kernels/nvvm_vendor.c kernels/nvvm_locale.c kernels/nvvm_locale.h kernels/nvvm_engine.h $(NVVM_HEADERS) $(ELF_HOST) $(ELF_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I../dlss -D_DARWIN_C_SOURCE -std=gnu11 $(WARNINGS) \
 	    kernels/nvvm_compile.c kernels/nvvm_llvm.c kernels/nvvm_vendor.c kernels/nvvm_locale.c $(ELF_HOST) -liconv $(LDFLAGS) -o "$@"
@@ -111,6 +140,13 @@ $(OUT)/nvvm_vector: tests/nvvm_vector.c include/nvvm.h cuda_subset.h $(OUT)/libn
 $(OUT)/driver_link: tests/driver_link.c cuda_subset.h $(OUT)/libcuda.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcuda $(LDFLAGS) -o "$@"
+
+$(OUT)/driver_proc_address: tests/driver_proc_address.c cuda_subset.h include/cuda.h include/cuda_runtime_api.h $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcuda_nvk -lcudart_nvk $(LDFLAGS) -o "$@"
+
+test-driver-proc-address: $(OUT)/driver_proc_address
+	"$(OUT)/driver_proc_address" "$(KERNEL)"
 
 test-link: $(OUT)/driver_link $(OUT)/ptxjit
 	"$(OUT)/driver_link"
@@ -223,6 +259,18 @@ $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_act
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcudnn $(LDFLAGS) -o "$@"
 
+$(DNN_POOLING_KERNEL): kernels/cudnn/rebuild-pooling-f32.sh kernels/cudnn/pooling_f32.cu kernels/cudnn/pooling_f32_abi.h
+	$(MAKE) $(OUT)/ptxjit
+	PTXJIT="$(abspath $(OUT)/ptxjit)" ./kernels/cudnn/rebuild-pooling-f32.sh
+	@test -s "$@" || { echo 'pooling fixture rebuild did not create the expected cubin' >&2; exit 1; }
+
+$(OUT)/cudnn_pooling: tests/cudnn_pooling.c $(DNN_HEADERS) include/cuda_runtime_api.h $(OUT)/libcudnn.dylib $(OUT)/libcudart.dylib $(DNN_KERNEL) $(DNN_POOLING_KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcudart -lcudnn $(LDFLAGS) -o "$@"
+
+test-cudnn-pooling: $(OUT)/cudnn_pooling
+	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_POOLING_CUBIN="$(abspath $(DNN_POOLING_KERNEL))" "$(OUT)/cudnn_pooling"
+
 $(OUT)/cudnn_activation: $(DNN_ACTIVATION_KERNEL)
 
 $(OUT)/runtime_vector_add: runtime_vector_add.cpp $(OUT)/libcudart.dylib
@@ -280,6 +328,7 @@ probe: $(VECTOR)
 	"$(VECTOR)" --probe
 
 test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
+	"$(OUT)/driver_proc_address" "$(KERNEL)"
 	"$(OUT)/device_va_guard"
 	"$(OUT)/device_max_allocation_size"
 	python3 -B tests/verify_host_entries_test.py
@@ -309,6 +358,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" "$(OUT)/cudnn_forward"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_SOFTMAX_CUBIN="$(abspath $(DNN_SOFTMAX_KERNEL))" "$(OUT)/cudnn_softmax"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_ACTIVATION_CUBIN="$(abspath $(DNN_ACTIVATION_KERNEL))" "$(OUT)/cudnn_activation"
+	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_POOLING_CUBIN="$(abspath $(DNN_POOLING_KERNEL))" "$(OUT)/cudnn_pooling"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" "$(OUT)/cudnn_backward"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" "$(OUT)/cudnn_graph"
 	"$(CLANG_HOST_TEST)"

@@ -1,0 +1,178 @@
+#include <cuda.h>
+#include <cuda_runtime_api.h>
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void check(int condition, const char *operation)
+{
+    if (!condition) {
+        fprintf(stderr, "driver_proc_address failed: %s\n", operation);
+        exit(EXIT_FAILURE);
+    }
+}
+
+static void *resolve(const char *name, int version, unsigned flags)
+{
+    void *driver = NULL;
+    CUdriverProcAddressQueryResult status = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
+    check(cuGetProcAddress_v2(name, &driver, version, flags, &status) == CUDA_SUCCESS &&
+          status == CU_GET_PROC_ADDRESS_SUCCESS && driver, name);
+
+    void *runtime = NULL;
+    enum cudaDriverEntryPointQueryResult runtime_status = cudaDriverEntryPointSymbolNotFound;
+    check(cudaGetDriverEntryPointByVersion(name, &runtime, (unsigned)version, flags,
+                                            &runtime_status) == cudaSuccess &&
+          runtime_status == cudaDriverEntryPointSuccess && runtime == driver, name);
+    return driver;
+}
+
+static void check_missing(const char *name, int version, CUdriverProcAddressQueryResult expected)
+{
+    void *address = (void *)(uintptr_t)1;
+    CUdriverProcAddressQueryResult status = CU_GET_PROC_ADDRESS_SUCCESS;
+    check(cuGetProcAddress_v2(name, &address, version, 0, &status) == CUDA_SUCCESS &&
+          !address && status == expected, name);
+}
+
+/* The official CUDA header defines source aliases for some versioned ABIs.
+ * Take the type from the explicit declaration and request its public base name. */
+#define BIND(local, declaration, base, version, flags) \
+    __typeof__(&declaration) local = (__typeof__(&declaration))resolve(base, version, flags)
+#define OK(expr) check((expr) == CUDA_SUCCESS, #expr)
+
+int main(int argc, char **argv)
+{
+    check(argc == 2, "supply the sm_86 vector_add cubin");
+    const unsigned ptsz = CU_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM;
+    check_missing("cuNoSuchEntry", 12090, CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND);
+    check_missing("cuMemAlloc", 3010, CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);
+    check_missing("cuStreamGetCtx_v2", 12040, CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);
+    check_missing("cuFuncGetParamInfo", 12030, CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);
+    check_missing("cuInit", 13000, CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);
+    void *address = (void *)(uintptr_t)1;
+    check(cuGetProcAddress_v2("cuInit", &address, 12090, 3, NULL) == CUDA_ERROR_INVALID_VALUE &&
+          !address, "invalid flags");
+    typedef CUresult (*LegacyLookup)(const char *, void **, int, uint64_t);
+    LegacyLookup legacy = (LegacyLookup)resolve("cuGetProcAddress", 11030, 0);
+    check(legacy("cuNoSuchEntry", &address, 11030, 0) == CUDA_ERROR_NOT_FOUND &&
+          !address, "four-argument resolver missing symbol");
+    OK(legacy("cuInit", &address, 11030, 0));
+    check(address == (void *)cuInit, "four-argument resolver success");
+    typedef CUresult (*ModernLookup)(const char *, void **, int, uint64_t,
+                                     CUdriverProcAddressQueryResult *);
+    ModernLookup modern = (ModernLookup)resolve("cuGetProcAddress", 12000, 0);
+    CUdriverProcAddressQueryResult status;
+    OK(modern("cuInit", &address, 12000, 0, &status));
+    check(status == CU_GET_PROC_ADDRESS_SUCCESS && address == (void *)cuInit,
+          "five-argument resolver selection");
+
+    BIND(init, cuInit, "cuInit", 12090, 0);
+    BIND(get_device, cuDeviceGet, "cuDeviceGet", 12090, 0);
+    BIND(create2, cuCtxCreate_v2, "cuCtxCreate", 11030, 0);
+    BIND(create3, cuCtxCreate_v3, "cuCtxCreate", 11040, 0);
+    BIND(create4, cuCtxCreate_v4, "cuCtxCreate", 12090, 0);
+    BIND(destroy, cuCtxDestroy_v2, "cuCtxDestroy", 12090, 0);
+    CUdevice device;
+    CUcontext context = NULL;
+    OK(init(0));
+    OK(get_device(&device, 0));
+    OK(create2(&context, 0, device));
+    OK(destroy(context));
+    check(create3(&context, NULL, 1, 0, device) == CUDA_ERROR_INVALID_VALUE, "missing affinity");
+    CUexecAffinityParam affinity = { .type = CU_EXEC_AFFINITY_TYPE_SM_COUNT,
+                                     .param.smCount.val = 4 };
+    CUctxCigParam cig = { .sharedDataType = CIG_DATA_TYPE_NV_BLOB };
+    CUctxCreateParams params = { .execAffinityParams = &affinity, .numExecAffinityParams = 1 };
+    check(create3(&context, &affinity, 1, 0, device) == CUDA_ERROR_NOT_SUPPORTED,
+          "unavailable SM affinity");
+    check(create4(&context, &params, 0, device) == CUDA_ERROR_NOT_SUPPORTED,
+          "unavailable SM affinity via modern context ABI");
+    params = (CUctxCreateParams){ .cigParams = &cig };
+    check(create4(&context, &params, 0, device) == CUDA_ERROR_NOT_SUPPORTED,
+          "unavailable graphics context mode");
+    OK(create3(&context, NULL, 0, 0, device));
+    OK(destroy(context));
+    OK(create4(&context, NULL, 0, device));
+
+    BIND(get_stream_context, cuStreamGetCtx, "cuStreamGetCtx", 12040, 0);
+    BIND(get_contexts, cuStreamGetCtx_v2, "cuStreamGetCtx", 12050, ptsz);
+    CUcontext current = NULL;
+    CUgreenCtx green = (CUgreenCtx)(uintptr_t)1;
+    OK(get_stream_context(NULL, &current));
+    check(current == context, "CUDA 12.4 stream context");
+    OK(get_contexts(NULL, &current, &green));
+    check(current == context && !green, "CUDA 12.5 stream and green context");
+
+    BIND(allocate, cuMemAlloc_v2, "cuMemAlloc", 12090, 0);
+    BIND(release, cuMemFree_v2, "cuMemFree", 12090, 0);
+    BIND(upload, cuMemcpyHtoD, "cuMemcpyHtoD", 12090, 0);
+    BIND(download, cuMemcpyDtoH, "cuMemcpyDtoH", 12090, 0);
+    BIND(load, cuModuleLoad, "cuModuleLoad", 12090, 0);
+    BIND(get_kernel, cuModuleGetFunction, "cuModuleGetFunction", 12090, 0);
+    BIND(launch, cuLaunchKernel, "cuLaunchKernel", 12090, ptsz);
+    BIND(record, cuEventRecord, "cuEventRecord", 12090, ptsz);
+    BIND(sync, cuEventSynchronize, "cuEventSynchronize", 12090, 0);
+    BIND(create_event, cuEventCreate, "cuEventCreate", 12090, 0);
+    BIND(destroy_event, cuEventDestroy_v2, "cuEventDestroy", 12090, 0);
+    BIND(unload, cuModuleUnload, "cuModuleUnload", 12090, 0);
+    check((void *)launch != resolve("cuLaunchKernel", 12090, CU_GET_PROC_ADDRESS_LEGACY_STREAM),
+          "per-thread and legacy kernel launch entry points");
+    check(resolve("cuLaunchKernel", 4000, ptsz) == resolve("cuLaunchKernel", 4000, CU_GET_PROC_ADDRESS_LEGACY_STREAM),
+          "pre-PTDS launch fallback");
+
+#ifdef CUDA_API_PER_THREAD_DEFAULT_STREAM
+    check(resolve("cuLaunchKernel", 12090, 0) == (void *)cuLaunchKernel,
+          "per-thread header redirects default dynamic and direct launch");
+    check(resolve("cuMemcpyHtoD", 12090, 0) == (void *)cuMemcpyHtoD,
+          "per-thread header redirects synchronous transfer");
+#else
+    check(resolve("cuLaunchKernel", 12090, 0) == (void *)cuLaunchKernel,
+          "legacy header selects direct launch");
+#endif
+    enum { N = 65 };
+    unsigned left[N], right[N], actual[N + 2];
+    unsigned count = N;
+    for (unsigned i = 0; i < count; ++i) {
+        left[i] = 17 * i;
+        right[i] = 4 + i * i;
+    }
+    memset(actual, 0xa5, sizeof(actual));
+    CUdeviceptr a, b, output;
+    CUmodule module;
+    CUfunction kernel;
+    CUevent event;
+    OK(allocate(&a, sizeof(left)));
+    OK(allocate(&b, sizeof(right)));
+    OK(allocate(&output, sizeof(actual)));
+    OK(upload(a, left, sizeof(left)));
+    OK(upload(b, right, sizeof(right)));
+    OK(upload(output, actual, sizeof(actual)));
+    OK(load(&module, argv[1]));
+    OK(get_kernel(&kernel, module, "vector_add"));
+    BIND(param_info, cuFuncGetParamInfo, "cuFuncGetParamInfo", 12040, 0);
+    size_t param_offset = 0, param_size = 0;
+    OK(param_info(kernel, 3, &param_offset, &param_size));
+    check(param_offset == 24 && param_size == sizeof(unsigned), "resolved kernel parameter ABI");
+    OK(create_event(&event, CU_EVENT_DISABLE_TIMING));
+    CUdeviceptr payload = output + sizeof(actual[0]);
+    void *arguments[] = { &a, &b, &payload, &count };
+    OK(launch(kernel, 2, 1, 1, 64, 1, 1, 0, NULL, arguments, NULL));
+    OK(record(event, NULL));
+    OK(sync(event));
+    OK(download(actual, output, sizeof(actual)));
+    for (unsigned i = 0; i < count; ++i)
+        check(actual[i + 1] == left[i] + right[i], "resolved launch result");
+    check(actual[0] == 0xa5a5a5a5u && actual[N + 1] == 0xa5a5a5a5u, "output guards");
+    OK(destroy_event(event));
+    OK(unload(module));
+    OK(release(output));
+    OK(release(b));
+    OK(release(a));
+    OK(destroy(context));
+    puts("PASS versioned CUDA Driver/Runtime lookup, 3 context ABIs, 2 stream context ABIs, "
+         "PTDS kernel and event, 65 values and 2 guards");
+    return EXIT_SUCCESS;
+}

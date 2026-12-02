@@ -1,0 +1,127 @@
+#ifndef NVK_NVRTC_WIRE_H
+#define NVK_NVRTC_WIRE_H
+
+#include <stdint.h>
+#include <stdio.h>
+
+/* Private nvrtc_compile request/response protocol. Integers are little-endian;
+ * no native structs, pointers, or enum storage is written to the files.
+ *
+ * Request: magic[8], u32 version, u32 operation, u64 total_size. A version
+ * query has no payload. A compile or add-expression request then has u32 header_count,
+ * u32 option_count, u32 expression_count, u32 program_name_is_null,
+ * u64 source_size, u32 program_name_size, u32 reserved, source bytes,
+ * program-name bytes, ordered headers, options, and name expressions.
+ * Each header is u32 name_size, u64 source_size, name bytes, source bytes.
+ * Each option/expression is u32 size followed by its bytes. Sizes exclude NUL.
+ * A null program name is distinguished from an empty name.
+ *
+ * Response: magic[8], u32 version, u32 operation, i32 nvrtcResult,
+ * u64 total_size. A version query appends i32 major/minor. An add-expression
+ * response has no payload. A compile response appends six i32 per-artifact
+ * size/get nvrtcResults (PTX, CUBIN, log), u32 lowered_name_count, u32
+ * reserved, and six u64 values (PTX size/data-size, CUBIN size/data-size, log
+ * size/data-size), then output bytes. PTX and log sizes include NUL; cubin size
+ * is binary length. Each lowered-name record is i32 AddNameExpression result,
+ * i32 GetLoweredName result, u32 size, and name bytes (including NUL on
+ * success). The signed status -1 means the vendor call was not reached. The
+ * record count equals the requested expression count, preserving order.
+ */
+#define NVK_NVRTC_WIRE_VERSION 1u
+#define NVK_NVRTC_WIRE_REQUEST_MAGIC "NVRTCRQ1"
+#define NVK_NVRTC_WIRE_RESPONSE_MAGIC "NVRTCRS1"
+#define NVK_NVRTC_WIRE_MAGIC_SIZE 8u
+#define NVK_NVRTC_WIRE_REQUEST_HEADER_SIZE 24u
+#define NVK_NVRTC_WIRE_RESPONSE_HEADER_SIZE 28u
+#define NVK_NVRTC_WIRE_COMPILE_REQUEST_FIXED_SIZE 32u
+#define NVK_NVRTC_WIRE_COMPILE_RESPONSE_FIXED_SIZE 80u
+
+enum nvk_nvrtc_wire_operation {
+    NVK_NVRTC_WIRE_QUERY_VERSION = 0,
+    NVK_NVRTC_WIRE_COMPILE = 1,
+    NVK_NVRTC_WIRE_ADD_NAME_EXPRESSION = 2
+};
+
+static inline int nvk_nvrtc_wire_read_bytes(FILE *file,
+                                            void *bytes,
+                                            size_t size)
+{
+    return file && (!size || (bytes && fread(bytes, 1, size, file) == size));
+}
+
+static inline int nvk_nvrtc_wire_write_bytes(FILE *file,
+                                             const void *bytes,
+                                             size_t size)
+{
+    return file && (!size || (bytes && fwrite(bytes, 1, size, file) == size));
+}
+
+static inline int nvk_nvrtc_wire_read_u32(FILE *file, uint32_t *value)
+{
+    uint8_t bytes[4];
+    if (!file || !value || fread(bytes, 1, sizeof(bytes), file) != sizeof(bytes))
+        return 0;
+    *value = (uint32_t)bytes[0] |
+             ((uint32_t)bytes[1] << 8) |
+             ((uint32_t)bytes[2] << 16) |
+             ((uint32_t)bytes[3] << 24);
+    return 1;
+}
+
+static inline int nvk_nvrtc_wire_read_u64(FILE *file, uint64_t *value)
+{
+    uint8_t bytes[8];
+    if (!file || !value || fread(bytes, 1, sizeof(bytes), file) != sizeof(bytes))
+        return 0;
+    *value = (uint64_t)bytes[0] |
+             ((uint64_t)bytes[1] << 8) |
+             ((uint64_t)bytes[2] << 16) |
+             ((uint64_t)bytes[3] << 24) |
+             ((uint64_t)bytes[4] << 32) |
+             ((uint64_t)bytes[5] << 40) |
+             ((uint64_t)bytes[6] << 48) |
+             ((uint64_t)bytes[7] << 56);
+    return 1;
+}
+
+static inline int nvk_nvrtc_wire_read_i32(FILE *file, int32_t *value)
+{
+    uint32_t raw;
+    if (!value || !nvk_nvrtc_wire_read_u32(file, &raw))
+        return 0;
+    *value = (int32_t)raw;
+    return 1;
+}
+
+static inline int nvk_nvrtc_wire_write_u32(FILE *file, uint32_t value)
+{
+    const uint8_t bytes[4] = {
+        (uint8_t)value,
+        (uint8_t)(value >> 8),
+        (uint8_t)(value >> 16),
+        (uint8_t)(value >> 24),
+    };
+    return file && fwrite(bytes, 1, sizeof(bytes), file) == sizeof(bytes);
+}
+
+static inline int nvk_nvrtc_wire_write_u64(FILE *file, uint64_t value)
+{
+    const uint8_t bytes[8] = {
+        (uint8_t)value,
+        (uint8_t)(value >> 8),
+        (uint8_t)(value >> 16),
+        (uint8_t)(value >> 24),
+        (uint8_t)(value >> 32),
+        (uint8_t)(value >> 40),
+        (uint8_t)(value >> 48),
+        (uint8_t)(value >> 56),
+    };
+    return file && fwrite(bytes, 1, sizeof(bytes), file) == sizeof(bytes);
+}
+
+static inline int nvk_nvrtc_wire_write_i32(FILE *file, int32_t value)
+{
+    return nvk_nvrtc_wire_write_u32(file, (uint32_t)value);
+}
+
+#endif

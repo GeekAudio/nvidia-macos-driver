@@ -328,6 +328,10 @@ cudaError_t CUDARTAPI cudaFuncSetAttribute(const void *function,
                                           enum cudaFuncAttribute attribute, int value);
 cudaError_t CUDARTAPI cudaFuncGetAttributes(struct cudaFuncAttributes *attributes,
                                            const void *function);
+cudaError_t CUDARTAPI cudaFuncGetParamInfo(const void *function,
+                                           size_t paramIndex,
+                                           size_t *paramOffset,
+                                           size_t *paramSize);
 cudaError_t CUDARTAPI cudaOccupancyMaxActiveBlocksPerMultiprocessor(
     int *numBlocks, const void *function, int blockSize,
     size_t dynamicSharedMemoryBytes);

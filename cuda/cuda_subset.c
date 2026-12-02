@@ -3546,6 +3546,56 @@ CUresult cuModuleLoad(CUmodule *module, const char *path)
     return result;
 }
 
+/* The NVK binary importer enumerates STB_GLOBAL functions. NVIDIA emits
+ * instantiated kernels as defined STB_WEAK functions, even after device
+ * linking. Expose only those CUDA entries in the private final-image copy
+ * used by the importer. Device functions and unresolved imports keep their
+ * original linkage. The caller (and the linker) retain the original ELF. */
+static void expose_weak_kernel_entries(const uint8_t *image, uint8_t *import_image)
+{
+    enum { SHT_PROGBITS = 1, SHT_SYMTAB = 2, SHT_STRTAB = 3,
+           SHF_EXECINSTR = 4, WEAK_FUNC = 0x22, GLOBAL_FUNC = 0x12,
+           STO_CUDA_ENTRY = 0x10, STV_MASK = 3 };
+    /* valid_cubin_elf has checked section ranges and all section names. */
+    const uint8_t *sections = image + read_u64_le(image + 0x28);
+    size_t stride = read_u16_le(image + 0x3a);
+    unsigned count = read_u16_le(image + 0x3c);
+    const uint8_t *shstr = sections + stride * read_u16_le(image + 0x3e);
+    const char *section_names = (const char *)image + read_u64_le(shstr + 0x18);
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t *table = sections + stride * i;
+        if (read_u32_le(table + 4) != SHT_SYMTAB || read_u64_le(table + 0x38) != 24)
+            continue;
+        unsigned strings_index = read_u32_le(table + 0x28);
+        if (strings_index >= count)
+            continue;
+        const uint8_t *strings = sections + stride * strings_index;
+        if (read_u32_le(strings + 4) != SHT_STRTAB)
+            continue;
+        const char *names = (const char *)image + read_u64_le(strings + 0x18);
+        size_t names_size = read_u64_le(strings + 0x20);
+        const uint8_t *symbols = image + read_u64_le(table + 0x18);
+        size_t entries = read_u64_le(table + 0x20) / 24;
+        for (size_t n = 0; n < entries; ++n) {
+            const uint8_t *symbol = symbols + 24 * n;
+            if (symbol[4] != WEAK_FUNC || !(symbol[5] & STO_CUDA_ENTRY) ||
+                (symbol[5] & STV_MASK) != 0)
+                continue;
+            unsigned section = read_u16_le(symbol + 6);
+            unsigned name = read_u32_le(symbol);
+            if (!section || section >= count || name >= names_size ||
+                !memchr(names + name, 0, names_size - name))
+                continue;
+            const uint8_t *text = sections + stride * section;
+            const char *text_name = section_names + read_u32_le(text);
+            if (read_u32_le(text + 4) == SHT_PROGBITS &&
+                (read_u64_le(text + 8) & SHF_EXECINSTR) &&
+                !strncmp(text_name, ".text.", 6) && !strcmp(text_name + 6, names + name))
+                import_image[(size_t)(symbol - image) + 4] = GLOBAL_FUNC;
+        }
+    }
+}
+
 CUresult nvkCuModuleLoadCubin(CUmodule *module,
                               const void *image,
                               size_t image_size)
@@ -3575,6 +3625,7 @@ CUresult nvkCuModuleLoadCubin(CUmodule *module,
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     memcpy(image_copy, image, image_size);
+    expose_weak_kernel_entries(image, image_copy);
 
     if (cuda_vk_module_create(context->vk, image_copy, image_size, &created->vk,
                                error, sizeof(error)) != 0) {
@@ -3682,6 +3733,45 @@ CUresult cuFuncGetAttribute(int *value,
         return live_function->resource_status[attribute];
 
     *value = live_function->resource_values[attribute];
+    return CUDA_SUCCESS;
+}
+
+CUresult cuFuncGetParamInfo(CUfunction function,
+                            size_t paramIndex,
+                            size_t *paramOffset,
+                            size_t *paramSize)
+{
+    CUcontext context;
+    CUresult result;
+
+    if (!function || !paramOffset)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    CUfunction live_function = find_live_function(function);
+    if (!live_function || !live_function->module->live)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (live_function->module->context != context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    if (paramIndex >= live_function->parameter_count)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    const struct CudaKernelParameter *parameter =
+        &live_function->parameters[paramIndex];
+    if (paramSize && parameter->size == 0)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    /* Publish results only after all checks; invalid queries preserve guards. */
+    const size_t offset_value = (size_t)parameter->offset;
+    const size_t size_value = (size_t)parameter->size;
+    *paramOffset = offset_value;
+    if (paramSize)
+        *paramSize = size_value;
     return CUDA_SUCCESS;
 }
 

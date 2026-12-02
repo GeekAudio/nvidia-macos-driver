@@ -3,6 +3,7 @@
 #include "include/cudnn.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_matmul_internal.h"
+#include "cudnn_pooling_internal.h"
 #include "kernels/cudnn/activation_f32_abi.h"
 #include "kernels/cudnn/conv2d_f32_abi.h"
 #include "kernels/cudnn/softmax_f32_abi.h"
@@ -26,6 +27,8 @@
 #define CUDNN_SOFTMAX_KERNEL_ENV "NVK_CUDNN_SOFTMAX_CUBIN"
 #define CUDNN_ACTIVATION_KERNEL_NAME "nvk_cudnn_activation_f32"
 #define CUDNN_ACTIVATION_KERNEL_ENV "NVK_CUDNN_ACTIVATION_CUBIN"
+#define CUDNN_POOLING_KERNEL_NAME "nvk_cudnn_pooling_f32"
+#define CUDNN_POOLING_KERNEL_ENV "NVK_CUDNN_POOLING_CUBIN"
 
 struct cudnnTensorStruct {
   int n, c, h, w;
@@ -76,6 +79,8 @@ struct cudnnContext {
   CUfunction softmax_function;
   CUmodule activation_module;
   CUfunction activation_function;
+  CUmodule pooling_module;
+  CUfunction pooling_function;
   cublasHandle_t matmul_handle;
   cudaStream_t stream;
   struct cudnnContext *next;
@@ -93,6 +98,7 @@ static cudnnActivationDescriptor_t g_activations;
 static cudnnStatus_t unload_backward_state(cudnnHandle_t handle);
 static cudnnStatus_t unload_softmax_state(cudnnHandle_t handle);
 static cudnnStatus_t unload_activation_state(cudnnHandle_t handle);
+static cudnnStatus_t unload_pooling_state(cudnnHandle_t handle);
 
 static cudnnStatus_t require_owner(void) {
   pthread_mutex_lock(&g_owner_lock);
@@ -571,6 +577,17 @@ static bool find_activation_kernel_path(char *path, size_t capacity) {
       sizeof(candidates) / sizeof(candidates[0]), true);
 }
 
+static bool find_pooling_kernel_path(char *path, size_t capacity) {
+  static const char *const candidates[] = {
+      "../kernels/cudnn/pooling_f32.sm_86.cubin",
+      "../cuda/kernels/cudnn/pooling_f32.sm_86.cubin",
+      "kernels/cudnn/pooling_f32.sm_86.cubin",
+      "../share/nvk-cuda/kernels/cudnn/pooling_f32.sm_86.cubin"};
+  return find_library_kernel_path(
+      path, capacity, CUDNN_POOLING_KERNEL_ENV, candidates,
+      sizeof(candidates) / sizeof(candidates[0]), true);
+}
+
 static void unlink_handle(cudnnHandle_t handle) {
   cudnnHandle_t *link = &g_handles;
   while (*link && *link != handle)
@@ -677,6 +694,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
   cudnnStatus_t backward_cleanup_status = unload_backward_state(handle);
   cudnnStatus_t softmax_cleanup_status = unload_softmax_state(handle);
   cudnnStatus_t activation_cleanup_status = unload_activation_state(handle);
+  cudnnStatus_t pooling_cleanup_status = unload_pooling_state(handle);
   unlink_handle(handle);
   handle->magic = 0;
   CUresult free_result = cuMemFree_v2(handle->params);
@@ -688,6 +706,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
     return softmax_cleanup_status;
   if (activation_cleanup_status != CUDNN_STATUS_SUCCESS)
     return activation_cleanup_status;
+  if (pooling_cleanup_status != CUDNN_STATUS_SUCCESS)
+    return pooling_cleanup_status;
   return map_driver_error(free_result != CUDA_SUCCESS ? free_result
                                                       : module_result);
 }
@@ -1444,6 +1464,28 @@ static cudnnStatus_t ensure_activation_state(cudnnHandle_t handle) {
   return CUDNN_STATUS_SUCCESS;
 }
 
+static cudnnStatus_t ensure_pooling_state(cudnnHandle_t handle) {
+  if (handle->pooling_module && handle->pooling_function)
+    return CUDNN_STATUS_SUCCESS;
+
+  char path[PATH_MAX];
+  if (!find_pooling_kernel_path(path, sizeof(path)))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  CUmodule module = NULL;
+  CUfunction function = NULL;
+  CUresult result = cuModuleLoad(&module, path);
+  if (result == CUDA_SUCCESS)
+    result = cuModuleGetFunction(&function, module, CUDNN_POOLING_KERNEL_NAME);
+  if (result != CUDA_SUCCESS) {
+    if (module)
+      (void)cuModuleUnload(module);
+    return map_driver_error(result);
+  }
+  handle->pooling_module = module;
+  handle->pooling_function = function;
+  return CUDNN_STATUS_SUCCESS;
+}
+
 static cudnnStatus_t unload_softmax_state(cudnnHandle_t handle) {
   if (!handle->softmax_module) {
     handle->softmax_function = NULL;
@@ -1464,6 +1506,118 @@ static cudnnStatus_t unload_activation_state(cudnnHandle_t handle) {
   handle->activation_module = NULL;
   handle->activation_function = NULL;
   return map_driver_error(cuModuleUnload(module));
+}
+
+static cudnnStatus_t unload_pooling_state(cudnnHandle_t handle) {
+  if (!handle->pooling_module) {
+    handle->pooling_function = NULL;
+    return CUDNN_STATUS_SUCCESS;
+  }
+  CUmodule module = handle->pooling_module;
+  handle->pooling_module = NULL;
+  handle->pooling_function = NULL;
+  return map_driver_error(cuModuleUnload(module));
+}
+
+cudnnStatus_t nvk_cudnn_pooling_internal_require_owner(void) {
+  return require_owner();
+}
+
+cudnnStatus_t nvk_cudnn_pooling_internal_validate_handle(
+    cudnnHandle_t candidate) {
+  cudnnHandle_t handle = NULL;
+  return validate_handle(candidate, &handle);
+}
+
+cudnnStatus_t nvk_cudnn_pooling_internal_tensor_view(
+    cudnnTensorDescriptor_t candidate, nvk_cudnn_pooling_tensor_view *view) {
+  if (!view)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  cudnnTensorDescriptor_t desc = find_tensor(candidate);
+  if (!desc || !desc->configured)
+    return CUDNN_STATUS_BAD_PARAM;
+  view->dimensions[0] = desc->n;
+  view->dimensions[1] = desc->c;
+  view->dimensions[2] = desc->h;
+  view->dimensions[3] = desc->w;
+  view->strides[0] = desc->n_stride;
+  view->strides[1] = desc->c_stride;
+  view->strides[2] = desc->h_stride;
+  view->strides[3] = desc->w_stride;
+  view->data_type = desc->data_type;
+  view->format = desc->format;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+cudnnStatus_t nvk_cudnn_pooling_internal_tensor_span(
+    cudnnTensorDescriptor_t candidate, bool require_nonoverlapping,
+    size_t *span_bytes) {
+  cudnnTensorDescriptor_t desc = find_tensor(candidate);
+  if (!desc || !desc->configured)
+    return CUDNN_STATUS_BAD_PARAM;
+  return softmax_tensor_span_bytes(desc, require_nonoverlapping, span_bytes);
+}
+
+cudnnStatus_t nvk_cudnn_pooling_internal_validate_device_span(
+    const void *pointer, size_t bytes) {
+  return checked_span_for_device_pointer(pointer, bytes);
+}
+
+bool nvk_cudnn_pooling_internal_ranges_overlap(const void *left,
+                                               size_t left_size,
+                                               const void *right,
+                                               size_t right_size) {
+  return device_ranges_overlap(left, left_size, right, right_size);
+}
+
+cudnnStatus_t nvk_cudnn_pooling_internal_launch(
+    cudnnHandle_t candidate, const nvk_cudnn_pooling_params *params,
+    uint64_t work_items) {
+  cudnnHandle_t handle = NULL;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!params || work_items == 0 || work_items > CUDNN_TENSOR_MAX_ELEMENTS)
+    return CUDNN_STATUS_BAD_PARAM;
+  status = ensure_pooling_state(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  CUdevice device = 0;
+  CUresult result = cuCtxGetDevice(&device);
+  int max_grid_x = 0;
+  int max_threads_per_block = 0;
+  if (result == CUDA_SUCCESS)
+    result = cuDeviceGetAttribute(&max_grid_x,
+                                  CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X, device);
+  if (result == CUDA_SUCCESS)
+    result = cuDeviceGetAttribute(
+        &max_threads_per_block, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+        device);
+  if (result != CUDA_SUCCESS)
+    return map_driver_error(result);
+  if (max_threads_per_block < (int)NVK_CUDNN_POOLING_BLOCK_SIZE)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  uint64_t blocks = (work_items + NVK_CUDNN_POOLING_BLOCK_SIZE - 1u) /
+                    NVK_CUDNN_POOLING_BLOCK_SIZE;
+  if (max_grid_x <= 0 || blocks > (uint32_t)max_grid_x)
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+
+  int function_max_threads = 0;
+  result = cuFuncGetAttribute(&function_max_threads,
+                              CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                              handle->pooling_function);
+  if (result == CUDA_SUCCESS &&
+      function_max_threads < (int)NVK_CUDNN_POOLING_BLOCK_SIZE)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (result != CUDA_SUCCESS && result != CUDA_ERROR_NOT_SUPPORTED)
+    return map_driver_error(result);
+
+  void *kernel_params[] = {(void *)params};
+  result = cuLaunchKernel(handle->pooling_function, (unsigned int)blocks, 1, 1,
+                          NVK_CUDNN_POOLING_BLOCK_SIZE, 1, 1, 0,
+                          (CUstream)handle->stream, kernel_params, NULL);
+  return map_driver_error(result);
 }
 
 static cudnnStatus_t softmax_launch_geometry(

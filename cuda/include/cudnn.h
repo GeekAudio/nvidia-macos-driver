@@ -134,6 +134,13 @@ typedef enum {
 } cudnnNanPropagation_t;
 
 typedef enum {
+  CUDNN_POOLING_MAX = 0,
+  CUDNN_POOLING_AVERAGE_COUNT_INCLUDE_PADDING = 1,
+  CUDNN_POOLING_AVERAGE_COUNT_EXCLUDE_PADDING = 2,
+  CUDNN_POOLING_MAX_DETERMINISTIC = 3
+} cudnnPoolingMode_t;
+
+typedef enum {
   CUDNN_ACTIVATION_SIGMOID = 0,
   CUDNN_ACTIVATION_RELU = 1,
   CUDNN_ACTIVATION_TANH = 2,
@@ -164,6 +171,7 @@ typedef enum {
 
 typedef struct cudnnContext *cudnnHandle_t;
 typedef struct cudnnActivationStruct *cudnnActivationDescriptor_t;
+typedef struct cudnnPoolingStruct *cudnnPoolingDescriptor_t;
 typedef struct cudnnTensorStruct *cudnnTensorDescriptor_t;
 typedef struct cudnnFilterStruct *cudnnFilterDescriptor_t;
 typedef struct cudnnConvolutionStruct *cudnnConvolutionDescriptor_t;
@@ -223,6 +231,45 @@ cudnnActivationBackward(
     const cudnnTensorDescriptor_t dy_desc, const void *dy,
     const cudnnTensorDescriptor_t x_desc, const void *x, const void *beta,
     const cudnnTensorDescriptor_t dx_desc, void *dx);
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnCreatePoolingDescriptor(cudnnPoolingDescriptor_t *pooling_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnDestroyPoolingDescriptor(cudnnPoolingDescriptor_t pooling_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnSetPooling2dDescriptor(cudnnPoolingDescriptor_t pooling_desc,
+                             cudnnPoolingMode_t mode,
+                             cudnnNanPropagation_t maxpooling_nan_opt,
+                             int window_height, int window_width,
+                             int vertical_padding, int horizontal_padding,
+                             int vertical_stride, int horizontal_stride);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetPooling2dDescriptor(
+    const cudnnPoolingDescriptor_t pooling_desc, cudnnPoolingMode_t *mode,
+    cudnnNanPropagation_t *maxpooling_nan_opt, int *window_height,
+    int *window_width, int *vertical_padding, int *horizontal_padding,
+    int *vertical_stride, int *horizontal_stride);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetPooling2dForwardOutputDim(
+    const cudnnPoolingDescriptor_t pooling_desc,
+    const cudnnTensorDescriptor_t input_tensor_desc, int *n, int *c, int *h,
+    int *w);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnPoolingForward(cudnnHandle_t handle,
+                    const cudnnPoolingDescriptor_t pooling_desc,
+                    const void *alpha,
+                    const cudnnTensorDescriptor_t x_desc, const void *x,
+                    const void *beta,
+                    const cudnnTensorDescriptor_t y_desc, void *y);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnPoolingBackward(cudnnHandle_t handle,
+                     const cudnnPoolingDescriptor_t pooling_desc,
+                     const void *alpha,
+                     const cudnnTensorDescriptor_t y_desc, const void *y,
+                     const cudnnTensorDescriptor_t dy_desc, const void *dy,
+                     const cudnnTensorDescriptor_t x_desc, const void *x,
+                     const void *beta,
+                     const cudnnTensorDescriptor_t dx_desc, void *dx);
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateFilterDescriptor(cudnnFilterDescriptor_t *filter_desc);

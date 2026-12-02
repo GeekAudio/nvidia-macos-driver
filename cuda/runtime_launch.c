@@ -398,6 +398,42 @@ cudaError_t nvkCudaRuntimeWithFunction(
     return nvkCudaRuntimeSetLastError(result);
 }
 
+struct CudaRuntimeParamInfoQuery {
+    size_t param_index;
+    size_t *param_offset;
+    size_t *param_size;
+};
+
+static cudaError_t query_function_param_info(CUfunction function, void *data)
+{
+    struct CudaRuntimeParamInfoQuery *query = data;
+    return map_driver_error(cuFuncGetParamInfo(function, query->param_index,
+                                                query->param_offset,
+                                                query->param_size));
+}
+
+cudaError_t CUDARTAPI cudaFuncGetParamInfo(const void *function,
+                                           size_t paramIndex,
+                                           size_t *paramOffset,
+                                           size_t *paramSize)
+{
+    if (!function || !paramOffset || !paramSize)
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+
+    struct CudaRuntimeParamInfoQuery query = {
+        .param_index = paramIndex,
+        .param_offset = paramOffset,
+        .param_size = paramSize
+    };
+    cudaError_t result = nvkCudaRuntimeWithFunction(function,
+                                                     query_function_param_info,
+                                                     &query);
+    /* The Runtime API documents invalid queries as cudaErrorInvalidValue. */
+    if (result == cudaErrorInvalidDeviceFunction)
+        result = cudaErrorInvalidValue;
+    return nvkCudaRuntimeSetLastError(result);
+}
+
 static void clear_legacy_launch(void)
 {
     for (size_t index = 0; index < g_legacy_launch.argument_count; ++index)

@@ -1,6 +1,8 @@
 #ifndef NVK_CUDA_RUNTIME_H
 #define NVK_CUDA_RUNTIME_H
 
+/* NVRTC supplies CUDA device builtins. These declarations are for host code. */
+#if !defined(__CUDACC_RTC__)
 #include <cuda_runtime_api.h>
 
 #ifdef __cplusplus
@@ -103,5 +105,7 @@ inline cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
         dynamicSharedMemoryBytes, flags);
 }
 #endif
+
+#endif /* !__CUDACC_RTC__ */
 
 #endif

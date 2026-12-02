@@ -54,6 +54,14 @@ ln -s "$nvvm" "$cuda_home/nvvm/lib64/libnvvm.4.dylib"
 ln -s "$nvvm" "$cuda_home/nvvm/lib64/libnvvm.dylib"
 ln -s "$runtime" "$cuda_home/lib64/libcudart.12.dylib"
 ln -s "$runtime" "$cuda_home/lib64/libcudart.dylib"
+if [ -f "$sdk/libnvrtc_nvk.dylib" ]; then
+    ln -s "$sdk/libnvrtc_nvk.dylib" "$cuda_home/lib64/libnvrtc.12.dylib"
+    ln -s "$sdk/libnvrtc_nvk.dylib" "$cuda_home/lib64/libnvrtc.dylib"
+    if [ -z "${NUMBA_CUDA_INCLUDE_PATH:-}" ] && [ -f "$sdk/../include/cuda_runtime.h" ]; then
+        NUMBA_CUDA_INCLUDE_PATH=$(cd "$sdk/../include" && pwd -P)
+        export NUMBA_CUDA_INCLUDE_PATH
+    fi
+fi
 ln -s "$libdevice" "$cuda_home/nvvm/libdevice/libdevice.10.bc"
 export NVK_CUDA_SDK_BIN=$sdk NVK_CUDA_PYTHON=$python NVK_CUDA_LIBDEVICE=$libdevice
 export NVK_CUDA_NVJITLINK=$nvjitlink

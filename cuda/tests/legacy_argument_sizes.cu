@@ -45,6 +45,79 @@ static bool check(cudaError_t result, const char *operation)
     return false;
 }
 
+static bool check_runtime_parameter_info()
+{
+    const void *function = reinterpret_cast<const void *>(
+        legacy_argument_sizes_kernel);
+    static const size_t expected_offsets[] = { 0, 8, 10, 12, 15, 20 };
+    static const size_t expected_sizes[] = { 8, 1, 2, 3, 5, 4 };
+    for (size_t index = 0;
+         index < sizeof(expected_sizes) / sizeof(expected_sizes[0]);
+         ++index) {
+        size_t offset = static_cast<size_t>(-1);
+        size_t size = static_cast<size_t>(-1);
+        if (!check(cudaFuncGetParamInfo(function, index, &offset, &size),
+                   "cudaFuncGetParamInfo"))
+            return false;
+        if (offset != expected_offsets[index] || size != expected_sizes[index]) {
+            std::fprintf(stderr,
+                         "parameter %zu metadata invalid: expected offset=%zu size=%zu got offset=%zu size=%zu\n",
+                         index, expected_offsets[index], expected_sizes[index],
+                         offset, size);
+            return false;
+        }
+        std::printf("PASS Runtime parameter %zu offset=%zu size=%zu\n",
+                    index, offset, size);
+    }
+
+    size_t guarded_offset = 0x13579u;
+    size_t guarded_size = 0x2468u;
+    const cudaError_t oversized_index = cudaFuncGetParamInfo(
+        function, static_cast<size_t>(-1), &guarded_offset, &guarded_size);
+    if (oversized_index != cudaErrorInvalidValue ||
+        guarded_offset != 0x13579u || guarded_size != 0x2468u) {
+        std::fprintf(stderr,
+                     "Runtime SIZE_MAX index changed guards or returned %s (%d)\n",
+                     cudaGetErrorString(oversized_index),
+                     static_cast<int>(oversized_index));
+        return false;
+    }
+
+    const cudaError_t null_size = cudaFuncGetParamInfo(
+        function, 0, &guarded_offset, nullptr);
+    if (null_size != cudaErrorInvalidValue || guarded_offset != 0x13579u) {
+        std::fprintf(stderr,
+                     "Runtime null size changed offset guard or returned %s (%d)\n",
+                     cudaGetErrorString(null_size), static_cast<int>(null_size));
+        return false;
+    }
+
+    const cudaError_t null_offset = cudaFuncGetParamInfo(
+        function, 0, nullptr, &guarded_size);
+    if (null_offset != cudaErrorInvalidValue || guarded_size != 0x2468u) {
+        std::fprintf(stderr,
+                     "Runtime null offset changed size guard or returned %s (%d)\n",
+                     cudaGetErrorString(null_offset), static_cast<int>(null_offset));
+        return false;
+    }
+
+    const void *bogus_function = reinterpret_cast<const void *>(UINTPTR_MAX);
+    const cudaError_t invalid_function = cudaFuncGetParamInfo(
+        bogus_function, 0, &guarded_offset, &guarded_size);
+    if (invalid_function != cudaErrorInvalidValue ||
+        guarded_offset != 0x13579u || guarded_size != 0x2468u) {
+        std::fprintf(stderr,
+                     "Runtime bogus function changed guards or returned %s (%d)\n",
+                     cudaGetErrorString(invalid_function),
+                     static_cast<int>(invalid_function));
+        return false;
+    }
+    /* The runtime bridge records each expected invalid query as the thread's
+     * last error. Consume it so the later launch assertion sees launch status. */
+    (void)cudaGetLastError();
+    return true;
+}
+
 int main()
 {
     constexpr uint32_t count = 67;
@@ -62,6 +135,9 @@ int main()
     static_assert(sizeof(int16_t) == 2, "fixture requires a 2-byte short argument");
     static_assert(sizeof(ByteTriplet) == 3, "fixture requires a 3-byte aggregate argument");
     static_assert(sizeof(ByteFive) == 5, "fixture requires a 5-byte aggregate argument");
+
+    if (!check_runtime_parameter_info())
+        return 1;
 
     for (uint32_t i = 0; i < allocation_count; ++i)
         output[i] = sentinel;

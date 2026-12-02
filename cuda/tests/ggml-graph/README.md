@@ -84,6 +84,27 @@ The `quantize.cu` build rule uses a source-pinned multi-image recipe for llama.c
 
 This path is specific to the pinned source, its host-registration ABI and sm_86. It is not a general multi-architecture split. Set `NVK_CUDA_SDK_BIN`, `CUBLAS_INCLUDE`, `NVML_INCLUDE`, `NVJITLINK` and `NVFATBIN` as for `compile-cu-object`; the selected SDK `bin/ptxjit` and `bin/make_nvfatbin` are dependencies of the quantize object rule. The recipe retains the full PTX/cubin/fatbin, selected Q8 image, object files and self-check report in a generation directory, then atomically switches the `current` symlink after all validations pass. For Ampere Q4 graph checks, use `GGML_CUDA_PDL=0`.
 
+## Running a model with the packaged renderer
+
+For the tested Intel macOS RTX 3080 configuration, reserve CPU virtual addresses
+before the GGUF is mapped. The SDK leaves the reserved pages inaccessible and
+checks that the complete GPU address range of each buffer falls inside this
+window. It consumes virtual address space only. An occupied window makes
+initialization fail without replacing existing mappings. The window below
+matches the tested private NVK renderer's 8 GiB GPU address-space base.
+
+```sh
+NVK_CUDA_VA_GUARD_RANGE=0x200000000:0x1000000000 GGML_CUDA_PDL=0 \
+  "$LLAMA_BIN/llama-completion" -m "$QWEN_GGUF" --device CUDA0 -ngl 2 \
+  -c 256 -b 1 -ub 1 -t 4 -n 6 --temp 0 --no-conversation --no-warmup \
+  --no-display-prompt -p "The capital of France is"
+```
+
+Here `LLAMA_BIN` is the staged tools directory containing the CPU and CUDA
+plugins. With b12921, `-ngl 2` assigns the output layer and one transformer
+block to CUDA0. Model-level numerical comparisons are in the SDK compatibility
+matrix.
+
 ## Testing individual operator paths
 
 To exercise supported paths during development, set `BUILD_OUT` to a writable scratch directory and run:

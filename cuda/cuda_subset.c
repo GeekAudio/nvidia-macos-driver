@@ -1571,6 +1571,9 @@ static CUresult find_buffer_range(CUcontext context,
         const uint64_t range_offset = device_pointer - candidate->address;
         if (!add_size_is_in_bounds(range_offset, bytes, candidate->size))
             continue;
+        if (!cuda_vk_context_device_address_is_guarded(
+                context->vk, device_pointer, bytes))
+            return CUDA_ERROR_INVALID_VALUE;
         if (allocation)
             *allocation = candidate;
         if (offset)
@@ -1587,6 +1590,9 @@ static CUresult find_buffer_range(CUcontext context,
         const uint64_t range_offset = device_pointer - address;
         if (!add_size_is_in_bounds(range_offset, bytes, candidate->size))
             continue;
+        if (!cuda_vk_context_device_address_is_guarded(
+                context->vk, device_pointer, bytes))
+            return CUDA_ERROR_INVALID_VALUE;
         candidate->device_alias.context = context;
         candidate->device_alias.address = address;
         candidate->device_alias.size = candidate->size;
@@ -2962,7 +2968,9 @@ CUresult cuMemHostGetDevicePointer_v2(CUdeviceptr *device_pointer,
                        (uintptr_t)allocation->pointer;
     uint64_t address = cuda_vk_buffer_address(allocation->vk);
     if (!address || offset >= allocation->size ||
-        offset > UINT64_MAX - address)
+        offset > UINT64_MAX - address ||
+        !cuda_vk_context_device_address_is_guarded(
+            context->vk, address + offset, 1))
         return CUDA_ERROR_NOT_SUPPORTED;
     *device_pointer = address + offset;
     return CUDA_SUCCESS;

@@ -30,21 +30,21 @@ DNN_SOURCES = cudnn_api.c cudnn_error.c cudnn_backend.c cudnn_graph_plan.c cudnn
 DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h kernels/cudnn/activation_f32_abi.h
 WARNINGS = -Wall -Wextra -Werror
 LOCAL_LINK = -L"$(OUT)" -Wl,-rpath,@loader_path
-DRIVER_SOURCES = backend.c cuda_subset.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c
+DRIVER_SOURCES = backend.c va_guard.c cuda_subset.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c
 RUNTIME_SOURCES = runtime_api.c runtime_entrypoints.c runtime_launch.c runtime_pci.c runtime_pitched_alloc.c runtime_copy2d.c runtime_capabilities.c runtime_host_register.c runtime_occupancy.c fatbin_image.c
 ELF_HOST = ../dlss/elfhost.c ../dlss/lnxlibc.c
 ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
 ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libnvvm.dylib
 
 .PHONY: all test test-legacy-argument-sizes test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
-all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector
+all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
 all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublas_gemm_batched_ex $(OUT)/cublas_strsm_batched $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_activation $(OUT)/cudnn_graph $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/legacy_argument_sizes $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin $(OUT)/host_register
 
 $(OUT):
 	mkdir -p "$@"
 
-$(LIB): Makefile $(DRIVER_SOURCES) backend.h cuda_subset.h driver_link_internal.h cubin_elf.h ptx_loader.h fatbin_image.h runtime_internal.h include/cuda_runtime_api.h | $(OUT)
+$(LIB): Makefile $(DRIVER_SOURCES) backend.h va_guard.h cuda_subset.h driver_link_internal.h cubin_elf.h ptx_loader.h fatbin_image.h runtime_internal.h include/cuda_runtime_api.h | $(OUT)
 	$(CC) $(CPPFLAGS) -I"$(VULKAN_HEADERS)" $(CFLAGS) -std=c11 $(WARNINGS) \
 	    -dynamiclib -Wl,-install_name,@rpath/libcuda_nvk.dylib \
 	    '-Wl,-exported_symbol,_cu[A-Z]*' '-Wl,-exported_symbol,_nvkCuModuleLoadCubin' \
@@ -152,6 +152,9 @@ $(OUT)/function_resources: tests/function_resources.c cuda_subset.h $(LIB)
 
 $(OUT)/cubin_elf_test: tests/cubin_elf.c cubin_elf.h | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) "$<" -o "$@"
+
+$(OUT)/device_va_guard: tests/device_va_guard.c va_guard.c va_guard.h | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. tests/device_va_guard.c va_guard.c $(LDFLAGS) -o "$@"
 
 $(OUT)/runtime_launch_config: tests/runtime_launch_config.c include/cuda_runtime.h include/cuda_runtime_api.h $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
@@ -268,6 +271,7 @@ probe: $(VECTOR)
 	"$(VECTOR)" --probe
 
 test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
+	"$(OUT)/device_va_guard"
 	python3 -B tests/verify_host_entries_test.py
 	"$(OUT)/pitched_copy"
 	"$(OUT)/pitched_alloc"

@@ -33,6 +33,11 @@ int cuda_vk_context_create(CudaVkContext **out,
  * buffers and modules are released. After a failed GPU wait, Vulkan handles
  * remain quarantined and the process should exit. */
 void cuda_vk_context_destroy(CudaVkContext *context);
+/* Returns 1 when no VA guard is configured or the complete device-address
+ * interval is inside the active guard; returns 0 otherwise. */
+int cuda_vk_context_device_address_is_guarded(const CudaVkContext *context,
+                                             uint64_t address,
+                                             size_t size);
 const char *cuda_vk_context_device_name(const CudaVkContext *context);
 uint32_t cuda_vk_context_vendor_id(const CudaVkContext *context);
 uint32_t cuda_vk_context_device_id(const CudaVkContext *context);

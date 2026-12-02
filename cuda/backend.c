@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "backend.h"
+#include "va_guard.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -100,6 +101,7 @@ struct CudaVkContext {
     int destroy_requested;
     int wait_mode;
     size_t child_count;
+    nvkCudaVaGuard va_guard;
 };
 
 struct CudaVkBuffer {
@@ -763,6 +765,13 @@ context_finalize(CudaVkContext *context)
             context->vk.DestroyInstance(context->instance, NULL);
         if (context->icd_library)
             dlclose(context->icd_library);
+        if (context->va_guard.active) {
+            char error[256] = {0};
+            if (nvkCudaVaGuardRelease(&context->va_guard,
+                                     error, sizeof(error)) != 0)
+                fprintf(stderr, "cuda_backend: %s\n",
+                        error[0] ? error : "CUDA VA guard release failed");
+        }
     }
 
     /* After a failed wait, keep the ICD loaded and its Vulkan handles intact.
@@ -946,11 +955,25 @@ cuda_vk_context_create(CudaVkContext **out,
         return set_error(error, error_capacity, "out of memory creating Vulkan context");
     context->wait_mode = CUDA_VK_WAIT_BLOCKING;
 
+    const char *va_guard_spec = getenv("NVK_CUDA_VA_GUARD_RANGE");
+    if (va_guard_spec) {
+        uint64_t base = 0;
+        uint64_t size = 0;
+        if (nvkCudaVaGuardParseRange(va_guard_spec, &base, &size,
+                                     error, error_capacity) != 0 ||
+            nvkCudaVaGuardReserve(&context->va_guard, base, size,
+                                  error, error_capacity) != 0) {
+            cuda_vk_context_destroy(context);
+            return -1;
+        }
+    }
+
     context->icd_library = dlopen(library_path, RTLD_NOW | RTLD_LOCAL);
     if (!context->icd_library) {
-        free(context);
-        return set_error(error, error_capacity, "could not load NVK ICD %s: %s",
-                         library_path, dlerror());
+        set_error(error, error_capacity, "could not load NVK ICD %s: %s",
+                  library_path, dlerror());
+        cuda_vk_context_destroy(context);
+        return -1;
     }
 
     context->GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)
@@ -960,19 +983,20 @@ cuda_vk_context_create(CudaVkContext **out,
             dlsym(context->icd_library, "vk_icdGetInstanceProcAddr");
     }
     if (!context->GetInstanceProcAddr) {
-        dlclose(context->icd_library);
-        free(context);
-        return set_error(error, error_capacity,
-                         "NVK ICD %s lacks vkGetInstanceProcAddr and vk_icdGetInstanceProcAddr",
-                         library_path);
+        set_error(error, error_capacity,
+                  "NVK ICD %s lacks vkGetInstanceProcAddr and vk_icdGetInstanceProcAddr",
+                  library_path);
+        cuda_vk_context_destroy(context);
+        return -1;
     }
 
     PFN_vkCreateInstance create_instance = (PFN_vkCreateInstance)
         context->GetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
     if (!create_instance) {
-        dlclose(context->icd_library);
-        free(context);
-        return set_error(error, error_capacity, "NVK ICD does not expose vkCreateInstance");
+        set_error(error, error_capacity,
+                  "NVK ICD does not expose vkCreateInstance");
+        cuda_vk_context_destroy(context);
+        return -1;
     }
 
     VkApplicationInfo application = {
@@ -989,9 +1013,9 @@ cuda_vk_context_create(CudaVkContext **out,
     };
     VkResult result = create_instance(&instance_info, NULL, &context->instance);
     if (result != VK_SUCCESS) {
-        dlclose(context->icd_library);
-        free(context);
-        return vk_error(error, error_capacity, "vkCreateInstance", result);
+        vk_error(error, error_capacity, "vkCreateInstance", result);
+        cuda_vk_context_destroy(context);
+        return -1;
     }
 
     if (load_instance_dispatch(context, error, error_capacity) != 0)
@@ -1085,6 +1109,17 @@ cuda_vk_device_info(const CudaVkContext *context,
     if (memory_properties)
         *memory_properties = context->memory_properties;
     return 0;
+}
+
+int
+cuda_vk_context_device_address_is_guarded(const CudaVkContext *context,
+                                         uint64_t address,
+                                         size_t size)
+{
+    if (!context || size == 0)
+        return 0;
+    return !context->va_guard.active ||
+           nvkCudaVaGuardContains(&context->va_guard, address, size);
 }
 
 int
@@ -1355,6 +1390,35 @@ buffer_create_internal(CudaVkContext *context,
         return vk_error(error, error_capacity, "vkBindBufferMemory", result);
     }
 
+    VkBufferDeviceAddressInfo address_info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+        .buffer = buffer->buffer,
+    };
+    buffer->address = context->vk.GetBufferDeviceAddress(context->device, &address_info);
+    if (buffer->address == 0) {
+        context->vk.DestroyBuffer(context->device, buffer->buffer, NULL);
+        context->vk.FreeMemory(context->device, buffer->memory, NULL);
+        free(buffer);
+        return set_error(error, error_capacity, "vkGetBufferDeviceAddress returned zero");
+    }
+    if (!cuda_vk_context_device_address_is_guarded(
+            context, buffer->address, buffer->size)) {
+        uint64_t address = buffer->address;
+        size_t buffer_size = buffer->size;
+        uint64_t guard_base = context->va_guard.base;
+        uint64_t guard_size = context->va_guard.size;
+        context->vk.DestroyBuffer(context->device, buffer->buffer, NULL);
+        context->vk.FreeMemory(context->device, buffer->memory, NULL);
+        free(buffer);
+        return set_error(error, error_capacity,
+                         "NVK BDA start=0x%llx size=%zu is outside configured "
+                         "CUDA VA guard [0x%llx,0x%llx)",
+                         (unsigned long long)address,
+                         buffer_size,
+                         (unsigned long long)guard_base,
+                         (unsigned long long)(guard_base + guard_size));
+    }
+
     result = context->vk.MapMemory(context->device, buffer->memory, 0,
                                    VK_WHOLE_SIZE, 0, &buffer->mapped);
     if (result != VK_SUCCESS) {
@@ -1362,19 +1426,6 @@ buffer_create_internal(CudaVkContext *context,
         context->vk.FreeMemory(context->device, buffer->memory, NULL);
         free(buffer);
         return vk_error(error, error_capacity, "vkMapMemory", result);
-    }
-
-    VkBufferDeviceAddressInfo address_info = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
-        .buffer = buffer->buffer,
-    };
-    buffer->address = context->vk.GetBufferDeviceAddress(context->device, &address_info);
-    if (buffer->address == 0) {
-        context->vk.UnmapMemory(context->device, buffer->memory);
-        context->vk.DestroyBuffer(context->device, buffer->buffer, NULL);
-        context->vk.FreeMemory(context->device, buffer->memory, NULL);
-        free(buffer);
-        return set_error(error, error_capacity, "vkGetBufferDeviceAddress returned zero");
     }
 
     context->child_count++;

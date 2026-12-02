@@ -349,6 +349,7 @@ required_build_files=(
     device_attributes
     device_pci
     device_flags
+    device_va_guard
     runtime_capabilities
     occupancy
     ggml_scale_driver
@@ -474,6 +475,9 @@ copy_source cuda/tests/cudnn_softmax.c tests/cudnn_softmax.c
 copy_source cuda/tests/cudnn_activation.c tests/cudnn_activation.c
 copy_source cuda/runtime_host_register.c cuda/runtime_host_register.c
 copy_source cuda/runtime_internal.h cuda/runtime_internal.h
+copy_source cuda/va_guard.c cuda/va_guard.c
+copy_source cuda/va_guard.h cuda/va_guard.h
+copy_source cuda/tests/device_va_guard.c tests/device_va_guard.c
 copy_source cuda/tests/host_register.c tests/host_register.c
 copy_source cuda/cudnn_api.c cuda/cudnn_api.c
 copy_source cuda/tests/cudnn_frontend.cpp tests/cudnn_frontend.cpp
@@ -1003,6 +1007,7 @@ From this extracted directory, run:
   ./bin/device_pci
   ./bin/device_attributes
   ./bin/device_flags
+  ./bin/device_va_guard
   ./bin/runtime_capabilities
   ./bin/occupancy
   ./bin/default_stream_handles
@@ -1484,6 +1489,7 @@ for relative_file in \
     bin/runtime_launch_config \
     bin/legacy_argument_sizes \
     bin/device_flags \
+    bin/device_va_guard \
     bin/runtime_capabilities \
     bin/occupancy \
     bin/host_register \

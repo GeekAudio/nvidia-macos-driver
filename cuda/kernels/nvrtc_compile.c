@@ -19,7 +19,7 @@
 #define PATH_MAX 4096
 #endif
 
-#define NVK_NVRTC_MAX_WIRE_FILE_BYTES ((uint64_t)512u * 1024u * 1024u)
+#define NVK_NVRTC_MAX_WIRE_FILE_BYTES ((uint64_t)640u * 1024u * 1024u)
 
 struct worker_request {
     uint32_t operation;
@@ -325,6 +325,7 @@ static bool read_request_file(const char *path, struct worker_request *request,
                  version == NVK_NVRTC_WIRE_VERSION &&
                  nvk_nvrtc_wire_read_u32(input, &operation) &&
                  (operation == NVK_NVRTC_WIRE_QUERY_VERSION ||
+                  operation == NVK_NVRTC_WIRE_QUERY_SUPPORTED_ARCHS ||
                   operation == NVK_NVRTC_WIRE_COMPILE ||
                   operation == NVK_NVRTC_WIRE_ADD_NAME_EXPRESSION) &&
                  nvk_nvrtc_wire_read_u64(input, &total_size) &&
@@ -337,9 +338,11 @@ static bool read_request_file(const char *path, struct worker_request *request,
 
     request->operation = operation;
     request->compile.program_name_is_null = true;
-    if (operation == NVK_NVRTC_WIRE_QUERY_VERSION &&
+    if ((operation == NVK_NVRTC_WIRE_QUERY_VERSION ||
+         operation == NVK_NVRTC_WIRE_QUERY_SUPPORTED_ARCHS) &&
         total_size != NVK_NVRTC_WIRE_REQUEST_HEADER_SIZE) {
-        set_error(error, error_capacity, "version query has unexpected payload");
+        set_error(error, error_capacity,
+                  "NVRTC query has unexpected request payload");
         fclose(input);
         return false;
     }
@@ -404,6 +407,28 @@ static bool response_size(const struct worker_request *request,
         *size_out = total;
         return true;
     }
+    if (request->operation == NVK_NVRTC_WIRE_QUERY_SUPPORTED_ARCHS) {
+        if (!reply || !size_out ||
+            reply->supported_arch_list_count > NVK_NVRTC_MAX_SUPPORTED_ARCHS ||
+            (reply->supported_arch_list_count && !reply->supported_arches) ||
+            (reply->arch_count_status == NVRTC_SUCCESS &&
+             (reply->supported_arch_count < 0 ||
+              (unsigned)reply->supported_arch_count >
+                  NVK_NVRTC_MAX_SUPPORTED_ARCHS)) ||
+            (reply->arch_list_status == NVRTC_SUCCESS &&
+             (reply->arch_count_status != NVRTC_SUCCESS ||
+              reply->supported_arch_list_count !=
+                  (size_t)reply->supported_arch_count)) ||
+            (reply->arch_list_status != NVRTC_SUCCESS &&
+             reply->supported_arch_list_count != 0) ||
+            !add_response_size(
+                &total, NVK_NVRTC_WIRE_QUERY_ARCHS_RESPONSE_FIXED_SIZE) ||
+            !add_response_size(&total,
+                               reply->supported_arch_list_count * sizeof(int32_t)))
+            return false;
+        *size_out = total;
+        return true;
+    }
     if (request->operation == NVK_NVRTC_WIRE_ADD_NAME_EXPRESSION) {
         *size_out = total;
         return true;
@@ -421,6 +446,14 @@ static bool response_size(const struct worker_request *request,
          reply->cubin_data_size != reply->cubin_size) ||
         (reply->cubin_get_status != NVRTC_SUCCESS &&
          reply->cubin_data_size != 0) ||
+        (reply->ltoir_get_status == NVRTC_SUCCESS &&
+         reply->ltoir_data_size != reply->ltoir_size) ||
+        (reply->ltoir_get_status != NVRTC_SUCCESS &&
+         reply->ltoir_data_size != 0) ||
+        (reply->nvvm_get_status == NVRTC_SUCCESS &&
+         reply->nvvm_data_size != reply->nvvm_size) ||
+        (reply->nvvm_get_status != NVRTC_SUCCESS &&
+         reply->nvvm_data_size != 0) ||
         (reply->log_get_status == NVRTC_SUCCESS &&
          reply->log_data_size != reply->log_size) ||
         (reply->log_get_status != NVRTC_SUCCESS && reply->log_data_size != 0) ||
@@ -428,13 +461,20 @@ static bool response_size(const struct worker_request *request,
                       NVK_NVRTC_MAX_PTX_BYTES, true) ||
         !valid_output(reply->cubin, reply->cubin_size, reply->cubin_data_size,
                       NVK_NVRTC_MAX_CUBIN_BYTES, false) ||
+        !valid_output(reply->ltoir, reply->ltoir_size,
+                      reply->ltoir_data_size, NVK_NVRTC_MAX_LTOIR_BYTES,
+                      false) ||
+        !valid_output(reply->nvvm, reply->nvvm_size,
+                      reply->nvvm_data_size, NVK_NVRTC_MAX_NVVM_BYTES, false) ||
         !valid_output(reply->log, reply->log_size, reply->log_data_size,
                       NVK_NVRTC_MAX_LOG_BYTES, true) ||
         !add_response_size(&total,
                            NVK_NVRTC_WIRE_COMPILE_RESPONSE_FIXED_SIZE) ||
         !add_response_size(&total, reply->ptx_data_size) ||
         !add_response_size(&total, reply->cubin_data_size) ||
-        !add_response_size(&total, reply->log_data_size))
+        !add_response_size(&total, reply->log_data_size) ||
+        !add_response_size(&total, reply->ltoir_data_size) ||
+        !add_response_size(&total, reply->nvvm_data_size))
         return false;
 
     for (size_t index = 0; index < reply->lowered_name_count; ++index) {
@@ -458,6 +498,8 @@ static bool write_response(FILE *output, const struct worker_request *request,
     uint64_t total_size = 0;
     uint32_t operation = request->operation;
     nvrtcResult status = reply ? reply->status : NVRTC_ERROR_INTERNAL_ERROR;
+    if (reply && operation == NVK_NVRTC_WIRE_QUERY_SUPPORTED_ARCHS)
+        status = reply->arch_count_status;
     if (!response_size(request, reply, &total_size))
         return false;
     if (!nvk_nvrtc_wire_write_bytes(output, NVK_NVRTC_WIRE_RESPONSE_MAGIC,
@@ -472,6 +514,22 @@ static bool write_response(FILE *output, const struct worker_request *request,
         if (!nvk_nvrtc_wire_write_i32(output, reply->version_major) ||
             !nvk_nvrtc_wire_write_i32(output, reply->version_minor))
             return false;
+    } else if (operation == NVK_NVRTC_WIRE_QUERY_SUPPORTED_ARCHS) {
+        if (!nvk_nvrtc_wire_write_i32(output,
+                                     (int32_t)reply->arch_count_status) ||
+            !nvk_nvrtc_wire_write_i32(output,
+                                     (int32_t)reply->arch_list_status) ||
+            !nvk_nvrtc_wire_write_i32(output,
+                                     reply->supported_arch_count) ||
+            reply->supported_arch_list_count > UINT32_MAX ||
+            !nvk_nvrtc_wire_write_u32(
+                output, (uint32_t)reply->supported_arch_list_count))
+            return false;
+        for (size_t index = 0; index < reply->supported_arch_list_count; ++index) {
+            if (!nvk_nvrtc_wire_write_i32(
+                    output, (int32_t)reply->supported_arches[index]))
+                return false;
+        }
     } else if (operation == NVK_NVRTC_WIRE_ADD_NAME_EXPRESSION) {
         /* The header carries nvrtcAddNameExpression's exact return value. */
     } else {
@@ -482,6 +540,10 @@ static bool write_response(FILE *output, const struct worker_request *request,
             !nvk_nvrtc_wire_write_i32(output, (int32_t)reply->cubin_get_status) ||
             !nvk_nvrtc_wire_write_i32(output, (int32_t)reply->log_status) ||
             !nvk_nvrtc_wire_write_i32(output, (int32_t)reply->log_get_status) ||
+            !nvk_nvrtc_wire_write_i32(output, (int32_t)reply->ltoir_status) ||
+            !nvk_nvrtc_wire_write_i32(output, (int32_t)reply->ltoir_get_status) ||
+            !nvk_nvrtc_wire_write_i32(output, (int32_t)reply->nvvm_status) ||
+            !nvk_nvrtc_wire_write_i32(output, (int32_t)reply->nvvm_get_status) ||
             !nvk_nvrtc_wire_write_u32(output, lowered_count) ||
             !nvk_nvrtc_wire_write_u32(output, 0) ||
             !nvk_nvrtc_wire_write_u64(output, reply->ptx_size) ||
@@ -490,12 +552,20 @@ static bool write_response(FILE *output, const struct worker_request *request,
             !nvk_nvrtc_wire_write_u64(output, reply->cubin_data_size) ||
             !nvk_nvrtc_wire_write_u64(output, reply->log_size) ||
             !nvk_nvrtc_wire_write_u64(output, reply->log_data_size) ||
+            !nvk_nvrtc_wire_write_u64(output, reply->ltoir_size) ||
+            !nvk_nvrtc_wire_write_u64(output, reply->ltoir_data_size) ||
+            !nvk_nvrtc_wire_write_u64(output, reply->nvvm_size) ||
+            !nvk_nvrtc_wire_write_u64(output, reply->nvvm_data_size) ||
             !nvk_nvrtc_wire_write_bytes(output, reply->ptx,
                                         reply->ptx_data_size) ||
             !nvk_nvrtc_wire_write_bytes(output, reply->cubin,
                                         reply->cubin_data_size) ||
             !nvk_nvrtc_wire_write_bytes(output, reply->log,
-                                        reply->log_data_size))
+                                        reply->log_data_size) ||
+            !nvk_nvrtc_wire_write_bytes(output, reply->ltoir,
+                                        reply->ltoir_data_size) ||
+            !nvk_nvrtc_wire_write_bytes(output, reply->nvvm,
+                                        reply->nvvm_data_size))
             return false;
         for (size_t index = 0; index < reply->lowered_name_count; ++index) {
             const struct nvk_nvrtc_lowered_name *name =
@@ -517,7 +587,10 @@ static void free_reply(struct nvk_nvrtc_reply *reply)
         return;
     free(reply->ptx);
     free(reply->cubin);
+    free(reply->ltoir);
+    free(reply->nvvm);
     free(reply->log);
+    free(reply->supported_arches);
     for (size_t index = 0; index < reply->lowered_name_count; ++index)
         free(reply->lowered_names[index].value);
     free(reply->lowered_names);
@@ -649,6 +722,8 @@ int main(int argc, char **argv)
     struct nvk_nvrtc_reply reply = {0};
     if (request.operation == NVK_NVRTC_WIRE_QUERY_VERSION) {
         transport = nvk_nvrtc_vendor_query_version(&vendor, &reply);
+    } else if (request.operation == NVK_NVRTC_WIRE_QUERY_SUPPORTED_ARCHS) {
+        transport = nvk_nvrtc_vendor_query_supported_archs(&vendor, &reply);
     } else if (request.operation == NVK_NVRTC_WIRE_ADD_NAME_EXPRESSION) {
         transport = nvk_nvrtc_vendor_add_name_expression(
             &vendor, &request.compile, &reply);

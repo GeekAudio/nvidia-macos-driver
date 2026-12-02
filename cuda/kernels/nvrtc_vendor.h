@@ -24,6 +24,11 @@ nvk_nvrtc_vendor_query_version(struct nvk_nvrtc_vendor_context *context,
                                struct nvk_nvrtc_reply *reply);
 
 enum nvk_nvrtc_transport_status
+nvk_nvrtc_vendor_query_supported_archs(
+    struct nvk_nvrtc_vendor_context *context,
+    struct nvk_nvrtc_reply *reply);
+
+enum nvk_nvrtc_transport_status
 nvk_nvrtc_vendor_compile(struct nvk_nvrtc_vendor_context *context,
                          const struct nvk_nvrtc_compile_request *request,
                          struct nvk_nvrtc_reply *reply);

@@ -20,8 +20,11 @@ extern "C" {
 #define NVK_NVRTC_MAX_TOTAL_OPTION_BYTES ((size_t)2u * 1024u * 1024u)
 #define NVK_NVRTC_MAX_NAME_EXPRESSIONS 256u
 #define NVK_NVRTC_MAX_NAME_EXPRESSION_BYTES 16384u
+#define NVK_NVRTC_MAX_SUPPORTED_ARCHS 256u
 #define NVK_NVRTC_MAX_PTX_BYTES ((size_t)128u * 1024u * 1024u)
 #define NVK_NVRTC_MAX_CUBIN_BYTES ((size_t)128u * 1024u * 1024u)
+#define NVK_NVRTC_MAX_LTOIR_BYTES ((size_t)128u * 1024u * 1024u)
+#define NVK_NVRTC_MAX_NVVM_BYTES ((size_t)128u * 1024u * 1024u)
 #define NVK_NVRTC_MAX_LOG_BYTES ((size_t)8u * 1024u * 1024u)
 #define NVK_NVRTC_WORKER_TIMEOUT_SECONDS 180
 #define NVK_NVRTC_STATUS_NOT_CALLED ((nvrtcResult)-1)
@@ -52,7 +55,8 @@ struct nvk_nvrtc_compile_request {
 enum nvk_nvrtc_operation {
     NVK_NVRTC_OPERATION_QUERY_VERSION = 0,
     NVK_NVRTC_OPERATION_COMPILE = 1,
-    NVK_NVRTC_OPERATION_ADD_NAME_EXPRESSION = 2
+    NVK_NVRTC_OPERATION_ADD_NAME_EXPRESSION = 2,
+    NVK_NVRTC_OPERATION_QUERY_SUPPORTED_ARCHS = 3
 };
 
 enum nvk_nvrtc_transport_status {
@@ -73,6 +77,11 @@ struct nvk_nvrtc_reply {
     nvrtcResult status;
     int version_major;
     int version_minor;
+    nvrtcResult arch_count_status;
+    nvrtcResult arch_list_status;
+    int supported_arch_count;
+    int *supported_arches;
+    size_t supported_arch_list_count;
     nvrtcResult ptx_status;
     nvrtcResult ptx_get_status;
     char *ptx;
@@ -83,6 +92,16 @@ struct nvk_nvrtc_reply {
     char *cubin;
     size_t cubin_size;
     size_t cubin_data_size;
+    nvrtcResult ltoir_status;
+    nvrtcResult ltoir_get_status;
+    char *ltoir;
+    size_t ltoir_size;
+    size_t ltoir_data_size;
+    nvrtcResult nvvm_status;
+    nvrtcResult nvvm_get_status;
+    char *nvvm;
+    size_t nvvm_size;
+    size_t nvvm_data_size;
     nvrtcResult log_status;
     nvrtcResult log_get_status;
     char *log;
@@ -94,6 +113,9 @@ struct nvk_nvrtc_reply {
 
 enum nvk_nvrtc_transport_status
 nvk_nvrtc_backend_query_version(struct nvk_nvrtc_reply *reply);
+
+enum nvk_nvrtc_transport_status
+nvk_nvrtc_backend_query_supported_archs(struct nvk_nvrtc_reply *reply);
 
 enum nvk_nvrtc_transport_status
 nvk_nvrtc_backend_compile(const struct nvk_nvrtc_compile_request *request,

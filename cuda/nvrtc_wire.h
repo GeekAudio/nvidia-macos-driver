@@ -4,11 +4,12 @@
 #include <stdint.h>
 #include <stdio.h>
 
-/* Private nvrtc_compile request/response protocol. Integers are little-endian;
+/* Private nvrtc_compile request/response protocol v2. Integers are little-endian;
  * no native structs, pointers, or enum storage is written to the files.
  *
- * Request: magic[8], u32 version, u32 operation, u64 total_size. A version
- * query has no payload. A compile or add-expression request then has u32 header_count,
+ * Request: magic[8], u32 version, u32 operation, u64 total_size. Version and
+ * supported-architecture queries have no payload. A compile or add-expression
+ * request then has u32 header_count,
  * u32 option_count, u32 expression_count, u32 program_name_is_null,
  * u64 source_size, u32 program_name_size, u32 reserved, source bytes,
  * program-name bytes, ordered headers, options, and name expressions.
@@ -17,29 +18,35 @@
  * A null program name is distinguished from an empty name.
  *
  * Response: magic[8], u32 version, u32 operation, i32 nvrtcResult,
- * u64 total_size. A version query appends i32 major/minor. An add-expression
- * response has no payload. A compile response appends six i32 per-artifact
- * size/get nvrtcResults (PTX, CUBIN, log), u32 lowered_name_count, u32
- * reserved, and six u64 values (PTX size/data-size, CUBIN size/data-size, log
- * size/data-size), then output bytes. PTX and log sizes include NUL; cubin size
- * is binary length. Each lowered-name record is i32 AddNameExpression result,
- * i32 GetLoweredName result, u32 size, and name bytes (including NUL on
- * success). The signed status -1 means the vendor call was not reached. The
- * record count equals the requested expression count, preserving order.
+ * u64 total_size. A version query appends i32 major/minor. An architecture
+ * query appends i32 count status, i32 list status, i32 reported count,
+ * u32 stored count, then stored_count i32 architecture values. Its top-level
+ * status mirrors GetNumSupportedArchs; the list status is independent. An
+ * add-expression response has no payload. A compile response appends ten i32
+ * per-artifact size/get nvrtcResults (PTX, CUBIN, log, LTO IR, deprecated
+ * NVVM IR), u32 lowered_name_count, u32 reserved, and ten u64 values (size and
+ * data-size for those five artifacts), then output bytes in the same order.
+ * PTX and log sizes include NUL; cubin/LTO/NVVM payloads are opaque bytes.
+ * Each lowered-name record is i32 AddNameExpression result, i32 GetLoweredName
+ * result, u32 size, and name bytes (including NUL on success). The signed
+ * status -1 means the vendor call was not reached. The record count equals
+ * the requested expression count, preserving order.
  */
-#define NVK_NVRTC_WIRE_VERSION 1u
-#define NVK_NVRTC_WIRE_REQUEST_MAGIC "NVRTCRQ1"
-#define NVK_NVRTC_WIRE_RESPONSE_MAGIC "NVRTCRS1"
+#define NVK_NVRTC_WIRE_VERSION 2u
+#define NVK_NVRTC_WIRE_REQUEST_MAGIC "NVRTCRQ2"
+#define NVK_NVRTC_WIRE_RESPONSE_MAGIC "NVRTCRS2"
 #define NVK_NVRTC_WIRE_MAGIC_SIZE 8u
 #define NVK_NVRTC_WIRE_REQUEST_HEADER_SIZE 24u
 #define NVK_NVRTC_WIRE_RESPONSE_HEADER_SIZE 28u
 #define NVK_NVRTC_WIRE_COMPILE_REQUEST_FIXED_SIZE 32u
-#define NVK_NVRTC_WIRE_COMPILE_RESPONSE_FIXED_SIZE 80u
+#define NVK_NVRTC_WIRE_QUERY_ARCHS_RESPONSE_FIXED_SIZE 16u
+#define NVK_NVRTC_WIRE_COMPILE_RESPONSE_FIXED_SIZE 128u
 
 enum nvk_nvrtc_wire_operation {
     NVK_NVRTC_WIRE_QUERY_VERSION = 0,
     NVK_NVRTC_WIRE_COMPILE = 1,
-    NVK_NVRTC_WIRE_ADD_NAME_EXPRESSION = 2
+    NVK_NVRTC_WIRE_ADD_NAME_EXPRESSION = 2,
+    NVK_NVRTC_WIRE_QUERY_SUPPORTED_ARCHS = 3
 };
 
 static inline int nvk_nvrtc_wire_read_bytes(FILE *file,

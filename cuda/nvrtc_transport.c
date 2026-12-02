@@ -26,7 +26,7 @@ extern char **environ;
 
 #define NVK_NVRTC_WORKER_NAME "nvrtc_compile"
 #define NVK_NVRTC_MAX_REQUEST_BYTES ((uint64_t)256u * 1024u * 1024u)
-#define NVK_NVRTC_MAX_RESPONSE_BYTES ((uint64_t)300u * 1024u * 1024u)
+#define NVK_NVRTC_MAX_RESPONSE_BYTES ((uint64_t)640u * 1024u * 1024u)
 
 static int g_nvrtc_transport_anchor;
 
@@ -175,7 +175,8 @@ write_request_file(FILE *file,
         !nvk_nvrtc_wire_write_u32(file, (uint32_t)operation) ||
         !nvk_nvrtc_wire_write_u64(file, request_size))
         return false;
-    if (operation == NVK_NVRTC_OPERATION_QUERY_VERSION)
+    if (operation == NVK_NVRTC_OPERATION_QUERY_VERSION ||
+        operation == NVK_NVRTC_OPERATION_QUERY_SUPPORTED_ARCHS)
         return fflush(file) == 0;
     if (!request ||
         !nvk_nvrtc_wire_write_u32(file, (uint32_t)request->header_count) ||
@@ -674,6 +675,53 @@ parse_response(FILE *file,
             reply->version_major = major;
             reply->version_minor = minor;
         }
+    } else if (operation == NVK_NVRTC_OPERATION_QUERY_SUPPORTED_ARCHS) {
+        int32_t count_status;
+        int32_t list_status;
+        int32_t reported_count;
+        uint32_t stored_count;
+        uint64_t payload_total = NVK_NVRTC_WIRE_RESPONSE_HEADER_SIZE +
+                                 NVK_NVRTC_WIRE_QUERY_ARCHS_RESPONSE_FIXED_SIZE;
+        if (actual_size < payload_total ||
+            !nvk_nvrtc_wire_read_i32(file, &count_status) ||
+            (count_status != (int32_t)NVK_NVRTC_STATUS_NOT_CALLED &&
+             !valid_result(count_status)) ||
+            top_status != count_status ||
+            !nvk_nvrtc_wire_read_i32(file, &list_status) ||
+            (list_status != (int32_t)NVK_NVRTC_STATUS_NOT_CALLED &&
+             !valid_result(list_status)) ||
+            !nvk_nvrtc_wire_read_i32(file, &reported_count) ||
+            !nvk_nvrtc_wire_read_u32(file, &stored_count) ||
+            stored_count > NVK_NVRTC_MAX_SUPPORTED_ARCHS ||
+            (count_status == NVRTC_SUCCESS && reported_count < 0) ||
+            (count_status != NVRTC_SUCCESS &&
+             (list_status != (int32_t)NVK_NVRTC_STATUS_NOT_CALLED ||
+              stored_count != 0)) ||
+            (list_status == NVRTC_SUCCESS &&
+             (count_status != NVRTC_SUCCESS ||
+              (uint32_t)reported_count != stored_count)) ||
+            (list_status != NVRTC_SUCCESS && stored_count != 0))
+            return false;
+        reply->arch_count_status = (nvrtcResult)count_status;
+        reply->arch_list_status = (nvrtcResult)list_status;
+        reply->supported_arch_count = reported_count;
+        reply->supported_arch_list_count = stored_count;
+        if (stored_count) {
+            reply->supported_arches =
+                malloc((size_t)stored_count * sizeof(*reply->supported_arches));
+            if (!reply->supported_arches)
+                return false;
+            for (size_t i = 0; i < stored_count; i++) {
+                int32_t architecture;
+                if (!nvk_nvrtc_wire_read_i32(file, &architecture))
+                    return false;
+                reply->supported_arches[i] = architecture;
+            }
+            if (!add_u64(&payload_total, (uint64_t)stored_count * 4u))
+                return false;
+        }
+        if (payload_total != actual_size)
+            return false;
     } else if (operation == NVK_NVRTC_OPERATION_ADD_NAME_EXPRESSION) {
         if (actual_size != NVK_NVRTC_WIRE_RESPONSE_HEADER_SIZE)
             return false;
@@ -686,6 +734,10 @@ parse_response(FILE *file,
         uint64_t cubin_data_size;
         uint64_t log_size;
         uint64_t log_data_size;
+        uint64_t ltoir_size;
+        uint64_t ltoir_data_size;
+        uint64_t nvvm_size;
+        uint64_t nvvm_data_size;
         uint64_t payload_total = NVK_NVRTC_WIRE_RESPONSE_HEADER_SIZE +
                                  NVK_NVRTC_WIRE_COMPILE_RESPONSE_FIXED_SIZE;
 
@@ -696,6 +748,10 @@ parse_response(FILE *file,
                                   &reply->cubin_get_status) ||
             !read_artifact_status(file, &reply->log_status,
                                   &reply->log_get_status) ||
+            !read_artifact_status(file, &reply->ltoir_status,
+                                  &reply->ltoir_get_status) ||
+            !read_artifact_status(file, &reply->nvvm_status,
+                                  &reply->nvvm_get_status) ||
             !nvk_nvrtc_wire_read_u32(file, &lowered_count) ||
             !nvk_nvrtc_wire_read_u32(file, &reserved) || reserved != 0 ||
             !nvk_nvrtc_wire_read_u64(file, &ptx_size) ||
@@ -704,6 +760,10 @@ parse_response(FILE *file,
             !nvk_nvrtc_wire_read_u64(file, &cubin_data_size) ||
             !nvk_nvrtc_wire_read_u64(file, &log_size) ||
             !nvk_nvrtc_wire_read_u64(file, &log_data_size) ||
+            !nvk_nvrtc_wire_read_u64(file, &ltoir_size) ||
+            !nvk_nvrtc_wire_read_u64(file, &ltoir_data_size) ||
+            !nvk_nvrtc_wire_read_u64(file, &nvvm_size) ||
+            !nvk_nvrtc_wire_read_u64(file, &nvvm_data_size) ||
             (lowered_count != expected_expression_count &&
              !(lowered_count == 0 && reply->status != NVRTC_SUCCESS)) ||
             ptx_size > NVK_NVRTC_MAX_PTX_BYTES ||
@@ -712,28 +772,46 @@ parse_response(FILE *file,
             cubin_data_size > NVK_NVRTC_MAX_CUBIN_BYTES ||
             log_size > NVK_NVRTC_MAX_LOG_BYTES ||
             log_data_size > NVK_NVRTC_MAX_LOG_BYTES ||
+            ltoir_size > NVK_NVRTC_MAX_LTOIR_BYTES ||
+            ltoir_data_size > NVK_NVRTC_MAX_LTOIR_BYTES ||
+            nvvm_size > NVK_NVRTC_MAX_NVVM_BYTES ||
+            nvvm_data_size > NVK_NVRTC_MAX_NVVM_BYTES ||
             (reply->ptx_get_status == NVRTC_SUCCESS &&
              ptx_data_size != ptx_size) ||
             (reply->cubin_get_status == NVRTC_SUCCESS &&
              cubin_data_size != cubin_size) ||
             (reply->log_get_status == NVRTC_SUCCESS &&
              log_data_size != log_size) ||
+            (reply->ltoir_get_status == NVRTC_SUCCESS &&
+             ltoir_data_size != ltoir_size) ||
+            (reply->nvvm_get_status == NVRTC_SUCCESS &&
+             nvvm_data_size != nvvm_size) ||
             (reply->ptx_get_status != NVRTC_SUCCESS && ptx_data_size != 0) ||
             (reply->cubin_get_status != NVRTC_SUCCESS &&
              cubin_data_size != 0) ||
             (reply->log_get_status != NVRTC_SUCCESS && log_data_size != 0))
             return false;
+        if ((reply->ltoir_get_status != NVRTC_SUCCESS &&
+             ltoir_data_size != 0) ||
+            (reply->nvvm_get_status != NVRTC_SUCCESS && nvvm_data_size != 0))
+            return false;
 
         if (!add_u64(&payload_total, ptx_data_size) ||
             !add_u64(&payload_total, cubin_data_size) ||
-            !add_u64(&payload_total, log_data_size))
+            !add_u64(&payload_total, log_data_size) ||
+            !add_u64(&payload_total, ltoir_data_size) ||
+            !add_u64(&payload_total, nvvm_data_size))
             return false;
         if (!read_buffer(file, ptx_data_size, NVK_NVRTC_MAX_PTX_BYTES,
                          &reply->ptx) ||
             !read_buffer(file, cubin_data_size, NVK_NVRTC_MAX_CUBIN_BYTES,
                          &reply->cubin) ||
             !read_buffer(file, log_data_size, NVK_NVRTC_MAX_LOG_BYTES,
-                         &reply->log))
+                         &reply->log) ||
+            !read_buffer(file, ltoir_data_size, NVK_NVRTC_MAX_LTOIR_BYTES,
+                         &reply->ltoir) ||
+            !read_buffer(file, nvvm_data_size, NVK_NVRTC_MAX_NVVM_BYTES,
+                         &reply->nvvm))
             return false;
         if ((reply->ptx_get_status == NVRTC_SUCCESS && ptx_data_size &&
              (reply->ptx[ptx_data_size - 1u] != '\0' ||
@@ -748,6 +826,10 @@ parse_response(FILE *file,
         reply->cubin_data_size = (size_t)cubin_data_size;
         reply->log_size = (size_t)log_size;
         reply->log_data_size = (size_t)log_data_size;
+        reply->ltoir_size = (size_t)ltoir_size;
+        reply->ltoir_data_size = (size_t)ltoir_data_size;
+        reply->nvvm_size = (size_t)nvvm_size;
+        reply->nvvm_data_size = (size_t)nvvm_data_size;
 
         if (lowered_count) {
             if (lowered_count > NVK_NVRTC_MAX_NAME_EXPRESSIONS)
@@ -821,7 +903,8 @@ invoke_worker(enum nvk_nvrtc_operation operation,
     if (!reply)
         return NVK_NVRTC_TRANSPORT_ERROR;
     memset(reply, 0, sizeof(*reply));
-    if (operation != NVK_NVRTC_OPERATION_QUERY_VERSION) {
+    if (operation == NVK_NVRTC_OPERATION_COMPILE ||
+        operation == NVK_NVRTC_OPERATION_ADD_NAME_EXPRESSION) {
         result = validate_request(request, &request_size, reply);
         if (result != NVK_NVRTC_TRANSPORT_SUCCESS)
             return result;
@@ -834,6 +917,9 @@ invoke_worker(enum nvk_nvrtc_operation operation,
         } else {
             return transport_error(reply, "unknown NVRTC operation");
         }
+    } else if (operation != NVK_NVRTC_OPERATION_QUERY_VERSION &&
+               operation != NVK_NVRTC_OPERATION_QUERY_SUPPORTED_ARCHS) {
+        return transport_error(reply, "unknown NVRTC operation");
     }
     if (!worker_path(worker, sizeof(worker)))
         return transport_error(reply,
@@ -962,6 +1048,12 @@ nvk_nvrtc_backend_query_version(struct nvk_nvrtc_reply *reply)
 }
 
 enum nvk_nvrtc_transport_status
+nvk_nvrtc_backend_query_supported_archs(struct nvk_nvrtc_reply *reply)
+{
+    return invoke_worker(NVK_NVRTC_OPERATION_QUERY_SUPPORTED_ARCHS, NULL, reply);
+}
+
+enum nvk_nvrtc_transport_status
 nvk_nvrtc_backend_compile(const struct nvk_nvrtc_compile_request *request,
                           struct nvk_nvrtc_reply *reply)
 {
@@ -984,7 +1076,10 @@ nvk_nvrtc_backend_free_reply(struct nvk_nvrtc_reply *reply)
         return;
     free(reply->ptx);
     free(reply->cubin);
+    free(reply->ltoir);
+    free(reply->nvvm);
     free(reply->log);
+    free(reply->supported_arches);
     for (size_t i = 0; i < reply->lowered_name_count; i++)
         free(reply->lowered_names[i].value);
     free(reply->lowered_names);

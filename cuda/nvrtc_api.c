@@ -46,6 +46,8 @@ struct _nvrtcProgram {
     struct nvk_nvrtc_blob ptx;
     struct nvk_nvrtc_blob cubin;
     struct nvk_nvrtc_blob log;
+    struct nvk_nvrtc_blob nvvm;
+    struct nvk_nvrtc_blob ltoir;
 };
 
 static const char *const kErrorStrings[] = {
@@ -104,6 +106,12 @@ initialize_reply(struct nvk_nvrtc_reply *reply)
     reply->ptx_get_status = NVK_NVRTC_STATUS_NOT_CALLED;
     reply->cubin_status = NVK_NVRTC_STATUS_NOT_CALLED;
     reply->cubin_get_status = NVK_NVRTC_STATUS_NOT_CALLED;
+    reply->arch_count_status = NVK_NVRTC_STATUS_NOT_CALLED;
+    reply->arch_list_status = NVK_NVRTC_STATUS_NOT_CALLED;
+    reply->ltoir_status = NVK_NVRTC_STATUS_NOT_CALLED;
+    reply->ltoir_get_status = NVK_NVRTC_STATUS_NOT_CALLED;
+    reply->nvvm_status = NVK_NVRTC_STATUS_NOT_CALLED;
+    reply->nvvm_get_status = NVK_NVRTC_STATUS_NOT_CALLED;
     reply->log_status = NVK_NVRTC_STATUS_NOT_CALLED;
     reply->log_get_status = NVK_NVRTC_STATUS_NOT_CALLED;
 }
@@ -167,6 +175,8 @@ free_compilation_state(nvrtcProgram program)
 {
     free_blob(&program->ptx);
     free_blob(&program->cubin);
+    free_blob(&program->ltoir);
+    free_blob(&program->nvvm);
     free_blob(&program->log);
     for (size_t index = 0; index < program->expression_count; ++index) {
         program->expressions[index].lowered = NULL;
@@ -181,7 +191,9 @@ initialize_precompile_state(nvrtcProgram program)
 {
     return initialize_empty_blob(&program->ptx, true) &&
            initialize_empty_blob(&program->cubin, false) &&
-           initialize_empty_blob(&program->log, true);
+           initialize_empty_blob(&program->log, true) &&
+           initialize_empty_blob(&program->nvvm, false) &&
+           initialize_empty_blob(&program->ltoir, false);
 }
 
 static void
@@ -206,6 +218,8 @@ destroy_program_storage(nvrtcProgram program)
     free_blob(&program->ptx);
     free_blob(&program->cubin);
     free_blob(&program->log);
+    free_blob(&program->nvvm);
+    free_blob(&program->ltoir);
     program->magic = 0;
     (void)pthread_mutex_destroy(&program->mutex);
     free(program);
@@ -349,6 +363,8 @@ store_compile_reply(nvrtcProgram program,
     if (!worker_succeeded) {
         set_blob_error(&program->ptx, compile_status);
         set_blob_error(&program->cubin, compile_status);
+        set_blob_error(&program->ltoir, compile_status);
+        set_blob_error(&program->nvvm, compile_status);
         if (reply->log && reply->log_data_size) {
             move_reply_blob(&program->log, &reply->log,
                             &reply->log_size, &reply->log_data_size,
@@ -368,6 +384,14 @@ store_compile_reply(nvrtcProgram program,
     move_reply_blob(&program->cubin, &reply->cubin,
                     &reply->cubin_size, &reply->cubin_data_size,
                     reply->cubin_status, reply->cubin_get_status,
+                    compile_status);
+    move_reply_blob(&program->ltoir, &reply->ltoir,
+                    &reply->ltoir_size, &reply->ltoir_data_size,
+                    reply->ltoir_status, reply->ltoir_get_status,
+                    compile_status);
+    move_reply_blob(&program->nvvm, &reply->nvvm,
+                    &reply->nvvm_size, &reply->nvvm_data_size,
+                    reply->nvvm_status, reply->nvvm_get_status,
                     compile_status);
     move_reply_blob(&program->log, &reply->log,
                     &reply->log_size, &reply->log_data_size,
@@ -445,6 +469,68 @@ nvrtcVersion(int *major, int *minor)
     if (transport == NVK_NVRTC_TRANSPORT_SUCCESS && result == NVRTC_SUCCESS) {
         *major = reply.version_major;
         *minor = reply.version_minor;
+    }
+    nvk_nvrtc_backend_free_reply(&reply);
+    return result;
+}
+
+nvrtcResult
+nvrtcGetNumSupportedArchs(int *num_archs)
+{
+    if (!num_archs)
+        return NVRTC_ERROR_INVALID_INPUT;
+    struct nvk_nvrtc_reply reply;
+    initialize_reply(&reply);
+    enum nvk_nvrtc_transport_status transport =
+        nvk_nvrtc_backend_query_supported_archs(&reply);
+    nvrtcResult result;
+    if (transport != NVK_NVRTC_TRANSPORT_SUCCESS) {
+        result = transport_result(transport);
+    } else if (!valid_result(reply.arch_count_status)) {
+        result = NVRTC_ERROR_INTERNAL_ERROR;
+    } else {
+        result = reply.arch_count_status;
+        if (result == NVRTC_SUCCESS && reply.supported_arch_count < 0)
+            result = NVRTC_ERROR_INTERNAL_ERROR;
+        if (result == NVRTC_SUCCESS)
+            *num_archs = reply.supported_arch_count;
+    }
+    nvk_nvrtc_backend_free_reply(&reply);
+    return result;
+}
+
+nvrtcResult
+nvrtcGetSupportedArchs(int *supported_archs)
+{
+    if (!supported_archs)
+        return NVRTC_ERROR_INVALID_INPUT;
+    struct nvk_nvrtc_reply reply;
+    initialize_reply(&reply);
+    enum nvk_nvrtc_transport_status transport =
+        nvk_nvrtc_backend_query_supported_archs(&reply);
+    nvrtcResult result;
+    if (transport != NVK_NVRTC_TRANSPORT_SUCCESS) {
+        result = transport_result(transport);
+    } else if (reply.arch_list_status == NVK_NVRTC_STATUS_NOT_CALLED) {
+        result = valid_result(reply.arch_count_status) &&
+                 reply.arch_count_status != NVRTC_SUCCESS
+            ? reply.arch_count_status : NVRTC_ERROR_INTERNAL_ERROR;
+    } else if (!valid_result(reply.arch_list_status)) {
+        result = NVRTC_ERROR_INTERNAL_ERROR;
+    } else {
+        result = reply.arch_list_status;
+        if (result == NVRTC_SUCCESS) {
+            if (reply.supported_arch_count < 0 ||
+                reply.supported_arch_list_count !=
+                    (size_t)reply.supported_arch_count ||
+                (reply.supported_arch_list_count && !reply.supported_arches) ||
+                reply.supported_arch_list_count > SIZE_MAX / sizeof(int)) {
+                result = NVRTC_ERROR_INTERNAL_ERROR;
+            } else if (reply.supported_arch_list_count) {
+                memcpy(supported_archs, reply.supported_arches,
+                       reply.supported_arch_list_count * sizeof(int));
+            }
+        }
     }
     nvk_nvrtc_backend_free_reply(&reply);
     return result;
@@ -864,6 +950,50 @@ nvrtcGetCUBIN(nvrtcProgram program, char *cubin)
     if (locked != NVRTC_SUCCESS)
         return locked;
     nvrtcResult result = blob_data(&program->cubin, cubin);
+    unlock_program(program);
+    return result;
+}
+
+nvrtcResult
+nvrtcGetNVVMSize(nvrtcProgram program, size_t *size_out)
+{
+    nvrtcResult locked = lock_program(program);
+    if (locked != NVRTC_SUCCESS)
+        return locked;
+    nvrtcResult result = blob_size(&program->nvvm, size_out);
+    unlock_program(program);
+    return result;
+}
+
+nvrtcResult
+nvrtcGetNVVM(nvrtcProgram program, char *nvvm)
+{
+    nvrtcResult locked = lock_program(program);
+    if (locked != NVRTC_SUCCESS)
+        return locked;
+    nvrtcResult result = blob_data(&program->nvvm, nvvm);
+    unlock_program(program);
+    return result;
+}
+
+nvrtcResult
+nvrtcGetLTOIRSize(nvrtcProgram program, size_t *size_out)
+{
+    nvrtcResult locked = lock_program(program);
+    if (locked != NVRTC_SUCCESS)
+        return locked;
+    nvrtcResult result = blob_size(&program->ltoir, size_out);
+    unlock_program(program);
+    return result;
+}
+
+nvrtcResult
+nvrtcGetLTOIR(nvrtcProgram program, char *ltoir)
+{
+    nvrtcResult locked = lock_program(program);
+    if (locked != NVRTC_SUCCESS)
+        return locked;
+    nvrtcResult result = blob_data(&program->ltoir, ltoir);
     unlock_program(program);
     return result;
 }

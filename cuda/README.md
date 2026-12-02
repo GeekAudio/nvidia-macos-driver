@@ -29,7 +29,8 @@ The build directory defaults to `cuda/build`; override it with `OUT=...`. `probe
 | --- | --- |
 | `libcuda_nvk.dylib` | Device query and UUID, a refcounted primary context plus one explicit context at a time, a current-context stack, device and pinned-host allocation, synchronous and asynchronous copies, byte memset, PTX/cubin linking, module/function lookup, and kernel launch on the default stream or an explicit stream. See [`cuda_subset.h`](cuda_subset.h). |
 | `libcudart_nvk.dylib` | Basic device, device and pinned-host allocation, synchronous and asynchronous copy, memset, synchronization, error APIs, `cudaLaunchKernelExC`, `cudaFuncGetAttributes`, and Clang-generated launch stubs for registered prebuilt cubins. Includes a CUDA 12.9 `cudaDeviceProp` v2 ABI, selected device attributes, pointer classification, budget-backed `cudaMemGetInfo` when `VK_EXT_memory_budget` is available, and stream capture-state inspection. |
-| `libnvrtc_nvk.dylib` | CUDA C++ source, in-memory headers, compiler options, template name expressions, compilation logs, PTX and CUBIN through a native macOS C ABI. A worker runs the original NVIDIA x86-64 compiler. |
+| `libnvrtc_nvk.dylib` | A macOS client can compile CUDA C++ with NVIDIA NVRTC, query its supported architectures, and retrieve PTX, CUBIN, device LTO IR, logs and lowered template names. |
+| `libnvJitLink_nvk.dylib` | A macOS client can link separately compiled GPU code with the NVIDIA 12.9 device linker. The public library and its worker run in user space. |
 | `libnvvm_nvk.dylib` | Public NVVM program, module, verify, compile, result and diagnostic APIs. The default worker uses Darwin LLVM NVPTX. Setting `NVK_CUDA_LIBNVVM` selects NVIDIA's Linux x86-64 compiler. |
 | `libcublas_nvk.dylib` | `cublasSgemm_v2`, `cublasGemmEx`, `cublasSgemmStridedBatched`, and `cublasGemmStridedBatchedEx` use the shared GEMM kernels. `GemmEx` supports FP32, FP16, and BF16 input storage with `CUBLAS_COMPUTE_32F` and limited output/algorithm combinations. `cublasStrsmBatched` supports FP32 left/right triangular solves, upper/lower matrices, N/T/C operations, unit/non-unit diagonals, device-resident pointer arrays and handle streams. |
 | `libcublasLt_nvk.dylib` | 16 cuBLASLt entry points for handles, matrix layouts, matmul descriptors/preferences, one heuristic result, and `cublasLtMatmul`. Its GEMM path supports FP32, FP16, and BF16 matrices with FP32 compute, row/column-major layouts, transpose, and strided batches/broadcast. |
@@ -52,6 +53,25 @@ NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/nvrtc_compile_run
 ```
 
 The native client source is in [the NVRTC example](tests/nvrtc_compile_run.c). To build a client, add the SDK include directory and link with `-L"$SDK/bin" -lnvrtc -lcuda` and an appropriate runtime search path. The reference interface is documented in [NVIDIA NVRTC 12.9](https://docs.nvidia.com/cuda/archive/12.9.1/nvrtc/index.html).
+
+### Link separately compiled CUDA device code
+
+Install the two matching compiler components with `bin/cache-nvrtc` and `bin/cache-nvjitlink`. Each accepts `--verify` for a local check or `--wheel FILE` for an offline install. The SDK includes the macOS libraries and workers. The cache helpers install the original NVIDIA 12.9.86 x86-64 compiler libraries separately.
+
+Compile each CUDA C++ translation unit with NVRTC using `-dlto` and `--relocatable-device-code=true`. Read each binary with `nvrtcGetLTOIRSize` and `nvrtcGetLTOIR`. Create an nvJitLink handle with `-lto` and `-arch=sm_86`, then add the units as `NVJITLINK_INPUT_LTOIR`. After `nvJitLinkComplete`, copy the linked cubin with `nvJitLinkGetLinkedCubin` and load it with `cuModuleLoadData`. A native client links with `-lnvrtc -lnvJitLink -lcuda`. [NVIDIA nvJitLink 12.9](https://docs.nvidia.com/cuda/archive/12.9.1/nvjitlink/index.html)
+
+From the extracted SDK, compile the two example translation units and pass them to the linker and GPU test.
+
+```sh
+./bin/nvrtc_lto --emit-dir ./nvrtc-lto
+./bin/nvjitlink_public --lto-dir ./nvrtc-lto
+```
+
+To repeat the cross-module SAXPY check with NVIDIA's unmodified CUDA Samples v12.9, download the pinned sample and run the command below. The verifier compares all 4,096 values at the precision the sample prints. [NVIDIA jitLto source](https://github.com/NVIDIA/cuda-samples/blob/cab7c66b4fcf35b09ea8fbc4c3c1a9272e92d997/Samples/4_CUDA_Libraries/jitLto/jitLto.cpp)
+
+```sh
+python3 tests/verify_jit_lto_sample.py /path/to/jitLto.cpp
+```
 
 ### Driver entry-point lookup
 

@@ -16,6 +16,11 @@ NVVM_HEADERS = nvvm_compile_internal.h nvvm_wire.h include/nvvm.h
 NVRTC = $(OUT)/libnvrtc_nvk.dylib
 NVRTC_HEADERS = nvrtc_compile_internal.h nvrtc_wire.h include/nvrtc.h
 NVRTC_WORKER = $(OUT)/nvrtc_compile
+NVJITLINK = $(OUT)/libnvJitLink_nvk.dylib
+NVJITLINK_HEADERS = nvjitlink_internal.h nvjitlink_wire.h include/nvJitLink.h
+NVJITLINK_WORKER = $(OUT)/nvjitlink_worker
+NVRTC_LTO_EMIT_DIR ?=
+NVJITLINK_LTO_DIR ?=
 VECTOR = $(OUT)/vector_add
 GEMM = $(OUT)/matmul
 CLANG_HOST_STUB = $(OUT)/clang_host_stub.o
@@ -40,13 +45,13 @@ DRIVER_SOURCES = backend.c va_guard.c cuda_subset.c device_info.c pitched_alloc.
 RUNTIME_SOURCES = runtime_api.c runtime_entrypoints.c runtime_launch.c runtime_pci.c runtime_pitched_alloc.c runtime_copy2d.c runtime_capabilities.c runtime_host_register.c runtime_occupancy.c fatbin_image.c
 ELF_HOST = ../dlss/elfhost.c ../dlss/lnxlibc.c
 ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
-ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libnvvm.dylib $(OUT)/libnvrtc.dylib
+ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libnvvm.dylib $(OUT)/libnvrtc.dylib $(OUT)/libnvJitLink.dylib
 
-.PHONY: all test test-driver-proc-address test-cudnn-pooling test-nvrtc-compile-run test-numba-nvrtc test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
+.PHONY: all test test-driver-proc-address test-cudnn-pooling test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
 all: $(OUT)/device_max_allocation_size
-all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublas_gemm_batched_ex $(OUT)/cublas_strsm_batched $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_activation $(OUT)/cudnn_graph $(OUT)/cudnn_pooling $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/legacy_argument_sizes $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin $(OUT)/host_register $(OUT)/driver_proc_address $(OUT)/nvrtc_compile_run $(NVRTC_WORKER)
+all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublas_gemm_batched_ex $(OUT)/cublas_strsm_batched $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_activation $(OUT)/cudnn_graph $(OUT)/cudnn_pooling $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/legacy_argument_sizes $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin $(OUT)/host_register $(OUT)/driver_proc_address $(OUT)/nvrtc_compile_run $(NVRTC_WORKER) $(NVJITLINK_WORKER) $(OUT)/nvrtc_lto $(OUT)/nvjitlink_public
 
 $(OUT):
 	mkdir -p "$@"
@@ -110,6 +115,19 @@ $(NVRTC): Makefile nvrtc_api.c nvrtc_transport.c $(NVRTC_HEADERS) $(NVRTC_WORKER
 $(OUT)/libnvrtc.dylib: $(NVRTC)
 	ln -sfn libnvrtc_nvk.dylib "$@"
 
+$(NVJITLINK): Makefile nvjitlink_api.c nvjitlink_transport.c $(NVJITLINK_HEADERS) $(NVJITLINK_WORKER) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib -pthread \
+	    -Wl,-install_name,@rpath/libnvJitLink_nvk.dylib '-Wl,-exported_symbol,_nvJitLink*' \
+	    '-Wl,-exported_symbol,___nvJitLink*_12_9' \
+	    nvjitlink_api.c nvjitlink_transport.c $(LDFLAGS) -o "$@"
+
+$(OUT)/libnvJitLink.dylib: $(NVJITLINK)
+	ln -sfn libnvJitLink_nvk.dylib "$@"
+
+$(NVJITLINK_WORKER): Makefile kernels/nvjitlink_worker.c nvjitlink_internal.h nvjitlink_wire.h kernels/nvvm_locale.c kernels/nvvm_locale.h $(ELF_HOST) $(ELF_HEADERS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I. -Iinclude -Ikernels -I../dlss -D_DARWIN_C_SOURCE -std=gnu11 $(WARNINGS) \
+	    kernels/nvjitlink_worker.c kernels/nvvm_locale.c $(ELF_HOST) -liconv -pthread $(LDFLAGS) -o "$@"
+
 $(NVRTC_WORKER): Makefile kernels/nvrtc_compile.c kernels/nvrtc_vendor.c kernels/nvrtc_vendor.h kernels/nvvm_locale.c kernels/nvvm_locale.h $(NVRTC_HEADERS) $(ELF_HOST) $(ELF_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I. -Iinclude -Ikernels -I../dlss -D_DARWIN_C_SOURCE -std=gnu11 $(WARNINGS) \
 	    kernels/nvrtc_compile.c kernels/nvrtc_vendor.c kernels/nvvm_locale.c $(ELF_HOST) -liconv -pthread $(LDFLAGS) -o "$@"
@@ -124,6 +142,22 @@ test-nvrtc-compile-run: $(OUT)/nvrtc_compile_run $(NVRTC_WORKER) $(OUT)/ptxjit
 
 test-numba-nvrtc: $(LIB) $(RUNTIME) $(NVVM) $(NVRTC) $(NVRTC_WORKER) $(OUT)/nvvm_compile $(OUT)/ptxjit tests/numba_nvrtc.py numba-cuda-python
 	NVK_CUDA_SDK_BIN="$(abspath $(OUT))" NUMBA_CUDA_INCLUDE_PATH="$(NUMBA_CUDA_INCLUDE_PATH)" NVK_CUDA_NVJITLINK="$(NVK_CUDA_NVJITLINK)" ./numba-cuda-python tests/numba_nvrtc.py
+
+$(OUT)/nvrtc_lto: tests/nvrtc_lto.c $(NVRTC_HEADERS) $(NVRTC) $(OUT)/libnvrtc.dylib $(NVRTC_WORKER)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
+	    $(LOCAL_LINK) -lnvrtc $(LDFLAGS) -o "$@"
+
+test-nvrtc-lto: $(OUT)/nvrtc_lto $(NVRTC_WORKER)
+	NVK_CUDA_SDK_BIN="$(abspath $(OUT))" "$(OUT)/nvrtc_lto" $(if $(NVRTC_LTO_EMIT_DIR),--emit-dir "$(NVRTC_LTO_EMIT_DIR)")
+
+$(OUT)/nvjitlink_public: tests/nvjitlink_public.c $(NVJITLINK_HEADERS) include/cuda.h cuda_subset.h $(NVJITLINK) $(LIB) $(OUT)/libnvJitLink.dylib $(OUT)/libcuda.dylib
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
+	    $(LOCAL_LINK) -lnvJitLink -lcuda $(LDFLAGS) -o "$@"
+
+test-nvjitlink-public: $(OUT)/nvjitlink_public $(NVJITLINK_WORKER)
+	@test -f "$(NVK_CUDA_NVJITLINK)" || { echo 'set NVK_CUDA_NVJITLINK to a compatible nvJitLink library' >&2; exit 1; }
+	NVK_CUDA_SDK_BIN="$(abspath $(OUT))" NVK_CUDA_NVJITLINK="$(NVK_CUDA_NVJITLINK)" \
+	    "$(OUT)/nvjitlink_public" $(if $(NVJITLINK_LTO_DIR),--lto-dir "$(NVJITLINK_LTO_DIR)")
 
 $(OUT)/nvvm_compile: Makefile kernels/nvvm_compile.c kernels/nvvm_llvm.c kernels/nvvm_vendor.c kernels/nvvm_locale.c kernels/nvvm_locale.h kernels/nvvm_engine.h $(NVVM_HEADERS) $(ELF_HOST) $(ELF_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I../dlss -D_DARWIN_C_SOURCE -std=gnu11 $(WARNINGS) \

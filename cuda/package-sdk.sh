@@ -330,14 +330,18 @@ required_build_files=(
     libcufft_nvk.dylib
     libnvvm_nvk.dylib
     libnvrtc_nvk.dylib
+    libnvJitLink_nvk.dylib
     ptxjit
     nvvm_compile
     nvrtc_compile
+    nvjitlink_worker
     nvvm_abi
     nvvm_vector
     driver_link
     driver_proc_address
     nvrtc_compile_run
+    nvrtc_lto
+    nvjitlink_public
     vector_add
     function_resources
     matmul
@@ -424,7 +428,7 @@ for name in "${required_build_files[@]}"; do
     copy_built "$name"
 done
 
-for link in libcuda libcudart libcublas libcublasLt libcudnn libcufft libnvvm libnvrtc; do
+for link in libcuda libcudart libcublas libcublasLt libcudnn libcufft libnvvm libnvrtc libnvJitLink; do
     ln -s "${link}_nvk.dylib" "$package_root/bin/$link.dylib"
     [[ $(readlink "$package_root/bin/$link.dylib") == "${link}_nvk.dylib" &&
         -e $package_root/bin/$link.dylib ]] || fail "invalid compatibility symlink: $link.dylib"
@@ -442,6 +446,7 @@ copy_source cuda/include/cudnn_backend.h include/cudnn_backend.h
 copy_source cuda/include/cufft.h include/cufft.h
 copy_source cuda/include/nvvm.h include/nvvm.h
 copy_source cuda/include/nvrtc.h include/nvrtc.h
+copy_source cuda/include/nvJitLink.h include/nvJitLink.h
 
 copy_source cuda/vector_add.c examples/vector_add.c
 copy_source cuda/matmul.c examples/matmul.c
@@ -500,6 +505,9 @@ copy_source cuda/driver_entrypoints.c cuda/driver_entrypoints.c
 copy_source cuda/tests/driver_proc_address.c tests/driver_proc_address.c
 copy_source cuda/tests/nvrtc_compile_run.c tests/nvrtc_compile_run.c
 copy_source cuda/tests/numba_nvrtc.py tests/numba_nvrtc.py
+copy_source cuda/tests/nvrtc_lto.c tests/nvrtc_lto.c
+copy_source cuda/tests/nvjitlink_public.c tests/nvjitlink_public.c
+copy_source cuda/tests/verify_jit_lto_sample.py tests/verify_jit_lto_sample.py
 copy_source cuda/tests/clang_host_stub.cu tests/clang_host_stub.cu
 copy_source cuda/tests/runtime_launch_config.c tests/runtime_launch_config.c
 copy_source cuda/tests/legacy_argument_sizes.cu tests/legacy_argument_sizes.cu
@@ -543,9 +551,15 @@ copy_source cuda/nvrtc_wire.h cuda/nvrtc_wire.h
 copy_source cuda/kernels/nvrtc_compile.c cuda/kernels/nvrtc_compile.c
 copy_source cuda/kernels/nvrtc_vendor.c cuda/kernels/nvrtc_vendor.c
 copy_source cuda/kernels/nvrtc_vendor.h cuda/kernels/nvrtc_vendor.h
+copy_source cuda/nvjitlink_api.c cuda/nvjitlink_api.c
+copy_source cuda/nvjitlink_transport.c cuda/nvjitlink_transport.c
+copy_source cuda/nvjitlink_internal.h cuda/nvjitlink_internal.h
+copy_source cuda/nvjitlink_wire.h cuda/nvjitlink_wire.h
+copy_source cuda/kernels/nvjitlink_worker.c cuda/kernels/nvjitlink_worker.c
 copy_source cuda/kernels/nvvm_locale.c cuda/kernels/nvvm_locale.c
 copy_source cuda/kernels/nvvm_locale.h cuda/kernels/nvvm_locale.h
 copy_source cuda/kernels/cache-nvrtc.py bin/cache-nvrtc 755
+copy_source cuda/kernels/cache-nvjitlink.sh bin/cache-nvjitlink 755
 copy_source cuda/numba-cuda-python bin/numba-cuda-python 755
 [[ -x $package_root/bin/numba-cuda-python ]] || fail 'Numba runner is not executable'
 copy_source cuda/kernels/rebuild-fixture-nvjitlink.sh cuda/kernels/rebuild-fixture-nvjitlink.sh 755
@@ -1013,14 +1027,16 @@ NVK CUDA Compatibility SDK for Intel macOS
 This experimental SDK provides limited CUDA Driver and Runtime APIs, cuBLAS,
 descriptor-based cuBLASLt matrix multiplication, cuFFT single-precision 1D
 transforms, a limited NVRTC-compatible compiler API, and cuDNN-compatible FP32
-convolution, pooling, softmax and operation graphs.
+convolution, pooling, softmax and operation graphs. A limited nvJitLink API
+adapter supports PTX linking and device-LTO linking through an isolated worker.
 It is for native x86_64 macOS host programs that load compatible NVIDIA sm_86 cubins. Its GPU
 backend is a native NVIDIA NVK Vulkan ICD. An SDK-local renderer may be a
 self-built NVK build or the separately identified official NullMoth v3.1
 binary. It is not an NVIDIA CUDA Toolkit and does not include NVCC, NVIDIA
 CUDA driver libraries, or a model. The NVRTC adapter loads matching NVIDIA
 12.9.86 Linux x86_64 NVRTC libraries from a user cache; it does not bundle
-those vendor binaries.
+those vendor binaries. The nvJitLink adapter likewise uses the matched
+external NVIDIA 12.9.86 linker from a verified user cache.
 
 Requirements
 
@@ -1059,6 +1075,7 @@ From this extracted directory, run:
   ./bin/driver_proc_address ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cache-nvrtc
   ./bin/cache-nvrtc --verify
+  ./bin/cache-nvjitlink --verify
   NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/nvrtc_compile_run
   ./bin/occupancy
   ./bin/default_stream_handles
@@ -1303,6 +1320,40 @@ library:
   NVK_CUDA_PYTHON="$PWD/.venv/bin/python" \
     ./bin/numba-cuda-python tests/numba_nvrtc.py
 
+Optional NVRTC device LTO and nvJitLink API
+
+The SDK also provides limited local nvJitLink API wrappers. They load the
+matching NVIDIA CUDA 12.9.86 Linux x86_64 library from a private user cache
+through a sibling worker; the vendor library is not bundled. Populate or
+verify its cache with:
+
+  ./bin/cache-nvjitlink
+  ./bin/cache-nvjitlink --verify
+
+Check NVRTC architecture queries and two-module device-LTO output without
+launching a GPU kernel:
+
+  ./bin/nvrtc_lto
+  ./bin/nvrtc_lto --emit-dir ./nvrtc-lto
+
+The second command writes `caller.ltoir` and `callee.ltoir`. The public
+nvJitLink client checks PTX linking, error logs, cubin execution and guards;
+pass the generated LTOIR directory to exercise LTO linking as well:
+
+  NVK_CUDA_NVJITLINK="$HOME/Library/Caches/GeekAudio/NVK-CUDA/nvJitLink-12.9.86/libnvJitLink.so.12" \
+    ./bin/nvjitlink_public
+  NVK_CUDA_NVJITLINK="$HOME/Library/Caches/GeekAudio/NVK-CUDA/nvJitLink-12.9.86/libnvJitLink.so.12" \
+    ./bin/nvjitlink_public --lto-dir ./nvrtc-lto
+
+To exercise the unmodified NVIDIA CUDA Samples v12.9 `jitLto.cpp` client,
+provide its source from a v12.9 checkout. The verifier checks the pinned
+source digest and all 4096 displayed FP32 results:
+
+  python3 tests/verify_jit_lto_sample.py /path/to/cuda-samples-v12.9/jitLto.cpp
+
+These vendor-dependent checks are opt-in and are not part of the default
+`make test` suite.
+
 To run the vector kernel through NVIDIA's original Linux x86_64 libNVVM,
 provide the CUDA 12.9.86 library separately. The isolated worker loads it
 through the SDK's ELF bridge. Select the virtual architecture before compiling
@@ -1525,10 +1576,16 @@ for relative_file in \
     bin/libnvvm.dylib \
     bin/libnvrtc_nvk.dylib \
     bin/libnvrtc.dylib \
+    bin/libnvJitLink_nvk.dylib \
+    bin/libnvJitLink.dylib \
     bin/nvvm_compile \
     bin/nvrtc_compile \
+    bin/nvjitlink_worker \
     bin/nvrtc_compile_run \
+    bin/nvrtc_lto \
+    bin/nvjitlink_public \
     bin/cache-nvrtc \
+    bin/cache-nvjitlink \
     bin/nvvm_abi \
     bin/nvvm_vector \
     bin/driver_link \
@@ -1579,9 +1636,13 @@ for relative_file in \
     include/cudnn_backend.h \
     include/nvvm.h \
     include/nvrtc.h \
+    include/nvJitLink.h \
     bin/numba-cuda-python \
     tests/numba_jit.py \
     tests/numba_nvrtc.py \
+    tests/nvrtc_lto.c \
+    tests/nvjitlink_public.c \
+    tests/verify_jit_lto_sample.py \
     tests/nvvm_compile.c \
     tests/nvvm_vector.c \
     tests/driver_link.c \
@@ -1594,8 +1655,14 @@ for relative_file in \
     cuda/kernels/nvrtc_compile.c \
     cuda/kernels/nvrtc_vendor.c \
     cuda/kernels/nvrtc_vendor.h \
+    cuda/nvjitlink_api.c \
+    cuda/nvjitlink_transport.c \
+    cuda/nvjitlink_internal.h \
+    cuda/nvjitlink_wire.h \
+    cuda/kernels/nvjitlink_worker.c \
     cuda/kernels/nvvm_locale.c \
     cuda/kernels/nvvm_locale.h \
+    cuda/kernels/cache-nvjitlink.sh \
     tests/nvrtc_compile_run.c \
     tests/cudnn_graph.c \
     tests/cudnn_softmax.c \

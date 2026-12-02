@@ -28,6 +28,8 @@ _Static_assert(sizeof(void *) == sizeof(void (*)(void)),
                "NVRTC ELF function pointer ABI requires pointer-sized addresses");
 
 typedef nvrtcResult (*nvrtc_version_fn)(int *, int *);
+typedef nvrtcResult (*nvrtc_arch_count_fn)(int *);
+typedef nvrtcResult (*nvrtc_arch_list_fn)(int *);
 typedef const char *(*nvrtc_error_fn)(nvrtcResult);
 typedef nvrtcResult (*nvrtc_create_fn)(nvrtcProgram *, const char *,
                                        const char *, int,
@@ -44,6 +46,8 @@ typedef nvrtcResult (*nvrtc_get_buffer_fn)(nvrtcProgram, char *);
 
 struct nvk_nvrtc_api {
     nvrtc_version_fn version;
+    nvrtc_arch_count_fn get_num_supported_archs;
+    nvrtc_arch_list_fn get_supported_archs;
     nvrtc_error_fn error_string;
     nvrtc_create_fn create_program;
     nvrtc_destroy_fn destroy_program;
@@ -56,6 +60,10 @@ struct nvk_nvrtc_api {
     nvrtc_get_buffer_fn get_ptx;
     nvrtc_get_size_fn get_cubin_size;
     nvrtc_get_buffer_fn get_cubin;
+    nvrtc_get_size_fn get_ltoir_size;
+    nvrtc_get_buffer_fn get_ltoir;
+    nvrtc_get_size_fn get_nvvm_size;
+    nvrtc_get_buffer_fn get_nvvm;
 };
 
 struct nvk_nvrtc_vendor_impl {
@@ -95,6 +103,13 @@ static void initialize_reply(struct nvk_nvrtc_reply *reply)
     reply->status = NVRTC_ERROR_INTERNAL_ERROR;
     reply->version_major = -1;
     reply->version_minor = -1;
+    reply->arch_count_status = STATUS_NOT_CALLED;
+    reply->arch_list_status = STATUS_NOT_CALLED;
+    reply->supported_arch_count = -1;
+    reply->ltoir_status = STATUS_NOT_CALLED;
+    reply->ltoir_get_status = STATUS_NOT_CALLED;
+    reply->nvvm_status = STATUS_NOT_CALLED;
+    reply->nvvm_get_status = STATUS_NOT_CALLED;
     reply->ptx_status = STATUS_NOT_CALLED;
     reply->ptx_get_status = STATUS_NOT_CALLED;
     reply->cubin_status = STATUS_NOT_CALLED;
@@ -224,6 +239,8 @@ nvk_nvrtc_vendor_open(struct nvk_nvrtc_vendor_context *context,
     }
 
     LOAD_NVRTC_SYMBOL(version, "nvrtcVersion");
+    LOAD_NVRTC_SYMBOL(get_num_supported_archs, "nvrtcGetNumSupportedArchs");
+    LOAD_NVRTC_SYMBOL(get_supported_archs, "nvrtcGetSupportedArchs");
     LOAD_NVRTC_SYMBOL(error_string, "nvrtcGetErrorString");
     LOAD_NVRTC_SYMBOL(create_program, "nvrtcCreateProgram");
     LOAD_NVRTC_SYMBOL(destroy_program, "nvrtcDestroyProgram");
@@ -236,6 +253,10 @@ nvk_nvrtc_vendor_open(struct nvk_nvrtc_vendor_context *context,
     LOAD_NVRTC_SYMBOL(get_ptx, "nvrtcGetPTX");
     LOAD_NVRTC_SYMBOL(get_cubin_size, "nvrtcGetCUBINSize");
     LOAD_NVRTC_SYMBOL(get_cubin, "nvrtcGetCUBIN");
+    LOAD_NVRTC_SYMBOL(get_ltoir_size, "nvrtcGetLTOIRSize");
+    LOAD_NVRTC_SYMBOL(get_ltoir, "nvrtcGetLTOIR");
+    LOAD_NVRTC_SYMBOL(get_nvvm_size, "nvrtcGetNVVMSize");
+    LOAD_NVRTC_SYMBOL(get_nvvm, "nvrtcGetNVVM");
 
     context->implementation = implementation;
     return NVK_NVRTC_TRANSPORT_SUCCESS;
@@ -264,6 +285,44 @@ nvk_nvrtc_vendor_query_version(struct nvk_nvrtc_vendor_context *context,
         reply->version_major = major;
         reply->version_minor = minor;
     }
+    return NVK_NVRTC_TRANSPORT_SUCCESS;
+}
+
+enum nvk_nvrtc_transport_status
+nvk_nvrtc_vendor_query_supported_archs(
+    struct nvk_nvrtc_vendor_context *context,
+    struct nvk_nvrtc_reply *reply)
+{
+    if (!context || !context->implementation || !reply)
+        return NVK_NVRTC_TRANSPORT_ERROR;
+    initialize_reply(reply);
+    struct nvk_nvrtc_vendor_impl *implementation = context->implementation;
+    int count = 0;
+    reply->arch_count_status =
+        implementation->api.get_num_supported_archs(&count);
+    reply->status = reply->arch_count_status;
+    reply->supported_arch_count = count;
+    if (reply->arch_count_status != NVRTC_SUCCESS)
+        return NVK_NVRTC_TRANSPORT_SUCCESS;
+    if (count < 0 || (unsigned)count > NVK_NVRTC_MAX_SUPPORTED_ARCHS) {
+        fprintf(stderr,
+                "nvrtc_vendor: architecture count %d exceeds the %u-item limit\n",
+                count, NVK_NVRTC_MAX_SUPPORTED_ARCHS);
+        return NVK_NVRTC_TRANSPORT_ERROR;
+    }
+
+    int *architectures = calloc(count ? (size_t)count : 1u,
+                                sizeof(*architectures));
+    if (!architectures)
+        return NVK_NVRTC_TRANSPORT_OUT_OF_MEMORY;
+    reply->arch_list_status =
+        implementation->api.get_supported_archs(architectures);
+    if (reply->arch_list_status != NVRTC_SUCCESS) {
+        free(architectures);
+        return NVK_NVRTC_TRANSPORT_SUCCESS;
+    }
+    reply->supported_arches = architectures;
+    reply->supported_arch_list_count = (size_t)count;
     return NVK_NVRTC_TRANSPORT_SUCCESS;
 }
 
@@ -443,8 +502,11 @@ static enum nvk_nvrtc_transport_status prepare_program(
 
 static void free_partial_reply(struct nvk_nvrtc_reply *reply)
 {
+    free(reply->supported_arches);
     free(reply->ptx);
     free(reply->cubin);
+    free(reply->ltoir);
+    free(reply->nvvm);
     free(reply->log);
     if (reply->lowered_names) {
         for (size_t i = 0; i < reply->lowered_name_count; ++i)
@@ -564,6 +626,45 @@ static enum nvk_nvrtc_transport_status collect_cubin(
     return NVK_NVRTC_TRANSPORT_SUCCESS;
 }
 
+static enum nvk_nvrtc_transport_status collect_opaque_blob(
+    nvrtcProgram program,
+    nvrtc_get_size_fn get_size,
+    nvrtc_get_buffer_fn get_buffer,
+    const char *label,
+    size_t maximum,
+    nvrtcResult *size_status,
+    nvrtcResult *get_status,
+    char **data,
+    size_t *reported_size,
+    size_t *data_size)
+{
+    size_t size = 0;
+    *size_status = get_size(program, &size);
+    *reported_size = size;
+    if (*size_status != NVRTC_SUCCESS || size == 0) {
+        char dummy[1] = {0};
+        *get_status = get_buffer(program, dummy);
+        return NVK_NVRTC_TRANSPORT_SUCCESS;
+    }
+    if (size > maximum) {
+        fprintf(stderr,
+                "nvrtc_vendor: %s size %zu exceeds the %zu-byte transport limit\n",
+                label, size, maximum);
+        return NVK_NVRTC_TRANSPORT_ERROR;
+    }
+    *data = malloc(size);
+    if (!*data)
+        return NVK_NVRTC_TRANSPORT_OUT_OF_MEMORY;
+    *get_status = get_buffer(program, *data);
+    if (*get_status != NVRTC_SUCCESS) {
+        free(*data);
+        *data = NULL;
+        return NVK_NVRTC_TRANSPORT_SUCCESS;
+    }
+    *data_size = size;
+    return NVK_NVRTC_TRANSPORT_SUCCESS;
+}
+
 static nvrtcResult add_and_collect_names(
     struct nvk_nvrtc_vendor_impl *implementation, nvrtcProgram program,
     const struct nvk_nvrtc_compile_request *request,
@@ -658,6 +759,22 @@ static enum nvk_nvrtc_transport_status run_compile(
     if (transport != NVK_NVRTC_TRANSPORT_SUCCESS)
         goto cleanup;
     transport = collect_cubin(implementation, prepared.program, reply);
+    if (transport != NVK_NVRTC_TRANSPORT_SUCCESS)
+        goto cleanup;
+    transport = collect_opaque_blob(
+        prepared.program, implementation->api.get_ltoir_size,
+        implementation->api.get_ltoir, "LTOIR",
+        NVK_NVRTC_MAX_LTOIR_BYTES, &reply->ltoir_status,
+        &reply->ltoir_get_status, &reply->ltoir,
+        &reply->ltoir_size, &reply->ltoir_data_size);
+    if (transport != NVK_NVRTC_TRANSPORT_SUCCESS)
+        goto cleanup;
+    transport = collect_opaque_blob(
+        prepared.program, implementation->api.get_nvvm_size,
+        implementation->api.get_nvvm, "NVVM alias",
+        NVK_NVRTC_MAX_NVVM_BYTES, &reply->nvvm_status,
+        &reply->nvvm_get_status, &reply->nvvm,
+        &reply->nvvm_size, &reply->nvvm_data_size);
     if (transport != NVK_NVRTC_TRANSPORT_SUCCESS)
         goto cleanup;
     nvrtcResult names_result = add_and_collect_names(

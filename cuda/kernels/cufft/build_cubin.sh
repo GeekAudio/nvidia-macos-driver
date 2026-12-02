@@ -16,7 +16,7 @@ PTX_INPUT=${4:-"$SCRIPT_DIR/fft_kernels.ptx"}
 
 MAGIC=$(od -An -N6 -tx1 "$OUTPUT" | tr -d ' \n')
 MACHINE=$(od -An -j18 -N2 -tx1 "$OUTPUT" | tr -d ' \n')
-SM_FLAG=$(od -An -j50 -N1 -tu1 "$OUTPUT" | tr -d ' \n')
+SM_FLAG=$(od -An -j48 -N1 -tx1 "$OUTPUT" | tr -d ' \n')
 
 [ "$MAGIC" = "7f454c460201" ] || {
     echo "output is not a little-endian ELF64 cubin" >&2
@@ -26,8 +26,8 @@ SM_FLAG=$(od -An -j50 -N1 -tu1 "$OUTPUT" | tr -d ' \n')
     echo "ELF machine is not NVIDIA CUDA" >&2
     exit 1
 }
-[ "$SM_FLAG" = "86" ] || {
-    echo "ELF architecture is sm_$SM_FLAG, expected sm_86" >&2
+[ "$SM_FLAG" = "56" ] || {
+    echo "ELF physical SM flag is 0x$SM_FLAG, expected EF_CUDA_SM86=0x56" >&2
     exit 1
 }
 

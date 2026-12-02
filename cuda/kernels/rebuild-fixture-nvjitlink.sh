@@ -45,9 +45,10 @@ MAGIC=$(od -An -N6 -tx1 "$OUT/vector_add.sm_86.cubin" | tr -d ' \n')
 MACHINE=$(od -An -j18 -N2 -tx1 "$OUT/vector_add.sm_86.cubin" | tr -d ' \n')
 [ "$MAGIC" = "7f454c460201" ] || fail "output is not a little-endian ELF64 cubin (header $MAGIC)"
 [ "$MACHINE" = "be00" ] || fail "ELF machine is not NVIDIA CUDA (e_machine bytes $MACHINE)"
-# For little-endian ELF64, e_flags is at byte 48; byte 50 is (e_flags >> 16) & 0xff, the cubin SM.
-SM_FLAG=$(od -An -j50 -N1 -tu1 "$OUT/vector_add.sm_86.cubin" | tr -d ' \n')
-[ "$SM_FLAG" = "86" ] || fail "ELF e_flags names sm_$SM_FLAG, expected sm_86"
+# LLVM's public NVPTX ELF flags assign EF_CUDA_SM86=0x56 to the low byte;
+# e_flags[23:16] is the virtual SM and may differ from the hardware SM.
+SM_FLAG=$(od -An -j48 -N1 -tx1 "$OUT/vector_add.sm_86.cubin" | tr -d ' \n')
+[ "$SM_FLAG" = "56" ] || fail "ELF physical SM flag is 0x$SM_FLAG, expected 0x56"
 ACTUAL=$(shasum -a 256 "$OUT/vector_add.sm_86.cubin" | awk '{print $1}')
 [ "$ACTUAL" = "$SHA_CUBIN" ] || fail "cubin SHA-256 differs from the fixture: $ACTUAL"
 echo "$ACTUAL  $OUT/vector_add.sm_86.cubin"

@@ -22,7 +22,12 @@ typedef enum DriverEntryPointId {
     DRIVER_ENTRY_CU_DEVICE_PRIMARY_CTX_RETAIN,
     DRIVER_ENTRY_CU_MEM_GET_INFO,
     DRIVER_ENTRY_CU_STREAM_GET_CTX,
-    DRIVER_ENTRY_CU_STREAM_GET_CTX_V2
+    DRIVER_ENTRY_CU_STREAM_GET_CTX_V2,
+    DRIVER_ENTRY_CU_LINK_CREATE,
+    DRIVER_ENTRY_CU_LINK_ADD_DATA,
+    DRIVER_ENTRY_CU_LINK_ADD_FILE,
+    DRIVER_ENTRY_CU_LINK_COMPLETE,
+    DRIVER_ENTRY_CU_LINK_DESTROY
 } DriverEntryPointId;
 
 /* POSIX platforms used by this project represent function and object pointers
@@ -42,6 +47,13 @@ typedef union DriverEntryPointAddress {
     CUresult (*mem_get_info)(size_t *, size_t *);
     CUresult (*stream_get_ctx)(CUstream, CUcontext *);
     CUresult (*stream_get_ctx_v2)(CUstream, CUcontext *, CUgreenCtx *);
+    CUresult (*link_create)(unsigned int, CUjit_option *, void **, CUlinkState *);
+    CUresult (*link_add_data)(CUlinkState, CUjitInputType, void *, size_t,
+                              const char *, unsigned int, CUjit_option *, void **);
+    CUresult (*link_add_file)(CUlinkState, CUjitInputType, const char *,
+                              unsigned int, CUjit_option *, void **);
+    CUresult (*link_complete)(CUlinkState, void **, size_t *);
+    CUresult (*link_destroy)(CUlinkState);
 } DriverEntryPointAddress;
 
 _Static_assert(sizeof(DriverEntryPointAddress) == sizeof(void *),
@@ -104,6 +116,26 @@ static bool lookup_driver_entrypoint(const char *symbol,
     } else if (strcmp(symbol, "cuStreamGetCtx_v2") == 0) {
         *entrypoint = DRIVER_ENTRY_CU_STREAM_GET_CTX_V2;
         *introduced_version = 12050;
+    } else if (strcmp(symbol, "cuLinkCreate") == 0 ||
+               strcmp(symbol, "cuLinkCreate_v2") == 0) {
+        /* Resolve only the ABI exposed by current CUDA 6.5+ headers. Older
+         * internal typedefs alone do not establish historical availability. */
+        *entrypoint = DRIVER_ENTRY_CU_LINK_CREATE;
+        *introduced_version = 6050;
+    } else if (strcmp(symbol, "cuLinkAddData") == 0 ||
+               strcmp(symbol, "cuLinkAddData_v2") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_LINK_ADD_DATA;
+        *introduced_version = 6050;
+    } else if (strcmp(symbol, "cuLinkAddFile") == 0 ||
+               strcmp(symbol, "cuLinkAddFile_v2") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_LINK_ADD_FILE;
+        *introduced_version = 6050;
+    } else if (strcmp(symbol, "cuLinkComplete") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_LINK_COMPLETE;
+        *introduced_version = 5050;
+    } else if (strcmp(symbol, "cuLinkDestroy") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_LINK_DESTROY;
+        *introduced_version = 5050;
     } else {
         return false;
     }
@@ -159,6 +191,21 @@ static void *driver_entrypoint_address(DriverEntryPointId entrypoint,
         break;
     case DRIVER_ENTRY_CU_STREAM_GET_CTX_V2:
         address.stream_get_ctx_v2 = cuStreamGetCtx_v2;
+        break;
+    case DRIVER_ENTRY_CU_LINK_CREATE:
+        address.link_create = cuLinkCreate_v2;
+        break;
+    case DRIVER_ENTRY_CU_LINK_ADD_DATA:
+        address.link_add_data = cuLinkAddData_v2;
+        break;
+    case DRIVER_ENTRY_CU_LINK_ADD_FILE:
+        address.link_add_file = cuLinkAddFile_v2;
+        break;
+    case DRIVER_ENTRY_CU_LINK_COMPLETE:
+        address.link_complete = cuLinkComplete;
+        break;
+    case DRIVER_ENTRY_CU_LINK_DESTROY:
+        address.link_destroy = cuLinkDestroy;
         break;
     }
     return address.object;

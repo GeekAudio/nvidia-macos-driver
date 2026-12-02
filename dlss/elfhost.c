@@ -323,8 +323,8 @@ static void *bind_import(elfhost_module *m, const char *name) {
 /* ---- loading ------------------------------------------------------------------------------------ */
 static int fail(char *err, size_t n, const char *msg) { snprintf(err, n, "%s", msg); return -1; }
 
-elfhost_module *elfhost_load(const char *path, const elfhost_resolver *extra, void *ctx, char *err, size_t errn) {
-    if (extra) { g_extra = extra; g_extra_ctx = ctx; }   /* nested loads (dlopen from a constructor) keep the first hooks */
+static elfhost_module *load_image(const char *path, elfhost_import_override override,
+                                  void *ctx, char *err, size_t errn) {
     g_trace = getenv("ELFHOST_TRACE") != NULL;
     pthread_once(&g_load_lock_once, load_lock_init);
     if (g_nmod >= MAXMOD) { fail(err, errn, "too many modules"); return NULL; }
@@ -393,8 +393,12 @@ elfhost_module *elfhost_load(const char *path, const elfhost_resolver *extra, vo
             const Sym *s = &m->dynsym[si];
             const char *name = m->dynstr + s->name;
             void *S = NULL;
-            if ((type == R_64 || type == R_GLOB_DAT || type == R_JUMP_SLOT) && si)
-                S = s->shndx ? (void *)(m->base + s->value) : bind_import(m, name);
+            if ((type == R_64 || type == R_GLOB_DAT || type == R_JUMP_SLOT) && si) {
+                if (s->shndx)
+                    S = m->base + s->value;
+                else if (!override || !(S = override(ctx, name)))
+                    S = bind_import(m, name);
+            }
             switch (type) {
             case R_RELATIVE: *P = (uint64_t)m->base + r[i].addend; break;
             case R_64: *P = (uint64_t)S + r[i].addend; break;
@@ -426,6 +430,17 @@ elfhost_module *elfhost_load(const char *path, const elfhost_resolver *extra, vo
         if (fn && fn != (uint64_t)-1) ((void (*)(int, char **, char **))fn)(1, argv0, environ);
     }
     return m;
+}
+
+elfhost_module *elfhost_load(const char *path, const elfhost_resolver *extra, void *ctx,
+                             char *err, size_t errn) {
+    if (extra) { g_extra = extra; g_extra_ctx = ctx; }   /* nested loads retain the caller hooks */
+    return load_image(path, NULL, NULL, err, errn);
+}
+
+elfhost_module *elfhost_load_with_overrides(const char *path, elfhost_import_override resolve,
+                                           void *ctx, char *err, size_t errn) {
+    return load_image(path, resolve, ctx, err, errn);
 }
 
 void *elfhost_sym(elfhost_module *m, const char *name) {

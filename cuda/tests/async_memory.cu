@@ -172,6 +172,61 @@ cleanup:
     return passed;
 }
 
+bool test_culink_entrypoint_resolution()
+{
+    struct LinkSymbol {
+        const char *name;
+        void *address;
+        unsigned int introduced_version;
+    };
+    const LinkSymbol symbols[] = {
+        {"cuLinkCreate", reinterpret_cast<void *>(cuLinkCreate_v2), 6050},
+        {"cuLinkCreate_v2", reinterpret_cast<void *>(cuLinkCreate_v2), 6050},
+        {"cuLinkAddData", reinterpret_cast<void *>(cuLinkAddData_v2), 6050},
+        {"cuLinkAddData_v2", reinterpret_cast<void *>(cuLinkAddData_v2), 6050},
+        {"cuLinkAddFile", reinterpret_cast<void *>(cuLinkAddFile_v2), 6050},
+        {"cuLinkAddFile_v2", reinterpret_cast<void *>(cuLinkAddFile_v2), 6050},
+        {"cuLinkComplete", reinterpret_cast<void *>(cuLinkComplete), 5050},
+        {"cuLinkDestroy", reinterpret_cast<void *>(cuLinkDestroy), 5050},
+    };
+
+    for (const LinkSymbol &symbol : symbols) {
+        void *resolved = reinterpret_cast<void *>(static_cast<uintptr_t>(1));
+        enum cudaDriverEntryPointQueryResult status =
+            cudaDriverEntryPointSuccess;
+        const unsigned int before_introduction =
+            symbol.introduced_version - 10;
+
+        if (!check(cudaGetDriverEntryPointByVersion(
+                       symbol.name, &resolved, before_introduction,
+                       cudaEnableDefault, &status),
+                   "query cuLink entrypoint before its supported ABI"))
+            return false;
+        if (status != cudaDriverEntryPointVersionNotSufficent || resolved) {
+            std::fprintf(stderr,
+                         "%s was exposed before CUDA API %u\n",
+                         symbol.name, symbol.introduced_version);
+            return false;
+        }
+
+        if (!check(cudaGetDriverEntryPointByVersion(
+                       symbol.name, &resolved, symbol.introduced_version,
+                       cudaEnableDefault, &status),
+                   "query cuLink entrypoint at its supported ABI"))
+            return false;
+        if (status != cudaDriverEntryPointSuccess ||
+            resolved != symbol.address) {
+            std::fprintf(stderr,
+                         "%s did not resolve to its exact implementation at CUDA API %u\n",
+                         symbol.name, symbol.introduced_version);
+            return false;
+        }
+    }
+
+    std::puts("PASS cuLink resolver names and CUDA API version gates");
+    return true;
+}
+
 bool test_copy_kernel_chain()
 {
     constexpr size_t storage_words = count + 2;
@@ -840,6 +895,8 @@ cleanup:
 
 int main()
 {
+    if (!test_culink_entrypoint_resolution())
+        return 1;
     if (!test_memory_info())
         return 1;
     if (!test_copy_kernel_chain())

@@ -1,0 +1,61 @@
+#!/bin/sh
+# Run Python with the cached Numba CUDA environment and this NVK SDK.
+set -eu
+fail() { printf 'numba-cuda-python: %s\n' "$*" >&2; exit 2; }
+absolute_file() { case $1 in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac; }
+script_dir=$(CDPATH= cd "$(dirname "$0")" 2>/dev/null && pwd -P) || fail 'cannot locate script directory'
+cache_root=${HOME:?HOME is not set}/Library/Caches/GeekAudio/NVK-CUDA
+sdk=${NVK_CUDA_SDK_BIN:-$script_dir}
+if [ -z "${NVK_CUDA_SDK_BIN:-}" ] && [ ! -f "$sdk/libcuda_nvk.dylib" ]; then
+    sdk=$script_dir/build
+fi
+sdk_input=$sdk
+sdk=$(CDPATH= cd "$sdk_input" 2>/dev/null && pwd -P) || fail "SDK binary directory is missing: $sdk_input (set NVK_CUDA_SDK_BIN)"
+python=${NVK_CUDA_PYTHON:-$cache_root/numba-0.59.1/bin/python}
+case $python in */*) ;; *) python=$(command -v "$python" 2>/dev/null || true) ;; esac
+[ -x "$python" ] || fail "Python executable is missing: $python (set NVK_CUDA_PYTHON)"
+libdevice=${NVK_CUDA_LIBDEVICE:-$cache_root/libdevice-12.9.86/libdevice.10.bc}
+libdevice=$(absolute_file "$libdevice")
+[ -f "$libdevice" ] || fail "CUDA libdevice bitcode is missing: $libdevice (set NVK_CUDA_LIBDEVICE)"
+if [ "$libdevice" = "$cache_root/libdevice-12.9.86/libdevice.10.bc" ]; then
+    hash=$(shasum -a 256 "$libdevice" | awk '{print $1}') || fail 'cannot verify libdevice SHA-256'
+    [ "$hash" = 9e84b504f25d26ec775ef91f7122e68dac77fa1f776f1044128f5028356265d8 ] || fail "libdevice SHA-256 mismatch: $hash"
+fi
+if [ -n "${NVK_CUDA_LIBNVVM:-}" ]; then
+    NVK_CUDA_LIBNVVM=$(absolute_file "$NVK_CUDA_LIBNVVM")
+    [ -f "$NVK_CUDA_LIBNVVM" ] || fail "NVIDIA libNVVM is missing: $NVK_CUDA_LIBNVVM"
+    export NVK_CUDA_LIBNVVM
+else
+    llvm_input=${NVK_CUDA_LLVM_BIN:-$HOME/Library/Application Support/GeekAudio/CUDA-LLVM-Toolchain/prefix/bin}
+    NVK_CUDA_LLVM_BIN=$(CDPATH= cd "$llvm_input" 2>/dev/null && pwd -P) ||
+        fail "LLVM bin directory is missing: $llvm_input (set NVK_CUDA_LLVM_BIN)"
+    for tool in llvm-link opt llc; do
+        [ -x "$NVK_CUDA_LLVM_BIN/$tool-21" ] || [ -x "$NVK_CUDA_LLVM_BIN/$tool" ] ||
+            fail "LLVM $tool is missing under $NVK_CUDA_LLVM_BIN"
+    done
+    export NVK_CUDA_LLVM_BIN
+fi
+nvjitlink=${NVK_CUDA_NVJITLINK:-$cache_root/nvJitLink-12.9.86/libnvJitLink.so.12}
+nvjitlink=$(absolute_file "$nvjitlink")
+[ -f "$nvjitlink" ] || fail "nvJitLink library is missing: $nvjitlink (set NVK_CUDA_NVJITLINK)"
+pick() { [ -f "$sdk/$1" ] && printf '%s\n' "$sdk/$1" || { [ -f "$sdk/$2" ] && printf '%s\n' "$sdk/$2"; }; }
+driver=$(pick libcuda_nvk.dylib libcuda.dylib) || fail "CUDA Driver library is missing in $sdk"
+runtime=$(pick libcudart_nvk.dylib libcudart.dylib) || fail "CUDA Runtime library is missing in $sdk"
+nvvm=$(pick libnvvm_nvk.dylib libnvvm.dylib) || fail "NVVM library is missing in $sdk"
+for helper in nvvm_compile ptxjit; do [ -x "$sdk/$helper" ] || fail "CUDA helper is missing or not executable: $sdk/$helper"; done
+mkdir -p "$cache_root" || fail "cannot create private cache directory: $cache_root"
+cuda_home=$(mktemp -d "$cache_root/cuda-home-12.9.XXXXXX") || fail 'cannot create private CUDA_HOME alias'
+trap 'rm -rf "$cuda_home"' 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -p "$cuda_home/nvvm/lib64" "$cuda_home/nvvm/libdevice" "$cuda_home/lib64" || fail 'cannot create CUDA_HOME layout'
+ln -s "$nvvm" "$cuda_home/nvvm/lib64/libnvvm.4.dylib"
+ln -s "$nvvm" "$cuda_home/nvvm/lib64/libnvvm.dylib"
+ln -s "$runtime" "$cuda_home/lib64/libcudart.12.dylib"
+ln -s "$runtime" "$cuda_home/lib64/libcudart.dylib"
+ln -s "$libdevice" "$cuda_home/nvvm/libdevice/libdevice.10.bc"
+export NVK_CUDA_SDK_BIN=$sdk NVK_CUDA_PYTHON=$python NVK_CUDA_LIBDEVICE=$libdevice
+export NVK_CUDA_NVJITLINK=$nvjitlink
+export CUDA_HOME=$cuda_home CUDA_PATH=$cuda_home NUMBA_CUDA_DRIVER=$driver NUMBA_ENABLE_CUDASIM=0
+"$python" "$@"

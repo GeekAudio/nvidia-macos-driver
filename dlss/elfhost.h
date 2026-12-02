@@ -13,5 +13,10 @@ typedef struct {
 } elfhost_resolver;
 
 elfhost_module *elfhost_load(const char *path, const elfhost_resolver *extra, void *ctx, char *err, size_t errn);
+/* Resolve this image's imported symbols before the default ABI bindings.
+ * Returning NULL uses the normal resolver. Overrides are local to this load. */
+typedef void *(*elfhost_import_override)(void *ctx, const char *name);
+elfhost_module *elfhost_load_with_overrides(const char *path, elfhost_import_override resolve,
+                                           void *ctx, char *err, size_t errn);
 void *elfhost_sym(elfhost_module *m, const char *name);
 int elfhost_unresolved(const elfhost_module *m);

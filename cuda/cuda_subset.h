@@ -25,12 +25,33 @@ typedef int CUresult;
 typedef int CUdevice;
 typedef int CUjit_option;
 enum {
+    CU_JIT_MAX_REGISTERS = 0,
+    CU_JIT_THREADS_PER_BLOCK = 1,
+    CU_JIT_WALL_TIME = 2,
     CU_JIT_INFO_LOG_BUFFER = 3,
     CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES = 4,
     CU_JIT_ERROR_LOG_BUFFER = 5,
     CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6,
-    CU_JIT_LOG_VERBOSE = 12
+    CU_JIT_OPTIMIZATION_LEVEL = 7,
+    CU_JIT_TARGET_FROM_CUCONTEXT = 8,
+    CU_JIT_TARGET = 9,
+    CU_JIT_FALLBACK_STRATEGY = 10,
+    CU_JIT_GENERATE_DEBUG_INFO = 11,
+    CU_JIT_LOG_VERBOSE = 12,
+    CU_JIT_GENERATE_LINE_INFO = 13
 };
+typedef enum CUjitInputType_enum {
+    CU_JIT_INPUT_CUBIN = 0,
+    CU_JIT_INPUT_PTX = 1,
+    CU_JIT_INPUT_FATBINARY = 2,
+    CU_JIT_INPUT_OBJECT = 3,
+    CU_JIT_INPUT_LIBRARY = 4,
+    CU_JIT_INPUT_NVVM = 5,
+    CU_JIT_NUM_INPUT_TYPES = 6
+} CUjitInputType;
+typedef enum CUjit_target_enum {
+    CU_TARGET_COMPUTE_86 = 86
+} CUjit_target;
 typedef uint64_t CUdeviceptr;
 #ifndef CU_UUID_HAS_BEEN_DEFINED
 #define CU_UUID_HAS_BEEN_DEFINED
@@ -44,6 +65,7 @@ typedef struct CUmod_st *CUmodule;
 typedef struct CUfunc_st *CUfunction;
 typedef struct CUstream_st *CUstream;
 typedef struct CUevent_st *CUevent;
+typedef struct CUlinkState_st *CUlinkState;
 
 #define CU_IPC_HANDLE_SIZE 64
 typedef struct CUipcMemHandle_st {
@@ -107,8 +129,11 @@ enum {
     CUDA_ERROR_NO_DEVICE = 100,
     CUDA_ERROR_INVALID_DEVICE = 101,
     CUDA_ERROR_INVALID_IMAGE = 200,
+    CUDA_ERROR_NO_BINARY_FOR_GPU = 209,
     CUDA_ERROR_INVALID_PTX = 218,
     CUDA_ERROR_JIT_COMPILER_NOT_FOUND = 221,
+    CUDA_ERROR_UNSUPPORTED_PTX_VERSION = 222,
+    CUDA_ERROR_INVALID_SOURCE = 300,
     CUDA_ERROR_FILE_NOT_FOUND = 301,
     CUDA_ERROR_INVALID_CONTEXT = 201,
     CUDA_ERROR_INVALID_HANDLE = 400,
@@ -203,6 +228,28 @@ CUresult cuModuleLoadDataEx(CUmodule *module,
                             unsigned int num_options,
                             CUjit_option *options,
                             void **option_values);
+CUresult cuLinkCreate_v2(unsigned int num_options,
+                         CUjit_option *options,
+                         void **option_values,
+                         CUlinkState *state_out);
+CUresult cuLinkAddData_v2(CUlinkState state,
+                          CUjitInputType type,
+                          void *data,
+                          size_t size,
+                          const char *name,
+                          unsigned int num_options,
+                          CUjit_option *options,
+                          void **option_values);
+CUresult cuLinkAddFile_v2(CUlinkState state,
+                          CUjitInputType type,
+                          const char *path,
+                          unsigned int num_options,
+                          CUjit_option *options,
+                          void **option_values);
+CUresult cuLinkComplete(CUlinkState state,
+                        void **cubin_out,
+                        size_t *size_out);
+CUresult cuLinkDestroy(CUlinkState state);
 /* Internal loader used by the Runtime stub with a bounded embedded cubin. */
 CUresult nvkCuModuleLoadCubin(CUmodule *module, const void *image, size_t image_size);
 /* Private Driver bridge for current-context memory-budget information. */
@@ -256,6 +303,9 @@ CUresult cuGetErrorString(CUresult error, const char **description);
 #define cuIpcOpenMemHandle cuIpcOpenMemHandle_v2
 #define cuDeviceTotalMem cuDeviceTotalMem_v2
 #define cuDevicePrimaryCtxRelease cuDevicePrimaryCtxRelease_v2
+#define cuLinkCreate cuLinkCreate_v2
+#define cuLinkAddData cuLinkAddData_v2
+#define cuLinkAddFile cuLinkAddFile_v2
 #endif
 
 #ifdef __cplusplus

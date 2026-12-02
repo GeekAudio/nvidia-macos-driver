@@ -1,4 +1,5 @@
 #include "fatbin_image.h"
+#include "cubin_elf.h"
 
 #include <stdbool.h>
 
@@ -109,7 +110,12 @@ int nvk_fatbin_find_cubin(const uint8_t *fatbin,
             const uint32_t flags = read_u32_le(entry + 40);
             const uint32_t uncompressed_size = read_u32_le(entry + 56);
 
-            if (compressed_size != 0 || uncompressed_size != 0 ||
+            if (object_size == 0 || object_size > CUDA_FATBIN_MAX_SIZE)
+                return NVK_FATBIN_IMAGE_INVALID;
+
+            if (!nvk_cubin_elf_is_sm86(entry + entry_header_size,
+                                       (size_t)object_size) ||
+                compressed_size != 0 || uncompressed_size != 0 ||
                 (flags & CUDA_FATBIN_COMPRESSED_FLAGS) != 0) {
                 unsupported_sm86_elf = true;
             } else {

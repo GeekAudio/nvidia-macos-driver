@@ -1,6 +1,8 @@
 #include "cuda_subset.h"
 
 #include "backend.h"
+#include "cubin_elf.h"
+#include "driver_link_internal.h"
 #include "ptx_loader.h"
 
 #include <errno.h>
@@ -257,10 +259,7 @@ static uint32_t read_u32_le(const uint8_t *bytes)
 
 static bool valid_cubin_elf(const uint8_t *image, size_t image_size)
 {
-    if (!image || image_size < 0x40 ||
-        memcmp(image, "\x7f" "ELF", 4) != 0 ||
-        image[4] != 2 || image[5] != 1 || image[6] != 1 ||
-        read_u16_le(image + 0x10) != 2 || read_u16_le(image + 0x12) != 190)
+    if (!nvk_cubin_elf_is_sm86(image, image_size))
         return false;
 
     const uint64_t section_table_offset = read_u64_le(image + 0x28);
@@ -554,7 +553,9 @@ static CUresult read_kernel_register_count(const uint8_t *image,
                                            bool *frame_size_known,
                                            uint32_t *frame_size,
                                            bool *minimum_stack_known,
-                                           uint32_t *minimum_stack_size)
+                                           uint32_t *minimum_stack_size,
+                                           bool *maximum_stack_known,
+                                           uint32_t *maximum_stack_size)
 {
     struct ElfSectionView info = {0};
     uint32_t symbol_index;
@@ -563,13 +564,16 @@ static CUresult read_kernel_register_count(const uint8_t *image,
     uint32_t recorded_register_count = 0;
 
     if (!text || !register_count || !frame_size_known || !frame_size ||
-        !minimum_stack_known || !minimum_stack_size || text->type != 1 ||
+        !minimum_stack_known || !minimum_stack_size || !maximum_stack_known ||
+        !maximum_stack_size || text->type != 1 ||
         !text->bytes || text->size == 0)
         return CUDA_ERROR_INVALID_IMAGE;
     *frame_size_known = false;
     *frame_size = 0;
     *minimum_stack_known = false;
     *minimum_stack_size = 0;
+    *maximum_stack_known = false;
+    *maximum_stack_size = 0;
     symbol_index = text->info & 0x00ffffffu;
     section_register_count = text->info >> 24;
     if (symbol_index == 0 || section_register_count == 0)
@@ -588,7 +592,8 @@ static CUresult read_kernel_register_count(const uint8_t *image,
         if (format == 0x04) {
             if (payload_size > info.size - offset)
                 return CUDA_ERROR_INVALID_IMAGE;
-            if (attribute == 0x2f || attribute == 0x11 || attribute == 0x12) {
+            if (attribute == 0x2f || attribute == 0x11 || attribute == 0x12 ||
+                attribute == 0x23) {
                 if (payload_size != 8)
                     return CUDA_ERROR_INVALID_IMAGE;
                 const uint32_t record_symbol = read_u32_le(info.bytes + offset);
@@ -609,6 +614,12 @@ static CUresult read_kernel_register_count(const uint8_t *image,
                         return CUDA_ERROR_INVALID_IMAGE;
                     *minimum_stack_known = true;
                     *minimum_stack_size = record_value;
+                } else if (record_symbol == symbol_index && attribute == 0x23) {
+                    if (*maximum_stack_known &&
+                        *maximum_stack_size != record_value)
+                        return CUDA_ERROR_INVALID_IMAGE;
+                    *maximum_stack_known = true;
+                    *maximum_stack_size = record_value;
                 }
             }
             offset += payload_size;
@@ -627,6 +638,113 @@ static CUresult read_kernel_register_count(const uint8_t *image,
         return CUDA_ERROR_INVALID_IMAGE;
 
     *register_count = (int)recorded_register_count;
+    return CUDA_SUCCESS;
+}
+
+static CUresult kernel_has_unresolved_call(const uint8_t *image,
+                                          size_t image_size,
+                                          const char *name,
+                                          uint32_t symbol_index,
+                                          bool *has_call)
+{
+    char section_name[512];
+    struct ElfSectionView relocations = {0};
+    struct ElfSectionView callgraph = {0};
+
+    if (!name || !has_call ||
+        strlen(name) > sizeof(section_name) - sizeof(".rel.text."))
+        return CUDA_ERROR_INVALID_VALUE;
+    *has_call = false;
+    snprintf(section_name, sizeof(section_name), ".rel.text.%s", name);
+    if (find_elf_section(image, image_size, section_name, &relocations)) {
+        if (relocations.type != 9 || !relocations.bytes ||
+            relocations.size % 16u != 0)
+            return CUDA_ERROR_NOT_SUPPORTED;
+
+        for (size_t offset = 0; offset < relocations.size; offset += 16u) {
+            const uint64_t relocation_info = read_u64_le(relocations.bytes + offset + 8);
+            /* R_CUDA_ABS47_34 carries a function-call target in the cubins
+             * used by this sm_86 path. Do not infer a static stack bound
+             * while such a call remains unresolved. */
+            if ((uint32_t)relocation_info == 58u) {
+                *has_call = true;
+                break;
+            }
+        }
+    }
+    if (*has_call)
+        return CUDA_SUCCESS;
+
+    if (find_elf_section(image, image_size, ".nv.callgraph", &callgraph)) {
+        if (callgraph.type != 0x70000001u || !callgraph.bytes ||
+            callgraph.size % 8u != 0)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        for (size_t offset = 0; offset < callgraph.size; offset += 8u) {
+            const uint32_t caller = read_u32_le(callgraph.bytes + offset);
+            const uint32_t callee = read_u32_le(callgraph.bytes + offset + 4);
+            if (caller == symbol_index && callee != 0 && callee < 0xfffffffcu) {
+                *has_call = true;
+                break;
+            }
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
+static CUresult read_kernel_local_size(const uint8_t *image,
+                                       size_t image_size,
+                                       const char *name,
+                                       bool frame_size_known,
+                                       uint32_t frame_size,
+                                       bool minimum_stack_known,
+                                       uint32_t minimum_stack_size,
+                                       bool maximum_stack_known,
+                                       uint32_t maximum_stack_size,
+                                       uint32_t symbol_index,
+                                       int *local_size)
+{
+    char section_name[512];
+    struct ElfSectionView section = {0};
+    uint64_t stack_bytes;
+    bool has_call = false;
+
+    if (!name || !local_size ||
+        strlen(name) > sizeof(section_name) - sizeof(".nv.local."))
+        return CUDA_ERROR_INVALID_VALUE;
+
+    /* CUDA's local-size attribute includes per-thread stack storage. The
+     * frame and minimum-stack records are both needed to prove a zero; a
+     * nonzero maximum-stack record can raise the bound for a call chain. */
+    if (!frame_size_known || !minimum_stack_known)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (!maximum_stack_known) {
+        CUresult call_result = kernel_has_unresolved_call(image, image_size,
+                                                          name, symbol_index,
+                                                          &has_call);
+        if (call_result != CUDA_SUCCESS)
+            return call_result;
+        if (has_call)
+            return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    stack_bytes = frame_size > minimum_stack_size
+                      ? frame_size : minimum_stack_size;
+    if (maximum_stack_known && maximum_stack_size > stack_bytes)
+        stack_bytes = maximum_stack_size;
+
+    snprintf(section_name, sizeof(section_name), ".nv.local.%s", name);
+    if (find_elf_section(image, image_size, section_name, &section)) {
+        if (section.type != 1 && section.type != 8)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        /* The section may overlap stack-frame storage; until its allocation
+         * relationship is known, only an empty section can be combined with
+         * the stack attributes without inventing a size. */
+        if (section.size != 0)
+            return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    if (stack_bytes > INT_MAX)
+        return CUDA_ERROR_INVALID_IMAGE;
+
+    *local_size = (int)stack_bytes;
     return CUDA_SUCCESS;
 }
 
@@ -777,8 +895,10 @@ static CUresult read_kernel_resources(const uint8_t *image,
     int constant_bytes = 0;
     bool frame_size_known = false;
     bool minimum_stack_known = false;
+    bool maximum_stack_known = false;
     uint32_t frame_size = 0;
     uint32_t minimum_stack_size = 0;
+    uint32_t maximum_stack_size = 0;
 
     if (!function || !name || !*name ||
         strlen(name) > sizeof(section_name) - sizeof(".nv.constant0."))
@@ -793,7 +913,9 @@ static CUresult read_kernel_resources(const uint8_t *image,
     result = read_kernel_register_count(image, image_size, &section,
                                         &register_count, &frame_size_known,
                                         &frame_size, &minimum_stack_known,
-                                        &minimum_stack_size);
+                                        &minimum_stack_size,
+                                        &maximum_stack_known,
+                                        &maximum_stack_size);
     if (result == CUDA_SUCCESS) {
         function->resource_values[CU_FUNC_ATTRIBUTE_NUM_REGS] = register_count;
         function->resource_status[CU_FUNC_ATTRIBUTE_NUM_REGS] = CUDA_SUCCESS;
@@ -821,36 +943,61 @@ static CUresult read_kernel_resources(const uint8_t *image,
         return result;
     }
 
-    snprintf(section_name, sizeof(section_name), ".nv.local.%s", name);
-    if (!find_elf_section(image, image_size, section_name, &section) &&
-        frame_size_known && minimum_stack_known && frame_size == 0 &&
-        minimum_stack_size == 0) {
-        function->resource_values[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] = 0;
+    int local_bytes = 0;
+    result = read_kernel_local_size(image, image_size, name,
+                                    frame_size_known, frame_size,
+                                    minimum_stack_known, minimum_stack_size,
+                                    maximum_stack_known, maximum_stack_size,
+                                    section.info & 0x00ffffffu,
+                                    &local_bytes);
+    if (result == CUDA_SUCCESS) {
+        function->resource_values[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] = local_bytes;
         function->resource_status[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] = CUDA_SUCCESS;
-    } else if (section.type == 8 && section.size == 0 &&
-               frame_size_known && minimum_stack_known && frame_size == 0 &&
-               minimum_stack_size == 0) {
-        function->resource_values[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] = 0;
-        function->resource_status[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] = CUDA_SUCCESS;
+    } else if (result == CUDA_ERROR_INVALID_IMAGE) {
+        return result;
     }
 
     result = cuDeviceGetAttribute(&device_max_threads,
                                   CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
                                   0);
-    /* On sm_86 the full 1024-thread block limit fits the 64K-register file
-     * only through 64 registers per thread. For larger kernels, or kernels
-     * using shared/local storage, this subset does not model the hardware
-     * allocation granularity well enough to claim a maximum block size. */
+    /* On GA102 / sm_86, a full 1024-thread CTA is proven to fit the 64K
+     * register file when the kernel uses at most 64 registers per thread
+     * (including the 256-register-per-warp allocation granularity). Local
+     * stack storage is per-thread device memory, not part of the 48 KiB
+     * per-block shared-memory budget. */
     if (result == CUDA_SUCCESS &&
         function->resource_status[CU_FUNC_ATTRIBUTE_NUM_REGS] == CUDA_SUCCESS &&
         function->resource_status[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] == CUDA_SUCCESS &&
         function->resource_status[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] == CUDA_SUCCESS &&
-        register_count <= 64 &&
-        function->resource_values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] == 0 &&
-        function->resource_values[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] == 0) {
+        register_count > 0 && register_count <= 64) {
         int max_threads = 0;
-        result = read_kernel_max_threads(image, image_size, name,
-                                         device_max_threads, &max_threads);
+        int shared_limit = 0;
+        int compute_major = 0;
+        int compute_minor = 0;
+        result = cuDeviceGetAttribute(&compute_major,
+                                      CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                                      0);
+        if (result == CUDA_SUCCESS)
+            result = cuDeviceGetAttribute(&compute_minor,
+                                          CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                                          0);
+        if (result == CUDA_SUCCESS && (compute_major != 8 || compute_minor != 6))
+            result = CUDA_ERROR_NOT_SUPPORTED;
+        if (result == CUDA_SUCCESS)
+            result = cuDeviceGetAttribute(&shared_limit,
+                                          CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+                                          0);
+        if (result == CUDA_SUCCESS) {
+            const int shared_bytes =
+                function->resource_values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES];
+            if (shared_limit <= 0 || shared_bytes < 0 ||
+                shared_bytes > shared_limit) {
+                result = CUDA_ERROR_NOT_SUPPORTED;
+            } else {
+                result = read_kernel_max_threads(image, image_size, name,
+                                                 device_max_threads, &max_threads);
+            }
+        }
         if (result == CUDA_SUCCESS) {
             function->resource_values[CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK] =
                 max_threads;
@@ -2732,6 +2879,8 @@ static CUresult destroy_context_resources(CUcontext context)
                 error[0] ? error : "unknown Vulkan backend error");
         return CUDA_ERROR_UNKNOWN;
     }
+
+    nvk_driver_link_context_destroy(context->handle);
 
     /* A destroyed context may have appeared more than once in the stack.
      * Remove every occurrence before freeing its state object. */

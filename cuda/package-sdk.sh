@@ -111,7 +111,12 @@ required_build_files=(
     libcublas_nvk.dylib
     libcudnn_nvk.dylib
     libcufft_nvk.dylib
+    libnvvm_nvk.dylib
     ptxjit
+    nvvm_compile
+    nvvm_abi
+    nvvm_vector
+    driver_link
     vector_add
     function_resources
     matmul
@@ -176,7 +181,7 @@ for name in "${required_build_files[@]}"; do
     copy_built "$name"
 done
 
-for link in libcuda libcudart libcublas libcudnn libcufft; do
+for link in libcuda libcudart libcublas libcudnn libcufft libnvvm; do
     ln -s "${link}_nvk.dylib" "$package_root/bin/$link.dylib"
     [[ $(readlink "$package_root/bin/$link.dylib") == "${link}_nvk.dylib" &&
         -e $package_root/bin/$link.dylib ]] || fail "invalid compatibility symlink: $link.dylib"
@@ -191,6 +196,7 @@ copy_source cuda/include/cudnn.h include/cudnn.h
 copy_source cuda/include/cudnn_graph.h include/cudnn_graph.h
 copy_source cuda/include/cudnn_backend.h include/cudnn_backend.h
 copy_source cuda/include/cufft.h include/cufft.h
+copy_source cuda/include/nvvm.h include/nvvm.h
 
 copy_source cuda/vector_add.c examples/vector_add.c
 copy_source cuda/matmul.c examples/matmul.c
@@ -203,6 +209,10 @@ copy_source cuda/tests/cudnn_backward.c tests/cudnn_backward.c
 copy_source cuda/tests/cudnn_graph.c tests/cudnn_graph.c
 copy_source cuda/tests/cudnn_frontend.cpp tests/cudnn_frontend.cpp
 copy_source cuda/tests/numba_cuda.py tests/numba_cuda.py
+copy_source cuda/tests/numba_jit.py tests/numba_jit.py
+copy_source cuda/tests/nvvm_compile.c tests/nvvm_compile.c
+copy_source cuda/tests/nvvm_vector.c tests/nvvm_vector.c
+copy_source cuda/tests/driver_link.c tests/driver_link.c
 copy_source cuda/tests/clang_host_stub.cu tests/clang_host_stub.cu
 copy_source cuda/tests/stream_events.cu tests/stream_events.cu
 copy_source cuda/tests/library_streams.c tests/library_streams.c
@@ -213,6 +223,9 @@ copy_source cuda/tests/make_nvfatbin.c tests/make_nvfatbin.c
 
 copy_source cuda/kernels/README.md cuda/kernels/README.md
 copy_source cuda/kernels/ptxjit.c cuda/kernels/ptxjit.c
+copy_source cuda/cubin_elf.h cuda/cubin_elf.h
+copy_source cuda/numba-cuda-python bin/numba-cuda-python 755
+[[ -x $package_root/bin/numba-cuda-python ]] || fail 'Numba runner is not executable'
 copy_source cuda/kernels/rebuild-fixture-nvjitlink.sh cuda/kernels/rebuild-fixture-nvjitlink.sh 755
 copy_source cuda/kernels/vector_add.cu cuda/kernels/vector_add.cu
 copy_source cuda/kernels/vector_add.ptx cuda/kernels/vector_add.ptx
@@ -405,23 +418,67 @@ component include directories, then build and run:
 The version queries identify this SDK's reference ABIs. The bundled headers
 declare its supported entry points.
 
-Optional Numba device-array and Driver API check
+Optional Numba 0.59.1 @cuda.jit compilation
 
-In an isolated Python 3.9 environment, install Numba 0.59.1 and NumPy:
+The SDK includes a limited libNVVM-compatible ABI adapter and the nvvm_compile
+worker. Numba's LLVM NVVM IR is compiled with a native LLVM 21.1.8 build that
+has NVPTX support, then the CUDA Driver linker uses NVIDIA nvJitLink 12.9.86
+to produce an sm_86 cubin. The SDK does not bundle LLVM, NVIDIA's official
+libdevice, nvJitLink, or Python packages. Use an isolated Python environment
+with Numba 0.59.1 and NumPy, and supply these external paths:
+
+- NVK_CUDA_LLVM_BIN: native LLVM 21.1.8 bin directory containing llvm-link, opt, and llc.
+- NVK_CUDA_LIBDEVICE: official CUDA libdevice.10.bc.
+- NVK_CUDA_NVJITLINK: compatible Linux x86_64 nvJitLink 12.9.86 library.
+- NVK_CUDA_PYTHON: Python executable from the environment containing Numba 0.59.1.
+
+From the extracted SDK directory, install Numba and run the mixed-type and
+explicit libdevice tests:
 
   python3.9 -m venv .venv
-  . .venv/bin/activate
-  python -m pip install 'numba==0.59.1' 'numpy<1.27'
-  NUMBA_CUDA_DRIVER="$PWD/bin/libcuda_nvk.dylib" \
-    NUMBA_ENABLE_CUDASIM=0 python tests/numba_cuda.py
+  .venv/bin/python -m pip install 'numba==0.59.1' 'numpy<1.27'
+  NVK_CUDA_LLVM_BIN="/path/to/llvm-21.1.8/bin" \
+  NVK_CUDA_LIBDEVICE="/path/to/cuda/nvvm/libdevice/libdevice.10.bc" \
+  NVK_CUDA_NVJITLINK="/path/to/libnvJitLink.so.12" \
+  NVK_CUDA_PYTHON="$PWD/.venv/bin/python" \
+    ./bin/numba-cuda-python tests/numba_jit.py --libdevice --nextafter
 
-This launches the prebuilt vector-add cubin through Numba's CUDA Driver APIs.
-Numba @cuda.jit compilation requires libNVVM, which is not supplied in this
-macOS SDK.
-Unsupported options return an error. Kernel inputs can be prebuilt sm_86 cubins. The included PTX
-fixture can be compiled at module load if a compatible NVIDIA Linux x86_64
-nvJitLink 12.9 library is supplied separately through NVK_CUDA_NVJITLINK.
-That optional PTX path does not include or install NVIDIA software.
+The test compiles and launches Numba kernels, checks a mixed float32/int32/
+float64 CPU reference and guards, then exercises an explicit libdevice sin
+call. Run the NVVM ABI smoke test with the same official libdevice file:
+
+  NVK_CUDA_LLVM_BIN=/path/to/llvm/bin \
+    ./bin/nvvm_abi --libdevice /path/to/cuda/nvvm/libdevice/libdevice.10.bc
+
+To run the vector kernel through NVIDIA's original Linux x86_64 libNVVM,
+provide the CUDA 12.9.86 library separately. The isolated worker loads it
+through the SDK's ELF bridge. Select the virtual architecture before compiling
+the IR and verify the original PTX target before submitting it to nvJitLink:
+
+  NVK_CUDA_LIBNVVM=/path/to/libnvvm.so \
+  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 \
+    ./bin/nvvm_vector --arch compute_86 --expect-target sm_86
+
+The installed driver accepts the explicit compute_86 target. It rejects the
+vendor compiler's default virtual sm_52 cubin and cubins requiring the
+R_CUDA_ABS47_34 out-of-line device call relocation. The latter affects FP64
+sin through the original compiler. To run Numba with the original compiler,
+reuse the external paths above and select --nextafter:
+
+  export NVK_CUDA_LIBNVVM=/path/to/libnvvm.so
+  ./bin/numba-cuda-python tests/numba_jit.py --nextafter
+
+The split PTX linker test loads and launches the composed module, and checks
+malformed input and bounded logs:
+
+  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/driver_link
+  env -u NVK_CUDA_NVJITLINK ./bin/driver_link --expect-no-compiler
+
+The separate `tests/numba_cuda.py` check still exercises Numba device arrays
+with a prebuilt vector-add cubin and does not need the LLVM or NVVM compile
+path. PTX module loading and driver linking need the separately supplied
+NVK_CUDA_NVJITLINK library; these optional paths do not bundle or install
+NVIDIA software.
 
 Build and licensing
 
@@ -508,10 +565,22 @@ if ! grep -q "^$package_name/SHA256SUMS$" "$stage/archive-files.txt"; then
     fail 'archive is missing SHA256SUMS'
 fi
 for relative_file in \
+    bin/libnvvm_nvk.dylib \
+    bin/libnvvm.dylib \
+    bin/nvvm_compile \
+    bin/nvvm_abi \
+    bin/nvvm_vector \
+    bin/driver_link \
     bin/cudnn_backward \
     bin/cudnn_graph \
     include/cudnn_graph.h \
     include/cudnn_backend.h \
+    include/nvvm.h \
+    bin/numba-cuda-python \
+    tests/numba_jit.py \
+    tests/nvvm_compile.c \
+    tests/nvvm_vector.c \
+    tests/driver_link.c \
     tests/cudnn_graph.c \
     tests/cudnn_frontend.cpp \
     tests/numba_cuda.py \
@@ -526,6 +595,7 @@ for relative_file in \
     cuda/kernels/build-cu-app.sh \
     cuda/kernels/rebuild-fixture-nvjitlink.sh \
     cuda/kernels/ptxjit.c \
+    cuda/cubin_elf.h \
     dlss/elfhost.c \
     dlss/elfhost.h \
     dlss/lnxlibc.c \

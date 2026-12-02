@@ -1,4 +1,5 @@
 #include "ptx_loader.h"
+#include "cubin_elf.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -21,6 +22,8 @@ extern char **environ;
 
 #define NVK_PTX_MAX_SIZE (16u * 1024u * 1024u)
 #define NVK_CUBIN_MAX_SIZE (256u * 1024u * 1024u)
+#define NVK_PTX_LINK_NAME_MAX 255u
+#define NVK_PTX_HELPER_LOG_MAX (64u * 1024u)
 #define NVK_PTX_COMPILE_TIMEOUT_SECONDS 60
 
 static int
@@ -57,19 +60,6 @@ set_invalid_source(char *error, size_t capacity, const char *format, ...)
         va_end(args);
     }
     return NVK_PTX_INVALID_SOURCE;
-}
-
-static uint16_t
-read_u16_le(const uint8_t *data)
-{
-    return (uint16_t)data[0] | ((uint16_t)data[1] << 8);
-}
-
-static uint32_t
-read_u32_le(const uint8_t *data)
-{
-    return (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
-           ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
 }
 
 static bool
@@ -220,9 +210,7 @@ read_cubin(const char *path, uint8_t **image_out, size_t *size_out,
     }
     close(descriptor);
 
-    if (memcmp(image, "\x7f" "ELF", 4) != 0 || image[4] != 2 || image[5] != 1 ||
-        image[6] != 1 || read_u16_le(image + 0x10) != 2 || read_u16_le(image + 0x12) != 190 ||
-        ((read_u32_le(image + 0x30) >> 16) & 0xff) != 86) {
+    if (!nvk_cubin_elf_is_sm86(image, size)) {
         free(image);
         return set_error(error, error_capacity, "nvJitLink output is not an sm_86 CUDA cubin");
     }
@@ -273,86 +261,499 @@ resolve_helper_paths(char *helper, size_t helper_capacity,
 }
 
 static int
-make_private_paths(char *directory, size_t directory_capacity,
-                   char *input_path, size_t input_capacity,
-                   char *output_path, size_t output_capacity,
-                   char *error, size_t error_capacity)
+make_private_directory(char *directory, size_t capacity,
+                       char *error, size_t error_capacity)
 {
     const char *temporary_directory = getenv("TMPDIR");
     if (!temporary_directory || temporary_directory[0] != '/')
         temporary_directory = "/tmp";
-    int count = snprintf(directory, directory_capacity, "%s/nvk-cuda-ptx.XXXXXX", temporary_directory);
-    if (count < 0 || (size_t)count >= directory_capacity)
-        return set_error(error, error_capacity, "temporary directory path is too long");
+    int count = snprintf(directory, capacity, "%s/nvk-cuda-link.XXXXXX",
+                         temporary_directory);
+    if (count < 0 || (size_t)count >= capacity)
+        return set_error(error, error_capacity,
+                         "temporary directory path is too long");
     if (!mkdtemp(directory))
-        return set_error(error, error_capacity, "cannot create private PTX directory: %s", strerror(errno));
-    (void)chmod(directory, S_IRWXU);
+        return set_error(error, error_capacity,
+                         "cannot create private linker directory: %s",
+                         strerror(errno));
+    if (chmod(directory, S_IRWXU) != 0) {
+        int saved_errno = errno;
+        (void)rmdir(directory);
+        return set_error(error, error_capacity,
+                         "cannot secure private linker directory: %s",
+                         strerror(saved_errno));
+    }
+    return NVK_PTX_SUCCESS;
+}
 
-    count = snprintf(input_path, input_capacity, "%s/input.ptx", directory);
-    if (count < 0 || (size_t)count >= input_capacity)
-        return set_error(error, error_capacity, "private PTX input path is too long");
-    count = snprintf(output_path, output_capacity, "%s/output.cubin", directory);
-    if (count < 0 || (size_t)count >= output_capacity)
-        return set_error(error, error_capacity, "private cubin output path is too long");
+static int
+make_child_path(char *output, size_t capacity, const char *directory,
+                const char *basename, char *error, size_t error_capacity)
+{
+    int count = snprintf(output, capacity, "%s/%s", directory, basename);
+    if (count < 0 || (size_t)count >= capacity)
+        return set_error(error, error_capacity,
+                         "private linker path is too long");
+    return NVK_PTX_SUCCESS;
+}
+
+static int
+write_all(int descriptor, const void *bytes, size_t size)
+{
+    const uint8_t *data = bytes;
+    size_t written = 0;
+    while (written < size) {
+        ssize_t amount = write(descriptor, data + written, size - written);
+        if (amount < 0 && errno == EINTR)
+            continue;
+        if (amount <= 0)
+            return -1;
+        written += (size_t)amount;
+    }
+    return 0;
+}
+
+static void
+store_u32_le(uint8_t bytes[4], uint32_t value)
+{
+    bytes[0] = (uint8_t)value;
+    bytes[1] = (uint8_t)(value >> 8);
+    bytes[2] = (uint8_t)(value >> 16);
+    bytes[3] = (uint8_t)(value >> 24);
+}
+
+static int
+write_manifest(const char *path, const nvk_ptx_link_input *inputs,
+               size_t input_count, char *error, size_t error_capacity)
+{
+    static const uint8_t magic[8] = {'N', 'V', 'K', 'L', 'I', 'N', 'K', '1'};
+    uint8_t number[4];
+    int descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                          S_IRUSR | S_IWUSR);
+    if (descriptor < 0)
+        return set_error(error, error_capacity,
+                         "cannot create private linker manifest: %s",
+                         strerror(errno));
+
+    int result = NVK_PTX_SUCCESS;
+    store_u32_le(number, (uint32_t)input_count);
+    if (write_all(descriptor, magic, sizeof(magic)) != 0 ||
+        write_all(descriptor, number, sizeof(number)) != 0) {
+        result = set_error(error, error_capacity,
+                           "cannot write private linker manifest: %s",
+                           strerror(errno));
+        goto done;
+    }
+
+    for (size_t index = 0; index < input_count; ++index) {
+        char fallback[32];
+        const char *name = inputs[index].name;
+        size_t name_size;
+        if (!name || !*name) {
+            (void)snprintf(fallback, sizeof(fallback), "input-%04zu", index);
+            name = fallback;
+        }
+        name_size = strlen(name);
+        store_u32_le(number, (uint32_t)inputs[index].type);
+        if (write_all(descriptor, number, sizeof(number)) != 0) {
+            result = set_error(error, error_capacity,
+                               "cannot write private linker manifest: %s",
+                               strerror(errno));
+            goto done;
+        }
+        store_u32_le(number, (uint32_t)name_size);
+        if (write_all(descriptor, number, sizeof(number)) != 0 ||
+            write_all(descriptor, name, name_size) != 0) {
+            result = set_error(error, error_capacity,
+                               "cannot write private linker manifest: %s",
+                               strerror(errno));
+            goto done;
+        }
+    }
+
+done:
+    if (close(descriptor) != 0 && result == NVK_PTX_SUCCESS)
+        result = set_error(error, error_capacity,
+                           "cannot close private linker manifest: %s",
+                           strerror(errno));
+    return result;
+}
+
+static int
+read_log_file(const char *path, char *output, size_t capacity)
+{
+    if (!output || !capacity)
+        return 0;
+    output[0] = '\0';
+    int descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (descriptor < 0)
+        return errno == ENOENT ? 0 : -1;
+    struct stat status;
+    if (fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode) ||
+        status.st_size < 0) {
+        close(descriptor);
+        return -1;
+    }
+    size_t remaining = (size_t)status.st_size;
+    bool truncated = remaining > NVK_PTX_HELPER_LOG_MAX;
+    if (truncated)
+        remaining = NVK_PTX_HELPER_LOG_MAX;
+    size_t copied = 0;
+    while (remaining && copied + 1 < capacity) {
+        size_t request = remaining;
+        if (request > capacity - copied - 1)
+            request = capacity - copied - 1;
+        ssize_t amount = read(descriptor, output + copied, request);
+        if (amount < 0 && errno == EINTR)
+            continue;
+        if (amount <= 0) {
+            close(descriptor);
+            output[copied] = '\0';
+            return -1;
+        }
+        copied += (size_t)amount;
+        remaining -= (size_t)amount;
+    }
+    close(descriptor);
+    output[copied] = '\0';
+    if ((remaining || truncated) && capacity > sizeof("\n[truncated]") - 1) {
+        size_t marker_size = sizeof("\n[truncated]") - 1;
+        size_t marker_offset = capacity - marker_size - 1;
+        memcpy(output + marker_offset, "\n[truncated]", marker_size + 1);
+    }
     return 0;
 }
 
 static int
 run_helper(const char *helper, const char *nvjitlink,
-           const char *input_path, const char *output_path,
-           char *error, size_t error_capacity)
+           const char *directory, const char *output_path,
+           const char *manifest_path, bool verbose, const char *info_path,
+           const char *error_path, char *info_log, size_t info_capacity,
+           char *error_log, size_t error_capacity)
 {
     posix_spawnattr_t attributes;
+    posix_spawn_file_actions_t actions;
     pid_t child = -1;
     int spawn_result = posix_spawnattr_init(&attributes);
     if (spawn_result != 0)
-        return set_error(error, error_capacity, "cannot prepare PTX helper: %s", strerror(spawn_result));
+        return set_error(error_log, error_capacity,
+                         "cannot prepare linker helper: %s",
+                         strerror(spawn_result));
     short flags = POSIX_SPAWN_SETPGROUP;
     spawn_result = posix_spawnattr_setflags(&attributes, flags);
     if (spawn_result == 0)
         spawn_result = posix_spawnattr_setpgroup(&attributes, 0);
     if (spawn_result != 0) {
         posix_spawnattr_destroy(&attributes);
-        return set_error(error, error_capacity, "cannot configure PTX helper: %s", strerror(spawn_result));
+        return set_error(error_log, error_capacity,
+                         "cannot configure linker helper: %s",
+                         strerror(spawn_result));
     }
 
-    char *const arguments[] = {(char *)helper, (char *)nvjitlink,
-                               (char *)input_path, (char *)output_path, NULL};
-    spawn_result = posix_spawn(&child, helper, NULL, &attributes, arguments, environ);
+    spawn_result = posix_spawn_file_actions_init(&actions);
+    bool actions_initialized = spawn_result == 0;
+    if (spawn_result == 0)
+        spawn_result = posix_spawn_file_actions_addopen(
+            &actions, STDOUT_FILENO, info_path,
+            O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
+    if (spawn_result == 0)
+        spawn_result = posix_spawn_file_actions_addopen(
+            &actions, STDERR_FILENO, error_path,
+            O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
+    if (spawn_result != 0) {
+        if (actions_initialized)
+            posix_spawn_file_actions_destroy(&actions);
+        posix_spawnattr_destroy(&attributes);
+        return set_error(error_log, error_capacity,
+                         "cannot configure linker logs: %s",
+                         strerror(spawn_result));
+    }
+
+    char *const arguments[] = {(char *)helper, (char *)"--link",
+                               (char *)(verbose ? "--verbose" : "--quiet"),
+                               (char *)nvjitlink, (char *)directory,
+                               (char *)output_path, (char *)manifest_path,
+                               NULL};
+    spawn_result = posix_spawn(&child, helper, &actions, &attributes,
+                               arguments, environ);
+    posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attributes);
     if (spawn_result != 0) {
         if (spawn_result == ENOENT || spawn_result == ENOTDIR)
-            return set_compiler_missing(error, error_capacity,
-                                        "PTX compiler helper is unavailable: %s", helper);
-        return set_error(error, error_capacity, "cannot start PTX helper: %s", strerror(spawn_result));
+            return set_compiler_missing(error_log, error_capacity,
+                                        "PTX linker helper is unavailable: %s",
+                                        helper);
+        return set_error(error_log, error_capacity,
+                         "cannot start linker helper: %s",
+                         strerror(spawn_result));
     }
 
-    const struct timespec delay = {.tv_sec = 0, .tv_nsec = 10000000};
-    const time_t deadline = time(NULL) + NVK_PTX_COMPILE_TIMEOUT_SECONDS;
+    struct timespec start = {0}, now = {0};
     int child_status = 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+        (void)kill(-child, SIGKILL);
+        while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
+        return set_error(error_log, error_capacity,
+                         "monotonic clock is unavailable for linker timeout");
+    }
+    const struct timespec delay = {.tv_sec = 0, .tv_nsec = 10000000};
     for (;;) {
         pid_t wait_result = waitpid(child, &child_status, WNOHANG);
         if (wait_result == child)
             break;
-        if (wait_result < 0 && errno != EINTR)
-            return set_error(error, error_capacity, "cannot wait for PTX helper: %s", strerror(errno));
-        if (time(NULL) >= deadline) {
+        if (wait_result < 0 && errno != EINTR) {
+            int saved_errno = errno;
             (void)kill(-child, SIGKILL);
             while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
-            return set_error(error, error_capacity, "PTX compilation exceeded %d seconds",
+            (void)read_log_file(info_path, info_log, info_capacity);
+            (void)read_log_file(error_path, error_log, error_capacity);
+            return set_error(error_log, error_capacity,
+                             "cannot wait for linker helper: %s",
+                             strerror(saved_errno));
+        }
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            (void)kill(-child, SIGKILL);
+            while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
+            (void)read_log_file(info_path, info_log, info_capacity);
+            (void)read_log_file(error_path, error_log, error_capacity);
+            return set_error(error_log, error_capacity,
+                             "could not check linker timeout");
+        }
+        time_t elapsed_seconds = now.tv_sec - start.tv_sec;
+        long elapsed_nanoseconds = now.tv_nsec - start.tv_nsec;
+        if (elapsed_nanoseconds < 0) {
+            --elapsed_seconds;
+            elapsed_nanoseconds += 1000000000L;
+        }
+        if (elapsed_seconds > NVK_PTX_COMPILE_TIMEOUT_SECONDS ||
+            (elapsed_seconds == NVK_PTX_COMPILE_TIMEOUT_SECONDS &&
+             elapsed_nanoseconds >= 0)) {
+            (void)kill(-child, SIGKILL);
+            while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
+            (void)read_log_file(info_path, info_log, info_capacity);
+            (void)read_log_file(error_path, error_log, error_capacity);
+            return set_error(error_log, error_capacity,
+                             "nvJitLink exceeded the %d-second time limit",
                              NVK_PTX_COMPILE_TIMEOUT_SECONDS);
         }
         (void)nanosleep(&delay, NULL);
     }
+
+    if (read_log_file(info_path, info_log, info_capacity) != 0 ||
+        read_log_file(error_path, error_log, error_capacity) != 0)
+        return set_error(error_log, error_capacity,
+                         "could not read bounded linker diagnostics");
     if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) {
         if (WIFEXITED(child_status) && WEXITSTATUS(child_status) == 2)
-            return set_compiler_missing(error, error_capacity,
-                                        "PTX helper could not load the configured nvJitLink compiler");
-        if (WIFEXITED(child_status) && WEXITSTATUS(child_status) == 1)
-            return set_invalid_source(error, error_capacity, "nvJitLink rejected the PTX module");
-        return set_error(error, error_capacity, "PTX helper exited unsuccessfully");
+            return set_compiler_missing(
+                error_log, error_capacity,
+                "PTX linker helper could not load the configured nvJitLink compiler");
+        if (WIFEXITED(child_status) && WEXITSTATUS(child_status) == 1) {
+            if (!error_log || !error_capacity || !error_log[0])
+                return set_invalid_source(error_log, error_capacity,
+                                          "nvJitLink rejected the inputs");
+            return NVK_PTX_INVALID_SOURCE;
+        }
+        if (!error_log || !error_capacity || !error_log[0])
+            return set_error(error_log, error_capacity,
+                             "linker helper exited unsuccessfully");
+        return NVK_PTX_ERROR;
     }
     return NVK_PTX_SUCCESS;
+}
+
+int
+nvk_ptx_link_memory(const nvk_ptx_link_input *inputs,
+                    size_t input_count,
+                    bool verbose,
+                    uint8_t **image_out,
+                    size_t *image_size_out,
+                    float *wall_time_ms_out,
+                    char *info_log,
+                    size_t info_log_capacity,
+                    char *error_log,
+                    size_t error_log_capacity)
+{
+    char helper[PATH_MAX];
+    char directory[PATH_MAX] = {0};
+    char output_path[PATH_MAX] = {0};
+    char manifest_path[PATH_MAX] = {0};
+    char info_path[PATH_MAX] = {0};
+    char error_path[PATH_MAX] = {0};
+    char (*input_paths)[PATH_MAX] = NULL;
+    const char *nvjitlink = NULL;
+    int result = NVK_PTX_ERROR;
+    bool directory_created = false;
+    struct timespec operation_start = {0};
+    size_t total_input_size = 0;
+    size_t total_ptx_size = 0;
+
+    if (image_out)
+        *image_out = NULL;
+    if (image_size_out)
+        *image_size_out = 0;
+    if (wall_time_ms_out)
+        *wall_time_ms_out = 0.0f;
+    if (info_log && info_log_capacity)
+        info_log[0] = '\0';
+    if (error_log && error_log_capacity)
+        error_log[0] = '\0';
+    if (!inputs || input_count == 0 ||
+        input_count > NVK_PTX_LINK_MAX_INPUTS || !image_out ||
+        !image_size_out || (info_log_capacity && !info_log) ||
+        (error_log_capacity && !error_log))
+        return set_error(error_log, error_log_capacity,
+                         "invalid linker input arguments");
+
+    for (size_t index = 0; index < input_count; ++index) {
+        const nvk_ptx_link_input *input = &inputs[index];
+        if (!input->data || input->size == 0)
+            return set_invalid_source(error_log, error_log_capacity,
+                                      "link input %zu is empty", index);
+        if (input->name && strnlen(input->name, NVK_PTX_LINK_NAME_MAX + 1u) >
+                               NVK_PTX_LINK_NAME_MAX)
+            return set_invalid_source(error_log, error_log_capacity,
+                                      "link input name %zu exceeds %u bytes",
+                                      index, NVK_PTX_LINK_NAME_MAX);
+        if (input->size > NVK_CUBIN_MAX_SIZE - total_input_size)
+            return set_invalid_source(error_log, error_log_capacity,
+                                      "aggregate linker input exceeds %u bytes",
+                                      NVK_CUBIN_MAX_SIZE);
+        total_input_size += input->size;
+
+        if (input->type == NVK_PTX_LINK_INPUT_PTX) {
+            const char *source = input->data;
+            if (input->size < 2 || input->size > NVK_PTX_MAX_SIZE + 1u ||
+                source[input->size - 1] != '\0' ||
+                memchr(source, '\0', input->size - 1u) != NULL ||
+                !looks_like_ptx(source, input->size - 1u))
+                return set_invalid_source(
+                    error_log, error_log_capacity,
+                    "link input %zu is not a valid NUL-terminated PTX module",
+                    index);
+            size_t payload_size = input->size - 1u;
+            if (payload_size > NVK_PTX_MAX_SIZE - total_ptx_size)
+                return set_invalid_source(error_log, error_log_capacity,
+                                          "aggregate PTX payload exceeds %u bytes",
+                                          NVK_PTX_MAX_SIZE);
+            total_ptx_size += payload_size;
+        } else if (input->type == NVK_PTX_LINK_INPUT_CUBIN) {
+            if (input->size > NVK_CUBIN_MAX_SIZE ||
+                !nvk_cubin_elf_is_sm86(input->data, input->size))
+                return set_invalid_source(error_log, error_log_capacity,
+                                          "link input %zu is not an sm_86 cubin",
+                                          index);
+        } else {
+            return set_invalid_source(error_log, error_log_capacity,
+                                      "link input type %d is unsupported",
+                                      input->type);
+        }
+    }
+
+    if (clock_gettime(CLOCK_MONOTONIC, &operation_start) != 0)
+        return set_error(error_log, error_log_capacity,
+                         "monotonic clock is unavailable");
+    input_paths = calloc(input_count, sizeof(*input_paths));
+    if (!input_paths)
+        return set_error(error_log, error_log_capacity,
+                         "out of memory preparing linker inputs");
+    result = resolve_helper_paths(helper, sizeof(helper), &nvjitlink,
+                                  error_log, error_log_capacity);
+    if (result != NVK_PTX_SUCCESS)
+        goto done;
+
+    result = make_private_directory(directory, sizeof(directory),
+                                    error_log, error_log_capacity);
+    if (result != NVK_PTX_SUCCESS)
+        goto done;
+    directory_created = true;
+    if ((result = make_child_path(output_path, sizeof(output_path), directory,
+                                  "output.cubin", error_log,
+                                  error_log_capacity)) != NVK_PTX_SUCCESS ||
+        (result = make_child_path(manifest_path, sizeof(manifest_path), directory,
+                                  "inputs.manifest", error_log,
+                                  error_log_capacity)) != NVK_PTX_SUCCESS ||
+        (result = make_child_path(info_path, sizeof(info_path), directory,
+                                  "info.log", error_log,
+                                  error_log_capacity)) != NVK_PTX_SUCCESS ||
+        (result = make_child_path(error_path, sizeof(error_path), directory,
+                                  "error.log", error_log,
+                                  error_log_capacity)) != NVK_PTX_SUCCESS)
+        goto done;
+
+    for (size_t index = 0; index < input_count; ++index) {
+        char basename[48];
+        const char *extension = inputs[index].type == NVK_PTX_LINK_INPUT_PTX
+                                    ? "ptx" : "cubin";
+        int count = snprintf(basename, sizeof(basename), "input-%04zu.%s",
+                             index, extension);
+        if (count < 0 || (size_t)count >= sizeof(basename)) {
+            result = set_error(error_log, error_log_capacity,
+                               "could not name private linker input");
+            goto done;
+        }
+        result = make_child_path(input_paths[index], PATH_MAX, directory,
+                                 basename, error_log, error_log_capacity);
+        if (result != NVK_PTX_SUCCESS)
+            goto done;
+        result = write_private_file(input_paths[index], inputs[index].data,
+                                    inputs[index].size, error_log,
+                                    error_log_capacity);
+        if (result != NVK_PTX_SUCCESS)
+            goto done;
+    }
+
+    result = write_manifest(manifest_path, inputs, input_count, error_log,
+                            error_log_capacity);
+    if (result != NVK_PTX_SUCCESS)
+        goto done;
+
+    result = run_helper(helper, nvjitlink, directory, output_path,
+                        manifest_path, verbose, info_path, error_path,
+                        info_log, info_log_capacity, error_log,
+                        error_log_capacity);
+    if (result != NVK_PTX_SUCCESS)
+        goto done;
+
+    if (read_cubin(output_path, image_out, image_size_out, error_log,
+                   error_log_capacity) != 0)
+        result = NVK_PTX_INVALID_SOURCE;
+
+done:
+    if (directory_created) {
+        if (input_paths) {
+            for (size_t index = 0; index < input_count; ++index) {
+                if (input_paths[index][0])
+                    (void)unlink(input_paths[index]);
+            }
+        }
+        if (manifest_path[0])
+            (void)unlink(manifest_path);
+        if (output_path[0])
+            (void)unlink(output_path);
+        if (info_path[0])
+            (void)unlink(info_path);
+        if (error_path[0])
+            (void)unlink(error_path);
+        (void)rmdir(directory);
+    }
+    free(input_paths);
+    if (wall_time_ms_out) {
+        struct timespec operation_end = {0};
+        if (clock_gettime(CLOCK_MONOTONIC, &operation_end) == 0) {
+            time_t elapsed_seconds = operation_end.tv_sec - operation_start.tv_sec;
+            long elapsed_nanoseconds = operation_end.tv_nsec -
+                                       operation_start.tv_nsec;
+            if (elapsed_nanoseconds < 0) {
+                --elapsed_seconds;
+                elapsed_nanoseconds += 1000000000L;
+            }
+            double seconds = (double)elapsed_seconds;
+            double nanoseconds = (double)elapsed_nanoseconds;
+            *wall_time_ms_out = (float)(seconds * 1000.0 + nanoseconds / 1.0e6);
+        }
+    }
+    return result;
 }
 
 int
@@ -363,52 +764,32 @@ nvk_ptx_compile_memory(const char *source,
                        char *error,
                        size_t error_capacity)
 {
-    char helper[PATH_MAX];
-    char directory[PATH_MAX];
-    char input_path[PATH_MAX];
-    char output_path[PATH_MAX];
-    const char *nvjitlink = NULL;
-    int result = NVK_PTX_ERROR;
-    bool directory_created = false;
-
     if (!source || !image || !image_size)
         return set_error(error, error_capacity, "invalid PTX module arguments");
     *image = NULL;
     *image_size = 0;
     if (source_size == 0 || source_size > NVK_PTX_MAX_SIZE ||
-        !looks_like_ptx(source, source_size)) {
+        !looks_like_ptx(source, source_size))
         return set_invalid_source(error, error_capacity,
                                   "module is neither a supported cubin nor PTX source");
-    }
-    result = resolve_helper_paths(helper, sizeof(helper), &nvjitlink, error, error_capacity);
-    if (result != NVK_PTX_SUCCESS)
-        goto done;
-    if (make_private_paths(directory, sizeof(directory), input_path, sizeof(input_path),
-                           output_path, sizeof(output_path), error, error_capacity) != 0) {
-        result = NVK_PTX_ERROR;
-        goto done;
-    }
-    directory_created = true;
-    if (write_private_file(input_path, (const uint8_t *)source, source_size,
-                           error, error_capacity) != 0) {
-        result = NVK_PTX_ERROR;
-        goto done;
-    }
-    result = run_helper(helper, nvjitlink, input_path, output_path, error, error_capacity);
-    if (result != NVK_PTX_SUCCESS)
-        goto done;
-    if (read_cubin(output_path, image, image_size, error, error_capacity) != 0) {
-        result = NVK_PTX_INVALID_SOURCE;
-        goto done;
-    }
-    result = NVK_PTX_SUCCESS;
-
-done:
-    if (directory_created) {
-        (void)unlink(input_path);
-        (void)unlink(output_path);
-        (void)rmdir(directory);
-    }
+    if (source_size == SIZE_MAX)
+        return set_invalid_source(error, error_capacity,
+                                  "PTX source size overflows linker input");
+    char *terminated_source = malloc(source_size + 1u);
+    if (!terminated_source)
+        return set_error(error, error_capacity,
+                         "out of memory preparing PTX input");
+    memcpy(terminated_source, source, source_size);
+    terminated_source[source_size] = '\0';
+    const nvk_ptx_link_input input = {
+        .type = NVK_PTX_LINK_INPUT_PTX,
+        .data = terminated_source,
+        .size = source_size + 1u,
+        .name = "module.ptx",
+    };
+    int result = nvk_ptx_link_memory(&input, 1, false, image, image_size,
+                                     NULL, NULL, 0, error, error_capacity);
+    free(terminated_source);
     return result;
 }
 

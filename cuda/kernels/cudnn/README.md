@@ -1,6 +1,6 @@
-# FP32 2D convolution kernels
+# FP32 cuDNN kernels
 
-These files provide narrow cuDNN-compatible FP32 forward and gradient kernels. They use contiguous NCHW tensors and OIHW filters. Both implement groups, stride, symmetric padding, dilation, and alpha/beta accumulation. A zero beta skips the read of the destination tensor.
+The convolution forward and gradient kernels implement the FP32 cuDNN subset described below. They use contiguous NCHW tensors and OIHW filters. Both implement groups, stride, symmetric padding, dilation, and alpha/beta accumulation. A zero beta skips the read of the destination tensor.
 
 ## Forward
 
@@ -16,6 +16,22 @@ These files provide narrow cuDNN-compatible FP32 forward and gradient kernels. T
 - dW mode: `x` points to the forward input, `w` to the dW destination, and `y` to dY.
 
 The host must bound each tensor and the selected gradient destination to fewer than 2^32 elements. Flat indices and divisions are 32-bit; tensor address offsets use 64-bit arithmetic. The dX inverse-stride coordinates use unsigned 32-bit arithmetic with underflow and divisibility checks. Coordinate spans must fit the host's validated signed 32-bit bounds.
+
+## Softmax forward and backward
+
+`nvk_cudnn_softmax_f32` takes one 160-byte parameter block by value. Each block of 256 threads reduces one INSTANCE or CHANNEL group. Forward subtracts the group maximum before computing the exponential sum. LOG returns the shifted input minus the log of that sum. Given forward output `y` and incoming gradient `dy`, backward computes `y * (dy - sum(y * dy))` for ordinary Softmax and `dy - exp(y) * sum(dy)` for LOG. The host supports rank-4 FP32 descriptors with element strides. Zero beta skips the destination read.
+
+The checked-in PTX and cubin reproduced byte-for-byte with Apple Clang 21.0.0 (clang-2100.1.1.101), NVPTX-enabled LLVM `llc` 22.1.8, and NVIDIA nvJitLink 12.9.86. From the repository root, select those compiler executables when rebuilding.
+
+```sh
+CLANG=/usr/bin/clang LLC=/path/to/llvm-22/bin/llc ./cuda/kernels/cudnn/build_softmax_ptx.sh
+./cuda/kernels/cudnn/build_softmax_cubin.sh ./cuda/build/ptxjit /path/to/libnvJitLink.so.12
+```
+
+| File | SHA-256 |
+| --- | --- |
+| `softmax_f32.ptx` | `50c375364e2ff659a3ab3fe641e1bd21361bd983cd2fef75706b5ce3ad7df309` |
+| `softmax_f32.sm_86.cubin` | `54fb113d356e1bb1168854d4855ec8c911447f73256f874001d31c5014d627fa` |
 
 ## Pointwise forward
 

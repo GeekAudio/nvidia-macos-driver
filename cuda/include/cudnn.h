@@ -224,6 +224,30 @@ cudnnConvolutionForward(cudnnHandle_t handle, const void *alpha,
                         size_t workspace_size_in_bytes, const void *beta,
                         const cudnnTensorDescriptor_t y_desc, void *y);
 
+/* Official cuDNN 9.28.1 softmax selectors. */
+typedef enum {
+  CUDNN_SOFTMAX_FAST = 0,
+  CUDNN_SOFTMAX_ACCURATE = 1,
+  CUDNN_SOFTMAX_LOG = 2
+} cudnnSoftmaxAlgorithm_t;
+
+typedef enum {
+  CUDNN_SOFTMAX_MODE_INSTANCE = 0,
+  CUDNN_SOFTMAX_MODE_CHANNEL = 1
+} cudnnSoftmaxMode_t;
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSoftmaxForward(
+    cudnnHandle_t handle, cudnnSoftmaxAlgorithm_t algo,
+    cudnnSoftmaxMode_t mode, const void *alpha,
+    const cudnnTensorDescriptor_t x_desc, const void *x, const void *beta,
+    const cudnnTensorDescriptor_t y_desc, void *y);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSoftmaxBackward(
+    cudnnHandle_t handle, cudnnSoftmaxAlgorithm_t algo,
+    cudnnSoftmaxMode_t mode, const void *alpha,
+    const cudnnTensorDescriptor_t y_desc, const void *y,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy, const void *beta,
+    const cudnnTensorDescriptor_t dx_desc, void *dx);
+
 /* Official cuDNN 9.28.1 convolution backward algorithm values. This subset
  * currently implements only the deterministic ALGO_1 variants. */
 typedef enum {

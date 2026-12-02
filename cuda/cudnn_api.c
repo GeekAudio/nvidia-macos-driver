@@ -4,6 +4,7 @@
 #include "cudnn_error_internal.h"
 #include "cudnn_matmul_internal.h"
 #include "kernels/cudnn/conv2d_f32_abi.h"
+#include "kernels/cudnn/softmax_f32_abi.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -19,6 +20,8 @@
 #define CUDNN_DEVICE_INDEX_LIMIT UINT64_C(0x100000000)
 #define CUDNN_KERNEL_NAME "nvk_cudnn_conv2d_f32"
 #define CUDNN_KERNEL_ENV "NVK_CUDNN_CUBIN"
+#define CUDNN_SOFTMAX_KERNEL_NAME "nvk_cudnn_softmax_f32"
+#define CUDNN_SOFTMAX_KERNEL_ENV "NVK_CUDNN_SOFTMAX_CUBIN"
 
 struct cudnnTensorStruct {
   int n, c, h, w;
@@ -57,6 +60,8 @@ struct cudnnContext {
   CUdeviceptr params;
   CUmodule backward_module;
   CUfunction backward_function;
+  CUmodule softmax_module;
+  CUfunction softmax_function;
   cublasHandle_t matmul_handle;
   cudaStream_t stream;
   struct cudnnContext *next;
@@ -71,6 +76,7 @@ static cudnnFilterDescriptor_t g_filters;
 static cudnnConvolutionDescriptor_t g_convolutions;
 
 static cudnnStatus_t unload_backward_state(cudnnHandle_t handle);
+static cudnnStatus_t unload_softmax_state(cudnnHandle_t handle);
 
 static cudnnStatus_t require_owner(void) {
   pthread_mutex_lock(&g_owner_lock);
@@ -188,6 +194,88 @@ static bool device_ranges_overlap(const void *left, size_t left_size,
   uintptr_t left_end = left_begin + left_size;
   uintptr_t right_end = right_begin + right_size;
   return left_begin < right_end && right_begin < left_end;
+}
+
+static bool softmax_dimensions_equal(const cudnnTensorDescriptor_t left,
+                                     const cudnnTensorDescriptor_t right) {
+  return left->n == right->n && left->c == right->c &&
+         left->h == right->h && left->w == right->w;
+}
+
+static bool softmax_strides_equal(const cudnnTensorDescriptor_t left,
+                                  const cudnnTensorDescriptor_t right) {
+  return left->n_stride == right->n_stride &&
+         left->c_stride == right->c_stride &&
+         left->h_stride == right->h_stride &&
+         left->w_stride == right->w_stride;
+}
+
+static bool softmax_descriptors_equal(const cudnnTensorDescriptor_t left,
+                                      const cudnnTensorDescriptor_t right) {
+  return softmax_dimensions_equal(left, right) &&
+         softmax_strides_equal(left, right) &&
+         left->data_type == right->data_type && left->format == right->format;
+}
+
+static cudnnStatus_t softmax_tensor_span_bytes(
+    const cudnnTensorDescriptor_t desc, bool require_nonoverlapping,
+    size_t *span_bytes) {
+  if (!desc || !desc->configured || !span_bytes || desc->n <= 0 ||
+      desc->c <= 0 || desc->h <= 0 || desc->w <= 0 || desc->n_stride <= 0 ||
+      desc->c_stride <= 0 || desc->h_stride <= 0 || desc->w_stride <= 0)
+    return CUDNN_STATUS_BAD_PARAM;
+  size_t logical_elements = 0;
+  if (!checked_tensor_elements(desc->n, desc->c, desc->h, desc->w,
+                               &logical_elements))
+    return CUDNN_STATUS_BAD_PARAM;
+
+  const int dimensions[4] = {desc->n, desc->c, desc->h, desc->w};
+  const int strides[4] = {desc->n_stride, desc->c_stride, desc->h_stride,
+                          desc->w_stride};
+  uint64_t max_offset = 0;
+  struct SoftmaxStrideAxis {
+    uint32_t stride;
+    uint32_t dimension;
+  } axes[4];
+  size_t axis_count = 0;
+  for (size_t axis = 0; axis < 4; ++axis) {
+    uint64_t count = (uint32_t)(dimensions[axis] - 1);
+    uint64_t stride = (uint32_t)strides[axis];
+    if (count && stride > (UINT64_MAX - max_offset) / count)
+      return CUDNN_STATUS_BAD_PARAM;
+    max_offset += count * stride;
+    if (dimensions[axis] > 1) {
+      size_t position = axis_count;
+      while (position > 0 &&
+             axes[position - 1].stride > (uint32_t)strides[axis]) {
+        axes[position] = axes[position - 1];
+        --position;
+      }
+      axes[position].stride = (uint32_t)strides[axis];
+      axes[position].dimension = (uint32_t)dimensions[axis];
+      ++axis_count;
+    }
+  }
+  if (max_offset >= CUDNN_DEVICE_INDEX_LIMIT ||
+      max_offset + 1u > SIZE_MAX / sizeof(float))
+    return CUDNN_STATUS_BAD_PARAM;
+
+  if (require_nonoverlapping) {
+    uint64_t covered_span = 1u;
+    for (size_t axis = 0; axis < axis_count; ++axis) {
+      if (axes[axis].stride < covered_span)
+        return CUDNN_STATUS_BAD_PARAM;
+      uint64_t count = (uint64_t)axes[axis].dimension - 1u;
+      uint64_t stride = axes[axis].stride;
+      if (count && stride > (UINT64_MAX - covered_span) / count)
+        return CUDNN_STATUS_BAD_PARAM;
+      covered_span += count * stride;
+    }
+  }
+
+  *span_bytes = (size_t)(max_offset + 1u) * sizeof(float);
+  (void)logical_elements;
+  return CUDNN_STATUS_SUCCESS;
 }
 
 static bool has_contiguous_nchw_strides(const cudnnTensorDescriptor_t desc) {
@@ -393,6 +481,17 @@ static bool find_kernel_path(char *path, size_t capacity) {
                                   false);
 }
 
+static bool find_softmax_kernel_path(char *path, size_t capacity) {
+  static const char *const candidates[] = {
+      "../kernels/cudnn/softmax_f32.sm_86.cubin",
+      "../cuda/kernels/cudnn/softmax_f32.sm_86.cubin",
+      "kernels/cudnn/softmax_f32.sm_86.cubin",
+      "../share/nvk-cuda/kernels/cudnn/softmax_f32.sm_86.cubin"};
+  return find_library_kernel_path(
+      path, capacity, CUDNN_SOFTMAX_KERNEL_ENV, candidates,
+      sizeof(candidates) / sizeof(candidates[0]), true);
+}
+
 static void unlink_handle(cudnnHandle_t handle) {
   cudnnHandle_t *link = &g_handles;
   while (*link && *link != handle)
@@ -497,6 +596,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
     handle->matmul_handle = NULL;
   }
   cudnnStatus_t backward_cleanup_status = unload_backward_state(handle);
+  cudnnStatus_t softmax_cleanup_status = unload_softmax_state(handle);
   unlink_handle(handle);
   handle->magic = 0;
   CUresult free_result = cuMemFree_v2(handle->params);
@@ -504,6 +604,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
   free(handle);
   if (backward_cleanup_status != CUDNN_STATUS_SUCCESS)
     return backward_cleanup_status;
+  if (softmax_cleanup_status != CUDNN_STATUS_SUCCESS)
+    return softmax_cleanup_status;
   return map_driver_error(free_result != CUDA_SUCCESS ? free_result
                                                       : module_result);
 }
@@ -1096,6 +1198,342 @@ static cudnnStatus_t ensure_backward_state(cudnnHandle_t handle) {
   handle->backward_module = module;
   handle->backward_function = function;
   return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t ensure_softmax_state(cudnnHandle_t handle) {
+  if (handle->softmax_module && handle->softmax_function)
+    return CUDNN_STATUS_SUCCESS;
+
+  char path[PATH_MAX];
+  if (!find_softmax_kernel_path(path, sizeof(path)))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  CUmodule module = NULL;
+  CUfunction function = NULL;
+  CUresult result = cuModuleLoad(&module, path);
+  if (result == CUDA_SUCCESS)
+    result = cuModuleGetFunction(&function, module,
+                                 CUDNN_SOFTMAX_KERNEL_NAME);
+  if (result != CUDA_SUCCESS) {
+    if (module)
+      (void)cuModuleUnload(module);
+    return map_driver_error(result);
+  }
+  handle->softmax_module = module;
+  handle->softmax_function = function;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t unload_softmax_state(cudnnHandle_t handle) {
+  if (!handle->softmax_module) {
+    handle->softmax_function = NULL;
+    return CUDNN_STATUS_SUCCESS;
+  }
+  CUmodule module = handle->softmax_module;
+  handle->softmax_module = NULL;
+  handle->softmax_function = NULL;
+  return map_driver_error(cuModuleUnload(module));
+}
+
+static cudnnStatus_t softmax_launch_geometry(
+    const cudnnTensorDescriptor_t desc, cudnnSoftmaxMode_t mode,
+    uint64_t *rows_out) {
+  if (!desc || !rows_out)
+    return CUDNN_STATUS_BAD_PARAM;
+  size_t element_count = 0;
+  if (!checked_tensor_elements(desc->n, desc->c, desc->h, desc->w,
+                               &element_count))
+    return CUDNN_STATUS_BAD_PARAM;
+  uint64_t spatial = (uint64_t)(uint32_t)desc->h * (uint32_t)desc->w;
+  if (spatial > UINT64_MAX / (uint32_t)desc->n)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  uint64_t rows = mode == CUDNN_SOFTMAX_MODE_INSTANCE
+                      ? (uint32_t)desc->n
+                      : (uint64_t)(uint32_t)desc->n * spatial;
+  /* The kernel uses 32-bit row and reduction counts. The full tensor product
+   * was checked above against 2^32 before descriptor fields are narrowed, so
+   * both each reduction and the n*h*w grid fit the kernel ABI. */
+  if ((uint64_t)element_count > UINT32_MAX || rows == 0 ||
+      rows > UINT32_MAX)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  *rows_out = rows;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t softmax_validate_launch_limits(cudnnHandle_t handle,
+                                                    uint64_t rows) {
+  CUdevice device = 0;
+  CUresult result = cuDeviceGet(&device, 0);
+  if (result != CUDA_SUCCESS)
+    return map_driver_error(result);
+  int max_grid_x = 0;
+  int max_threads = 0;
+  int max_shared = 0;
+  result = cuDeviceGetAttribute(&max_grid_x, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
+                                device);
+  if (result == CUDA_SUCCESS)
+    result = cuDeviceGetAttribute(&max_threads,
+                                  CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                                  device);
+  if (result == CUDA_SUCCESS)
+    result = cuDeviceGetAttribute(&max_shared,
+                                  CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+                                  device);
+  if (result != CUDA_SUCCESS)
+    return map_driver_error(result);
+  if (max_grid_x <= 0 || rows > (uint32_t)max_grid_x ||
+      max_threads < (int)NVK_CUDNN_SOFTMAX_BLOCK_SIZE ||
+      max_shared < (int)(NVK_CUDNN_SOFTMAX_BLOCK_SIZE * sizeof(float)))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+
+  int function_threads = 0;
+  result = cuFuncGetAttribute(&function_threads,
+                              CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                              handle->softmax_function);
+  if (result == CUDA_SUCCESS &&
+      function_threads < (int)NVK_CUDNN_SOFTMAX_BLOCK_SIZE)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (result != CUDA_SUCCESS && result != CUDA_ERROR_NOT_SUPPORTED)
+    return map_driver_error(result);
+
+  int function_shared = 0;
+  result = cuFuncGetAttribute(&function_shared,
+                              CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+                              handle->softmax_function);
+  if (result == CUDA_SUCCESS && function_shared > max_shared)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (result != CUDA_SUCCESS && result != CUDA_ERROR_NOT_SUPPORTED)
+    return map_driver_error(result);
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static void softmax_copy_strides(const cudnnTensorDescriptor_t desc,
+                                 uint32_t *stride_n, uint32_t *stride_c,
+                                 uint32_t *stride_d, uint32_t *stride_h,
+                                 uint32_t *stride_w) {
+  *stride_n = (uint32_t)desc->n_stride;
+  *stride_c = (uint32_t)desc->c_stride;
+  *stride_d = 0;
+  *stride_h = (uint32_t)desc->h_stride;
+  *stride_w = (uint32_t)desc->w_stride;
+}
+
+static cudnnStatus_t launch_softmax(cudnnHandle_t handle,
+                                    nvk_cudnn_softmax_params *params,
+                                    uint64_t rows) {
+  cudnnStatus_t status = ensure_softmax_state(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = softmax_validate_launch_limits(handle, rows);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  CUstream stream = (CUstream)handle->stream;
+  void *kernel_params[] = {params};
+  CUresult result = cuLaunchKernel(handle->softmax_function,
+                                   (unsigned int)rows, 1, 1,
+                                   NVK_CUDNN_SOFTMAX_BLOCK_SIZE, 1, 1, 0,
+                                   stream, kernel_params, NULL);
+  return map_driver_error(result);
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSoftmaxForward(
+    cudnnHandle_t candidate, cudnnSoftmaxAlgorithm_t algo,
+    cudnnSoftmaxMode_t mode, const void *alpha,
+    const cudnnTensorDescriptor_t x_desc, const void *x, const void *beta,
+    const cudnnTensorDescriptor_t y_desc, void *y) {
+  cudnnHandle_t handle = NULL;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  cudnnTensorDescriptor_t xd =
+      find_tensor((cudnnTensorDescriptor_t)x_desc);
+  cudnnTensorDescriptor_t yd =
+      find_tensor((cudnnTensorDescriptor_t)y_desc);
+  if (!alpha || !beta || !x || !y || !xd || !yd || !xd->configured ||
+      !yd->configured) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  if (algo < CUDNN_SOFTMAX_FAST || algo > CUDNN_SOFTMAX_LOG ||
+      (mode != CUDNN_SOFTMAX_MODE_INSTANCE &&
+       mode != CUDNN_SOFTMAX_MODE_CHANNEL)) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  if (!softmax_dimensions_equal(xd, yd) || xd->data_type != yd->data_type) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  if (xd->data_type != CUDNN_DATA_FLOAT) {
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+
+  size_t x_span = 0;
+  size_t y_span = 0;
+  status = softmax_tensor_span_bytes(xd, false, &x_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = softmax_tensor_span_bytes(yd, true, &y_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  if (x == y) {
+    if (!softmax_descriptors_equal(xd, yd)) {
+      status = CUDNN_STATUS_BAD_PARAM;
+      goto done;
+    }
+  } else if (device_ranges_overlap(x, x_span, y, y_span)) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  status = checked_span_for_device_pointer(x, x_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = checked_span_for_device_pointer(y, y_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+
+  uint64_t rows = 0;
+  status = softmax_launch_geometry(xd, mode, &rows);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+
+  nvk_cudnn_softmax_params params;
+  memset(&params, 0, sizeof(params));
+  params.x = (uint64_t)(uintptr_t)x;
+  params.y = (uint64_t)(uintptr_t)y;
+  params.n = (uint32_t)xd->n;
+  params.c = (uint32_t)xd->c;
+  params.d = 1;
+  params.h = (uint32_t)xd->h;
+  params.w = (uint32_t)xd->w;
+  params.rank = 4;
+  params.mode = (uint32_t)mode;
+  params.algorithm = (uint32_t)algo;
+  params.direction = NVK_CUDNN_SOFTMAX_FORWARD;
+  softmax_copy_strides(xd, &params.x_stride_n,
+                       &params.x_stride_c, &params.x_stride_d,
+                       &params.x_stride_h, &params.x_stride_w);
+  softmax_copy_strides(yd, &params.y_stride_n,
+                       &params.y_stride_c, &params.y_stride_d,
+                       &params.y_stride_h, &params.y_stride_w);
+  memcpy(&params.alpha, alpha, sizeof(params.alpha));
+  memcpy(&params.beta, beta, sizeof(params.beta));
+  status = launch_softmax(handle, &params, rows);
+
+done:
+  nvk_cudnn_error_record(status, "cudnnSoftmaxForward", NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSoftmaxBackward(
+    cudnnHandle_t candidate, cudnnSoftmaxAlgorithm_t algo,
+    cudnnSoftmaxMode_t mode, const void *alpha,
+    const cudnnTensorDescriptor_t y_desc, const void *y,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy, const void *beta,
+    const cudnnTensorDescriptor_t dx_desc, void *dx) {
+  cudnnHandle_t handle = NULL;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  cudnnTensorDescriptor_t yd =
+      find_tensor((cudnnTensorDescriptor_t)y_desc);
+  cudnnTensorDescriptor_t dyd =
+      find_tensor((cudnnTensorDescriptor_t)dy_desc);
+  cudnnTensorDescriptor_t dxd =
+      find_tensor((cudnnTensorDescriptor_t)dx_desc);
+  if (!alpha || !beta || !y || !dy || !dx || !yd || !dyd || !dxd ||
+      !yd->configured || !dyd->configured || !dxd->configured) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  if (algo < CUDNN_SOFTMAX_FAST || algo > CUDNN_SOFTMAX_LOG ||
+      (mode != CUDNN_SOFTMAX_MODE_INSTANCE &&
+       mode != CUDNN_SOFTMAX_MODE_CHANNEL)) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  if (!softmax_dimensions_equal(yd, dyd) ||
+      !softmax_dimensions_equal(yd, dxd) ||
+      yd->data_type != dyd->data_type || yd->data_type != dxd->data_type ||
+      !softmax_strides_equal(yd, dyd)) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  if (yd->data_type != CUDNN_DATA_FLOAT) {
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+
+  size_t y_span = 0;
+  size_t dy_span = 0;
+  size_t dx_span = 0;
+  status = softmax_tensor_span_bytes(yd, false, &y_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = softmax_tensor_span_bytes(dyd, false, &dy_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = softmax_tensor_span_bytes(dxd, true, &dx_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  if (dy == dx) {
+    if (!softmax_descriptors_equal(dyd, dxd)) {
+      status = CUDNN_STATUS_BAD_PARAM;
+      goto done;
+    }
+  } else if (device_ranges_overlap(dy, dy_span, dx, dx_span)) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  if (device_ranges_overlap(y, y_span, dx, dx_span)) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  status = checked_span_for_device_pointer(y, y_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = checked_span_for_device_pointer(dy, dy_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = checked_span_for_device_pointer(dx, dx_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+
+  uint64_t rows = 0;
+  status = softmax_launch_geometry(yd, mode, &rows);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+
+  nvk_cudnn_softmax_params params;
+  memset(&params, 0, sizeof(params));
+  params.y = (uint64_t)(uintptr_t)y;
+  params.dy = (uint64_t)(uintptr_t)dy;
+  params.dx = (uint64_t)(uintptr_t)dx;
+  params.n = (uint32_t)yd->n;
+  params.c = (uint32_t)yd->c;
+  params.d = 1;
+  params.h = (uint32_t)yd->h;
+  params.w = (uint32_t)yd->w;
+  params.rank = 4;
+  params.mode = (uint32_t)mode;
+  params.algorithm = (uint32_t)algo;
+  params.direction = NVK_CUDNN_SOFTMAX_BACKWARD;
+  softmax_copy_strides(yd, &params.y_stride_n,
+                       &params.y_stride_c, &params.y_stride_d,
+                       &params.y_stride_h, &params.y_stride_w);
+  softmax_copy_strides(dyd, &params.dy_stride_n,
+                       &params.dy_stride_c, &params.dy_stride_d,
+                       &params.dy_stride_h, &params.dy_stride_w);
+  softmax_copy_strides(dxd, &params.dx_stride_n,
+                       &params.dx_stride_c, &params.dx_stride_d,
+                       &params.dx_stride_h, &params.dx_stride_w);
+  memcpy(&params.alpha, alpha, sizeof(params.alpha));
+  memcpy(&params.beta, beta, sizeof(params.beta));
+  status = launch_softmax(handle, &params, rows);
+
+done:
+  nvk_cudnn_error_record(status, "cudnnSoftmaxBackward", NULL);
+  return status;
 }
 
 cudnnStatus_t nvk_cudnn_prepare_backward(cudnnHandle_t candidate) {

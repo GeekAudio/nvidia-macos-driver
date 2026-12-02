@@ -222,6 +222,22 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardInference(
     const cudnnTensorDescriptor_t parameter_desc, const void *scale,
     const void *bias, const void *mean, const void *variance, double epsilon);
 
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardTraining(
+    cudnnHandle_t handle, cudnnBatchNormMode_t mode, const void *alpha,
+    const void *beta, const cudnnTensorDescriptor_t x_desc, const void *x,
+    const cudnnTensorDescriptor_t y_desc, void *y,
+    const cudnnTensorDescriptor_t parameter_desc, const void *scale,
+    const void *bias, double average_factor, void *running_mean,
+    void *running_variance, double epsilon, void *saved_mean, void *saved_inverse);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationBackward(
+    cudnnHandle_t handle, cudnnBatchNormMode_t mode, const void *alpha_data,
+    const void *beta_data, const void *alpha_parameter, const void *beta_parameter,
+    const cudnnTensorDescriptor_t x_desc, const void *x,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy,
+    const cudnnTensorDescriptor_t dx_desc, void *dx,
+    const cudnnTensorDescriptor_t parameter_desc, const void *scale, void *dscale,
+    void *dbias, double epsilon, const void *saved_mean, const void *saved_inverse);
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateActivationDescriptor(cudnnActivationDescriptor_t *activation_desc);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI

@@ -116,6 +116,22 @@ CLANG=clang LLC=llc PTXJIT=./cuda/build/ptxjit NVJITLINK=/path/to/libnvJitLink.s
   ./cuda/kernels/cudnn/rebuild-batchnorm-inference.sh
 ```
 
+## Legacy batch normalization training
+
+`nvk_cudnn_batchnorm_training_f32` accepts a 200-byte parameter block and
+launches 128 threads per block. Each block processes one or more independent
+normalization groups using shared-memory reductions with FP64 accumulators.
+Its forward path can save FP32 mean and inverse standard deviation and update
+running statistics. Its backward path reduces scale and bias gradients before
+writing individual input gradients. `NVK_CUDNN_BATCHNORM_TRAINING_CUBIN`
+overrides the bundled image. Supply an output directory and the `training`
+mode to the same rebuild script:
+
+```sh
+CLANG=clang LLC=llc PTXJIT=./cuda/build/ptxjit NVJITLINK=/path/to/libnvJitLink.so.12 \
+  ./cuda/kernels/cudnn/rebuild-batchnorm-inference.sh ./cuda/kernels/cudnn training
+```
+
 ## Rebuild
 
 The PTX is generated from CUDA C with Clang/LLVM 21.1.8's NVPTX backend. nvJitLink 12.9.86 links each PTX input into a compact sm_86 cubin. The runtime imports the prebuilt cubin through `VK_NVX_binary_import`; it does not require a CUDA compiler or JIT linker.

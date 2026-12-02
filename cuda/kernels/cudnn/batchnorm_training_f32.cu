@@ -1,0 +1,147 @@
+#include "batchnorm_training_f32_abi.h"
+
+#define DEVICE static __attribute__((device, always_inline)) inline
+
+struct Coordinates {
+  uint64_t n, c, h, w;
+};
+
+DEVICE uint64_t offset(const uint32_t stride[4], Coordinates p) {
+  return p.n * stride[0] + p.c * stride[1] + p.h * stride[2] + p.w * stride[3];
+}
+
+DEVICE Coordinates position(Coordinates parameter, uint64_t sample,
+                            const nvk_cudnn_bn_training_params &p) {
+  if (!p.spatial) {
+    parameter.n = sample;
+    return parameter;
+  }
+  parameter.w = sample % p.dimensions[3];
+  sample /= p.dimensions[3];
+  parameter.h = sample % p.dimensions[2];
+  parameter.n = sample / p.dimensions[2];
+  return parameter;
+}
+
+DEVICE double block_sum(double value, double *scratch) {
+  const unsigned lane = threadIdx.x;
+  scratch[lane] = value;
+  __syncthreads();
+  for (unsigned step = NVK_CUDNN_BATCHNORM_BLOCK_SIZE / 2; step; step /= 2) {
+    if (lane < step)
+      scratch[lane] += scratch[lane + step];
+    __syncthreads();
+  }
+  const double sum = scratch[0];
+  __syncthreads();
+  return sum;
+}
+
+DEVICE void blend(float *dst, float value, float alpha, float beta) {
+  const float prior = beta == 0.0f ? 0.0f : beta * *dst;
+  *dst = alpha * value + prior;
+}
+
+DEVICE void update_average(float *dst, double statistic, double factor) {
+  if (factor == 1.0)
+    *dst = (float)statistic;
+  else if (factor != 0.0)
+    *dst = (float)((1.0 - factor) * *dst + factor * statistic);
+}
+
+extern "C" __global__ void
+nvk_cudnn_batchnorm_training_f32(nvk_cudnn_bn_training_params p) {
+  __attribute__((shared)) double scratch[NVK_CUDNN_BATCHNORM_BLOCK_SIZE];
+  const uint64_t spatial_size = (uint64_t)p.dimensions[2] * p.dimensions[3];
+  const uint64_t group_count = p.dimensions[1] * (p.spatial ? 1 : spatial_size);
+  const uint64_t sample_count = p.dimensions[0] * (p.spatial ? spatial_size : 1);
+  const float *x = (const float *)p.x;
+  const float *dy = (const float *)p.dy;
+  float *out = (float *)p.output;
+  const float *scale = (const float *)p.scale;
+  float *parameter_result = (float *)p.bias_or_dscale;
+  float *saved_mean = (float *)p.saved_mean;
+  float *saved_inverse = (float *)p.saved_inverse;
+
+  for (uint64_t group = blockIdx.x; group < group_count; group += gridDim.x) {
+    Coordinates parameter = {0, group, 0, 0};
+    if (!p.spatial) {
+      parameter.c = group / spatial_size;
+      parameter.h = group / p.dimensions[3] % p.dimensions[2];
+      parameter.w = group % p.dimensions[3];
+    }
+    const uint64_t k = offset(p.parameter_stride, parameter);
+
+    float inverse;
+    double precise_mean = 0.0, squared_error = 0.0;
+    if (p.backward && saved_mean) {
+      precise_mean = saved_mean[k];
+      inverse = saved_inverse[k];
+    } else {
+      double local_sum = 0.0;
+      for (uint64_t i = threadIdx.x; i < sample_count; i += blockDim.x)
+        local_sum += x[offset(p.x_stride, position(parameter, i, p))];
+      precise_mean = block_sum(local_sum, scratch) / (double)sample_count;
+
+      double local_squared_error = 0.0;
+      for (uint64_t i = threadIdx.x; i < sample_count; i += blockDim.x) {
+        const double delta = x[offset(p.x_stride, position(parameter, i, p))] - precise_mean;
+        local_squared_error += delta * delta;
+      }
+      squared_error = block_sum(local_squared_error, scratch);
+      const double variance = squared_error / (double)sample_count + p.epsilon;
+      double deviation;
+      asm("sqrt.rn.f64 %0, %1;" : "=d"(deviation) : "d"(variance));
+      inverse = (float)(1.0 / deviation);
+    }
+
+    if (!p.backward) {
+      if (threadIdx.x == 0) {
+        if (saved_mean) {
+          saved_mean[k] = (float)precise_mean;
+          saved_inverse[k] = inverse;
+        }
+        if (p.running_mean) {
+          const double sample_variance = sample_count > 1
+              ? squared_error / (double)(sample_count - 1) : 0.0;
+          update_average((float *)p.running_mean + k, precise_mean, p.average_factor);
+          update_average((float *)p.running_variance + k, sample_variance, p.average_factor);
+        }
+      }
+      const float bias = parameter_result[k];
+      for (uint64_t i = threadIdx.x; i < sample_count; i += blockDim.x) {
+        const Coordinates at = position(parameter, i, p);
+        const double centered = (double)x[offset(p.x_stride, at)] - precise_mean;
+        const float normalized = (float)(centered * inverse);
+        blend(out + offset(p.output_stride, at), scale[k] * normalized + bias,
+              p.alpha_data, p.beta_data);
+      }
+    } else {
+      double scale_sum = 0.0, bias_sum = 0.0;
+      for (uint64_t i = threadIdx.x; i < sample_count; i += blockDim.x) {
+        const Coordinates at = position(parameter, i, p);
+        const float upstream = dy[offset(p.dy_stride, at)];
+        const double centered = (double)x[offset(p.x_stride, at)] - precise_mean;
+        const float normalized = (float)(centered * inverse);
+        scale_sum += (double)upstream * normalized;
+        bias_sum += upstream;
+      }
+      const double dscale = block_sum(scale_sum, scratch);
+      const double dbias = block_sum(bias_sum, scratch);
+      if (threadIdx.x == 0) {
+        blend(parameter_result + k, (float)dscale, p.alpha_parameter, p.beta_parameter);
+        blend((float *)p.dbias + k, (float)dbias, p.alpha_parameter, p.beta_parameter);
+      }
+      const double avg_scale = dscale / (double)sample_count;
+      const double avg_bias = dbias / (double)sample_count;
+      for (uint64_t i = threadIdx.x; i < sample_count; i += blockDim.x) {
+        const Coordinates at = position(parameter, i, p);
+        const double centered = (double)x[offset(p.x_stride, at)] - precise_mean;
+        const float normalized = (float)(centered * inverse);
+        const double projected = dy[offset(p.dy_stride, at)] - avg_bias - normalized * avg_scale;
+        const float dx = (float)((double)scale[k] * inverse * projected);
+        blend(out + offset(p.output_stride, at), dx, p.alpha_data, p.beta_data);
+      }
+    }
+  }
+}

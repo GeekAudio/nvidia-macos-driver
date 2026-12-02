@@ -19,7 +19,7 @@ DNN_KERNEL = kernels/cudnn/conv2d_f32.sm_86.cubin
 DNN_BACKWARD_KERNEL = kernels/cudnn/conv2d_backward_f32.sm_86.cubin
 DNN_POINTWISE_KERNEL = kernels/cudnn/pointwise_f32.sm_86.cubin
 DNN_SOURCES = cudnn_api.c cudnn_error.c cudnn_backend.c cudnn_graph_plan.c cudnn_graph_execute.c cudnn_pointwise.c
-DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_pointwise_internal.h
+DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h
 WARNINGS = -Wall -Wextra -Werror
 LOCAL_LINK = -L"$(OUT)" -Wl,-rpath,@loader_path
 DRIVER_SOURCES = backend.c cuda_subset.c device_info.c module_image.c fatbin_image.c ptx_loader.c
@@ -29,7 +29,7 @@ ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
 ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib
 
 .PHONY: all test test-ptx test-cudnn-frontend probe
-all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_graph $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin
+all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_graph $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin
 
 $(OUT):
 	mkdir -p "$@"
@@ -53,10 +53,10 @@ $(BLAS): Makefile cublas_api.c include/cublas_v2.h include/cuda_runtime_api.h cu
 	    -Wl,-install_name,@rpath/libcublas_nvk.dylib '-Wl,-exported_symbol,_cublas*' \
 	    cublas_api.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
-$(DNN): Makefile $(DNN_SOURCES) $(DNN_HEADERS) include/cuda_runtime_api.h kernels/cudnn/conv2d_f32_abi.h cuda_subset.h $(RUNTIME) $(LIB)
+$(DNN): Makefile $(DNN_SOURCES) $(DNN_HEADERS) include/cuda_runtime_api.h kernels/cudnn/conv2d_f32_abi.h cuda_subset.h $(BLAS) $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcudnn_nvk.dylib '-Wl,-exported_symbol,_cudnn*' \
-	    $(DNN_SOURCES) $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
+	    $(DNN_SOURCES) $(LOCAL_LINK) -lcublas_nvk -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
 $(FFT): Makefile cufft_api.c kernels/cufft/fft32_abi.h include/cufft.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
@@ -83,6 +83,10 @@ $(VECTOR) $(GEMM): $(OUT)/%: %.c cuda_subset.h $(LIB) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) "$<" \
 	    $(LOCAL_LINK) -lcuda_nvk $(LDFLAGS) -o "$@"
 
+$(OUT)/function_resources: tests/function_resources.c cuda_subset.h $(LIB)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcuda_nvk $(LDFLAGS) -o "$@"
+
 $(OUT)/runtime_matmul $(OUT)/gemm_ex: $(OUT)/%: tests/%.c include/cublas_v2.h include/cuda_runtime_api.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcublas $(LDFLAGS) -o "$@"
@@ -104,11 +108,8 @@ $(CLANG_HOST_STUB) $(OUT)/stream_events.o $(OUT)/async_memory.o: $(OUT)/%.o: tes
 $(CLANG_HOST_TEST): $(CLANG_HOST_STUB) $(RUNTIME) $(LIB)
 	$(CXX) "$<" $(LOCAL_LINK) -lcudart_nvk $(LDFLAGS) -o "$@"
 
-$(OUT)/stream_events: $(OUT)/stream_events.o $(RUNTIME) $(LIB)
+$(OUT)/stream_events $(OUT)/async_memory: $(OUT)/%: $(OUT)/%.o $(RUNTIME) $(LIB)
 	$(CXX) "$<" $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
-
-$(OUT)/async_memory: $(OUT)/async_memory.o $(RUNTIME) $(LIB)
-	$(CXX) "$<" $(LOCAL_LINK) -lcudart_nvk $(LDFLAGS) -o "$@"
 
 $(OUT)/library_streams: tests/library_streams.c include/cublas_v2.h include/cudnn.h include/cuda_runtime_api.h $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcudnn.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
@@ -126,6 +127,7 @@ probe: $(VECTOR)
 
 test: all
 	"$(VECTOR)" "$(KERNEL)"
+	"$(OUT)/function_resources" "$(KERNEL)"
 	"$(VECTOR)" --memory "$(KERNEL)"
 	"$(VECTOR)" --memory kernels/vector_add.sm_86.nvfatbin
 	"$(GEMM)" "$(BLAS_KERNEL)"
@@ -134,7 +136,7 @@ test: all
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" "$(OUT)/gemm_ex"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" "$(OUT)/cudnn_forward"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" "$(OUT)/cudnn_backward"
-	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" "$(OUT)/cudnn_graph"
+	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" "$(OUT)/cudnn_graph"
 	"$(CLANG_HOST_TEST)"
 	"$(OUT)/stream_events"
 	"$(OUT)/async_memory"
@@ -145,7 +147,7 @@ test: all
 test-cudnn-frontend: $(DNN) $(RUNTIME) tests/cudnn_frontend.cpp
 	$(CXX) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -std=c++17 $(CUDNN_FRONTEND_CPPFLAGS) tests/cudnn_frontend.cpp \
 	    $(LOCAL_LINK) -lcudnn_nvk -lcudart_nvk $(LDFLAGS) -o "$(OUT)/cudnn_frontend"
-	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" "$(OUT)/cudnn_frontend"
+	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" "$(OUT)/cudnn_frontend"
 
 # Requires the caller to supply NVK_CUDA_NVJITLINK.
 test-ptx: $(VECTOR) $(OUT)/ptxjit

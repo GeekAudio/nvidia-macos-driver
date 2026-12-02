@@ -91,8 +91,14 @@ typedef enum cudaDeviceAttr {
     cudaDevAttrMaxGridDimZ = 7,
     cudaDevAttrMaxSharedMemoryPerBlock = 8,
     cudaDevAttrWarpSize = 10,
+    cudaDevAttrKernelExecTimeout = 17,
+    cudaDevAttrPciBusId = 33,
+    cudaDevAttrPciDeviceId = 34,
+    cudaDevAttrTccDriver = 35,
+    cudaDevAttrPciDomainId = 50,
     cudaDevAttrComputeCapabilityMajor = 75,
-    cudaDevAttrComputeCapabilityMinor = 76
+    cudaDevAttrComputeCapabilityMinor = 76,
+    cudaDevAttrSingleToDoublePrecisionPerfRatio = 87
 } cudaDeviceAttr;
 
 /* CUDA Runtime 12.9 x86_64 ABI. Fields whose values cannot be established by
@@ -103,8 +109,8 @@ typedef enum cudaDeviceAttr {
 typedef struct CUuuid_st {
     char bytes[16];
 } CUuuid;
-typedef struct CUuuid_st cudaUUID_t;
 #endif
+typedef struct CUuuid_st cudaUUID_t;
 
 typedef struct cudaDeviceProp {
     char name[256];
@@ -264,6 +270,7 @@ enum cudaEventFlags {
 };
 
 cudaError_t CUDARTAPI cudaGetDeviceCount(int *count);
+cudaError_t CUDARTAPI cudaDriverGetVersion(int *version);
 cudaError_t CUDARTAPI cudaRuntimeGetVersion(int *version);
 cudaError_t CUDARTAPI cudaGetDevice(int *device);
 cudaError_t CUDARTAPI cudaSetDevice(int device);
@@ -276,6 +283,7 @@ cudaError_t CUDARTAPI cudaGetDeviceProperties_v2(struct cudaDeviceProp *prop,
 
 cudaError_t CUDARTAPI cudaMalloc(void **device_pointer, size_t bytes);
 cudaError_t CUDARTAPI cudaFree(void *device_pointer);
+cudaError_t CUDARTAPI cudaMemGetInfo(size_t *free_bytes, size_t *total_bytes);
 cudaError_t CUDARTAPI cudaHostAlloc(void **host_pointer,
                                     size_t bytes,
                                     unsigned int flags);

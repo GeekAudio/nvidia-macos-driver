@@ -65,6 +65,9 @@ struct CUfunc_st {
     CudaVkFunction *vk;
     uint32_t parameter_count;
     struct CudaKernelParameter parameters[CUDA_KERNEL_MAX_PARAMETERS];
+    int resource_values[5];
+    CUresult resource_status[5];
+    CUresult resource_scan_status;
     bool live;
     struct CUfunc_st *next;
 };
@@ -94,7 +97,11 @@ static atomic_bool g_owner_established = ATOMIC_VAR_INIT(false);
 static CudaVkContext *g_vk_context;
 static CUcontext g_explicit_context;
 static CUcontext g_primary_context;
-static CUcontext g_current_context;
+/* State is owned by the cuInit thread; entries are internal live context
+ * objects, and are removed before a context object is released. */
+static CUcontext *g_current_context_stack;
+static size_t g_current_context_stack_size;
+static size_t g_current_context_stack_capacity;
 static CUmodule g_modules;
 static CUfunction g_functions;
 static struct CudaAllocation *g_allocations;
@@ -223,6 +230,8 @@ static CUresult require_owner_thread(void)
 struct ElfSectionView {
     const uint8_t *bytes;
     size_t size;
+    uint32_t type;
+    uint32_t info;
 };
 
 static uint16_t read_u16_le(const uint8_t *bytes)
@@ -290,15 +299,71 @@ static bool valid_cubin_elf(const uint8_t *image, size_t image_size)
     return true;
 }
 
+static CUcontext context_stack_top(void)
+{
+    return g_current_context_stack_size ? g_current_context_stack[g_current_context_stack_size - 1] : NULL;
+}
+
 static CUresult current_context(CUcontext *context)
 {
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
-    if (!context_is_live(g_current_context))
+    CUcontext active = context_stack_top();
+    if (!context_is_live(active))
         return CUDA_ERROR_INVALID_CONTEXT;
     if (context)
-        *context = g_current_context;
+        *context = active;
     return CUDA_SUCCESS;
+}
+
+static bool context_stack_contains(CUcontext context)
+{
+    for (size_t index = 0; index < g_current_context_stack_size; ++index)
+        if (g_current_context_stack[index] == context)
+            return true;
+    return false;
+}
+
+static CUresult reserve_current_context_stack(size_t required_capacity)
+{
+    if (required_capacity <= g_current_context_stack_capacity)
+        return CUDA_SUCCESS;
+    if (required_capacity > SIZE_MAX / sizeof(*g_current_context_stack))
+        return CUDA_ERROR_OUT_OF_MEMORY;
+
+    size_t capacity = g_current_context_stack_capacity
+                          ? g_current_context_stack_capacity
+                          : 4;
+    while (capacity < required_capacity) {
+        if (capacity > SIZE_MAX / 2) {
+            capacity = required_capacity;
+            break;
+        }
+        capacity *= 2;
+    }
+    if (capacity > SIZE_MAX / sizeof(*g_current_context_stack))
+        return CUDA_ERROR_OUT_OF_MEMORY;
+
+    CUcontext *stack = realloc(g_current_context_stack,
+                               capacity * sizeof(*g_current_context_stack));
+    if (!stack)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    g_current_context_stack = stack;
+    g_current_context_stack_capacity = capacity;
+    return CUDA_SUCCESS;
+}
+
+static void remove_context_from_current_stack(CUcontext context)
+{
+    size_t write_index = 0;
+    for (size_t read_index = 0;
+         read_index < g_current_context_stack_size;
+         ++read_index) {
+        CUcontext entry = g_current_context_stack[read_index];
+        if (entry != context)
+            g_current_context_stack[write_index++] = entry;
+    }
+    g_current_context_stack_size = write_index;
 }
 
 static CUresult ensure_vulkan_context(void)
@@ -367,9 +432,12 @@ static int find_elf_section(const uint8_t *image,
         const uint8_t *header = image + section_table_offset +
                                 (uint64_t)section_entry_size * index;
         const uint32_t name_offset = read_u32_le(header);
+        const uint32_t type = read_u32_le(header + 0x04);
         const uint64_t offset = read_u64_le(header + 0x18);
         const uint64_t size = read_u64_le(header + 0x20);
-        if (name_offset >= string_table_size || offset > image_size || size > image_size - offset)
+        if (name_offset >= string_table_size ||
+            (type != 8 &&
+             (offset > image_size || size > image_size - offset)))
             continue;
 
         const char *name = strings + name_offset;
@@ -381,8 +449,10 @@ static int find_elf_section(const uint8_t *image,
         if (strlen(wanted_name) != name_size || memcmp(name, wanted_name, name_size) != 0)
             continue;
 
-        section->bytes = image + offset;
+        section->bytes = type == 8 ? NULL : image + offset;
         section->size = (size_t)size;
+        section->type = type;
+        section->info = read_u32_le(header + 0x2c);
         return 1;
     }
     return 0;
@@ -474,6 +544,322 @@ static CUresult read_kernel_parameters(const uint8_t *image,
         }
     }
     *parameter_count = count;
+    return CUDA_SUCCESS;
+}
+
+static CUresult read_kernel_register_count(const uint8_t *image,
+                                           size_t image_size,
+                                           const struct ElfSectionView *text,
+                                           int *register_count,
+                                           bool *frame_size_known,
+                                           uint32_t *frame_size,
+                                           bool *minimum_stack_known,
+                                           uint32_t *minimum_stack_size)
+{
+    struct ElfSectionView info = {0};
+    uint32_t symbol_index;
+    uint32_t section_register_count;
+    bool found = false;
+    uint32_t recorded_register_count = 0;
+
+    if (!text || !register_count || !frame_size_known || !frame_size ||
+        !minimum_stack_known || !minimum_stack_size || text->type != 1 ||
+        !text->bytes || text->size == 0)
+        return CUDA_ERROR_INVALID_IMAGE;
+    *frame_size_known = false;
+    *frame_size = 0;
+    *minimum_stack_known = false;
+    *minimum_stack_size = 0;
+    symbol_index = text->info & 0x00ffffffu;
+    section_register_count = text->info >> 24;
+    if (symbol_index == 0 || section_register_count == 0)
+        return CUDA_ERROR_INVALID_IMAGE;
+    if (!find_elf_section(image, image_size, ".nv.info", &info) ||
+        info.type != 0x70000000u || !info.bytes)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    size_t offset = 0;
+    while (offset + 4 <= info.size) {
+        const uint8_t format = info.bytes[offset];
+        const uint8_t attribute = info.bytes[offset + 1];
+        const uint16_t payload_size = read_u16_le(info.bytes + offset + 2);
+        offset += 4;
+
+        if (format == 0x04) {
+            if (payload_size > info.size - offset)
+                return CUDA_ERROR_INVALID_IMAGE;
+            if (attribute == 0x2f || attribute == 0x11 || attribute == 0x12) {
+                if (payload_size != 8)
+                    return CUDA_ERROR_INVALID_IMAGE;
+                const uint32_t record_symbol = read_u32_le(info.bytes + offset);
+                const uint32_t record_value = read_u32_le(info.bytes + offset + 4);
+                if (record_symbol == symbol_index && attribute == 0x2f) {
+                    if (found && recorded_register_count != record_value)
+                        return CUDA_ERROR_INVALID_IMAGE;
+                    found = true;
+                    recorded_register_count = record_value;
+                } else if (record_symbol == symbol_index && attribute == 0x11) {
+                    if (*frame_size_known && *frame_size != record_value)
+                        return CUDA_ERROR_INVALID_IMAGE;
+                    *frame_size_known = true;
+                    *frame_size = record_value;
+                } else if (record_symbol == symbol_index && attribute == 0x12) {
+                    if (*minimum_stack_known &&
+                        *minimum_stack_size != record_value)
+                        return CUDA_ERROR_INVALID_IMAGE;
+                    *minimum_stack_known = true;
+                    *minimum_stack_size = record_value;
+                }
+            }
+            offset += payload_size;
+        } else if (format == 0x01 || format == 0x02 || format == 0x03) {
+            continue;
+        } else {
+            return CUDA_ERROR_INVALID_IMAGE;
+        }
+    }
+    if (offset != info.size)
+        return CUDA_ERROR_INVALID_IMAGE;
+    if (!found)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (recorded_register_count != section_register_count ||
+        recorded_register_count > INT_MAX)
+        return CUDA_ERROR_INVALID_IMAGE;
+
+    *register_count = (int)recorded_register_count;
+    return CUDA_SUCCESS;
+}
+
+static CUresult read_function_constant_bytes(const uint8_t *image,
+                                             size_t image_size,
+                                             const char *function_name,
+                                             int *constant_bytes)
+{
+    static const char section_prefix[] = ".nv.constant";
+    const size_t prefix_size = sizeof(section_prefix) - 1;
+    uint64_t section_table_offset;
+    uint16_t section_entry_size;
+    uint16_t section_count;
+    uint16_t string_table_index;
+    uint64_t string_table_offset;
+    uint64_t total_bytes = 0;
+    bool has_unattributed_constants = false;
+
+    if (!function_name || !constant_bytes || !valid_cubin_elf(image, image_size))
+        return CUDA_ERROR_INVALID_IMAGE;
+    section_table_offset = read_u64_le(image + 0x28);
+    section_entry_size = read_u16_le(image + 0x3a);
+    section_count = read_u16_le(image + 0x3c);
+    string_table_index = read_u16_le(image + 0x3e);
+    const uint8_t *string_table_header = image + section_table_offset +
+                                         (uint64_t)section_entry_size * string_table_index;
+    string_table_offset = read_u64_le(string_table_header + 0x18);
+    const char *strings = (const char *)image + string_table_offset;
+
+    for (uint16_t index = 0; index < section_count; ++index) {
+        const uint8_t *header = image + section_table_offset +
+                                (uint64_t)section_entry_size * index;
+        const uint32_t name_offset = read_u32_le(header);
+        const uint32_t type = read_u32_le(header + 0x04);
+        const uint64_t size = read_u64_le(header + 0x20);
+        const char *name = strings + name_offset;
+        if (strncmp(name, section_prefix, prefix_size) != 0)
+            continue;
+
+        const char *bank_text = name + prefix_size;
+        if (*bank_text < '0' || *bank_text > '9') {
+            has_unattributed_constants = true;
+            continue;
+        }
+        while (*bank_text >= '0' && *bank_text <= '9')
+            ++bank_text;
+        if (*bank_text == '\0') {
+            if (size != 0)
+                has_unattributed_constants = true;
+            continue;
+        }
+        if (*bank_text != '.')
+            continue;
+        ++bank_text;
+        if (strcmp(bank_text, function_name) != 0)
+            continue;
+        if (type != 1)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        if (size > INT_MAX || total_bytes > (uint64_t)INT_MAX - size)
+            return CUDA_ERROR_INVALID_IMAGE;
+        total_bytes += size;
+    }
+    if (has_unattributed_constants)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    *constant_bytes = (int)total_bytes;
+    return CUDA_SUCCESS;
+}
+
+static CUresult read_kernel_max_threads(const uint8_t *image,
+                                        size_t image_size,
+                                        const char *name,
+                                        int device_max_threads,
+                                        int *max_threads)
+{
+    char section_name[512];
+    struct ElfSectionView info = {0};
+    uint64_t maximum = (uint64_t)device_max_threads;
+    uint64_t recorded_bound = 0;
+    uint8_t bound_attribute = 0;
+
+    if (!name || !max_threads || device_max_threads <= 0 ||
+        strlen(name) > sizeof(section_name) - sizeof(".nv.info."))
+        return CUDA_ERROR_INVALID_VALUE;
+    snprintf(section_name, sizeof(section_name), ".nv.info.%s", name);
+    if (!find_elf_section(image, image_size, section_name, &info) ||
+        info.type != 0x70000000u || !info.bytes)
+        return CUDA_ERROR_INVALID_IMAGE;
+
+    size_t offset = 0;
+    while (offset + 4 <= info.size) {
+        const uint8_t format = info.bytes[offset];
+        const uint8_t attribute = info.bytes[offset + 1];
+        const uint16_t payload_size = read_u16_le(info.bytes + offset + 2);
+        offset += 4;
+
+        if (format == 0x04) {
+            if (payload_size > info.size - offset)
+                return CUDA_ERROR_INVALID_IMAGE;
+            /* EIATTR_MAX_THREADS and EIATTR_REQNTID encode a per-axis
+             * maximum/exact launch size. PTX defines the total as the
+             * product of these dimensions. */
+            if (attribute == 0x05 || attribute == 0x10) {
+                if (payload_size != 12)
+                    return CUDA_ERROR_NOT_SUPPORTED;
+                const uint32_t x = read_u32_le(info.bytes + offset);
+                const uint32_t y = read_u32_le(info.bytes + offset + 4);
+                const uint32_t z = read_u32_le(info.bytes + offset + 8);
+                if (x == 0 || y == 0 || z == 0)
+                    return CUDA_ERROR_INVALID_IMAGE;
+                if ((uint64_t)y > UINT64_MAX / x ||
+                    (uint64_t)z > UINT64_MAX / ((uint64_t)x * y))
+                    return CUDA_ERROR_INVALID_IMAGE;
+                const uint64_t product = (uint64_t)x * y * z;
+                if ((bound_attribute && bound_attribute != attribute) ||
+                    (bound_attribute == attribute &&
+                     recorded_bound != product))
+                    return CUDA_ERROR_INVALID_IMAGE;
+                bound_attribute = attribute;
+                recorded_bound = product;
+                if (product < maximum)
+                    maximum = product;
+            }
+            offset += payload_size;
+        } else if (format == 0x01 || format == 0x02 || format == 0x03) {
+            continue;
+        } else {
+            return CUDA_ERROR_INVALID_IMAGE;
+        }
+    }
+    if (offset != info.size)
+        return CUDA_ERROR_INVALID_IMAGE;
+    if (maximum > INT_MAX)
+        return CUDA_ERROR_INVALID_IMAGE;
+    *max_threads = (int)maximum;
+    return CUDA_SUCCESS;
+}
+
+static CUresult read_kernel_resources(const uint8_t *image,
+                                      size_t image_size,
+                                      const char *name,
+                                      struct CUfunc_st *function)
+{
+    char section_name[512];
+    struct ElfSectionView section = {0};
+    CUresult result;
+    int device_max_threads = 0;
+    int register_count = 0;
+    int constant_bytes = 0;
+    bool frame_size_known = false;
+    bool minimum_stack_known = false;
+    uint32_t frame_size = 0;
+    uint32_t minimum_stack_size = 0;
+
+    if (!function || !name || !*name ||
+        strlen(name) > sizeof(section_name) - sizeof(".nv.constant0."))
+        return CUDA_ERROR_INVALID_VALUE;
+
+    for (size_t index = 0; index < 5; ++index)
+        function->resource_status[index] = CUDA_ERROR_NOT_SUPPORTED;
+
+    snprintf(section_name, sizeof(section_name), ".text.%s", name);
+    if (!find_elf_section(image, image_size, section_name, &section))
+        return CUDA_ERROR_NOT_FOUND;
+    result = read_kernel_register_count(image, image_size, &section,
+                                        &register_count, &frame_size_known,
+                                        &frame_size, &minimum_stack_known,
+                                        &minimum_stack_size);
+    if (result == CUDA_SUCCESS) {
+        function->resource_values[CU_FUNC_ATTRIBUTE_NUM_REGS] = register_count;
+        function->resource_status[CU_FUNC_ATTRIBUTE_NUM_REGS] = CUDA_SUCCESS;
+    } else if (result == CUDA_ERROR_INVALID_IMAGE) {
+        return result;
+    }
+
+    snprintf(section_name, sizeof(section_name), ".nv.shared.%s", name);
+    if (!find_elf_section(image, image_size, section_name, &section)) {
+        function->resource_values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] = 0;
+        function->resource_status[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] = CUDA_SUCCESS;
+    } else if (section.type == 8 && section.size <= INT_MAX) {
+        function->resource_values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] = (int)section.size;
+        function->resource_status[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] = CUDA_SUCCESS;
+    } else if (section.type == 8) {
+        return CUDA_ERROR_INVALID_IMAGE;
+    }
+
+    result = read_function_constant_bytes(image, image_size, name,
+                                          &constant_bytes);
+    if (result == CUDA_SUCCESS) {
+        function->resource_values[CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES] = constant_bytes;
+        function->resource_status[CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES] = CUDA_SUCCESS;
+    } else if (result == CUDA_ERROR_INVALID_IMAGE) {
+        return result;
+    }
+
+    snprintf(section_name, sizeof(section_name), ".nv.local.%s", name);
+    if (!find_elf_section(image, image_size, section_name, &section) &&
+        frame_size_known && minimum_stack_known && frame_size == 0 &&
+        minimum_stack_size == 0) {
+        function->resource_values[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] = 0;
+        function->resource_status[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] = CUDA_SUCCESS;
+    } else if (section.type == 8 && section.size == 0 &&
+               frame_size_known && minimum_stack_known && frame_size == 0 &&
+               minimum_stack_size == 0) {
+        function->resource_values[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] = 0;
+        function->resource_status[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] = CUDA_SUCCESS;
+    }
+
+    result = cuDeviceGetAttribute(&device_max_threads,
+                                  CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                                  0);
+    /* On sm_86 the full 1024-thread block limit fits the 64K-register file
+     * only through 64 registers per thread. For larger kernels, or kernels
+     * using shared/local storage, this subset does not model the hardware
+     * allocation granularity well enough to claim a maximum block size. */
+    if (result == CUDA_SUCCESS &&
+        function->resource_status[CU_FUNC_ATTRIBUTE_NUM_REGS] == CUDA_SUCCESS &&
+        function->resource_status[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] == CUDA_SUCCESS &&
+        function->resource_status[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] == CUDA_SUCCESS &&
+        register_count <= 64 &&
+        function->resource_values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] == 0 &&
+        function->resource_values[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] == 0) {
+        int max_threads = 0;
+        result = read_kernel_max_threads(image, image_size, name,
+                                         device_max_threads, &max_threads);
+        if (result == CUDA_SUCCESS) {
+            function->resource_values[CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK] =
+                max_threads;
+            function->resource_status[CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK] =
+                CUDA_SUCCESS;
+        } else if (result == CUDA_ERROR_INVALID_IMAGE) {
+            return result;
+        }
+    }
     return CUDA_SUCCESS;
 }
 
@@ -758,7 +1144,7 @@ CUresult cuDevicePrimaryCtxRelease_v2(CUdevice device)
         g_primary_context->primary_retain_count--;
         return CUDA_SUCCESS;
     }
-    if (g_current_context == g_primary_context) {
+    if (context_stack_contains(g_primary_context)) {
         g_primary_context->primary_retain_count = 0;
         return CUDA_SUCCESS;
     }
@@ -787,7 +1173,7 @@ CUresult cuDevicePrimaryCtxGetState(CUdevice device,
     *flags = 0;
     *active = g_primary_context && g_primary_context->live &&
               (g_primary_context->primary_retain_count != 0 ||
-               g_current_context == g_primary_context);
+               context_stack_contains(g_primary_context));
     return CUDA_SUCCESS;
 }
 
@@ -807,6 +1193,25 @@ CUresult nvkCuDeviceGetVulkanInfo(VkPhysicalDeviceProperties *properties,
                : CUDA_ERROR_UNKNOWN;
 }
 
+CUresult nvkCuDeviceGetMemoryInfo(size_t *free_bytes, size_t *total_bytes)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!free_bytes || !total_bytes)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+
+    CUcontext context = NULL;
+    CUresult result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    return cuda_vk_context_memory_info(context->vk, free_bytes, total_bytes) == 0
+               ? CUDA_SUCCESS
+               : CUDA_ERROR_NOT_SUPPORTED;
+}
+
 int nvkCuGetDeviceIdentity(
     VkPhysicalDeviceIDProperties *id_properties,
     VkPhysicalDevicePCIBusInfoPropertiesEXT *pci_bus_info,
@@ -821,7 +1226,6 @@ int nvkCuGetDeviceIdentity(
 CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
 {
     CUcontext created;
-    CUcontext previous_context;
     CUresult result;
 
     CUresult owner_result = require_owner_thread();
@@ -836,6 +1240,12 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
         return CUDA_ERROR_INVALID_DEVICE;
     if (g_explicit_context && g_explicit_context->live)
         return CUDA_ERROR_NOT_SUPPORTED;
+
+    if (g_current_context_stack_size == SIZE_MAX)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    result = reserve_current_context_stack(g_current_context_stack_size + 1);
+    if (result != CUDA_SUCCESS)
+        return result;
 
     result = ensure_vulkan_context();
     if (result != CUDA_SUCCESS)
@@ -852,12 +1262,11 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
     created->vk = g_vk_context;
     created->live = true;
     created->primary = false;
-    previous_context = g_current_context;
     g_explicit_context = created;
-    g_current_context = created;
+    g_current_context_stack[g_current_context_stack_size++] = created;
     result = release_inactive_primary_context();
     if (result != CUDA_SUCCESS) {
-        g_current_context = previous_context;
+        remove_context_from_current_stack(created);
         g_explicit_context = NULL;
         created->vk = NULL;
         created->live = false;
@@ -877,7 +1286,23 @@ CUresult cuCtxGetCurrent(CUcontext *context)
         return CUDA_ERROR_INVALID_VALUE;
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
-    *context = g_current_context ? g_current_context->handle : NULL;
+    CUcontext active = context_stack_top();
+    *context = active ? active->handle : NULL;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuCtxGetDevice(CUdevice *device)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!device)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    CUresult result = current_context(NULL);
+    if (result != CUDA_SUCCESS)
+        return result;
+    *device = 0;
     return CUDA_SUCCESS;
 }
 
@@ -891,7 +1316,7 @@ CUresult cuCtxGetId(CUcontext context, unsigned long long *id)
     if (!id)
         return CUDA_ERROR_INVALID_VALUE;
     CUcontext state = context ? find_context_by_handle(context)
-                              : g_current_context;
+                              : context_stack_top();
     if (!context_is_live(state))
         return CUDA_ERROR_INVALID_CONTEXT;
     *id = (unsigned long long)(uintptr_t)state->handle;
@@ -901,27 +1326,97 @@ CUresult cuCtxGetId(CUcontext context, unsigned long long *id)
 CUresult cuCtxSetCurrent(CUcontext context)
 {
     CUcontext previous_context;
+    size_t previous_stack_size;
     CUresult owner_result = require_owner_thread();
     if (owner_result != CUDA_SUCCESS)
         return owner_result;
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
-    previous_context = g_current_context;
+    previous_stack_size = g_current_context_stack_size;
+    previous_context = context_stack_top();
     if (!context) {
-        g_current_context = NULL;
+        if (g_current_context_stack_size == 0)
+            return CUDA_SUCCESS;
+        g_current_context_stack_size--;
         owner_result = release_inactive_primary_context();
-        if (owner_result != CUDA_SUCCESS)
-            g_current_context = previous_context;
+        if (owner_result != CUDA_SUCCESS) {
+            g_current_context_stack[g_current_context_stack_size++] =
+                previous_context;
+        }
         return owner_result;
     }
     CUcontext selected = find_context_by_handle(context);
     if (!selected)
         return CUDA_ERROR_INVALID_CONTEXT;
-    g_current_context = selected;
+    if (g_current_context_stack_size == 0) {
+        owner_result = reserve_current_context_stack(1);
+        if (owner_result != CUDA_SUCCESS)
+            return owner_result;
+        g_current_context_stack[g_current_context_stack_size++] = selected;
+    } else {
+        g_current_context_stack[g_current_context_stack_size - 1] = selected;
+    }
     owner_result = release_inactive_primary_context();
-    if (owner_result != CUDA_SUCCESS)
-        g_current_context = previous_context;
+    if (owner_result != CUDA_SUCCESS) {
+        if (previous_stack_size == 0) {
+            g_current_context_stack_size = 0;
+        } else {
+            g_current_context_stack[g_current_context_stack_size - 1] =
+                previous_context;
+        }
+    }
     return owner_result;
+}
+
+CUresult cuCtxPushCurrent_v2(CUcontext handle)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+
+    CUcontext context = find_context_by_handle(handle);
+    if (!context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    if (g_current_context_stack_size == SIZE_MAX)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+
+    CUresult result = reserve_current_context_stack(
+        g_current_context_stack_size + 1);
+    if (result != CUDA_SUCCESS)
+        return result;
+    g_current_context_stack[g_current_context_stack_size++] = context;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuCtxPopCurrent_v2(CUcontext *handle)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!handle)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (g_current_context_stack_size == 0)
+        return CUDA_ERROR_INVALID_CONTEXT;
+
+    CUcontext popped = g_current_context_stack[
+        g_current_context_stack_size - 1];
+    if (!context_is_live(popped))
+        return CUDA_ERROR_INVALID_CONTEXT;
+    CUcontext popped_handle = popped->handle;
+
+    g_current_context_stack_size--;
+    CUresult result = release_inactive_primary_context();
+    if (result != CUDA_SUCCESS) {
+        g_current_context_stack[g_current_context_stack_size++] = popped;
+        return result;
+    }
+
+    *handle = popped_handle;
+    return CUDA_SUCCESS;
 }
 
 CUresult cuCtxSynchronize(void)
@@ -2040,6 +2535,8 @@ CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *
         free(created);
         return result;
     }
+    created->resource_scan_status = read_kernel_resources(
+        live_module->image, live_module->image_size, name, created);
     if (cuda_vk_function_create(live_module->vk, name, &created->vk,
                                  error, sizeof(error)) != 0) {
         fprintf(stderr, "cuda_subset: kernel function '%s' not found: %s\n", name,
@@ -2052,6 +2549,39 @@ CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *
     created->next = g_functions;
     g_functions = created;
     *function = created;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuFuncGetAttribute(int *value,
+                            CUfunction_attribute attribute,
+                            CUfunction function)
+{
+    CUcontext context;
+    CUresult result;
+
+    if (!value)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    CUfunction live_function = find_live_function(function);
+    if (!live_function || !live_function->module->live)
+        return CUDA_ERROR_INVALID_HANDLE;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (live_function->module->context != context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    if (attribute < CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK ||
+        attribute > CU_FUNC_ATTRIBUTE_NUM_REGS)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (live_function->resource_scan_status != CUDA_SUCCESS)
+        return live_function->resource_scan_status;
+    if (live_function->resource_status[attribute] != CUDA_SUCCESS)
+        return live_function->resource_status[attribute];
+
+    *value = live_function->resource_values[attribute];
     return CUDA_SUCCESS;
 }
 
@@ -2203,6 +2733,10 @@ static CUresult destroy_context_resources(CUcontext context)
         return CUDA_ERROR_UNKNOWN;
     }
 
+    /* A destroyed context may have appeared more than once in the stack.
+     * Remove every occurrence before freeing its state object. */
+    remove_context_from_current_stack(context);
+
     CUstream *stream_link = &g_streams;
     while (*stream_link) {
         CUstream stream = *stream_link;
@@ -2265,8 +2799,6 @@ static CUresult destroy_context_resources(CUcontext context)
         g_primary_context = NULL;
     else
         g_explicit_context = NULL;
-    if (g_current_context == context)
-        g_current_context = NULL;
     free(context);
 
     if (!g_primary_context && !g_explicit_context) {
@@ -2281,7 +2813,7 @@ static CUresult release_inactive_primary_context(void)
 {
     if (!g_primary_context || !g_primary_context->live ||
         g_primary_context->primary_retain_count != 0 ||
-        g_current_context == g_primary_context)
+        context_stack_contains(g_primary_context))
         return CUDA_SUCCESS;
     return destroy_context_resources(g_primary_context);
 }
@@ -2346,6 +2878,20 @@ static const char *error_description(CUresult error)
     case CUDA_ERROR_UNKNOWN: return "the NVK Vulkan backend reported an error";
     default: return "unknown CUDA subset error";
     }
+}
+
+CUresult cuIpcOpenMemHandle_v2(CUdeviceptr *pointer, CUipcMemHandle handle,
+                               unsigned int flags)
+{
+    (void)handle;
+    CUresult result = require_owner_thread();
+    if (result == CUDA_SUCCESS)
+        result = current_context(NULL);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!pointer || flags != CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS)
+        return CUDA_ERROR_INVALID_VALUE;
+    return CUDA_ERROR_NOT_SUPPORTED;
 }
 
 CUresult cuGetErrorName(CUresult error, const char **name)

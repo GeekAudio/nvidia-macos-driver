@@ -18,6 +18,7 @@ struct CudaVkFunctions {
     PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2;
     PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2;
     PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
+    PFN_vkGetPhysicalDeviceMemoryProperties2 GetPhysicalDeviceMemoryProperties2;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties;
     PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties;
     PFN_vkCreateDevice CreateDevice;
@@ -69,6 +70,7 @@ struct CudaVkContext {
     uint32_t queue_family;
     VkCommandPool command_pool;
     VkPhysicalDeviceMemoryProperties memory_properties;
+    int memory_budget_available;
     VkPhysicalDeviceProperties properties;
     VkPhysicalDeviceDriverProperties driver_properties;
     VkPhysicalDeviceIDProperties id_properties;
@@ -217,6 +219,13 @@ load_instance_dispatch(CudaVkContext *context, char *error, size_t capacity)
                   "vkGetPhysicalDeviceFeatures2", error, capacity);
     LOAD_INSTANCE(context, GetPhysicalDeviceMemoryProperties, PFN_vkGetPhysicalDeviceMemoryProperties,
                   "vkGetPhysicalDeviceMemoryProperties", error, capacity);
+    context->vk.GetPhysicalDeviceMemoryProperties2 =
+        (PFN_vkGetPhysicalDeviceMemoryProperties2)load_instance_function(
+            context, "vkGetPhysicalDeviceMemoryProperties2");
+    if (!context->vk.GetPhysicalDeviceMemoryProperties2)
+        context->vk.GetPhysicalDeviceMemoryProperties2 =
+            (PFN_vkGetPhysicalDeviceMemoryProperties2)load_instance_function(
+                context, "vkGetPhysicalDeviceMemoryProperties2KHR");
     LOAD_INSTANCE(context, GetPhysicalDeviceQueueFamilyProperties, PFN_vkGetPhysicalDeviceQueueFamilyProperties,
                   "vkGetPhysicalDeviceQueueFamilyProperties", error, capacity);
     LOAD_INSTANCE(context, EnumerateDeviceExtensionProperties, PFN_vkEnumerateDeviceExtensionProperties,
@@ -384,6 +393,14 @@ select_physical_device(CudaVkContext *context, char *error, size_t capacity)
         return -1;
     if (!has_nvx)
         return set_error(error, capacity, "NVK device lacks VK_NVX_binary_import");
+
+    char memory_budget_error[256] = {0};
+    int has_memory_budget = device_has_extension(
+        context, context->physical_device, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
+        memory_budget_error, sizeof(memory_budget_error));
+    context->memory_budget_available =
+        has_memory_budget == 1 &&
+        context->vk.GetPhysicalDeviceMemoryProperties2 != NULL;
 
     uint32_t family_count = 0;
     context->vk.GetPhysicalDeviceQueueFamilyProperties(context->physical_device,
@@ -879,7 +896,10 @@ cuda_vk_context_create(CudaVkContext **out,
         .queueCount = 1,
         .pQueuePriorities = &priority,
     };
-    const char *extensions[] = { VK_NVX_BINARY_IMPORT_EXTENSION_NAME };
+    const char *extensions[2] = { VK_NVX_BINARY_IMPORT_EXTENSION_NAME, NULL };
+    uint32_t extension_count = 1;
+    if (context->memory_budget_available)
+        extensions[extension_count++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
     context->address_features = (VkPhysicalDeviceBufferDeviceAddressFeatures) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
         .bufferDeviceAddress = VK_TRUE,
@@ -889,7 +909,7 @@ cuda_vk_context_create(CudaVkContext **out,
         .pNext = &context->address_features,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &queue_info,
-        .enabledExtensionCount = 1,
+        .enabledExtensionCount = extension_count,
         .ppEnabledExtensionNames = extensions,
     };
     result = context->vk.CreateDevice(context->physical_device, &device_info, NULL, &context->device);
@@ -954,6 +974,63 @@ cuda_vk_device_info(const CudaVkContext *context,
         *properties = context->properties;
     if (memory_properties)
         *memory_properties = context->memory_properties;
+    return 0;
+}
+
+int
+cuda_vk_context_memory_info(const CudaVkContext *context,
+                            size_t *free_bytes,
+                            size_t *total_bytes)
+{
+    if (!context || !free_bytes || !total_bytes ||
+        !context->memory_budget_available ||
+        !context->vk.GetPhysicalDeviceMemoryProperties2)
+        return -1;
+
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
+    };
+    VkPhysicalDeviceMemoryProperties2 properties = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+        .pNext = &budget,
+    };
+    context->vk.GetPhysicalDeviceMemoryProperties2(context->physical_device,
+                                                    &properties);
+    if (properties.memoryProperties.memoryHeapCount == 0 ||
+        properties.memoryProperties.memoryHeapCount > VK_MAX_MEMORY_HEAPS)
+        return -1;
+
+    uint64_t total = 0;
+    uint64_t available = 0;
+    for (uint32_t index = 0;
+         index < properties.memoryProperties.memoryHeapCount; ++index) {
+        const VkMemoryHeap *heap = &properties.memoryProperties.memoryHeaps[index];
+        if ((heap->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0)
+            continue;
+        if (heap->size == 0 || budget.heapBudget[index] == 0 ||
+            heap->size > SIZE_MAX - total)
+            return -1;
+
+        uint64_t heap_budget = budget.heapBudget[index];
+        if (heap_budget > heap->size)
+            heap_budget = heap->size;
+        const uint64_t heap_usage = budget.heapUsage[index];
+        uint64_t heap_available = heap_budget > heap_usage
+                                      ? heap_budget - heap_usage : 0;
+        if (heap_available > heap->size)
+            heap_available = heap->size;
+        if (heap_available > SIZE_MAX - available)
+            return -1;
+        total += heap->size;
+        available += heap_available;
+    }
+    if (total == 0)
+        return -1;
+    if (available > total)
+        available = total;
+
+    *free_bytes = (size_t)available;
+    *total_bytes = (size_t)total;
     return 0;
 }
 

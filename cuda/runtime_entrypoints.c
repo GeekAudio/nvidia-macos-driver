@@ -11,9 +11,16 @@ enum { NVK_CUDART_ENTRYPOINT_VERSION = 12090 };
 
 typedef enum DriverEntryPointId {
     DRIVER_ENTRY_CU_DEVICE_GET,
+    DRIVER_ENTRY_CU_DEVICE_GET_UUID,
+    DRIVER_ENTRY_CU_DEVICE_GET_UUID_V2,
+    DRIVER_ENTRY_CU_DRIVER_GET_VERSION,
     DRIVER_ENTRY_CU_CTX_GET_CURRENT,
+    DRIVER_ENTRY_CU_CTX_GET_DEVICE,
+    DRIVER_ENTRY_CU_CTX_POP_CURRENT,
+    DRIVER_ENTRY_CU_CTX_PUSH_CURRENT,
     DRIVER_ENTRY_CU_CTX_SET_CURRENT,
     DRIVER_ENTRY_CU_DEVICE_PRIMARY_CTX_RETAIN,
+    DRIVER_ENTRY_CU_MEM_GET_INFO,
     DRIVER_ENTRY_CU_STREAM_GET_CTX,
     DRIVER_ENTRY_CU_STREAM_GET_CTX_V2
 } DriverEntryPointId;
@@ -24,9 +31,15 @@ typedef enum DriverEntryPointId {
 typedef union DriverEntryPointAddress {
     void *object;
     CUresult (*device_get)(CUdevice *, int);
+    CUresult (*device_get_uuid)(CUuuid *, CUdevice);
+    CUresult (*driver_get_version)(int *);
     CUresult (*ctx_get_current)(CUcontext *);
+    CUresult (*ctx_get_device)(CUdevice *);
+    CUresult (*ctx_pop_current)(CUcontext *);
+    CUresult (*ctx_push_current)(CUcontext);
     CUresult (*ctx_set_current)(CUcontext);
     CUresult (*device_primary_ctx_retain)(CUcontext *, CUdevice);
+    CUresult (*mem_get_info)(size_t *, size_t *);
     CUresult (*stream_get_ctx)(CUstream, CUcontext *);
     CUresult (*stream_get_ctx_v2)(CUstream, CUcontext *, CUgreenCtx *);
 } DriverEntryPointAddress;
@@ -48,8 +61,30 @@ static bool lookup_driver_entrypoint(const char *symbol,
     if (strcmp(symbol, "cuDeviceGet") == 0) {
         *entrypoint = DRIVER_ENTRY_CU_DEVICE_GET;
         *introduced_version = 2000;
+    } else if (strcmp(symbol, "cuDeviceGetUuid") == 0) {
+        /* cudaTypedefs.h declares the base entrypoint at 9.2 and a newer
+         * same-signature UUID entrypoint at 11.4. */
+        *entrypoint = DRIVER_ENTRY_CU_DEVICE_GET_UUID;
+        *introduced_version = 9020;
+    } else if (strcmp(symbol, "cuDeviceGetUuid_v2") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_DEVICE_GET_UUID_V2;
+        *introduced_version = 11040;
+    } else if (strcmp(symbol, "cuDriverGetVersion") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_DRIVER_GET_VERSION;
+        *introduced_version = 2020;
     } else if (strcmp(symbol, "cuCtxGetCurrent") == 0) {
         *entrypoint = DRIVER_ENTRY_CU_CTX_GET_CURRENT;
+        *introduced_version = 4000;
+    } else if (strcmp(symbol, "cuCtxGetDevice") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_CTX_GET_DEVICE;
+        *introduced_version = 2000;
+    } else if (strcmp(symbol, "cuCtxPopCurrent") == 0 ||
+               strcmp(symbol, "cuCtxPopCurrent_v2") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_CTX_POP_CURRENT;
+        *introduced_version = 4000;
+    } else if (strcmp(symbol, "cuCtxPushCurrent") == 0 ||
+               strcmp(symbol, "cuCtxPushCurrent_v2") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_CTX_PUSH_CURRENT;
         *introduced_version = 4000;
     } else if (strcmp(symbol, "cuCtxSetCurrent") == 0) {
         *entrypoint = DRIVER_ENTRY_CU_CTX_SET_CURRENT;
@@ -57,6 +92,11 @@ static bool lookup_driver_entrypoint(const char *symbol,
     } else if (strcmp(symbol, "cuDevicePrimaryCtxRetain") == 0) {
         *entrypoint = DRIVER_ENTRY_CU_DEVICE_PRIMARY_CTX_RETAIN;
         *introduced_version = 7000;
+    } else if (strcmp(symbol, "cuMemGetInfo") == 0 ||
+               strcmp(symbol, "cuMemGetInfo_v2") == 0) {
+        /* The public PFN_cuMemGetInfo_v3020 ABI uses size_t outputs. */
+        *entrypoint = DRIVER_ENTRY_CU_MEM_GET_INFO;
+        *introduced_version = 3020;
     } else if (strcmp(symbol, "cuStreamGetCtx") == 0) {
         /* CUDA 12.5 introduced the three-argument cuStreamGetCtx_v2 ABI. */
         *entrypoint = DRIVER_ENTRY_CU_STREAM_GET_CTX;
@@ -79,14 +119,37 @@ static void *driver_entrypoint_address(DriverEntryPointId entrypoint,
     case DRIVER_ENTRY_CU_DEVICE_GET:
         address.device_get = cuDeviceGet;
         break;
+    case DRIVER_ENTRY_CU_DEVICE_GET_UUID:
+        address.device_get_uuid = cuda_version >= 11040
+                                      ? cuDeviceGetUuid_v2
+                                      : cuDeviceGetUuid;
+        break;
+    case DRIVER_ENTRY_CU_DEVICE_GET_UUID_V2:
+        address.device_get_uuid = cuDeviceGetUuid_v2;
+        break;
+    case DRIVER_ENTRY_CU_DRIVER_GET_VERSION:
+        address.driver_get_version = cuDriverGetVersion;
+        break;
     case DRIVER_ENTRY_CU_CTX_GET_CURRENT:
         address.ctx_get_current = cuCtxGetCurrent;
+        break;
+    case DRIVER_ENTRY_CU_CTX_GET_DEVICE:
+        address.ctx_get_device = cuCtxGetDevice;
+        break;
+    case DRIVER_ENTRY_CU_CTX_POP_CURRENT:
+        address.ctx_pop_current = cuCtxPopCurrent_v2;
+        break;
+    case DRIVER_ENTRY_CU_CTX_PUSH_CURRENT:
+        address.ctx_push_current = cuCtxPushCurrent_v2;
         break;
     case DRIVER_ENTRY_CU_CTX_SET_CURRENT:
         address.ctx_set_current = cuCtxSetCurrent;
         break;
     case DRIVER_ENTRY_CU_DEVICE_PRIMARY_CTX_RETAIN:
         address.device_primary_ctx_retain = cuDevicePrimaryCtxRetain;
+        break;
+    case DRIVER_ENTRY_CU_MEM_GET_INFO:
+        address.mem_get_info = cuMemGetInfo_v2;
         break;
     case DRIVER_ENTRY_CU_STREAM_GET_CTX:
         if (cuda_version >= 12050)

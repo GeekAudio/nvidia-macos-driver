@@ -20,6 +20,49 @@ query_vulkan_device(CUdevice device,
     return nvkCuDeviceGetVulkanInfo(properties, memory_properties);
 }
 
+CUresult cuDriverGetVersion(int *driver_version)
+{
+    if (!driver_version)
+        return CUDA_ERROR_INVALID_VALUE;
+    *driver_version = 12090; /* Highest CUDA Driver ABI supported by this build. */
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDeviceGetUuid(CUuuid *uuid, CUdevice device)
+{
+    if (!uuid)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    int device_count = 0;
+    CUresult result = cuDeviceGetCount(&device_count);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (device < 0 || device >= device_count)
+        return CUDA_ERROR_INVALID_DEVICE;
+
+    VkPhysicalDeviceIDProperties id_properties = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+    };
+    int pci_bus_info_available = 0;
+    if (nvkCuGetDeviceIdentity(&id_properties, NULL,
+                               &pci_bus_info_available) != 0)
+        return CUDA_ERROR_UNKNOWN;
+
+    int uuid_available = 0;
+    for (size_t index = 0; index < sizeof(id_properties.deviceUUID); ++index)
+        uuid_available |= id_properties.deviceUUID[index] != 0;
+    if (!uuid_available)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    memcpy(uuid->bytes, id_properties.deviceUUID, sizeof(uuid->bytes));
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDeviceGetUuid_v2(CUuuid *uuid, CUdevice device)
+{
+    return cuDeviceGetUuid(uuid, device);
+}
+
 static CUresult
 compute_capability(const VkPhysicalDeviceProperties *properties,
                    int *major,
@@ -32,6 +75,42 @@ compute_capability(const VkPhysicalDeviceProperties *properties,
 
     *major = 8;
     *minor = 6;
+    return CUDA_SUCCESS;
+}
+
+static CUresult
+device_pci_attribute_value(CUdevice_attribute attribute, int *value)
+{
+    VkPhysicalDeviceIDProperties id_properties = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+    };
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci_bus_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT,
+    };
+    int pci_bus_info_available = 0;
+    if (nvkCuGetDeviceIdentity(&id_properties, &pci_bus_info,
+                               &pci_bus_info_available) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    if (!pci_bus_info_available)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    uint32_t component;
+    switch (attribute) {
+    case CU_DEVICE_ATTRIBUTE_PCI_BUS_ID:
+        component = pci_bus_info.pciBus;
+        break;
+    case CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID:
+        component = pci_bus_info.pciDevice;
+        break;
+    case CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID:
+        component = pci_bus_info.pciDomain;
+        break;
+    default:
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (component > (uint32_t)INT_MAX)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    *value = (int)component;
     return CUDA_SUCCESS;
 }
 
@@ -55,6 +134,28 @@ cuDeviceGetAttribute(int *value, CUdevice_attribute attribute, CUdevice device)
 
     const VkPhysicalDeviceLimits *limits = &properties.limits;
     switch (attribute) {
+    case CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT:
+        if (properties.vendorID != 0x10de || properties.deviceID != 0x2206)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        *value = 68;
+        return CUDA_SUCCESS;
+    case CU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT:
+        /* macOS/NVK does not expose a verified kernel watchdog setting. */
+        return CUDA_ERROR_NOT_SUPPORTED;
+    case CU_DEVICE_ATTRIBUTE_PCI_BUS_ID:
+    case CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID:
+    case CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID:
+        return device_pci_attribute_value(attribute, value);
+    case CU_DEVICE_ATTRIBUTE_TCC_DRIVER:
+        /* TCC is a Windows-only driver model and is not used on macOS. */
+        *value = 0;
+        return CUDA_SUCCESS;
+    case CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO:
+        if (properties.vendorID != 0x10de || properties.deviceID != 0x2206)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        /* GA102's official whitepaper specifies FP64 at 1/64 of FP32. */
+        *value = 64;
+        return CUDA_SUCCESS;
     case CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK:
         *value = minimum_u32(limits->maxComputeWorkGroupInvocations, 1024);
         return CUDA_SUCCESS;
@@ -143,6 +244,30 @@ cuDeviceTotalMem_v2(size_t *bytes, CUdevice device)
         return CUDA_ERROR_NOT_SUPPORTED;
 
     *bytes = (size_t)total;
+    return CUDA_SUCCESS;
+}
+
+CUresult
+cuMemGetInfo_v2(size_t *free_bytes, size_t *total_bytes)
+{
+    if (!free_bytes || !total_bytes)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    CUcontext current = NULL;
+    CUresult result = cuCtxGetCurrent(&current);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!current)
+        return CUDA_ERROR_INVALID_CONTEXT;
+
+    size_t queried_free = 0;
+    size_t queried_total = 0;
+    result = nvkCuDeviceGetMemoryInfo(&queried_free, &queried_total);
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    *free_bytes = queried_free;
+    *total_bytes = queried_total;
     return CUDA_SUCCESS;
 }
 

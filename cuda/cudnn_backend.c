@@ -8,7 +8,7 @@
 #include <string.h>
 
 #define NVK_CUDNN_BACKEND_MAGIC UINT64_C(0x4e564b43444e4e39)
-#define NVK_CUDNN_MAX_TENSOR_RANK 8
+#define NVK_CUDNN_MAX_TENSOR_RANK CUDNN_DIM_MAX
 #define NVK_CUDNN_MAX_SPATIAL_RANK 6
 
 typedef struct nvk_cudnn_attribute_schema {
@@ -842,6 +842,12 @@ static cudnnStatus_t validate_required_attributes(
         find_attribute(entry, CUDNN_ATTR_TENSOR_STRIDES);
     if (!dims || !strides || dims->count != strides->count)
       return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    nvk_cudnn_backend_attribute *unique_id =
+        find_attribute(entry, CUDNN_ATTR_TENSOR_UNIQUE_ID);
+    if (!unique_id || !unique_id->values || unique_id->count != 1)
+      return CUDNN_STATUS_BAD_PARAM;
+    if (*(const int64_t *)unique_id->values < 0)
+      return CUDNN_STATUS_BAD_PARAM;
     const int64_t *dim_values = dims->values;
     const int64_t *stride_values = strides->values;
     for (int64_t i = 0; i < dims->count; ++i) {
@@ -899,6 +905,24 @@ static cudnnStatus_t validate_required_attributes(
     break;
   case CUDNN_BACKEND_MATMUL_DESCRIPTOR:
     REQUIRE_ATTR(CUDNN_ATTR_MATMUL_COMP_TYPE);
+    {
+      const nvk_cudnn_backend_attribute *compute_type =
+          find_attribute(entry, CUDNN_ATTR_MATMUL_COMP_TYPE);
+      if (!compute_type || !compute_type->values || compute_type->count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+      if (*(const cudnnDataType_t *)compute_type->values != CUDNN_DATA_FLOAT)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+
+      const nvk_cudnn_backend_attribute *padding =
+          find_attribute(entry, CUDNN_ATTR_MATMUL_PADDING_VALUE);
+      if (padding) {
+        if (padding->type != CUDNN_TYPE_DOUBLE || !padding->values ||
+            padding->count != 1)
+          return CUDNN_STATUS_BAD_PARAM;
+        if (*(const double *)padding->values != 0.0)
+          return CUDNN_STATUS_NOT_SUPPORTED;
+      }
+    }
     break;
   case CUDNN_BACKEND_OPERATION_MATMUL_DESCRIPTOR:
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_MATMUL_ADESC);

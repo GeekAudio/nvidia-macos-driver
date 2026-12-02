@@ -18,6 +18,30 @@ static int check(CUresult result, const char *operation)
 
 #define TRY(call) do { if (!check((call), #call)) goto done; } while (0)
 
+static int load_with_logs(CUmodule *module, const void *image)
+{
+    char info[8], error[8];
+    CUjit_option options[] = {CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+                              CU_JIT_LOG_VERBOSE, CU_JIT_INFO_LOG_BUFFER,
+                              CU_JIT_ERROR_LOG_BUFFER, CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES};
+    void *values[] = {(void *)(uintptr_t)7, (void *)(uintptr_t)1,
+                      info, error, (void *)(uintptr_t)7};
+    memset(info, '?', sizeof(info));
+    memset(error, '?', sizeof(error));
+    CUmodule invalid = NULL;
+    static const unsigned char invalid_image[4] = {0};
+    if (cuModuleLoadDataEx(&invalid, invalid_image, 5, options, values) != CUDA_ERROR_INVALID_IMAGE ||
+        invalid || error[0] == '\0' || error[6] != '\0' || error[7] != '?' ||
+        (uintptr_t)values[0] != 7 || info[0] != '\0' || (uintptr_t)values[4] != 0)
+        return 0;
+    values[0] = values[4] = (void *)(uintptr_t)7;
+    if (!check(cuModuleLoadDataEx(module, image, 5, options, values), "cuModuleLoadDataEx"))
+        return 0;
+    return info[0] != '\0' && info[6] == '\0' && info[7] == '?' &&
+           (uintptr_t)values[4] == 7 && error[0] == '\0' &&
+           error[7] == '?' && (uintptr_t)values[0] == 0;
+}
+
 static int load_from_memory(CUmodule *module, const char *path)
 {
     FILE *file = fopen(path, "rb");
@@ -35,7 +59,7 @@ static int load_from_memory(CUmodule *module, const char *path)
     if (!image || fread(image, 1, (size_t)length, file) != (size_t)length)
         goto done;
     image[length] = 0;  /* PTX is passed as a NUL-terminated string. */
-    ok = check(cuModuleLoadDataEx(module, image, 0, NULL, NULL), "cuModuleLoadDataEx");
+    ok = load_with_logs(module, image);
 done:
     if (!ok) fprintf(stderr, "Cannot load module from memory: %s\n", path);
     free(image);

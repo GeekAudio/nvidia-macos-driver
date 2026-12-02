@@ -7,6 +7,7 @@
 #include <mach/mach_vm.h>
 #include <mach/vm_map.h>
 #include <stdbool.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -329,7 +330,8 @@ static CUresult load_fatbin_wrapper(CUmodule *module,
 
 static CUresult load_ptx_image(CUmodule *module,
                                mach_vm_address_t address,
-                               mach_vm_address_t region_end)
+                               mach_vm_address_t region_end,
+                               char *error, size_t error_size)
 {
     const uint64_t available = region_end - address;
     const size_t maximum = available > NVK_PTX_MAX_SIZE + 1u
@@ -340,7 +342,6 @@ static CUresult load_ptx_image(CUmodule *module,
     size_t source_size = 0;
     uint8_t *cubin = NULL;
     size_t cubin_size = 0;
-    char error[512] = {0};
     CUresult result = CUDA_ERROR_INVALID_IMAGE;
 
     if (maximum == 0)
@@ -375,7 +376,7 @@ static CUresult load_ptx_image(CUmodule *module,
     }
     int compile_result = nvk_ptx_compile_memory((const char *)source, source_size,
                                                 &cubin, &cubin_size,
-                                                error, sizeof(error));
+                                                error, error_size);
     if (compile_result != NVK_PTX_SUCCESS) {
         if (compile_result == NVK_PTX_INVALID_SOURCE)
             result = CUDA_ERROR_INVALID_PTX;
@@ -393,7 +394,8 @@ done:
     return result;
 }
 
-CUresult cuModuleLoadData(CUmodule *module, const void *image)
+static CUresult load_module_data(CUmodule *module, const void *image,
+                                 char *error, size_t error_size)
 {
     CUcontext context = NULL;
     mach_vm_address_t region_end;
@@ -422,7 +424,35 @@ CUresult cuModuleLoadData(CUmodule *module, const void *image)
         return load_fatbin_wrapper(module, image_address, region_end);
     if (read_u32_le(magic) == NVK_FATBIN_MAGIC)
         return load_fatbin_blob(module, image_address, region_end);
-    return load_ptx_image(module, image_address, region_end);
+    return load_ptx_image(module, image_address, region_end, error, error_size);
+}
+
+CUresult cuModuleLoadData(CUmodule *module, const void *image)
+{
+    char error[512] = {0};
+    return load_module_data(module, image, error, sizeof(error));
+}
+
+struct jit_log {
+    char *buffer;
+    size_t capacity;
+    void **size_slot;
+};
+
+static void write_jit_log(const struct jit_log *log, const char *message)
+{
+    if (!log->size_slot)
+        return;
+    size_t length = strlen(message);
+    size_t written = 0;
+    if (log->capacity) {
+        if (length >= log->capacity)
+            length = log->capacity - 1;
+        memcpy(log->buffer, message, length);
+        log->buffer[length] = '\0';
+        written = length ? length + 1 : 0;
+    }
+    *log->size_slot = (void *)(uintptr_t)written;
 }
 
 CUresult cuModuleLoadDataEx(CUmodule *module,
@@ -431,9 +461,54 @@ CUresult cuModuleLoadDataEx(CUmodule *module,
                             CUjit_option *options,
                             void **option_values)
 {
-    (void)options;
-    (void)option_values;
-    if (num_options != 0)
-        return CUDA_ERROR_NOT_SUPPORTED;
-    return cuModuleLoadData(module, image);
+    if (!num_options)
+        return cuModuleLoadData(module, image);
+    if (!module || !image || !options || !option_values)
+        return CUDA_ERROR_INVALID_VALUE;
+    *module = NULL;
+    struct jit_log info = {0}, error = {0};
+    unsigned int seen = 0;
+    bool verbose = false;
+    for (unsigned int i = 0; i < num_options; ++i) {
+        const CUjit_option option = options[i];
+        uintptr_t value = (uintptr_t)option_values[i];
+        switch (option) {
+        case CU_JIT_INFO_LOG_BUFFER:
+            info.buffer = option_values[i];
+            break;
+        case CU_JIT_ERROR_LOG_BUFFER:
+            error.buffer = option_values[i];
+            break;
+        case CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES:
+        case CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES: {
+            if (value > UINT_MAX)
+                return CUDA_ERROR_INVALID_VALUE;
+            struct jit_log *log = option == CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES
+                                      ? &info : &error;
+            log->size_slot = &option_values[i];
+            log->capacity = value;
+            break;
+        }
+        case CU_JIT_LOG_VERBOSE:
+            verbose = value != 0;
+            break;
+        default:
+            return CUDA_ERROR_NOT_SUPPORTED;
+        }
+        unsigned int bit = 1u << option;
+        if (seen & bit)
+            return CUDA_ERROR_INVALID_VALUE;
+        seen |= bit;
+    }
+    if ((info.buffer && !info.size_slot) || (info.capacity && !info.buffer) ||
+        (error.buffer && !error.size_slot) || (error.capacity && !error.buffer))
+        return CUDA_ERROR_INVALID_VALUE;
+    char diagnostic[512] = {0};
+    CUresult result = load_module_data(module, image, diagnostic, sizeof(diagnostic));
+    const char *message = diagnostic;
+    if (result != CUDA_SUCCESS && !diagnostic[0])
+        (void)cuGetErrorString(result, &message);
+    write_jit_log(&error, (result != CUDA_SUCCESS && message) ? message : "");
+    write_jit_log(&info, (verbose && result == CUDA_SUCCESS) ? "Loaded CUDA module." : "");
+    return result;
 }

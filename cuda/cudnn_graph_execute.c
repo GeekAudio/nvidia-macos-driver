@@ -2,7 +2,9 @@
 #include "cudnn_graph_plan.h"
 #include "cudnn_backend_internal.h"
 #include "cudnn_error_internal.h"
+#include "cudnn_matmul_internal.h"
 #include "cudnn_pointwise_internal.h"
+#include "include/cublas_v2.h"
 
 #include <limits.h>
 #include <math.h>
@@ -36,6 +38,24 @@ typedef struct pointwise_arguments {
   nvk_cudnn_pointwise_kind kind;
 } pointwise_arguments;
 
+typedef struct matmul_arguments {
+  int m;
+  int n;
+  int k;
+  int lda;
+  int ldb;
+  int ldc;
+  int batch_rank;
+  size_t batch_count;
+  size_t batch_dimensions[2];
+  size_t a_batch_strides[2];
+  size_t b_batch_strides[2];
+  size_t c_batch_strides[2];
+  cublasOperation_t trans_a;
+  cublasOperation_t trans_b;
+  bool row_major_output;
+} matmul_arguments;
+
 typedef struct prepared_graph_node {
   cudnnTensorDescriptor_t x;
   cudnnTensorDescriptor_t b;
@@ -44,6 +64,7 @@ typedef struct prepared_graph_node {
   cudnnFilterDescriptor_t w;
   cudnnFilterDescriptor_t dw;
   cudnnConvolutionDescriptor_t convolution;
+  matmul_arguments matmul;
 } prepared_graph_node;
 
 static bool add_size(size_t left, size_t right, size_t *sum)
@@ -377,6 +398,91 @@ static bool int_value(int64_t value, int *result)
   return true;
 }
 
+static bool multiply_size(size_t left, size_t right, size_t *product)
+{
+  if (left != 0 && right > SIZE_MAX / left)
+    return false;
+  *product = left * right;
+  return true;
+}
+
+static bool tensor_element_stride(const nvk_cudnn_tensor_view *tensor,
+                                  int axis, size_t *stride)
+{
+  if (!tensor || axis < 0 || axis >= tensor->rank ||
+      tensor->strides[axis] < 0 ||
+      (uint64_t)tensor->strides[axis] > SIZE_MAX)
+    return false;
+  *stride = (size_t)tensor->strides[axis];
+  return true;
+}
+
+static bool matrix_layout(const nvk_cudnn_tensor_view *tensor, int rows,
+                          int columns, cublasOperation_t *transpose,
+                          int *leading_dimension, bool *column_major)
+{
+  if (!tensor || tensor->rank < 2 || rows <= 0 || columns <= 0 ||
+      !transpose || !leading_dimension || !column_major)
+    return false;
+  size_t row_stride = 0, column_stride = 0;
+  if (!tensor_element_stride(tensor, tensor->rank - 2, &row_stride) ||
+      !tensor_element_stride(tensor, tensor->rank - 1, &column_stride))
+    return false;
+  if (row_stride == 1 && column_stride >= (size_t)rows) {
+    if (column_stride > INT_MAX)
+      return false;
+    *transpose = CUBLAS_OP_N;
+    *leading_dimension = (int)column_stride;
+    *column_major = true;
+    return true;
+  }
+  if (column_stride == 1 && row_stride >= (size_t)columns) {
+    if (row_stride > INT_MAX)
+      return false;
+    *transpose = CUBLAS_OP_T;
+    *leading_dimension = (int)row_stride;
+    *column_major = false;
+    return true;
+  }
+  return false;
+}
+
+static bool matrix_element_span(int rows, int columns, int64_t row_stride,
+                                int64_t column_stride, size_t *span)
+{
+  if (rows <= 0 || columns <= 0 || row_stride < 0 || column_stride < 0 ||
+      (uint64_t)row_stride > SIZE_MAX ||
+      (uint64_t)column_stride > SIZE_MAX)
+    return false;
+  size_t row_offset = 0, column_offset = 0;
+  if (!multiply_size((size_t)(rows - 1), (size_t)row_stride, &row_offset) ||
+      !multiply_size((size_t)(columns - 1), (size_t)column_stride,
+                     &column_offset) ||
+      !add_size(row_offset, column_offset, span) ||
+      !add_size(*span, 1u, span))
+    return false;
+  return true;
+}
+
+static bool validate_matmul_tensor_span(
+    const nvk_cudnn_tensor_view *tensor, int batch_rank,
+    const size_t batch_dimensions[2], const size_t batch_strides[2],
+    size_t matrix_span)
+{
+  size_t maximum_offset = matrix_span - 1u;
+  for (int axis = 0; axis < batch_rank; ++axis) {
+    size_t extent = 0;
+    if (!multiply_size(batch_dimensions[axis] - 1u, batch_strides[axis],
+                       &extent) ||
+        !add_size(maximum_offset, extent, &maximum_offset))
+      return false;
+  }
+  if (maximum_offset == SIZE_MAX ||
+      maximum_offset + 1u > tensor->storage_bytes / sizeof(float))
+    return false;
+  return true;
+}
+
 static bool pointwise_input_geometry(const int32_t dimensions[4],
                                      const int32_t strides[4],
                                      uint32_t *element_count)
@@ -403,11 +509,14 @@ static cudnnStatus_t make_pointwise_arguments(
     const nvk_cudnn_graph_node_view *node, pointwise_arguments *arguments)
 {
   if (!node || !arguments || !node->x.present || !node->y.present ||
-      node->x.rank != 4 || node->y.rank != 4 ||
+      (node->x.rank != 3 && node->x.rank != 4) ||
+      node->x.rank != node->y.rank ||
       node->x.data_type != CUDNN_DATA_FLOAT ||
-      node->y.data_type != CUDNN_DATA_FLOAT ||
-      node->y.strides[3] != 1)
+      node->y.data_type != CUDNN_DATA_FLOAT)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  int rank = node->y.rank;
+  int axis_offset = 4 - rank;
+  memset(arguments, 0, sizeof(*arguments));
 
   switch ((cudnnPointwiseMode_t)node->pointwise_mode) {
   case CUDNN_POINTWISE_ADD:
@@ -434,42 +543,46 @@ static cudnnStatus_t make_pointwise_arguments(
     return CUDNN_STATUS_BAD_PARAM;
 
   int64_t expected_stride = 1;
-  for (int axis = 3; axis >= 0; --axis) {
-    if (node->y.dimensions[axis] <= 0 ||
-        node->y.dimensions[axis] > INT32_MAX ||
-        node->y.strides[axis] != expected_stride ||
-        node->x.dimensions[axis] <= 0 ||
-        node->x.dimensions[axis] > node->y.dimensions[axis] ||
-        (node->x.dimensions[axis] != node->y.dimensions[axis] &&
-         node->x.dimensions[axis] != 1) ||
-        node->x.strides[axis] < 0 ||
-        node->x.strides[axis] > INT32_MAX)
+  for (int logical_axis = rank - 1; logical_axis >= 0; --logical_axis) {
+    if (node->y.dimensions[logical_axis] <= 0 ||
+        node->y.dimensions[logical_axis] > INT32_MAX ||
+        node->y.strides[logical_axis] != expected_stride)
       return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-    arguments->output_dimensions[axis] =
-        (int32_t)node->y.dimensions[axis];
+    if (expected_stride > INT64_MAX / node->y.dimensions[logical_axis])
+      return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    expected_stride *= node->y.dimensions[logical_axis];
+  }
+
+  for (int axis = 0; axis < 4; ++axis) {
+    if (axis < axis_offset) {
+      arguments->output_dimensions[axis] = 1;
+      arguments->x_strides[axis] = 0;
+      arguments->b_strides[axis] = 0;
+      continue;
+    }
+    int logical_axis = axis - axis_offset;
+    int64_t y_dimension = node->y.dimensions[logical_axis];
+    int64_t x_dimension = node->x.dimensions[logical_axis];
+    int64_t x_stride = node->x.strides[logical_axis];
+    if (x_dimension <= 0 || x_dimension > y_dimension ||
+        (x_dimension != y_dimension && x_dimension != 1) ||
+        x_stride < 0 || x_stride > INT32_MAX)
+      return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    arguments->output_dimensions[axis] = (int32_t)y_dimension;
     arguments->x_strides[axis] =
-        (int32_t)((node->x.dimensions[axis] == 1 &&
-                   node->y.dimensions[axis] != 1)
-                      ? 0 : node->x.strides[axis]);
-    if (expected_stride > INT32_MAX / node->y.dimensions[axis])
-      return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-    expected_stride *= node->y.dimensions[axis];
+        (int32_t)((x_dimension == 1 && y_dimension != 1) ? 0 : x_stride);
 
     if (node->b.present) {
-      if (node->b.rank != 4 || node->b.data_type != CUDNN_DATA_FLOAT ||
-          node->b.dimensions[axis] <= 0 ||
-          node->b.dimensions[axis] > node->y.dimensions[axis] ||
-          (node->b.dimensions[axis] != node->y.dimensions[axis] &&
-           node->b.dimensions[axis] != 1) ||
-          node->b.strides[axis] < 0 ||
-          node->b.strides[axis] > INT32_MAX)
+      int64_t b_dimension = node->b.dimensions[logical_axis];
+      int64_t b_stride = node->b.strides[logical_axis];
+      if (node->b.rank != rank ||
+          node->b.data_type != CUDNN_DATA_FLOAT ||
+          b_dimension <= 0 || b_dimension > y_dimension ||
+          (b_dimension != y_dimension && b_dimension != 1) ||
+          b_stride < 0 || b_stride > INT32_MAX)
         return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
       arguments->b_strides[axis] =
-          (int32_t)((node->b.dimensions[axis] == 1 &&
-                     node->y.dimensions[axis] != 1)
-                        ? 0 : node->b.strides[axis]);
-    } else {
-      arguments->b_strides[axis] = 0;
+          (int32_t)((b_dimension == 1 && y_dimension != 1) ? 0 : b_stride);
     }
   }
 
@@ -493,6 +606,224 @@ static cudnnStatus_t make_pointwise_arguments(
       ((uint64_t)element_count + 127u) / 128u >
           (uint64_t)(unsigned int)max_grid_x)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t make_matmul_arguments(
+    const nvk_cudnn_graph_node_view *node, matmul_arguments *arguments)
+{
+  if (!node || !arguments || !node->x.present || !node->w.present ||
+      !node->y.present || node->x.rank < 2 || node->x.rank > 4 ||
+      node->w.rank != node->x.rank || node->y.rank != node->x.rank ||
+      node->x.data_type != CUDNN_DATA_FLOAT ||
+      node->w.data_type != CUDNN_DATA_FLOAT ||
+      node->y.data_type != CUDNN_DATA_FLOAT ||
+      node->matmul.compute_type != CUDNN_DATA_FLOAT ||
+      node->workspace_size != 0)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+
+  memset(arguments, 0, sizeof(*arguments));
+  int rank = node->x.rank;
+  int batch_rank = rank - 2;
+  int m = 0, n = 0, k = 0;
+  if (!int_value(node->matmul.m, &m) ||
+      !int_value(node->matmul.n, &n) ||
+      !int_value(node->matmul.k, &k) || m <= 0 || n <= 0 || k <= 0 ||
+      batch_rank != node->matmul.batch_rank || batch_rank < 0 ||
+      batch_rank > 2 ||
+      node->x.dimensions[rank - 2] != m ||
+      node->x.dimensions[rank - 1] != k ||
+      node->w.dimensions[rank - 2] != k ||
+      node->w.dimensions[rank - 1] != n ||
+      node->y.dimensions[rank - 2] != m ||
+      node->y.dimensions[rank - 1] != n)
+    return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+
+  arguments->m = m;
+  arguments->n = n;
+  arguments->k = k;
+  arguments->batch_rank = batch_rank;
+  arguments->batch_count = 1;
+  for (int axis = 0; axis < batch_rank; ++axis) {
+    int64_t a_dimension = node->x.dimensions[axis];
+    int64_t b_dimension = node->w.dimensions[axis];
+    int64_t c_dimension = node->y.dimensions[axis];
+    if (a_dimension <= 0 || b_dimension <= 0 || c_dimension <= 0 ||
+        (a_dimension != b_dimension && a_dimension != 1 && b_dimension != 1) ||
+        c_dimension != (a_dimension > b_dimension ? a_dimension : b_dimension) ||
+        node->matmul.batch_dimensions[axis] != c_dimension)
+      return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    arguments->batch_dimensions[axis] = (size_t)c_dimension;
+    if (!multiply_size(arguments->batch_count,
+                       arguments->batch_dimensions[axis],
+                       &arguments->batch_count))
+      return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+
+    size_t a_stride = 0, b_stride = 0, c_stride = 0;
+    if (!tensor_element_stride(&node->x, axis, &a_stride) ||
+        !tensor_element_stride(&node->w, axis, &b_stride) ||
+        !tensor_element_stride(&node->y, axis, &c_stride))
+      return CUDNN_STATUS_NOT_SUPPORTED_LAYOUT;
+    if (a_dimension == 1 && c_dimension > 1)
+      a_stride = 0;
+    if (b_dimension == 1 && c_dimension > 1)
+      b_stride = 0;
+    arguments->a_batch_strides[axis] = a_stride;
+    arguments->b_batch_strides[axis] = b_stride;
+    arguments->c_batch_strides[axis] = c_stride;
+  }
+  if (arguments->batch_count > INT64_MAX ||
+      node->matmul.batch_count != (int64_t)arguments->batch_count)
+    return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+
+  bool a_column_major = false, b_column_major = false;
+  bool c_column_major = false;
+  int lda = 0, ldb = 0, ldc = 0;
+  size_t a_matrix_span = 0, b_matrix_span = 0, c_matrix_span = 0;
+  cublasOperation_t unused_output_transpose = CUBLAS_OP_N;
+  if (!matrix_layout(&node->x, m, k, &arguments->trans_a, &lda,
+                     &a_column_major) ||
+      !matrix_layout(&node->w, k, n, &arguments->trans_b, &ldb,
+                     &b_column_major) ||
+      !matrix_layout(&node->y, m, n, &unused_output_transpose, &ldc,
+                     &c_column_major) ||
+      !matrix_element_span(m, k, node->x.strides[rank - 2],
+                           node->x.strides[rank - 1], &a_matrix_span) ||
+      !matrix_element_span(k, n, node->w.strides[rank - 2],
+                           node->w.strides[rank - 1], &b_matrix_span) ||
+      !matrix_element_span(m, n, node->y.strides[rank - 2],
+                           node->y.strides[rank - 1], &c_matrix_span))
+    return CUDNN_STATUS_NOT_SUPPORTED_LAYOUT;
+
+  arguments->lda = lda;
+  arguments->ldb = ldb;
+  arguments->ldc = ldc;
+  arguments->row_major_output = !c_column_major;
+  int launch_m = arguments->row_major_output ? n : m;
+  int launch_n = arguments->row_major_output ? m : n;
+  CUdevice device = 0;
+  int max_grid_x = 0, max_grid_y = 0;
+  CUresult driver_result = cuDeviceGet(&device, 0);
+  if (driver_result == CUDA_SUCCESS)
+    driver_result = cuDeviceGetAttribute(
+        &max_grid_x, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X, device);
+  if (driver_result == CUDA_SUCCESS)
+    driver_result = cuDeviceGetAttribute(
+        &max_grid_y, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y, device);
+  if (driver_result != CUDA_SUCCESS)
+    return CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER;
+  if (max_grid_x <= 0 || max_grid_y <= 0 ||
+      ((uint64_t)launch_m + 15u) / 16u > (uint64_t)max_grid_x ||
+      ((uint64_t)launch_n + 15u) / 16u > (uint64_t)max_grid_y)
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+
+  if (!validate_matmul_tensor_span(&node->x, batch_rank,
+                                   arguments->batch_dimensions,
+                                   arguments->a_batch_strides,
+                                   a_matrix_span) ||
+      !validate_matmul_tensor_span(&node->w, batch_rank,
+                                   arguments->batch_dimensions,
+                                   arguments->b_batch_strides,
+                                   b_matrix_span) ||
+      !validate_matmul_tensor_span(&node->y, batch_rank,
+                                   arguments->batch_dimensions,
+                                   arguments->c_batch_strides,
+                                   c_matrix_span))
+    return CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND;
+  /* The finalized plan has already proved the output's full element-stride
+   * layout non-overlapping. Do not impose a second bounding-envelope test
+   * here: interleaved batches can have overlapping envelopes while their
+   * actual matrix elements remain disjoint. */
+  (void)a_column_major;
+  (void)b_column_major;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static bool matmul_batch_offset(size_t batch_index,
+                                const matmul_arguments *arguments,
+                                const size_t batch_strides[2],
+                                size_t *offset)
+{
+  size_t result = 0;
+  for (int axis = arguments->batch_rank - 1; axis >= 0; --axis) {
+    size_t dimension = arguments->batch_dimensions[axis];
+    size_t coordinate = batch_index % dimension;
+    batch_index /= dimension;
+    size_t contribution = 0;
+    if (!multiply_size(coordinate, batch_strides[axis], &contribution) ||
+        !add_size(result, contribution, &result))
+      return false;
+  }
+  *offset = result;
+  return true;
+}
+
+static bool pointer_with_element_offset(void *base, size_t offset,
+                                        CUdeviceptr *pointer)
+{
+  size_t byte_offset = 0;
+  uintptr_t base_address = (uintptr_t)base;
+  if (!multiply_size(offset, sizeof(float), &byte_offset) ||
+      byte_offset > UINTPTR_MAX - base_address)
+    return false;
+  *pointer = (CUdeviceptr)(base_address + byte_offset);
+  return true;
+}
+
+static cublasOperation_t transpose_opposite(cublasOperation_t operation)
+{
+  return operation == CUBLAS_OP_N ? CUBLAS_OP_T : CUBLAS_OP_N;
+}
+
+static cudnnStatus_t execute_matmul(
+    cublasHandle_t blas, const nvk_cudnn_graph_node_view *node,
+    const matmul_arguments *arguments, const graph_tensor_binding *bindings,
+    size_t binding_count)
+{
+  if (!blas || !node || !arguments)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  void *a_base = resolve_tensor(bindings, binding_count, &node->x);
+  void *b_base = resolve_tensor(bindings, binding_count, &node->w);
+  void *c_base = resolve_tensor(bindings, binding_count, &node->y);
+  if (!a_base || !b_base || !c_base)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+
+  float alpha = 1.0f;
+  float beta = 0.0f;
+  for (size_t batch = 0; batch < arguments->batch_count; ++batch) {
+    size_t a_offset = 0, b_offset = 0, c_offset = 0;
+    CUdeviceptr a_pointer = 0, b_pointer = 0, c_pointer = 0;
+    if (!matmul_batch_offset(batch, arguments,
+                             arguments->a_batch_strides, &a_offset) ||
+        !matmul_batch_offset(batch, arguments,
+                             arguments->b_batch_strides, &b_offset) ||
+        !matmul_batch_offset(batch, arguments,
+                             arguments->c_batch_strides, &c_offset) ||
+        !pointer_with_element_offset(a_base, a_offset, &a_pointer) ||
+        !pointer_with_element_offset(b_base, b_offset, &b_pointer) ||
+        !pointer_with_element_offset(c_base, c_offset, &c_pointer))
+      return CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND;
+
+    cublasStatus_t blas_status;
+    if (arguments->row_major_output) {
+      blas_status = cublasSgemm_v2(
+          blas, transpose_opposite(arguments->trans_b),
+          transpose_opposite(arguments->trans_a), arguments->n,
+          arguments->m, arguments->k, &alpha,
+          (const float *)(uintptr_t)b_pointer, arguments->ldb,
+          (const float *)(uintptr_t)a_pointer, arguments->lda, &beta,
+          (float *)(uintptr_t)c_pointer, arguments->ldc);
+    } else {
+      blas_status = cublasSgemm_v2(
+          blas, arguments->trans_a, arguments->trans_b, arguments->m,
+          arguments->n, arguments->k, &alpha,
+          (const float *)(uintptr_t)a_pointer, arguments->lda,
+          (const float *)(uintptr_t)b_pointer, arguments->ldb, &beta,
+          (float *)(uintptr_t)c_pointer, arguments->ldc);
+    }
+    if (blas_status != CUBLAS_STATUS_SUCCESS)
+      return nvk_cudnn_from_blas_status(blas_status);
+  }
   return CUDNN_STATUS_SUCCESS;
 }
 
@@ -677,6 +1008,8 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
       pointwise_arguments arguments;
       return make_pointwise_arguments(node, &arguments);
     }
+  case NVK_CUDNN_GRAPH_MATMUL:
+    return make_matmul_arguments(node, &prepared->matmul);
   default:
     return CUDNN_STATUS_NOT_SUPPORTED;
   }
@@ -703,8 +1036,10 @@ static void destroy_prepared_node(prepared_graph_node *prepared)
 
 static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
                                           const nvk_cudnn_graph_plan_view *view,
-                                          cudnnHandle_t handle)
+                                          cudnnHandle_t handle,
+                                          cublasHandle_t *blas_out)
 {
+  bool needs_blas = false;
   for (size_t index = 0; index < view->node_count; ++index) {
     nvk_cudnn_graph_node_view node;
     cudnnStatus_t status = nvk_cudnn_plan_get_node(plan, index, &node);
@@ -721,7 +1056,11 @@ static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
+    if (node.op_kind == NVK_CUDNN_GRAPH_MATMUL)
+      needs_blas = true;
   }
+  if (needs_blas)
+    return nvk_cudnn_prepare_matmul(handle, blas_out);
   return CUDNN_STATUS_SUCCESS;
 }
 
@@ -730,7 +1069,8 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
                                   const prepared_graph_node *prepared,
                                   const graph_tensor_binding *bindings,
                                   size_t binding_count,
-                                  cudaStream_t stream)
+                                  cudaStream_t stream,
+                                  cublasHandle_t blas)
 {
   float alpha = node->alpha;
   float beta = node->beta;
@@ -778,6 +1118,9 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
         node->alpha1, node->alpha2, node->relu_lower, node->relu_upper,
         node->relu_lower_slope, node->nan_propagation, stream);
   }
+  case NVK_CUDNN_GRAPH_MATMUL:
+    return execute_matmul(blas, node, &prepared->matmul, bindings,
+                          binding_count);
   default:
     return CUDNN_STATUS_NOT_SUPPORTED;
   }
@@ -896,7 +1239,8 @@ static cudnnStatus_t nvk_cudnn_backend_execute_impl(
     return CUDNN_STATUS_INTERNAL_ERROR_HOST_ALLOCATION_FAILED;
   }
 
-  status = prepare_graph_modules(execution_plan, &view, handle);
+  cublasHandle_t blas = NULL;
+  status = prepare_graph_modules(execution_plan, &view, handle, &blas);
   if (status != CUDNN_STATUS_SUCCESS)
     goto cleanup;
   for (size_t index = 0; index < view.node_count; ++index) {
@@ -915,7 +1259,7 @@ static cudnnStatus_t nvk_cudnn_backend_execute_impl(
     if (status != CUDNN_STATUS_SUCCESS)
       goto cleanup;
     status = execute_node(handle, &node, &prepared[index], bindings,
-                          binding_count, stream);
+                          binding_count, stream, blas);
     if (status != CUDNN_STATUS_SUCCESS)
       goto cleanup;
   }

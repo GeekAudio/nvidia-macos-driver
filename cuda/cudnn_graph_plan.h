@@ -12,7 +12,8 @@ typedef enum nvk_cudnn_graph_op_kind {
     NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD = 1,
     NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA = 2,
     NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER = 3,
-    NVK_CUDNN_GRAPH_POINTWISE = 4
+    NVK_CUDNN_GRAPH_POINTWISE = 4,
+    NVK_CUDNN_GRAPH_MATMUL = 5
 } nvk_cudnn_graph_op_kind;
 
 typedef struct nvk_cudnn_tensor_view {
@@ -39,6 +40,16 @@ typedef struct nvk_cudnn_convolution_view {
     cudnnDataType_t compute_type;
 } nvk_cudnn_convolution_view;
 
+typedef struct nvk_cudnn_matmul_view {
+    cudnnDataType_t compute_type;
+    int64_t m;
+    int64_t n;
+    int64_t k;
+    int batch_rank;
+    int64_t batch_count;
+    int64_t batch_dimensions[2];
+} nvk_cudnn_matmul_view;
+
 typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_graph_op_kind op_kind;
 
@@ -52,6 +63,7 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_tensor_view dw;
 
     nvk_cudnn_convolution_view convolution;
+    nvk_cudnn_matmul_view matmul;
     float alpha;
     float beta;
     int32_t forward_algorithm;

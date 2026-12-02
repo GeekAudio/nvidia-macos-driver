@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -47,7 +48,7 @@ struct Buffer {
     Buffer &operator=(const Buffer &) = delete;
 };
 
-void run() {
+void open_libraries() {
     namespace fe = cudnn_frontend;
     Dl_info info{};
     if (!dladdr(reinterpret_cast<const void *>(&cudaRuntimeGetVersion), &info)
@@ -56,8 +57,10 @@ void run() {
     if (!dladdr(reinterpret_cast<const void *>(&cudnnCreate), &info)
         || !(fe::cudnn_dlhandle = dlopen(info.dli_fname, RTLD_NOW)))
         throw std::runtime_error("could not open the linked macOS cuDNN library");
+}
 
-    Handle handle;
+void run_convolution(Handle &handle) {
+    namespace fe = cudnn_frontend;
     fe::graph::Graph graph;
     graph.set_io_data_type(fe::DataType_t::FLOAT)
          .set_intermediate_data_type(fe::DataType_t::FLOAT)
@@ -104,6 +107,120 @@ void run() {
     }
     std::printf("PASS NVIDIA cuDNN Frontend conv+bias+ReLU, %zu values, %lld workspace bytes\n",
                 output.size(), static_cast<long long>(workspace_bytes));
+}
+
+void run_batched_projection(Handle &handle) {
+    namespace fe = cudnn_frontend;
+    constexpr int64_t batch = 2;
+    constexpr int64_t rows = 3;
+    constexpr int64_t input_features = 4;
+    constexpr int64_t output_features = 3;
+    constexpr size_t input_count = batch * rows * input_features;
+    constexpr size_t weight_count = batch * input_features * output_features;
+    constexpr size_t output_count = batch * rows * output_features;
+
+    fe::graph::Graph graph;
+    graph.set_io_data_type(fe::DataType_t::FLOAT)
+         .set_intermediate_data_type(fe::DataType_t::FLOAT)
+         .set_compute_data_type(fe::DataType_t::FLOAT);
+
+    auto x = graph.tensor(fe::graph::Tensor_attributes()
+        .set_name("projection_x")
+        .set_dim({batch, rows, input_features})
+        .set_stride({rows * input_features, input_features, 1})
+        .set_data_type(fe::DataType_t::FLOAT));
+    auto weights = graph.tensor(fe::graph::Tensor_attributes()
+        .set_name("projection_weights")
+        .set_dim({batch, input_features, output_features})
+        .set_stride({input_features * output_features, output_features, 1})
+        .set_data_type(fe::DataType_t::FLOAT));
+    auto bias = graph.tensor(fe::graph::Tensor_attributes()
+        .set_name("projection_bias")
+        .set_dim({1, 1, output_features})
+        .set_stride({output_features, output_features, 1})
+        .set_data_type(fe::DataType_t::FLOAT));
+
+    const std::vector<int64_t> output_dims{batch, rows, output_features};
+    const std::vector<int64_t> output_strides{rows * output_features, output_features, 1};
+    auto product = graph.matmul(x, weights, fe::graph::Matmul_attributes()
+        .set_name("batched_projection")
+        .set_compute_data_type(fe::DataType_t::FLOAT));
+    product->set_dim(output_dims).set_stride(output_strides).set_data_type(fe::DataType_t::FLOAT);
+    auto biased = graph.pointwise(product, bias, fe::graph::Pointwise_attributes()
+        .set_name("projection_bias_add")
+        .set_mode(fe::PointwiseMode_t::ADD));
+    biased->set_dim(output_dims).set_stride(output_strides).set_data_type(fe::DataType_t::FLOAT);
+    auto y = graph.pointwise(biased, fe::graph::Pointwise_attributes()
+        .set_name("projection_relu")
+        .set_mode(fe::PointwiseMode_t::RELU_FWD));
+    y->set_output(true).set_dim(output_dims).set_stride(output_strides).set_data_type(fe::DataType_t::FLOAT);
+
+    check(graph.validate());
+    check(graph.build_operation_graph(handle.value));
+    check(graph.create_execution_plans({fe::HeurMode_t::A}));
+    check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
+
+    int64_t workspace_bytes = 0;
+    check(graph.get_workspace_size(workspace_bytes));
+    if (workspace_bytes < 0) throw std::runtime_error("negative workspace size for batched projection");
+
+    std::array<float, input_count> input{};
+    std::array<float, weight_count> host_weights{};
+    constexpr std::array<float, output_features> host_bias{0.5f, -0.75f, 0.25f};
+    std::array<float, output_count> output{};
+    for (size_t i = 0; i < input.size(); ++i)
+        input[i] = static_cast<float>(static_cast<int>((i * 5) % 13) - 6) * 0.25f;
+    for (size_t i = 0; i < host_weights.size(); ++i)
+        host_weights[i] = static_cast<float>(static_cast<int>((i * 3) % 11) - 5) * 0.125f;
+
+    Buffer dx(sizeof(input)), dw(sizeof(host_weights)), db(sizeof(host_bias)), dy(sizeof(output));
+    Buffer workspace(static_cast<size_t>(workspace_bytes));
+    check(cudaMemcpy(dx.ptr, input.data(), sizeof(input), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(dw.ptr, host_weights.data(), sizeof(host_weights), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(db.ptr, host_bias.data(), sizeof(host_bias), cudaMemcpyHostToDevice));
+    std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void *> bindings{
+        {x, dx.ptr}, {weights, dw.ptr}, {bias, db.ptr}, {y, dy.ptr}};
+    check(graph.execute(handle.value, bindings, workspace.ptr));
+    check(cudaMemcpy(output.data(), dy.ptr, sizeof(output), cudaMemcpyDeviceToHost));
+
+    size_t nonzero_reference_values = 0;
+    float max_absolute_error = 0.0f;
+    for (int64_t b = 0; b < batch; ++b) {
+        for (int64_t m = 0; m < rows; ++m) {
+            for (int64_t n = 0; n < output_features; ++n) {
+                float accumulator = 0.0f;
+                for (int64_t k = 0; k < input_features; ++k) {
+                    const size_t x_index = static_cast<size_t>((b * rows + m) * input_features + k);
+                    const size_t w_index = static_cast<size_t>((b * input_features + k) * output_features + n);
+                    accumulator += input[x_index] * host_weights[w_index];
+                }
+                const size_t y_index = static_cast<size_t>((b * rows + m) * output_features + n);
+                const float expected = std::max(0.0f, accumulator + host_bias[static_cast<size_t>(n)]);
+                if (expected != 0.0f) ++nonzero_reference_values;
+                const float absolute_error = std::fabs(output[y_index] - expected);
+                max_absolute_error = std::max(max_absolute_error, absolute_error);
+                if (!std::isfinite(output[y_index]) || absolute_error > 1.0e-5f) {
+                    std::fprintf(stderr,
+                                 "projection output[%zu] = %.9g, expected %.9g, abs error %.9g\n",
+                                 y_index, output[y_index], expected, absolute_error);
+                    throw std::runtime_error("cuDNN Frontend batched matmul+bias+ReLU mismatch");
+                }
+            }
+        }
+    }
+    if (nonzero_reference_values == 0 || nonzero_reference_values == output_count)
+        throw std::runtime_error("batched projection reference did not exercise mixed ReLU signs");
+    std::printf("PASS NVIDIA cuDNN Frontend batched matmul+bias+ReLU, %zu values, %zu nonzero, "
+                "max abs error %.9g, %lld workspace bytes\n",
+                output.size(), nonzero_reference_values, max_absolute_error,
+                static_cast<long long>(workspace_bytes));
+}
+
+void run() {
+    open_libraries();
+    Handle handle;
+    run_convolution(handle);
+    run_batched_projection(handle);
 }
 }  // namespace
 

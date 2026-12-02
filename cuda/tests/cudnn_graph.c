@@ -69,6 +69,33 @@ typedef struct GraphResources {
     size_t descriptor_count;
 } GraphResources;
 
+typedef struct MatmulCase {
+    const char *name;
+    int64_t rank;
+    int64_t a_dimensions[4];
+    int64_t a_strides[4];
+    int64_t b_dimensions[4];
+    int64_t b_strides[4];
+    int64_t c_dimensions[4];
+    int64_t c_strides[4];
+    bool fuse_bias_relu;
+    float bias[4];
+} MatmulCase;
+
+typedef struct MatmulUids {
+    int64_t a;
+    int64_t b;
+    int64_t c;
+    int64_t bias;
+    int64_t added;
+    int64_t output;
+} MatmulUids;
+
+typedef struct MatmulBuildState {
+    bool padding_attribute_set;
+    bool descriptor_finalized;
+} MatmulBuildState;
+
 static cudnnStatus_t create_descriptor(GraphResources *resources,
                                        cudnnBackendDescriptorType_t type,
                                        cudnnBackendDescriptor_t *descriptor)
@@ -91,15 +118,16 @@ static void destroy_descriptors(GraphResources *resources)
     }
 }
 
-static cudnnBackendDescriptor_t make_tensor(
+static cudnnBackendDescriptor_t make_tensor_ranked(
     GraphResources *resources, int64_t uid, const int64_t *dimensions,
-    const int64_t *strides, bool is_virtual)
+    const int64_t *strides, int64_t rank, bool is_virtual)
 {
     cudnnBackendDescriptor_t tensor = NULL;
     cudnnDataType_t data_type = CUDNN_DATA_FLOAT;
-    int64_t rank = 4;
     int64_t alignment = 4;
     bool virtual_flag = is_virtual;
+    if (rank < 2 || rank > 8)
+        return NULL;
     if (create_descriptor(resources, CUDNN_BACKEND_TENSOR_DESCRIPTOR,
                           &tensor) != CUDNN_STATUS_SUCCESS)
         return NULL;
@@ -124,6 +152,14 @@ static cudnnBackendDescriptor_t make_tensor(
         cudnnBackendFinalize(tensor) != CUDNN_STATUS_SUCCESS)
         return NULL;
     return tensor;
+}
+
+static cudnnBackendDescriptor_t make_tensor(
+    GraphResources *resources, int64_t uid, const int64_t *dimensions,
+    const int64_t *strides, bool is_virtual)
+{
+    return make_tensor_ranked(resources, uid, dimensions, strides, 4,
+                              is_virtual);
 }
 
 static cudnnBackendDescriptor_t make_convolution(
@@ -1480,11 +1516,884 @@ cleanup:
     return passed;
 }
 
+static size_t matmul_tensor_span(int64_t rank, const int64_t *dimensions,
+                                 const int64_t *strides)
+{
+    size_t last_element = 0;
+    if (rank < 2 || rank > 4)
+        return 0;
+    for (int64_t axis = 0; axis < rank; ++axis) {
+        if (dimensions[axis] <= 0 || strides[axis] < 0)
+            return 0;
+        size_t extent = (size_t)(dimensions[axis] - 1);
+        size_t stride = (size_t)strides[axis];
+        if (extent && stride > (SIZE_MAX - last_element) / extent)
+            return 0;
+        last_element += extent * stride;
+    }
+    return last_element == SIZE_MAX ? 0 : last_element + 1;
+}
+
+static size_t matmul_tensor_elements(int64_t rank,
+                                     const int64_t *dimensions)
+{
+    size_t count = 1;
+    if (rank < 2 || rank > 4)
+        return 0;
+    for (int64_t axis = 0; axis < rank; ++axis) {
+        if (dimensions[axis] <= 0 ||
+            (size_t)dimensions[axis] > SIZE_MAX / count)
+            return 0;
+        count *= (size_t)dimensions[axis];
+    }
+    return count;
+}
+
+static void matmul_decode_index(size_t linear_index, int64_t rank,
+                                const int64_t *dimensions,
+                                int64_t *coordinates)
+{
+    for (int64_t axis = rank - 1; axis >= 0; --axis) {
+        coordinates[axis] =
+            (int64_t)(linear_index % (size_t)dimensions[axis]);
+        linear_index /= (size_t)dimensions[axis];
+    }
+}
+
+static size_t matmul_offset(int64_t rank, const int64_t *strides,
+                            const int64_t *coordinates)
+{
+    size_t offset = 0;
+    for (int64_t axis = 0; axis < rank; ++axis)
+        offset += (size_t)strides[axis] * (size_t)coordinates[axis];
+    return offset;
+}
+
+static void initialize_matmul_tensor(float *storage, int64_t rank,
+                                     const int64_t *dimensions,
+                                     const int64_t *strides, unsigned seed)
+{
+    size_t count = matmul_tensor_elements(rank, dimensions);
+    for (size_t linear = 0; linear < count; ++linear) {
+        int64_t coordinates[4] = {0};
+        matmul_decode_index(linear, rank, dimensions, coordinates);
+        unsigned pattern = (unsigned)((linear * 7u + seed * 5u) % 19u);
+        storage[matmul_offset(rank, strides, coordinates)] =
+            (float)((int)pattern - 9) * 0.125f;
+    }
+}
+
+static void reference_matmul(const MatmulCase *test_case,
+                             const float *a, const float *b,
+                             float *bias, float *expected,
+                             bool *logical_output)
+{
+    size_t output_count = matmul_tensor_elements(
+        test_case->rank, test_case->c_dimensions);
+    int64_t contraction =
+        test_case->a_dimensions[test_case->rank - 1];
+    for (size_t linear = 0; linear < output_count; ++linear) {
+        int64_t output_coordinates[4] = {0};
+        matmul_decode_index(linear, test_case->rank,
+                            test_case->c_dimensions, output_coordinates);
+        int64_t a_coordinates[4] = {0};
+        int64_t b_coordinates[4] = {0};
+        for (int64_t axis = 0; axis < test_case->rank - 2; ++axis) {
+            a_coordinates[axis] = test_case->a_dimensions[axis] == 1
+                                      ? 0
+                                      : output_coordinates[axis];
+            b_coordinates[axis] = test_case->b_dimensions[axis] == 1
+                                      ? 0
+                                      : output_coordinates[axis];
+        }
+        a_coordinates[test_case->rank - 2] =
+            output_coordinates[test_case->rank - 2];
+        b_coordinates[test_case->rank - 1] =
+            output_coordinates[test_case->rank - 1];
+
+        float sum = 0.0f;
+        for (int64_t k = 0; k < contraction; ++k) {
+            a_coordinates[test_case->rank - 1] = k;
+            b_coordinates[test_case->rank - 2] = k;
+            sum += a[matmul_offset(test_case->rank,
+                                   test_case->a_strides, a_coordinates)] *
+                   b[matmul_offset(test_case->rank,
+                                   test_case->b_strides, b_coordinates)];
+        }
+        if (test_case->fuse_bias_relu) {
+            sum += bias[output_coordinates[test_case->rank - 1]];
+            sum = sum > 0.0f ? sum : 0.0f;
+        }
+        size_t output_offset = matmul_offset(
+            test_case->rank, test_case->c_strides, output_coordinates);
+        expected[output_offset] = sum;
+        logical_output[output_offset] = true;
+    }
+}
+
+static cudnnStatus_t create_matmul_graph_with_state(
+    GraphResources *resources, cudnnHandle_t handle,
+    const MatmulCase *test_case, const MatmulUids *uids,
+    cudnnDataType_t compute_type, bool set_padding_value,
+    double padding_value, MatmulBuildState *build_state,
+    cudnnBackendDescriptor_t *graph_out)
+{
+    cudnnBackendDescriptor_t a = NULL, b = NULL, c = NULL;
+    cudnnBackendDescriptor_t matmul_desc = NULL, matmul_op = NULL;
+    cudnnBackendDescriptor_t graph = NULL;
+    cudnnBackendDescriptor_t bias = NULL, added = NULL, output = NULL;
+    cudnnBackendDescriptor_t add_pointwise = NULL, relu_pointwise = NULL;
+    cudnnBackendDescriptor_t add_op = NULL, relu_op = NULL;
+    cudnnStatus_t status = CUDNN_STATUS_SUCCESS;
+    if (build_state)
+        memset(build_state, 0, sizeof(*build_state));
+    a = make_tensor_ranked(resources, uids->a, test_case->a_dimensions,
+                           test_case->a_strides, test_case->rank, false);
+    b = make_tensor_ranked(resources, uids->b, test_case->b_dimensions,
+                           test_case->b_strides, test_case->rank, false);
+    c = make_tensor_ranked(resources, uids->c, test_case->c_dimensions,
+                           test_case->c_strides, test_case->rank,
+                           test_case->fuse_bias_relu);
+    if (!a || !b || !c)
+        return CUDNN_STATUS_ALLOC_FAILED;
+
+    status = create_descriptor(resources, CUDNN_BACKEND_MATMUL_DESCRIPTOR,
+                               &matmul_desc);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    status = cudnnBackendSetAttribute(
+        matmul_desc, CUDNN_ATTR_MATMUL_COMP_TYPE, CUDNN_TYPE_DATA_TYPE,
+        1, &compute_type);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (set_padding_value) {
+        status = cudnnBackendSetAttribute(
+            matmul_desc, CUDNN_ATTR_MATMUL_PADDING_VALUE, CUDNN_TYPE_DOUBLE,
+            1, &padding_value);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        if (build_state)
+            build_state->padding_attribute_set = true;
+    }
+    status = cudnnBackendFinalize(matmul_desc);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (build_state)
+        build_state->descriptor_finalized = true;
+
+    status = create_descriptor(
+        resources, CUDNN_BACKEND_OPERATION_MATMUL_DESCRIPTOR, &matmul_op);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    status = cudnnBackendSetAttribute(
+        matmul_op, CUDNN_ATTR_OPERATION_MATMUL_ADESC,
+        CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &a);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = cudnnBackendSetAttribute(
+            matmul_op, CUDNN_ATTR_OPERATION_MATMUL_BDESC,
+            CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &b);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = cudnnBackendSetAttribute(
+            matmul_op, CUDNN_ATTR_OPERATION_MATMUL_CDESC,
+            CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &c);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = cudnnBackendSetAttribute(
+            matmul_op, CUDNN_ATTR_OPERATION_MATMUL_DESC,
+            CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &matmul_desc);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = cudnnBackendFinalize(matmul_op);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+
+    cudnnBackendDescriptor_t operations[3] = {matmul_op, NULL, NULL};
+    int64_t operation_count = 1;
+    if (test_case->fuse_bias_relu) {
+        int64_t bias_dimensions[4] = {
+            1, 1, 1, test_case->c_dimensions[test_case->rank - 1]
+        };
+        int64_t bias_strides[4] = {
+            bias_dimensions[3], bias_dimensions[3], bias_dimensions[3], 1
+        };
+        bias = make_tensor_ranked(resources, uids->bias, bias_dimensions,
+                                  bias_strides, test_case->rank, false);
+        added = make_tensor_ranked(resources, uids->added,
+                                   test_case->c_dimensions,
+                                   test_case->c_strides, test_case->rank,
+                                   true);
+        output = make_tensor_ranked(resources, uids->output,
+                                    test_case->c_dimensions,
+                                    test_case->c_strides, test_case->rank,
+                                    false);
+        if (!bias || !added || !output)
+            return CUDNN_STATUS_ALLOC_FAILED;
+        add_pointwise = make_pointwise(resources, CUDNN_POINTWISE_ADD);
+        relu_pointwise = make_pointwise(resources, CUDNN_POINTWISE_RELU_FWD);
+        if (!add_pointwise || !relu_pointwise)
+            return CUDNN_STATUS_ALLOC_FAILED;
+        add_op = make_pointwise_operation(resources, add_pointwise, c, bias,
+                                          added);
+        relu_op = make_pointwise_operation(resources, relu_pointwise, added,
+                                           NULL, output);
+        if (!add_op || !relu_op)
+            return CUDNN_STATUS_ALLOC_FAILED;
+        operations[0] = relu_op;
+        operations[1] = matmul_op;
+        operations[2] = add_op;
+        operation_count = 3;
+    }
+
+    status = create_descriptor(resources,
+                               CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR,
+                               &graph);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    *graph_out = graph;
+    status = cudnnBackendSetAttribute(
+        graph, CUDNN_ATTR_OPERATIONGRAPH_OPS,
+        CUDNN_TYPE_BACKEND_DESCRIPTOR, operation_count, operations);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = cudnnBackendSetAttribute(
+            graph, CUDNN_ATTR_OPERATIONGRAPH_HANDLE, CUDNN_TYPE_HANDLE,
+            1, &handle);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = cudnnBackendFinalize(graph);
+    return status;
+}
+
+static cudnnStatus_t create_matmul_graph(
+    GraphResources *resources, cudnnHandle_t handle,
+    const MatmulCase *test_case, const MatmulUids *uids,
+    cudnnDataType_t compute_type, bool set_padding_value,
+    double padding_value, cudnnBackendDescriptor_t *graph_out)
+{
+    return create_matmul_graph_with_state(
+        resources, handle, test_case, uids, compute_type, set_padding_value,
+        padding_value, NULL, graph_out);
+}
+
+static cudnnStatus_t create_matmul_plan(
+    GraphResources *resources, cudnnHandle_t handle,
+    cudnnBackendDescriptor_t graph, cudnnBackendDescriptor_t *plan_out,
+    size_t *workspace_size_out)
+{
+    cudnnBackendDescriptor_t engine = NULL, config = NULL, plan = NULL;
+    cudnnStatus_t status = create_descriptor(
+        resources, CUDNN_BACKEND_ENGINE_DESCRIPTOR, &engine);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    int64_t global_index = 0;
+    status = cudnnBackendSetAttribute(
+        engine, CUDNN_ATTR_ENGINE_OPERATION_GRAPH,
+        CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &graph);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = cudnnBackendSetAttribute(
+            engine, CUDNN_ATTR_ENGINE_GLOBAL_INDEX, CUDNN_TYPE_INT64,
+            1, &global_index);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = cudnnBackendFinalize(engine);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+
+    status = create_descriptor(resources, CUDNN_BACKEND_ENGINECFG_DESCRIPTOR,
+                               &config);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    status = cudnnBackendSetAttribute(
+        config, CUDNN_ATTR_ENGINECFG_ENGINE,
+        CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &engine);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = cudnnBackendFinalize(config);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+
+    status = create_descriptor(resources,
+                               CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR,
+                               &plan);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    status = cudnnBackendSetAttribute(
+        plan, CUDNN_ATTR_EXECUTION_PLAN_HANDLE, CUDNN_TYPE_HANDLE,
+        1, &handle);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = cudnnBackendSetAttribute(
+            plan, CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG,
+            CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &config);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = cudnnBackendFinalize(plan);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+
+    int64_t workspace_bytes = 0;
+    int64_t returned_count = 1;
+    status = cudnnBackendGetAttribute(
+        plan, CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE, CUDNN_TYPE_INT64,
+        1, &returned_count, &workspace_bytes);
+    if (status != CUDNN_STATUS_SUCCESS || returned_count != 1 ||
+        workspace_bytes < 0 || (uint64_t)workspace_bytes > SIZE_MAX)
+        return status == CUDNN_STATUS_SUCCESS ? CUDNN_STATUS_BAD_PARAM : status;
+    *plan_out = plan;
+    *workspace_size_out = (size_t)workspace_bytes;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t create_matmul_variant_pack(
+    GraphResources *resources, const int64_t *uids, void *const *pointers,
+    int64_t count, void *workspace, cudnnBackendDescriptor_t *pack_out)
+{
+    cudnnBackendDescriptor_t pack = NULL;
+    cudnnStatus_t status = create_descriptor(
+        resources, CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR, &pack);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    status = cudnnBackendSetAttribute(
+        pack, CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64,
+        count, uids);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = cudnnBackendSetAttribute(
+            pack, CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS,
+            CUDNN_TYPE_VOID_PTR, count, pointers);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = cudnnBackendSetAttribute(
+            pack, CUDNN_ATTR_VARIANT_PACK_WORKSPACE,
+            CUDNN_TYPE_VOID_PTR, 1, &workspace);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = cudnnBackendFinalize(pack);
+    if (status == CUDNN_STATUS_SUCCESS)
+        *pack_out = pack;
+    return status;
+}
+
+static int device_buffer_matches_host(void *device_buffer,
+                                      const float *expected,
+                                      size_t element_count,
+                                      const char *label)
+{
+    size_t bytes = element_count * sizeof(float);
+    float *actual = malloc(bytes);
+    if (!actual) {
+        fprintf(stderr, "%s verification allocation failed\n", label);
+        return 0;
+    }
+    cudaError_t status = cudaMemcpy(actual, device_buffer, bytes,
+                                    cudaMemcpyDeviceToHost);
+    if (status != cudaSuccess) {
+        fprintf(stderr, "%s readback failed: %s\n", label,
+                cudaGetErrorString(status));
+        free(actual);
+        return 0;
+    }
+    for (size_t index = 0; index < element_count; ++index) {
+        if (actual[index] != expected[index]) {
+            fprintf(stderr,
+                    "%s changed at element %zu: expected %.9g, got %.9g\n",
+                    label, index, expected[index], actual[index]);
+            free(actual);
+            return 0;
+        }
+    }
+    free(actual);
+    return 1;
+}
+
+static int validate_matmul_output(const MatmulCase *test_case,
+                                  const float *actual_storage,
+                                  const float *expected_storage,
+                                  const bool *logical_output,
+                                  size_t output_span, float guard,
+                                  float sentinel)
+{
+    size_t output_count = matmul_tensor_elements(
+        test_case->rank, test_case->c_dimensions);
+    for (size_t index = 0; index < kGuardElements; ++index) {
+        if (actual_storage[index] != guard ||
+            actual_storage[kGuardElements + output_span + index] != guard) {
+            fprintf(stderr, "%s output guard changed at %zu\n",
+                    test_case->name, index);
+            return 0;
+        }
+    }
+    size_t relu_zero_count = 0;
+    for (size_t index = 0; index < output_span; ++index) {
+        float actual = actual_storage[kGuardElements + index];
+        if (!logical_output[index]) {
+            if (actual != sentinel) {
+                fprintf(stderr, "%s output padding changed at %zu\n",
+                        test_case->name, index);
+                return 0;
+            }
+            continue;
+        }
+        float expected = expected_storage[kGuardElements + index];
+        float tolerance = 2.0e-4f + 2.0e-4f * fabsf(expected);
+        if (!isfinite(actual) || fabsf(actual - expected) > tolerance) {
+            fprintf(stderr,
+                    "%s matmul mismatch at storage index %zu: "
+                    "expected %.9g, got %.9g\n",
+                    test_case->name, index, expected, actual);
+            return 0;
+        }
+        if (test_case->fuse_bias_relu && expected == 0.0f)
+            ++relu_zero_count;
+    }
+    if (test_case->fuse_bias_relu &&
+        (relu_zero_count == 0 || relu_zero_count == output_count)) {
+        fprintf(stderr, "%s did not exercise both ReLU branches\n",
+                test_case->name);
+        return 0;
+    }
+    printf("PASS cuDNN Backend %s, %zu output values", test_case->name,
+           output_count);
+    if (test_case->fuse_bias_relu)
+        printf(", %zu ReLU zeros", relu_zero_count);
+    printf("\n");
+    return 1;
+}
+
+static bool expected_matmul_finalize_rejection(cudnnStatus_t status)
+{
+    return status == CUDNN_STATUS_BAD_PARAM ||
+           status == CUDNN_STATUS_NOT_SUPPORTED ||
+           status == CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH ||
+           status == CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND;
+}
+
+static int run_matmul_case(const MatmulCase *test_case,
+                           const MatmulUids *uids,
+                           bool run_negative_cases)
+{
+    GraphResources resources = {0};
+    cudnnHandle_t handle = NULL;
+    cudaStream_t stream = NULL;
+    cudnnBackendDescriptor_t graph = NULL, plan = NULL, variant_pack = NULL;
+    void *device_a_storage = NULL, *device_b_storage = NULL;
+    void *device_bias_storage = NULL, *device_output_storage = NULL;
+    void *device_short_a = NULL, *device_alias_storage = NULL;
+    void *workspace = NULL;
+    float *host_a_storage = NULL, *host_b_storage = NULL;
+    float *host_bias_storage = NULL, *host_output_storage = NULL;
+    float *host_expected_storage = NULL, *actual_output_storage = NULL;
+    float *host_alias_storage = NULL;
+    bool *logical_output = NULL;
+    size_t a_span = 0, b_span = 0, c_span = 0, bias_span = 0;
+    size_t a_storage_count = 0, b_storage_count = 0;
+    size_t bias_storage_count = 0, output_storage_count = 0;
+    size_t a_elements = 0, b_elements = 0, c_elements = 0;
+    size_t bias_elements = 0, workspace_size = 0;
+    float guard = 2167.5f;
+    float sentinel = -871.25f;
+    int passed = 0;
+
+    a_span = matmul_tensor_span(test_case->rank, test_case->a_dimensions,
+                                test_case->a_strides);
+    b_span = matmul_tensor_span(test_case->rank, test_case->b_dimensions,
+                                test_case->b_strides);
+    c_span = matmul_tensor_span(test_case->rank, test_case->c_dimensions,
+                                test_case->c_strides);
+    a_elements = matmul_tensor_elements(test_case->rank,
+                                        test_case->a_dimensions);
+    b_elements = matmul_tensor_elements(test_case->rank,
+                                        test_case->b_dimensions);
+    c_elements = matmul_tensor_elements(test_case->rank,
+                                        test_case->c_dimensions);
+    if (a_span == 0 || b_span == 0 || c_span == 0 || a_elements == 0 ||
+        b_elements == 0 || c_elements == 0 ||
+        c_span > SIZE_MAX - 2u * kGuardElements ||
+        a_span > SIZE_MAX - 2u * kGuardElements ||
+        b_span > SIZE_MAX - 2u * kGuardElements) {
+        fprintf(stderr, "%s has invalid or overflowing tensor metadata\n",
+                test_case->name);
+        goto cleanup;
+    }
+    a_storage_count = a_span + 2u * kGuardElements;
+    b_storage_count = b_span + 2u * kGuardElements;
+    output_storage_count = c_span + 2u * kGuardElements;
+    if (test_case->fuse_bias_relu) {
+        bias_elements = (size_t)test_case->c_dimensions[test_case->rank - 1];
+        bias_span = bias_elements;
+        bias_storage_count = bias_span + 2u * kGuardElements;
+    }
+
+    host_a_storage = malloc(a_storage_count * sizeof(float));
+    host_b_storage = malloc(b_storage_count * sizeof(float));
+    host_output_storage = malloc(output_storage_count * sizeof(float));
+    host_expected_storage = malloc(output_storage_count * sizeof(float));
+    actual_output_storage = malloc(output_storage_count * sizeof(float));
+    logical_output = calloc(c_span, sizeof(*logical_output));
+    if (test_case->fuse_bias_relu)
+        host_bias_storage = malloc(bias_storage_count * sizeof(float));
+    if (!host_a_storage || !host_b_storage || !host_output_storage ||
+        !host_expected_storage || !actual_output_storage || !logical_output ||
+        (test_case->fuse_bias_relu && !host_bias_storage)) {
+        fprintf(stderr, "%s host allocation failed\n", test_case->name);
+        goto cleanup;
+    }
+    for (size_t index = 0; index < a_storage_count; ++index)
+        host_a_storage[index] = guard;
+    for (size_t index = 0; index < b_storage_count; ++index)
+        host_b_storage[index] = guard;
+    for (size_t index = 0; index < output_storage_count; ++index) {
+        host_output_storage[index] = guard;
+        host_expected_storage[index] = guard;
+    }
+    for (size_t index = 0; index < c_span; ++index) {
+        host_output_storage[kGuardElements + index] = sentinel;
+        host_expected_storage[kGuardElements + index] = sentinel;
+    }
+    initialize_matmul_tensor(host_a_storage + kGuardElements,
+                             test_case->rank, test_case->a_dimensions,
+                             test_case->a_strides, 11u);
+    initialize_matmul_tensor(host_b_storage + kGuardElements,
+                             test_case->rank, test_case->b_dimensions,
+                             test_case->b_strides, 17u);
+    if (test_case->fuse_bias_relu) {
+        for (size_t index = 0; index < bias_storage_count; ++index)
+            host_bias_storage[index] = guard;
+        for (size_t index = 0; index < bias_elements; ++index)
+            host_bias_storage[kGuardElements + index] = test_case->bias[index];
+    }
+    reference_matmul(test_case, host_a_storage + kGuardElements,
+                     host_b_storage + kGuardElements,
+                     test_case->fuse_bias_relu
+                         ? host_bias_storage + kGuardElements
+                         : NULL,
+                     host_expected_storage + kGuardElements,
+                     logical_output);
+
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CHECK_CUDNN(cudnnCreate(&handle));
+    CHECK_CUDNN(cudnnSetStream(handle, stream));
+    CHECK_CUDA(cudaMalloc(&device_a_storage,
+                          a_storage_count * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&device_b_storage,
+                          b_storage_count * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&device_output_storage,
+                          output_storage_count * sizeof(float)));
+    CHECK_CUDA(cudaMemcpy(device_a_storage, host_a_storage,
+                          a_storage_count * sizeof(float),
+                          cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(device_b_storage, host_b_storage,
+                          b_storage_count * sizeof(float),
+                          cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(device_output_storage, host_output_storage,
+                          output_storage_count * sizeof(float),
+                          cudaMemcpyHostToDevice));
+    if (test_case->fuse_bias_relu) {
+        CHECK_CUDA(cudaMalloc(&device_bias_storage,
+                              bias_storage_count * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(device_bias_storage, host_bias_storage,
+                              bias_storage_count * sizeof(float),
+                              cudaMemcpyHostToDevice));
+    }
+
+    cudnnStatus_t status = create_matmul_graph(
+        &resources, handle, test_case, uids, CUDNN_DATA_FLOAT, false, 0.0,
+        &graph);
+    if (status != CUDNN_STATUS_SUCCESS) {
+        fprintf(stderr, "%s valid graph creation failed with cuDNN status %d\n",
+                test_case->name, (int)status);
+        goto cleanup;
+    }
+
+    if (run_negative_cases) {
+        MatmulCase invalid_shape = *test_case;
+        invalid_shape.fuse_bias_relu = false;
+        invalid_shape.a_dimensions[invalid_shape.rank - 1] += 1;
+        invalid_shape.a_strides[0] += 2;
+        MatmulUids invalid_uids = {
+            uids->a + 1000, uids->b + 1000, uids->c + 1000,
+            uids->bias + 1000, uids->added + 1000, uids->output + 1000
+        };
+        cudnnBackendDescriptor_t invalid_graph = NULL;
+        status = create_matmul_graph(
+            &resources, handle, &invalid_shape, &invalid_uids,
+            CUDNN_DATA_FLOAT, false, 0.0, &invalid_graph);
+        if (!expected_matmul_finalize_rejection(status)) {
+            fprintf(stderr,
+                    "%s accepted mismatched matrix K dimension (status %d)\n",
+                    test_case->name, (int)status);
+            goto cleanup;
+        }
+        if (!device_buffer_matches_host(device_output_storage,
+                                        host_output_storage,
+                                        output_storage_count,
+                                        "shape-rejected matmul output"))
+            goto cleanup;
+        printf("PASS cuDNN Backend matmul rejects incompatible matrix shape\n");
+
+        cudnnBackendDescriptor_t invalid_precision_graph = NULL;
+        status = create_matmul_graph(
+            &resources, handle, test_case, &invalid_uids, CUDNN_DATA_HALF,
+            false, 0.0, &invalid_precision_graph);
+        if (!expected_matmul_finalize_rejection(status)) {
+            fprintf(stderr,
+                    "%s accepted unsupported half matmul compute type "
+                    "(status %d)\n",
+                    test_case->name, (int)status);
+            goto cleanup;
+        }
+        if (!device_buffer_matches_host(device_output_storage,
+                                        host_output_storage,
+                                        output_storage_count,
+                                        "precision-rejected matmul output"))
+            goto cleanup;
+        printf("PASS cuDNN Backend matmul rejects half compute precision\n");
+
+        cudnnBackendDescriptor_t invalid_padding_graph = NULL;
+        MatmulBuildState padding_build_state = {0};
+        status = create_matmul_graph_with_state(
+            &resources, handle, test_case, &invalid_uids, CUDNN_DATA_FLOAT,
+            true, 1.0, &padding_build_state, &invalid_padding_graph);
+        if (!padding_build_state.padding_attribute_set ||
+            !expected_matmul_finalize_rejection(status)) {
+            fprintf(stderr,
+                    "%s did not reject nonzero DOUBLE padding after "
+                    "accepting its attribute (set=%d finalized=%d status=%d)\n",
+                    test_case->name,
+                    padding_build_state.padding_attribute_set,
+                    padding_build_state.descriptor_finalized, (int)status);
+            goto cleanup;
+        }
+        if (!device_buffer_matches_host(device_output_storage,
+                                        host_output_storage,
+                                        output_storage_count,
+                                        "padding-rejected matmul output"))
+            goto cleanup;
+        printf("PASS cuDNN Backend matmul rejects nonzero DOUBLE padding\n");
+    }
+
+    CHECK_CUDNN(create_matmul_plan(&resources, handle, graph, &plan,
+                                   &workspace_size));
+    if (workspace_size > 0)
+        CHECK_CUDA(cudaMalloc(&workspace, workspace_size));
+
+    int64_t variant_uids[4];
+    void *variant_pointers[4];
+    int64_t variant_count = 3;
+    if (test_case->fuse_bias_relu) {
+        variant_uids[0] = uids->output;
+        variant_uids[1] = uids->bias;
+        variant_uids[2] = uids->b;
+        variant_uids[3] = uids->a;
+        variant_pointers[0] = (float *)device_output_storage + kGuardElements;
+        variant_pointers[1] =
+            (float *)device_bias_storage + kGuardElements;
+        variant_pointers[2] = (float *)device_b_storage + kGuardElements;
+        variant_pointers[3] = (float *)device_a_storage + kGuardElements;
+        variant_count = 4;
+    } else {
+        variant_uids[0] = uids->c;
+        variant_uids[1] = uids->b;
+        variant_uids[2] = uids->a;
+        variant_pointers[0] = (float *)device_output_storage + kGuardElements;
+        variant_pointers[1] = (float *)device_b_storage + kGuardElements;
+        variant_pointers[2] = (float *)device_a_storage + kGuardElements;
+    }
+    CHECK_CUDNN(create_matmul_variant_pack(
+        &resources, variant_uids, variant_pointers, variant_count, workspace,
+        &variant_pack));
+    CHECK_CUDNN(cudnnBackendExecute(handle, plan, variant_pack));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK_CUDA(cudaMemcpy(actual_output_storage, device_output_storage,
+                          output_storage_count * sizeof(float),
+                          cudaMemcpyDeviceToHost));
+    if (!validate_matmul_output(test_case, actual_output_storage,
+                                host_expected_storage, logical_output,
+                                c_span, guard, sentinel))
+        goto cleanup;
+    if (!device_buffer_matches_host(device_a_storage, host_a_storage,
+                                    a_storage_count,
+                                    "matmul input A and guards") ||
+        !device_buffer_matches_host(device_b_storage, host_b_storage,
+                                    b_storage_count,
+                                    "matmul input B and guards"))
+        goto cleanup;
+    if (test_case->fuse_bias_relu &&
+        !device_buffer_matches_host(device_bias_storage, host_bias_storage,
+                                    bias_storage_count,
+                                    "matmul bias and guards"))
+        goto cleanup;
+
+    if (run_negative_cases) {
+        if (a_span < 2) {
+            fprintf(stderr, "matmul input A span too small for short-span test\n");
+            goto cleanup;
+        }
+        CHECK_CUDA(cudaMemcpy(device_output_storage, host_output_storage,
+                              output_storage_count * sizeof(float),
+                              cudaMemcpyHostToDevice));
+        size_t short_a_bytes = (a_span - 1u) * sizeof(float);
+        CHECK_CUDA(cudaMalloc(&device_short_a, short_a_bytes));
+        CHECK_CUDA(cudaMemset(device_short_a, 0, short_a_bytes));
+        cudnnBackendDescriptor_t short_pack = NULL;
+        void *short_pointers[3] = {
+            (float *)device_output_storage + kGuardElements,
+            (float *)device_b_storage + kGuardElements,
+            device_short_a
+        };
+        CHECK_CUDNN(create_matmul_variant_pack(
+            &resources, variant_uids, short_pointers, 3, workspace,
+            &short_pack));
+        status = cudnnBackendExecute(handle, plan, short_pack);
+        if (status != CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND) {
+            if (status == CUDNN_STATUS_SUCCESS)
+                (void)cudaStreamSynchronize(stream);
+            fprintf(stderr,
+                    "%s short pointer span was not rejected as out-of-bound "
+                    "(status %d)\n",
+                    test_case->name, (int)status);
+            goto cleanup;
+        }
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        if (!device_buffer_matches_host(device_output_storage,
+                                        host_output_storage,
+                                        output_storage_count,
+                                        "short-span matmul output"))
+            goto cleanup;
+        printf("PASS cuDNN Backend matmul rejects undersized pointer span\n");
+
+        CHECK_CUDA(cudaMemcpy(device_output_storage, host_output_storage,
+                              output_storage_count * sizeof(float),
+                              cudaMemcpyHostToDevice));
+        size_t alias_span = a_span > c_span ? a_span : c_span;
+        size_t alias_storage_count = alias_span + 2u * kGuardElements;
+        host_alias_storage =
+            malloc(alias_storage_count * sizeof(*host_alias_storage));
+        if (!host_alias_storage) {
+            fprintf(stderr, "matmul alias host allocation failed\n");
+            goto cleanup;
+        }
+        for (size_t index = 0; index < alias_storage_count; ++index)
+            host_alias_storage[index] = sentinel;
+        CHECK_CUDA(cudaMalloc(&device_alias_storage,
+                              alias_storage_count * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(device_alias_storage, host_alias_storage,
+                              alias_storage_count * sizeof(float),
+                              cudaMemcpyHostToDevice));
+        cudnnBackendDescriptor_t alias_pack = NULL;
+        void *alias_pointer =
+            (float *)device_alias_storage + kGuardElements;
+        void *alias_pointers[3] = {
+            alias_pointer,
+            (float *)device_b_storage + kGuardElements,
+            alias_pointer
+        };
+        status = create_matmul_variant_pack(
+            &resources, variant_uids, alias_pointers, 3, workspace,
+            &alias_pack);
+        if (status != CUDNN_STATUS_SUCCESS) {
+            fprintf(stderr, "matmul alias variant pack failed with %d\n",
+                    (int)status);
+            goto cleanup;
+        }
+        status = cudnnBackendExecute(handle, plan, alias_pack);
+        if (status == CUDNN_STATUS_SUCCESS) {
+            (void)cudaStreamSynchronize(stream);
+            fprintf(stderr, "%s accepted overlapping A/C pointers\n",
+                    test_case->name);
+            goto cleanup;
+        }
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        int alias_untouched = device_buffer_matches_host(
+            device_alias_storage, host_alias_storage, alias_storage_count,
+            "aliased matmul output");
+        if (!alias_untouched)
+            goto cleanup;
+        printf("PASS cuDNN Backend matmul rejects overlapping A/C pointers\n");
+    }
+
+    passed = 1;
+
+cleanup:
+    destroy_descriptors(&resources);
+    if (handle) (void)cudnnDestroy(handle);
+    if (stream) (void)cudaStreamDestroy(stream);
+    if (device_a_storage) (void)cudaFree(device_a_storage);
+    if (device_b_storage) (void)cudaFree(device_b_storage);
+    if (device_bias_storage) (void)cudaFree(device_bias_storage);
+    if (device_output_storage) (void)cudaFree(device_output_storage);
+    if (device_short_a) (void)cudaFree(device_short_a);
+    if (device_alias_storage) (void)cudaFree(device_alias_storage);
+    if (workspace) (void)cudaFree(workspace);
+    free(host_a_storage);
+    free(host_b_storage);
+    free(host_bias_storage);
+    free(host_output_storage);
+    free(host_expected_storage);
+    free(actual_output_storage);
+    free(host_alias_storage);
+    free(logical_output);
+    return passed;
+}
+
 int main(void)
 {
+    static const MatmulCase rank2_matmul = {
+        .name = "rank2 standalone matmul",
+        .rank = 2,
+        .a_dimensions = {2, 2},
+        .a_strides = {2, 1},
+        .b_dimensions = {2, 2},
+        .b_strides = {2, 1},
+        .c_dimensions = {2, 2},
+        .c_strides = {2, 1},
+    };
+    static const MatmulUids rank2_uids = {
+        .a = 411, .b = 413, .c = 419,
+        .bias = 421, .added = 423, .output = 427
+    };
+    static const MatmulCase rank3_matmul = {
+        .name = "rank3 broadcast transpose and pitched output",
+        .rank = 3,
+        .a_dimensions = {1, 2, 3},
+        .a_strides = {10, 1, 3},
+        .b_dimensions = {2, 3, 2},
+        .b_strides = {12, 1, 4},
+        .c_dimensions = {2, 2, 2},
+        .c_strides = {10, 4, 1},
+    };
+    static const MatmulUids rank3_uids = {
+        .a = 511, .b = 513, .c = 517,
+        .bias = 521, .added = 523, .output = 527
+    };
+    static const MatmulCase rank3_interleaved_output = {
+        .name = "rank3 interleaved output batches",
+        .rank = 3,
+        .a_dimensions = {2, 2, 2},
+        .a_strides = {4, 2, 1},
+        .b_dimensions = {2, 2, 3},
+        .b_strides = {6, 3, 1},
+        .c_dimensions = {2, 2, 3},
+        .c_strides = {3, 6, 1},
+    };
+    static const MatmulUids rank3_interleaved_uids = {
+        .a = 711, .b = 713, .c = 717,
+        .bias = 719, .added = 723, .output = 727
+    };
+    static const MatmulCase rank4_matmul_bias_relu = {
+        .name = "rank4 attention broadcast matmul+bias+ReLU",
+        .rank = 4,
+        .a_dimensions = {2, 1, 2, 3},
+        .a_strides = {6, 6, 3, 1},
+        .b_dimensions = {1, 3, 3, 2},
+        .b_strides = {18, 6, 2, 1},
+        .c_dimensions = {2, 3, 2, 2},
+        .c_strides = {12, 4, 2, 1},
+        .fuse_bias_relu = true,
+        .bias = {-0.5f, 0.375f},
+    };
+    static const MatmulUids rank4_uids = {
+        .a = 611, .b = 613, .c = 617,
+        .bias = 619, .added = 623, .output = 631
+    };
+
     if (!run_fused_conv_bias_relu() ||
         !run_backward_graph_case(true) ||
-        !run_backward_graph_case(false))
+        !run_backward_graph_case(false) ||
+        !run_matmul_case(&rank2_matmul, &rank2_uids, false) ||
+        !run_matmul_case(&rank3_matmul, &rank3_uids, true) ||
+        !run_matmul_case(&rank3_interleaved_output,
+                         &rank3_interleaved_uids, false) ||
+        !run_matmul_case(&rank4_matmul_bias_relu, &rank4_uids, false))
         return EXIT_FAILURE;
     return EXIT_SUCCESS;
 }

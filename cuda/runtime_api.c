@@ -270,6 +270,16 @@ cudaError_t CUDARTAPI cudaRuntimeGetVersion(int *version)
     return cudaSuccess;
 }
 
+cudaError_t CUDARTAPI cudaDriverGetVersion(int *version)
+{
+    if (!version)
+        return remember_error(cudaErrorInvalidValue);
+    CUresult result = cuDriverGetVersion(version);
+    if (result != CUDA_SUCCESS)
+        return remember_error(from_driver(result));
+    return cudaSuccess;
+}
+
 cudaError_t cuda_runtime_ensure_context(void)
 {
     static CUcontext runtime_primary_context;
@@ -356,15 +366,6 @@ cudaError_t CUDARTAPI cudaDeviceGetAttribute(int *value,
     if (error != cudaSuccess)
         return error;
 
-    if (attribute == cudaDevAttrMultiProcessorCount) {
-        struct cudaDeviceProp properties;
-        error = cudaGetDeviceProperties_v2(&properties, device);
-        if (error != cudaSuccess)
-            return error;
-        *value = properties.multiProcessorCount;
-        return cudaSuccess;
-    }
-
     CUresult result = cuDeviceGetAttribute(value,
                                            (CUdevice_attribute)attribute,
                                            (CUdevice)device);
@@ -413,6 +414,26 @@ cudaError_t CUDARTAPI cudaFree(void *device_pointer)
 
     CUresult result = cuMemFree_v2((CUdeviceptr)(uintptr_t)device_pointer);
     return remember_error(from_device_pointer_result(result));
+}
+
+cudaError_t CUDARTAPI cudaMemGetInfo(size_t *free_bytes, size_t *total_bytes)
+{
+    if (!free_bytes || !total_bytes)
+        return remember_error(cudaErrorInvalidValue);
+
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+
+    size_t queried_free = 0;
+    size_t queried_total = 0;
+    CUresult result = cuMemGetInfo_v2(&queried_free, &queried_total);
+    if (result != CUDA_SUCCESS)
+        return remember_error(from_driver(result));
+
+    *free_bytes = queried_free;
+    *total_bytes = queried_total;
+    return cudaSuccess;
 }
 
 cudaError_t CUDARTAPI cudaHostAlloc(void **host_pointer,

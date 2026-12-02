@@ -113,6 +113,7 @@ required_build_files=(
     libcufft_nvk.dylib
     ptxjit
     vector_add
+    function_resources
     matmul
     runtime_matmul
     gemm_ex
@@ -196,10 +197,12 @@ copy_source cuda/matmul.c examples/matmul.c
 copy_source cuda/runtime_vector_add.cpp examples/runtime_vector_add.cpp
 copy_source cuda/tests/runtime_matmul.c tests/runtime_matmul.c
 copy_source cuda/tests/gemm_ex.c tests/gemm_ex.c
+copy_source cuda/tests/function_resources.c tests/function_resources.c
 copy_source cuda/tests/cudnn_forward.c tests/cudnn_forward.c
 copy_source cuda/tests/cudnn_backward.c tests/cudnn_backward.c
 copy_source cuda/tests/cudnn_graph.c tests/cudnn_graph.c
 copy_source cuda/tests/cudnn_frontend.cpp tests/cudnn_frontend.cpp
+copy_source cuda/tests/numba_cuda.py tests/numba_cuda.py
 copy_source cuda/tests/clang_host_stub.cu tests/clang_host_stub.cu
 copy_source cuda/tests/stream_events.cu tests/stream_events.cu
 copy_source cuda/tests/library_streams.c tests/library_streams.c
@@ -313,6 +316,7 @@ Use the test programs
 From this extracted directory, run:
 
   ./bin/vector_add ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/function_resources ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/matmul ./cuda/kernels/macuda/gemm.sm_86.cubin
   ./bin/runtime_vector_add ./cuda/kernels/vector_add.sm_86.cubin
   NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin ./bin/runtime_matmul
@@ -382,10 +386,11 @@ Use an event or synchronize before accessing their results. Ordinary pageable
 host downloads complete before the call returns. The cuFFT subset executes
 batched, contiguous FP32 1D transforms on the GPU, including in-place real
 transforms with cuFFT padding. The cuBLAS subset provides FP32, FP16, and
-BF16 GEMM. The cuDNN subset
+BF16 GEMM, including strided batches. The cuDNN subset
 provides FP32 NCHW/OIHW forward convolution and backward-data / backward-filter
-operations using ALGO_1. The Backend API can execute supported FP32 convolution
-and pointwise operation graphs. See tests/cudnn_graph.c for a native example.
+operations using ALGO_1. The Backend API executes FP32 convolution, matrix
+multiplication and pointwise operation graphs. See tests/cudnn_graph.c for
+examples of batch broadcasting, pitched matrices and virtual intermediates.
 The optional C++ example uses NVIDIA cuDNN Frontend v1.33.0 headers with
 cuDNN 9.28.1 and CUDA 12.9 headers, including CRT, CCCL and NVRTC headers.
 From the extracted SDK, set FRONTEND_INCLUDE, CUDNN_INCLUDE and CUDA_INCLUDE
@@ -399,6 +404,20 @@ component include directories, then build and run:
 
 The version queries identify this SDK's reference ABIs. The bundled headers
 declare its supported entry points.
+
+Optional Numba device-array and Driver API check
+
+In an isolated Python 3.9 environment, install Numba 0.59.1 and NumPy:
+
+  python3.9 -m venv .venv
+  . .venv/bin/activate
+  python -m pip install 'numba==0.59.1' 'numpy<1.27'
+  NUMBA_CUDA_DRIVER="$PWD/bin/libcuda_nvk.dylib" \
+    NUMBA_ENABLE_CUDASIM=0 python tests/numba_cuda.py
+
+This launches the prebuilt vector-add cubin through Numba's CUDA Driver APIs.
+Numba @cuda.jit compilation requires libNVVM, which is not supplied in this
+macOS SDK.
 Unsupported options return an error. Kernel inputs can be prebuilt sm_86 cubins. The included PTX
 fixture can be compiled at module load if a compatible NVIDIA Linux x86_64
 nvJitLink 12.9 library is supplied separately through NVK_CUDA_NVJITLINK.
@@ -495,6 +514,7 @@ for relative_file in \
     include/cudnn_backend.h \
     tests/cudnn_graph.c \
     tests/cudnn_frontend.cpp \
+    tests/numba_cuda.py \
     cuda/kernels/cudnn/pointwise_f32.sm_86.cubin \
     bin/clang_host_vector_add \
     bin/make_nvfatbin \

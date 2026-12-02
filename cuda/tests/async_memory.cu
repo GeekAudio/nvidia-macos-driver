@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include <cuda.h>
 
 #include <cstdint>
 #include <cstdlib>
@@ -41,11 +42,135 @@ bool expect(cudaError_t actual, cudaError_t expected, const char *operation)
     return false;
 }
 
+bool expect_driver(CUresult actual, CUresult expected, const char *operation)
+{
+    if (actual == expected)
+        return true;
+    const char *actual_name = nullptr;
+    const char *expected_name = nullptr;
+    (void)cuGetErrorName(actual, &actual_name);
+    (void)cuGetErrorName(expected, &expected_name);
+    std::fprintf(stderr, "%s returned %s (%d), expected %s (%d)\n",
+                 operation, actual_name ? actual_name : "unknown", actual,
+                 expected_name ? expected_name : "unknown", expected);
+    return false;
+}
+
 #define TRY(call)                                                              \
     do {                                                                       \
         if (!check((call), #call))                                              \
             goto cleanup;                                                      \
     } while (false)
+
+bool test_memory_info()
+{
+    using MemGetInfoV2 = CUresult (*)(size_t *, size_t *);
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    size_t driver_free_bytes = 0;
+    size_t driver_total_bytes = 0;
+    size_t after_allocation_free = 0;
+    size_t after_allocation_total = 0;
+    void *allocation = nullptr;
+    void *entrypoint = nullptr;
+    void *versioned_entrypoint = nullptr;
+    MemGetInfoV2 resolved_mem_get_info = nullptr;
+    enum cudaDriverEntryPointQueryResult query_result =
+        cudaDriverEntryPointSymbolNotFound;
+    struct cudaDeviceProp properties{};
+    bool passed = false;
+
+    if (!expect_driver(cuInit(0), CUDA_SUCCESS, "cuInit before memory-info query"))
+        goto cleanup;
+    if (!expect_driver(cuMemGetInfo_v2(&free_bytes, &total_bytes),
+                       CUDA_ERROR_INVALID_CONTEXT,
+                       "Driver memory info without a current context"))
+        goto cleanup;
+    if (!check(cudaGetDriverEntryPointByVersion(
+                   "cuMemGetInfo", &entrypoint, 3020,
+                   cudaEnableDefault, &query_result),
+               "resolve CUDA 3.2 cuMemGetInfo"))
+        goto cleanup;
+    if (query_result != cudaDriverEntryPointSuccess || !entrypoint) {
+        std::fprintf(stderr, "cuMemGetInfo v2 ABI was not resolved at CUDA 3.2\n");
+        goto cleanup;
+    }
+    resolved_mem_get_info = reinterpret_cast<MemGetInfoV2>(entrypoint);
+
+    query_result = cudaDriverEntryPointSymbolNotFound;
+    if (!check(cudaGetDriverEntryPointByVersion(
+                   "cuMemGetInfo", &versioned_entrypoint, 2000,
+                   cudaEnableDefault, &query_result),
+               "reject legacy 32-bit cuMemGetInfo ABI"))
+        goto cleanup;
+    if (query_result != cudaDriverEntryPointVersionNotSufficent ||
+        versioned_entrypoint) {
+        std::fprintf(stderr, "legacy cuMemGetInfo ABI was not rejected safely\n");
+        goto cleanup;
+    }
+
+    query_result = cudaDriverEntryPointSymbolNotFound;
+    if (!check(cudaGetDriverEntryPointByVersion(
+                   "cuMemGetInfo_v2", &versioned_entrypoint, 3020,
+                   cudaEnableDefault, &query_result),
+               "resolve explicit cuMemGetInfo_v2"))
+        goto cleanup;
+    if (query_result != cudaDriverEntryPointSuccess ||
+        versioned_entrypoint != entrypoint) {
+        std::fprintf(stderr, "explicit cuMemGetInfo_v2 did not match base resolver\n");
+        goto cleanup;
+    }
+    if (!check(cudaMemGetInfo(&free_bytes, &total_bytes), "cudaMemGetInfo"))
+        goto cleanup;
+    if (total_bytes == 0 || free_bytes > total_bytes) {
+        std::fprintf(stderr, "invalid CUDA memory info: free=%zu total=%zu\n",
+                     free_bytes, total_bytes);
+        goto cleanup;
+    }
+
+    if (!check(cudaGetDeviceProperties(&properties, 0), "cudaGetDeviceProperties"))
+        goto cleanup;
+    if (properties.totalGlobalMem != total_bytes) {
+        std::fprintf(stderr,
+                     "memory-info total %zu differs from totalGlobalMem %zu\n",
+                     total_bytes, properties.totalGlobalMem);
+        goto cleanup;
+    }
+
+    if (!expect_driver(resolved_mem_get_info(&driver_free_bytes,
+                                             &driver_total_bytes),
+                       CUDA_SUCCESS, "resolved cuMemGetInfo_v2"))
+        goto cleanup;
+    if (driver_total_bytes != total_bytes || driver_free_bytes > driver_total_bytes) {
+        std::fprintf(stderr,
+                     "invalid Driver memory info: free=%zu total=%zu, Runtime total=%zu\n",
+                     driver_free_bytes, driver_total_bytes, total_bytes);
+        goto cleanup;
+    }
+
+    if (!check(cudaMalloc(&allocation, 1024u * 1024u), "memory-info test allocation"))
+        goto cleanup;
+    if (!check(cudaMemGetInfo(&after_allocation_free, &after_allocation_total),
+               "cudaMemGetInfo after allocation"))
+        goto cleanup;
+    if (after_allocation_total != total_bytes ||
+        after_allocation_free > after_allocation_total) {
+        std::fprintf(stderr,
+                     "invalid post-allocation memory info: free=%zu total=%zu\n",
+                     after_allocation_free, after_allocation_total);
+        goto cleanup;
+    }
+    passed = true;
+
+cleanup:
+    if (allocation && !check(cudaFree(allocation), "free memory-info test allocation"))
+        passed = false;
+    if (passed) {
+        std::printf("PASS CUDA memory info: free=%zu total=%zu, post-allocation free=%zu\n",
+                    free_bytes, total_bytes, after_allocation_free);
+    }
+    return passed;
+}
 
 bool test_copy_kernel_chain()
 {
@@ -715,6 +840,8 @@ cleanup:
 
 int main()
 {
+    if (!test_memory_info())
+        return 1;
     if (!test_copy_kernel_chain())
         return 1;
     if (!test_unaligned_byte_copies_and_fills())

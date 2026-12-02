@@ -2,6 +2,7 @@
 #include "cuda_subset.h"
 #include "include/cudnn.h"
 #include "cudnn_error_internal.h"
+#include "cudnn_matmul_internal.h"
 #include "kernels/cudnn/conv2d_f32_abi.h"
 
 #include <dlfcn.h>
@@ -56,6 +57,7 @@ struct cudnnContext {
   CUdeviceptr params;
   CUmodule backward_module;
   CUfunction backward_function;
+  cublasHandle_t matmul_handle;
   cudaStream_t stream;
   struct cudnnContext *next;
 };
@@ -448,6 +450,38 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreate(cudnnHandle_t *handle_out) {
   return CUDNN_STATUS_SUCCESS;
 }
 
+cudnnStatus_t nvk_cudnn_from_blas_status(cublasStatus_t status) {
+  switch (status) {
+  case CUBLAS_STATUS_SUCCESS: return CUDNN_STATUS_SUCCESS;
+  case CUBLAS_STATUS_NOT_INITIALIZED: return CUDNN_STATUS_NOT_INITIALIZED;
+  case CUBLAS_STATUS_INVALID_VALUE: return CUDNN_STATUS_BAD_PARAM;
+  case CUBLAS_STATUS_ALLOC_FAILED: return CUDNN_STATUS_ALLOC_FAILED;
+  case CUBLAS_STATUS_ARCH_MISMATCH: return CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH;
+  case CUBLAS_STATUS_NOT_SUPPORTED: return CUDNN_STATUS_NOT_SUPPORTED;
+  default: return CUDNN_STATUS_EXECUTION_FAILED_CUBLAS;
+  }
+}
+
+cudnnStatus_t nvk_cudnn_prepare_matmul(cudnnHandle_t candidate,
+                                       cublasHandle_t *blas) {
+  cudnnHandle_t handle;
+  if (!blas)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  *blas = NULL;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!handle->matmul_handle) {
+    cublasStatus_t result = cublasCreate_v2(&handle->matmul_handle);
+    if (result != CUBLAS_STATUS_SUCCESS)
+      return nvk_cudnn_from_blas_status(result);
+  }
+  cublasStatus_t result = cublasSetStream_v2(handle->matmul_handle, handle->stream);
+  if (result == CUBLAS_STATUS_SUCCESS)
+    *blas = handle->matmul_handle;
+  return nvk_cudnn_from_blas_status(result);
+}
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
@@ -456,6 +490,12 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
   CUresult result = cuCtxSynchronize();
   if (result != CUDA_SUCCESS)
     return map_driver_error(result);
+  if (handle->matmul_handle) {
+    cublasStatus_t cleanup = cublasDestroy_v2(handle->matmul_handle);
+    if (cleanup != CUBLAS_STATUS_SUCCESS)
+      return nvk_cudnn_from_blas_status(cleanup);
+    handle->matmul_handle = NULL;
+  }
   cudnnStatus_t backward_cleanup_status = unload_backward_state(handle);
   unlink_handle(handle);
   handle->magic = 0;

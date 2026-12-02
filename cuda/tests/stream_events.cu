@@ -42,6 +42,159 @@ static bool check_driver(CUresult result, const char *operation)
     return false;
 }
 
+static bool expect_driver_status(CUresult actual,
+                                 CUresult expected,
+                                 const char *operation)
+{
+    if (actual == expected)
+        return true;
+    std::fprintf(stderr, "%s returned Driver result %d, expected %d\n",
+                 operation, actual, expected);
+    return false;
+}
+
+static bool expect_current_context(CUcontext expected, const char *operation)
+{
+    CUcontext current = nullptr;
+    if (!check_driver(cuCtxGetCurrent(&current), operation))
+        return false;
+    if (current == expected)
+        return true;
+    std::fprintf(stderr, "%s returned context %p, expected %p\n",
+                 operation, static_cast<void *>(current),
+                 static_cast<void *>(expected));
+    return false;
+}
+
+static bool test_context_stack(CUcontext primary, CUdevice device)
+{
+    CUcontext explicit_context = nullptr;
+    CUcontext stale_explicit = nullptr;
+    CUcontext popped = nullptr;
+    CUdevice current_device = -1;
+    bool passed = false;
+
+    if (!expect_current_context(primary, "initial context stack") ||
+        !check_driver(cuCtxGetDevice(&current_device), "cuCtxGetDevice(primary)") ||
+        current_device != device)
+        goto cleanup;
+
+    /* Push the same live primary context twice, then verify pop returns the
+     * popped handle and restores the previous top instead of clearing it. */
+    if (!check_driver(cuCtxPushCurrent_v2(primary), "push duplicate primary") ||
+        !expect_current_context(primary, "current after duplicate primary push"))
+        goto cleanup;
+    popped = nullptr;
+    if (!check_driver(cuCtxPopCurrent_v2(&popped), "pop duplicate primary") ||
+        popped != primary ||
+        !expect_current_context(primary, "current after duplicate primary pop"))
+        goto cleanup;
+
+    /* Create pushes a new context. SetCurrent replaces only the top entry;
+     * destroying a noncurrent context removes its buried stack reference. */
+    if (!check_driver(cuCtxCreate_v2(&explicit_context, 0, device),
+                      "create explicit context on stack") ||
+        !explicit_context || explicit_context == primary ||
+        !expect_current_context(explicit_context, "current after context create") ||
+        !check_driver(cuCtxGetDevice(&current_device), "cuCtxGetDevice(explicit)") ||
+        current_device != device ||
+        !check_driver(cuCtxPushCurrent_v2(explicit_context),
+                      "push duplicate explicit context"))
+        goto cleanup;
+
+    popped = nullptr;
+    if (!check_driver(cuCtxPopCurrent_v2(&popped), "pop duplicate explicit context") ||
+        popped != explicit_context ||
+        !expect_current_context(explicit_context, "current after explicit pop") ||
+        !check_driver(cuCtxSetCurrent(primary), "replace explicit top with primary") ||
+        !expect_current_context(primary, "current after SetCurrent(primary)") ||
+        !check_driver(cuCtxSetCurrent(explicit_context),
+                      "replace primary top with explicit") ||
+        !expect_current_context(explicit_context, "current after SetCurrent(explicit)"))
+        goto cleanup;
+
+    if (!check_driver(cuCtxPushCurrent_v2(explicit_context),
+                      "push explicit context below replacement") ||
+        !check_driver(cuCtxSetCurrent(primary),
+                      "replace explicit top while retaining buried reference") ||
+        !expect_current_context(primary, "current before noncurrent destroy"))
+        goto cleanup;
+    stale_explicit = explicit_context;
+    if (!check_driver(cuCtxDestroy_v2(explicit_context),
+                      "destroy explicit context while noncurrent"))
+        goto cleanup;
+    explicit_context = nullptr;
+    if (!expect_current_context(primary,
+                                "current after noncurrent context destruction"))
+        goto cleanup;
+
+    /* Two primary entries remain. SetCurrent(NULL) removes exactly the top
+     * entry, and PopCurrent returns the remaining one and reaches empty. */
+    if (!check_driver(cuCtxSetCurrent(nullptr),
+                      "SetCurrent(NULL) pops one duplicate primary") ||
+        !expect_current_context(primary,
+                                "primary remains after one SetCurrent(NULL) pop"))
+        goto cleanup;
+    popped = nullptr;
+    if (!check_driver(cuCtxPopCurrent_v2(&popped), "pop final primary entry") ||
+        popped != primary ||
+        !expect_current_context(nullptr, "empty after final primary pop"))
+        goto cleanup;
+    if (!expect_current_context(nullptr, "current on empty context stack") ||
+        !expect_driver_status(cuCtxGetDevice(&current_device),
+                              CUDA_ERROR_INVALID_CONTEXT,
+                              "cuCtxGetDevice on empty stack") ||
+        !expect_driver_status(cuCtxGetDevice(nullptr), CUDA_ERROR_INVALID_VALUE,
+                              "cuCtxGetDevice with null output") ||
+        !expect_driver_status(cuCtxPopCurrent_v2(&popped),
+                              CUDA_ERROR_INVALID_CONTEXT,
+                              "pop empty context stack") ||
+        !expect_driver_status(cuCtxPopCurrent_v2(nullptr),
+                              CUDA_ERROR_INVALID_VALUE,
+                              "pop with null output") ||
+        !check_driver(cuCtxSetCurrent(nullptr), "SetCurrent(NULL) on empty stack") ||
+        !expect_current_context(nullptr, "empty stack after SetCurrent(NULL)"))
+        goto cleanup;
+
+    /* A second explicit context has two adjacent stack references. Destroying
+     * it while current must remove both and restore the primary underneath. */
+    if (!check_driver(cuCtxSetCurrent(primary), "restore primary on empty stack") ||
+        !check_driver(cuCtxCreate_v2(&explicit_context, 0, device),
+                      "create explicit context for current destruction") ||
+        !check_driver(cuCtxPushCurrent_v2(explicit_context),
+                      "push duplicate before current destruction"))
+        goto cleanup;
+    stale_explicit = explicit_context;
+    if (!check_driver(cuCtxDestroy_v2(explicit_context),
+                      "destroy duplicated current explicit context"))
+        goto cleanup;
+    explicit_context = nullptr;
+    if (!expect_current_context(primary,
+                                "primary restored after current context destruction") ||
+        !expect_driver_status(cuCtxPushCurrent_v2(stale_explicit),
+                              CUDA_ERROR_INVALID_CONTEXT,
+                              "push destroyed context handle") ||
+        !expect_driver_status(cuCtxSetCurrent(stale_explicit),
+                              CUDA_ERROR_INVALID_CONTEXT,
+                              "set destroyed context handle") ||
+        !expect_current_context(primary, "current after stale-handle rejection"))
+        goto cleanup;
+
+    passed = true;
+
+cleanup:
+    if (explicit_context)
+        (void)cuCtxDestroy_v2(explicit_context);
+    if (primary)
+        (void)cuCtxSetCurrent(primary);
+    if (passed)
+        std::puts("PASS CUDA context stack: duplicate pushes/pops, SetCurrent replacement, "
+                  "destroyed entries, empty-stack errors and device queries");
+    else
+        std::fprintf(stderr, "FAIL CUDA context stack regression\n");
+    return passed;
+}
+
 static bool test_primary_explicit_context_and_stream_abi()
 {
     CUdevice device = -1;
@@ -92,6 +245,8 @@ static bool test_primary_explicit_context_and_stream_abi()
         !check(cudaStreamCreateWithFlags(&runtime_stream,
                                          cudaStreamNonBlocking),
                "cudaStreamCreateWithFlags(context test)"))
+        goto cleanup;
+    if (!test_context_stack(runtime_primary, device))
         goto cleanup;
     driver_stream = reinterpret_cast<CUstream>(runtime_stream);
 
@@ -160,13 +315,11 @@ static bool test_primary_explicit_context_and_stream_abi()
         stream_context != explicit_context)
         goto cleanup;
 
-    if (!check_driver(cuCtxSetCurrent(runtime_primary),
-                      "cuCtxSetCurrent(primary)") ||
-        !check_driver(cuCtxGetId(explicit_context, &context_id),
-                      "cuCtxGetId(noncurrent explicit)") ||
+    if (!check_driver(cuCtxGetId(explicit_context, &context_id),
+                      "cuCtxGetId(current explicit)") ||
         context_id != explicit_context_id ||
         !check_driver(cuCtxDestroy_v2(explicit_context),
-                      "cuCtxDestroy_v2(explicit)"))
+                      "cuCtxDestroy_v2(current explicit)"))
         goto cleanup;
     explicit_context = nullptr;
     if (!check_driver(cuCtxGetCurrent(&current),
@@ -177,23 +330,41 @@ static bool test_primary_explicit_context_and_stream_abi()
         stream_context != runtime_primary)
         goto cleanup;
 
+    if (!check(cudaStreamDestroy(runtime_stream),
+               "cudaStreamDestroy(before final primary release)"))
+        goto cleanup;
+    runtime_stream = nullptr;
     if (!check_driver(cuDevicePrimaryCtxRelease_v2(device),
                       "cuDevicePrimaryCtxRelease_v2(extra retain)"))
         goto cleanup;
     retained = false;
-    if (!check_driver(cuCtxSetCurrent(nullptr), "cuCtxSetCurrent(NULL)") ||
+    if (!check_driver(cuDevicePrimaryCtxRelease_v2(device),
+                      "cuDevicePrimaryCtxRelease_v2(final retain)") ||
+        !check_driver(cuDevicePrimaryCtxGetState(
+                          device, &primary_flags, &primary_active),
+                      "primary state with final release deferred") ||
+        !primary_active ||
+        !check_driver(cuCtxGetId(runtime_primary, &context_id),
+                      "primary identity while final release is deferred") ||
+        context_id != primary_context_id ||
+        !check_driver(cuCtxSetCurrent(nullptr), "cuCtxSetCurrent(NULL)") ||
         !check_driver(cuCtxGetCurrent(&current),
                       "cuCtxGetCurrent after clearing") ||
         current != nullptr ||
+        !expect_driver_status(cuCtxGetId(runtime_primary, &context_id),
+                              CUDA_ERROR_INVALID_CONTEXT,
+                              "primary handle after final stack pop") ||
+        !check_driver(cuDevicePrimaryCtxGetState(
+                          device, &primary_flags, &primary_active),
+                      "primary state after final release") ||
+        primary_active ||
         !check(cudaGetDevice(&ordinal), "cudaGetDevice(primary rebind)") ||
         ordinal != 0 ||
         !check_driver(cuCtxGetCurrent(&current),
                       "cuCtxGetCurrent after Runtime rebind") ||
-        current != runtime_primary ||
-        !check(cudaStreamDestroy(runtime_stream),
-               "cudaStreamDestroy(context test)"))
+        !current || current == runtime_primary)
         goto cleanup;
-    runtime_stream = nullptr;
+    runtime_primary = current;
     passed = true;
 
 cleanup:

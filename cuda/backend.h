@@ -32,6 +32,11 @@ uint32_t cuda_vk_context_device_id(const CudaVkContext *context);
 int cuda_vk_device_info(const CudaVkContext *context,
                        VkPhysicalDeviceProperties *properties,
                        VkPhysicalDeviceMemoryProperties *memory_properties);
+/* Reports current-process free and total bytes across device-local heaps.
+ * Returns -1 when VK_EXT_memory_budget is unavailable or unusable. */
+int cuda_vk_context_memory_info(const CudaVkContext *context,
+                                size_t *free_bytes,
+                                size_t *total_bytes);
 int cuda_vk_device_identity(
     const CudaVkContext *context,
     VkPhysicalDeviceIDProperties *id_properties,

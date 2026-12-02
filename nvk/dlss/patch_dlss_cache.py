@@ -116,7 +116,15 @@ edit("src/nouveau/vulkan/nvk_cubin.h",
      "struct nvk_cubin_module {\n   struct vk_object_base base;\n\n   struct nv_cubin_module *info;\n};",
      "struct nvk_cubin_module {\n   struct vk_object_base base;\n\n   struct nv_cubin_module *info;\n"
      "   /* Bytes read from the DLSS kernel cache; the parsed module points into them, so they live as long as it. */\n"
-     "   void *owned_data;\n};")
+     "   void *owned_data;\n\n"
+     "   /* A linked module (relocations or constant banks 2/3): its code, globals and banks in one GPU allocation. */\n"
+     "   struct nvkmd_mem *link_mem;\n"
+     "   uint32_t link_count;\n"
+     "   char **link_name;          /* section names placed in link_mem */\n"
+     "   uint64_t *link_addr;\n"
+     "   uint64_t *link_size;\n"
+     "   uint64_t bank_addr[8];     /* module-wide .nv.constant<N> (N = 1, 3..7), bound as bank N */\n"
+     "   uint32_t bank_size[8];\n};")
 edit("src/nouveau/vulkan/nvk_cubin.c",
      """   if (module->info) {
       nv_cubin_module_fini(module->info);
@@ -128,12 +136,18 @@ edit("src/nouveau/vulkan/nvk_cubin.c",
       vk_free2(&dev->vk.alloc, pAllocator, module->info);
    }
    free(module->owned_data);
+   for (uint32_t k = 0; k < module->link_count; k++)
+      free(module->link_name[k]);
+   free(module->link_name); free(module->link_addr); free(module->link_size);
+   if (module->link_mem)
+      nvkmd_mem_unref(module->link_mem);
    vk_object_free(&dev->vk, pAllocator, module);""")
 
 # 3. the fallback
 edit("src/nouveau/vulkan/nvk_cubin.c",
      '#include "util/u_process.h"',
-     '#include "util/u_process.h"\n#include "util/mesa-blake3.h"\n\n#include <fcntl.h>\n#include <sys/stat.h>\n#include <unistd.h>')
+     '#include "nvkmd/nvkmd.h"\n#include "util/mesa-blake3.h"\n#include "util/u_math.h"\n#include "util/u_process.h"\n\n'
+     '#include <fcntl.h>\n#include <inttypes.h>\n#include <sys/stat.h>\n#include <unistd.h>')
 edit("src/nouveau/vulkan/nvk_cubin.c",
      "/* nvk_cubin_module */\n",
      r'''/* nvk_cubin_module */
@@ -236,8 +250,10 @@ edit("src/nouveau/cubin/nv_cubin.c",
 # 5. Blackwell (sm_100 and newer) code reads its launch dimensions and memory windows from new bank-0 offsets, measured
 #    on an RTX 5060 with a marker probe: blockDim x/y/z at 0x360/0x364/0x368, gridDim at 0x370/0x374/0x378. NVK wrote
 #    only the pre-Blackwell 0x00/0x0C, so every kernel saw a 0-sized block and grid (DLSS's tiled kernels then never
-#    finish). The shared/local memory windows (0x2F0/0x2F8) and 0xfffdc0 at 0x37C follow the same layout; the window
-#    values are the ones NVK programs into the hardware (nvk_cmd_dispatch.c).
+#    finish). The shared/local memory windows (0x2F0/0x2F8) use the values NVK programs into hardware (nvk_cmd_dispatch.c).
+#    The stack pointer at 0x37C (or 0x28 before Blackwell) uses the declared local-memory allocation rounded to 16 bytes.
+#    CUDA's fixed 0xfffdc0 falls in QMD high local memory, which NVK never sizes, so spills read back 0; the DLSS 4
+#    transformer then wrote every output row at row 0. Using the allocation size keeps spills inside NAK's low region.
 edit("src/nouveau/vulkan/nvk_cubin.c",
      "   root->grid_dim[2] = pLaunchInfo->gridDimZ;\n",
      """   root->grid_dim[2] = pLaunchInfo->gridDimZ;
@@ -249,7 +265,9 @@ edit("src/nouveau/vulkan/nvk_cubin.c",
       memcpy(&w[0x2f8 / 4], &lmem_window, 8);
       w[0x360 / 4] = pLaunchInfo->blockDimX; w[0x364 / 4] = pLaunchInfo->blockDimY; w[0x368 / 4] = pLaunchInfo->blockDimZ;
       w[0x370 / 4] = pLaunchInfo->gridDimX;  w[0x374 / 4] = pLaunchInfo->gridDimY;  w[0x378 / 4] = pLaunchInfo->gridDimZ;
-      w[0x37c / 4] = 0xfffdc0;
+      w[0x37c / 4] = align(function_info->slm_size, 16);   /* stack top from local-memory allocation */
+   } else if (root_size >= 0x2c) {
+      ((uint32_t *)root)[0x28 / 4] = align(function_info->slm_size, 16);
    }
 """)
 
@@ -274,11 +292,16 @@ edit("src/nouveau/vulkan/nvk_image_view.c",
 
 # 8. link a cubin the way NVIDIA's driver does before it runs it. Mesa uploaded each kernel's own .text section alone,
 #    applied no relocations and bound only constant bank 0. In the RTX 50 kernel cache (259 cubins, nvJitLink output):
-#    - 43 hold code relocations, and only three kinds: 56/57 = low/high 32 bits of an absolute address into a MOV
-#      immediate (instruction bits 32..63), 75 = a CALL.ABS target (address bits 8..55 at instruction bits 32..79; bits
-#      16..23 carry address bits 2..9 and stay 0, so call targets are placed 256-byte aligned). Measured with nvdisasm on
-#      cuda_reduce_sum_kernel (MOV R20/R21 = return address, CALL.ABS __cuda_sm20_div_u16, RET.ABS R20). Unrelocated,
-#      every such call jumped to GPU address 0: the DLSS 4 transformer layers (72 relocations each) faulted at VA 0x0.
+#    - 43 hold code relocations. Their names and numbers follow the CUDA ELF relocation proposal in LLVM PR 133076
+#      (closed unmerged; the mappings below are also checked against NVIDIA cubins and nvdisasm output):
+#        56 R_CUDA_ABS32_LO_32  low 32 bits of the absolute address  -> instruction bits 32..63
+#        57 R_CUDA_ABS32_HI_32  high 32 bits of the absolute address -> instruction bits 32..63
+#        58 R_CUDA_ABS47_34     (address >> 2), 47 bits             -> instruction bits 34..80
+#        75 R_CUDA_ABS55_16_34  (address >> 2), 55 bits             -> instruction bits 16..23 (the low 8) and 34..80
+#      The same kinds, with unpatched call and MOV-immediate words, come out of the nvJitLink run of NullMoth's own PTX in
+#      legal/divk.ptx (legal/README.md has the commands and legal/cubin_relocs.py lists them): a MOV immediate pair that
+#      forms the return address, then a call to the compiler's division helper. Unrelocated, every such call jumped to GPU
+#      address 0: the DLSS 4 transformer layers (72 relocations each) faulted at VA 0x0.
 #    - 46 kernels read constant bank 2 (.nv.constant2.<kernel>: the compiler's branch tables; hiluma_engine_input_*
 #      does LDC c[0x2] then BRX) and 4 read bank 3 (.nv.constant3, module __constant__ data). Unbound, BRX jumped
 #      through garbage.
@@ -286,22 +309,6 @@ edit("src/nouveau/vulkan/nvk_image_view.c",
 #      table of 64-bit pointers (R_CUDA_64) into its .nv.global.init. Every module bank 1, 3..7 is bound, and
 #      R_CUDA_32/64 relocations into placed data are applied.
 #    A module that needs none of this keeps the old path.
-edit("src/nouveau/vulkan/nvk_cubin.h",
-     """   void *owned_data;
-};
-""",
-     """   void *owned_data;
-
-   /* A linked module (relocations or constant banks 2/3): its code, globals and banks in one GPU allocation. */
-   struct nvkmd_mem *link_mem;
-   uint32_t link_count;
-   char **link_name;          /* section names placed in link_mem */
-   uint64_t *link_addr;
-   uint64_t *link_size;
-   uint64_t bank_addr[8];     /* module-wide .nv.constant<N> (N = 1, 3..7), bound as bank N */
-   uint32_t bank_size[8];
-};
-""")
 edit("src/nouveau/vulkan/nvk_cubin.h",
      """   uint32_t max_warps_per_sm;
 };
@@ -341,15 +348,6 @@ edit("src/nouveau/vulkan/nvk_cmd_dispatch.c",
       uint32_t qmd[NAK_MAX_QMD_DWORDS];
       assert(qmd_size_B <= sizeof(qmd));""")
 edit("src/nouveau/vulkan/nvk_cubin.c",
-     """#include <fcntl.h>
-""",
-     """#include "nvkmd/nvkmd.h"
-#include "util/u_math.h"
-
-#include <fcntl.h>
-#include <inttypes.h>
-""")
-edit("src/nouveau/vulkan/nvk_cubin.c",
      """static VkResult
 nvk_cubin_module_init(struct nvk_device *dev, struct nvk_cubin_module *module,""",
      """/* Raw ELF64 reads, every one bounds-checked: the bytes come from the application or the kernel cache. */
@@ -360,6 +358,51 @@ struct nvk_link_shdr {
 };
 
 #define NVK_LINK_PLACE_ALIGN 0x100   /* CALL.ABS targets and constant banks */
+
+/* Store the low n bits of v at bit lo.. of a 16-byte instruction (little-endian bit order). */
+static void
+nvk_link_put_bits(uint8_t *ins, unsigned lo, unsigned n, uint64_t v)
+{
+   for (unsigned i = 0; i < n; i++) {
+      const unsigned bit = lo + i;
+      const uint8_t m = (uint8_t)(1u << (bit % 8));
+      ins[bit / 8] = (ins[bit / 8] & ~m) | (((v >> i) & 1) ? m : 0);
+   }
+}
+
+/* Read n instruction bits in little-endian bit order. */
+static uint64_t
+nvk_link_get_bits(const uint8_t *ins, unsigned lo, unsigned n)
+{
+   uint64_t value = 0;
+   for (unsigned i = 0; i < n; i++) {
+      const unsigned bit = lo + i;
+      value |= (uint64_t)((ins[bit / 8] >> (bit % 8)) & 1) << i;
+   }
+   return value;
+}
+
+static bool
+nvk_link_add_unsigned(uint64_t value, uint64_t addend, uint64_t *out)
+{
+   if (value > UINT64_MAX - addend)
+      return false;
+   *out = value + addend;
+   return true;
+}
+
+static bool
+nvk_link_add_signed(uint64_t value, int64_t addend, uint64_t *out)
+{
+   if (addend >= 0)
+      return nvk_link_add_unsigned(value, (uint64_t)addend, out);
+
+   const uint64_t magnitude = (uint64_t)(-(addend + 1)) + 1;
+   if (value < magnitude)
+      return false;
+   *out = value - magnitude;
+   return true;
+}
 
 static VkResult
 nvk_cubin_module_link(struct nvk_device *dev, struct nvk_cubin_module *module,
@@ -503,10 +546,27 @@ nvk_cubin_module_link(struct nvk_device *dev, struct nvk_cubin_module *module,
          memcpy(&s_name, b + sh[sy].offset + si * 24, 4);
          memcpy(&s_shndx, b + sh[sy].offset + si * 24 + 6, 2);
          memcpy(&s_value, b + sh[sy].offset + si * 24 + 8, 8);
+         uint8_t *implicit_target = map + place[t] - 1 + r_off;
          if (is_rel && !code) {   /* the addend is what the compiler left in place */
             uint64_t in_place = 0;
-            memcpy(&in_place, map + place[t] - 1 + r_off, type == 1 ? 4 : 8);
+            memcpy(&in_place, implicit_target, type == 1 ? 4 : 8);
             r_add = (int64_t)in_place;
+         } else if (is_rel && type == 58) {
+            /* R_CUDA_ABS47_34 stores the implicit addend as address >> 2. */
+            r_add = (int64_t)(nvk_link_get_bits(implicit_target, 34, 47) << 2);
+         } else if (is_rel && type == 75) {
+            /* R_CUDA_ABS55_16_34 splits address >> 2 between bits 16..23 and 34..80. */
+            const uint64_t a = (nvk_link_get_bits(implicit_target, 34, 47) << 8) |
+                               nvk_link_get_bits(implicit_target, 16, 8);
+            r_add = (int64_t)(a << 2);
+         } else if (is_rel && code && (type == 56 || type == 57)) {
+            uint32_t in_place;
+            memcpy(&in_place, implicit_target + 4, sizeof(in_place));
+            if (in_place != 0) {
+               result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+                                  "cubin link: nonzero REL ABS32 addend in %s is not supported", names[t]);
+               goto out;
+            }
          }
          bool undef_ok = false;
          if (s_shndx == 0 /* SHN_UNDEF */ && have_stub && sh[sy].link < shnum && sh[sh[sy].link].type == 3 &&
@@ -515,7 +575,13 @@ nvk_cubin_module_link(struct nvk_device *dev, struct nvk_cubin_module *module,
             undef_ok = true;
          }
          if (undef_ok) {
-            const uint64_t v_stub = base + stub_off + (uint64_t)r_add;
+            uint64_t stub_addr, v_stub;
+            if (!nvk_link_add_unsigned(base, stub_off, &stub_addr) ||
+                !nvk_link_add_signed(stub_addr, r_add, &v_stub)) {
+               result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+                                  "cubin link: __assertfail addend overflows in %s", names[t]);
+               goto out;
+            }
             uint8_t *dst = map + place[t] - 1 + r_off;
             if (code || (type != 1 && type != 2)) {
                result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
@@ -536,7 +602,14 @@ nvk_cubin_module_link(struct nvk_device *dev, struct nvk_cubin_module *module,
                                "cubin link: %s refers to unplaced section %u", names[t], s_shndx);
             goto out;
          }
-         const uint64_t v = base + place[s_shndx] - 1 + (s_value - sh[s_shndx].addr) + (uint64_t)r_add;
+         uint64_t symbol_addr, v;
+         if (!nvk_link_add_unsigned(base, place[s_shndx] - 1, &symbol_addr) ||
+             !nvk_link_add_unsigned(symbol_addr, s_value - sh[s_shndx].addr, &symbol_addr) ||
+             !nvk_link_add_signed(symbol_addr, r_add, &v)) {
+            result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+                               "cubin link: relocation addend overflows in %s", names[t]);
+            goto out;
+         }
          uint8_t *ins = map + place[t] - 1 + r_off;
          if (!code) {                             /* data: R_CUDA_32 / R_CUDA_64, e.g. bank 4's pointers into globals */
             if (type == 1) {
@@ -552,15 +625,21 @@ nvk_cubin_module_link(struct nvk_device *dev, struct nvk_cubin_module *module,
          } else if (type == 56 || type == 57) {   /* MOV imm32 = low / high half */
             const uint32_t w = type == 56 ? (uint32_t)v : (uint32_t)(v >> 32);
             memcpy(ins + 4, &w, 4);
-         } else if (type == 75) {                 /* CALL.ABS: address bits 8..55 at instruction bits 32..79 */
-            if ((v & 0xff) || ins[2] != 0 || (v >> 56)) {
+         } else if (type == 58 || type == 75) {   /* R_CUDA_ABS47_34 / R_CUDA_ABS55_16_34 */
+            /* a = address >> 2 (the low 2 address bits must be 0). Type 58 puts 47 bits of a at instruction bits 34..80;
+             * type 75 puts the low 8 bits of a at bits 16..23 and the next 47 bits at bits 34..80. */
+            const uint64_t a = v >> 2;
+            if ((v & 3) || (type == 58 ? (a >> 47) != 0 : (a >> 55) != 0)) {
                result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
-                                  "cubin link: CALL.ABS target 0x%" PRIx64 " not encodable in %s", v, names[t]);
+                                  "cubin link: call target 0x%" PRIx64 " not encodable in %s", v, names[t]);
                goto out;
             }
-            const uint64_t f = v >> 8;
-            for (int k = 0; k < 6; k++)
-               ins[4 + k] = (uint8_t)(f >> (8 * k));
+            if (type == 75) {
+               nvk_link_put_bits(ins, 16, 8, a & 0xff);
+               nvk_link_put_bits(ins, 34, 47, a >> 8);
+            } else {
+               nvk_link_put_bits(ins, 34, 47, a);
+            }
          } else {
             result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                                "cubin link: relocation type %u in %s is not supported", type, names[t]);
@@ -629,16 +708,6 @@ edit("src/nouveau/vulkan/nvk_cubin.c",
 }
 """)
 edit("src/nouveau/vulkan/nvk_cubin.c",
-     """   free(module->owned_data);
-   vk_object_free(&dev->vk, pAllocator, module);""",
-     """   free(module->owned_data);
-   for (uint32_t k = 0; k < module->link_count; k++)
-      free(module->link_name[k]);
-   free(module->link_name); free(module->link_addr); free(module->link_size);
-   if (module->link_mem)
-      nvkmd_mem_unref(module->link_mem);
-   vk_object_free(&dev->vk, pAllocator, module);""")
-edit("src/nouveau/vulkan/nvk_cubin.c",
      """   const int alignment = 0x80; /* maxwell+ */
 
    VkResult result = nvk_heap_upload(""",
@@ -666,22 +735,6 @@ edit("src/nouveau/vulkan/nvk_cubin.c",
    for (int b = 1; b < 8; b++) {
       shader.cubin_bank_addr[b] = b == 2 ? function->cb2_addr : function->module->bank_addr[b];
       shader.cubin_bank_size[b] = b == 2 ? function->cb2_size : function->module->bank_size[b];
-   }
-""")
-
-# 9. the stack. NVIDIA-compiled kernels start their stack pointer at the stack top the driver puts in bank 0
-#    (c[0x37c] on sm_100+, c[0x28] before) and keep every spill there (R1-relative LDL/STL). CUDA's value, 0xfffdc0,
-#    lies in the QMD's HIGH local-memory region, which NVK never sizes (NAK writes SHADER_LOCAL_MEMORY_HIGH_SIZE = 0),
-#    so spills read back 0. Measured on hiluma_engine_output (MIN_STACK_SIZE 0x28): its output row is reloaded from
-#    [R1+0x14] before each store, every pixel landed on row 0, and the DLSS 4 transformer produced an empty image.
-#    The top is now the kernel's own declared stack size, inside the LOW region that ensure_slm backs per lane.
-edit("src/nouveau/vulkan/nvk_cubin.c",
-     """      w[0x37c / 4] = 0xfffdc0;
-   }
-""",
-     """      w[0x37c / 4] = align(function_info->slm_size, 16);   /* stack top: see edit 9 */
-   } else if (root_size >= 0x2c) {
-      ((uint32_t *)root)[0x28 / 4] = align(function_info->slm_size, 16);
    }
 """)
 

@@ -1,0 +1,85 @@
+#ifndef CUDA_VK_BACKEND_H
+#define CUDA_VK_BACKEND_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifndef VK_NO_PROTOTYPES
+#define VK_NO_PROTOTYPES
+#endif
+#include <vulkan/vulkan.h>
+
+/* Status-returning operations return zero on success and -1 on error. */
+typedef struct CudaVkContext CudaVkContext;
+typedef struct CudaVkBuffer CudaVkBuffer;
+typedef struct CudaVkModule CudaVkModule;
+typedef struct CudaVkFunction CudaVkFunction;
+
+/* Loads the packaged NVK ICD directly and creates a compute device on it. The
+ * library path comes from CUDA_VK_ICD_LIBRARY, or the installed default when
+ * both icd_library_path and the environment override are absent. */
+int cuda_vk_context_create(CudaVkContext **out,
+                           const char *icd_library_path,
+                           char *error,
+                           size_t error_capacity);
+/* Release the caller's context reference. Final teardown waits until child
+ * buffers and modules are released. After a failed GPU wait, Vulkan handles
+ * remain quarantined and the process should exit. */
+void cuda_vk_context_destroy(CudaVkContext *context);
+const char *cuda_vk_context_device_name(const CudaVkContext *context);
+uint32_t cuda_vk_context_vendor_id(const CudaVkContext *context);
+uint32_t cuda_vk_context_device_id(const CudaVkContext *context);
+int cuda_vk_synchronize(CudaVkContext *context, char *error, size_t error_capacity);
+
+/* Device-address buffers use host-visible memory so CPU copies are simple and
+ * synchronous. Upload and download perform the Vulkan visibility operations. */
+int cuda_vk_buffer_create(CudaVkContext *context,
+                          size_t size,
+                          CudaVkBuffer **out,
+                          char *error,
+                          size_t error_capacity);
+void cuda_vk_buffer_destroy(CudaVkBuffer *buffer);
+uint64_t cuda_vk_buffer_address(const CudaVkBuffer *buffer);
+size_t cuda_vk_buffer_size(const CudaVkBuffer *buffer);
+int cuda_vk_buffer_upload(CudaVkBuffer *buffer,
+                          size_t offset,
+                          const void *source,
+                          size_t size,
+                          char *error,
+                          size_t error_capacity);
+int cuda_vk_buffer_download(CudaVkBuffer *buffer,
+                            size_t offset,
+                            void *destination,
+                            size_t size,
+                            char *error,
+                            size_t error_capacity);
+
+int cuda_vk_module_create(CudaVkContext *context,
+                          const void *cubin,
+                          size_t cubin_size,
+                          CudaVkModule **out,
+                          char *error,
+                          size_t error_capacity);
+void cuda_vk_module_destroy(CudaVkModule *module);
+int cuda_vk_function_create(CudaVkModule *module,
+                            const char *name,
+                            CudaVkFunction **out,
+                            char *error,
+                            size_t error_capacity);
+void cuda_vk_function_destroy(CudaVkFunction *function);
+
+/* Each entry in params points to the bytes for one kernel argument. */
+int cuda_vk_launch(CudaVkFunction *function,
+                   uint32_t grid_x,
+                   uint32_t grid_y,
+                   uint32_t grid_z,
+                   uint32_t block_x,
+                   uint32_t block_y,
+                   uint32_t block_z,
+                   uint32_t shared_memory_bytes,
+                   size_t parameter_count,
+                   const void *const *params,
+                   char *error,
+                   size_t error_capacity);
+
+#endif

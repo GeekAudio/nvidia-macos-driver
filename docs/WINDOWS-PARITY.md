@@ -44,7 +44,7 @@ asked about, and writes conf settings only into the block the installer keeps ac
 |---|---|---|
 | NVENC / NVDEC, AV1, VP9 | per generation in WINDOWS-PARITY-MEDIA.md | Blackwell decode class and 4:2:2 need a Blackwell card |
 | RTX Video Super Resolution / HDR | none | closed NVIDIA models: blocked |
-| CUDA | **blocked.** libcuda and the CUDA driver API are NVIDIA's closed code (licence 2.2/2.3 forbids modifying or disassembling it) and there is no open CUDA runtime for NVK. | The open route is not CUDA: OpenCL on NVK compute (Rusticl) and Vulkan compute, both tracked in the compute/OpenCL area. |
+| CUDA | Standalone [Driver API prototype](../cuda/README.md) runs precompiled sm_86 CUDA kernels through NVK on an RTX 3080. | One context and synchronous launches. General CUDA runtime and library compatibility remain open. |
 | OpenCL | owned by the compute/OpenCL area (`rel/driver-opencl`) | see that area's report |
 | DirectML-equivalent | Metal Performance Shaders and Core ML run on the Metal path | none |
 | Vulkan for applications | **built:** `package/vulkan-for-apps.sh --install` writes a loader manifest for the driver's NVK library, off by default (`tools/test_vulkan_for_apps.sh`, 12 arms). `nvk/nvk-metal-wsi.patch` adds `VK_EXT_metal_surface` windows (copy-based present into a `CAMetalLayer`). | Window presentation is proven to build only (see the report); the copy path is slower than a native one. The Khronos loader (Apache-2.0) can be installed with `--with-loader`; the package does not carry one yet. |

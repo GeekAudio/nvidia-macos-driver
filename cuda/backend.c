@@ -1,0 +1,1076 @@
+#include "backend.h"
+
+#include <dlfcn.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#define CUDA_VK_DEFAULT_ICD_LIBRARY "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib"
+#define CUDA_VK_WAIT_NS (30ull * 1000ull * 1000ull * 1000ull)
+#define CUDA_VK_MAX_KERNEL_PARAMETERS 256u
+
+struct CudaVkFunctions {
+    PFN_vkDestroyInstance DestroyInstance;
+    PFN_vkEnumeratePhysicalDevices EnumeratePhysicalDevices;
+    PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2;
+    PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2;
+    PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties;
+    PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties;
+    PFN_vkCreateDevice CreateDevice;
+    PFN_vkGetDeviceProcAddr GetDeviceProcAddr;
+
+    PFN_vkDestroyDevice DestroyDevice;
+    PFN_vkGetDeviceQueue GetDeviceQueue;
+    PFN_vkCreateCommandPool CreateCommandPool;
+    PFN_vkDestroyCommandPool DestroyCommandPool;
+    PFN_vkAllocateCommandBuffers AllocateCommandBuffers;
+    PFN_vkFreeCommandBuffers FreeCommandBuffers;
+    PFN_vkBeginCommandBuffer BeginCommandBuffer;
+    PFN_vkEndCommandBuffer EndCommandBuffer;
+    PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
+    PFN_vkCreateFence CreateFence;
+    PFN_vkDestroyFence DestroyFence;
+    PFN_vkWaitForFences WaitForFences;
+    PFN_vkQueueSubmit QueueSubmit;
+
+    PFN_vkCreateBuffer CreateBuffer;
+    PFN_vkDestroyBuffer DestroyBuffer;
+    PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements;
+    PFN_vkAllocateMemory AllocateMemory;
+    PFN_vkFreeMemory FreeMemory;
+    PFN_vkBindBufferMemory BindBufferMemory;
+    PFN_vkMapMemory MapMemory;
+    PFN_vkUnmapMemory UnmapMemory;
+    PFN_vkFlushMappedMemoryRanges FlushMappedMemoryRanges;
+    PFN_vkInvalidateMappedMemoryRanges InvalidateMappedMemoryRanges;
+    PFN_vkGetBufferDeviceAddress GetBufferDeviceAddress;
+
+    PFN_vkCreateCuModuleNVX CreateCuModuleNVX;
+    PFN_vkDestroyCuModuleNVX DestroyCuModuleNVX;
+    PFN_vkCreateCuFunctionNVX CreateCuFunctionNVX;
+    PFN_vkDestroyCuFunctionNVX DestroyCuFunctionNVX;
+    PFN_vkCmdCuLaunchKernelNVX CmdCuLaunchKernelNVX;
+};
+
+struct CudaVkContext {
+    void *icd_library;
+    PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
+    VkInstance instance;
+    VkPhysicalDevice physical_device;
+    VkDevice device;
+    VkQueue queue;
+    uint32_t queue_family;
+    VkCommandPool command_pool;
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    VkPhysicalDeviceProperties properties;
+    VkPhysicalDeviceDriverProperties driver_properties;
+    VkPhysicalDeviceFeatures2 features;
+    VkPhysicalDeviceBufferDeviceAddressFeatures address_features;
+    struct CudaVkFunctions vk;
+    int poisoned;
+    int destroy_requested;
+    size_t child_count;
+};
+
+struct CudaVkBuffer {
+    CudaVkContext *context;
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    VkDeviceSize allocation_size;
+    void *mapped;
+    VkDeviceAddress address;
+    VkMemoryPropertyFlags memory_flags;
+    size_t size;
+};
+
+struct CudaVkModule {
+    CudaVkContext *context;
+    VkCuModuleNVX handle;
+    size_t live_functions;
+    int destroy_requested;
+};
+
+struct CudaVkFunction {
+    CudaVkModule *module;
+    VkCuFunctionNVX handle;
+};
+
+static int
+set_error(char *error, size_t capacity, const char *format, ...)
+{
+    if (error && capacity > 0) {
+        va_list args;
+        va_start(args, format);
+        vsnprintf(error, capacity, format, args);
+        va_end(args);
+    }
+    return -1;
+}
+
+static const char *
+result_name(VkResult result)
+{
+    switch (result) {
+    case VK_SUCCESS: return "VK_SUCCESS";
+    case VK_NOT_READY: return "VK_NOT_READY";
+    case VK_TIMEOUT: return "VK_TIMEOUT";
+    case VK_ERROR_OUT_OF_HOST_MEMORY: return "VK_ERROR_OUT_OF_HOST_MEMORY";
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+    case VK_ERROR_INITIALIZATION_FAILED: return "VK_ERROR_INITIALIZATION_FAILED";
+    case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST";
+    case VK_ERROR_EXTENSION_NOT_PRESENT: return "VK_ERROR_EXTENSION_NOT_PRESENT";
+    default: return "Vulkan error";
+    }
+}
+
+static int
+vk_error(char *error, size_t capacity, const char *operation, VkResult result)
+{
+    return set_error(error, capacity, "%s failed: %s (%d)", operation,
+                     result_name(result), (int)result);
+}
+
+static int
+context_unavailable_error(const CudaVkContext *context, char *error, size_t capacity)
+{
+    if (context->poisoned)
+        return set_error(error, capacity, "Vulkan context is quarantined after a failed GPU wait");
+    return set_error(error, capacity, "Vulkan context is closing");
+}
+
+static int
+has_substring_case_insensitive(const char *text, const char *needle)
+{
+    size_t length = strlen(needle);
+    if (length == 0)
+        return 1;
+
+    for (; *text != '\0'; text++) {
+        if (strncasecmp(text, needle, length) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static PFN_vkVoidFunction
+load_instance_function(CudaVkContext *context, const char *name)
+{
+    return context->GetInstanceProcAddr(context->instance, name);
+}
+
+static PFN_vkVoidFunction
+load_device_function(CudaVkContext *context, const char *name)
+{
+    return context->vk.GetDeviceProcAddr(context->device, name);
+}
+
+#define LOAD_INSTANCE(context, field, type, name, error, capacity) do {          \
+    (context)->vk.field = (type)load_instance_function((context), name);          \
+    if (!(context)->vk.field)                                                     \
+        return set_error(error, capacity, "NVK ICD lacks %s", name);            \
+} while (0)
+
+#define LOAD_DEVICE(context, field, type, name, error, capacity) do {             \
+    (context)->vk.field = (type)load_device_function((context), name);            \
+    if (!(context)->vk.field)                                                     \
+        return set_error(error, capacity, "NVK device lacks %s", name);          \
+} while (0)
+
+static int
+load_instance_dispatch(CudaVkContext *context, char *error, size_t capacity)
+{
+    LOAD_INSTANCE(context, DestroyInstance, PFN_vkDestroyInstance, "vkDestroyInstance", error, capacity);
+    LOAD_INSTANCE(context, EnumeratePhysicalDevices, PFN_vkEnumeratePhysicalDevices,
+                  "vkEnumeratePhysicalDevices", error, capacity);
+    LOAD_INSTANCE(context, GetPhysicalDeviceProperties2, PFN_vkGetPhysicalDeviceProperties2,
+                  "vkGetPhysicalDeviceProperties2", error, capacity);
+    LOAD_INSTANCE(context, GetPhysicalDeviceFeatures2, PFN_vkGetPhysicalDeviceFeatures2,
+                  "vkGetPhysicalDeviceFeatures2", error, capacity);
+    LOAD_INSTANCE(context, GetPhysicalDeviceMemoryProperties, PFN_vkGetPhysicalDeviceMemoryProperties,
+                  "vkGetPhysicalDeviceMemoryProperties", error, capacity);
+    LOAD_INSTANCE(context, GetPhysicalDeviceQueueFamilyProperties, PFN_vkGetPhysicalDeviceQueueFamilyProperties,
+                  "vkGetPhysicalDeviceQueueFamilyProperties", error, capacity);
+    LOAD_INSTANCE(context, EnumerateDeviceExtensionProperties, PFN_vkEnumerateDeviceExtensionProperties,
+                  "vkEnumerateDeviceExtensionProperties", error, capacity);
+    LOAD_INSTANCE(context, CreateDevice, PFN_vkCreateDevice, "vkCreateDevice", error, capacity);
+
+    context->vk.GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)
+        load_instance_function(context, "vkGetDeviceProcAddr");
+    if (!context->vk.GetDeviceProcAddr)
+        return set_error(error, capacity, "NVK ICD lacks vkGetDeviceProcAddr");
+    return 0;
+}
+
+static int
+load_device_dispatch(CudaVkContext *context, char *error, size_t capacity)
+{
+#define D(field, type, name) LOAD_DEVICE(context, field, type, name, error, capacity)
+    D(DestroyDevice, PFN_vkDestroyDevice, "vkDestroyDevice");
+    D(GetDeviceQueue, PFN_vkGetDeviceQueue, "vkGetDeviceQueue");
+    D(CreateCommandPool, PFN_vkCreateCommandPool, "vkCreateCommandPool");
+    D(DestroyCommandPool, PFN_vkDestroyCommandPool, "vkDestroyCommandPool");
+    D(AllocateCommandBuffers, PFN_vkAllocateCommandBuffers, "vkAllocateCommandBuffers");
+    D(FreeCommandBuffers, PFN_vkFreeCommandBuffers, "vkFreeCommandBuffers");
+    D(BeginCommandBuffer, PFN_vkBeginCommandBuffer, "vkBeginCommandBuffer");
+    D(EndCommandBuffer, PFN_vkEndCommandBuffer, "vkEndCommandBuffer");
+    D(CmdPipelineBarrier, PFN_vkCmdPipelineBarrier, "vkCmdPipelineBarrier");
+    D(CreateFence, PFN_vkCreateFence, "vkCreateFence");
+    D(DestroyFence, PFN_vkDestroyFence, "vkDestroyFence");
+    D(WaitForFences, PFN_vkWaitForFences, "vkWaitForFences");
+    D(QueueSubmit, PFN_vkQueueSubmit, "vkQueueSubmit");
+    D(CreateBuffer, PFN_vkCreateBuffer, "vkCreateBuffer");
+    D(DestroyBuffer, PFN_vkDestroyBuffer, "vkDestroyBuffer");
+    D(GetBufferMemoryRequirements, PFN_vkGetBufferMemoryRequirements, "vkGetBufferMemoryRequirements");
+    D(AllocateMemory, PFN_vkAllocateMemory, "vkAllocateMemory");
+    D(FreeMemory, PFN_vkFreeMemory, "vkFreeMemory");
+    D(BindBufferMemory, PFN_vkBindBufferMemory, "vkBindBufferMemory");
+    D(MapMemory, PFN_vkMapMemory, "vkMapMemory");
+    D(UnmapMemory, PFN_vkUnmapMemory, "vkUnmapMemory");
+    D(FlushMappedMemoryRanges, PFN_vkFlushMappedMemoryRanges, "vkFlushMappedMemoryRanges");
+    D(InvalidateMappedMemoryRanges, PFN_vkInvalidateMappedMemoryRanges, "vkInvalidateMappedMemoryRanges");
+    D(GetBufferDeviceAddress, PFN_vkGetBufferDeviceAddress, "vkGetBufferDeviceAddress");
+    D(CreateCuModuleNVX, PFN_vkCreateCuModuleNVX, "vkCreateCuModuleNVX");
+    D(DestroyCuModuleNVX, PFN_vkDestroyCuModuleNVX, "vkDestroyCuModuleNVX");
+    D(CreateCuFunctionNVX, PFN_vkCreateCuFunctionNVX, "vkCreateCuFunctionNVX");
+    D(DestroyCuFunctionNVX, PFN_vkDestroyCuFunctionNVX, "vkDestroyCuFunctionNVX");
+    D(CmdCuLaunchKernelNVX, PFN_vkCmdCuLaunchKernelNVX, "vkCmdCuLaunchKernelNVX");
+#undef D
+    return 0;
+}
+
+static int
+device_has_extension(CudaVkContext *context, const char *extension_name,
+                     char *error, size_t capacity)
+{
+    uint32_t count = 0;
+    VkResult result = context->vk.EnumerateDeviceExtensionProperties(
+        context->physical_device, NULL, &count, NULL);
+    if (result != VK_SUCCESS)
+        return vk_error(error, capacity, "vkEnumerateDeviceExtensionProperties", result);
+
+    VkExtensionProperties *extensions = calloc(count ? count : 1, sizeof(*extensions));
+    if (!extensions)
+        return set_error(error, capacity, "out of memory listing Vulkan device extensions");
+
+    result = context->vk.EnumerateDeviceExtensionProperties(
+        context->physical_device, NULL, &count, extensions);
+    if (result != VK_SUCCESS) {
+        free(extensions);
+        return vk_error(error, capacity, "vkEnumerateDeviceExtensionProperties", result);
+    }
+
+    int found = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (strcmp(extensions[i].extensionName, extension_name) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    free(extensions);
+    return found;
+}
+
+static int
+select_physical_device(CudaVkContext *context, char *error, size_t capacity)
+{
+    uint32_t count = 0;
+    VkResult result = context->vk.EnumeratePhysicalDevices(context->instance, &count, NULL);
+    if (result != VK_SUCCESS)
+        return vk_error(error, capacity, "vkEnumeratePhysicalDevices", result);
+    if (count == 0)
+        return set_error(error, capacity, "NVK did not enumerate a physical GPU");
+
+    VkPhysicalDevice *devices = calloc(count, sizeof(*devices));
+    if (!devices)
+        return set_error(error, capacity, "out of memory listing physical GPUs");
+    result = context->vk.EnumeratePhysicalDevices(context->instance, &count, devices);
+    if (result != VK_SUCCESS) {
+        free(devices);
+        return vk_error(error, capacity, "vkEnumeratePhysicalDevices", result);
+    }
+
+    for (uint32_t i = 0; i < count; i++) {
+        VkPhysicalDeviceDriverProperties driver = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+        };
+        VkPhysicalDeviceProperties2 properties = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &driver,
+        };
+        context->vk.GetPhysicalDeviceProperties2(devices[i], &properties);
+        if (properties.properties.vendorID != 0x10de)
+            continue;
+
+        int is_nvk = driver.driverID == VK_DRIVER_ID_MESA_NVK ||
+                     has_substring_case_insensitive(driver.driverName, "NVK");
+        if (!is_nvk)
+            continue;
+
+        context->physical_device = devices[i];
+        context->properties = properties.properties;
+        context->driver_properties = driver;
+        break;
+    }
+    free(devices);
+
+    if (context->physical_device == VK_NULL_HANDLE)
+        return set_error(error, capacity,
+                         "the selected Vulkan ICD did not expose an NVIDIA device through Mesa NVK");
+
+    context->features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    context->address_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+    context->features.pNext = &context->address_features;
+    context->vk.GetPhysicalDeviceFeatures2(context->physical_device, &context->features);
+    if (!context->address_features.bufferDeviceAddress)
+        return set_error(error, capacity, "NVK device does not support buffer device addresses");
+
+    int has_nvx = device_has_extension(context, VK_NVX_BINARY_IMPORT_EXTENSION_NAME, error, capacity);
+    if (has_nvx < 0)
+        return -1;
+    if (!has_nvx)
+        return set_error(error, capacity, "NVK device lacks VK_NVX_binary_import");
+
+    uint32_t family_count = 0;
+    context->vk.GetPhysicalDeviceQueueFamilyProperties(context->physical_device,
+                                                        &family_count, NULL);
+    VkQueueFamilyProperties *families = calloc(family_count ? family_count : 1, sizeof(*families));
+    if (!families)
+        return set_error(error, capacity, "out of memory listing Vulkan queue families");
+    context->vk.GetPhysicalDeviceQueueFamilyProperties(context->physical_device,
+                                                        &family_count, families);
+
+    uint32_t chosen = UINT32_MAX;
+    for (uint32_t i = 0; i < family_count; i++) {
+        if ((families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) == 0 || families[i].queueCount == 0)
+            continue;
+        chosen = i;
+        if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0)
+            break;
+    }
+    free(families);
+    if (chosen == UINT32_MAX)
+        return set_error(error, capacity, "NVK device has no compute queue");
+
+    context->queue_family = chosen;
+    context->vk.GetPhysicalDeviceMemoryProperties(context->physical_device,
+                                                   &context->memory_properties);
+    return 0;
+}
+
+static int
+choose_memory_type(CudaVkContext *context, uint32_t type_bits, uint32_t *index,
+                   VkMemoryPropertyFlags *flags)
+{
+    uint32_t chosen = UINT32_MAX;
+    int best_score = -1;
+    VkMemoryPropertyFlags chosen_flags = 0;
+
+    for (uint32_t i = 0; i < context->memory_properties.memoryTypeCount; i++) {
+        if ((type_bits & (1u << i)) == 0)
+            continue;
+        VkMemoryPropertyFlags properties = context->memory_properties.memoryTypes[i].propertyFlags;
+        if ((properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0)
+            continue;
+
+        int score = 1;
+        if ((properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0)
+            score += 4;
+        if ((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0)
+            score += 2;
+        if (score > best_score) {
+            chosen = i;
+            chosen_flags = properties;
+            best_score = score;
+        }
+    }
+
+    if (chosen == UINT32_MAX)
+        return -1;
+    *index = chosen;
+    *flags = chosen_flags;
+    return 0;
+}
+
+static void context_finalize(CudaVkContext *context);
+
+static void
+context_release_child(CudaVkContext *context)
+{
+    if (context->child_count > 0)
+        context->child_count--;
+    if (context->destroy_requested && context->child_count == 0)
+        context_finalize(context);
+}
+
+static void
+context_finalize(CudaVkContext *context)
+{
+    if (!context->poisoned) {
+        if (context->device != VK_NULL_HANDLE && context->command_pool != VK_NULL_HANDLE)
+            context->vk.DestroyCommandPool(context->device, context->command_pool, NULL);
+        if (context->device != VK_NULL_HANDLE && context->vk.DestroyDevice)
+            context->vk.DestroyDevice(context->device, NULL);
+        if (context->instance != VK_NULL_HANDLE && context->vk.DestroyInstance)
+            context->vk.DestroyInstance(context->instance, NULL);
+        if (context->icd_library)
+            dlclose(context->icd_library);
+    }
+
+    /* After a failed wait, keep the ICD loaded and its Vulkan handles intact.
+     * The operating system releases those driver objects when the process exits. */
+    free(context);
+}
+
+static void
+module_finalize(CudaVkModule *module)
+{
+    CudaVkContext *context = module->context;
+    if (!context->poisoned && module->handle != VK_NULL_HANDLE)
+        context->vk.DestroyCuModuleNVX(context->device, module->handle, NULL);
+    free(module);
+    context_release_child(context);
+}
+
+int
+cuda_vk_context_create(CudaVkContext **out,
+                       const char *icd_library_path,
+                       char *error,
+                       size_t error_capacity)
+{
+    if (out)
+        *out = NULL;
+    if (!out)
+        return set_error(error, error_capacity, "context output pointer is null");
+
+    const char *override_path = getenv("CUDA_VK_ICD_LIBRARY");
+    const char *library_path = icd_library_path && icd_library_path[0]
+        ? icd_library_path
+        : (override_path && override_path[0] ? override_path : CUDA_VK_DEFAULT_ICD_LIBRARY);
+
+    CudaVkContext *context = calloc(1, sizeof(*context));
+    if (!context)
+        return set_error(error, error_capacity, "out of memory creating Vulkan context");
+
+    context->icd_library = dlopen(library_path, RTLD_NOW | RTLD_LOCAL);
+    if (!context->icd_library) {
+        free(context);
+        return set_error(error, error_capacity, "could not load NVK ICD %s: %s",
+                         library_path, dlerror());
+    }
+
+    context->GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)
+        dlsym(context->icd_library, "vkGetInstanceProcAddr");
+    if (!context->GetInstanceProcAddr) {
+        context->GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)
+            dlsym(context->icd_library, "vk_icdGetInstanceProcAddr");
+    }
+    if (!context->GetInstanceProcAddr) {
+        dlclose(context->icd_library);
+        free(context);
+        return set_error(error, error_capacity,
+                         "NVK ICD %s lacks vkGetInstanceProcAddr and vk_icdGetInstanceProcAddr",
+                         library_path);
+    }
+
+    PFN_vkCreateInstance create_instance = (PFN_vkCreateInstance)
+        context->GetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+    if (!create_instance) {
+        dlclose(context->icd_library);
+        free(context);
+        return set_error(error, error_capacity, "NVK ICD does not expose vkCreateInstance");
+    }
+
+    VkApplicationInfo application = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "HighDelay CUDA compatibility prototype",
+        .applicationVersion = 1,
+        .pEngineName = "NVK CUDA subset",
+        .engineVersion = 1,
+        .apiVersion = VK_API_VERSION_1_2,
+    };
+    VkInstanceCreateInfo instance_info = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &application,
+    };
+    VkResult result = create_instance(&instance_info, NULL, &context->instance);
+    if (result != VK_SUCCESS) {
+        dlclose(context->icd_library);
+        free(context);
+        return vk_error(error, error_capacity, "vkCreateInstance", result);
+    }
+
+    if (load_instance_dispatch(context, error, error_capacity) != 0)
+        goto fail;
+    if (select_physical_device(context, error, error_capacity) != 0)
+        goto fail;
+
+    float priority = 1.0f;
+    VkDeviceQueueCreateInfo queue_info = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = context->queue_family,
+        .queueCount = 1,
+        .pQueuePriorities = &priority,
+    };
+    const char *extensions[] = { VK_NVX_BINARY_IMPORT_EXTENSION_NAME };
+    context->address_features = (VkPhysicalDeviceBufferDeviceAddressFeatures) {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+        .bufferDeviceAddress = VK_TRUE,
+    };
+    VkDeviceCreateInfo device_info = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = &context->address_features,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queue_info,
+        .enabledExtensionCount = 1,
+        .ppEnabledExtensionNames = extensions,
+    };
+    result = context->vk.CreateDevice(context->physical_device, &device_info, NULL, &context->device);
+    if (result != VK_SUCCESS) {
+        vk_error(error, error_capacity, "vkCreateDevice", result);
+        goto fail;
+    }
+
+    if (load_device_dispatch(context, error, error_capacity) != 0)
+        goto fail;
+    context->vk.GetDeviceQueue(context->device, context->queue_family, 0, &context->queue);
+    if (context->queue == VK_NULL_HANDLE) {
+        set_error(error, error_capacity, "NVK returned a null compute queue");
+        goto fail;
+    }
+
+    VkCommandPoolCreateInfo pool_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+        .queueFamilyIndex = context->queue_family,
+    };
+    result = context->vk.CreateCommandPool(context->device, &pool_info, NULL, &context->command_pool);
+    if (result != VK_SUCCESS) {
+        vk_error(error, error_capacity, "vkCreateCommandPool", result);
+        goto fail;
+    }
+
+    *out = context;
+    return 0;
+
+fail:
+    cuda_vk_context_destroy(context);
+    return -1;
+}
+
+const char *
+cuda_vk_context_device_name(const CudaVkContext *context)
+{
+    return context ? context->properties.deviceName : "";
+}
+
+uint32_t
+cuda_vk_context_vendor_id(const CudaVkContext *context)
+{
+    return context ? context->properties.vendorID : 0;
+}
+
+uint32_t
+cuda_vk_context_device_id(const CudaVkContext *context)
+{
+    return context ? context->properties.deviceID : 0;
+}
+
+void
+cuda_vk_context_destroy(CudaVkContext *context)
+{
+    if (!context)
+        return;
+    context->destroy_requested = 1;
+    if (context->child_count == 0)
+        context_finalize(context);
+}
+
+int
+cuda_vk_synchronize(CudaVkContext *context, char *error, size_t error_capacity)
+{
+    if (!context)
+        return set_error(error, error_capacity, "Vulkan context is null");
+    if (context->poisoned || context->destroy_requested)
+        return context_unavailable_error(context, error, error_capacity);
+    /* Every submission waits for its fence in cuda_vk_launch, so this backend
+     * has no queued work left when its callers request a CUDA synchronization. */
+    return 0;
+}
+
+int
+cuda_vk_buffer_create(CudaVkContext *context,
+                      size_t size,
+                      CudaVkBuffer **out,
+                      char *error,
+                      size_t error_capacity)
+{
+    if (out)
+        *out = NULL;
+    if (!context || !out || size == 0)
+        return set_error(error, error_capacity, "buffer creation needs a context, output, and nonzero size");
+    if (context->poisoned || context->destroy_requested)
+        return context_unavailable_error(context, error, error_capacity);
+
+    CudaVkBuffer *buffer = calloc(1, sizeof(*buffer));
+    if (!buffer)
+        return set_error(error, error_capacity, "out of memory creating Vulkan buffer");
+    buffer->context = context;
+    buffer->size = size;
+
+    VkBufferCreateInfo buffer_info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = size,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkResult result = context->vk.CreateBuffer(context->device, &buffer_info, NULL, &buffer->buffer);
+    if (result != VK_SUCCESS) {
+        free(buffer);
+        return vk_error(error, error_capacity, "vkCreateBuffer", result);
+    }
+
+    VkMemoryRequirements requirements;
+    context->vk.GetBufferMemoryRequirements(context->device, buffer->buffer, &requirements);
+    uint32_t memory_type_index;
+    VkMemoryPropertyFlags memory_flags;
+    if (choose_memory_type(context, requirements.memoryTypeBits,
+                           &memory_type_index, &memory_flags) != 0) {
+        context->vk.DestroyBuffer(context->device, buffer->buffer, NULL);
+        free(buffer);
+        return set_error(error, error_capacity, "NVK exposes no host-visible memory for the device buffer");
+    }
+
+    VkMemoryAllocateFlagsInfo address_flags = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+    };
+    VkMemoryAllocateInfo allocation_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &address_flags,
+        .allocationSize = requirements.size,
+        .memoryTypeIndex = memory_type_index,
+    };
+    result = context->vk.AllocateMemory(context->device, &allocation_info, NULL, &buffer->memory);
+    if (result != VK_SUCCESS) {
+        context->vk.DestroyBuffer(context->device, buffer->buffer, NULL);
+        free(buffer);
+        return vk_error(error, error_capacity, "vkAllocateMemory", result);
+    }
+    buffer->allocation_size = requirements.size;
+    buffer->memory_flags = memory_flags;
+
+    result = context->vk.BindBufferMemory(context->device, buffer->buffer, buffer->memory, 0);
+    if (result != VK_SUCCESS) {
+        context->vk.DestroyBuffer(context->device, buffer->buffer, NULL);
+        context->vk.FreeMemory(context->device, buffer->memory, NULL);
+        free(buffer);
+        return vk_error(error, error_capacity, "vkBindBufferMemory", result);
+    }
+
+    result = context->vk.MapMemory(context->device, buffer->memory, 0,
+                                   VK_WHOLE_SIZE, 0, &buffer->mapped);
+    if (result != VK_SUCCESS) {
+        context->vk.DestroyBuffer(context->device, buffer->buffer, NULL);
+        context->vk.FreeMemory(context->device, buffer->memory, NULL);
+        free(buffer);
+        return vk_error(error, error_capacity, "vkMapMemory", result);
+    }
+
+    VkBufferDeviceAddressInfo address_info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+        .buffer = buffer->buffer,
+    };
+    buffer->address = context->vk.GetBufferDeviceAddress(context->device, &address_info);
+    if (buffer->address == 0) {
+        context->vk.UnmapMemory(context->device, buffer->memory);
+        context->vk.DestroyBuffer(context->device, buffer->buffer, NULL);
+        context->vk.FreeMemory(context->device, buffer->memory, NULL);
+        free(buffer);
+        return set_error(error, error_capacity, "vkGetBufferDeviceAddress returned zero");
+    }
+
+    context->child_count++;
+    *out = buffer;
+    return 0;
+}
+
+void
+cuda_vk_buffer_destroy(CudaVkBuffer *buffer)
+{
+    if (!buffer)
+        return;
+    CudaVkContext *context = buffer->context;
+    if (!context->poisoned) {
+        if (buffer->mapped)
+            context->vk.UnmapMemory(context->device, buffer->memory);
+        if (buffer->buffer != VK_NULL_HANDLE)
+            context->vk.DestroyBuffer(context->device, buffer->buffer, NULL);
+        if (buffer->memory != VK_NULL_HANDLE)
+            context->vk.FreeMemory(context->device, buffer->memory, NULL);
+    }
+    free(buffer);
+    context_release_child(context);
+}
+
+uint64_t
+cuda_vk_buffer_address(const CudaVkBuffer *buffer)
+{
+    return buffer ? (uint64_t)buffer->address : 0;
+}
+
+size_t
+cuda_vk_buffer_size(const CudaVkBuffer *buffer)
+{
+    return buffer ? buffer->size : 0;
+}
+
+static int
+buffer_range_valid(const CudaVkBuffer *buffer, size_t offset, size_t size)
+{
+    return buffer && offset <= buffer->size && size <= buffer->size - offset;
+}
+
+static int
+validate_launch_limits(const CudaVkContext *context,
+                       uint32_t grid_x,
+                       uint32_t grid_y,
+                       uint32_t grid_z,
+                       uint32_t block_x,
+                       uint32_t block_y,
+                       uint32_t block_z,
+                       uint32_t shared_memory_bytes,
+                       char *error,
+                       size_t error_capacity)
+{
+    const VkPhysicalDeviceLimits *limits = &context->properties.limits;
+    const uint32_t grid[3] = { grid_x, grid_y, grid_z };
+    const uint32_t block[3] = { block_x, block_y, block_z };
+
+    for (uint32_t axis = 0; axis < 3; axis++) {
+        if (grid[axis] > limits->maxComputeWorkGroupCount[axis])
+            return set_error(error, error_capacity,
+                             "grid dimension %u on axis %u exceeds NVK limit %u",
+                             grid[axis], axis, limits->maxComputeWorkGroupCount[axis]);
+        if (block[axis] > limits->maxComputeWorkGroupSize[axis])
+            return set_error(error, error_capacity,
+                             "block dimension %u on axis %u exceeds NVK limit %u",
+                             block[axis], axis, limits->maxComputeWorkGroupSize[axis]);
+    }
+
+    const uint64_t block_xy = (uint64_t)block_x * block_y;
+    if (block_z != 0 && block_xy > UINT64_MAX / block_z)
+        return set_error(error, error_capacity, "block thread-count product overflows 64 bits");
+    const uint64_t block_threads = block_xy * block_z;
+    if (block_threads > limits->maxComputeWorkGroupInvocations)
+        return set_error(error, error_capacity,
+                         "block has %llu threads, exceeding NVK limit %u",
+                         (unsigned long long)block_threads,
+                         limits->maxComputeWorkGroupInvocations);
+
+    if (shared_memory_bytes > limits->maxComputeSharedMemorySize)
+        return set_error(error, error_capacity,
+                         "dynamic shared memory request %u exceeds NVK limit %u bytes",
+                         shared_memory_bytes, limits->maxComputeSharedMemorySize);
+
+    return 0;
+}
+
+int
+cuda_vk_buffer_upload(CudaVkBuffer *buffer,
+                      size_t offset,
+                      const void *source,
+                      size_t size,
+                      char *error,
+                      size_t error_capacity)
+{
+    if (!buffer_range_valid(buffer, offset, size) || (!source && size != 0))
+        return set_error(error, error_capacity, "upload range is outside the Vulkan buffer");
+    if (buffer->context->poisoned || buffer->context->destroy_requested)
+        return context_unavailable_error(buffer->context, error, error_capacity);
+
+    if (size != 0)
+        memcpy((uint8_t *)buffer->mapped + offset, source, size);
+    if ((buffer->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
+        VkMappedMemoryRange range = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = buffer->memory,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        VkResult result = buffer->context->vk.FlushMappedMemoryRanges(
+            buffer->context->device, 1, &range);
+        if (result != VK_SUCCESS)
+            return vk_error(error, error_capacity, "vkFlushMappedMemoryRanges", result);
+    }
+    return 0;
+}
+
+int
+cuda_vk_buffer_download(CudaVkBuffer *buffer,
+                        size_t offset,
+                        void *destination,
+                        size_t size,
+                        char *error,
+                        size_t error_capacity)
+{
+    if (!buffer_range_valid(buffer, offset, size) || (!destination && size != 0))
+        return set_error(error, error_capacity, "download range is outside the Vulkan buffer");
+    if (buffer->context->poisoned || buffer->context->destroy_requested)
+        return context_unavailable_error(buffer->context, error, error_capacity);
+
+    if ((buffer->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
+        VkMappedMemoryRange range = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = buffer->memory,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        VkResult result = buffer->context->vk.InvalidateMappedMemoryRanges(
+            buffer->context->device, 1, &range);
+        if (result != VK_SUCCESS)
+            return vk_error(error, error_capacity, "vkInvalidateMappedMemoryRanges", result);
+    }
+
+    if (size != 0)
+        memcpy(destination, (uint8_t *)buffer->mapped + offset, size);
+    return 0;
+}
+
+int
+cuda_vk_module_create(CudaVkContext *context,
+                      const void *cubin,
+                      size_t cubin_size,
+                      CudaVkModule **out,
+                      char *error,
+                      size_t error_capacity)
+{
+    if (out)
+        *out = NULL;
+    if (!context || !out || !cubin || cubin_size == 0)
+        return set_error(error, error_capacity, "module creation needs a context and cubin data");
+    if (context->poisoned || context->destroy_requested)
+        return context_unavailable_error(context, error, error_capacity);
+
+    CudaVkModule *module = calloc(1, sizeof(*module));
+    if (!module)
+        return set_error(error, error_capacity, "out of memory creating CUDA module handle");
+    module->context = context;
+    VkCuModuleCreateInfoNVX info = {
+        .sType = VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX,
+        .dataSize = cubin_size,
+        .pData = cubin,
+    };
+    VkResult result = context->vk.CreateCuModuleNVX(context->device, &info, NULL, &module->handle);
+    if (result != VK_SUCCESS) {
+        free(module);
+        return vk_error(error, error_capacity, "vkCreateCuModuleNVX", result);
+    }
+    context->child_count++;
+    *out = module;
+    return 0;
+}
+
+void
+cuda_vk_module_destroy(CudaVkModule *module)
+{
+    if (!module)
+        return;
+    module->destroy_requested = 1;
+    if (module->live_functions == 0)
+        module_finalize(module);
+}
+
+int
+cuda_vk_function_create(CudaVkModule *module,
+                        const char *name,
+                        CudaVkFunction **out,
+                        char *error,
+                        size_t error_capacity)
+{
+    if (out)
+        *out = NULL;
+    if (!module || !out || !name || name[0] == '\0')
+        return set_error(error, error_capacity, "function creation needs a module and kernel name");
+    if (module->destroy_requested)
+        return set_error(error, error_capacity, "CUDA module is closing");
+    if (module->context->poisoned || module->context->destroy_requested)
+        return context_unavailable_error(module->context, error, error_capacity);
+
+    CudaVkFunction *function = calloc(1, sizeof(*function));
+    if (!function)
+        return set_error(error, error_capacity, "out of memory creating CUDA function handle");
+    function->module = module;
+    VkCuFunctionCreateInfoNVX info = {
+        .sType = VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX,
+        .module = module->handle,
+        .pName = name,
+    };
+    VkResult result = module->context->vk.CreateCuFunctionNVX(
+        module->context->device, &info, NULL, &function->handle);
+    if (result != VK_SUCCESS) {
+        free(function);
+        return vk_error(error, error_capacity, "vkCreateCuFunctionNVX", result);
+    }
+    module->live_functions++;
+    *out = function;
+    return 0;
+}
+
+void
+cuda_vk_function_destroy(CudaVkFunction *function)
+{
+    if (!function)
+        return;
+    CudaVkModule *module = function->module;
+    CudaVkContext *context = module->context;
+    if (!context->poisoned && function->handle != VK_NULL_HANDLE)
+        context->vk.DestroyCuFunctionNVX(context->device, function->handle, NULL);
+    free(function);
+    if (module->live_functions > 0)
+        module->live_functions--;
+    if (module->destroy_requested && module->live_functions == 0)
+        module_finalize(module);
+}
+
+int
+cuda_vk_launch(CudaVkFunction *function,
+               uint32_t grid_x,
+               uint32_t grid_y,
+               uint32_t grid_z,
+               uint32_t block_x,
+               uint32_t block_y,
+               uint32_t block_z,
+               uint32_t shared_memory_bytes,
+               size_t parameter_count,
+               const void *const *params,
+               char *error,
+               size_t error_capacity)
+{
+    if (!function || grid_x == 0 || grid_y == 0 || grid_z == 0 ||
+        block_x == 0 || block_y == 0 || block_z == 0)
+        return set_error(error, error_capacity, "launch dimensions, function, and parameters are required");
+    if (parameter_count > CUDA_VK_MAX_KERNEL_PARAMETERS)
+        return set_error(error, error_capacity,
+                         "kernel parameter count %zu exceeds the supported limit %u",
+                         parameter_count, CUDA_VK_MAX_KERNEL_PARAMETERS);
+    if (parameter_count != 0 && !params)
+        return set_error(error, error_capacity, "kernel parameter array is null");
+    for (size_t i = 0; i < parameter_count; i++) {
+        if (!params[i])
+            return set_error(error, error_capacity, "kernel parameter %zu is null", i);
+    }
+    CudaVkContext *context = function->module->context;
+    if (context->poisoned || context->destroy_requested)
+        return context_unavailable_error(context, error, error_capacity);
+    if (validate_launch_limits(context,
+                               grid_x, grid_y, grid_z,
+                               block_x, block_y, block_z,
+                               shared_memory_bytes,
+                               error, error_capacity) != 0)
+        return -1;
+
+    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo allocate_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = context->command_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VkResult result = context->vk.AllocateCommandBuffers(context->device, &allocate_info, &command_buffer);
+    if (result != VK_SUCCESS)
+        return vk_error(error, error_capacity, "vkAllocateCommandBuffers", result);
+
+    VkCommandBufferBeginInfo begin_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    result = context->vk.BeginCommandBuffer(command_buffer, &begin_info);
+    if (result != VK_SUCCESS) {
+        context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
+        return vk_error(error, error_capacity, "vkBeginCommandBuffer", result);
+    }
+
+    VkMemoryBarrier host_to_device = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+    };
+    context->vk.CmdPipelineBarrier(command_buffer,
+                                   VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   0, 1, &host_to_device, 0, NULL, 0, NULL);
+
+    VkCuLaunchInfoNVX launch_info = {
+        .sType = VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX,
+        .function = function->handle,
+        .gridDimX = grid_x,
+        .gridDimY = grid_y,
+        .gridDimZ = grid_z,
+        .blockDimX = block_x,
+        .blockDimY = block_y,
+        .blockDimZ = block_z,
+        .sharedMemBytes = shared_memory_bytes,
+        .paramCount = parameter_count,
+        .pParams = params,
+    };
+    context->vk.CmdCuLaunchKernelNVX(command_buffer, &launch_info);
+
+    VkMemoryBarrier device_to_host = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+    };
+    context->vk.CmdPipelineBarrier(command_buffer,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_HOST_BIT,
+                                   0, 1, &device_to_host, 0, NULL, 0, NULL);
+    result = context->vk.EndCommandBuffer(command_buffer);
+    if (result != VK_SUCCESS) {
+        context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
+        return vk_error(error, error_capacity, "vkEndCommandBuffer", result);
+    }
+
+    VkFence fence = VK_NULL_HANDLE;
+    VkFenceCreateInfo fence_info = {
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+    };
+    result = context->vk.CreateFence(context->device, &fence_info, NULL, &fence);
+    if (result != VK_SUCCESS) {
+        context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
+        return vk_error(error, error_capacity, "vkCreateFence", result);
+    }
+
+    VkSubmitInfo submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &command_buffer,
+    };
+    result = context->vk.QueueSubmit(context->queue, 1, &submit, fence);
+    if (result != VK_SUCCESS) {
+        if (result == VK_ERROR_DEVICE_LOST) {
+            context->poisoned = 1;
+        } else {
+            context->vk.DestroyFence(context->device, fence, NULL);
+            context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
+        }
+        return vk_error(error, error_capacity, "vkQueueSubmit", result);
+    }
+
+    result = context->vk.WaitForFences(context->device, 1, &fence, VK_TRUE, CUDA_VK_WAIT_NS);
+    if (result != VK_SUCCESS) {
+        context->poisoned = 1;
+        /* Keep potentially in-flight Vulkan objects intact. The process should
+         * terminate to let the OS tear down a wedged GPU context safely. */
+        return vk_error(error, error_capacity, "GPU kernel completion wait", result);
+    }
+
+    context->vk.DestroyFence(context->device, fence, NULL);
+    context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
+    return 0;
+}

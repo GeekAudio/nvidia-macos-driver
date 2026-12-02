@@ -1,0 +1,956 @@
+#include "cuda_subset.h"
+
+#include "backend.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CUDA_CUBIN_MAX_SIZE (256u * 1024u * 1024u)
+#define CUDA_KERNEL_MAX_PARAMETERS 256u
+
+struct CUctx_st {
+    CudaVkContext *vk;
+    bool live;
+};
+
+struct CUmod_st {
+    CUcontext context;
+    CudaVkModule *vk;
+    uint8_t *image;
+    size_t image_size;
+    bool live;
+    struct CUmod_st *next;
+};
+
+struct CUfunc_st {
+    CUmodule module;
+    CudaVkFunction *vk;
+    uint32_t parameter_count;
+    bool live;
+    struct CUfunc_st *next;
+};
+
+struct CudaAllocation {
+    CUcontext context;
+    CUdeviceptr address;
+    size_t size;
+    CudaVkBuffer *vk;
+    bool live;
+    struct CudaAllocation *next;
+};
+
+static bool g_initialized;
+static pthread_once_t g_owner_once = PTHREAD_ONCE_INIT;
+static pthread_t g_owner_thread;
+static atomic_bool g_owner_established = ATOMIC_VAR_INIT(false);
+static CudaVkContext *g_vk_context;
+static CUcontext g_context;
+static CUcontext g_current_context;
+static CUmodule g_modules;
+static CUfunction g_functions;
+static struct CudaAllocation *g_allocations;
+
+static void establish_owner_thread(void)
+{
+    g_owner_thread = pthread_self();
+    atomic_store_explicit(&g_owner_established, true, memory_order_release);
+}
+
+static CUresult require_owner_thread(void)
+{
+    if (!atomic_load_explicit(&g_owner_established, memory_order_acquire))
+        return CUDA_ERROR_NOT_INITIALIZED;
+    return pthread_equal(g_owner_thread, pthread_self())
+               ? CUDA_SUCCESS : CUDA_ERROR_NOT_SUPPORTED;
+}
+
+struct ElfSectionView {
+    const uint8_t *bytes;
+    size_t size;
+};
+
+static uint16_t read_u16_le(const uint8_t *bytes)
+{
+    return (uint16_t)bytes[0] | (uint16_t)((uint16_t)bytes[1] << 8);
+}
+
+static uint64_t read_u64_le(const uint8_t *bytes)
+{
+    uint64_t value = 0;
+    for (unsigned int index = 0; index < 8; ++index)
+        value |= (uint64_t)bytes[index] << (index * 8);
+    return value;
+}
+
+static uint32_t read_u32_le(const uint8_t *bytes)
+{
+    return (uint32_t)bytes[0] |
+           ((uint32_t)bytes[1] << 8) |
+           ((uint32_t)bytes[2] << 16) |
+           ((uint32_t)bytes[3] << 24);
+}
+
+static bool valid_cubin_elf(const uint8_t *image, size_t image_size)
+{
+    if (!image || image_size < 0x40 ||
+        memcmp(image, "\x7f" "ELF", 4) != 0 ||
+        image[4] != 2 || image[5] != 1 || image[6] != 1 ||
+        read_u16_le(image + 0x10) != 2 || read_u16_le(image + 0x12) != 190)
+        return false;
+
+    const uint64_t section_table_offset = read_u64_le(image + 0x28);
+    const uint16_t section_entry_size = read_u16_le(image + 0x3a);
+    const uint16_t section_count = read_u16_le(image + 0x3c);
+    const uint16_t string_table_index = read_u16_le(image + 0x3e);
+    if (section_entry_size < 0x40 || section_count == 0 ||
+        string_table_index >= section_count || section_table_offset > image_size ||
+        (uint64_t)section_entry_size * section_count > image_size - section_table_offset)
+        return false;
+
+    const uint8_t *string_table_header = image + section_table_offset +
+                                         (uint64_t)section_entry_size * string_table_index;
+    const uint32_t string_table_type = read_u32_le(string_table_header + 0x04);
+    const uint64_t string_table_offset = read_u64_le(string_table_header + 0x18);
+    const uint64_t string_table_size = read_u64_le(string_table_header + 0x20);
+    if (string_table_type != 3 || string_table_size == 0 ||
+        string_table_offset > image_size || string_table_size > image_size - string_table_offset)
+        return false;
+
+    const char *strings = (const char *)image + string_table_offset;
+    for (uint16_t index = 0; index < section_count; ++index) {
+        const uint8_t *header = image + section_table_offset +
+                                (uint64_t)section_entry_size * index;
+        const uint32_t name_offset = read_u32_le(header);
+        const uint32_t type = read_u32_le(header + 0x04);
+        const uint64_t offset = read_u64_le(header + 0x18);
+        const uint64_t size = read_u64_le(header + 0x20);
+        if (name_offset >= string_table_size ||
+            !memchr(strings + name_offset, '\0', (size_t)(string_table_size - name_offset)))
+            return false;
+        if (type != 8 &&
+            (offset > image_size || size > image_size - offset))
+            return false;
+    }
+    return true;
+}
+
+static CUresult current_context(CUcontext *context)
+{
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!g_current_context || !g_current_context->live)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    if (context)
+        *context = g_current_context;
+    return CUDA_SUCCESS;
+}
+
+static CUresult ensure_vulkan_context(void)
+{
+    char error[512] = {0};
+
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (g_vk_context)
+        return CUDA_SUCCESS;
+
+    if (cuda_vk_context_create(&g_vk_context, NULL, error, sizeof(error)) != 0) {
+        fprintf(stderr, "cuda_subset: NVK context creation failed: %s\n",
+                error[0] ? error : "unknown Vulkan backend error");
+        g_vk_context = NULL;
+        return CUDA_ERROR_NO_DEVICE;
+    }
+    return CUDA_SUCCESS;
+}
+
+static bool valid_device(CUdevice device)
+{
+    return device == 0;
+}
+
+static bool add_size_is_in_bounds(uint64_t offset, uint64_t length, uint64_t capacity)
+{
+    return offset <= capacity && length <= capacity - offset;
+}
+
+static int find_elf_section(const uint8_t *image,
+                            size_t image_size,
+                            const char *wanted_name,
+                            struct ElfSectionView *section)
+{
+    uint64_t section_table_offset;
+    uint16_t section_entry_size;
+    uint16_t section_count;
+    uint16_t string_table_index;
+    uint64_t string_table_offset;
+    uint64_t string_table_size;
+
+    if (!valid_cubin_elf(image, image_size))
+        return 0;
+
+    section_table_offset = read_u64_le(image + 0x28);
+    section_entry_size = read_u16_le(image + 0x3a);
+    section_count = read_u16_le(image + 0x3c);
+    string_table_index = read_u16_le(image + 0x3e);
+
+    if (section_entry_size < 0x40 || section_count == 0 ||
+        string_table_index >= section_count ||
+        section_table_offset > image_size ||
+        (uint64_t)section_entry_size * section_count > image_size - section_table_offset)
+        return 0;
+
+    const uint8_t *string_table_header = image + section_table_offset +
+                                         (uint64_t)section_entry_size * string_table_index;
+    string_table_offset = read_u64_le(string_table_header + 0x18);
+    string_table_size = read_u64_le(string_table_header + 0x20);
+    if (string_table_offset > image_size || string_table_size > image_size - string_table_offset)
+        return 0;
+
+    const char *strings = (const char *)image + string_table_offset;
+    for (uint16_t index = 0; index < section_count; ++index) {
+        const uint8_t *header = image + section_table_offset +
+                                (uint64_t)section_entry_size * index;
+        const uint32_t name_offset = read_u32_le(header);
+        const uint64_t offset = read_u64_le(header + 0x18);
+        const uint64_t size = read_u64_le(header + 0x20);
+        if (name_offset >= string_table_size || offset > image_size || size > image_size - offset)
+            continue;
+
+        const char *name = strings + name_offset;
+        const size_t name_room = (size_t)(string_table_size - name_offset);
+        const char *end = memchr(name, '\0', name_room);
+        if (!end)
+            continue;
+        const size_t name_size = (size_t)(end - name);
+        if (strlen(wanted_name) != name_size || memcmp(name, wanted_name, name_size) != 0)
+            continue;
+
+        section->bytes = image + offset;
+        section->size = (size_t)size;
+        return 1;
+    }
+    return 0;
+}
+
+/* CUDA's kernelParams form is a pointer array, but Vulkan's NVX launch also
+ * needs the array length. NVIDIA stores that count as EIATTR_KPARAM_INFO
+ * records in each cubin function's .nv.info.<name> section. */
+static CUresult read_kernel_parameter_count(const uint8_t *image,
+                                            size_t image_size,
+                                            const char *name,
+                                            uint32_t *parameter_count)
+{
+    char section_name[512];
+    struct ElfSectionView section = {0};
+    bool seen_ordinals[CUDA_KERNEL_MAX_PARAMETERS] = {false};
+    uint32_t count = 0;
+
+    if (strlen(name) > sizeof(section_name) - sizeof(".nv.info."))
+        return CUDA_ERROR_INVALID_VALUE;
+    snprintf(section_name, sizeof(section_name), ".text.%s", name);
+    if (!find_elf_section(image, image_size, section_name, &section))
+        return CUDA_ERROR_NOT_FOUND;
+
+    snprintf(section_name, sizeof(section_name), ".nv.info.%s", name);
+    if (!find_elf_section(image, image_size, section_name, &section))
+        return CUDA_ERROR_INVALID_IMAGE;
+
+    size_t offset = 0;
+    while (offset + 4 <= section.size) {
+        const uint8_t format = section.bytes[offset];
+        const uint8_t attribute = section.bytes[offset + 1];
+        const uint16_t payload_size = read_u16_le(section.bytes + offset + 2);
+        offset += 4;
+
+        if (format == 0x04) {
+            if (payload_size > section.size - offset)
+                return CUDA_ERROR_INVALID_IMAGE;
+            if (attribute == 0x17) {
+                if (payload_size != 12 || count == CUDA_KERNEL_MAX_PARAMETERS)
+                    return CUDA_ERROR_INVALID_IMAGE;
+                const uint16_t ordinal = read_u16_le(section.bytes + offset + 4);
+                if (ordinal >= CUDA_KERNEL_MAX_PARAMETERS || seen_ordinals[ordinal])
+                    return CUDA_ERROR_INVALID_IMAGE;
+                seen_ordinals[ordinal] = true;
+                ++count;
+            }
+            offset += payload_size;
+        } else if (format == 0x01 || format == 0x02 || format == 0x03) {
+            /* NVAL, BVAL, and HVAL carry their value in the header. */
+            continue;
+        } else {
+            return CUDA_ERROR_INVALID_IMAGE;
+        }
+    }
+
+    if (offset != section.size)
+        return CUDA_ERROR_INVALID_IMAGE;
+    for (uint32_t ordinal = 0; ordinal < count; ++ordinal)
+        if (!seen_ordinals[ordinal])
+            return CUDA_ERROR_INVALID_IMAGE;
+    *parameter_count = count;
+    return CUDA_SUCCESS;
+}
+
+static CUresult read_cubin_file(const char *path, uint8_t **image, size_t *image_size)
+{
+    struct stat file_status;
+    int file_descriptor = -1;
+    uint8_t *bytes = NULL;
+    size_t bytes_read = 0;
+    CUresult result = CUDA_ERROR_INVALID_IMAGE;
+
+    if (!path || !*path || !image || !image_size)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    file_descriptor = open(path, O_RDONLY | O_CLOEXEC);
+    if (file_descriptor < 0)
+        return errno == ENOENT ? CUDA_ERROR_FILE_NOT_FOUND : CUDA_ERROR_INVALID_VALUE;
+    if (fstat(file_descriptor, &file_status) != 0 || !S_ISREG(file_status.st_mode) ||
+        file_status.st_size < 0 ||
+        (uint64_t)file_status.st_size > CUDA_CUBIN_MAX_SIZE ||
+        file_status.st_size < 0x40)
+        goto done;
+
+    bytes = malloc((size_t)file_status.st_size);
+    if (!bytes) {
+        result = CUDA_ERROR_OUT_OF_MEMORY;
+        goto done;
+    }
+
+    while (bytes_read < (size_t)file_status.st_size) {
+        ssize_t amount = read(file_descriptor, bytes + bytes_read,
+                              (size_t)file_status.st_size - bytes_read);
+        if (amount < 0 && errno == EINTR)
+            continue;
+        if (amount <= 0)
+            goto done;
+        bytes_read += (size_t)amount;
+    }
+
+    if (!valid_cubin_elf(bytes, bytes_read))
+        goto done;
+
+    *image = bytes;
+    *image_size = bytes_read;
+    bytes = NULL;
+    result = CUDA_SUCCESS;
+
+done:
+    free(bytes);
+    close(file_descriptor);
+    return result;
+}
+
+static CUmodule find_live_module(CUmodule module)
+{
+    for (CUmodule candidate = g_modules; candidate; candidate = candidate->next)
+        if (candidate == module && candidate->live)
+            return candidate;
+    return NULL;
+}
+
+static CUfunction find_live_function(CUfunction function)
+{
+    for (CUfunction candidate = g_functions; candidate; candidate = candidate->next)
+        if (candidate == function && candidate->live)
+            return candidate;
+    return NULL;
+}
+
+static CUresult find_buffer_range(CUcontext context,
+                                  CUdeviceptr device_pointer,
+                                  size_t bytes,
+                                  struct CudaAllocation **allocation,
+                                  size_t *offset)
+{
+    for (struct CudaAllocation *candidate = g_allocations; candidate; candidate = candidate->next) {
+        if (!candidate->live || candidate->context != context || device_pointer < candidate->address)
+            continue;
+        const uint64_t range_offset = device_pointer - candidate->address;
+        if (!add_size_is_in_bounds(range_offset, bytes, candidate->size))
+            continue;
+        if (allocation)
+            *allocation = candidate;
+        if (offset)
+            *offset = (size_t)range_offset;
+        return CUDA_SUCCESS;
+    }
+    return CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult cuInit(unsigned int flags)
+{
+    if (flags != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    if (pthread_once(&g_owner_once, establish_owner_thread) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (g_initialized)
+        return ensure_vulkan_context();
+
+    g_initialized = true;
+    CUresult result = ensure_vulkan_context();
+    if (result != CUDA_SUCCESS)
+        g_initialized = false;
+    return result;
+}
+
+CUresult cuDeviceGetCount(int *count)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!count)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    CUresult result = ensure_vulkan_context();
+    if (result != CUDA_SUCCESS)
+        return result;
+    *count = 1;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDeviceGet(CUdevice *device, int ordinal)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!device)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (ordinal != 0)
+        return CUDA_ERROR_INVALID_DEVICE;
+    CUresult result = ensure_vulkan_context();
+    if (result != CUDA_SUCCESS)
+        return result;
+    *device = 0;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDeviceGetName(char *name, int length, CUdevice device)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!name || length <= 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!valid_device(device))
+        return CUDA_ERROR_INVALID_DEVICE;
+    CUresult result = ensure_vulkan_context();
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    const char *device_name = cuda_vk_context_device_name(g_vk_context);
+    if (!device_name)
+        device_name = "NVIDIA GPU via NVK";
+    snprintf(name, (size_t)length, "%s", device_name);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
+{
+    CUcontext created;
+    CUresult result;
+
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+
+    if (!context || flags != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!valid_device(device))
+        return CUDA_ERROR_INVALID_DEVICE;
+    if (g_context && g_context->live)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    result = ensure_vulkan_context();
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    created = calloc(1, sizeof(*created));
+    if (!created)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    created->vk = g_vk_context;
+    created->live = true;
+    g_context = created;
+    g_current_context = created;
+    *context = created;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuCtxGetCurrent(CUcontext *context)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!context)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    *context = g_current_context && g_current_context->live ? g_current_context : NULL;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuCtxSetCurrent(CUcontext context)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!context) {
+        g_current_context = NULL;
+        return CUDA_SUCCESS;
+    }
+    if (context != g_context || !context->live)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    g_current_context = context;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuCtxSynchronize(void)
+{
+    CUcontext context;
+    char error[512] = {0};
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (current_context(&context) != CUDA_SUCCESS)
+        return g_initialized ? CUDA_ERROR_INVALID_CONTEXT : CUDA_ERROR_NOT_INITIALIZED;
+    if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemAlloc_v2(CUdeviceptr *device_pointer, size_t bytes)
+{
+    CUcontext context;
+    CudaVkBuffer *buffer = NULL;
+    struct CudaAllocation *allocation;
+    char error[512] = {0};
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    CUresult result = current_context(&context);
+
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!device_pointer || bytes == 0)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    if (cuda_vk_buffer_create(context->vk, bytes, &buffer, error, sizeof(error)) != 0) {
+        fprintf(stderr, "cuda_subset: device allocation failed: %s\n",
+                error[0] ? error : "unknown Vulkan backend error");
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+
+    const uint64_t address = cuda_vk_buffer_address(buffer);
+    if (!address || !cuda_vk_buffer_size(buffer)) {
+        cuda_vk_buffer_destroy(buffer);
+        return CUDA_ERROR_UNKNOWN;
+    }
+    allocation = calloc(1, sizeof(*allocation));
+    if (!allocation) {
+        cuda_vk_buffer_destroy(buffer);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    allocation->context = context;
+    allocation->address = address;
+    allocation->size = cuda_vk_buffer_size(buffer);
+    allocation->vk = buffer;
+    allocation->live = true;
+    allocation->next = g_allocations;
+    g_allocations = allocation;
+    *device_pointer = address;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemFree_v2(CUdeviceptr device_pointer)
+{
+    CUcontext context;
+    struct CudaAllocation **link;
+    char error[512] = {0};
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    CUresult result = current_context(&context);
+
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!device_pointer)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    for (link = &g_allocations; *link; link = &(*link)->next) {
+        struct CudaAllocation *allocation = *link;
+        if (!allocation->live || allocation->context != context || allocation->address != device_pointer)
+            continue;
+        if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0)
+            return CUDA_ERROR_UNKNOWN;
+        *link = allocation->next;
+        cuda_vk_buffer_destroy(allocation->vk);
+        free(allocation);
+        return CUDA_SUCCESS;
+    }
+    return CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult cuMemcpyHtoD_v2(CUdeviceptr destination, const void *source, size_t bytes)
+{
+    CUcontext context;
+    struct CudaAllocation *allocation;
+    size_t offset;
+    char error[512] = {0};
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    CUresult result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!source || !destination)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = find_buffer_range(context, destination, bytes, &allocation, &offset);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (cuda_vk_buffer_upload(allocation->vk, offset, source, bytes, error, sizeof(error)) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemcpyDtoH_v2(void *destination, CUdeviceptr source, size_t bytes)
+{
+    CUcontext context;
+    struct CudaAllocation *allocation;
+    size_t offset;
+    char error[512] = {0};
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    CUresult result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!destination || !source)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = find_buffer_range(context, source, bytes, &allocation, &offset);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (cuda_vk_buffer_download(allocation->vk, offset, destination, bytes, error, sizeof(error)) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuModuleLoad(CUmodule *module, const char *path)
+{
+    CUcontext context;
+    CUmodule created;
+    uint8_t *image = NULL;
+    size_t image_size = 0;
+    char error[512] = {0};
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    CUresult result = current_context(&context);
+
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!module || !path)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    result = read_cubin_file(path, &image, &image_size);
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    created = calloc(1, sizeof(*created));
+    if (!created) {
+        free(image);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    if (cuda_vk_module_create(context->vk, image, image_size, &created->vk,
+                               error, sizeof(error)) != 0) {
+        fprintf(stderr, "cuda_subset: cubin load failed: %s\n",
+                error[0] ? error : "unknown NVK backend error");
+        free(image);
+        free(created);
+        return CUDA_ERROR_INVALID_IMAGE;
+    }
+    created->context = context;
+    created->image = image;
+    created->image_size = image_size;
+    created->live = true;
+    created->next = g_modules;
+    g_modules = created;
+    *module = created;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *name)
+{
+    CUcontext context;
+    CUfunction created;
+    CUmodule live_module;
+    char error[512] = {0};
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    CUresult result = current_context(&context);
+
+    if (result != CUDA_SUCCESS)
+        return result;
+    live_module = find_live_module(module);
+    if (!function || !name || !*name)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!live_module || live_module->context != context)
+        return CUDA_ERROR_INVALID_HANDLE;
+
+    created = calloc(1, sizeof(*created));
+    if (!created)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    result = read_kernel_parameter_count(live_module->image, live_module->image_size,
+                                         name, &created->parameter_count);
+    if (result != CUDA_SUCCESS) {
+        free(created);
+        return result;
+    }
+    if (cuda_vk_function_create(live_module->vk, name, &created->vk,
+                                 error, sizeof(error)) != 0) {
+        fprintf(stderr, "cuda_subset: kernel function '%s' not found: %s\n", name,
+                error[0] ? error : "unknown NVK backend error");
+        free(created);
+        return CUDA_ERROR_NOT_FOUND;
+    }
+    created->module = live_module;
+    created->live = true;
+    created->next = g_functions;
+    g_functions = created;
+    *function = created;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuLaunchKernel(CUfunction function,
+                        unsigned int grid_x, unsigned int grid_y, unsigned int grid_z,
+                        unsigned int block_x, unsigned int block_y, unsigned int block_z,
+                        unsigned int shared_memory_bytes, CUstream stream,
+                        void **kernel_parameters, void **extra)
+{
+    CUcontext context;
+    CUfunction live_function;
+    char error[512] = {0};
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    CUresult result = current_context(&context);
+
+    if (result != CUDA_SUCCESS)
+        return result;
+    live_function = find_live_function(function);
+    if (!live_function || !live_function->module->live)
+        return CUDA_ERROR_INVALID_HANDLE;
+    if (live_function->module->context != context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    if (!grid_x || !grid_y || !grid_z || !block_x || !block_y || !block_z)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (stream || extra)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (live_function->parameter_count && !kernel_parameters)
+        return CUDA_ERROR_INVALID_VALUE;
+    for (uint32_t index = 0; index < live_function->parameter_count; ++index)
+        if (!kernel_parameters[index])
+            return CUDA_ERROR_INVALID_VALUE;
+
+    if (cuda_vk_launch(live_function->vk,
+                        grid_x, grid_y, grid_z,
+                        block_x, block_y, block_z,
+                        shared_memory_bytes,
+                        live_function->parameter_count,
+                        (const void *const *)kernel_parameters,
+                        error, sizeof(error)) != 0) {
+        fprintf(stderr, "cuda_subset: kernel launch failed: %s\n",
+                error[0] ? error : "unknown NVK backend error");
+        return CUDA_ERROR_UNKNOWN;
+    }
+    if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0) {
+        fprintf(stderr, "cuda_subset: kernel synchronization failed: %s\n",
+                error[0] ? error : "unknown NVK backend error");
+        return CUDA_ERROR_UNKNOWN;
+    }
+    return CUDA_SUCCESS;
+}
+
+static void unload_module(CUmodule module)
+{
+    CUfunction *function_link = &g_functions;
+    while (*function_link) {
+        CUfunction function = *function_link;
+        if (function->module != module) {
+            function_link = &function->next;
+            continue;
+        }
+        *function_link = function->next;
+        cuda_vk_function_destroy(function->vk);
+        free(function);
+    }
+    cuda_vk_module_destroy(module->vk);
+    free(module->image);
+    free(module);
+}
+
+CUresult cuModuleUnload(CUmodule module)
+{
+    CUcontext context;
+    CUmodule *link;
+    char error[512] = {0};
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    CUresult result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    for (link = &g_modules; *link; link = &(*link)->next) {
+        if (*link != module || !(*link)->live)
+            continue;
+        if ((*link)->context != context)
+            return CUDA_ERROR_INVALID_CONTEXT;
+        if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0) {
+            fprintf(stderr, "cuda_subset: module unload could not synchronize the GPU: %s\n",
+                    error[0] ? error : "unknown Vulkan backend error");
+            return CUDA_ERROR_UNKNOWN;
+        }
+        CUmodule unloaded = *link;
+        *link = unloaded->next;
+        unload_module(unloaded);
+        return CUDA_SUCCESS;
+    }
+    return CUDA_ERROR_INVALID_HANDLE;
+}
+
+CUresult cuCtxDestroy_v2(CUcontext context)
+{
+    char error[512] = {0};
+
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!context || context != g_context || !context->live)
+        return CUDA_ERROR_INVALID_CONTEXT;
+
+    if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0) {
+        fprintf(stderr, "cuda_subset: context destroy could not synchronize the GPU: %s\n",
+                error[0] ? error : "unknown Vulkan backend error");
+        return CUDA_ERROR_UNKNOWN;
+    }
+
+    CUmodule *module_link = &g_modules;
+    while (*module_link) {
+        CUmodule module = *module_link;
+        if (module->context != context) {
+            module_link = &module->next;
+            continue;
+        }
+        *module_link = module->next;
+        unload_module(module);
+    }
+
+    struct CudaAllocation **allocation_link = &g_allocations;
+    while (*allocation_link) {
+        struct CudaAllocation *allocation = *allocation_link;
+        if (allocation->context != context) {
+            allocation_link = &allocation->next;
+            continue;
+        }
+        *allocation_link = allocation->next;
+        cuda_vk_buffer_destroy(allocation->vk);
+        free(allocation);
+    }
+
+    cuda_vk_context_destroy(context->vk);
+    context->vk = NULL;
+    context->live = false;
+    g_vk_context = NULL;
+    g_context = NULL;
+    if (g_current_context == context)
+        g_current_context = NULL;
+    free(context);
+    return CUDA_SUCCESS;
+}
+
+static const char *error_name(CUresult error)
+{
+    switch (error) {
+    case CUDA_SUCCESS: return "CUDA_SUCCESS";
+    case CUDA_ERROR_INVALID_VALUE: return "CUDA_ERROR_INVALID_VALUE";
+    case CUDA_ERROR_OUT_OF_MEMORY: return "CUDA_ERROR_OUT_OF_MEMORY";
+    case CUDA_ERROR_NOT_INITIALIZED: return "CUDA_ERROR_NOT_INITIALIZED";
+    case CUDA_ERROR_DEINITIALIZED: return "CUDA_ERROR_DEINITIALIZED";
+    case CUDA_ERROR_NO_DEVICE: return "CUDA_ERROR_NO_DEVICE";
+    case CUDA_ERROR_INVALID_DEVICE: return "CUDA_ERROR_INVALID_DEVICE";
+    case CUDA_ERROR_INVALID_IMAGE: return "CUDA_ERROR_INVALID_IMAGE";
+    case CUDA_ERROR_FILE_NOT_FOUND: return "CUDA_ERROR_FILE_NOT_FOUND";
+    case CUDA_ERROR_INVALID_CONTEXT: return "CUDA_ERROR_INVALID_CONTEXT";
+    case CUDA_ERROR_INVALID_HANDLE: return "CUDA_ERROR_INVALID_HANDLE";
+    case CUDA_ERROR_NOT_FOUND: return "CUDA_ERROR_NOT_FOUND";
+    case CUDA_ERROR_NOT_SUPPORTED: return "CUDA_ERROR_NOT_SUPPORTED";
+    case CUDA_ERROR_UNKNOWN: return "CUDA_ERROR_UNKNOWN";
+    default: return NULL;
+    }
+}
+
+static const char *error_description(CUresult error)
+{
+    switch (error) {
+    case CUDA_SUCCESS: return "no error";
+    case CUDA_ERROR_INVALID_VALUE: return "an argument is invalid or a device address is out of bounds";
+    case CUDA_ERROR_OUT_OF_MEMORY: return "memory allocation failed";
+    case CUDA_ERROR_NOT_INITIALIZED: return "cuInit has not initialized the NVK backend";
+    case CUDA_ERROR_DEINITIALIZED: return "the CUDA context has been destroyed";
+    case CUDA_ERROR_NO_DEVICE: return "no usable NVIDIA device was found through the NVK Vulkan backend";
+    case CUDA_ERROR_INVALID_DEVICE: return "the requested CUDA device index is invalid";
+    case CUDA_ERROR_INVALID_IMAGE: return "the module is not a compatible ELF cubin or its kernel metadata is invalid";
+    case CUDA_ERROR_FILE_NOT_FOUND: return "the cubin file does not exist";
+    case CUDA_ERROR_INVALID_CONTEXT: return "there is no current CUDA context or the context is invalid";
+    case CUDA_ERROR_INVALID_HANDLE: return "the module or function handle is invalid";
+    case CUDA_ERROR_NOT_FOUND: return "the requested kernel function was not found";
+    case CUDA_ERROR_NOT_SUPPORTED: return "this prototype supports one context, the default stream, and the kernelParams launch form";
+    case CUDA_ERROR_UNKNOWN: return "the NVK Vulkan backend reported an error";
+    default: return "unknown CUDA subset error";
+    }
+}
+
+CUresult cuGetErrorName(CUresult error, const char **name)
+{
+    if (!name)
+        return CUDA_ERROR_INVALID_VALUE;
+    *name = error_name(error);
+    return *name ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult cuGetErrorString(CUresult error, const char **description)
+{
+    if (!description)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!error_name(error))
+        return CUDA_ERROR_INVALID_VALUE;
+    *description = error_description(error);
+    return CUDA_SUCCESS;
+}

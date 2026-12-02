@@ -11,6 +11,10 @@ enum { NVK_CUDART_ENTRYPOINT_VERSION = 12090 };
 
 typedef enum DriverEntryPointId {
     DRIVER_ENTRY_CU_DEVICE_GET,
+    DRIVER_ENTRY_CU_DEVICE_GET_PCI_BUS_ID,
+    DRIVER_ENTRY_CU_DEVICE_GET_BY_PCI_BUS_ID,
+    DRIVER_ENTRY_CU_FUNC_SET_ATTRIBUTE,
+    DRIVER_ENTRY_CU_MEM_ALLOC_PITCH,
     DRIVER_ENTRY_CU_DEVICE_GET_UUID,
     DRIVER_ENTRY_CU_DEVICE_GET_UUID_V2,
     DRIVER_ENTRY_CU_DRIVER_GET_VERSION,
@@ -21,6 +25,9 @@ typedef enum DriverEntryPointId {
     DRIVER_ENTRY_CU_CTX_SET_CURRENT,
     DRIVER_ENTRY_CU_DEVICE_PRIMARY_CTX_RETAIN,
     DRIVER_ENTRY_CU_MEM_GET_INFO,
+    DRIVER_ENTRY_CU_MEM_HOST_REGISTER,
+    DRIVER_ENTRY_CU_MEM_HOST_UNREGISTER,
+    DRIVER_ENTRY_CU_MEM_HOST_GET_DEVICE_POINTER,
     DRIVER_ENTRY_CU_STREAM_GET_CTX,
     DRIVER_ENTRY_CU_STREAM_GET_CTX_V2,
     DRIVER_ENTRY_CU_LINK_CREATE,
@@ -37,6 +44,10 @@ typedef union DriverEntryPointAddress {
     void *object;
     CUresult (*device_get)(CUdevice *, int);
     CUresult (*device_get_uuid)(CUuuid *, CUdevice);
+    CUresult (*func_set_attribute)(CUfunction, CUfunction_attribute, int);
+    CUresult (*pci_get_id)(char *, int, CUdevice);
+    CUresult (*pci_get_device)(CUdevice *, const char *);
+    CUresult (*mem_alloc_pitch)(CUdeviceptr *, size_t *, size_t, size_t, unsigned int);
     CUresult (*driver_get_version)(int *);
     CUresult (*ctx_get_current)(CUcontext *);
     CUresult (*ctx_get_device)(CUdevice *);
@@ -45,6 +56,9 @@ typedef union DriverEntryPointAddress {
     CUresult (*ctx_set_current)(CUcontext);
     CUresult (*device_primary_ctx_retain)(CUcontext *, CUdevice);
     CUresult (*mem_get_info)(size_t *, size_t *);
+    CUresult (*mem_host_register)(void *, size_t, unsigned int);
+    CUresult (*mem_host_unregister)(void *);
+    CUresult (*mem_host_get_device_pointer)(CUdeviceptr *, void *, unsigned int);
     CUresult (*stream_get_ctx)(CUstream, CUcontext *);
     CUresult (*stream_get_ctx_v2)(CUstream, CUcontext *, CUgreenCtx *);
     CUresult (*link_create)(unsigned int, CUjit_option *, void **, CUlinkState *);
@@ -73,6 +87,19 @@ static bool lookup_driver_entrypoint(const char *symbol,
     if (strcmp(symbol, "cuDeviceGet") == 0) {
         *entrypoint = DRIVER_ENTRY_CU_DEVICE_GET;
         *introduced_version = 2000;
+    } else if (strcmp(symbol, "cuDeviceGetPCIBusId") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_DEVICE_GET_PCI_BUS_ID;
+        *introduced_version = 4010;
+    } else if (strcmp(symbol, "cuDeviceGetByPCIBusId") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_DEVICE_GET_BY_PCI_BUS_ID;
+        *introduced_version = 4010;
+    } else if (strcmp(symbol, "cuFuncSetAttribute") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_FUNC_SET_ATTRIBUTE;
+        *introduced_version = 9000;
+    } else if (strcmp(symbol, "cuMemAllocPitch") == 0) {
+        /* The earlier entry point uses 32-bit sizes and device pointers. */
+        *entrypoint = DRIVER_ENTRY_CU_MEM_ALLOC_PITCH;
+        *introduced_version = 3020;
     } else if (strcmp(symbol, "cuDeviceGetUuid") == 0) {
         /* cudaTypedefs.h declares the base entrypoint at 9.2 and a newer
          * same-signature UUID entrypoint at 11.4. */
@@ -108,6 +135,18 @@ static bool lookup_driver_entrypoint(const char *symbol,
                strcmp(symbol, "cuMemGetInfo_v2") == 0) {
         /* The public PFN_cuMemGetInfo_v3020 ABI uses size_t outputs. */
         *entrypoint = DRIVER_ENTRY_CU_MEM_GET_INFO;
+        *introduced_version = 3020;
+    } else if (strcmp(symbol, "cuMemHostRegister") == 0 ||
+               strcmp(symbol, "cuMemHostRegister_v2") == 0) {
+        /* CUDA 6.5 introduced the current v2 host-registration ABI. */
+        *entrypoint = DRIVER_ENTRY_CU_MEM_HOST_REGISTER;
+        *introduced_version = 6050;
+    } else if (strcmp(symbol, "cuMemHostUnregister") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_MEM_HOST_UNREGISTER;
+        *introduced_version = 4000;
+    } else if (strcmp(symbol, "cuMemHostGetDevicePointer") == 0 ||
+               strcmp(symbol, "cuMemHostGetDevicePointer_v2") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_MEM_HOST_GET_DEVICE_POINTER;
         *introduced_version = 3020;
     } else if (strcmp(symbol, "cuStreamGetCtx") == 0) {
         /* CUDA 12.5 introduced the three-argument cuStreamGetCtx_v2 ABI. */
@@ -151,6 +190,18 @@ static void *driver_entrypoint_address(DriverEntryPointId entrypoint,
     case DRIVER_ENTRY_CU_DEVICE_GET:
         address.device_get = cuDeviceGet;
         break;
+    case DRIVER_ENTRY_CU_DEVICE_GET_PCI_BUS_ID:
+        address.pci_get_id = cuDeviceGetPCIBusId;
+        break;
+    case DRIVER_ENTRY_CU_DEVICE_GET_BY_PCI_BUS_ID:
+        address.pci_get_device = cuDeviceGetByPCIBusId;
+        break;
+    case DRIVER_ENTRY_CU_FUNC_SET_ATTRIBUTE:
+        address.func_set_attribute = cuFuncSetAttribute;
+        break;
+    case DRIVER_ENTRY_CU_MEM_ALLOC_PITCH:
+        address.mem_alloc_pitch = cuMemAllocPitch_v2;
+        break;
     case DRIVER_ENTRY_CU_DEVICE_GET_UUID:
         address.device_get_uuid = cuda_version >= 11040
                                       ? cuDeviceGetUuid_v2
@@ -182,6 +233,15 @@ static void *driver_entrypoint_address(DriverEntryPointId entrypoint,
         break;
     case DRIVER_ENTRY_CU_MEM_GET_INFO:
         address.mem_get_info = cuMemGetInfo_v2;
+        break;
+    case DRIVER_ENTRY_CU_MEM_HOST_REGISTER:
+        address.mem_host_register = cuMemHostRegister_v2;
+        break;
+    case DRIVER_ENTRY_CU_MEM_HOST_UNREGISTER:
+        address.mem_host_unregister = cuMemHostUnregister;
+        break;
+    case DRIVER_ENTRY_CU_MEM_HOST_GET_DEVICE_POINTER:
+        address.mem_host_get_device_pointer = cuMemHostGetDevicePointer_v2;
         break;
     case DRIVER_ENTRY_CU_STREAM_GET_CTX:
         if (cuda_version >= 12050)

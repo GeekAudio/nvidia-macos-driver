@@ -15,6 +15,14 @@ typedef struct CudaVkBuffer CudaVkBuffer;
 typedef struct CudaVkModule CudaVkModule;
 typedef struct CudaVkFunction CudaVkFunction;
 
+/* Host-side wait strategy used while retiring Vulkan fences. Values match the
+ * CUDA context scheduling flags so Driver state can be passed through. */
+enum {
+    CUDA_VK_WAIT_SPIN = 1,
+    CUDA_VK_WAIT_YIELD = 2,
+    CUDA_VK_WAIT_BLOCKING = 4
+};
+
 /* Selects icd_library_path, CUDA_VK_ICD_LIBRARY, the SDK's optional renderer,
  * or the system-installed NVK ICD, in that order. */
 int cuda_vk_context_create(CudaVkContext **out,
@@ -31,6 +39,9 @@ uint32_t cuda_vk_context_device_id(const CudaVkContext *context);
 int cuda_vk_device_info(const CudaVkContext *context,
                        VkPhysicalDeviceProperties *properties,
                        VkPhysicalDeviceMemoryProperties *memory_properties);
+/* Returns the selected NVK physical device's VK_NV_shader_sm_builtins count. */
+int cuda_vk_context_sm_count(const CudaVkContext *context,
+                             uint32_t *sm_count);
 /* Reports current-process free and total bytes across device-local heaps.
  * Returns -1 when VK_EXT_memory_budget is unavailable or unusable. */
 int cuda_vk_context_memory_info(const CudaVkContext *context,
@@ -44,11 +55,17 @@ int cuda_vk_device_identity(
 /* Internal device-query bridge for the public CUDA Driver stubs. */
 int nvkCuDeviceGetVulkanInfo(VkPhysicalDeviceProperties *properties,
                              VkPhysicalDeviceMemoryProperties *memory_properties);
+int nvkCuDeviceGetShaderSMCount(uint32_t *sm_count);
 int nvkCuGetDeviceIdentity(
     VkPhysicalDeviceIDProperties *id_properties,
     VkPhysicalDevicePCIBusInfoPropertiesEXT *pci_bus_info,
     int *pci_bus_info_available);
 int cuda_vk_synchronize(CudaVkContext *context, char *error, size_t error_capacity);
+void cuda_vk_context_set_wait_mode(CudaVkContext *context, int wait_mode);
+int cuda_vk_synchronize_with_mode(CudaVkContext *context,
+                                 int wait_mode,
+                                 char *error,
+                                 size_t error_capacity);
 
 /* Kernel submissions share one Vulkan compute queue. serial is a monotonically
  * increasing, context-wide queue position. Waiting or querying a later serial
@@ -75,6 +92,11 @@ int cuda_vk_wait_serial(CudaVkContext *context,
                         uint64_t submission_serial,
                         char *error,
                         size_t error_capacity);
+int cuda_vk_wait_serial_with_mode(CudaVkContext *context,
+                                  uint64_t submission_serial,
+                                  int wait_mode,
+                                  char *error,
+                                  size_t error_capacity);
 
 /* Device-address buffers use host-visible memory so CPU copies are simple and
  * synchronous. Upload and download perform the Vulkan visibility operations. */

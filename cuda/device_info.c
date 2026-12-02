@@ -4,7 +4,9 @@
 #include "include/cuda_runtime_api.h"
 #include "runtime_internal.h"
 
+#include <stdbool.h>
 #include <limits.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -121,6 +123,20 @@ minimum_u32(uint32_t value, uint32_t ceiling)
     return result > (uint32_t)INT_MAX ? INT_MAX : (int)result;
 }
 
+/* The 2D copy and allocation APIs share this SDK limit. The CUDA
+ * attribute is a signed int and a row must fit in a single local heap. */
+static int
+supported_copy_pitch(const VkPhysicalDeviceMemoryProperties *memory)
+{
+    VkDeviceSize largest = 0;
+    for (uint32_t index = 0; index < memory->memoryHeapCount; ++index) {
+        const VkMemoryHeap *heap = &memory->memoryHeaps[index];
+        if ((heap->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && heap->size > largest)
+            largest = heap->size;
+    }
+    return largest > INT_MAX ? INT_MAX : (int)largest;
+}
+
 CUresult
 cuDeviceGetAttribute(int *value, CUdevice_attribute attribute, CUdevice device)
 {
@@ -128,17 +144,25 @@ cuDeviceGetAttribute(int *value, CUdevice_attribute attribute, CUdevice device)
         return CUDA_ERROR_INVALID_VALUE;
 
     VkPhysicalDeviceProperties properties;
-    CUresult result = query_vulkan_device(device, &properties, NULL);
+    VkPhysicalDeviceMemoryProperties memory;
+    CUresult result = query_vulkan_device(device, &properties,
+        attribute == CU_DEVICE_ATTRIBUTE_MAX_PITCH ? &memory : NULL);
     if (result != CUDA_SUCCESS)
         return result;
 
     const VkPhysicalDeviceLimits *limits = &properties.limits;
     switch (attribute) {
-    case CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT:
-        if (properties.vendorID != 0x10de || properties.deviceID != 0x2206)
-            return CUDA_ERROR_NOT_SUPPORTED;
-        *value = 68;
+    case CU_DEVICE_ATTRIBUTE_MAX_PITCH:
+        *value = supported_copy_pitch(&memory);
         return CUDA_SUCCESS;
+    case CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: {
+        uint32_t sm_count = 0;
+        if (nvkCuDeviceGetShaderSMCount(&sm_count) != 0 || sm_count == 0 ||
+            sm_count > (uint32_t)INT_MAX)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        *value = (int)sm_count;
+        return CUDA_SUCCESS;
+    }
     case CU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT:
         /* macOS/NVK does not expose a verified kernel watchdog setting. */
         return CUDA_ERROR_NOT_SUPPORTED;
@@ -148,6 +172,18 @@ cuDeviceGetAttribute(int *value, CUdevice_attribute attribute, CUdevice device)
         return device_pci_attribute_value(attribute, value);
     case CU_DEVICE_ATTRIBUTE_TCC_DRIVER:
         /* TCC is a Windows-only driver model and is not used on macOS. */
+        *value = 0;
+        return CUDA_SUCCESS;
+    case CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH:
+        /* Cooperative kernel launch is not implemented by this backend. */
+        *value = 0;
+        return CUDA_SUCCESS;
+    case CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY:
+        /* This backend does not implement unified/managed allocation. */
+        *value = 0;
+        return CUDA_SUCCESS;
+    case CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED:
+        /* CUDA VMM entry points (cuMemAddressReserve/cuMemMap) are absent. */
         *value = 0;
         return CUDA_SUCCESS;
     case CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO:
@@ -289,6 +325,7 @@ nvkCuDeviceGetRuntimeProperties(struct cudaDeviceProp *output, int device)
 
     struct cudaDeviceProp properties;
     memset(&properties, 0, sizeof(properties));
+    properties.memPitch = (size_t)supported_copy_pitch(&memory_properties);
     snprintf(properties.name, sizeof(properties.name), "%s",
              vk_properties.deviceName);
 
@@ -378,14 +415,218 @@ nvkCuDeviceGetRuntimeProperties(struct cudaDeviceProp *output, int device)
      * concurrency. Fields without an established value stay zero. */
     properties.warpSize = 32;
     properties.totalConstMem = 64u * 1024u;
+    uint32_t shader_sm_count = 0;
+    if (nvkCuDeviceGetShaderSMCount(&shader_sm_count) == 0 &&
+        shader_sm_count != 0 && shader_sm_count <= (uint32_t)INT_MAX)
+        properties.multiProcessorCount = (int)shader_sm_count;
+    /* Cooperative launches are not implemented, so retain the zero default
+     * shared with cudaDevAttrCooperativeLaunch. */
+    properties.cooperativeLaunch = 0;
     if (vk_properties.deviceID == 0x2206) {
-        properties.multiProcessorCount = 68;
         properties.regsPerBlock = 65536;
         properties.regsPerMultiprocessor = 65536;
         properties.maxThreadsPerMultiProcessor = 1536;
+        properties.sharedMemPerMultiprocessor = 100u * 1024u;
+        properties.maxBlocksPerMultiProcessor = 16;
+        /* NVK exposes no extra per-block shared-memory reservation to the
+         * Runtime. Per-block opt-in remains capped by this backend's current
+         * launch limit, reported in sharedMemPerBlock. */
+        properties.reservedSharedMemPerBlock = 0;
         properties.singleToDoublePrecisionPerfRatio = 64;
     }
 
     *output = properties;
     return cudaSuccess;
+}
+
+enum { NVK_CUDA_PCI_BUS_ID_CAPACITY = 13 };
+
+static CUresult
+read_selected_pci_bus_info(VkPhysicalDevicePCIBusInfoPropertiesEXT *pci_bus_info)
+{
+    VkPhysicalDeviceIDProperties id_properties = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+    };
+    VkPhysicalDevicePCIBusInfoPropertiesEXT queried = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT,
+    };
+    int pci_bus_info_available = 0;
+    if (!pci_bus_info)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (nvkCuGetDeviceIdentity(&id_properties, &queried,
+                               &pci_bus_info_available) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    if (!pci_bus_info_available)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    /* PCI domains are 16 bits; buses 8 bits; devices 5 bits; functions 3 bits. */
+    if (queried.pciDomain > UINT16_MAX || queried.pciBus > UINT8_MAX ||
+        queried.pciDevice > 31u || queried.pciFunction > 7u)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    *pci_bus_info = queried;
+    return CUDA_SUCCESS;
+}
+
+static bool
+format_pci_bus_id(const VkPhysicalDevicePCIBusInfoPropertiesEXT *pci_bus_info,
+                  char output[NVK_CUDA_PCI_BUS_ID_CAPACITY])
+{
+    if (!pci_bus_info || !output)
+        return false;
+    int length = snprintf(output, NVK_CUDA_PCI_BUS_ID_CAPACITY,
+                          "%04" PRIx32 ":%02" PRIx32 ":%02" PRIx32 ".%" PRIx32,
+                          pci_bus_info->pciDomain, pci_bus_info->pciBus,
+                          pci_bus_info->pciDevice, pci_bus_info->pciFunction);
+    return length == NVK_CUDA_PCI_BUS_ID_CAPACITY - 1;
+}
+
+CUresult
+cuDeviceGetPCIBusId(char *pci_bus_id, int length, CUdevice device)
+{
+    int device_count = 0;
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci_bus_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT,
+    };
+    char formatted[NVK_CUDA_PCI_BUS_ID_CAPACITY];
+    CUresult result;
+
+    if (!pci_bus_id || length < NVK_CUDA_PCI_BUS_ID_CAPACITY)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = cuDeviceGetCount(&device_count);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (device < 0 || device >= device_count)
+        return CUDA_ERROR_INVALID_DEVICE;
+    result = read_selected_pci_bus_info(&pci_bus_info);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!format_pci_bus_id(&pci_bus_info, formatted))
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    memcpy(pci_bus_id, formatted, sizeof(formatted));
+    return CUDA_SUCCESS;
+}
+
+static int
+hex_digit_value(char character)
+{
+    if (character >= '0' && character <= '9')
+        return character - '0';
+    if (character >= 'a' && character <= 'f')
+        return character - 'a' + 10;
+    if (character >= 'A' && character <= 'F')
+        return character - 'A' + 10;
+    return -1;
+}
+
+static bool
+parse_hex_component(const char **cursor, uint32_t *value, char *terminator)
+{
+    if (!cursor || !*cursor || !value || !terminator)
+        return false;
+    const char *position = *cursor;
+    uint32_t parsed = 0;
+    unsigned int digits = 0;
+    int digit;
+    while ((digit = hex_digit_value(*position)) >= 0) {
+        if (parsed > (UINT32_MAX - (uint32_t)digit) / 16u)
+            return false;
+        parsed = parsed * 16u + (uint32_t)digit;
+        ++position;
+        ++digits;
+    }
+    if (digits == 0)
+        return false;
+    *cursor = position;
+    *value = parsed;
+    *terminator = *position;
+    return true;
+}
+
+static bool
+parse_pci_bus_id(const char *pci_bus_id,
+                 VkPhysicalDevicePCIBusInfoPropertiesEXT *pci_bus_info)
+{
+    uint32_t first = 0;
+    uint32_t second = 0;
+    uint32_t third = 0;
+    uint32_t function = 0;
+    uint32_t domain = 0;
+    uint32_t bus = 0;
+    uint32_t device = 0;
+    const char *cursor = pci_bus_id;
+    char terminator = '\0';
+
+    if (!pci_bus_id || !pci_bus_info ||
+        !parse_hex_component(&cursor, &first, &terminator) ||
+        terminator != ':')
+        return false;
+    ++cursor;
+    if (!parse_hex_component(&cursor, &second, &terminator))
+        return false;
+    if (terminator == ':') {
+        domain = first;
+        bus = second;
+        ++cursor;
+        if (!parse_hex_component(&cursor, &third, &terminator))
+            return false;
+        device = third;
+    } else {
+        bus = first;
+        device = second;
+    }
+
+    if (terminator == '.') {
+        ++cursor;
+        if (!parse_hex_component(&cursor, &function, &terminator))
+            return false;
+    }
+    if (terminator != '\0' || domain > UINT16_MAX || bus > UINT8_MAX ||
+        device > 31u || function > 7u)
+        return false;
+
+    *pci_bus_info = (VkPhysicalDevicePCIBusInfoPropertiesEXT){
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT,
+        .pciDomain = domain,
+        .pciBus = bus,
+        .pciDevice = device,
+        .pciFunction = function,
+    };
+    return true;
+}
+
+CUresult
+cuDeviceGetByPCIBusId(CUdevice *device, const char *pci_bus_id)
+{
+    int device_count = 0;
+    VkPhysicalDevicePCIBusInfoPropertiesEXT requested = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT,
+    };
+    VkPhysicalDevicePCIBusInfoPropertiesEXT actual = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT,
+    };
+    CUresult result;
+
+    if (!device || !pci_bus_id || !parse_pci_bus_id(pci_bus_id, &requested))
+        return CUDA_ERROR_INVALID_VALUE;
+    result = cuDeviceGetCount(&device_count);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (device_count <= 0)
+        return CUDA_ERROR_NO_DEVICE;
+    result = read_selected_pci_bus_info(&actual);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (actual.pciDomain != requested.pciDomain ||
+        actual.pciBus != requested.pciBus ||
+        actual.pciDevice != requested.pciDevice ||
+        actual.pciFunction != requested.pciFunction)
+        return CUDA_ERROR_INVALID_DEVICE;
+
+    CUdevice selected_device = 0;
+    result = cuDeviceGet(&selected_device, 0);
+    if (result != CUDA_SUCCESS)
+        return result;
+    *device = selected_device;
+    return CUDA_SUCCESS;
 }

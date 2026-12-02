@@ -14,7 +14,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_map.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #define CUDA_CUBIN_MAX_SIZE (256u * 1024u * 1024u)
@@ -26,7 +30,9 @@ struct CUctx_st {
     bool live;
     bool primary;
     unsigned int primary_retain_count;
+    unsigned int flags;
     uint64_t default_submission;
+    uint64_t per_thread_submission;
     uint64_t legacy_barrier;
 };
 
@@ -72,6 +78,7 @@ struct CUfunc_st {
     CUresult resource_scan_status;
     bool live;
     struct CUfunc_st *next;
+    char name[];
 };
 
 struct CudaAllocation {
@@ -89,6 +96,10 @@ struct CudaHostAllocation {
     size_t size;
     unsigned int flags;
     CudaVkBuffer *vk;
+    struct CudaAllocation device_alias;
+    uintptr_t lock_start;
+    size_t lock_size;
+    bool registered;
     struct CudaHostAllocation *next;
 };
 
@@ -99,6 +110,7 @@ static atomic_bool g_owner_established = ATOMIC_VAR_INIT(false);
 static CudaVkContext *g_vk_context;
 static CUcontext g_explicit_context;
 static CUcontext g_primary_context;
+static unsigned int g_primary_context_flags;
 /* State is owned by the cuInit thread; entries are internal live context
  * objects, and are removed before a context object is released. */
 static CUcontext *g_current_context_stack;
@@ -120,6 +132,49 @@ static uint64_t record_stream_operation(CUcontext context,
                                        uint64_t dependency);
 static CUresult release_inactive_primary_context(void);
 static CUresult destroy_context_resources(CUcontext context);
+static bool host_allocation_context_matches(
+    const struct CudaHostAllocation *allocation, CUcontext context);
+static bool context_stack_contains(CUcontext context);
+
+static bool valid_context_flags(unsigned int flags)
+{
+    const unsigned int supported = CU_CTX_SCHED_MASK | CU_CTX_MAP_HOST |
+                                   CU_CTX_LMEM_RESIZE_TO_MAX |
+                                   CU_CTX_SYNC_MEMOPS;
+    const unsigned int schedule = flags & CU_CTX_SCHED_MASK;
+    if ((flags & ~supported) != 0)
+        return false;
+    return schedule == CU_CTX_SCHED_AUTO || schedule == CU_CTX_SCHED_SPIN ||
+           schedule == CU_CTX_SCHED_YIELD ||
+           schedule == CU_CTX_SCHED_BLOCKING_SYNC;
+}
+
+static int context_wait_mode(CUcontext context)
+{
+    switch (context->flags & CU_CTX_SCHED_MASK) {
+    case CU_CTX_SCHED_SPIN:
+        return CUDA_VK_WAIT_SPIN;
+    case CU_CTX_SCHED_YIELD:
+        return CUDA_VK_WAIT_YIELD;
+    case CU_CTX_SCHED_BLOCKING_SYNC:
+        return CUDA_VK_WAIT_BLOCKING;
+    default: {
+        unsigned int active_contexts = 0;
+        if (g_primary_context && g_primary_context->live &&
+            (g_primary_context->primary_retain_count != 0 ||
+             context_stack_contains(g_primary_context)))
+            active_contexts++;
+        if (g_explicit_context && g_explicit_context->live &&
+            context_stack_contains(g_explicit_context))
+            active_contexts++;
+        long logical_processors = sysconf(_SC_NPROCESSORS_ONLN);
+        if (logical_processors < 1)
+            logical_processors = 1;
+        return active_contexts > (unsigned long)logical_processors
+                   ? CUDA_VK_WAIT_YIELD : CUDA_VK_WAIT_SPIN;
+    }
+    }
+}
 
 static bool context_is_live(CUcontext context)
 {
@@ -166,7 +221,8 @@ static CUevent find_live_event(CUevent candidate)
 
 static CUresult validate_stream_for_context(CUstream candidate, CUcontext context)
 {
-    if (!candidate)
+    if (!candidate || candidate == CU_STREAM_LEGACY ||
+        candidate == CU_STREAM_PER_THREAD)
         return context_is_live(context) ? CUDA_SUCCESS
                                         : CUDA_ERROR_INVALID_CONTEXT;
     CUstream stream = find_live_stream(candidate);
@@ -310,6 +366,7 @@ static CUresult current_context(CUcontext *context)
     CUcontext active = context_stack_top();
     if (!context_is_live(active))
         return CUDA_ERROR_INVALID_CONTEXT;
+    cuda_vk_context_set_wait_mode(active->vk, context_wait_mode(active));
     if (context)
         *context = active;
     return CUDA_SUCCESS;
@@ -667,6 +724,7 @@ static CUresult read_kernel_register_count(const uint8_t *image,
 
 struct CudaDirectCallSet {
     bool callgraph_present;
+    bool has_unrelocated_targets;
     uint32_t *symbols;
     size_t count;
 };
@@ -726,10 +784,8 @@ static CUresult read_call_relocation_section(
         const uint64_t relocation_info =
             read_u64_le(section->bytes + offset + 8);
         const uint32_t relocation_type = (uint32_t)relocation_info;
-        /* R_CUDA_64 is also used by code that may contain an indirect or
-         * otherwise unclassified call target. Until that encoding is
-         * modeled alongside .nv.callgraph, don't treat the function as a
-         * leaf when deriving its stack footprint. */
+        /* Type 75 can patch a control-flow target. This stack calculator
+         * currently identifies explicit direct callees from type 58 only. */
         if (relocation_type == 75u)
             return CUDA_ERROR_NOT_SUPPORTED;
         if (relocation_type != 58u)
@@ -802,18 +858,18 @@ static CUresult read_direct_call_set(const uint8_t *image,
             goto done;
     }
 
-    if ((relocation_calls.count && !graph_calls.callgraph_present) ||
-        graph_calls.count != relocation_calls.count) {
+    if (relocation_calls.count && !graph_calls.callgraph_present) {
         result = CUDA_ERROR_NOT_SUPPORTED;
         goto done;
     }
-    for (size_t index = 0; index < graph_calls.count; ++index) {
-        if (!call_set_contains(&relocation_calls, graph_calls.symbols[index])) {
+    for (size_t index = 0; index < relocation_calls.count; ++index) {
+        if (!call_set_contains(&graph_calls, relocation_calls.symbols[index])) {
             result = CUDA_ERROR_NOT_SUPPORTED;
             goto done;
         }
     }
 
+    graph_calls.has_unrelocated_targets = graph_calls.count > relocation_calls.count;
     *calls = graph_calls;
     memset(&graph_calls, 0, sizeof(graph_calls));
 
@@ -970,6 +1026,14 @@ static CUresult read_kernel_local_size(const uint8_t *image,
                 maximum_callee_frame = callee_metadata.frame_size;
         }
 
+        /* nvJitLink may retain extra zero-frame leaf targets in .nv.callgraph
+         * (e.g. the sm_70 warp shuffle helper) after resolving call sites.
+         * A subset of these edges has the same stack footprint only when all
+         * candidate leaves require zero bytes. */
+        if (direct_calls.has_unrelocated_targets && maximum_callee_frame != 0) {
+            result = CUDA_ERROR_NOT_SUPPORTED;
+            goto done;
+        }
         stack_bytes = (uint64_t)frame_size + maximum_callee_frame;
         if (stack_bytes != minimum_stack_size ||
             (maximum_stack_known && maximum_stack_size != stack_bytes)) {
@@ -1129,6 +1193,76 @@ static CUresult read_kernel_max_threads(const uint8_t *image,
     if (maximum > INT_MAX)
         return CUDA_ERROR_INVALID_IMAGE;
     *max_threads = (int)maximum;
+    return CUDA_SUCCESS;
+}
+
+/* CUDA 12.9's occupancy calculator uses a 256-register allocation quantum
+ * per warp and four register-file sub-partitions on sm_86. Match its
+ * cudaOccMaxBlocksPerSMRegsLimit checks to find the largest CTA for which at
+ * least one block can reside on a GA102 SM. The device is the supported RTX
+ * 3080: 64K registers per block/SM and 1536 threads per SM. */
+static CUresult sm86_register_limited_max_threads(int register_count,
+                                                  int device_max_threads,
+                                                  int *max_threads)
+{
+    const int warp_size = 32;
+    const int allocation_granularity = 256;
+    const int subpartitions = 4;
+    const int registers_per_block = 65536;
+    const int registers_per_sm = 65536;
+    const int max_threads_per_sm = 1536;
+
+    if (!max_threads || register_count <= 0 || device_max_threads <= 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    /* CUDA 12.9's sm_8x occupancy model documents a 256-register per-thread
+     * cap. Missing or out-of-range register metadata cannot produce a
+     * trustworthy function limit. */
+    if (register_count > 256)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    int thread_limit = device_max_threads;
+    if (thread_limit > 1024)
+        thread_limit = 1024;
+    if (thread_limit > max_threads_per_sm)
+        thread_limit = max_threads_per_sm;
+
+    const int registers_per_warp = register_count * warp_size;
+    const int registers_allocated_per_warp =
+        ((registers_per_warp + allocation_granularity - 1) /
+         allocation_granularity) * allocation_granularity;
+    if (registers_allocated_per_warp <= 0)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    const int max_warps = (thread_limit + warp_size - 1) / warp_size;
+    const int registers_per_subpartition = registers_per_sm / subpartitions;
+    const int warps_per_subpartition =
+        registers_per_subpartition / registers_allocated_per_warp;
+    const int warps_per_sm = warps_per_subpartition * subpartitions;
+    int maximum = 0;
+
+    for (int warps = 1; warps <= max_warps; ++warps) {
+        const int candidate = warps * warp_size < thread_limit
+                                  ? warps * warp_size : thread_limit;
+        const int rounded_warps =
+            ((warps + subpartitions - 1) / subpartitions) * subpartitions;
+        const int registers_allocated_per_cta =
+            registers_allocated_per_warp * warps;
+        const int registers_assumed_per_cta =
+            registers_allocated_per_warp * rounded_warps;
+
+        /* cudaOccMaxBlocksPerSMRegsLimit checks both the CTA allocation and
+         * the hardware's historical allocation rounded across partitions,
+         * then checks whether at least one CTA's warps fit on the SM. */
+        if (registers_per_block < registers_allocated_per_cta ||
+            registers_per_block < registers_assumed_per_cta ||
+            warps_per_sm / warps == 0)
+            continue;
+        maximum = candidate;
+    }
+
+    if (maximum <= 0)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    *max_threads = maximum;
     return CUDA_SUCCESS;
 }
 
@@ -1316,21 +1450,25 @@ static CUresult read_kernel_resources(const uint8_t *image,
     result = cuDeviceGetAttribute(&device_max_threads,
                                   CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
                                   0);
-    /* On GA102 / sm_86, a full 1024-thread CTA is proven to fit the 64K
-     * register file when the kernel uses at most 64 registers per thread
-     * (including the 256-register-per-warp allocation granularity). Local
-     * stack storage is per-thread device memory, not part of the 48 KiB
-     * per-block shared-memory budget. */
+    /* Local stack storage is per-thread device memory, not part of the
+     * per-block shared-memory budget. The function's CTA thread limit is
+     * bounded independently by the exact sm_86 register allocation rule and
+     * any launch bound recorded in its cubin. */
     if (result == CUDA_SUCCESS &&
         function->resource_status[CU_FUNC_ATTRIBUTE_NUM_REGS] == CUDA_SUCCESS &&
         function->resource_status[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] == CUDA_SUCCESS &&
-        register_count > 0 && register_count <= 64) {
+        register_count > 0) {
         int max_threads = 0;
+        int register_limited_threads = 0;
         int compute_major = 0;
         int compute_minor = 0;
-        result = cuDeviceGetAttribute(&compute_major,
-                                      CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-                                      0);
+        if (cuda_vk_context_vendor_id(g_vk_context) != 0x10de ||
+            cuda_vk_context_device_id(g_vk_context) != 0x2206)
+            result = CUDA_ERROR_NOT_SUPPORTED;
+        if (result == CUDA_SUCCESS)
+            result = cuDeviceGetAttribute(&compute_major,
+                                          CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                                          0);
         if (result == CUDA_SUCCESS)
             result = cuDeviceGetAttribute(&compute_minor,
                                           CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
@@ -1338,8 +1476,13 @@ static CUresult read_kernel_resources(const uint8_t *image,
         if (result == CUDA_SUCCESS && (compute_major != 8 || compute_minor != 6))
             result = CUDA_ERROR_NOT_SUPPORTED;
         if (result == CUDA_SUCCESS)
+            result = sm86_register_limited_max_threads(register_count,
+                                                       device_max_threads,
+                                                       &register_limited_threads);
+        if (result == CUDA_SUCCESS)
             result = read_kernel_max_threads(image, image_size, name,
-                                             device_max_threads, &max_threads);
+                                             register_limited_threads,
+                                             &max_threads);
         if (result == CUDA_SUCCESS) {
             function->resource_values[CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK] =
                 max_threads;
@@ -1436,6 +1579,27 @@ static CUresult find_buffer_range(CUcontext context,
             *offset = (size_t)range_offset;
         return CUDA_SUCCESS;
     }
+    for (struct CudaHostAllocation *candidate = g_host_allocations;
+         candidate; candidate = candidate->next) {
+        uint64_t address = candidate->vk
+                               ? cuda_vk_buffer_address(candidate->vk) : 0;
+        if (!address || !host_allocation_context_matches(candidate, context) ||
+            device_pointer < address)
+            continue;
+        const uint64_t range_offset = device_pointer - address;
+        if (!add_size_is_in_bounds(range_offset, bytes, candidate->size))
+            continue;
+        candidate->device_alias.context = context;
+        candidate->device_alias.address = address;
+        candidate->device_alias.size = candidate->size;
+        candidate->device_alias.vk = candidate->vk;
+        candidate->device_alias.live = true;
+        if (allocation)
+            *allocation = &candidate->device_alias;
+        if (offset)
+            *offset = (size_t)range_offset;
+        return CUDA_SUCCESS;
+    }
     return CUDA_ERROR_INVALID_VALUE;
 }
 
@@ -1473,6 +1637,92 @@ static struct CudaHostAllocation *find_host_range(const void *pointer,
             return item;
     }
     return NULL;
+}
+
+static bool host_allocation_context_matches(
+    const struct CudaHostAllocation *allocation, CUcontext context)
+{
+    return allocation &&
+           (allocation->context == context ||
+            (allocation->registered &&
+             (allocation->flags & CU_MEMHOSTREGISTER_PORTABLE) != 0) ||
+            (!allocation->registered &&
+             (allocation->flags & CU_MEMHOSTALLOC_PORTABLE) != 0));
+}
+
+static bool host_range_has_protection(const void *pointer,
+                                      size_t bytes,
+                                      vm_prot_t required_protection)
+{
+    uintptr_t begin = (uintptr_t)pointer;
+    if (!pointer || bytes == 0 || bytes > UINTPTR_MAX - begin)
+        return false;
+    uintptr_t end = begin + bytes;
+    uintptr_t cursor = begin;
+    while (cursor < end) {
+        mach_vm_address_t region_address = (mach_vm_address_t)cursor;
+        mach_vm_size_t region_size = 0;
+        vm_region_basic_info_data_64_t information = {0};
+        mach_msg_type_number_t information_count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object_name = MACH_PORT_NULL;
+        kern_return_t status = mach_vm_region(
+            mach_task_self(), &region_address, &region_size,
+            VM_REGION_BASIC_INFO_64, (vm_region_info_t)&information,
+            &information_count, &object_name);
+        if (object_name != MACH_PORT_NULL)
+            (void)mach_port_deallocate(mach_task_self(), object_name);
+        if (status != KERN_SUCCESS || region_address > cursor ||
+            region_size == 0 ||
+            (information.protection & required_protection) !=
+                required_protection ||
+            region_size > UINTPTR_MAX - (uintptr_t)region_address)
+            return false;
+        uintptr_t region_end = (uintptr_t)region_address + region_size;
+        if (cursor >= region_end)
+            return false;
+        cursor = region_end < end ? region_end : end;
+    }
+    return true;
+}
+
+static CUresult host_lock_page_range(const void *pointer,
+                                     size_t bytes,
+                                     uintptr_t *lock_start,
+                                     size_t *lock_size)
+{
+    if (!pointer || !bytes || !lock_start || !lock_size ||
+        host_range_wraps(pointer, bytes))
+        return CUDA_ERROR_INVALID_VALUE;
+
+    long page_value = sysconf(_SC_PAGESIZE);
+    if (page_value <= 0)
+        return CUDA_ERROR_UNKNOWN;
+    uintptr_t page_size = (uintptr_t)page_value;
+    uintptr_t begin = (uintptr_t)pointer;
+    uintptr_t end = begin + bytes;
+    uintptr_t aligned_begin = begin - begin % page_size;
+    uintptr_t remainder = end % page_size;
+    uintptr_t aligned_end = end;
+    if (remainder) {
+        uintptr_t padding = page_size - remainder;
+        if (padding > UINTPTR_MAX - aligned_end)
+            return CUDA_ERROR_INVALID_VALUE;
+        aligned_end += padding;
+    }
+    if (aligned_end <= aligned_begin ||
+        aligned_end - aligned_begin > SIZE_MAX)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    *lock_start = aligned_begin;
+    *lock_size = (size_t)(aligned_end - aligned_begin);
+    if (mlock((const void *)aligned_begin, *lock_size) != 0) {
+        if (errno == EAGAIN)
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        if (errno == EINVAL || errno == ENOMEM)
+            return CUDA_ERROR_INVALID_VALUE;
+        return CUDA_ERROR_UNKNOWN;
+    }
+    return CUDA_SUCCESS;
 }
 
 static bool host_pointer_intersects_device(CUcontext context,
@@ -1611,6 +1861,7 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *context, CUdevice device)
     created->live = true;
     created->primary = true;
     created->primary_retain_count = 1;
+    created->flags = g_primary_context_flags;
     g_primary_context = created;
     *context = created->handle;
     return CUDA_SUCCESS;
@@ -1645,6 +1896,28 @@ CUresult cuDevicePrimaryCtxRelease_v2(CUdevice device)
     return result;
 }
 
+CUresult cuDevicePrimaryCtxSetFlags_v2(CUdevice device, unsigned int flags)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!valid_device(device))
+        return CUDA_ERROR_INVALID_DEVICE;
+    if (!valid_context_flags(flags))
+        return CUDA_ERROR_INVALID_VALUE;
+
+    g_primary_context_flags = flags;
+    if (g_primary_context && g_primary_context->live) {
+        g_primary_context->flags = flags;
+        if (context_stack_top() == g_primary_context)
+            cuda_vk_context_set_wait_mode(g_primary_context->vk,
+                                          context_wait_mode(g_primary_context));
+    }
+    return CUDA_SUCCESS;
+}
+
 CUresult cuDevicePrimaryCtxGetState(CUdevice device,
                                     unsigned int *flags,
                                     int *active)
@@ -1659,7 +1932,8 @@ CUresult cuDevicePrimaryCtxGetState(CUdevice device,
     if (!flags || !active)
         return CUDA_ERROR_INVALID_VALUE;
 
-    *flags = 0;
+    *flags = g_primary_context && g_primary_context->live
+                 ? g_primary_context->flags : g_primary_context_flags;
     *active = g_primary_context && g_primary_context->live &&
               (g_primary_context->primary_retain_count != 0 ||
                context_stack_contains(g_primary_context));
@@ -1680,6 +1954,16 @@ CUresult nvkCuDeviceGetVulkanInfo(VkPhysicalDeviceProperties *properties,
     return cuda_vk_device_info(g_vk_context, properties, memory_properties) == 0
                ? CUDA_SUCCESS
                : CUDA_ERROR_UNKNOWN;
+}
+
+int nvkCuDeviceGetShaderSMCount(uint32_t *sm_count)
+{
+    if (!sm_count)
+        return -1;
+    CUresult result = nvkCuDeviceGetVulkanInfo(NULL, NULL);
+    if (result != CUDA_SUCCESS)
+        return -1;
+    return cuda_vk_context_sm_count(g_vk_context, sm_count);
 }
 
 CUresult nvkCuDeviceGetMemoryInfo(size_t *free_bytes, size_t *total_bytes)
@@ -1721,7 +2005,7 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
     if (owner_result != CUDA_SUCCESS)
         return owner_result;
 
-    if (!context || flags != 0)
+    if (!context || !valid_context_flags(flags))
         return CUDA_ERROR_INVALID_VALUE;
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
@@ -1751,6 +2035,7 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
     created->vk = g_vk_context;
     created->live = true;
     created->primary = false;
+    created->flags = flags;
     g_explicit_context = created;
     g_current_context_stack[g_current_context_stack_size++] = created;
     result = release_inactive_primary_context();
@@ -1777,6 +2062,83 @@ CUresult cuCtxGetCurrent(CUcontext *context)
         return CUDA_ERROR_NOT_INITIALIZED;
     CUcontext active = context_stack_top();
     *context = active ? active->handle : NULL;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuCtxGetFlags(unsigned int *flags)
+{
+    CUcontext context;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!flags)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    *flags = context->flags;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuCtxSetFlags(unsigned int flags)
+{
+    CUcontext context;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!valid_context_flags(flags))
+        return CUDA_ERROR_INVALID_VALUE;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    context->flags = flags;
+    if (context->primary)
+        g_primary_context_flags = flags;
+    cuda_vk_context_set_wait_mode(context->vk, context_wait_mode(context));
+    return CUDA_SUCCESS;
+}
+
+CUresult nvkCuRuntimeSetDeviceFlags(unsigned int flags)
+{
+    if (!valid_context_flags(flags))
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+
+    flags |= CU_CTX_MAP_HOST;
+    CUcontext context = context_stack_top();
+    if (context_is_live(context)) {
+        context->flags = flags;
+        if (context->primary)
+            g_primary_context_flags = flags;
+        cuda_vk_context_set_wait_mode(context->vk, context_wait_mode(context));
+        return CUDA_SUCCESS;
+    }
+    if (g_primary_context && g_primary_context->live)
+        g_primary_context->flags = flags;
+    g_primary_context_flags = flags;
+    return CUDA_SUCCESS;
+}
+
+CUresult nvkCuRuntimeEnsureMapHost(void)
+{
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (context_is_live(context_stack_top()))
+        return CUDA_SUCCESS;
+    g_primary_context_flags |= CU_CTX_MAP_HOST;
+    if (g_primary_context && g_primary_context->live)
+        g_primary_context->flags |= CU_CTX_MAP_HOST;
     return CUDA_SUCCESS;
 }
 
@@ -1973,6 +2335,9 @@ CUresult cuStreamDestroy_v2(CUstream candidate)
     result = current_context(&context);
     if (result != CUDA_SUCCESS)
         return result;
+    if (!candidate || candidate == CU_STREAM_LEGACY ||
+        candidate == CU_STREAM_PER_THREAD)
+        return CUDA_ERROR_INVALID_HANDLE;
     CUstream *link = &g_streams;
     while (*link && (*link)->handle != candidate)
         link = &(*link)->next;
@@ -2074,8 +2439,8 @@ CUresult cuStreamGetCtx(CUstream candidate, CUcontext *context)
 
     /* The NULL, legacy, and per-thread streams are resolved through the
      * calling thread's current context. A real stream carries its own. */
-    if (!candidate || candidate == (CUstream)(uintptr_t)0x1 ||
-        candidate == (CUstream)(uintptr_t)0x2) {
+    if (!candidate || candidate == CU_STREAM_LEGACY ||
+        candidate == CU_STREAM_PER_THREAD) {
         CUcontext current;
         result = current_context(&current);
         if (result != CUDA_SUCCESS)
@@ -2240,8 +2605,16 @@ CUresult cuEventSynchronize(CUevent candidate)
     result = validate_event_for_context(candidate, context, &event);
     if (result != CUDA_SUCCESS)
         return result;
-    return event->recorded ? wait_for_submission(context, event->submission)
-                           : CUDA_SUCCESS;
+    if (!event->recorded)
+        return CUDA_SUCCESS;
+    if ((event->flags & CU_EVENT_BLOCKING_SYNC) != 0) {
+        char error[512] = {0};
+        return cuda_vk_wait_serial_with_mode(
+                   context->vk, event->submission, CUDA_VK_WAIT_BLOCKING,
+                   error, sizeof(error)) == 0
+                   ? CUDA_SUCCESS : CUDA_ERROR_UNKNOWN;
+    }
+    return wait_for_submission(context, event->submission);
 }
 
 CUresult cuEventElapsedTime(float *milliseconds,
@@ -2290,8 +2663,18 @@ static CUresult stream_get_last_submission(CUstream stream,
     result = validate_stream_handle(stream, context);
     if (result != CUDA_SUCCESS)
         return result;
+    if (!stream || stream == CU_STREAM_LEGACY) {
+        *serial = context->default_submission;
+        return CUDA_SUCCESS;
+    }
+    if (stream == CU_STREAM_PER_THREAD) {
+        *serial = context->per_thread_submission;
+        return CUDA_SUCCESS;
+    }
     CUstream state = find_live_stream(stream);
-    *serial = state ? state->last_submission : context->default_submission;
+    if (!state)
+        return CUDA_ERROR_INVALID_HANDLE;
+    *serial = state->last_submission;
     return CUDA_SUCCESS;
 }
 
@@ -2302,13 +2685,24 @@ static uint64_t record_stream_operation(CUcontext context,
                                        CUstream handle,
                                        uint64_t dependency)
 {
-    if (!handle) {
+    if (!handle || handle == CU_STREAM_LEGACY) {
         if (dependency > context->default_submission)
             context->default_submission = dependency;
         context->legacy_barrier = context->default_submission;
         return context->legacy_barrier;
     }
+    if (handle == CU_STREAM_PER_THREAD) {
+        if (dependency < context->legacy_barrier)
+            dependency = context->legacy_barrier;
+        if (dependency > context->per_thread_submission)
+            context->per_thread_submission = dependency;
+        if (context->default_submission < context->per_thread_submission)
+            context->default_submission = context->per_thread_submission;
+        return context->per_thread_submission;
+    }
     CUstream stream = find_live_stream(handle);
+    if (!stream)
+        return 0;
     bool blocking = (stream->flags & CU_STREAM_NON_BLOCKING) == 0;
     if (blocking && dependency < context->legacy_barrier)
         dependency = context->legacy_barrier;
@@ -2432,6 +2826,8 @@ CUresult cuMemFreeHost(void *pointer)
         struct CudaHostAllocation *allocation = *link;
         if (allocation->pointer != pointer)
             continue;
+        if (allocation->registered)
+            return CUDA_ERROR_INVALID_VALUE;
         if (allocation->context != context)
             return CUDA_ERROR_INVALID_CONTEXT;
         if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0) {
@@ -2445,6 +2841,133 @@ CUresult cuMemFreeHost(void *pointer)
         return CUDA_SUCCESS;
     }
     return CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult cuMemHostRegister_v2(void *pointer, size_t bytes, unsigned int flags)
+{
+    CUcontext context;
+    uintptr_t lock_start = 0;
+    size_t lock_size = 0;
+    bool intersects = false;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!pointer || !bytes || host_range_wraps(pointer, bytes))
+        return CUDA_ERROR_INVALID_VALUE;
+
+    const unsigned int supported_flags = CU_MEMHOSTREGISTER_PORTABLE |
+                                         CU_MEMHOSTREGISTER_READ_ONLY;
+    const unsigned int known_flags = supported_flags |
+                                     CU_MEMHOSTREGISTER_DEVICEMAP |
+                                     CU_MEMHOSTREGISTER_IOMEMORY;
+    if (flags & ~known_flags)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (flags & (CU_MEMHOSTREGISTER_DEVICEMAP |
+                 CU_MEMHOSTREGISTER_IOMEMORY))
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    (void)find_host_range(pointer, bytes, &intersects);
+    if (intersects)
+        return CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED;
+
+    vm_prot_t required_protection = VM_PROT_READ;
+    if ((flags & CU_MEMHOSTREGISTER_READ_ONLY) == 0)
+        required_protection |= VM_PROT_WRITE;
+    if (!host_range_has_protection(pointer, bytes, required_protection))
+        return CUDA_ERROR_INVALID_VALUE;
+
+    struct CudaHostAllocation *allocation = calloc(1, sizeof(*allocation));
+    if (!allocation)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    result = host_lock_page_range(pointer, bytes, &lock_start, &lock_size);
+    if (result != CUDA_SUCCESS) {
+        free(allocation);
+        return result;
+    }
+
+    allocation->context = (flags & CU_MEMHOSTREGISTER_PORTABLE)
+                              ? NULL : context;
+    allocation->pointer = pointer;
+    allocation->size = bytes;
+    allocation->flags = flags;
+    allocation->lock_start = lock_start;
+    allocation->lock_size = lock_size;
+    allocation->registered = true;
+    allocation->next = g_host_allocations;
+    g_host_allocations = allocation;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemHostUnregister(void *pointer)
+{
+    CUcontext context;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!pointer)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    struct CudaHostAllocation **link = &g_host_allocations;
+    while (*link) {
+        struct CudaHostAllocation *allocation = *link;
+        if (allocation->pointer != pointer) {
+            link = &allocation->next;
+            continue;
+        }
+        if (!allocation->registered)
+            return CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED;
+        if (!host_allocation_context_matches(allocation, context))
+            return CUDA_ERROR_INVALID_CONTEXT;
+        if (munlock((const void *)allocation->lock_start,
+                    allocation->lock_size) != 0)
+            return CUDA_ERROR_UNKNOWN;
+        *link = allocation->next;
+        free(allocation);
+        return CUDA_SUCCESS;
+    }
+    return CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED;
+}
+
+CUresult cuMemHostGetDevicePointer_v2(CUdeviceptr *device_pointer,
+                                      void *host_pointer,
+                                      unsigned int flags)
+{
+    CUcontext context;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!device_pointer)
+        return CUDA_ERROR_INVALID_VALUE;
+    *device_pointer = 0;
+    if (!host_pointer || flags != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    struct CudaHostAllocation *allocation = find_host_range(
+        host_pointer, 1, NULL);
+    if (!allocation)
+        return CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED;
+    if (!host_allocation_context_matches(allocation, context))
+        return CUDA_ERROR_INVALID_CONTEXT;
+    if (allocation->registered || !allocation->vk)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    uintptr_t offset = (uintptr_t)host_pointer -
+                       (uintptr_t)allocation->pointer;
+    uint64_t address = cuda_vk_buffer_address(allocation->vk);
+    if (!address || offset >= allocation->size ||
+        offset > UINT64_MAX - address)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    *device_pointer = address + offset;
+    return CUDA_SUCCESS;
 }
 
 CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
@@ -2474,7 +2997,7 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
         struct CudaHostAllocation *host_allocation = find_host_range(
             (const void *)(uintptr_t)pointer, 1, NULL);
         if (host_allocation) {
-            if (host_allocation->context != context)
+            if (!host_allocation_context_matches(host_allocation, context))
                 return CUDA_ERROR_INVALID_CONTEXT;
             *(CUcontext *)data = context->handle;
             return CUDA_SUCCESS;
@@ -2491,7 +3014,7 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
         struct CudaHostAllocation *host_allocation = find_host_range(
             (const void *)(uintptr_t)pointer, 1, NULL);
         if (host_allocation) {
-            if (host_allocation->context != context)
+            if (!host_allocation_context_matches(host_allocation, context))
                 return CUDA_ERROR_INVALID_CONTEXT;
             *(unsigned int *)data = CU_MEMORYTYPE_HOST;
             return CUDA_SUCCESS;
@@ -2513,7 +3036,7 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
                 (const void *)(uintptr_t)pointer, 1, NULL);
             if (!host_allocation)
                 return CUDA_ERROR_INVALID_VALUE;
-            if (host_allocation->context != context)
+            if (!host_allocation_context_matches(host_allocation, context))
                 return CUDA_ERROR_INVALID_CONTEXT;
             base = (uintptr_t)host_allocation->pointer;
             size = host_allocation->size;
@@ -2562,6 +3085,8 @@ CUresult cuMemcpyHtoD_v2(CUdeviceptr destination, const void *source, size_t byt
 {
     CUcontext context;
     struct CudaAllocation *allocation;
+    struct CudaHostAllocation *host_allocation;
+    bool host_intersects = false;
     size_t offset;
     char error[512] = {0};
     CUresult owner_result = require_owner_thread();
@@ -2572,6 +3097,15 @@ CUresult cuMemcpyHtoD_v2(CUdeviceptr destination, const void *source, size_t byt
         return result;
     if (!source || !destination)
         return CUDA_ERROR_INVALID_VALUE;
+    host_allocation = find_host_range(source, bytes, &host_intersects);
+    if (host_intersects && !host_allocation)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (host_allocation && host_allocation->registered) {
+        if (!host_allocation_context_matches(host_allocation, context))
+            return CUDA_ERROR_INVALID_CONTEXT;
+        if (!host_range_has_protection(source, bytes, VM_PROT_READ))
+            return CUDA_ERROR_INVALID_VALUE;
+    }
     result = find_buffer_range(context, destination, bytes, &allocation, &offset);
     if (result != CUDA_SUCCESS)
         return result;
@@ -2584,6 +3118,8 @@ CUresult cuMemcpyDtoH_v2(void *destination, CUdeviceptr source, size_t bytes)
 {
     CUcontext context;
     struct CudaAllocation *allocation;
+    struct CudaHostAllocation *host_allocation;
+    bool host_intersects = false;
     size_t offset;
     char error[512] = {0};
     CUresult owner_result = require_owner_thread();
@@ -2594,6 +3130,17 @@ CUresult cuMemcpyDtoH_v2(void *destination, CUdeviceptr source, size_t bytes)
         return result;
     if (!destination || !source)
         return CUDA_ERROR_INVALID_VALUE;
+    host_allocation = find_host_range(destination, bytes, &host_intersects);
+    if (host_intersects && !host_allocation)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (host_allocation && host_allocation->registered) {
+        if (!host_allocation_context_matches(host_allocation, context))
+            return CUDA_ERROR_INVALID_CONTEXT;
+        if (host_allocation->flags & CU_MEMHOSTREGISTER_READ_ONLY)
+            return CUDA_ERROR_INVALID_VALUE;
+        if (!host_range_has_protection(destination, bytes, VM_PROT_WRITE))
+            return CUDA_ERROR_INVALID_VALUE;
+    }
     result = find_buffer_range(context, source, bytes, &allocation, &offset);
     if (result != CUDA_SUCCESS)
         return result;
@@ -2689,12 +3236,16 @@ CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination,
     host_allocation = find_host_range(source, bytes, &host_intersects);
     if (!host_allocation && host_intersects)
         return CUDA_ERROR_INVALID_VALUE;
-    if (host_allocation && host_allocation->context != context)
+    if (host_allocation &&
+        !host_allocation_context_matches(host_allocation, context))
         return CUDA_ERROR_INVALID_CONTEXT;
+    if (host_allocation && host_allocation->registered &&
+        !host_range_has_protection(source, bytes, VM_PROT_READ))
+        return CUDA_ERROR_INVALID_VALUE;
     if (host_allocation)
         host_offset = (uintptr_t)source - (uintptr_t)host_allocation->pointer;
 
-    int backend_result = host_allocation
+    int backend_result = host_allocation && host_allocation->vk
         ? cuda_vk_buffer_upload_from_host_async(
               device_allocation->vk, device_offset, host_allocation->vk,
               host_offset, bytes, &serial, error, sizeof(error))
@@ -2743,9 +3294,16 @@ CUresult cuMemcpyDtoHAsync_v2(void *destination,
     host_allocation = find_host_range(destination, bytes, &host_intersects);
     if (!host_allocation && host_intersects)
         return CUDA_ERROR_INVALID_VALUE;
-    if (host_allocation && host_allocation->context != context)
+    if (host_allocation &&
+        !host_allocation_context_matches(host_allocation, context))
         return CUDA_ERROR_INVALID_CONTEXT;
-    if (host_allocation) {
+    if (host_allocation && host_allocation->registered) {
+        if (host_allocation->flags & CU_MEMHOSTREGISTER_READ_ONLY)
+            return CUDA_ERROR_INVALID_VALUE;
+        if (!host_range_has_protection(destination, bytes, VM_PROT_WRITE))
+            return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (host_allocation && host_allocation->vk) {
         host_offset = (uintptr_t)destination -
                       (uintptr_t)host_allocation->pointer;
         int backend_result = cuda_vk_buffer_download_to_host_async(
@@ -2756,9 +3314,8 @@ CUresult cuMemcpyDtoHAsync_v2(void *destination,
                                  error);
     }
 
-    /* Pageable destinations cannot safely receive a DMA write while their
-     * contents are externally observable. Preserve byte-for-byte semantics
-     * and return with the destination populated. */
+    /* Pageable and OS-registered external destinations are staged through
+     * the CPU. Do not let the Vulkan queue retain a caller-owned pointer. */
     result = cuStreamSynchronize(stream);
     if (result != CUDA_SUCCESS)
         return result;
@@ -3014,9 +3571,21 @@ CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *
     if (!live_module || live_module->context != context)
         return CUDA_ERROR_INVALID_HANDLE;
 
-    created = calloc(1, sizeof(*created));
+    /* A setting belongs to a kernel in a loaded module, including when
+     * separate callers resolve the same entry through different API paths. */
+    for (CUfunction item = g_functions; item; item = item->next) {
+        if (item->module == live_module && item->live && strcmp(item->name, name) == 0) {
+            *function = item;
+            return CUDA_SUCCESS;
+        }
+    }
+    size_t name_size = strlen(name) + 1;
+    if (name_size > SIZE_MAX - sizeof(*created))
+        return CUDA_ERROR_INVALID_VALUE;
+    created = calloc(1, sizeof(*created) + name_size);
     if (!created)
         return CUDA_ERROR_OUT_OF_MEMORY;
+    memcpy(created->name, name, name_size);
     result = read_kernel_parameters(live_module->image, live_module->image_size,
                                     name, created->parameters,
                                     &created->parameter_count);
@@ -3073,6 +3642,29 @@ CUresult cuFuncGetAttribute(int *value,
     *value = live_function->resource_values[attribute];
     return CUDA_SUCCESS;
 }
+
+CUresult cuFuncSetAttribute(CUfunction function, CUfunction_attribute attribute, int value)
+{
+    if ((int)attribute >= 9 && (int)attribute <= 15)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (attribute != CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES || value < 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    int static_bytes, device_limit;
+    CUresult result = cuFuncGetAttribute(&static_bytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+                                         function);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = cuDeviceGetAttribute(&device_limit, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+                                  0);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (static_bytes > device_limit || value > device_limit - static_bytes)
+        return CUDA_ERROR_INVALID_VALUE;
+    function->resource_values[attribute] = value;
+    function->resource_status[attribute] = CUDA_SUCCESS;
+    return CUDA_SUCCESS;
+}
+
 
 CUresult nvkCuFunctionGetParameterCount(CUfunction function, uint32_t *count)
 {
@@ -3159,9 +3751,11 @@ CUresult cuLaunchKernel(CUfunction function,
         return CUDA_ERROR_UNKNOWN;
     }
     record_stream_operation(context, stream, serial);
-    /* Preserve the synchronous default-stream behavior. Explicit streams return
-     * after a real queue submission and expose completion through the CUDA API. */
-    return stream ? CUDA_SUCCESS : wait_for_submission(context, serial);
+    /* Preserve the existing synchronous behavior for NULL/legacy. The
+     * per-thread default stream has an independent stream serial and returns
+     * asynchronously like an ordinary stream. */
+    return stream && stream != CU_STREAM_LEGACY
+               ? CUDA_SUCCESS : wait_for_submission(context, serial);
 }
 
 static void unload_module(CUmodule module)
@@ -3220,10 +3814,32 @@ static CUresult destroy_context_resources(CUcontext context)
     if (context->primary && context->primary_retain_count != 0)
         return CUDA_ERROR_INVALID_CONTEXT;
 
+    cuda_vk_context_set_wait_mode(context->vk, context_wait_mode(context));
     if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0) {
         fprintf(stderr, "cuda_subset: context destroy could not synchronize the GPU: %s\n",
                 error[0] ? error : "unknown Vulkan backend error");
         return CUDA_ERROR_UNKNOWN;
+    }
+
+    struct CudaHostAllocation **host_link = &g_host_allocations;
+    while (*host_link) {
+        struct CudaHostAllocation *allocation = *host_link;
+        if (allocation->context != context) {
+            host_link = &allocation->next;
+            continue;
+        }
+        if (allocation->registered &&
+            munlock((const void *)allocation->lock_start,
+                    allocation->lock_size) != 0) {
+            fprintf(stderr,
+                    "cuda_subset: context destroy could not unlock a registered host range: %s\n",
+                    strerror(errno));
+            return CUDA_ERROR_UNKNOWN;
+        }
+        *host_link = allocation->next;
+        if (!allocation->registered)
+            cuda_vk_buffer_destroy(allocation->vk);
+        free(allocation);
     }
 
     nvk_driver_link_context_destroy(context->handle);
@@ -3272,18 +3888,6 @@ static CUresult destroy_context_resources(CUcontext context)
             continue;
         }
         *allocation_link = allocation->next;
-        cuda_vk_buffer_destroy(allocation->vk);
-        free(allocation);
-    }
-
-    struct CudaHostAllocation **host_link = &g_host_allocations;
-    while (*host_link) {
-        struct CudaHostAllocation *allocation = *host_link;
-        if (allocation->context != context) {
-            host_link = &allocation->next;
-            continue;
-        }
-        *host_link = allocation->next;
         cuda_vk_buffer_destroy(allocation->vk);
         free(allocation);
     }
@@ -3345,6 +3949,8 @@ static const char *error_name(CUresult error)
     case CUDA_ERROR_INVALID_HANDLE: return "CUDA_ERROR_INVALID_HANDLE";
     case CUDA_ERROR_NOT_FOUND: return "CUDA_ERROR_NOT_FOUND";
     case CUDA_ERROR_NOT_READY: return "CUDA_ERROR_NOT_READY";
+    case CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED: return "CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED";
+    case CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED: return "CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED";
     case CUDA_ERROR_NOT_SUPPORTED: return "CUDA_ERROR_NOT_SUPPORTED";
     case CUDA_ERROR_UNKNOWN: return "CUDA_ERROR_UNKNOWN";
     default: return NULL;
@@ -3369,6 +3975,8 @@ static const char *error_description(CUresult error)
     case CUDA_ERROR_INVALID_HANDLE: return "the module or function handle is invalid";
     case CUDA_ERROR_NOT_FOUND: return "the requested kernel function was not found";
     case CUDA_ERROR_NOT_READY: return "the requested stream or event work has not completed";
+    case CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED: return "the host memory range overlaps a host allocation or a registered host range";
+    case CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED: return "the host pointer is not the base of a registered host range";
     case CUDA_ERROR_NOT_SUPPORTED: return "the requested CUDA Driver API operation is outside the implemented subset";
     case CUDA_ERROR_UNKNOWN: return "the NVK Vulkan backend reported an error";
     default: return "unknown CUDA subset error";

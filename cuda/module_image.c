@@ -13,7 +13,7 @@
 #include <string.h>
 
 #define NVK_CUBIN_MAX_SIZE (256u * 1024u * 1024u)
-#define NVK_PTX_MAX_SIZE (16u * 1024u * 1024u)
+#define NVK_PTX_MAX_SIZE (64u * 1024u * 1024u)
 #define NVK_FATBIN_MAX_SIZE (256u * 1024u * 1024u)
 #define NVK_FATBIN_WRAPPER_MAGIC UINT32_C(0x466243b1)
 #define NVK_FATBIN_MAGIC UINT32_C(0xba55ed50)

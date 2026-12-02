@@ -203,7 +203,7 @@ int main(int argc, char **argv)
     }
     if (!check_nvvm(nvvmGetCompiledResultSize(program, &ptx_size),
                     "nvvmGetCompiledResultSize") ||
-        ptx_size < 2 || ptx_size > 16u * 1024u * 1024u) {
+        ptx_size < 2 || ptx_size > 64u * 1024u * 1024u) {
         fprintf(stderr, "compiled PTX size is invalid: %zu\n", ptx_size);
         goto cleanup;
     }

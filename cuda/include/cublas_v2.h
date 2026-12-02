@@ -1,6 +1,7 @@
 #ifndef CUBLAS_V2_H
 #define CUBLAS_V2_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -33,11 +34,32 @@ typedef enum cublasPointerMode_t {
     CUBLAS_POINTER_MODE_DEVICE = 1
 } cublasPointerMode_t;
 
+/* Values match NVIDIA cuBLAS 12.9 cublasMath_t. */
+typedef enum cublasMath_t {
+    CUBLAS_DEFAULT_MATH = 0,
+    CUBLAS_TENSOR_OP_MATH = 1,
+    CUBLAS_PEDANTIC_MATH = 2,
+    CUBLAS_TF32_TENSOR_OP_MATH = 3,
+    CUBLAS_FP32_EMULATED_BF16X9_MATH = 4,
+    CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION = 16
+} cublasMath_t;
+
 typedef enum cublasFillMode_t {
     CUBLAS_FILL_MODE_LOWER = 0,
     CUBLAS_FILL_MODE_UPPER = 1,
     CUBLAS_FILL_MODE_FULL = 2
 } cublasFillMode_t;
+
+/* Values match NVIDIA cuBLAS 12.9 cublasSideMode_t and cublasDiagType_t. */
+typedef enum cublasSideMode_t {
+    CUBLAS_SIDE_LEFT = 0,
+    CUBLAS_SIDE_RIGHT = 1
+} cublasSideMode_t;
+
+typedef enum cublasDiagType_t {
+    CUBLAS_DIAG_NON_UNIT = 0,
+    CUBLAS_DIAG_UNIT = 1
+} cublasDiagType_t;
 
 /* Shared with CUDA library_types.h and used by cuBLAS/cuBLASLt GetProperty. */
 typedef enum libraryPropertyType_t {
@@ -187,6 +209,22 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemm_v2(cublasHandle_t handle,
                                                      const float *beta,
                                                      float *c,
                                                      int ldc);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemmBatched(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m,
+    int n,
+    int k,
+    const float *alpha,
+    const float *const Aarray[],
+    int lda,
+    const float *const Barray[],
+    int ldb,
+    const float *beta,
+    float *const Carray[],
+    int ldc,
+    int batchCount);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasGemmEx(cublasHandle_t handle,
                                                     cublasOperation_t transa,
                                                     cublasOperation_t transb,
@@ -206,6 +244,14 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasGemmEx(cublasHandle_t handle,
                                                     int ldc,
                                                     cublasComputeType_t compute_type,
                                                     cublasGemmAlgo_t algorithm);
+/* Pointer arrays and the matrices they reference are in device memory. */
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasGemmBatchedEx(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int m, int n, int k, const void *alpha,
+    const void *const a_array[], cudaDataType a_type, int lda,
+    const void *const b_array[], cudaDataType b_type, int ldb,
+    const void *beta, void *const c_array[], cudaDataType c_type, int ldc,
+    int batch_count, cublasComputeType_t compute_type, cublasGemmAlgo_t algorithm);
 /* Strided-batched offsets are measured in elements; zero strides are invalid. */
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemmStridedBatched(
     cublasHandle_t handle,
@@ -226,6 +272,20 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemmStridedBatched(
     int ldc,
     long long int stride_c,
     int batch_count);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasStrsmBatched(
+    cublasHandle_t handle,
+    cublasSideMode_t side,
+    cublasFillMode_t uplo,
+    cublasOperation_t trans,
+    cublasDiagType_t diag,
+    int m,
+    int n,
+    const float *alpha,
+    const float *const Aarray[],
+    int lda,
+    float *const Barray[],
+    int ldb,
+    int batchCount);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasGemmStridedBatchedEx(
     cublasHandle_t handle,
     cublasOperation_t transa,
@@ -258,6 +318,13 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSetStream_v2(cublasHandle_t handle,
                                                          cudaStream_t stream);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasGetStream_v2(cublasHandle_t handle,
                                                          cudaStream_t *stream);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSetWorkspace_v2(cublasHandle_t handle,
+                                                             void *workspace,
+                                                             size_t workspace_size_in_bytes);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSetMathMode(cublasHandle_t handle,
+                                                         cublasMath_t mode);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasGetMathMode(cublasHandle_t handle,
+                                                         cublasMath_t *mode);
 CUBLASAPI const char *CUBLASWINAPI cublasGetStatusName(cublasStatus_t status);
 CUBLASAPI const char *CUBLASWINAPI cublasGetStatusString(cublasStatus_t status);
 
@@ -269,6 +336,7 @@ CUBLASAPI const char *CUBLASWINAPI cublasGetStatusString(cublasStatus_t status);
 #define cublasGetPointerMode cublasGetPointerMode_v2
 #define cublasSetStream cublasSetStream_v2
 #define cublasGetStream cublasGetStream_v2
+#define cublasSetWorkspace cublasSetWorkspace_v2
 #endif
 
 #ifdef __cplusplus

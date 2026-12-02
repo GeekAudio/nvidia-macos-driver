@@ -1,6 +1,7 @@
 #include <cuda_runtime_api.h>
 #include <cudnn.h>
 
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -760,6 +761,17 @@ static int check_nhwc_layout(cudnnHandle_t handle, cudaStream_t stream,
         descriptor, CUDNN_DATA_FLOAT, kLayoutN, kLayoutC, kLayoutH, kLayoutW,
         stride[0], stride[1], stride[2], stride[3]));
   }
+  {
+    size_t descriptor_bytes = 0;
+    if (cudnnGetTensorSizeInBytes(descriptor, &descriptor_bytes) !=
+            CUDNN_STATUS_SUCCESS ||
+        descriptor_bytes != storage_count * sizeof(float)) {
+      fprintf(stderr,
+              "%s layout: tensor span is %zu bytes, expected %zu bytes\n",
+              layout_name, descriptor_bytes, storage_count * sizeof(float));
+      goto cleanup;
+    }
+  }
   if (!guarded_create(&x, x_values, storage_count) ||
       !guarded_create(&y, y_initial, storage_count) ||
       !guarded_create(&dy, dy_values, storage_count) ||
@@ -856,6 +868,105 @@ cleanup:
   free(dy_values);
   free(y_initial);
   free(x_values);
+  return passed;
+}
+
+static int check_tensor_size_queries(void) {
+  cudnnTensorDescriptor_t descriptor = NULL;
+  cudnnTensorDescriptor_t stale_descriptor = NULL;
+  const size_t sentinel = (size_t)0x5a5a5a5au;
+  size_t bytes = sentinel;
+  cudnnStatus_t status;
+  int passed = 0;
+
+  status = cudnnCreateTensorDescriptor(&descriptor);
+  if (status != CUDNN_STATUS_SUCCESS) {
+    fprintf(stderr, "tensor-size: create failed: %s (%d)\n",
+            cudnnGetErrorString(status), (int)status);
+    goto cleanup;
+  }
+  status = cudnnGetTensorSizeInBytes(descriptor, &bytes);
+  if (status != CUDNN_STATUS_BAD_PARAM || bytes != sentinel) {
+    fprintf(stderr,
+            "tensor-size: unconfigured descriptor returned %d and %zu\n",
+            (int)status, bytes);
+    goto cleanup;
+  }
+  if (cudnnGetTensorSizeInBytes(descriptor, NULL) != CUDNN_STATUS_BAD_PARAM) {
+    fprintf(stderr, "tensor-size: null output pointer was not rejected\n");
+    goto cleanup;
+  }
+
+  status = cudnnSetTensor4dDescriptor(descriptor, CUDNN_TENSOR_NCHW,
+                                      CUDNN_DATA_FLOAT, 2, 3, 2, 3);
+  if (status != CUDNN_STATUS_SUCCESS ||
+      cudnnGetTensorSizeInBytes(descriptor, &bytes) != CUDNN_STATUS_SUCCESS ||
+      bytes != 36u * sizeof(float)) {
+    fprintf(stderr, "tensor-size: contiguous NCHW span mismatch (%zu bytes)\n",
+            bytes);
+    goto cleanup;
+  }
+
+  status = cudnnSetTensor4dDescriptorEx(
+      descriptor, CUDNN_DATA_FLOAT, 2, 3, 2, 3, 18, 1, 9, 3);
+  if (status != CUDNN_STATUS_SUCCESS ||
+      cudnnGetTensorSizeInBytes(descriptor, &bytes) != CUDNN_STATUS_SUCCESS ||
+      bytes != 36u * sizeof(float)) {
+    fprintf(stderr, "tensor-size: tight NHWC span mismatch (%zu bytes)\n",
+            bytes);
+    goto cleanup;
+  }
+
+  status = cudnnSetTensor4dDescriptorEx(
+      descriptor, CUDNN_DATA_FLOAT, 2, 3, 2, 3, 23, 1, 9, 3);
+  if (status != CUDNN_STATUS_SUCCESS ||
+      cudnnGetTensorSizeInBytes(descriptor, &bytes) != CUDNN_STATUS_SUCCESS ||
+      bytes != 41u * sizeof(float)) {
+    fprintf(stderr, "tensor-size: padded NHWC span mismatch (%zu bytes)\n",
+            bytes);
+    goto cleanup;
+  }
+
+  status = cudnnSetTensor4dDescriptorEx(
+      descriptor, CUDNN_DATA_FLOAT, 2, 3, 2, 3, -1, 1, 9, 3);
+  if (status != CUDNN_STATUS_BAD_PARAM ||
+      cudnnGetTensorSizeInBytes(descriptor, &bytes) != CUDNN_STATUS_SUCCESS ||
+      bytes != 41u * sizeof(float)) {
+    fprintf(stderr,
+            "tensor-size: negative-stride failure changed prior descriptor\n");
+    goto cleanup;
+  }
+
+  status = cudnnSetTensor4dDescriptorEx(
+      descriptor, CUDNN_DATA_FLOAT, 2, 1, 2, 1, INT_MAX, 0, 1, 0);
+  if (status != CUDNN_STATUS_NOT_SUPPORTED ||
+      cudnnGetTensorSizeInBytes(descriptor, &bytes) != CUDNN_STATUS_SUCCESS ||
+      bytes != 41u * sizeof(float)) {
+    fprintf(stderr,
+            "tensor-size: >2-Giga-element span was not rejected atomically\n");
+    goto cleanup;
+  }
+
+  stale_descriptor = descriptor;
+  status = cudnnDestroyTensorDescriptor(descriptor);
+  descriptor = NULL;
+  if (status != CUDNN_STATUS_SUCCESS) {
+    fprintf(stderr, "tensor-size: destroy failed: %s (%d)\n",
+            cudnnGetErrorString(status), (int)status);
+    goto cleanup;
+  }
+  bytes = sentinel;
+  if (cudnnGetTensorSizeInBytes(stale_descriptor, &bytes) !=
+          CUDNN_STATUS_BAD_PARAM ||
+      bytes != sentinel) {
+    fprintf(stderr, "tensor-size: destroyed descriptor was not rejected\n");
+    goto cleanup;
+  }
+  puts("PASS tensor size: contiguous, tight/padded strides, errors, lifecycle");
+  passed = 1;
+cleanup:
+  if (descriptor)
+    (void)cudnnDestroyTensorDescriptor(descriptor);
   return passed;
 }
 
@@ -973,6 +1084,8 @@ int main(void) {
   }
 
   CHECK_CUDNN(cudnnCreate(&handle));
+  if (!check_tensor_size_queries())
+    goto cleanup;
   CHECK_CUDNN(cudnnCreateTensorDescriptor(&descriptor));
   CHECK_CUDNN(cudnnSetTensor4dDescriptor(descriptor, CUDNN_TENSOR_NCHW,
                                          CUDNN_DATA_FLOAT, kN, kC, kH, kW));

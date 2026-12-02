@@ -267,7 +267,7 @@ checksum_path="$archive_path.sha256"
 [[ ! -e $archive_path && ! -L $archive_path ]] || fail "refusing to replace $archive_path"
 [[ ! -e $checksum_path && ! -L $checksum_path ]] || fail "refusing to replace $checksum_path"
 
-for tool in clang codesign lipo otool shasum sort tar; do
+for tool in clang codesign lipo otool python3 shasum sort tar; do
     command -v "$tool" >/dev/null 2>&1 || fail "required macOS tool is missing: $tool"
 done
 
@@ -339,7 +339,18 @@ required_build_files=(
     matmul
     runtime_matmul
     gemm_ex
+    cublas_gemm_batched_ex
+    cublas_strsm_batched
     cublaslt_matmul
+    blas_handle
+    default_stream_handles
+    pitched_copy
+    pitched_alloc
+    device_attributes
+    device_pci
+    device_flags
+    runtime_capabilities
+    occupancy
     ggml_scale_driver
     runtime_vector_add
     cudnn_forward
@@ -353,6 +364,7 @@ required_build_files=(
     async_memory
     fft
     make_nvfatbin
+    host_register
 )
 for name in "${required_build_files[@]}"; do
     [[ -f $BUILD_DIR/$name && ! -L $BUILD_DIR/$name ]] || fail "missing built file: $BUILD_DIR/$name"
@@ -426,7 +438,23 @@ copy_source cuda/matmul.c examples/matmul.c
 copy_source cuda/runtime_vector_add.cpp examples/runtime_vector_add.cpp
 copy_source cuda/tests/runtime_matmul.c tests/runtime_matmul.c
 copy_source cuda/tests/gemm_ex.c tests/gemm_ex.c
+copy_source cuda/tests/cublas_gemm_batched_ex.c tests/cublas_gemm_batched_ex.c
+copy_source cuda/tests/cublas_strsm_batched.c tests/cublas_strsm_batched.c
 copy_source cuda/tests/cublaslt_matmul.c tests/cublaslt_matmul.c
+for component in blas_handle default_stream_handles pitched_copy pitched_alloc device_attributes device_pci device_flags; do
+    copy_source "cuda/tests/$component.c" "tests/$component.c"
+done
+copy_source cuda/tests/runtime_capabilities.c tests/runtime_capabilities.c
+copy_source cuda/tests/occupancy.cpp tests/occupancy.cpp
+copy_source cuda/tests/occupancy_kernel.cu tests/occupancy_kernel.cu
+copy_source cuda/runtime_occupancy.c cuda/runtime_occupancy.c
+for component in README.md CMakeLists.txt build-backend.cmake ggml_graph_client.cpp ggml_q4k_preflight.cpp source.sha256; do
+    copy_source "cuda/tests/ggml-graph/$component" "tests/ggml-graph/$component"
+done
+copy_source cuda/tests/ggml-graph/build-operator-probe.sh tests/ggml-graph/build-operator-probe.sh 755
+copy_source cuda/kernels/compile-cu-object.sh bin/compile-cu-object 755
+copy_source cuda/tests/verify_host_entries_test.py tests/verify_host_entries_test.py
+copy_source cuda/kernels/verify_host_entries.py bin/verify_host_entries.py 755
 for component in README.md scale_driver.c scale_ggml_wrapper.cpp scale.sm_86.cubin LICENSE.llama.cpp; do
     copy_source "cuda/tests/llama-scale/$component" "tests/llama-scale/$component"
 done
@@ -438,6 +466,9 @@ copy_source cuda/tests/cudnn_forward.c tests/cudnn_forward.c
 copy_source cuda/tests/cudnn_backward.c tests/cudnn_backward.c
 copy_source cuda/tests/cudnn_graph.c tests/cudnn_graph.c
 copy_source cuda/tests/cudnn_softmax.c tests/cudnn_softmax.c
+copy_source cuda/runtime_host_register.c cuda/runtime_host_register.c
+copy_source cuda/runtime_internal.h cuda/runtime_internal.h
+copy_source cuda/tests/host_register.c tests/host_register.c
 copy_source cuda/cudnn_api.c cuda/cudnn_api.c
 copy_source cuda/tests/cudnn_frontend.cpp tests/cudnn_frontend.cpp
 copy_source cuda/tests/numba_cuda.py tests/numba_cuda.py
@@ -454,11 +485,23 @@ copy_source cuda/tests/fft.c tests/fft.c
 copy_source cuda/tests/clang_host_compat.h tests/clang_host_compat.h
 copy_source cuda/tests/make_nvfatbin.c tests/make_nvfatbin.c
 
-for component in README.md gemm.cu gemm_abi.h gemm.ptx gemm.sm_86.cubin; do
+for component in README.md gemm.cu gemm_abi.h gemm.ptx gemm.sm_86.cubin \
+    gemm_device_helpers.h gemm_type_codes.h gemm_batched_ptrarray.cu \
+    gemm_batched_ptrarray_abi.h gemm_batched_ptrarray.ptx \
+    gemm_batched_ptrarray.sm_86.cubin; do
     copy_source "cuda/kernels/cublaslt/$component" "cuda/kernels/cublaslt/$component"
 done
-for component in build_ptx.sh build_cubin.sh rebuild.sh verify_cubin.py; do
+for component in build_ptx.sh build_cubin.sh rebuild.sh build_ptrarray_ptx.sh \
+    build_ptrarray_cubin.sh rebuild_ptrarray.sh verify_cubin.py; do
     copy_source "cuda/kernels/cublaslt/$component" "cuda/kernels/cublaslt/$component" 755
+done
+
+for component in README.md strsm_batched_abi.h strsm_batched.cu \
+    strsm_batched.ptx strsm_batched.sm_86.cubin; do
+    copy_source "cuda/kernels/cublas/$component" "cuda/kernels/cublas/$component"
+done
+for component in build_strsm_ptx.sh build_strsm_cubin.sh rebuild_strsm.sh; do
+    copy_source "cuda/kernels/cublas/$component" "cuda/kernels/cublas/$component" 755
 done
 
 copy_source cuda/kernels/README.md cuda/kernels/README.md
@@ -820,6 +863,26 @@ verify_sha256 "$REPO_ROOT/cuda/kernels/cublaslt/gemm.ptx" \
     e269435c84abf77056cf4be6b4379f6388ef05b03304fb23321537c46f8d3387
 verify_sha256 "$REPO_ROOT/cuda/kernels/cublaslt/gemm.sm_86.cubin" \
     583a4ccb52b0eb7fb1c577951a07688a1977dc94a6d53459422ce6d70024da56
+verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cublaslt/gemm_batched_ptrarray.ptx" \
+    nvk_cublas_gemm_batched_ptrarray 8
+verify_sha256 "$REPO_ROOT/cuda/kernels/cublaslt/gemm_batched_ptrarray.ptx" \
+    8f38617163028130ebf63916dbb016e5c0395f8329cd3f6e50d6f71d22406d9e
+verify_sha256 "$REPO_ROOT/cuda/kernels/cublaslt/gemm_batched_ptrarray.sm_86.cubin" \
+    7cbd7f01c71a574b105b45caab2eeb0c3b11a9e972c62310d7b30b85e6c52221
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cublas_gemm_batched_ptrarray --parameter-size 80 \
+    --ptx "$REPO_ROOT/cuda/kernels/cublaslt/gemm_batched_ptrarray.ptx" \
+    --cubin "$REPO_ROOT/cuda/kernels/cublaslt/gemm_batched_ptrarray.sm_86.cubin" ||
+    fail 'batched GEMM PTX/cubin ABI verification failed'
+verify_sha256 "$REPO_ROOT/cuda/kernels/cublas/strsm_batched.ptx" \
+    ee9a8308001caec9e6e13499fe52e459e1b03e063a8a468ba4fe6f0228b1751b
+verify_sha256 "$REPO_ROOT/cuda/kernels/cublas/strsm_batched.sm_86.cubin" \
+    0d8b22f37a5b699595827699267e93e8da9ce14a71332391130619db533bb1db
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cublas_strsm_batched --parameter-size 56 \
+    --ptx "$REPO_ROOT/cuda/kernels/cublas/strsm_batched.ptx" \
+    --cubin "$REPO_ROOT/cuda/kernels/cublas/strsm_batched.sm_86.cubin" ||
+    fail 'batched STRSM PTX/cubin ABI verification failed'
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/conv2d_f32.ptx" nvk_cudnn_conv2d_f32
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/conv2d_backward_f32.ptx" nvk_cudnn_conv2d_backward_f32
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.ptx" nvk_cudnn_softmax_f32
@@ -899,7 +962,22 @@ From this extracted directory, run:
   ./bin/runtime_launch_config ./cuda/kernels/vector_add.sm_86.cubin
   NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin ./bin/runtime_matmul
   NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin ./bin/gemm_ex
+  NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin \
+    NVK_CUBLAS_GEMM_BATCHED_EX_CUBIN=./cuda/kernels/cublaslt/gemm_batched_ptrarray.sm_86.cubin \
+    ./bin/cublas_gemm_batched_ex
+  NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin \
+    NVK_CUBLAS_STRSM_BATCHED_CUBIN=./cuda/kernels/cublas/strsm_batched.sm_86.cubin \
+    ./bin/cublas_strsm_batched
   ./bin/cublaslt_matmul
+  ./bin/pitched_alloc
+  ./bin/pitched_copy
+  ./bin/device_pci
+  ./bin/device_attributes
+  ./bin/device_flags
+  ./bin/runtime_capabilities
+  ./bin/occupancy
+  ./bin/default_stream_handles
+  ./bin/blas_handle
   ./bin/ggml_scale_driver ./tests/llama-scale/scale.sm_86.cubin
   NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin ./bin/cudnn_forward
   NVK_CUDNN_SOFTMAX_CUBIN=./cuda/kernels/cudnn/softmax_f32.sm_86.cubin ./bin/cudnn_softmax
@@ -912,6 +990,7 @@ From this extracted directory, run:
   ./bin/library_streams
   ./bin/async_memory
   ./bin/fft
+  ./bin/host_register ./cuda/kernels/vector_add.sm_86.cubin
 
 Each executable has an @loader_path runpath to the libraries in ./bin.
 The cuBLAS, cuDNN and cuFFT libraries locate their default fixtures relative
@@ -969,10 +1048,27 @@ The implementation supports one owner thread. Explicit streams queue kernels
 on one NVK compute queue and support event-based ordering and completion.
 Pinned host transfers, device copies and fills can be submitted on streams.
 Use an event or synchronize before accessing their results. Ordinary pageable
-host downloads complete before the call returns. The cuFFT subset executes
+host downloads complete before the call returns. cudaHostRegister page-locks
+ordinary host memory with the OS for Portable and ReadOnly use. HtoD uploads
+copy into backend staging before returning, while DtoH downloads complete
+before returning. External host-range mapping, Mapped and IoMemory registration
+are not supported. cudaHostGetDevicePointer
+returns a device address only for the SDK's own Vulkan-backed cudaHostAlloc
+buffers; it does not fabricate an alias for externally registered pointers.
+The cuFFT subset executes
 batched, contiguous FP32 1D transforms on the GPU, including in-place real
 transforms with cuFFT padding. The cuBLAS subset provides FP32, FP16, and
-BF16 GEMM, including strided batches. The cuDNN subset
+BF16 GEMM, including strided batches and `cublasGemmBatchedEx` device-pointer
+arrays. The pointer-array path supports FP32/FP16/BF16 inputs with FP32
+accumulation, FP32 output, host alpha/beta, and the default algorithm;
+`cublasSgemmBatched` shares its FP32 implementation. The caller supplies valid
+device-resident A/B/C arrays and non-overlapping C outputs. See
+`tests/cublas_gemm_batched_ex.c` and `cuda/kernels/cublaslt/README.md`.
+The cuBLAS subset also provides FP32 `cublasStrsmBatched` for left/right,
+upper/lower, N/T/C and unit/non-unit triangular solves. Its A/B pointer arrays
+remain device-resident and are consumed in the selected stream. See
+`tests/cublas_strsm_batched.c` and `cuda/kernels/cublas/README.md`.
+The cuDNN subset
 provides FP32 NCHW/OIHW forward convolution and backward-data / backward-filter
 operations using ALGO_1, plus FP32 softmax forward/backward for INSTANCE and
 CHANNEL modes. The Backend API executes FP32 convolution, matrix
@@ -1005,6 +1101,11 @@ the default epilogue and one zero-workspace heuristic algorithm. Other types,
 compute modes, epilogues, pointer modes, batch modes, and algorithms are not
 implemented. The cubin path can be overridden with
 `NVK_CUBLASLT_GEMM_CUBIN`.
+
+The operator graph guide in tests/ggml-graph/README.md includes an application
+that calls ggml_backend_graph_compute. Use bin/compile-cu-object with official
+CUDA headers, libdevice and the NVIDIA link and fatbin libraries to compile
+external .cu translation units to native macOS objects on this host.
 
 The command above runs the checked-in llama.cpp b12921 `scale.cu` FP32 cubin
 directly through the Driver API. It checks 10 input/layout/stride/tail cases,
@@ -1280,6 +1381,8 @@ if ! grep -q "^$package_name/SHA256SUMS$" "$stage/archive-files.txt"; then
     fail 'archive is missing SHA256SUMS'
 fi
 for relative_file in \
+    bin/compile-cu-object \
+    bin/verify_host_entries.py \
     bin/libnvvm_nvk.dylib \
     bin/libnvvm.dylib \
     bin/nvvm_compile \
@@ -1289,12 +1392,40 @@ for relative_file in \
     bin/libcublasLt_nvk.dylib \
     bin/libcublasLt.dylib \
     bin/cublaslt_matmul \
+    bin/cublas_gemm_batched_ex \
+    bin/cublas_strsm_batched \
     bin/ggml_scale_driver \
     tests/llama-scale/scale.sm_86.cubin \
     tests/llama-scale/LICENSE.llama.cpp \
     tests/cublaslt_matmul.c \
+    tests/cublas_gemm_batched_ex.c \
+    tests/cublas_strsm_batched.c \
     include/cublasLt.h \
+    include/cublas_v2.h \
+    cuda/kernels/cublaslt/README.md \
+    cuda/kernels/cublaslt/gemm.cu \
+    cuda/kernels/cublaslt/gemm_abi.h \
+    cuda/kernels/cublaslt/gemm.ptx \
     cuda/kernels/cublaslt/gemm.sm_86.cubin \
+    cuda/kernels/cublaslt/gemm_batched_ptrarray_abi.h \
+    cuda/kernels/cublaslt/gemm_batched_ptrarray.cu \
+    cuda/kernels/cublaslt/gemm_batched_ptrarray.ptx \
+    cuda/kernels/cublaslt/gemm_batched_ptrarray.sm_86.cubin \
+    cuda/kernels/cublaslt/gemm_batched_ptrarray_abi.h \
+    cuda/kernels/cublaslt/gemm_device_helpers.h \
+    cuda/kernels/cublaslt/gemm_type_codes.h \
+    cuda/kernels/cublaslt/build_ptrarray_ptx.sh \
+    cuda/kernels/cublaslt/build_ptrarray_cubin.sh \
+    cuda/kernels/cublaslt/rebuild_ptrarray.sh \
+    cuda/kernels/cublaslt/verify_cubin.py \
+    cuda/kernels/cublas/README.md \
+    cuda/kernels/cublas/strsm_batched_abi.h \
+    cuda/kernels/cublas/strsm_batched.cu \
+    cuda/kernels/cublas/strsm_batched.ptx \
+    cuda/kernels/cublas/strsm_batched.sm_86.cubin \
+    cuda/kernels/cublas/build_strsm_ptx.sh \
+    cuda/kernels/cublas/build_strsm_cubin.sh \
+    cuda/kernels/cublas/rebuild_strsm.sh \
     bin/cudnn_backward \
     bin/cudnn_graph \
     bin/cudnn_softmax \
@@ -1314,7 +1445,19 @@ for relative_file in \
     cuda/kernels/cudnn/pointwise_f32.sm_86.cubin \
     bin/clang_host_vector_add \
     bin/runtime_launch_config \
+    bin/device_flags \
+    bin/runtime_capabilities \
+    bin/occupancy \
+    bin/host_register \
     tests/runtime_launch_config.c \
+    tests/device_flags.c \
+    tests/runtime_capabilities.c \
+    tests/occupancy.cpp \
+    tests/occupancy_kernel.cu \
+    cuda/runtime_occupancy.c \
+    tests/host_register.c \
+    cuda/runtime_host_register.c \
+    cuda/runtime_internal.h \
     bin/make_nvfatbin \
     tests/clang_host_stub.cu \
     tests/clang_host_compat.h \

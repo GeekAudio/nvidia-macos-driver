@@ -14,27 +14,27 @@ def fail(message):
     raise SystemExit(f"verify_cubin: {message}")
 
 
-def verify_ptx(path):
+def verify_ptx(path, entry=ENTRY, parameter_size=PARAM_SIZE):
     text = Path(path).read_text()
     if not re.search(r"^\s*\.target\s+sm_86\s*$", text, re.MULTILINE):
         fail("PTX target is not sm_86")
     match = re.search(
-        rf"(?s)^\s*\.visible\s+\.entry\s+{ENTRY}\s*\((.*?)\)\s*\{{",
+        rf"(?s)^\s*\.visible\s+\.entry\s+{re.escape(entry)}\s*\((.*?)\)\s*\{{",
         text,
         re.MULTILINE,
     )
     if not match:
-        fail(f"PTX entry {ENTRY} is missing")
+        fail(f"PTX entry {entry} is missing")
     parameter_sizes = [
         int(value)
         for value in re.findall(r"\.b8\s+[A-Za-z0-9_$]+\s*\[\s*(\d+)\s*\]", match.group(1))
     ]
-    if parameter_sizes != [PARAM_SIZE]:
-        fail(f"PTX entry parameters are {parameter_sizes}, expected one {PARAM_SIZE}-byte struct")
-    print(f"PTX: {ENTRY}, sm_86, one {PARAM_SIZE}-byte parameter")
+    if parameter_sizes != [parameter_size]:
+        fail(f"PTX entry parameters are {parameter_sizes}, expected one {parameter_size}-byte struct")
+    print(f"PTX: {entry}, sm_86, one {parameter_size}-byte parameter")
 
 
-def verify_cubin(path):
+def verify_cubin(path, entry=ENTRY, parameter_size=PARAM_SIZE):
     data = Path(path).read_bytes()
     if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01":
         fail("not little-endian ELF64")
@@ -74,9 +74,9 @@ def verify_cubin(path):
             fail(f"section {name} exceeds file bounds")
         sections[name] = (section_type, data[offset : offset + size] if section_type != 8 else b"")
 
-    if f".text.{ENTRY}" not in sections:
-        fail(f".text.{ENTRY} is missing")
-    info_name = f".nv.info.{ENTRY}"
+    if f".text.{entry}" not in sections:
+        fail(f".text.{entry} is missing")
+    info_name = f".nv.info.{entry}"
     if info_name not in sections or sections[info_name][0] != 0x70000000:
         fail(f"{info_name} is missing or has the wrong section type")
 
@@ -105,22 +105,24 @@ def verify_cubin(path):
             fail(f"unsupported .nv.info record format {record_format:#x}")
     if offset != len(info):
         fail("trailing bytes in .nv.info section")
-    if parameters != [(0, 0, PARAM_SIZE)]:
-        fail(f"EIATTR_KPARAM_INFO is {parameters}, expected [(0, 0, {PARAM_SIZE})]")
-    print(f"ELF: sm_86 cubin, .text.{ENTRY}, KPARAM_INFO={parameters[0][2]} bytes")
+    if parameters != [(0, 0, parameter_size)]:
+        fail(f"EIATTR_KPARAM_INFO is {parameters}, expected [(0, 0, {parameter_size})]")
+    print(f"ELF: sm_86 cubin, .text.{entry}, KPARAM_INFO={parameters[0][2]} bytes")
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--entry", default=ENTRY)
+    parser.add_argument("--parameter-size", type=int, default=PARAM_SIZE)
     parser.add_argument("--ptx")
     parser.add_argument("--cubin")
     args = parser.parse_args()
     if not args.ptx and not args.cubin:
         parser.error("provide --ptx and/or --cubin")
     if args.ptx:
-        verify_ptx(args.ptx)
+        verify_ptx(args.ptx, args.entry, args.parameter_size)
     if args.cubin:
-        verify_cubin(args.cubin)
+        verify_cubin(args.cubin, args.entry, args.parameter_size)
 
 
 if __name__ == "__main__":

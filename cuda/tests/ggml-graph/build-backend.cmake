@@ -1,0 +1,74 @@
+# Match b12921's backend source selection, including its generated template list.
+set(cuda_src "${GGML_SOURCE_DIR}/src/ggml-cuda")
+file(SHA256 "${cuda_src}/CMakeLists.txt" source_rules_sha)
+file(SHA256 "${GGML_SOURCE_DIR}/cmake/common.cmake" common_rules_sha)
+if(NOT source_rules_sha STREQUAL "2ded7ecb6f9aecc42621724c8a134a6ce0a1804a0bec2b9d738a319b64f734bb" OR
+   NOT common_rules_sha STREQUAL "f4d28f9aa50c19c1f2d3839cffe8a75eba6fdd9e1622da9d939dcde909888361")
+    message(FATAL_ERROR "The CUDA source-selection rules differ from llama.cpp b12921")
+endif()
+
+set(NVK_CUDA_SDK_BIN "$ENV{NVK_CUDA_SDK_BIN}" CACHE PATH "Native macOS CUDA SDK binaries")
+set(COMPILE_CU_OBJECT "$ENV{COMPILE_CU_OBJECT}" CACHE FILEPATH "CUDA to Mach-O compiler wrapper")
+if(NOT COMPILE_CU_OBJECT)
+    set(COMPILE_CU_OBJECT "${NVK_CUDA_SDK_BIN}/compile-cu-object")
+endif()
+get_filename_component(compiler_dir "${COMPILE_CU_OBJECT}" DIRECTORY)
+set(entry_checker "$ENV{ENTRY_CHECKER}")
+if(NOT entry_checker)
+    set(entry_checker "${compiler_dir}/verify_host_entries.py")
+endif()
+set(CUBLAS_INCLUDE "$ENV{CUBLAS_INCLUDE}" CACHE PATH "Official cuBLAS headers")
+set(NVML_INCLUDE "$ENV{NVML_INCLUDE}" CACHE PATH "Official NVML headers")
+foreach(input IN ITEMS "${COMPILE_CU_OBJECT}" "${entry_checker}" "${CUBLAS_INCLUDE}/cublas_v2.h" "${NVML_INCLUDE}/nvml.h")
+    if(NOT EXISTS "${input}")
+        message(FATAL_ERROR "Missing CUDA backend build input ${input}")
+    endif()
+endforeach()
+
+set(GGML_CUDA_FA_QUANTS "q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3")
+include("${GGML_SOURCE_DIR}/cmake/common.cmake")
+ggml_cuda_fattn_instances("${cuda_src}" attention_sources)
+file(GLOB units CONFIGURE_DEPENDS "${cuda_src}/*.cu"
+    "${cuda_src}/template-instances/mmq*.cu" "${cuda_src}/template-instances/mmf*.cu")
+list(APPEND units ${attention_sources})
+list(REMOVE_DUPLICATES units)
+list(SORT units)
+list(LENGTH units unit_count)
+if(NOT unit_count EQUAL 152)
+    message(FATAL_ERROR "Expected the 152 b12921 CUDA translation units, found ${unit_count}")
+endif()
+
+get_directory_property(defs COMPILE_DEFINITIONS)
+list(TRANSFORM defs PREPEND "-D")
+set(compile_flags -O2 -DNDEBUG -DGGML_BACKEND_DL -DGGML_CUDA_NO_VMM -DGGML_CUDA_NO_FA
+    -DGGML_CUDA_NO_PEER_COPY ${defs} -I "${GGML_SOURCE_DIR}/include" -I "${GGML_SOURCE_DIR}/src"
+    -I "${cuda_src}" -I "${NVML_INCLUDE}" -I "${CUBLAS_INCLUDE}")
+file(GLOB public_headers CONFIGURE_DEPENDS "${GGML_SOURCE_DIR}/include/*.h" "${GGML_SOURCE_DIR}/src/*.h")
+file(GLOB_RECURSE cuda_headers CONFIGURE_DEPENDS "${cuda_src}/*.cuh" "${cuda_src}/*.h" "${cuda_src}/*.hpp")
+set(objects)
+foreach(unit IN LISTS units)
+    file(RELATIVE_PATH relative_unit "${cuda_src}" "${unit}")
+    set(object "${CMAKE_CURRENT_BINARY_DIR}/cuda-objects/${relative_unit}.o")
+    get_filename_component(object_dir "${object}" DIRECTORY)
+    add_custom_command(OUTPUT "${object}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${object_dir}"
+        COMMAND "${COMPILE_CU_OBJECT}" ${compile_flags} -c "${unit}" -o "${object}"
+        DEPENDS "${unit}" "${COMPILE_CU_OBJECT}" "${entry_checker}" ${cuda_headers} ${public_headers}
+        VERBATIM)
+    list(APPEND objects "${object}")
+endforeach()
+
+set_source_files_properties(${objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+add_library(ggml-cuda MODULE ${objects})
+set_target_properties(ggml-cuda PROPERTIES LINKER_LANGUAGE CXX SUFFIX ".dylib"
+    PREFIX "lib" OSX_ARCHITECTURES x86_64 BUILD_RPATH "${GGML_BASE_LIBRARY_DIR};${NVK_CUDA_SDK_BIN}")
+target_link_options(ggml-cuda PRIVATE "LINKER:-undefined,error")
+target_link_libraries(ggml-cuda PRIVATE ggml_base)
+foreach(component IN ITEMS cuda cudart cublas cublasLt)
+    set(library "${NVK_CUDA_SDK_BIN}/lib${component}.dylib")
+    if(NOT EXISTS "${library}")
+        message(FATAL_ERROR "Missing native SDK library ${library}")
+    endif()
+    target_link_libraries(ggml-cuda PRIVATE "${library}")
+endforeach()
+message(STATUS "Configured strict-link CUDA backend with ${unit_count} upstream translation units")

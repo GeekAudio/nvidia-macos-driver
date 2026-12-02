@@ -48,6 +48,7 @@ typedef enum cudaError {
     cudaSuccess = 0,
     cudaErrorInvalidValue = 1,
     cudaErrorInvalidConfiguration = 9,
+    cudaErrorInvalidPitchValue = 12,
     cudaErrorMemoryAllocation = 2,
     cudaErrorInitializationError = 3,
     cudaErrorCudartUnloading = 4,
@@ -58,9 +59,13 @@ typedef enum cudaError {
     cudaErrorInvalidMemcpyDirection = 21,
     cudaErrorNotReady = 600,
     cudaErrorInvalidResourceHandle = 400,
+    cudaErrorPeerAccessAlreadyEnabled = 704,
+    cudaErrorPeerAccessNotEnabled = 705,
     cudaErrorDeviceUninitialized = 201,
     cudaErrorInvalidKernelImage = 200,
     cudaErrorUnknown = 999,
+    cudaErrorHostMemoryAlreadyRegistered = 712,
+    cudaErrorHostMemoryNotRegistered = 713,
     cudaErrorNotSupported = 801
 } cudaError_t;
 
@@ -81,10 +86,16 @@ enum cudaDriverEntryPointQueryResult {
 static_assert(cudaErrorNotReady == 600, "CUDA Runtime cudaErrorNotReady ABI");
 static_assert(cudaErrorInvalidConfiguration == 9,
               "CUDA Runtime cudaErrorInvalidConfiguration ABI");
+static_assert(cudaErrorPeerAccessAlreadyEnabled == 704 &&
+              cudaErrorPeerAccessNotEnabled == 705,
+              "CUDA Runtime peer access error ABI");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(cudaErrorNotReady == 600, "CUDA Runtime cudaErrorNotReady ABI");
 _Static_assert(cudaErrorInvalidConfiguration == 9,
                "CUDA Runtime cudaErrorInvalidConfiguration ABI");
+_Static_assert(cudaErrorPeerAccessAlreadyEnabled == 704 &&
+               cudaErrorPeerAccessNotEnabled == 705,
+               "CUDA Runtime peer access error ABI");
 #endif
 
 typedef enum cudaMemcpyKind {
@@ -95,10 +106,29 @@ typedef enum cudaMemcpyKind {
     cudaMemcpyDefault = 4
 } cudaMemcpyKind;
 
+#define cudaDeviceScheduleAuto         0x00
+#define cudaDeviceScheduleSpin         0x01
+#define cudaDeviceScheduleYield        0x02
+#define cudaDeviceScheduleBlockingSync 0x04
+#define cudaDeviceBlockingSync         0x04
+#define cudaDeviceScheduleMask         0x07
+#define cudaDeviceMapHost              0x08
+#define cudaDeviceLmemResizeToMax      0x10
+#define cudaDeviceSyncMemops           0x80
+#define cudaDeviceMask                 0xff
+#define cudaHostRegisterDefault        0x00
+#define cudaHostRegisterPortable       0x01
+#define cudaHostRegisterMapped         0x02
+#define cudaHostRegisterIoMemory       0x04
+#define cudaHostRegisterReadOnly       0x08
+
 #define cudaHostAllocDefault 0x00
 #define cudaHostAllocPortable 0x01
 #define cudaHostAllocMapped 0x02
 #define cudaHostAllocWriteCombined 0x04
+#define cudaMemAttachGlobal 0x01
+#define cudaMemAttachHost 0x02
+#define cudaMemAttachSingle 0x04
 
 #if defined(__cplusplus)
 static_assert(cudaHostAllocDefault == 0 && cudaHostAllocPortable == 1 &&
@@ -113,7 +143,6 @@ _Static_assert(cudaHostAllocDefault == 0 && cudaHostAllocPortable == 1 &&
 /* CUDA's stable attribute numbers with verified NVK mappings. Other device
  * attributes return cudaErrorNotSupported. */
 typedef enum cudaDeviceAttr {
-    cudaDevAttrMultiProcessorCount = 16,
     cudaDevAttrMaxThreadsPerBlock = 1,
     cudaDevAttrMaxBlockDimX = 2,
     cudaDevAttrMaxBlockDimY = 3,
@@ -123,14 +152,18 @@ typedef enum cudaDeviceAttr {
     cudaDevAttrMaxGridDimZ = 7,
     cudaDevAttrMaxSharedMemoryPerBlock = 8,
     cudaDevAttrWarpSize = 10,
+    cudaDevAttrMaxPitch = 11,
+    cudaDevAttrMultiProcessorCount = 16,
     cudaDevAttrKernelExecTimeout = 17,
+    cudaDevAttrManagedMemory = 83,
     cudaDevAttrPciBusId = 33,
     cudaDevAttrPciDeviceId = 34,
     cudaDevAttrTccDriver = 35,
     cudaDevAttrPciDomainId = 50,
     cudaDevAttrComputeCapabilityMajor = 75,
     cudaDevAttrComputeCapabilityMinor = 76,
-    cudaDevAttrSingleToDoublePrecisionPerfRatio = 87
+    cudaDevAttrSingleToDoublePrecisionPerfRatio = 87,
+    cudaDevAttrCooperativeLaunch = 95
 } cudaDeviceAttr;
 
 /* CUDA Runtime 12.9 x86_64 ABI. Fields whose values cannot be established by
@@ -281,11 +314,31 @@ struct cudaFuncAttributes {
     int nonPortableClusterSizeAllowed;
     int reserved[16];
 };
+enum cudaFuncAttribute {
+    cudaFuncAttributeMaxDynamicSharedMemorySize = 8,
+    cudaFuncAttributePreferredSharedMemoryCarveout = 9
+};
+#ifndef cudaOccupancyDefault
+#define cudaOccupancyDefault 0x00
+#endif
+#ifndef cudaOccupancyDisableCachingOverride
+#define cudaOccupancyDisableCachingOverride 0x01
+#endif
+cudaError_t CUDARTAPI cudaFuncSetAttribute(const void *function,
+                                          enum cudaFuncAttribute attribute, int value);
 cudaError_t CUDARTAPI cudaFuncGetAttributes(struct cudaFuncAttributes *attributes,
                                            const void *function);
+cudaError_t CUDARTAPI cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+    int *numBlocks, const void *function, int blockSize,
+    size_t dynamicSharedMemoryBytes);
+cudaError_t CUDARTAPI cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+    int *numBlocks, const void *function, int blockSize,
+    size_t dynamicSharedMemoryBytes, unsigned int flags);
 
 /* Streams and events are opaque CUDA Runtime handles. */
 typedef struct CUstream_st *cudaStream_t;
+#define cudaStreamLegacy ((cudaStream_t)0x1)
+#define cudaStreamPerThread ((cudaStream_t)0x2)
 typedef struct CUevent_st *cudaEvent_t;
 typedef struct CUgraph_st *cudaGraph_t;
 typedef struct CUgraphNode_st *cudaGraphNode_t;
@@ -437,7 +490,16 @@ cudaError_t CUDARTAPI cudaGetDeviceCount(int *count);
 cudaError_t CUDARTAPI cudaDriverGetVersion(int *version);
 cudaError_t CUDARTAPI cudaRuntimeGetVersion(int *version);
 cudaError_t CUDARTAPI cudaGetDevice(int *device);
+cudaError_t CUDARTAPI cudaSetDeviceFlags(unsigned int flags);
+cudaError_t CUDARTAPI cudaGetDeviceFlags(unsigned int *flags);
 cudaError_t CUDARTAPI cudaSetDevice(int device);
+cudaError_t CUDARTAPI cudaDeviceGetPCIBusId(char *pci_bus_id, int length, int device);
+cudaError_t CUDARTAPI cudaDeviceGetByPCIBusId(int *device, const char *pci_bus_id);
+cudaError_t CUDARTAPI cudaDeviceCanAccessPeer(int *can_access_peer,
+                                              int device,
+                                              int peer_device);
+cudaError_t CUDARTAPI cudaDeviceEnablePeerAccess(int peer_device,
+                                                  unsigned int flags);
 cudaError_t CUDARTAPI cudaDeviceGetAttribute(int *value,
                                              enum cudaDeviceAttr attribute,
                                              int device);
@@ -448,13 +510,28 @@ cudaError_t CUDARTAPI cudaGetDeviceProperties_v2(struct cudaDeviceProp *prop,
 cudaError_t CUDARTAPI cudaLaunchKernelExC(const cudaLaunchConfig_t *config,
                                           const void *function,
                                           void **arguments);
+cudaError_t CUDARTAPI cudaLaunchCooperativeKernel(const void *function,
+                                                  dim3 grid,
+                                                  dim3 block,
+                                                  void **arguments,
+                                                  size_t shared_memory_bytes,
+                                                  cudaStream_t stream);
 
+cudaError_t CUDARTAPI cudaMallocPitch(void **device_pointer, size_t *pitch,
+                                      size_t width, size_t height);
 cudaError_t CUDARTAPI cudaMalloc(void **device_pointer, size_t bytes);
+cudaError_t CUDARTAPI cudaMallocManaged(void **device_pointer, size_t bytes,
+                                        unsigned int flags);
 cudaError_t CUDARTAPI cudaFree(void *device_pointer);
 cudaError_t CUDARTAPI cudaMemGetInfo(size_t *free_bytes, size_t *total_bytes);
 cudaError_t CUDARTAPI cudaHostAlloc(void **host_pointer,
                                     size_t bytes,
                                     unsigned int flags);
+cudaError_t CUDARTAPI cudaHostRegister(void *pointer, size_t bytes, unsigned int flags);
+cudaError_t CUDARTAPI cudaHostUnregister(void *pointer);
+cudaError_t CUDARTAPI cudaHostGetDevicePointer(void **device_pointer,
+                                               void *host_pointer,
+                                               unsigned int flags);
 cudaError_t CUDARTAPI cudaMallocHost(void **host_pointer, size_t bytes);
 cudaError_t CUDARTAPI cudaFreeHost(void *host_pointer);
 cudaError_t CUDARTAPI cudaMemcpy(void *destination,
@@ -468,6 +545,13 @@ cudaError_t CUDARTAPI cudaMemcpy(void *destination,
 #define NVK_CUDART_DEFAULT_STREAM
 #define NVK_CUDART_DEFAULT_FLAGS
 #endif
+cudaError_t CUDARTAPI cudaMemcpy2D(void *destination, size_t destination_pitch,
+                                  const void *source, size_t source_pitch,
+                                  size_t width, size_t height, cudaMemcpyKind kind);
+cudaError_t CUDARTAPI cudaMemcpy2DAsync(void *destination, size_t destination_pitch,
+                                       const void *source, size_t source_pitch,
+                                       size_t width, size_t height, cudaMemcpyKind kind,
+                                       cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
 cudaError_t CUDARTAPI cudaMemcpyAsync(void *destination,
                                       const void *source,
                                       size_t bytes,
@@ -582,6 +666,15 @@ template <typename T>
 inline cudaError_t cudaHostAlloc(T **host_pointer, size_t bytes, unsigned int flags)
 {
     return ::cudaHostAlloc(reinterpret_cast<void **>(host_pointer), bytes, flags);
+}
+
+template <typename T>
+inline cudaError_t cudaHostGetDevicePointer(T **device_pointer,
+                                            T *host_pointer,
+                                            unsigned int flags)
+{
+    return ::cudaHostGetDevicePointer(reinterpret_cast<void **>(device_pointer),
+                                      host_pointer, flags);
 }
 
 template <typename T>

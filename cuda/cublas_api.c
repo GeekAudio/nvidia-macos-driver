@@ -4,6 +4,8 @@
 #include "include/cuda_runtime_api.h"
 
 #include "cuda_subset.h"
+#include "kernels/cublas/strsm_batched_abi.h"
+#include "kernels/cublaslt/gemm_batched_ptrarray_abi.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -18,15 +20,27 @@
 #define CUBLAS_MAGIC UINT64_C(0x4e564b4355424c41)
 #define CUBLAS_GEMM_CUBIN_ENV "NVK_CUDA_GEMM_CUBIN"
 #define GEMM_KERNEL_NAME "tinyblas_gemm_f32"
+#define CUBLAS_BATCHED_GEMM_CUBIN_ENV "NVK_CUBLAS_GEMM_BATCHED_EX_CUBIN"
+#define CUBLAS_BATCHED_GEMM_KERNEL_NAME "nvk_cublas_gemm_batched_ptrarray"
+#define CUBLAS_STRSM_BATCHED_CUBIN_ENV "NVK_CUBLAS_STRSM_BATCHED_CUBIN"
+#define CUBLAS_STRSM_BATCHED_KERNEL_NAME "nvk_cublas_strsm_batched"
 
 struct cublasContext {
     uint64_t magic;
     CUcontext context;
     CUmodule module;
     CUfunction gemm;
+    CUmodule batched_module;
+    CUfunction batched_gemm;
+    CUmodule strsm_module;
+    CUfunction strsm_batched;
     pthread_t owner;
     cublasPointerMode_t pointer_mode;
+    cublasMath_t math_mode;
     cudaStream_t stream;
+    void *workspace;
+    size_t workspace_size;
+    bool workspace_is_set;
     struct cublasContext *next;
 };
 
@@ -231,6 +245,144 @@ find_gemm_cubin(char *path, size_t capacity)
     return false;
 }
 
+static bool
+find_batched_gemm_cubin(char *path, size_t capacity)
+{
+    static const char *const relatives[] = {
+        "../cuda/kernels/cublaslt/gemm_batched_ptrarray.sm_86.cubin",
+        "../kernels/cublaslt/gemm_batched_ptrarray.sm_86.cubin",
+        "kernels/cublaslt/gemm_batched_ptrarray.sm_86.cubin",
+        "../share/nvk-cuda/kernels/cublaslt/gemm_batched_ptrarray.sm_86.cubin"
+    };
+    const char *override = getenv(CUBLAS_BATCHED_GEMM_CUBIN_ENV);
+    Dl_info library_info;
+    char library_path[PATH_MAX];
+    char *slash;
+
+    if (override && override[0] != '\0') {
+        if (strlen(override) >= capacity)
+            return false;
+        memcpy(path, override, strlen(override) + 1);
+        return access(path, R_OK) == 0;
+    }
+
+    if (dladdr((const void *)(uintptr_t)cublasCreate_v2, &library_info) == 0 ||
+        !library_info.dli_fname || strlen(library_info.dli_fname) >= sizeof(library_path))
+        return false;
+    memcpy(library_path, library_info.dli_fname, strlen(library_info.dli_fname) + 1);
+    slash = strrchr(library_path, '/');
+    if (!slash)
+        return false;
+    *slash = '\0';
+
+    for (size_t index = 0; index < sizeof(relatives) / sizeof(relatives[0]); ++index) {
+        int length = snprintf(path, capacity, "%s/%s",
+                              library_path, relatives[index]);
+        if (length < 0 || (size_t)length >= capacity)
+            continue;
+        if (access(path, R_OK) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool
+find_strsm_batched_cubin(char *path, size_t capacity)
+{
+    static const char *const relatives[] = {
+        "../cuda/kernels/cublas/strsm_batched.sm_86.cubin",
+        "../kernels/cublas/strsm_batched.sm_86.cubin",
+        "kernels/cublas/strsm_batched.sm_86.cubin",
+        "../share/nvk-cuda/kernels/cublas/strsm_batched.sm_86.cubin"
+    };
+    const char *override = getenv(CUBLAS_STRSM_BATCHED_CUBIN_ENV);
+    Dl_info library_info;
+    char library_path[PATH_MAX];
+    char *slash;
+
+    if (override && override[0] != '\0') {
+        if (strlen(override) >= capacity)
+            return false;
+        memcpy(path, override, strlen(override) + 1);
+        return access(path, R_OK) == 0;
+    }
+
+    if (dladdr((const void *)(uintptr_t)cublasCreate_v2, &library_info) == 0 ||
+        !library_info.dli_fname || strlen(library_info.dli_fname) >= sizeof(library_path))
+        return false;
+    memcpy(library_path, library_info.dli_fname, strlen(library_info.dli_fname) + 1);
+    slash = strrchr(library_path, '/');
+    if (!slash)
+        return false;
+    *slash = '\0';
+
+    for (size_t index = 0; index < sizeof(relatives) / sizeof(relatives[0]); ++index) {
+        int length = snprintf(path, capacity, "%s/%s",
+                              library_path, relatives[index]);
+        if (length < 0 || (size_t)length >= capacity)
+            continue;
+        if (access(path, R_OK) == 0)
+            return true;
+    }
+    return false;
+}
+
+static cublasStatus_t
+ensure_batched_gemm_kernel(cublasHandle_t handle)
+{
+    char cubin_path[PATH_MAX];
+    CUmodule module = NULL;
+    CUfunction function = NULL;
+    CUresult result;
+
+    if (handle->batched_gemm)
+        return CUBLAS_STATUS_SUCCESS;
+    if (!find_batched_gemm_cubin(cubin_path, sizeof(cubin_path)))
+        return CUBLAS_STATUS_NOT_INITIALIZED;
+
+    result = cuModuleLoad(&module, cubin_path);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&function, module,
+                                     CUBLAS_BATCHED_GEMM_KERNEL_NAME);
+    if (result != CUDA_SUCCESS) {
+        if (module)
+            (void)cuModuleUnload(module);
+        return map_driver_error(result);
+    }
+
+    handle->batched_module = module;
+    handle->batched_gemm = function;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t
+ensure_strsm_batched_kernel(cublasHandle_t handle)
+{
+    char cubin_path[PATH_MAX];
+    CUmodule module = NULL;
+    CUfunction function = NULL;
+    CUresult result;
+
+    if (handle->strsm_batched)
+        return CUBLAS_STATUS_SUCCESS;
+    if (!find_strsm_batched_cubin(cubin_path, sizeof(cubin_path)))
+        return CUBLAS_STATUS_NOT_INITIALIZED;
+
+    result = cuModuleLoad(&module, cubin_path);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&function, module,
+                                     CUBLAS_STRSM_BATCHED_KERNEL_NAME);
+    if (result != CUDA_SUCCESS) {
+        if (module)
+            (void)cuModuleUnload(module);
+        return map_driver_error(result);
+    }
+
+    handle->strsm_module = module;
+    handle->strsm_batched = function;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
 static const char *
 status_name(cublasStatus_t status)
 {
@@ -290,6 +442,7 @@ cublasCreate_v2(cublasHandle_t *handle_out)
     handle->magic = CUBLAS_MAGIC;
     handle->owner = pthread_self();
     handle->pointer_mode = CUBLAS_POINTER_MODE_HOST;
+    handle->math_mode = CUBLAS_DEFAULT_MATH;
     handle->next = g_handles;
     g_handles = handle;
     *handle_out = handle;
@@ -307,6 +460,22 @@ cublasDestroy_v2(cublasHandle_t candidate)
         return status;
     if (cuCtxSynchronize() != CUDA_SUCCESS)
         return CUBLAS_STATUS_EXECUTION_FAILED;
+
+    if (handle->batched_module) {
+        CUresult result = cuModuleUnload(handle->batched_module);
+        if (result != CUDA_SUCCESS)
+            return map_driver_error(result);
+        handle->batched_module = NULL;
+        handle->batched_gemm = NULL;
+    }
+
+    if (handle->strsm_module) {
+        CUresult result = cuModuleUnload(handle->strsm_module);
+        if (result != CUDA_SUCCESS)
+            return map_driver_error(result);
+        handle->strsm_module = NULL;
+        handle->strsm_batched = NULL;
+    }
 
     CUresult result = cuModuleUnload(handle->module);
     if (result != CUDA_SUCCESS)
@@ -363,6 +532,12 @@ cublasSetStream_v2(cublasHandle_t candidate, cudaStream_t stream)
             return map_driver_error(result);
     }
     handle->stream = stream;
+    /* NVIDIA documents this as unconditional, including when the same stream
+     * is selected again. A subsequent SetWorkspace call is required to opt
+     * back into a user-owned buffer. */
+    handle->workspace = NULL;
+    handle->workspace_size = 0;
+    handle->workspace_is_set = false;
     return CUBLAS_STATUS_SUCCESS;
 }
 
@@ -376,6 +551,69 @@ cublasGetStream_v2(cublasHandle_t candidate, cudaStream_t *stream)
     if (!stream)
         return CUBLAS_STATUS_INVALID_VALUE;
     *stream = handle->stream;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t
+cublasSetWorkspace_v2(cublasHandle_t candidate,
+                      void *workspace,
+                      size_t workspace_size_in_bytes)
+{
+    cublasHandle_t handle;
+    cublasStatus_t status = validate_handle(candidate, &handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+
+    if (workspace_size_in_bytes != 0 && !workspace)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    if (workspace && ((uintptr_t)workspace & (uintptr_t)255) != 0)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    if (workspace && !device_range_contains((CUdeviceptr)(uintptr_t)workspace,
+                                            workspace_size_in_bytes))
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    /* This subset's GEMM kernel needs no scratch storage. Keep the real
+     * handle configuration and validate the caller's device range so that
+     * clients can use the standard API safely. */
+    handle->workspace = workspace;
+    handle->workspace_size = workspace_size_in_bytes;
+    handle->workspace_is_set = true;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t
+cublasSetMathMode(cublasHandle_t candidate, cublasMath_t mode)
+{
+    cublasHandle_t handle;
+    cublasStatus_t status = validate_handle(candidate, &handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+
+    if (mode == CUBLAS_DEFAULT_MATH || mode == CUBLAS_TF32_TENSOR_OP_MATH) {
+        handle->math_mode = mode;
+        return CUBLAS_STATUS_SUCCESS;
+    }
+
+    /* Known modes and reduced-precision flags outside this subset are
+     * deliberately rejected. Unknown bits are invalid enum values. */
+    if (mode == CUBLAS_TENSOR_OP_MATH || mode == CUBLAS_PEDANTIC_MATH ||
+        mode == CUBLAS_FP32_EMULATED_BF16X9_MATH ||
+        mode == CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION ||
+        ((int)mode >= 0 && (((unsigned int)mode & ~23u) == 0)))
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    return CUBLAS_STATUS_INVALID_VALUE;
+}
+
+cublasStatus_t
+cublasGetMathMode(cublasHandle_t candidate, cublasMath_t *mode)
+{
+    cublasHandle_t handle;
+    cublasStatus_t status = validate_handle(candidate, &handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    if (!mode)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    *mode = handle->math_mode;
     return CUBLAS_STATUS_SUCCESS;
 }
 
@@ -457,17 +695,17 @@ prepare_gemm(cublasHandle_t candidate,
 
     switch (a_type) {
     case CUDA_R_32F:
-        plan->input_dtype = 0;
+        plan->input_dtype = (int)NVK_GEMM_TYPE_F32;
         plan->a_element_size = sizeof(float);
         plan->b_element_size = sizeof(float);
         break;
     case CUDA_R_16F:
-        plan->input_dtype = 1;
+        plan->input_dtype = (int)NVK_GEMM_TYPE_F16;
         plan->a_element_size = sizeof(uint16_t);
         plan->b_element_size = sizeof(uint16_t);
         break;
     case CUDA_R_16BF:
-        plan->input_dtype = 2;
+        plan->input_dtype = (int)NVK_GEMM_TYPE_BF16;
         plan->a_element_size = sizeof(uint16_t);
         plan->b_element_size = sizeof(uint16_t);
         break;
@@ -475,7 +713,11 @@ prepare_gemm(cublasHandle_t candidate,
         return CUBLAS_STATUS_NOT_SUPPORTED;
     }
     plan->c_element_size = c_type == CUDA_R_32F ? sizeof(float) : sizeof(uint16_t);
-    plan->output_dtype = c_type == CUDA_R_32F ? 0 : c_type == CUDA_R_16F ? 1 : 2;
+    plan->output_dtype = c_type == CUDA_R_32F
+                             ? (int)NVK_GEMM_TYPE_F32
+                             : c_type == CUDA_R_16F
+                                   ? (int)NVK_GEMM_TYPE_F16
+                                   : (int)NVK_GEMM_TYPE_BF16;
 
     a_rows = transa == CUBLAS_OP_N ? m : k;
     a_columns = transa == CUBLAS_OP_N ? k : m;
@@ -858,6 +1100,259 @@ cublasSgemm_v2(cublasHandle_t handle,
                    b, CUDA_R_32F, ldb,
                    beta, c, CUDA_R_32F, ldc,
                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasSgemmBatched(cublasHandle_t handle,
+                   cublasOperation_t transa,
+                   cublasOperation_t transb,
+                   int m,
+                   int n,
+                   int k,
+                   const float *alpha,
+                   const float *const a_array[],
+                   int lda,
+                   const float *const b_array[],
+                   int ldb,
+                   const float *beta,
+                   float *const c_array[],
+                   int ldc,
+                   int batch_count)
+{
+    return cublasGemmBatchedEx(handle, transa, transb, m, n, k,
+                               alpha,
+                               (const void *const *)a_array,
+                               CUDA_R_32F, lda,
+                               (const void *const *)b_array,
+                               CUDA_R_32F, ldb,
+                               beta,
+                               (void *const *)c_array,
+                               CUDA_R_32F, ldc,
+                               batch_count,
+                               CUBLAS_COMPUTE_32F,
+                               CUBLAS_GEMM_DEFAULT);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasGemmBatchedEx(cublasHandle_t candidate,
+                    cublasOperation_t transa,
+                    cublasOperation_t transb,
+                    int m,
+                    int n,
+                    int k,
+                    const void *alpha,
+                    const void *const a_array[],
+                    cudaDataType a_type,
+                    int lda,
+                    const void *const b_array[],
+                    cudaDataType b_type,
+                    int ldb,
+                    const void *beta,
+                    void *const c_array[],
+                    cudaDataType c_type,
+                    int ldc,
+                    int batch_count,
+                    cublasComputeType_t compute_type,
+                    cublasGemmAlgo_t algorithm)
+{
+    struct gemm_plan plan;
+    cublasHandle_t handle = NULL;
+    cublasStatus_t status;
+    size_t pointer_array_bytes;
+    size_t output_elements;
+    size_t grid_blocks;
+    int max_grid_x = 0;
+    CUdevice device = 0;
+    CUresult driver_result;
+    CUdeviceptr a_array_address = (CUdeviceptr)(uintptr_t)a_array;
+    CUdeviceptr b_array_address = (CUdeviceptr)(uintptr_t)b_array;
+    CUdeviceptr c_array_address = (CUdeviceptr)(uintptr_t)c_array;
+    nvk_cublas_gemm_batched_ptrarray_params parameters;
+    void *kernel_parameters[1];
+
+    status = prepare_gemm(candidate, transa, transb, m, n, k,
+                          alpha, a_type, lda, b_type, ldb,
+                          beta, c_type, ldc, compute_type, algorithm, &plan);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    if (batch_count < 0)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    if (batch_count == 0 || plan.no_op)
+        return CUBLAS_STATUS_SUCCESS;
+    handle = plan.handle;
+
+    /* The pointer arrays are device-resident per the cuBLAS contract. Check
+     * their backing ranges, but never copy their contents to the host: the
+     * kernel consumes them after the selected stream's dependencies. Callers
+     * must provide valid member pointers, and C matrices must not overlap. */
+    if (!c_array || ((uintptr_t)c_array & (uintptr_t)7) != 0 ||
+        !size_multiply((size_t)batch_count, sizeof(CUdeviceptr),
+                       &pointer_array_bytes) ||
+        !device_range_contains(c_array_address, pointer_array_bytes))
+        return CUBLAS_STATUS_INVALID_VALUE;
+    if (plan.use_inputs &&
+        (!a_array || !b_array ||
+         ((uintptr_t)a_array & (uintptr_t)7) != 0 ||
+         ((uintptr_t)b_array & (uintptr_t)7) != 0 ||
+         !device_range_contains(a_array_address, pointer_array_bytes) ||
+         !device_range_contains(b_array_address, pointer_array_bytes)))
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    if (!size_multiply((size_t)m, (size_t)n, &output_elements) ||
+        !size_multiply(output_elements, (size_t)batch_count, &output_elements))
+        return CUBLAS_STATUS_INVALID_VALUE;
+    grid_blocks = output_elements / 128 + (output_elements % 128 != 0);
+    if (grid_blocks == 0 || grid_blocks > UINT_MAX)
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    driver_result = cuCtxGetDevice(&device);
+    if (driver_result != CUDA_SUCCESS)
+        return map_driver_error(driver_result);
+    driver_result = cuDeviceGetAttribute(&max_grid_x,
+                                         CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
+                                         device);
+    if (driver_result != CUDA_SUCCESS)
+        return map_driver_error(driver_result);
+    if (max_grid_x <= 0 || grid_blocks > (size_t)max_grid_x)
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    status = ensure_batched_gemm_kernel(handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+
+    memset(&parameters, 0, sizeof(parameters));
+    parameters.a_array = (uint64_t)a_array_address;
+    parameters.b_array = (uint64_t)b_array_address;
+    parameters.c_array = (uint64_t)c_array_address;
+    parameters.m = (uint32_t)m;
+    parameters.n = (uint32_t)n;
+    parameters.k = (uint32_t)k;
+    parameters.batch_count = (uint32_t)batch_count;
+    parameters.lda = (uint32_t)lda;
+    parameters.ldb = (uint32_t)ldb;
+    parameters.ldc = (uint32_t)ldc;
+    parameters.op_a = (uint32_t)plan.op_a;
+    parameters.op_b = (uint32_t)plan.op_b;
+    parameters.input_type = (uint32_t)plan.input_dtype;
+    parameters.output_type = (uint32_t)plan.output_dtype;
+    parameters.alpha = plan.alpha;
+    parameters.beta = plan.beta;
+    kernel_parameters[0] = &parameters;
+
+    driver_result = cuLaunchKernel(handle->batched_gemm,
+                                   (unsigned int)grid_blocks, 1, 1,
+                                   128, 1, 1, 0,
+                                   (CUstream)handle->stream,
+                                   kernel_parameters, NULL);
+    return map_driver_error(driver_result);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasStrsmBatched(cublasHandle_t candidate,
+                   cublasSideMode_t side,
+                   cublasFillMode_t uplo,
+                   cublasOperation_t trans,
+                   cublasDiagType_t diag,
+                   int m,
+                   int n,
+                   const float *alpha,
+                   const float *const a_array[],
+                   int lda,
+                   float *const b_array[],
+                   int ldb,
+                   int batch_count)
+{
+    cublasHandle_t handle = NULL;
+    cublasStatus_t status = validate_handle(candidate, &handle);
+    size_t pointer_array_bytes;
+    size_t vector_count;
+    size_t grid_blocks;
+    size_t a_matrix_bytes;
+    size_t b_matrix_bytes;
+    uint32_t order;
+    uint32_t rhs_count;
+    int max_grid_x = 0;
+    CUdevice device = 0;
+    CUresult driver_result;
+    CUdeviceptr a_array_address = (CUdeviceptr)(uintptr_t)a_array;
+    CUdeviceptr b_array_address = (CUdeviceptr)(uintptr_t)b_array;
+    nvk_cublas_strsm_batched_params parameters;
+    void *kernel_parameters[1];
+
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    if ((side != CUBLAS_SIDE_LEFT && side != CUBLAS_SIDE_RIGHT) ||
+        (uplo != CUBLAS_FILL_MODE_LOWER && uplo != CUBLAS_FILL_MODE_UPPER) ||
+        (trans != CUBLAS_OP_N && trans != CUBLAS_OP_T && trans != CUBLAS_OP_C) ||
+        (diag != CUBLAS_DIAG_NON_UNIT && diag != CUBLAS_DIAG_UNIT) ||
+        m < 0 || n < 0 || batch_count < 0 || !alpha)
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    order = (uint32_t)(side == CUBLAS_SIDE_LEFT ? m : n);
+    rhs_count = (uint32_t)(side == CUBLAS_SIDE_LEFT ? n : m);
+    if (lda < (order ? (int)order : 1) || ldb < (m ? m : 1))
+        return CUBLAS_STATUS_INVALID_VALUE;
+    if (batch_count == 0 || m == 0 || n == 0)
+        return CUBLAS_STATUS_SUCCESS;
+
+    if (!matrix_span((int)order, (int)order, lda, sizeof(float),
+                     &a_matrix_bytes) ||
+        !matrix_span(m, n, ldb, sizeof(float), &b_matrix_bytes) ||
+        a_matrix_bytes == 0 || b_matrix_bytes == 0)
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    if (!a_array || !b_array ||
+        ((uintptr_t)a_array & (uintptr_t)7) != 0 ||
+        ((uintptr_t)b_array & (uintptr_t)7) != 0 ||
+        !size_multiply((size_t)batch_count, sizeof(CUdeviceptr),
+                       &pointer_array_bytes) ||
+        !device_range_contains(a_array_address, pointer_array_bytes) ||
+        !device_range_contains(b_array_address, pointer_array_bytes))
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    if (!size_multiply((size_t)batch_count, (size_t)rhs_count, &vector_count) ||
+        vector_count == 0)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    grid_blocks = vector_count / 128 + (vector_count % 128 != 0);
+    if (grid_blocks == 0 || grid_blocks > UINT_MAX)
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    driver_result = cuCtxGetDevice(&device);
+    if (driver_result != CUDA_SUCCESS)
+        return map_driver_error(driver_result);
+    driver_result = cuDeviceGetAttribute(&max_grid_x,
+                                         CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
+                                         device);
+    if (driver_result != CUDA_SUCCESS)
+        return map_driver_error(driver_result);
+    if (max_grid_x <= 0 || grid_blocks > (size_t)max_grid_x)
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    status = ensure_strsm_batched_kernel(handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+
+    memset(&parameters, 0, sizeof(parameters));
+    parameters.a_array = (uint64_t)a_array_address;
+    parameters.b_array = (uint64_t)b_array_address;
+    parameters.m = (uint32_t)m;
+    parameters.n = (uint32_t)n;
+    parameters.batch_count = (uint32_t)batch_count;
+    parameters.lda = (uint32_t)lda;
+    parameters.ldb = (uint32_t)ldb;
+    parameters.side = (uint32_t)side;
+    parameters.uplo = (uint32_t)uplo;
+    parameters.trans = (uint32_t)trans;
+    parameters.diag = (uint32_t)diag;
+    parameters.alpha = *alpha;
+    kernel_parameters[0] = &parameters;
+
+    driver_result = cuLaunchKernel(handle->strsm_batched,
+                                   (unsigned int)grid_blocks, 1, 1,
+                                   128, 1, 1, 0,
+                                   (CUstream)handle->stream,
+                                   kernel_parameters, NULL);
+    return map_driver_error(driver_result);
 }
 
 const char *

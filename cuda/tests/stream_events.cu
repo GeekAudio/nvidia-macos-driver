@@ -241,7 +241,7 @@ static bool test_primary_explicit_context_and_stream_abi()
     if (!check_driver(cuDevicePrimaryCtxGetState(
                           device, &primary_flags, &primary_active),
                       "cuDevicePrimaryCtxGetState") ||
-        primary_flags != 0 || !primary_active ||
+        primary_flags != CU_CTX_MAP_HOST || !primary_active ||
         !check(cudaStreamCreateWithFlags(&runtime_stream,
                                          cudaStreamNonBlocking),
                "cudaStreamCreateWithFlags(context test)"))

@@ -177,6 +177,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensor4dDescriptor(
     const cudnnTensorDescriptor_t tensor_desc, cudnnDataType_t *data_type,
     int *n, int *c, int *h, int *w, int *n_stride, int *c_stride, int *h_stride,
     int *w_stride);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensorSizeInBytes(
+    const cudnnTensorDescriptor_t tensor_desc, size_t *size);
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateFilterDescriptor(cudnnFilterDescriptor_t *filter_desc);

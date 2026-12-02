@@ -3,10 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
-
-#define NVK_CUBLASLT_TYPE_F32 0u
-#define NVK_CUBLASLT_TYPE_F16 1u
-#define NVK_CUBLASLT_TYPE_BF16 2u
+#include "gemm_type_codes.h"
 
 /*
  * One by-value launch argument for nvk_cublaslt_gemm.

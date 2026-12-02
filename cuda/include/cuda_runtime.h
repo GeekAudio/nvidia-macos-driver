@@ -71,6 +71,37 @@ void CUDARTAPI __cudaRegisterFunction(void **fat_binary_handle,
 
 #ifdef __cplusplus
 }
+
+template <class T>
+inline cudaError_t cudaFuncSetAttribute(T *function, enum cudaFuncAttribute attribute, int value)
+{
+    return ::cudaFuncSetAttribute(reinterpret_cast<const void *>(function), attribute, value);
+}
+
+template <class T>
+inline cudaError_t cudaFuncGetAttributes(struct cudaFuncAttributes *attributes, T *function)
+{
+    return ::cudaFuncGetAttributes(attributes, reinterpret_cast<const void *>(function));
+}
+
+template <class T>
+inline cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+    int *numBlocks, T function, int blockSize, size_t dynamicSharedMemoryBytes)
+{
+    return ::cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+        numBlocks, reinterpret_cast<const void *>(function), blockSize,
+        dynamicSharedMemoryBytes, cudaOccupancyDefault);
+}
+
+template <class T>
+inline cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+    int *numBlocks, T function, int blockSize, size_t dynamicSharedMemoryBytes,
+    unsigned int flags)
+{
+    return ::cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+        numBlocks, reinterpret_cast<const void *>(function), blockSize,
+        dynamicSharedMemoryBytes, flags);
+}
 #endif
 
 #endif

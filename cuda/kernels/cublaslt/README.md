@@ -36,3 +36,37 @@ into separate output directories and compare both PTX and cubin hashes.
 The host ABI is in `gemm_abi.h`; the entry name is `nvk_cublaslt_gemm`.
 Default library fixture path: `cuda/kernels/cublaslt/gemm.sm_86.cubin`.
 Override it with `NVK_CUBLASLT_GEMM_CUBIN`.
+
+## Classic cuBLAS device pointer arrays
+
+`gemm_batched_ptrarray.cu` implements the device-side matrix-pointer lookup
+used by `cublasGemmBatchedEx`. The host submits one kernel to the handle's
+selected stream. The kernel reads `Aarray[i]`, `Barray[i]`, and `Carray[i]`
+from device memory after that stream's dependencies, so callers can produce
+the arrays on another stream and connect it with an event. The host checks
+that the array containers fit in registered device allocations; member
+addresses must be valid, and output matrices must not overlap. CUDA documents
+overlapping output matrices as undefined behavior.
+
+This SDK path supports real FP32, FP16, and BF16 inputs with FP32 accumulation,
+FP32 or same-type output, host alpha/beta scalars, and the default GEMM
+algorithm. The 80-byte device launch ABI is in
+`gemm_batched_ptrarray_abi.h`. Both GEMM kernels use the same conversion and
+FMA helpers in `gemm_device_helpers.h`.
+
+Rebuild the pointer-array PTX and cubin with the checked-in scripts:
+
+```sh
+CLANG=/path/to/clang LLC=/path/to/llc \
+  ./cuda/kernels/cublaslt/build_ptrarray_ptx.sh
+./cuda/kernels/cublaslt/build_ptrarray_cubin.sh \
+  /path/to/ptxjit /path/to/libnvJitLink.so.12
+```
+
+The backend loads `gemm_batched_ptrarray.sm_86.cubin` next to the existing
+cuBLASLt kernel, or from `NVK_CUBLAS_GEMM_BATCHED_EX_CUBIN` when explicitly
+overridden. The build verifier checks the PTX entry and 80-byte ELF parameter
+ABI without running a GPU.
+
+The CUDA 12.9 contract is documented in NVIDIA's
+[cuBLAS reference](https://docs.nvidia.com/cuda/archive/12.9.0/cublas/index.html#cublasgemmbatchedex).

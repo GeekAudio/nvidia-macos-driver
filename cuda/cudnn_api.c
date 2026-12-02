@@ -18,6 +18,7 @@
 
 #define CUDNN_HANDLE_MAGIC UINT64_C(0x4e564b4355444e4e)
 #define CUDNN_DEVICE_INDEX_LIMIT UINT64_C(0x100000000)
+#define CUDNN_TENSOR_MAX_ELEMENTS UINT64_C(0x80000000)
 #define CUDNN_KERNEL_NAME "nvk_cudnn_conv2d_f32"
 #define CUDNN_KERNEL_ENV "NVK_CUDNN_CUBIN"
 #define CUDNN_SOFTMAX_KERNEL_NAME "nvk_cudnn_softmax_f32"
@@ -157,6 +158,49 @@ static bool checked_tensor_elements(int n, int c, int h, int w,
   }
   *elements = value;
   return true;
+}
+
+static cudnnStatus_t checked_tensor4d_span_elements(
+    int n, int c, int h, int w, int ns, int cs, int hs, int ws,
+    uint64_t *span_elements) {
+  const int dimensions[4] = {n, c, h, w};
+  const int strides[4] = {ns, cs, hs, ws};
+  uint64_t max_offset = 0;
+
+  if (!span_elements)
+    return CUDNN_STATUS_BAD_PARAM;
+  for (size_t axis = 0; axis < 4; ++axis) {
+    if (dimensions[axis] <= 0 || strides[axis] < 0)
+      return CUDNN_STATUS_BAD_PARAM;
+    uint64_t count = (uint64_t)(dimensions[axis] - 1);
+    uint64_t stride = (uint64_t)strides[axis];
+    if (count != 0 && stride > (UINT64_MAX - max_offset) / count)
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    max_offset += count * stride;
+  }
+
+  if (max_offset == UINT64_MAX || max_offset + 1u > CUDNN_TENSOR_MAX_ELEMENTS ||
+      max_offset + 1u > SIZE_MAX / sizeof(float))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  *span_elements = max_offset + 1u;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t checked_contiguous_tensor4d_elements(
+    int n, int c, int h, int w, uint64_t *elements) {
+  const int dimensions[4] = {n, c, h, w};
+  uint64_t value = 1u;
+  if (!elements)
+    return CUDNN_STATUS_BAD_PARAM;
+  for (size_t axis = 0; axis < 4; ++axis) {
+    if (dimensions[axis] <= 0)
+      return CUDNN_STATUS_BAD_PARAM;
+    if (value > CUDNN_TENSOR_MAX_ELEMENTS / (uint64_t)dimensions[axis])
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    value *= (uint64_t)dimensions[axis];
+  }
+  *elements = value;
+  return CUDNN_STATUS_SUCCESS;
 }
 
 static cudnnStatus_t checked_span_for_device_pointer(const void *pointer,
@@ -683,13 +727,14 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensor4dDescriptor(
     return CUDNN_STATUS_NOT_SUPPORTED;
   if (data_type != CUDNN_DATA_FLOAT)
     return CUDNN_STATUS_NOT_SUPPORTED;
-  size_t elements;
-  if (!checked_tensor_elements(n, c, h, w, &elements))
-    return CUDNN_STATUS_BAD_PARAM;
+  uint64_t elements = 0;
+  status = checked_contiguous_tensor4d_elements(n, c, h, w, &elements);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
   int64_t hw = (int64_t)h * w;
   int64_t chw = hw * c;
   if (hw > INT_MAX || chw > INT_MAX)
-    return CUDNN_STATUS_BAD_PARAM;
+    return CUDNN_STATUS_NOT_SUPPORTED;
   desc->n = n;
   desc->c = c;
   desc->h = h;
@@ -719,19 +764,16 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensor4dDescriptorEx(
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   cudnnTensorDescriptor_t desc = find_tensor(candidate);
-  if (!desc || n <= 0 || c <= 0 || h <= 0 || w <= 0 || ns <= 0 || cs <= 0 ||
-      hs <= 0 || ws <= 0)
+  if (!desc || n <= 0 || c <= 0 || h <= 0 || w <= 0 || ns < 0 || cs < 0 ||
+      hs < 0 || ws < 0)
     return CUDNN_STATUS_BAD_PARAM;
   if (data_type != CUDNN_DATA_FLOAT)
     return CUDNN_STATUS_NOT_SUPPORTED;
-  size_t elements;
-  if (!checked_tensor_elements(n, c, h, w, &elements))
-    return CUDNN_STATUS_BAD_PARAM;
-  uint64_t max_offset =
-      (uint64_t)(n - 1) * (uint32_t)ns + (uint64_t)(c - 1) * (uint32_t)cs +
-      (uint64_t)(h - 1) * (uint32_t)hs + (uint64_t)(w - 1) * (uint32_t)ws;
-  if (max_offset >= CUDNN_DEVICE_INDEX_LIMIT)
-    return CUDNN_STATUS_BAD_PARAM;
+  uint64_t span_elements = 0;
+  status = checked_tensor4d_span_elements(n, c, h, w, ns, cs, hs, ws,
+                                          &span_elements);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
   desc->n = n;
   desc->c = c;
   desc->h = h;
@@ -743,7 +785,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensor4dDescriptorEx(
   desc->data_type = data_type;
   desc->format = CUDNN_TENSOR_NCHW;
   desc->configured = true;
-  (void)elements;
+  (void)span_elements;
   return CUDNN_STATUS_SUCCESS;
 }
 
@@ -775,6 +817,27 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensor4dDescriptor(
     *hs = desc->h_stride;
   if (ws)
     *ws = desc->w_stride;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetTensorSizeInBytes(const cudnnTensorDescriptor_t candidate,
+                          size_t *size) {
+  cudnnStatus_t status = require_owner();
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  cudnnTensorDescriptor_t desc =
+      find_tensor((cudnnTensorDescriptor_t)candidate);
+  if (!desc || !desc->configured || !size)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  uint64_t span_elements = 0;
+  status = checked_tensor4d_span_elements(
+      desc->n, desc->c, desc->h, desc->w, desc->n_stride, desc->c_stride,
+      desc->h_stride, desc->w_stride, &span_elements);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  *size = (size_t)span_elements * sizeof(float);
   return CUDNN_STATUS_SUCCESS;
 }
 

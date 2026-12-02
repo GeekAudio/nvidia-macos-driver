@@ -4,12 +4,16 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
+#include <sched.h>
 #include <stdarg.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #define CUDA_VK_DEFAULT_ICD_LIBRARY "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib"
 #define CUDA_VK_WAIT_NS (30ull * 1000ull * 1000ull * 1000ull)
@@ -80,6 +84,8 @@ struct CudaVkContext {
     VkPhysicalDeviceIDProperties id_properties;
     VkPhysicalDevicePCIBusInfoPropertiesEXT pci_bus_info;
     int pci_bus_info_available;
+    uint32_t shader_sm_count;
+    int shader_sm_count_available;
     VkPhysicalDeviceFeatures2 features;
     VkPhysicalDeviceBufferDeviceAddressFeatures address_features;
     struct CudaVkFunctions vk;
@@ -92,6 +98,7 @@ struct CudaVkContext {
     int finalizing;
     int poisoned;
     int destroy_requested;
+    int wait_mode;
     size_t child_count;
 };
 
@@ -163,6 +170,26 @@ vk_error(char *error, size_t capacity, const char *operation, VkResult result)
 {
     return set_error(error, capacity, "%s failed: %s (%d)", operation,
                      result_name(result), (int)result);
+}
+
+static uint64_t
+monotonic_time_ns(void)
+{
+    struct timespec value;
+    if (clock_gettime(CLOCK_MONOTONIC, &value) != 0 || value.tv_sec < 0)
+        return 0;
+    return (uint64_t)value.tv_sec * 1000000000ull +
+           (uint64_t)value.tv_nsec;
+}
+
+static void
+spin_hint(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#else
+    atomic_signal_fence(memory_order_seq_cst);
+#endif
 }
 
 static int
@@ -382,6 +409,28 @@ select_physical_device(CudaVkContext *context, char *error, size_t capacity)
     if (context->physical_device == VK_NULL_HANDLE)
         return set_error(error, capacity,
                          "the selected Vulkan ICD did not expose an NVIDIA device through Mesa NVK");
+
+    char sm_extension_error[256] = {0};
+    int has_sm_builtins = device_has_extension(
+        context, context->physical_device,
+        VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME, sm_extension_error,
+        sizeof(sm_extension_error));
+    if (has_sm_builtins == 1) {
+        VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm_properties = {
+            .sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV,
+        };
+        VkPhysicalDeviceProperties2 properties = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &sm_properties,
+        };
+        context->vk.GetPhysicalDeviceProperties2(context->physical_device,
+                                                  &properties);
+        if (sm_properties.shaderSMCount != 0) {
+            context->shader_sm_count = sm_properties.shaderSMCount;
+            context->shader_sm_count_available = 1;
+        }
+    }
 
     context->features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     context->address_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
@@ -787,9 +836,36 @@ wait_for_serial(CudaVkContext *context,
         struct CudaVkSubmission *submission = context->submission_head;
         VkResult result;
         if (wait) {
-            result = context->vk.WaitForFences(context->device, 1,
-                                                &submission->fence, VK_TRUE,
-                                                CUDA_VK_WAIT_NS);
+            if (context->wait_mode == CUDA_VK_WAIT_SPIN ||
+                context->wait_mode == CUDA_VK_WAIT_YIELD) {
+                uint64_t start_time = monotonic_time_ns();
+                if (start_time == 0) {
+                    result = context->vk.WaitForFences(
+                        context->device, 1, &submission->fence, VK_TRUE,
+                        CUDA_VK_WAIT_NS);
+                } else {
+                    do {
+                        result = context->vk.GetFenceStatus(
+                            context->device, submission->fence);
+                        if (result != VK_NOT_READY)
+                            break;
+                        uint64_t current_time = monotonic_time_ns();
+                        if (current_time == 0 ||
+                            current_time - start_time >= CUDA_VK_WAIT_NS) {
+                            result = VK_TIMEOUT;
+                            break;
+                        }
+                        if (context->wait_mode == CUDA_VK_WAIT_YIELD)
+                            (void)sched_yield();
+                        else
+                            spin_hint();
+                    } while (true);
+                }
+            } else {
+                result = context->vk.WaitForFences(context->device, 1,
+                                                    &submission->fence, VK_TRUE,
+                                                    CUDA_VK_WAIT_NS);
+            }
         } else {
             result = context->vk.GetFenceStatus(context->device,
                                                  submission->fence);
@@ -868,6 +944,7 @@ cuda_vk_context_create(CudaVkContext **out,
     CudaVkContext *context = calloc(1, sizeof(*context));
     if (!context)
         return set_error(error, error_capacity, "out of memory creating Vulkan context");
+    context->wait_mode = CUDA_VK_WAIT_BLOCKING;
 
     context->icd_library = dlopen(library_path, RTLD_NOW | RTLD_LOCAL);
     if (!context->icd_library) {
@@ -1011,6 +1088,16 @@ cuda_vk_device_info(const CudaVkContext *context,
 }
 
 int
+cuda_vk_context_sm_count(const CudaVkContext *context, uint32_t *sm_count)
+{
+    if (!context || !sm_count || !context->shader_sm_count_available ||
+        context->shader_sm_count == 0)
+        return -1;
+    *sm_count = context->shader_sm_count;
+    return 0;
+}
+
+int
 cuda_vk_context_memory_info(const CudaVkContext *context,
                             size_t *free_bytes,
                             size_t *total_bytes)
@@ -1107,6 +1194,33 @@ cuda_vk_synchronize(CudaVkContext *context, char *error, size_t error_capacity)
                            error, error_capacity);
 }
 
+void
+cuda_vk_context_set_wait_mode(CudaVkContext *context, int wait_mode)
+{
+    if (!context)
+        return;
+    if (wait_mode != CUDA_VK_WAIT_SPIN &&
+        wait_mode != CUDA_VK_WAIT_YIELD &&
+        wait_mode != CUDA_VK_WAIT_BLOCKING)
+        wait_mode = CUDA_VK_WAIT_BLOCKING;
+    context->wait_mode = wait_mode;
+}
+
+int
+cuda_vk_synchronize_with_mode(CudaVkContext *context,
+                              int wait_mode,
+                              char *error,
+                              size_t error_capacity)
+{
+    if (!context)
+        return set_error(error, error_capacity, "Vulkan context is null");
+    int previous_mode = context->wait_mode;
+    cuda_vk_context_set_wait_mode(context, wait_mode);
+    int result = cuda_vk_synchronize(context, error, error_capacity);
+    context->wait_mode = previous_mode;
+    return result;
+}
+
 int
 cuda_vk_completed_serial(CudaVkContext *context,
                          uint64_t *completed_serial,
@@ -1137,6 +1251,25 @@ cuda_vk_wait_serial(CudaVkContext *context,
         return context_unavailable_error(context, error, error_capacity);
     return wait_for_serial(context, submission_serial, 1,
                            error, error_capacity);
+}
+
+int
+cuda_vk_wait_serial_with_mode(CudaVkContext *context,
+                              uint64_t submission_serial,
+                              int wait_mode,
+                              char *error,
+                              size_t error_capacity)
+{
+    if (!context)
+        return set_error(error, error_capacity, "Vulkan context is null");
+    if (context->poisoned || context->destroy_requested)
+        return context_unavailable_error(context, error, error_capacity);
+    int previous_mode = context->wait_mode;
+    cuda_vk_context_set_wait_mode(context, wait_mode);
+    int result = wait_for_serial(context, submission_serial, 1,
+                                 error, error_capacity);
+    context->wait_mode = previous_mode;
+    return result;
 }
 
 static int

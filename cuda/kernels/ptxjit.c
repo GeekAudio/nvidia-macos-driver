@@ -27,7 +27,7 @@ enum {
     JL_MAX_INPUTS = 64
 };
 
-#define PTX_MAX_SIZE (16u * 1024u * 1024u)
+#define PTX_MAX_SIZE (64u * 1024u * 1024u)
 #define CUBIN_MAX_SIZE (256u * 1024u * 1024u)
 #define LINK_LOG_MAX (1024u * 1024u)
 #define NAME_MAX_SIZE 255u

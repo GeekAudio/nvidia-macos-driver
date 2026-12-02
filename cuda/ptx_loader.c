@@ -20,7 +20,7 @@
 
 extern char **environ;
 
-#define NVK_PTX_MAX_SIZE (16u * 1024u * 1024u)
+#define NVK_PTX_MAX_SIZE (64u * 1024u * 1024u)
 #define NVK_CUBIN_MAX_SIZE (256u * 1024u * 1024u)
 #define NVK_PTX_LINK_NAME_MAX 255u
 #define NVK_PTX_HELPER_LOG_MAX (64u * 1024u)

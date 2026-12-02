@@ -48,6 +48,17 @@ int main()
         attr.constSizeBytes != 380 || attr.localSizeBytes || attr.sharedSizeBytes ||
         attr.maxThreadsPerBlock != 1024 || attr.maxDynamicSharedSizeBytes <= 0)
         return 1;
+    int original_limit = attr.maxDynamicSharedSizeBytes;
+    if (!check(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, 128),
+               "set registered kernel dynamic shared limit") ||
+        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, -1) !=
+            cudaErrorInvalidValue || cudaGetLastError() != cudaErrorInvalidValue ||
+        !check(cudaFuncGetAttributes(&attr, fn), "updated kernel attributes") ||
+        attr.maxDynamicSharedSizeBytes != 128 ||
+        !check(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, original_limit),
+               "restore registered kernel dynamic shared limit") ||
+        !check(cudaFuncGetAttributes(&attr, fn), "restored kernel attributes"))
+        return 1;
     cudaFuncAttributes saved = attr;
     if (cudaFuncGetAttributes(&attr, &saved) != cudaErrorInvalidDeviceFunction ||
         std::memcmp(&attr, &saved, sizeof(attr)) != 0 ||

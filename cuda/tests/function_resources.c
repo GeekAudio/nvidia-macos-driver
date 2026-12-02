@@ -242,6 +242,20 @@ int main(int argc, char **argv)
            max_dynamic_shared_bytes,
            default_fixture ? " (expected)" : "");
 
+    if (max_dynamic_shared_bytes > 0) {
+        CUfunction second = NULL;
+        int updated_limit = -1;
+        if (!check(cuModuleGetFunction(&second, module, kernel_name), "resolve same entry again") ||
+            !check(cuFuncSetAttribute(second, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 0),
+                   "set dynamic shared limit to zero") ||
+            !check(cuFuncGetAttribute(&updated_limit, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                      function), "read shared limit through original handle") ||
+            updated_limit != 0 ||
+            cuLaunchKernel(function, 1, 1, 1, 1, 1, 1, 1, NULL, NULL, NULL) != CUDA_ERROR_INVALID_VALUE ||
+            !check(cuFuncSetAttribute(function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                      max_dynamic_shared_bytes), "restore shared limit"))
+            goto done;
+    }
     const int64_t over_limit_dynamic =
         (int64_t)device_shared_limit - static_shared_bytes + 1;
     if (over_limit_dynamic <= max_dynamic_shared_bytes ||

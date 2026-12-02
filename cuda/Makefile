@@ -19,6 +19,8 @@ KERNEL = kernels/vector_add.sm_86.cubin
 CLANG_HOST_FATBIN = kernels/vector_add.sm_86.nvfatbin
 BLAS_KERNEL = kernels/macuda/gemm.sm_86.cubin
 BLASLT_KERNEL = kernels/cublaslt/gemm.sm_86.cubin
+BLAS_BATCHED_KERNEL = kernels/cublaslt/gemm_batched_ptrarray.sm_86.cubin
+BLAS_STRSM_BATCHED_KERNEL = kernels/cublas/strsm_batched.sm_86.cubin
 DNN_KERNEL = kernels/cudnn/conv2d_f32.sm_86.cubin
 DNN_BACKWARD_KERNEL = kernels/cudnn/conv2d_backward_f32.sm_86.cubin
 DNN_POINTWISE_KERNEL = kernels/cudnn/pointwise_f32.sm_86.cubin
@@ -27,15 +29,16 @@ DNN_SOURCES = cudnn_api.c cudnn_error.c cudnn_backend.c cudnn_graph_plan.c cudnn
 DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h
 WARNINGS = -Wall -Wextra -Werror
 LOCAL_LINK = -L"$(OUT)" -Wl,-rpath,@loader_path
-DRIVER_SOURCES = backend.c cuda_subset.c device_info.c module_image.c fatbin_image.c ptx_loader.c driver_link.c
-RUNTIME_SOURCES = runtime_api.c runtime_entrypoints.c runtime_launch.c fatbin_image.c
+DRIVER_SOURCES = backend.c cuda_subset.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c
+RUNTIME_SOURCES = runtime_api.c runtime_entrypoints.c runtime_launch.c runtime_pci.c runtime_pitched_alloc.c runtime_copy2d.c runtime_capabilities.c runtime_host_register.c runtime_occupancy.c fatbin_image.c
 ELF_HOST = ../dlss/elfhost.c ../dlss/lnxlibc.c
 ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
 ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libnvvm.dylib
 
-.PHONY: all test test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
+.PHONY: all test test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector
-all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_graph $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin
+all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
+all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublas_gemm_batched_ex $(OUT)/cublas_strsm_batched $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_graph $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin $(OUT)/host_register
 
 $(OUT):
 	mkdir -p "$@"
@@ -46,6 +49,8 @@ $(LIB): Makefile $(DRIVER_SOURCES) backend.h cuda_subset.h driver_link_internal.
 	    '-Wl,-exported_symbol,_cu[A-Z]*' '-Wl,-exported_symbol,_nvkCuModuleLoadCubin' \
 	    '-Wl,-exported_symbol,_nvkCuFunctionGetParameter*' \
 	    '-Wl,-exported_symbol,_nvkCuDeviceGetRuntimeProperties' \
+	    '-Wl,-exported_symbol,_nvkCuRuntimeSetDeviceFlags' \
+	    '-Wl,-exported_symbol,_nvkCuRuntimeEnsureMapHost' \
 	    $(DRIVER_SOURCES) $(LDFLAGS) -o "$@"
 
 $(RUNTIME): Makefile $(RUNTIME_SOURCES) runtime_internal.h cubin_elf.h fatbin_image.h include/cuda_runtime_api.h include/cuda_runtime.h cuda_subset.h $(LIB)
@@ -54,7 +59,7 @@ $(RUNTIME): Makefile $(RUNTIME_SOURCES) runtime_internal.h cubin_elf.h fatbin_im
 	    '-Wl,-exported_symbol,_cuda[A-Z]*' '-Wl,-exported_symbol,___cuda*' \
 	    $(RUNTIME_SOURCES) $(LOCAL_LINK) -lcuda_nvk $(LDFLAGS) -o "$@"
 
-$(BLAS): Makefile cublas_api.c include/cublas_v2.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
+$(BLAS): Makefile cublas_api.c include/cublas_v2.h include/cuda_runtime_api.h cuda_subset.h kernels/cublas/strsm_batched_abi.h kernels/cublaslt/gemm_batched_ptrarray_abi.h kernels/cublaslt/gemm_type_codes.h $(BLAS_BATCHED_KERNEL) $(BLAS_STRSM_BATCHED_KERNEL) $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcublas_nvk.dylib '-Wl,-exported_symbol,_cublas*' \
 	    cublas_api.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
@@ -151,6 +156,18 @@ $(OUT)/runtime_launch_config: tests/runtime_launch_config.c include/cuda_runtime
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
 	    $(LOCAL_LINK) -lcudart -lcuda $(LDFLAGS) -o "$@"
 
+$(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags: $(OUT)/%: tests/%.c include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
+	    $(LOCAL_LINK) -lcudart -lcuda $(LDFLAGS) -o "$@"
+
+$(OUT)/host_register: tests/host_register.c include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib $(KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
+	    $(LOCAL_LINK) -lcudart -lcuda $(LDFLAGS) -o "$@"
+
+$(OUT)/runtime_capabilities: tests/runtime_capabilities.c include/cuda_runtime_api.h $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
+	    $(LOCAL_LINK) -lcudart -lcuda $(LDFLAGS) -o "$@"
+
 $(OUT)/cublaslt_overlap: tests/cublaslt_overlap.c cublaslt_overlap.h | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) "$<" -o "$@"
 
@@ -162,7 +179,15 @@ $(OUT)/cublaslt_matmul: tests/cublaslt_matmul.c include/cublasLt.h include/cubla
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
 	    $(LOCAL_LINK) -lcublasLt -lcudart -lcuda $(LDFLAGS) -o "$@"
 
-$(OUT)/runtime_matmul $(OUT)/gemm_ex: $(OUT)/%: tests/%.c include/cublas_v2.h include/cuda_runtime_api.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib
+$(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/blas_handle: $(OUT)/%: tests/%.c include/cublas_v2.h include/cuda_runtime_api.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcudart -lcublas $(LDFLAGS) -o "$@"
+
+$(OUT)/cublas_gemm_batched_ex: tests/cublas_gemm_batched_ex.c include/cublas_v2.h include/cuda_runtime_api.h include/cuda.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcudart -lcublas $(LDFLAGS) -o "$@"
+
+$(OUT)/cublas_strsm_batched: tests/cublas_strsm_batched.c include/cublas_v2.h include/cuda_runtime_api.h include/cuda.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcublas $(LDFLAGS) -o "$@"
 
@@ -173,6 +198,30 @@ $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_gra
 $(OUT)/runtime_vector_add: runtime_vector_add.cpp $(OUT)/libcudart.dylib
 	$(CXX) $(CPPFLAGS) $(CFLAGS) -std=c++17 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart $(LDFLAGS) -o "$@"
+
+$(OUT)/occupancy_kernel.o: tests/occupancy_kernel.cu tests/clang_host_compat.h $(CLANG_HOST_FATBIN) include/cuda.h include/cuda_runtime.h include/cuda_runtime_api.h cuda_subset.h | $(OUT)
+	$(CXX) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -x cuda --cuda-host-only --cuda-gpu-arch=sm_86 \
+	    -nocudainc -nocudalib -Iinclude -I. -include tests/clang_host_compat.h \
+	    -Xclang -fcuda-include-gpubinary -Xclang "$(CLANG_HOST_FATBIN)" \
+	    -c "$<" -o "$@"
+
+$(OUT)/occupancy: tests/occupancy.cpp $(OUT)/occupancy_kernel.o $(RUNTIME) $(LIB)
+	$(CXX) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -std=c++17 -Iinclude "$<" \
+	    $(OUT)/occupancy_kernel.o $(LOCAL_LINK) -lcudart_nvk $(LDFLAGS) -o "$@"
+
+OFFICIAL_CUDA_RUNTIME_INCLUDE ?= build/official-headers/nvidia-cuda-runtime-cu12-12.9.79/nvidia/cuda_runtime/include
+OFFICIAL_CUDA_CRT_INCLUDE ?= build/official-headers/nvidia-cuda-nvcc-cu12-12.9.86/nvidia/cuda_nvcc/include
+test-occupancy-oracle: $(OUT)/occupancy_kernel.o $(RUNTIME) $(LIB)
+	@test -f "$(OFFICIAL_CUDA_RUNTIME_INCLUDE)/cuda_occupancy.h" || \
+	    { echo 'set OFFICIAL_CUDA_RUNTIME_INCLUDE to the official CUDA 12.9 Runtime include directory' >&2; exit 1; }
+	@test -f "$(OFFICIAL_CUDA_CRT_INCLUDE)/crt/host_defines.h" || \
+	    { echo 'set OFFICIAL_CUDA_CRT_INCLUDE to the official CUDA CRT include directory' >&2; exit 1; }
+	$(CXX) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -std=c++17 -Iinclude \
+	    -DNVK_OCCUPANCY_ORACLE -I"$(OFFICIAL_CUDA_RUNTIME_INCLUDE)" \
+	    -I"$(OFFICIAL_CUDA_CRT_INCLUDE)" \
+	    tests/occupancy.cpp $(OUT)/occupancy_kernel.o $(LOCAL_LINK) -lcudart_nvk \
+	    $(LDFLAGS) -o "$(OUT)/occupancy_oracle"
+	"$(OUT)/occupancy_oracle"
 
 $(CLANG_HOST_STUB) $(OUT)/stream_events.o $(OUT)/async_memory.o: $(OUT)/%.o: tests/%.cu tests/clang_host_compat.h $(CLANG_HOST_FATBIN) include/cuda.h include/cuda_runtime.h include/cuda_runtime_api.h cuda_subset.h | $(OUT)
 	$(CXX) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -x cuda --cuda-host-only --cuda-gpu-arch=sm_86 \
@@ -201,6 +250,17 @@ probe: $(VECTOR)
 	"$(VECTOR)" --probe
 
 test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
+	python3 -B tests/verify_host_entries_test.py
+	"$(OUT)/pitched_copy"
+	"$(OUT)/pitched_alloc"
+	"$(OUT)/device_flags"
+	"$(OUT)/device_pci"
+	"$(OUT)/device_attributes"
+	"$(OUT)/default_stream_handles"
+	"$(OUT)/host_register" "$(KERNEL)"
+	"$(OUT)/runtime_capabilities"
+	"$(OUT)/occupancy"
+	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" "$(OUT)/blas_handle"
 	"$(OUT)/cublaslt_overlap"
 	"$(OUT)/cubin_elf_test"
 	"$(VECTOR)" "$(KERNEL)"
@@ -211,6 +271,8 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	"$(OUT)/runtime_vector_add" "$(KERNEL)"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" "$(OUT)/runtime_matmul"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" "$(OUT)/gemm_ex"
+	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUBLAS_GEMM_BATCHED_EX_CUBIN="$(abspath $(BLAS_BATCHED_KERNEL))" "$(OUT)/cublas_gemm_batched_ex"
+	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUBLAS_STRSM_BATCHED_CUBIN="$(abspath $(BLAS_STRSM_BATCHED_KERNEL))" "$(OUT)/cublas_strsm_batched"
 	NVK_CUBLASLT_GEMM_CUBIN="$(abspath $(BLASLT_KERNEL))" "$(OUT)/cublaslt_matmul"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" "$(OUT)/cudnn_forward"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_SOFTMAX_CUBIN="$(abspath $(DNN_SOFTMAX_KERNEL))" "$(OUT)/cudnn_softmax"
@@ -223,6 +285,12 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	"$(OUT)/async_memory"
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/fft"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" "$(OUT)/library_streams"
+
+test-cublas-batched: $(OUT)/cublas_gemm_batched_ex
+	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUBLAS_GEMM_BATCHED_EX_CUBIN="$(abspath $(BLAS_BATCHED_KERNEL))" "$(OUT)/cublas_gemm_batched_ex"
+
+test-cublas-strsm-batched: $(OUT)/cublas_strsm_batched
+	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUBLAS_STRSM_BATCHED_CUBIN="$(abspath $(BLAS_STRSM_BATCHED_KERNEL))" "$(OUT)/cublas_strsm_batched"
 
 # Use NVIDIA's Frontend, cuDNN and CUDA headers via CUDNN_FRONTEND_CPPFLAGS.
 test-cudnn-frontend: $(DNN) $(RUNTIME) tests/cudnn_frontend.cpp

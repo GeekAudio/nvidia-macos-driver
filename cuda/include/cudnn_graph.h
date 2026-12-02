@@ -282,12 +282,6 @@ typedef enum {
   CUDNN_HEUR_MODE_A = 3
 } cudnnBackendHeurMode_t;
 
-/* Deprecated in cuDNN 9, but still part of the public backend ABI. */
-typedef enum {
-  CUDNN_NOT_PROPAGATE_NAN = 0,
-  CUDNN_PROPAGATE_NAN = 1
-} cudnnNanPropagation_t;
-
 typedef enum {
   CUDNN_POINTWISE_ADD = 0,
   CUDNN_POINTWISE_MUL = 1,

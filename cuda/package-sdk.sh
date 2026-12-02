@@ -357,6 +357,7 @@ required_build_files=(
     cudnn_backward
     cudnn_graph
     cudnn_softmax
+    cudnn_activation
     clang_host_vector_add
     runtime_launch_config
     legacy_argument_sizes
@@ -467,6 +468,7 @@ copy_source cuda/tests/cudnn_forward.c tests/cudnn_forward.c
 copy_source cuda/tests/cudnn_backward.c tests/cudnn_backward.c
 copy_source cuda/tests/cudnn_graph.c tests/cudnn_graph.c
 copy_source cuda/tests/cudnn_softmax.c tests/cudnn_softmax.c
+copy_source cuda/tests/cudnn_activation.c tests/cudnn_activation.c
 copy_source cuda/runtime_host_register.c cuda/runtime_host_register.c
 copy_source cuda/runtime_internal.h cuda/runtime_internal.h
 copy_source cuda/tests/host_register.c tests/host_register.c
@@ -542,6 +544,12 @@ for softmax_file in softmax_f32.cu softmax_f32.ptx softmax_f32.sm_86.cubin softm
 done
 for softmax_script in build_softmax_ptx.sh build_softmax_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$softmax_script" "cuda/kernels/cudnn/$softmax_script" 755
+done
+for activation_file in activation_f32.cu activation_f32.ptx activation_f32.sm_86.cubin activation_f32_abi.h; do
+    copy_source "cuda/kernels/cudnn/$activation_file" "cuda/kernels/cudnn/$activation_file"
+done
+for activation_script in build_activation_ptx.sh build_activation_cubin.sh; do
+    copy_source "cuda/kernels/cudnn/$activation_script" "cuda/kernels/cudnn/$activation_script" 755
 done
 for pointwise_file in pointwise_f32.cu pointwise_f32.ptx pointwise_f32.sm_86.cubin; do
     copy_source "cuda/kernels/cudnn/$pointwise_file" "cuda/kernels/cudnn/$pointwise_file"
@@ -896,6 +904,17 @@ verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.ptx" \
     50c375364e2ff659a3ab3fe641e1bd21361bd983cd2fef75706b5ce3ad7df309
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.sm_86.cubin" \
     54fb113d356e1bb1168854d4855ec8c911447f73256f874001d31c5014d627fa
+verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
+    nvk_cudnn_activation_f32 7
+verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
+    a7ec884c115214cd67a3b304f0364a318bfe1b97bfe1242d10695090762efbd1
+verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.sm_86.cubin" \
+    8cb22f957f7a45405a13427f4ae3b64619ae9f19797451b5ff20535f74f5da07
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_activation_f32 --parameter-size 128 \
+    --ptx "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
+    --cubin "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.sm_86.cubin" ||
+    fail 'cuDNN activation PTX/cubin ABI verification failed'
 
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32.ptx" nvk_cudnn_pointwise_f32
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32.sm_86.cubin" \
@@ -988,6 +1007,8 @@ From this extracted directory, run:
   ./bin/ggml_scale_driver ./tests/llama-scale/scale.sm_86.cubin
   NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin ./bin/cudnn_forward
   NVK_CUDNN_SOFTMAX_CUBIN=./cuda/kernels/cudnn/softmax_f32.sm_86.cubin ./bin/cudnn_softmax
+  NVK_CUDNN_ACTIVATION_CUBIN=./cuda/kernels/cudnn/activation_f32.sm_86.cubin \
+    ./bin/cudnn_activation
   NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin \
     NVK_CUDNN_BACKWARD_CUBIN=./cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin \
     ./bin/cudnn_backward
@@ -1440,6 +1461,7 @@ for relative_file in \
     bin/cudnn_backward \
     bin/cudnn_graph \
     bin/cudnn_softmax \
+    bin/cudnn_activation \
     include/cudnn_graph.h \
     include/cudnn_backend.h \
     include/nvvm.h \
@@ -1450,6 +1472,7 @@ for relative_file in \
     tests/driver_link.c \
     tests/cudnn_graph.c \
     tests/cudnn_softmax.c \
+    tests/cudnn_activation.c \
     cuda/cudnn_api.c \
     tests/cudnn_frontend.cpp \
     tests/numba_cuda.py \
@@ -1497,7 +1520,13 @@ for relative_file in \
     cuda/kernels/cudnn/softmax_f32.sm_86.cubin \
     cuda/kernels/cudnn/softmax_f32_abi.h \
     cuda/kernels/cudnn/build_softmax_ptx.sh \
-    cuda/kernels/cudnn/build_softmax_cubin.sh; do
+    cuda/kernels/cudnn/build_softmax_cubin.sh \
+    cuda/kernels/cudnn/activation_f32.cu \
+    cuda/kernels/cudnn/activation_f32.ptx \
+    cuda/kernels/cudnn/activation_f32.sm_86.cubin \
+    cuda/kernels/cudnn/activation_f32_abi.h \
+    cuda/kernels/cudnn/build_activation_ptx.sh \
+    cuda/kernels/cudnn/build_activation_cubin.sh; do
     if ! grep -Fqx "$package_name/$relative_file" "$stage/archive-files.txt"; then
         fail "archive is missing required SDK input: $relative_file"
     fi

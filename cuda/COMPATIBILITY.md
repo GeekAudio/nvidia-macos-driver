@@ -40,9 +40,11 @@ The headers in `include/` declare the implemented source-compatible subsets; the
 
 ### cuDNN API coverage
 
-The x86_64 library exports 40 distinct names from the 239 public C functions in the six audited cuDNN 9.28.1 component headers. This count measures symbol availability. For example, the same Backend descriptor API accepts the tested convolution, matmul and pointwise graphs while other operation types remain unsupported. The ADV, GNN and subquadratic component functions and the legacy pooling and batch-normalization functions are absent.
+The x86_64 library exports 46 distinct names from the 239 public C functions in the six audited cuDNN 9.28.1 component headers. This count measures symbol availability. For example, the same Backend descriptor API accepts the tested convolution, matmul and pointwise graphs while other operation types remain unsupported. The ADV, GNN and subquadratic component functions and the legacy pooling and batch-normalization functions are absent.
 
 `cudnnGetTensorSizeInBytes` returns the address span of a configured FP32 tensor, including gaps between rows or channels. `cudnnSetTensor4dDescriptorEx` checks the dimensions and strides before changing the descriptor. Softmax forward and backward passed with tight and padded NHWC layouts.
+
+The legacy activation descriptors support configuration, query, and destruction. Forward and backward implement FP32 ReLU for rank-4 tensors with positive strides, including the two NaN policies, alpha/beta, and exact in-place aliases with matching descriptor metadata. A zero beta skips the old destination read. The RTX 3080 test covers NCHW and NHWC, signed zero, NaN destinations, mask values, invalid modes, mismatched in-place descriptors, and guards; all reference results matched exactly. Other activation modes and data types are unsupported.
 
 ### Runtime launch and function-attribute boundary
 
@@ -50,7 +52,7 @@ The x86_64 library exports 40 distinct names from the 239 public C functions in 
 
 ## Features outside this scope
 
-This SDK does not provide the full CUDA Toolkit, a native macOS `nvcc`, native NVRTC, CUDA Graph capture/replay, GPU event timing, compressed or PTX-only fatbins, or all CUDA Driver/Runtime APIs. It does not provide general cuBLAS or the full cuDNN training ecosystem: the implemented paths cover the documented GEMM, convolution, Softmax, and Backend operations. cuSPARSE, cuSOLVER, a CUDA-enabled PyTorch backend, and a complete llama.cpp CUDA backend are not provided. The b12921 graph-path check below is partial-link evidence, not whole-model support. Qwen3-8B chat and benchmark results on this host used Vulkan/NVK; no Qwen CUDA inference has been run.
+Open compatibility areas include native macOS `nvcc` and NVRTC, CUDA Graph capture/replay, GPU event timing, compressed and PTX-only fatbins, additional CUDA Driver and Runtime APIs, and broader cuBLAS and cuDNN coverage. cuSPARSE, cuSOLVER and a CUDA-enabled PyTorch backend also remain open. Framework evidence below identifies the tested backend, operations and model configuration.
 
 `VK_NVX_binary_import` is registered by Vulkan but marked **not ratified** by Khronos. NVIDIA's cubin compatibility guarantees are tied to NVIDIA-produced binaries. Treat results as specific to the tested NVK library, cubin, architecture, and workload. [Vulkan extension reference](https://docs.vulkan.org/refpages/latest/refpages/source/VK_NVX_binary_import.html) · [CUDA binary compatibility](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/cuda-platform.html#binary-compatibility)
 

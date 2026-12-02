@@ -70,6 +70,39 @@ SHA-256:
 - Pointwise PTX: `7d3c4819aa60038ecfaab2103352a15da2525f86146dd1bbd9ba2d0aa63b367e`
 - Pointwise sm_86 cubin: `4773b3579c13348ff10f35015cdd70b22ad06a890408459d362f91641933b542`
 
+## Legacy activation forward and backward
+
+`cudnnActivationForward` and `cudnnActivationBackward` currently execute FP32
+ReLU on rank-4 tensor descriptors with positive element strides. Forward and
+backward support alpha/beta accumulation and exact in-place operation when the
+input and output descriptor metadata match. The `CUDNN_PROPAGATE_NAN` and
+`CUDNN_NOT_PROPAGATE_NAN` options control NaN inputs; zero beta does not read
+the old destination. ReLU uses `x > 0` for its mask and returns positive zero
+for either signed zero input. Other activation modes and data types return an
+unsupported status. Descriptor creation, configuration, query, and destruction
+are included.
+
+The `nvk_cudnn_activation_f32` entry takes one 128-byte parameter block by
+value, uses a flat 128-thread launch, and computes offsets from the four
+descriptor strides. Rebuild its sm_86 image with the NVPTX backend and
+nvJitLink:
+
+```sh
+CLANG=clang LLC=llc ./cuda/kernels/cudnn/build_activation_ptx.sh
+./cuda/kernels/cudnn/build_activation_cubin.sh \
+  ./cuda/build/ptxjit /path/to/libnvJitLink.so.12
+```
+
+The fixture ABI is checked from both PTX and cubin at packaging time. Hardware
+numerical validation is recorded separately in the compatibility report.
+
+SHA-256:
+
+- Activation CUDA C: `02a7c37175afb45c4c6e2ec355b3a80a41d801e7f53a2a22346941f34b349da9`
+- Activation PTX: `a7ec884c115214cd67a3b304f0364a318bfe1b97bfe1242d10695090762efbd1`
+- Activation sm_86 cubin: `8cb22f957f7a45405a13427f4ae3b64619ae9f19797451b5ff20535f74f5da07`
+- Activation ABI header: `55664c05393c2ee727af6c9952313285e9b41d9a9603e21857f66e1b05b1ce0f`
+
 ## Rebuild
 
 The PTX is generated from CUDA C with Clang/LLVM 21.1.8's NVPTX backend. nvJitLink 12.9.86 links each PTX input into a compact sm_86 cubin. The runtime imports the prebuilt cubin through `VK_NVX_binary_import`; it does not require a CUDA compiler or JIT linker.

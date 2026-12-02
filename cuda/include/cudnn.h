@@ -129,6 +129,21 @@ typedef enum {
 } cudnnConvolutionMode_t;
 
 typedef enum {
+  CUDNN_NOT_PROPAGATE_NAN = 0,
+  CUDNN_PROPAGATE_NAN = 1
+} cudnnNanPropagation_t;
+
+typedef enum {
+  CUDNN_ACTIVATION_SIGMOID = 0,
+  CUDNN_ACTIVATION_RELU = 1,
+  CUDNN_ACTIVATION_TANH = 2,
+  CUDNN_ACTIVATION_CLIPPED_RELU = 3,
+  CUDNN_ACTIVATION_ELU = 4,
+  CUDNN_ACTIVATION_IDENTITY = 5,
+  CUDNN_ACTIVATION_SWISH = 6
+} cudnnActivationMode_t;
+
+typedef enum {
   CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM = 0,
   CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM = 1,
   CUDNN_CONVOLUTION_FWD_ALGO_GEMM = 2,
@@ -148,6 +163,7 @@ typedef enum {
 } cudnnMathType_t;
 
 typedef struct cudnnContext *cudnnHandle_t;
+typedef struct cudnnActivationStruct *cudnnActivationDescriptor_t;
 typedef struct cudnnTensorStruct *cudnnTensorDescriptor_t;
 typedef struct cudnnFilterStruct *cudnnFilterDescriptor_t;
 typedef struct cudnnConvolutionStruct *cudnnConvolutionDescriptor_t;
@@ -179,6 +195,34 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensor4dDescriptor(
     int *w_stride);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensorSizeInBytes(
     const cudnnTensorDescriptor_t tensor_desc, size_t *size);
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnCreateActivationDescriptor(cudnnActivationDescriptor_t *activation_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnDestroyActivationDescriptor(cudnnActivationDescriptor_t activation_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnSetActivationDescriptor(cudnnActivationDescriptor_t activation_desc,
+                             cudnnActivationMode_t mode,
+                             cudnnNanPropagation_t relu_nan_opt, double coef);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetActivationDescriptor(
+    const cudnnActivationDescriptor_t activation_desc,
+    cudnnActivationMode_t *mode, cudnnNanPropagation_t *relu_nan_opt,
+    double *coef);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnActivationForward(cudnnHandle_t handle,
+                       cudnnActivationDescriptor_t activation_desc,
+                       const void *alpha,
+                       const cudnnTensorDescriptor_t x_desc, const void *x,
+                       const void *beta,
+                       const cudnnTensorDescriptor_t y_desc, void *y);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnActivationBackward(
+    cudnnHandle_t handle, cudnnActivationDescriptor_t activation_desc,
+    const void *alpha, const cudnnTensorDescriptor_t y_desc, const void *y,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy,
+    const cudnnTensorDescriptor_t x_desc, const void *x, const void *beta,
+    const cudnnTensorDescriptor_t dx_desc, void *dx);
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateFilterDescriptor(cudnnFilterDescriptor_t *filter_desc);

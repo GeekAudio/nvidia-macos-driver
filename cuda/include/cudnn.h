@@ -134,6 +134,14 @@ typedef enum {
 } cudnnNanPropagation_t;
 
 typedef enum {
+  CUDNN_BATCHNORM_PER_ACTIVATION = 0,
+  CUDNN_BATCHNORM_SPATIAL = 1,
+  CUDNN_BATCHNORM_SPATIAL_PERSISTENT = 2
+} cudnnBatchNormMode_t;
+
+#define CUDNN_BN_MIN_EPSILON 0.0
+
+typedef enum {
   CUDNN_POOLING_MAX = 0,
   CUDNN_POOLING_AVERAGE_COUNT_INCLUDE_PADDING = 1,
   CUDNN_POOLING_AVERAGE_COUNT_EXCLUDE_PADDING = 2,
@@ -203,6 +211,16 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensor4dDescriptor(
     int *w_stride);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensorSizeInBytes(
     const cudnnTensorDescriptor_t tensor_desc, size_t *size);
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDeriveBNTensorDescriptor(
+    cudnnTensorDescriptor_t derived, const cudnnTensorDescriptor_t x_desc,
+    cudnnBatchNormMode_t mode);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardInference(
+    cudnnHandle_t handle, cudnnBatchNormMode_t mode, const void *alpha,
+    const void *beta, const cudnnTensorDescriptor_t x_desc, const void *x,
+    const cudnnTensorDescriptor_t y_desc, void *y,
+    const cudnnTensorDescriptor_t parameter_desc, const void *scale,
+    const void *bias, const void *mean, const void *variance, double epsilon);
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateActivationDescriptor(cudnnActivationDescriptor_t *activation_desc);

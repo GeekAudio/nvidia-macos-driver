@@ -103,6 +103,19 @@ SHA-256:
 - Activation sm_86 cubin: `faaa173c5ed72bdedcf2ec52b978b4798e565cf7b0fe9d5782cd7382c6595bcf`
 - Activation ABI header: `2aa4234125a5c64d495f5f2a407a3e9d4e13684a8b8bbb90a16721756a7a141c`
 
+## Legacy batch normalization inference
+
+`nvk_cudnn_batchnorm_inference_f32` accepts a single 128-byte parameter block.
+Each thread normalizes one value using the device-resident scale, bias, mean
+and variance. Parameter strides broadcast the statistics over the batch and,
+in spatial mode, over height and width. `NVK_CUDNN_BATCHNORM_CUBIN` overrides
+the bundled image. Rebuild it with LLVM 21 and nvJitLink 12.9.86:
+
+```sh
+CLANG=clang LLC=llc PTXJIT=./cuda/build/ptxjit NVJITLINK=/path/to/libnvJitLink.so.12 \
+  ./cuda/kernels/cudnn/rebuild-batchnorm-inference.sh
+```
+
 ## Rebuild
 
 The PTX is generated from CUDA C with Clang/LLVM 21.1.8's NVPTX backend. nvJitLink 12.9.86 links each PTX input into a compact sm_86 cubin. The runtime imports the prebuilt cubin through `VK_NVX_binary_import`; it does not require a CUDA compiler or JIT linker.

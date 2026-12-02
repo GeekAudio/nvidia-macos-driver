@@ -5,6 +5,7 @@
 #include "cudnn_matmul_internal.h"
 #include "cudnn_pooling_internal.h"
 #include "kernels/cudnn/activation_f32_abi.h"
+#include "kernels/cudnn/batchnorm_inference_f32_abi.h"
 #include "kernels/cudnn/conv2d_f32_abi.h"
 #include "kernels/cudnn/softmax_f32_abi.h"
 
@@ -82,6 +83,8 @@ struct cudnnContext {
   CUfunction activation_function;
   CUmodule pooling_module;
   CUfunction pooling_function;
+  CUmodule bn_inference_module;
+  CUfunction bn_inference_function;
   cublasHandle_t matmul_handle;
   cudaStream_t stream;
   struct cudnnContext *next;
@@ -696,6 +699,9 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
   cudnnStatus_t softmax_cleanup_status = unload_softmax_state(handle);
   cudnnStatus_t activation_cleanup_status = unload_activation_state(handle);
   cudnnStatus_t pooling_cleanup_status = unload_pooling_state(handle);
+  CUresult bn_cleanup = handle->bn_inference_module
+                            ? cuModuleUnload(handle->bn_inference_module)
+                            : CUDA_SUCCESS;
   unlink_handle(handle);
   handle->magic = 0;
   CUresult free_result = cuMemFree_v2(handle->params);
@@ -709,6 +715,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
     return activation_cleanup_status;
   if (pooling_cleanup_status != CUDNN_STATUS_SUCCESS)
     return pooling_cleanup_status;
+  if (bn_cleanup != CUDA_SUCCESS)
+    return map_driver_error(bn_cleanup);
   return map_driver_error(free_result != CUDA_SUCCESS ? free_result
                                                       : module_result);
 }
@@ -1496,26 +1504,47 @@ static cudnnStatus_t ensure_activation_state(cudnnHandle_t handle) {
   return CUDNN_STATUS_SUCCESS;
 }
 
-static cudnnStatus_t ensure_pooling_state(cudnnHandle_t handle) {
-  if (handle->pooling_module && handle->pooling_function)
-    return CUDNN_STATUS_SUCCESS;
+static cudnnStatus_t load_tensor_kernel(CUmodule *module, CUfunction *function,
+                                       const char *path, const char *entry) {
+  CUmodule loaded = NULL;
+  CUfunction found = NULL;
+  CUresult result = cuModuleLoad(&loaded, path);
+  if (result == CUDA_SUCCESS)
+    result = cuModuleGetFunction(&found, loaded, entry);
+  if (result != CUDA_SUCCESS) {
+    if (loaded)
+      (void)cuModuleUnload(loaded);
+    return map_driver_error(result);
+  }
+  *module = loaded;
+  *function = found;
+  return CUDNN_STATUS_SUCCESS;
+}
 
+static cudnnStatus_t ensure_pooling_state(cudnnHandle_t handle) {
+  if (handle->pooling_function)
+    return CUDNN_STATUS_SUCCESS;
   char path[PATH_MAX];
   if (!find_pooling_kernel_path(path, sizeof(path)))
     return CUDNN_STATUS_NOT_SUPPORTED;
-  CUmodule module = NULL;
-  CUfunction function = NULL;
-  CUresult result = cuModuleLoad(&module, path);
-  if (result == CUDA_SUCCESS)
-    result = cuModuleGetFunction(&function, module, CUDNN_POOLING_KERNEL_NAME);
-  if (result != CUDA_SUCCESS) {
-    if (module)
-      (void)cuModuleUnload(module);
-    return map_driver_error(result);
-  }
-  handle->pooling_module = module;
-  handle->pooling_function = function;
-  return CUDNN_STATUS_SUCCESS;
+  return load_tensor_kernel(&handle->pooling_module, &handle->pooling_function,
+                            path, CUDNN_POOLING_KERNEL_NAME);
+}
+
+static cudnnStatus_t ensure_bn_inference_state(cudnnHandle_t handle) {
+  if (handle->bn_inference_function)
+    return CUDNN_STATUS_SUCCESS;
+  static const char *const candidates[] = {
+      "../kernels/cudnn/batchnorm_inference_f32.sm_86.cubin",
+      "../cuda/kernels/cudnn/batchnorm_inference_f32.sm_86.cubin",
+      "kernels/cudnn/batchnorm_inference_f32.sm_86.cubin",
+      "../share/nvk-cuda/kernels/cudnn/batchnorm_inference_f32.sm_86.cubin"};
+  char path[PATH_MAX];
+  if (!find_library_kernel_path(path, sizeof(path), "NVK_CUDNN_BATCHNORM_CUBIN",
+                                candidates, sizeof(candidates) / sizeof(candidates[0]), true))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  return load_tensor_kernel(&handle->bn_inference_module, &handle->bn_inference_function,
+                            path, "nvk_cudnn_batchnorm_inference_f32");
 }
 
 static cudnnStatus_t unload_softmax_state(cudnnHandle_t handle) {
@@ -1954,7 +1983,7 @@ done:
   return status;
 }
 
-static void activation_copy_strides(const cudnnTensorDescriptor_t desc,
+static void tensor_copy_strides(const cudnnTensorDescriptor_t desc,
                                     uint32_t strides[4]) {
   strides[0] = (uint32_t)desc->n_stride;
   strides[1] = (uint32_t)desc->c_stride;
@@ -1962,12 +1991,123 @@ static void activation_copy_strides(const cudnnTensorDescriptor_t desc,
   strides[3] = (uint32_t)desc->w_stride;
 }
 
-static void activation_copy_dimensions(const cudnnTensorDescriptor_t desc,
+static void tensor_copy_dimensions(const cudnnTensorDescriptor_t desc,
                                        uint32_t dimensions[4]) {
   dimensions[0] = (uint32_t)desc->n;
   dimensions[1] = (uint32_t)desc->c;
   dimensions[2] = (uint32_t)desc->h;
   dimensions[3] = (uint32_t)desc->w;
+}
+
+static bool batchnorm_valid_mode(cudnnBatchNormMode_t mode) {
+  return mode == CUDNN_BATCHNORM_PER_ACTIVATION || mode == CUDNN_BATCHNORM_SPATIAL ||
+         mode == CUDNN_BATCHNORM_SPATIAL_PERSISTENT;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDeriveBNTensorDescriptor(
+    cudnnTensorDescriptor_t derived, const cudnnTensorDescriptor_t x_desc,
+    cudnnBatchNormMode_t mode) {
+  cudnnStatus_t status = require_owner();
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  cudnnTensorDescriptor_t x = find_tensor(x_desc);
+  if (!x || !x->configured || !find_tensor(derived) || !batchnorm_valid_mode(mode)) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  bool per_activation = mode == CUDNN_BATCHNORM_PER_ACTIVATION;
+  cudnnTensorFormat_t format = x->format;
+  // Explicit-stride descriptors carry no layout flag. Recognize channel-last
+  // storage for a packed per-activation parameter tensor.
+  if (x->c_stride == 1 && x->w_stride >= x->c)
+    format = CUDNN_TENSOR_NHWC;
+  status = cudnnSetTensor4dDescriptor(derived, format, x->data_type, 1, x->c,
+                                      per_activation ? x->h : 1,
+                                      per_activation ? x->w : 1);
+done:
+  nvk_cudnn_error_record(status, "cudnnDeriveBNTensorDescriptor", NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardInference(
+    cudnnHandle_t candidate, cudnnBatchNormMode_t mode, const void *alpha,
+    const void *beta, const cudnnTensorDescriptor_t x_desc, const void *x,
+    const cudnnTensorDescriptor_t y_desc, void *y,
+    const cudnnTensorDescriptor_t parameter_desc, const void *scale,
+    const void *bias, const void *mean, const void *variance, double epsilon) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  cudnnTensorDescriptor_t xd = find_tensor(x_desc), yd = find_tensor(y_desc);
+  cudnnTensorDescriptor_t param = find_tensor(parameter_desc);
+  if (!xd || !xd->configured || !yd || !yd->configured || !param || !param->configured ||
+      !batchnorm_valid_mode(mode) || !(epsilon >= CUDNN_BN_MIN_EPSILON) ||
+      !alpha || !beta || !softmax_dimensions_equal(xd, yd)) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  bool per_activation = mode == CUDNN_BATCHNORM_PER_ACTIVATION;
+  if (param->n != 1 || param->c != xd->c || param->h != (per_activation ? xd->h : 1) ||
+      param->w != (per_activation ? xd->w : 1)) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  if (xd->data_type != CUDNN_DATA_FLOAT || yd->data_type != CUDNN_DATA_FLOAT ||
+      param->data_type != CUDNN_DATA_FLOAT) {
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+  size_t x_span, y_span, param_span;
+  status = softmax_tensor_span_bytes(xd, false, &x_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = softmax_tensor_span_bytes(yd, true, &y_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = softmax_tensor_span_bytes(param, false, &param_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+
+  const void *buffers[] = {x, y, scale, bias, mean, variance};
+  const size_t spans[] = {x_span, y_span, param_span, param_span, param_span, param_span};
+  for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); ++i) {
+    if (!buffers[i] || (uintptr_t)buffers[i] % sizeof(float)) {
+      status = CUDNN_STATUS_BAD_PARAM;
+      goto done;
+    }
+    status = checked_span_for_device_pointer(buffers[i], spans[i]);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+    if (i != 1 && device_ranges_overlap(buffers[i], spans[i], y, y_span) &&
+        !(i == 0 && x == y && softmax_strides_equal(xd, yd))) {
+      status = CUDNN_STATUS_BAD_PARAM;
+      goto done;
+    }
+  }
+  status = ensure_bn_inference_state(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  nvk_cudnn_bn_inference_params p = {
+      .x = (uintptr_t)x, .y = (uintptr_t)y, .scale = (uintptr_t)scale,
+      .bias = (uintptr_t)bias, .mean = (uintptr_t)mean, .variance = (uintptr_t)variance,
+      .epsilon = (float)epsilon};
+  memcpy(&p.alpha, alpha, sizeof(p.alpha));
+  memcpy(&p.beta, beta, sizeof(p.beta));
+  tensor_copy_dimensions(xd, p.dimensions);
+  tensor_copy_strides(xd, p.x_stride);
+  tensor_copy_strides(yd, p.y_stride);
+  tensor_copy_strides(param, p.parameter_stride);
+  if (!per_activation)
+    p.parameter_stride[2] = p.parameter_stride[3] = 0;
+  uint64_t count = (uint64_t)xd->n * xd->c * xd->h * xd->w;
+  void *args[] = {&p};
+  status = map_driver_error(cuLaunchKernel(handle->bn_inference_function,
+      (unsigned)((count + 127) / 128), 1, 1, 128, 1, 1, 0,
+      (CUstream)handle->stream, args, NULL));
+done:
+  nvk_cudnn_error_record(status, "cudnnBatchNormalizationForwardInference", NULL);
+  return status;
 }
 
 static cudnnStatus_t activation_launch(cudnnHandle_t handle,
@@ -2060,9 +2200,9 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationForward(
   params.x = (uint64_t)(uintptr_t)x;
   params.y = (uint64_t)(uintptr_t)y;
   params.dst = (uint64_t)(uintptr_t)y;
-  activation_copy_dimensions(xd, params.dimensions);
-  activation_copy_strides(xd, params.x_strides);
-  activation_copy_strides(yd, params.dst_strides);
+  tensor_copy_dimensions(xd, params.dimensions);
+  tensor_copy_strides(xd, params.x_strides);
+  tensor_copy_strides(yd, params.dst_strides);
   params.direction = NVK_CUDNN_ACTIVATION_FORWARD;
   params.nan_propagation =
       activation->nan_propagation == CUDNN_PROPAGATE_NAN;
@@ -2172,11 +2312,11 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationBackward(
   params.y = (uint64_t)(uintptr_t)y;
   params.dy = (uint64_t)(uintptr_t)dy;
   params.dst = (uint64_t)(uintptr_t)dx;
-  activation_copy_dimensions(xd, params.dimensions);
-  activation_copy_strides(xd, params.x_strides);
-  activation_copy_strides(yd, params.y_strides);
-  activation_copy_strides(dyd, params.dy_strides);
-  activation_copy_strides(dxd, params.dst_strides);
+  tensor_copy_dimensions(xd, params.dimensions);
+  tensor_copy_strides(xd, params.x_strides);
+  tensor_copy_strides(yd, params.y_strides);
+  tensor_copy_strides(dyd, params.dy_strides);
+  tensor_copy_strides(dxd, params.dst_strides);
   params.direction = NVK_CUDNN_ACTIVATION_BACKWARD;
   params.nan_propagation =
       activation->nan_propagation == CUDNN_PROPAGATE_NAN;

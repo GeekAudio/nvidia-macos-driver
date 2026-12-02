@@ -369,6 +369,7 @@ required_build_files=(
     cudnn_softmax
     cudnn_activation
     cudnn_pooling
+    cudnn_batchnorm
     clang_host_vector_add
     runtime_launch_config
     legacy_argument_sizes
@@ -610,6 +611,11 @@ done
 copy_source cuda/kernels/cudnn/rebuild-pooling-f32.sh \
     cuda/kernels/cudnn/rebuild-pooling-f32.sh 755
 copy_source cuda/tests/cudnn_pooling.c tests/cudnn_pooling.c
+copy_source cuda/tests/cudnn_batchnorm.c tests/cudnn_batchnorm.c
+for file in batchnorm_inference_f32_abi.h batchnorm_inference_f32.cu batchnorm_inference_f32.ptx batchnorm_inference_f32.sm_86.cubin; do
+    copy_source "cuda/kernels/cudnn/$file" "cuda/kernels/cudnn/$file"
+done
+copy_source cuda/kernels/cudnn/rebuild-batchnorm-inference.sh cuda/kernels/cudnn/rebuild-batchnorm-inference.sh 755
 for fft_file in fft32_abi.h fft_kernels.cu fft_kernels.ptx fft_kernels.sm_86.cubin README.md; do
     copy_source "cuda/kernels/cufft/$fft_file" "cuda/kernels/cufft/$fft_file"
 done
@@ -968,6 +974,15 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --ptx "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.ptx" \
     --cubin "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.sm_86.cubin" ||
     fail 'cuDNN pooling PTX/cubin ABI verification failed'
+bn_fixture="$REPO_ROOT/cuda/kernels/cudnn/batchnorm_inference_f32"
+verify_nvptx_fixture "$bn_fixture.ptx" nvk_cudnn_batchnorm_inference_f32
+verify_sha256 "$bn_fixture.ptx" 307c6e37eee101e68f4088d338e4096b4151bfaa4a9d1e627a243f5f25aa7254
+verify_sha256 "$bn_fixture.sm_86.cubin" 4b2d47ab055738f8eed333ffdf3462edb7763144592ae5ac84940fd188d82ae2
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_batchnorm_inference_f32 --parameter-size 128 \
+    --ptx "$bn_fixture.ptx" --cubin "$bn_fixture.sm_86.cubin" ||
+    fail 'cuDNN batchnorm PTX/cubin ABI verification failed'
+
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
     nvk_cudnn_activation_f32_v2 7
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
@@ -1087,6 +1102,7 @@ From this extracted directory, run:
     ./bin/cudnn_activation
   NVK_CUDNN_POOLING_CUBIN=./cuda/kernels/cudnn/pooling_f32.sm_86.cubin \
     ./bin/cudnn_pooling
+  ./bin/cudnn_batchnorm
   NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin \
     NVK_CUDNN_BACKWARD_CUBIN=./cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin \
     ./bin/cudnn_backward
@@ -1177,7 +1193,7 @@ remain device-resident and are consumed in the selected stream. See
 The cuDNN subset
 provides FP32 NCHW/OIHW forward convolution and backward-data / backward-filter
 operations using ALGO_1, plus FP32 softmax forward/backward for INSTANCE and
-CHANNEL modes and FP32 pooling forward/backward. The Backend API executes FP32 convolution, matrix
+CHANNEL modes, FP32 pooling forward/backward and FP32 rank-4 batch normalization inference. The Backend API executes FP32 convolution, matrix
 multiplication and pointwise operation graphs. See tests/cudnn_graph.c for
 examples of batch broadcasting, pitched matrices and virtual intermediates.
 The checked-in pooling kernel rebuild script compiles and verifies its sm_86
@@ -1590,6 +1606,7 @@ for relative_file in \
     bin/nvvm_vector \
     bin/driver_link \
     bin/driver_proc_address \
+    bin/cudnn_batchnorm \
     bin/cudnn_pooling \
     bin/libcublasLt_nvk.dylib \
     bin/libcublasLt.dylib \
@@ -1668,6 +1685,12 @@ for relative_file in \
     tests/cudnn_activation.c \
     cuda/cudnn_pooling.c \
     cuda/cudnn_pooling_internal.h \
+    tests/cudnn_batchnorm.c \
+    cuda/kernels/cudnn/batchnorm_inference_f32.cu \
+    cuda/kernels/cudnn/batchnorm_inference_f32.ptx \
+    cuda/kernels/cudnn/batchnorm_inference_f32.sm_86.cubin \
+    cuda/kernels/cudnn/batchnorm_inference_f32_abi.h \
+    cuda/kernels/cudnn/rebuild-batchnorm-inference.sh \
     tests/cudnn_pooling.c \
     cuda/cudnn_api.c \
     tests/cudnn_frontend.cpp \

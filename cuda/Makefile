@@ -35,10 +35,10 @@ ELF_HOST = ../dlss/elfhost.c ../dlss/lnxlibc.c
 ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
 ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libnvvm.dylib
 
-.PHONY: all test test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
+.PHONY: all test test-legacy-argument-sizes test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
-all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublas_gemm_batched_ex $(OUT)/cublas_strsm_batched $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_graph $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin $(OUT)/host_register
+all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublas_gemm_batched_ex $(OUT)/cublas_strsm_batched $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_graph $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/legacy_argument_sizes $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin $(OUT)/host_register
 
 $(OUT):
 	mkdir -p "$@"
@@ -155,6 +155,21 @@ $(OUT)/cubin_elf_test: tests/cubin_elf.c cubin_elf.h | $(OUT)
 $(OUT)/runtime_launch_config: tests/runtime_launch_config.c include/cuda_runtime.h include/cuda_runtime_api.h $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
 	    $(LOCAL_LINK) -lcudart -lcuda $(LDFLAGS) -o "$@"
+
+LEGACY_ARGUMENT_SIZE_FATBIN = kernels/legacy_argument_sizes.sm_86.nvfatbin
+$(OUT)/legacy_argument_sizes.o: tests/legacy_argument_sizes.cu tests/clang_host_compat.h $(LEGACY_ARGUMENT_SIZE_FATBIN) include/cuda.h include/cuda_runtime.h include/cuda_runtime_api.h cuda_subset.h | $(OUT)
+	$(CXX) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -x cuda --cuda-host-only --cuda-gpu-arch=sm_86 \
+	    -nocudainc -nocudalib -Iinclude -I. -include tests/clang_host_compat.h \
+	    -Xclang -fcuda-include-gpubinary -Xclang "$(LEGACY_ARGUMENT_SIZE_FATBIN)" \
+	    -c "$<" -o "$@"
+	@nm -u "$@" | grep -q '_cudaSetupArgument$$' || { echo 'fixture does not use legacy cudaSetupArgument' >&2; exit 1; }
+	@nm -u "$@" | grep -q '_cudaLaunch$$' || { echo 'fixture does not use legacy cudaLaunch' >&2; exit 1; }
+
+$(OUT)/legacy_argument_sizes: $(OUT)/legacy_argument_sizes.o $(RUNTIME) $(LIB)
+	$(CXX) "$<" $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
+
+test-legacy-argument-sizes: $(OUT)/legacy_argument_sizes
+	"$(OUT)/legacy_argument_sizes"
 
 $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags: $(OUT)/%: tests/%.c include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
@@ -280,6 +295,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" "$(OUT)/cudnn_graph"
 	"$(CLANG_HOST_TEST)"
 	"$(OUT)/runtime_launch_config" "$(KERNEL)"
+	"$(OUT)/legacy_argument_sizes"
 	"$(OUT)/ggml_scale_driver" tests/llama-scale/scale.sm_86.cubin
 	"$(OUT)/stream_events"
 	"$(OUT)/async_memory"

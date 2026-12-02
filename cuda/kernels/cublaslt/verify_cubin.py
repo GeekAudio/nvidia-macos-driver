@@ -94,10 +94,10 @@ def verify_cubin(path, entry=ENTRY, parameter_size=PARAM_SIZE):
                 if payload_size != 12:
                     fail(f"EIATTR_KPARAM_INFO payload size is {payload_size}, expected 12")
                 ordinal, param_offset, flags = struct.unpack_from("<HHI", payload, 4)
-                size_words = (flags >> 20) & 0xFFF
-                if size_words == 0:
+                size_bytes = (flags >> 18) & 0x3FFF
+                if size_bytes == 0:
                     fail("EIATTR_KPARAM_INFO has no decodable parameter size")
-                parameters.append((ordinal, param_offset, size_words * 4))
+                parameters.append((ordinal, param_offset, size_bytes))
             offset += payload_size
         elif record_format in (0x01, 0x02, 0x03):
             continue

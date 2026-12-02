@@ -1,0 +1,56 @@
+.version 8.7
+.target sm_86
+.address_size 64
+
+.visible .entry legacy_argument_sizes_kernel(
+    .param .u64 .ptr .global .align 4 output,
+    .param .u8 enabled,
+    .param .u16 bias,
+    .param .align 1 .b8 three_bytes[3],
+    .param .align 1 .b8 five_bytes[5],
+    .param .u32 count
+)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<20>;
+    .reg .b64 %rd<4>;
+
+    ld.param.u64 %rd1, [output];
+    ld.param.u8 %r1, [enabled];
+    ld.param.u16 %r2, [bias];
+    ld.param.u8 %r3, [three_bytes+0];
+    ld.param.u8 %r4, [three_bytes+1];
+    ld.param.u8 %r5, [three_bytes+2];
+    ld.param.u8 %r6, [five_bytes+0];
+    ld.param.u8 %r7, [five_bytes+1];
+    ld.param.u8 %r8, [five_bytes+2];
+    ld.param.u8 %r9, [five_bytes+3];
+    ld.param.u8 %r10, [five_bytes+4];
+    ld.param.u32 %r11, [count];
+
+    mov.u32 %r12, %ctaid.x;
+    mov.u32 %r13, %ntid.x;
+    mov.u32 %r14, %tid.x;
+    mad.lo.u32 %r15, %r12, %r13, %r14;
+    setp.ge.u32 %p1, %r15, %r11;
+    @%p1 bra DONE;
+
+    setp.ne.u32 %p2, %r1, 0;
+    selp.u32 %r16, 1000, 0, %p2;
+    add.u32 %r16, %r16, %r2;
+    mad.lo.u32 %r16, %r3, 3, %r16;
+    mad.lo.u32 %r16, %r4, 5, %r16;
+    mad.lo.u32 %r16, %r5, 7, %r16;
+    mad.lo.u32 %r16, %r6, 11, %r16;
+    mad.lo.u32 %r16, %r7, 12, %r16;
+    mad.lo.u32 %r16, %r8, 13, %r16;
+    mad.lo.u32 %r16, %r9, 14, %r16;
+    mad.lo.u32 %r16, %r10, 15, %r16;
+    mad.lo.u32 %r17, %r15, 13, %r16;
+    mul.wide.u32 %rd2, %r15, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.u32 [%rd3], %r17;
+
+DONE:
+    ret;
+}

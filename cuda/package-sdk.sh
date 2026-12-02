@@ -359,6 +359,7 @@ required_build_files=(
     cudnn_softmax
     clang_host_vector_add
     runtime_launch_config
+    legacy_argument_sizes
     stream_events
     library_streams
     async_memory
@@ -478,6 +479,11 @@ copy_source cuda/tests/nvvm_vector.c tests/nvvm_vector.c
 copy_source cuda/tests/driver_link.c tests/driver_link.c
 copy_source cuda/tests/clang_host_stub.cu tests/clang_host_stub.cu
 copy_source cuda/tests/runtime_launch_config.c tests/runtime_launch_config.c
+copy_source cuda/tests/legacy_argument_sizes.cu tests/legacy_argument_sizes.cu
+copy_source cuda/kernels/legacy_argument_sizes.ptx cuda/kernels/legacy_argument_sizes.ptx
+copy_source cuda/kernels/legacy_argument_sizes.sm_86.cubin cuda/kernels/legacy_argument_sizes.sm_86.cubin
+copy_source cuda/kernels/legacy_argument_sizes.sm_86.nvfatbin cuda/kernels/legacy_argument_sizes.sm_86.nvfatbin
+copy_source cuda/kernels/rebuild-legacy-argument-sizes.sh cuda/kernels/rebuild-legacy-argument-sizes.sh 755
 copy_source cuda/tests/stream_events.cu tests/stream_events.cu
 copy_source cuda/tests/library_streams.c tests/library_streams.c
 copy_source cuda/tests/async_memory.cu tests/async_memory.cu
@@ -960,6 +966,7 @@ From this extracted directory, run:
   ./bin/matmul ./cuda/kernels/macuda/gemm.sm_86.cubin
   ./bin/runtime_vector_add ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/runtime_launch_config ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/legacy_argument_sizes
   NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin ./bin/runtime_matmul
   NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin ./bin/gemm_ex
   NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin \
@@ -1306,7 +1313,11 @@ See cuda/kernels/README.md and cuda/kernels/macuda/README.md for fixture
 provenance and source details. tests/clang_host_stub.cu and
 tests/clang_host_compat.h are the Clang host-launch source. tests/make_nvfatbin.c
 and dlss/ contain the small helper's source; the NVIDIA fatbin and Clang PTX
-fixtures are under cuda/kernels/.
+fixtures are under cuda/kernels/. tests/legacy_argument_sizes.cu exercises the
+legacy cudaSetupArgument/cudaLaunch path with 1, 2, 3 and 5-byte parameters.
+cuda/kernels/rebuild-legacy-argument-sizes.sh can regenerate its sm_86 cubin
+and fatbin from the checked-in PTX with compatible NVIDIA nvJitLink and nvFatbin
+libraries.
 
 Verify file integrity with:
 
@@ -1445,11 +1456,17 @@ for relative_file in \
     cuda/kernels/cudnn/pointwise_f32.sm_86.cubin \
     bin/clang_host_vector_add \
     bin/runtime_launch_config \
+    bin/legacy_argument_sizes \
     bin/device_flags \
     bin/runtime_capabilities \
     bin/occupancy \
     bin/host_register \
     tests/runtime_launch_config.c \
+    tests/legacy_argument_sizes.cu \
+    cuda/kernels/legacy_argument_sizes.ptx \
+    cuda/kernels/legacy_argument_sizes.sm_86.cubin \
+    cuda/kernels/legacy_argument_sizes.sm_86.nvfatbin \
+    cuda/kernels/rebuild-legacy-argument-sizes.sh \
     tests/device_flags.c \
     tests/runtime_capabilities.c \
     tests/occupancy.cpp \

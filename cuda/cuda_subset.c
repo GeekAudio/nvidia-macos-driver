@@ -557,7 +557,8 @@ static CUresult read_kernel_parameters(const uint8_t *image,
                 const uint16_t ordinal = read_u16_le(section.bytes + offset + 4);
                 const uint16_t parameter_offset = read_u16_le(section.bytes + offset + 6);
                 const uint32_t flags = read_u32_le(section.bytes + offset + 8);
-                const uint32_t size_words = (flags >> 20) & 0xfffu;
+                /* EIATTR_KPARAM_INFO records the byte count in bits 18..31. */
+                const uint32_t size_bytes = (flags >> 18) & 0x3fffu;
                 if (ordinal >= CUDA_KERNEL_MAX_PARAMETERS || seen_ordinals[ordinal])
                     return CUDA_ERROR_INVALID_IMAGE;
                 seen_ordinals[ordinal] = true;
@@ -565,12 +566,9 @@ static CUresult read_kernel_parameters(const uint8_t *image,
                 /* The current Driver launch path needs only the ordinal count.
                  * Preserve that path when the exact legacy argument size cannot
                  * be decoded; cudaLaunch rejects unknown sizes explicitly. */
-                if (size_words != 0) {
-                    const uint32_t candidate_size = size_words * 4u;
-                    if ((uint64_t)parameter_offset + candidate_size <=
-                        (uint64_t)UINT16_MAX + 1u)
-                        parameters[ordinal].size = candidate_size;
-                }
+                if (size_bytes != 0 &&
+                    (uint32_t)parameter_offset + size_bytes <= UINT16_MAX + 1u)
+                    parameters[ordinal].size = size_bytes;
                 ++count;
             }
             offset += payload_size;

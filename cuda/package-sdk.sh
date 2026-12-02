@@ -7,6 +7,8 @@ BUILD_DIR="$REPO_ROOT/cuda/build"
 OUTPUT_DIR="$REPO_ROOT/cuda/build/out"
 ALLOW_DIRTY=0
 RENDERER_ARCHIVE=
+RENDERER_BUILD_DIR=
+RENDERER_PROVENANCE=
 RENDERER_ARCHIVE_SHA256=e59b3183c53c9946fd123613bb06536a4a5c587120cb5383e62db6f1f672e4a1
 RENDERER_MEMBER=pkgroot/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib
 RENDERER_MEMBER_SHA256=90913f3c71aebe0648bdc6c69932bd4baf64a436edb528ac2c8f87fa568d0ff2
@@ -16,11 +18,14 @@ usage() {
     cat <<'EOF'
 Usage: cuda/package-sdk.sh [--build-dir DIR] [--output-dir DIR] [--allow-dirty]
                            [--renderer-archive NULLMOTH-3.1.tar.gz]
+                           [--renderer-build-dir OUT --renderer-provenance FILE]
 
 Package an already-built x86_64 NVK CUDA compatibility SDK without building
 the driver, fetching tools, or running GPU tests. Dirty SDK inputs need the
 explicit --allow-dirty option and receive a unique dirty revision suffix.
 The optional renderer archive must be the verified NullMoth v3.1 release.
+The self-built renderer form accepts a build/build_nvk.sh output directory
+and a local provenance file with exact binary hashes and hardware-test gates.
 EOF
 }
 
@@ -45,6 +50,24 @@ while (($#)); do
             RENDERER_ARCHIVE=$2
             shift 2
             ;;
+        --renderer-build-dir)
+            (($# >= 2)) || { usage >&2; exit 2; }
+            [[ -z $RENDERER_BUILD_DIR ]] || {
+                printf 'package-sdk.sh: only one --renderer-build-dir may be supplied\n' >&2
+                exit 2
+            }
+            RENDERER_BUILD_DIR=$2
+            shift 2
+            ;;
+        --renderer-provenance)
+            (($# >= 2)) || { usage >&2; exit 2; }
+            [[ -z $RENDERER_PROVENANCE ]] || {
+                printf 'package-sdk.sh: only one --renderer-provenance may be supplied\n' >&2
+                exit 2
+            }
+            RENDERER_PROVENANCE=$2
+            shift 2
+            ;;
         --allow-dirty)
             ALLOW_DIRTY=1
             shift
@@ -60,6 +83,16 @@ while (($#)); do
             ;;
     esac
 done
+
+if [[ -n $RENDERER_ARCHIVE && ( -n $RENDERER_BUILD_DIR || -n $RENDERER_PROVENANCE ) ]]; then
+    printf 'package-sdk.sh: upstream archive and self-built renderer options are mutually exclusive\n' >&2
+    exit 2
+fi
+if [[ -n $RENDERER_BUILD_DIR && -z $RENDERER_PROVENANCE ]] ||
+   [[ -z $RENDERER_BUILD_DIR && -n $RENDERER_PROVENANCE ]]; then
+    printf 'package-sdk.sh: --renderer-build-dir and --renderer-provenance must be supplied together\n' >&2
+    exit 2
+fi
 
 resolve_directory() {
     local requested=$1
@@ -84,9 +117,109 @@ fail() {
     exit 1
 }
 
+provenance_value() {
+    local key=$1
+    local file=$2
+    local count
+    count=$(awk -F= -v wanted="$key" '$1 == wanted { count++ } END { print count + 0 }' "$file")
+    [[ $count == 1 ]] || fail "renderer provenance needs exactly one $key entry"
+    awk -F= -v wanted="$key" '$1 == wanted { sub(/^[^=]*=/, ""); print }' "$file"
+}
+
 BUILD_DIR=$(resolve_directory "$BUILD_DIR") || fail 'build directory does not exist'
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR=$(resolve_directory "$OUTPUT_DIR") || fail 'cannot resolve output directory'
+
+self_renderer_candidate=
+self_renderer_raw_sha256=
+self_renderer_sha256=
+self_renderer_provenance_sha256=
+self_renderer_test_report=
+self_renderer_test_report_sha256=
+self_renderer_virtual52_cubin=
+if [[ -n $RENDERER_BUILD_DIR ]]; then
+    RENDERER_BUILD_DIR=$(resolve_directory "$RENDERER_BUILD_DIR") || fail 'renderer build directory does not exist'
+    RENDERER_PROVENANCE=$(resolve_file "$RENDERER_PROVENANCE") || fail 'renderer provenance path does not resolve'
+    [[ -f $RENDERER_PROVENANCE && ! -L $RENDERER_PROVENANCE ]] ||
+        fail "renderer provenance is missing or not a regular file: $RENDERER_PROVENANCE"
+    for required_renderer_file in \
+        libvulkan_nouveau.dylib source-inputs.txt exports.txt BUILD.txt nvk-rust-crates.txt mesa/docs/license.rst; do
+        [[ -f $RENDERER_BUILD_DIR/$required_renderer_file && ! -L $RENDERER_BUILD_DIR/$required_renderer_file ]] ||
+            fail "self-built renderer output is missing: $RENDERER_BUILD_DIR/$required_renderer_file"
+    done
+    renderer_signed_candidate="$RENDERER_BUILD_DIR/signed/libvulkan_nouveau.dylib"
+    if [[ -f $renderer_signed_candidate && ! -L $renderer_signed_candidate ]]; then
+        self_renderer_candidate=$renderer_signed_candidate
+    else
+        self_renderer_candidate="$RENDERER_BUILD_DIR/libvulkan_nouveau.dylib"
+    fi
+
+    self_renderer_schema=$(provenance_value schema "$RENDERER_PROVENANCE")
+    [[ $self_renderer_schema == nvk-self-renderer-v1 ]] || fail "unsupported self-built renderer provenance schema: $self_renderer_schema"
+    self_renderer_source_project=$(provenance_value source_project "$RENDERER_PROVENANCE")
+    [[ -n $self_renderer_source_project ]] || fail 'renderer provenance source_project is empty'
+    source_project_lower=$(tr '[:upper:]' '[:lower:]' <<< "$self_renderer_source_project")
+    [[ $source_project_lower != *nullmoth/nvidia-macos-driver* ]] ||
+        fail 'self-built renderer provenance must not claim the NullMoth upstream repository'
+    self_renderer_source_revision=$(provenance_value source_revision "$RENDERER_PROVENANCE")
+    [[ $self_renderer_source_revision =~ ^[0-9a-f]{40}$ ]] || fail 'renderer provenance source_revision must be a full 40-digit git commit'
+    self_renderer_source_dirty=$(provenance_value source_dirty "$RENDERER_PROVENANCE")
+    [[ $self_renderer_source_dirty == clean ]] || fail 'self-built renderer requires a clean source revision'
+    self_renderer_builder_sha256=$(provenance_value build_script_sha256 "$RENDERER_PROVENANCE")
+    [[ $self_renderer_builder_sha256 =~ ^[0-9a-f]{64}$ ]] || fail 'renderer provenance build_script_sha256 must be 64 hexadecimal digits'
+    self_renderer_raw_sha256=$(provenance_value renderer_raw_sha256 "$RENDERER_PROVENANCE")
+    [[ $self_renderer_raw_sha256 =~ ^[0-9a-f]{64}$ ]] || fail 'renderer provenance renderer_raw_sha256 must be 64 hexadecimal digits'
+    self_renderer_sha256=$(provenance_value renderer_sha256 "$RENDERER_PROVENANCE")
+    [[ $self_renderer_sha256 =~ ^[0-9a-f]{64}$ ]] || fail 'renderer provenance renderer_sha256 must be 64 hexadecimal digits'
+    actual_renderer_raw_sha256=$(shasum -a 256 "$RENDERER_BUILD_DIR/libvulkan_nouveau.dylib" | awk '{print $1}')
+    actual_renderer_sha256=$(shasum -a 256 "$self_renderer_candidate" | awk '{print $1}')
+    [[ $actual_renderer_raw_sha256 == "$self_renderer_raw_sha256" ]] || fail 'raw renderer SHA-256 does not match renderer provenance'
+    [[ $actual_renderer_sha256 == "$self_renderer_sha256" ]] || fail 'packaged renderer SHA-256 does not match renderer provenance'
+    build_record_raw_prefix=$(sed -n 's/.*sha256 \([0-9a-f][0-9a-f]*\).*/\1/p' "$RENDERER_BUILD_DIR/BUILD.txt" | head -1)
+    [[ ${#build_record_raw_prefix} == 8 && $self_renderer_raw_sha256 == "$build_record_raw_prefix"* ]] ||
+        fail 'BUILD.txt raw renderer SHA prefix does not match the raw renderer'
+
+    self_renderer_virtual52_sha256=$(provenance_value virtual52_sha256 "$RENDERER_PROVENANCE")
+    [[ $self_renderer_virtual52_sha256 =~ ^[0-9a-f]{64}$ ]] || fail 'renderer provenance virtual52_sha256 must be 64 hexadecimal digits'
+    self_renderer_virtual52_relative=$(provenance_value virtual52_cubin "$RENDERER_PROVENANCE")
+    [[ $self_renderer_virtual52_relative != /* && $self_renderer_virtual52_relative != *../* &&
+       $self_renderer_virtual52_relative != ../* && $self_renderer_virtual52_relative != */.. ]] ||
+        fail 'virtual52_cubin must be a relative path inside the provenance directory'
+    provenance_directory=$(dirname "$RENDERER_PROVENANCE")
+    self_renderer_virtual52_cubin=$(resolve_file "$provenance_directory/$self_renderer_virtual52_relative") ||
+        fail 'virtual52 cubin path does not resolve'
+    [[ -f $self_renderer_virtual52_cubin && ! -L $self_renderer_virtual52_cubin ]] ||
+        fail "raw virtual sm_52 cubin is missing or not a regular file: $self_renderer_virtual52_cubin"
+    actual_virtual52_sha256=$(shasum -a 256 "$self_renderer_virtual52_cubin" | awk '{print $1}')
+    [[ $actual_virtual52_sha256 == "$self_renderer_virtual52_sha256" ]] || fail 'raw virtual sm_52 cubin SHA-256 does not match renderer provenance'
+    [[ $(provenance_value virtual52_gate "$RENDERER_PROVENANCE") == PASS ]] || fail 'renderer virtual sm_52 hardware gate did not pass'
+    [[ $(provenance_value external_call_gate "$RENDERER_PROVENANCE") == PASS ]] || fail 'renderer external-call hardware gate did not pass'
+    self_renderer_external_call_values=$(provenance_value external_call_values "$RENDERER_PROVENANCE")
+    self_renderer_external_call_pass=${self_renderer_external_call_values%%/*}
+    self_renderer_external_call_total=${self_renderer_external_call_values#*/}
+    [[ $self_renderer_external_call_pass =~ ^[1-9][0-9]*$ &&
+       $self_renderer_external_call_pass == "$self_renderer_external_call_total" ]] ||
+        fail 'external_call_values must report a nonzero N/N pass count'
+    [[ $(provenance_value numba_sin_gate "$RENDERER_PROVENANCE") == PASS ]] || fail 'renderer Numba sin gate did not pass'
+    self_renderer_numba_sin_count=$(provenance_value numba_sin_count "$RENDERER_PROVENANCE")
+    [[ $self_renderer_numba_sin_count =~ ^[1-9][0-9]*$ ]] || fail 'numba_sin_count must be positive'
+    self_renderer_numba_sin_error=$(provenance_value numba_sin_max_abs_error "$RENDERER_PROVENANCE")
+    [[ $self_renderer_numba_sin_error =~ ^[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$ ]] || fail 'numba_sin_max_abs_error must be numeric'
+    [[ $(provenance_value numba_sin_guard "$RENDERER_PROVENANCE") == PASS ]] || fail 'renderer Numba sin guard check did not pass'
+    [[ $(provenance_value numba_nextafter_gate "$RENDERER_PROVENANCE") == PASS ]] || fail 'renderer Numba nextafter gate did not pass'
+    self_renderer_numba_nextafter_count=$(provenance_value numba_nextafter_count "$RENDERER_PROVENANCE")
+    [[ $self_renderer_numba_nextafter_count =~ ^[1-9][0-9]*$ ]] || fail 'numba_nextafter_count must be positive'
+    [[ $(provenance_value numba_nextafter_bitwise "$RENDERER_PROVENANCE") == PASS ]] || fail 'renderer Numba nextafter bitwise check did not pass'
+    self_renderer_test_report_relative=$(provenance_value test_report "$RENDERER_PROVENANCE")
+    [[ $self_renderer_test_report_relative != /* && $self_renderer_test_report_relative != *../* && $self_renderer_test_report_relative != ../* ]] ||
+        fail 'test_report must be a relative path inside the provenance directory'
+    provenance_directory=$(dirname "$RENDERER_PROVENANCE")
+    self_renderer_test_report=$(resolve_file "$provenance_directory/$self_renderer_test_report_relative") || fail 'renderer test report path does not resolve'
+    [[ -f $self_renderer_test_report && ! -L $self_renderer_test_report ]] ||
+        fail "renderer raw hardware test report is missing or not a regular file: $self_renderer_test_report"
+    self_renderer_test_report_sha256=$(shasum -a 256 "$self_renderer_test_report" | awk '{print $1}')
+    self_renderer_provenance_sha256=$(shasum -a 256 "$RENDERER_PROVENANCE" | awk '{print $1}')
+fi
 
 git_commit=$(git -C "$REPO_ROOT" rev-parse HEAD)
 [[ $git_commit =~ ^[0-9a-f]{40}$ ]] || fail 'cannot determine the source commit'
@@ -123,6 +256,8 @@ fi
 
 if [[ -n $RENDERER_ARCHIVE ]]; then
     revision="${revision}-nvk3.1"
+elif [[ -n $RENDERER_BUILD_DIR ]]; then
+    revision="${revision}-nvk-self-${self_renderer_sha256:0:8}"
 fi
 
 package_name="nvk-cuda-sdk-sm86-macos-x86_64-$revision"
@@ -207,6 +342,7 @@ required_build_files=(
     cudnn_forward
     cudnn_backward
     cudnn_graph
+    cudnn_softmax
     clang_host_vector_add
     stream_events
     library_streams
@@ -255,6 +391,7 @@ copy_source() {
     local mode=${3:-644}
     [[ -f $REPO_ROOT/$source && ! -L $REPO_ROOT/$source ]] ||
         fail "missing or non-regular SDK input: $source"
+    mkdir -p "$(dirname "$package_root/$destination")"
     install -m "$mode" "$REPO_ROOT/$source" "$package_root/$destination"
 }
 
@@ -288,6 +425,8 @@ copy_source cuda/tests/function_resources.c tests/function_resources.c
 copy_source cuda/tests/cudnn_forward.c tests/cudnn_forward.c
 copy_source cuda/tests/cudnn_backward.c tests/cudnn_backward.c
 copy_source cuda/tests/cudnn_graph.c tests/cudnn_graph.c
+copy_source cuda/tests/cudnn_softmax.c tests/cudnn_softmax.c
+copy_source cuda/cudnn_api.c cuda/cudnn_api.c
 copy_source cuda/tests/cudnn_frontend.cpp tests/cudnn_frontend.cpp
 copy_source cuda/tests/numba_cuda.py tests/numba_cuda.py
 copy_source cuda/tests/numba_jit.py tests/numba_jit.py
@@ -329,6 +468,12 @@ copy_source cuda/kernels/cudnn/conv2d_f32_abi.h cuda/kernels/cudnn/conv2d_f32_ab
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.cu cuda/kernels/cudnn/conv2d_backward_f32.cu
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.ptx cuda/kernels/cudnn/conv2d_backward_f32.ptx
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin
+for softmax_file in softmax_f32.cu softmax_f32.ptx softmax_f32.sm_86.cubin softmax_f32_abi.h; do
+    copy_source "cuda/kernels/cudnn/$softmax_file" "cuda/kernels/cudnn/$softmax_file"
+done
+for softmax_script in build_softmax_ptx.sh build_softmax_cubin.sh; do
+    copy_source "cuda/kernels/cudnn/$softmax_script" "cuda/kernels/cudnn/$softmax_script" 755
+done
 for pointwise_file in pointwise_f32.cu pointwise_f32.ptx pointwise_f32.sm_86.cubin; do
     copy_source "cuda/kernels/cudnn/$pointwise_file" "cuda/kernels/cudnn/$pointwise_file"
 done
@@ -433,6 +578,205 @@ The NAK Rust-crate license notice is from the matching v3.1 source tag.
 EOF
 }
 
+include_self_built_renderer() {
+    local renderer_path="$package_root/renderer/libvulkan_nouveau.dylib"
+    local raw_renderer="$RENDERER_BUILD_DIR/libvulkan_nouveau.dylib"
+    local mesa_base
+    local line
+    local expected
+    local source_path
+    local actual
+    local source_revision_sha
+    local source_dirty_inputs
+    local license_revision_sha
+    local test_log
+    local signature_check_dir
+    local signature_check_renderer
+    local signature_details
+    local install_name
+    local dependency
+
+    mkdir -p "$package_root/renderer/licenses" \
+        "$package_root/renderer/source" \
+        "$package_root/renderer/tests"
+
+    git -C "$REPO_ROOT" cat-file -e "$self_renderer_source_revision^{commit}" ||
+        fail "renderer source revision is absent from this checkout: $self_renderer_source_revision"
+    source_dirty_inputs=$(git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=all \
+        --ignore-submodules=all -- build/build_nvk.sh nvk/ LICENSE licenses/nvk-rust-crates.txt)
+    [[ -z $source_dirty_inputs ]] || fail 'renderer provenance says clean, but NVK source inputs are dirty'
+    actual=$(shasum -a 256 "$REPO_ROOT/build/build_nvk.sh" | awk '{print $1}')
+    [[ $actual == "$self_renderer_builder_sha256" ]] || fail 'build/build_nvk.sh SHA-256 does not match renderer provenance'
+    source_revision_sha=$(git -C "$REPO_ROOT" show "$self_renderer_source_revision:build/build_nvk.sh" | shasum -a 256 | awk '{print $1}')
+    [[ $source_revision_sha == "$self_renderer_builder_sha256" ]] || fail 'renderer builder does not match the recorded source revision'
+    actual=$(shasum -a 256 "$REPO_ROOT/LICENSE" | awk '{print $1}')
+    license_revision_sha=$(git -C "$REPO_ROOT" show "$self_renderer_source_revision:LICENSE" | shasum -a 256 | awk '{print $1}')
+    [[ $actual == "$license_revision_sha" ]] || fail 'NullMoth PolyForm license differs from the recorded source revision'
+
+    IFS= read -r mesa_base < "$RENDERER_BUILD_DIR/source-inputs.txt" || fail 'empty renderer source-inputs.txt'
+    [[ $mesa_base =~ ^[0-9a-f]{40}$ ]] || fail 'source-inputs.txt must begin with the full Mesa base commit'
+    [[ $(cat "$REPO_ROOT/nvk/MESA_BASE") == "$mesa_base" ]] || fail 'Mesa base differs from the source-inputs manifest'
+    [[ $(git -C "$REPO_ROOT" show "$self_renderer_source_revision:nvk/MESA_BASE") == "$mesa_base" ]] ||
+        fail 'Mesa base does not match the recorded source revision'
+    copy_source build/build_nvk.sh renderer/source/build/build_nvk.sh 755
+    copy_source nvk/MESA_BASE renderer/source/nvk/MESA_BASE
+    actual=$(shasum -a 256 "$REPO_ROOT/nvk/WARNINGS" | awk '{print $1}')
+    source_revision_sha=$(git -C "$REPO_ROOT" show "$self_renderer_source_revision:nvk/WARNINGS" | shasum -a 256 | awk '{print $1}')
+    [[ $actual == "$source_revision_sha" ]] || fail 'NVK warning ceiling differs from the recorded source revision'
+    copy_source nvk/WARNINGS renderer/source/nvk/WARNINGS
+
+    local first=1
+    while IFS= read -r line || [[ -n $line ]]; do
+        if ((first)); then
+            first=0
+            continue
+        fi
+        [[ $line =~ ^([0-9a-f]{64})[[:space:]]+([^[:space:]]+)$ ]] ||
+            fail "invalid source-inputs entry: $line"
+        expected=${BASH_REMATCH[1]}
+        source_path=${BASH_REMATCH[2]}
+        [[ $source_path == nvk/* && $source_path != *../* && $source_path != */.. ]] ||
+            fail "source-inputs path is outside nvk/: $source_path"
+        [[ -f $REPO_ROOT/$source_path && ! -L $REPO_ROOT/$source_path ]] ||
+            fail "renderer source input is missing or not regular: $source_path"
+        actual=$(shasum -a 256 "$REPO_ROOT/$source_path" | awk '{print $1}')
+        [[ $actual == "$expected" ]] || fail "source input SHA-256 differs from source-inputs.txt: $source_path"
+        source_revision_sha=$(git -C "$REPO_ROOT" show "$self_renderer_source_revision:$source_path" | shasum -a 256 | awk '{print $1}')
+        [[ $source_revision_sha == "$expected" ]] || fail "source input differs from the recorded git revision: $source_path"
+        copy_source "$source_path" "renderer/source/$source_path"
+    done < "$RENDERER_BUILD_DIR/source-inputs.txt"
+    ((first == 0)) || fail 'source-inputs.txt has no Mesa base commit'
+
+    actual=$(shasum -a 256 "$RENDERER_BUILD_DIR/nvk-rust-crates.txt" | awk '{print $1}')
+    source_revision_sha=$(git -C "$REPO_ROOT" show "$self_renderer_source_revision:licenses/nvk-rust-crates.txt" | shasum -a 256 | awk '{print $1}')
+    [[ $actual == "$source_revision_sha" ]] || fail 'build NAK Rust-crate license list differs from the recorded source revision'
+    cmp -s "$RENDERER_BUILD_DIR/nvk-rust-crates.txt" "$REPO_ROOT/licenses/nvk-rust-crates.txt" ||
+        fail 'build NAK Rust-crate license list differs from the checked-in license list'
+
+    actual=$(shasum -a 256 "$raw_renderer" | awk '{print $1}')
+    [[ $actual == "$self_renderer_raw_sha256" ]] || fail 'raw renderer changed after provenance validation'
+    actual=$(shasum -a 256 "$self_renderer_candidate" | awk '{print $1}')
+    [[ $actual == "$self_renderer_sha256" ]] || fail 'renderer candidate changed after provenance validation'
+    [[ $(lipo -archs "$raw_renderer") == x86_64 && $(lipo -archs "$self_renderer_candidate") == x86_64 ]] ||
+        fail 'self-built renderer must be a thin x86_64 Mach-O dylib'
+    codesign --verify --strict "$self_renderer_candidate" >/dev/null 2>&1 ||
+        fail 'self-built renderer candidate failed codesign --verify --strict'
+    signature_details=$(codesign -dv --verbose=4 "$self_renderer_candidate" 2>&1) ||
+        fail 'cannot inspect self-built renderer signature'
+    grep -Fq 'Signature=adhoc' <<< "$signature_details" || fail 'self-built renderer must retain its ad-hoc signature'
+    grep -Fq 'Identifier=org.geekaudio.nvk-cuda.renderer' <<< "$signature_details" ||
+        fail 'self-built renderer has an unexpected ad-hoc signature identifier'
+    signature_check_dir=$(mktemp -d "$stage/renderer-signature-check.XXXXXX")
+    signature_check_renderer="$signature_check_dir/libvulkan_nouveau.dylib"
+    install -m 755 "$raw_renderer" "$signature_check_renderer"
+    codesign --force --sign - --identifier org.geekaudio.nvk-cuda.renderer \
+        "$signature_check_renderer" >/dev/null || fail 'cannot reproduce the self-built renderer ad-hoc signature'
+    actual=$(shasum -a 256 "$signature_check_renderer" | awk '{print $1}')
+    [[ $actual == "$self_renderer_sha256" ]] || fail 'signed renderer is not the reproducible ad-hoc signature of the recorded raw build'
+    rm -rf "$signature_check_dir"
+
+    install_name=$(otool -D "$self_renderer_candidate" | sed -n '2s/^[[:space:]]*//p')
+    [[ $install_name == '@rpath/libvulkan_nouveau.dylib' ]] ||
+        fail "self-built renderer has an unexpected install name: ${install_name:-<none>}"
+    while IFS= read -r dependency; do
+        [[ $dependency == "$install_name" ]] && continue
+        case "$dependency" in
+            /usr/lib/*|/System/Library/*) ;;
+            *) fail "self-built renderer has an unpinned external dependency: $dependency" ;;
+        esac
+    done < <(otool -L "$self_renderer_candidate" | sed -n '2,$s/^[[:space:]]*\(.*\) (compatibility version.*$/\1/p')
+
+    install -m 755 "$self_renderer_candidate" "$renderer_path"
+    verify_sha256 "$renderer_path" "$self_renderer_sha256"
+    install -m 644 "$RENDERER_BUILD_DIR/source-inputs.txt" "$package_root/renderer/source-inputs.txt"
+    install -m 644 "$RENDERER_BUILD_DIR/exports.txt" "$package_root/renderer/exports.txt"
+    install -m 644 "$RENDERER_BUILD_DIR/BUILD.txt" "$package_root/renderer/BUILD.txt"
+    install -m 644 "$RENDERER_BUILD_DIR/nvk-rust-crates.txt" "$package_root/renderer/licenses/nvk-rust-crates.txt"
+    install -m 644 "$RENDERER_BUILD_DIR/mesa/docs/license.rst" "$package_root/renderer/licenses/Mesa-license.rst"
+    copy_source LICENSE renderer/licenses/NullMoth-LICENSE-PolyForm-Noncommercial-1.0.0.txt
+    install -m 755 "$self_renderer_virtual52_cubin" "$package_root/renderer/tests/virtual52-sm86.cubin"
+    install -m 644 "$self_renderer_test_report" "$package_root/renderer/tests/GPU-TESTS.txt"
+    verify_sha256 "$package_root/renderer/tests/virtual52-sm86.cubin" "$self_renderer_virtual52_sha256"
+    test_log="$package_root/renderer/tests/GPU-TESTS.txt"
+    grep -Fqx "source_revision=$self_renderer_source_revision" "$test_log" || fail 'raw GPU report has the wrong renderer source revision'
+    grep -Fqx "renderer_raw_sha256=$self_renderer_raw_sha256" "$test_log" || fail 'raw GPU report has the wrong raw renderer hash'
+    grep -Fqx "renderer_sha256=$self_renderer_sha256" "$test_log" || fail 'raw GPU report has the wrong signed renderer hash'
+    grep -Fqx "virtual52_sha256=$self_renderer_virtual52_sha256" "$test_log" || fail 'raw GPU report has the wrong virtual sm_52 fixture hash'
+    grep -Eq '^\$ vector_add (.*\/)?(vendor-vector-raw-sm52\.ptxlinked\.cubin|virtual52-sm86\.cubin)$' "$test_log" ||
+        fail 'raw GPU report does not show direct execution of the unmodified virtual sm_52 cubin'
+    for count in 1 64 65 4099; do
+        grep -Fq "PASS vector_add n=$count block=64 (results and guard words)" "$test_log" ||
+            fail "raw GPU report is missing the raw virtual sm_52 vector gate for n=$count"
+    done
+    grep -Fq '$ nvvm_vector --expect-target sm_52' "$test_log" || fail 'raw GPU report is missing the vendor NVVM sm_52 target gate'
+    grep -Fq 'PASS vector_add n=259 block=64 target=sm_52; 259 values and 2 guards verified' "$test_log" ||
+        fail 'raw GPU report is missing the vendor NVVM sm_52 numerical gate'
+    grep -Fq '$ driver_link --require-external-call' "$test_log" || fail 'raw GPU report is missing the required external-call command'
+    grep -Fq "PASS cross-module driver_link_external ($self_renderer_external_call_pass CPU-reference values and guards)" "$test_log" ||
+        fail 'raw GPU report external-call results do not match renderer provenance'
+    grep -Fq 'PASS external device-function call executed from the linked module' "$test_log" ||
+        fail 'raw GPU report does not confirm external device-call execution'
+    grep -Fq '$ numba-cuda-python tests/numba_jit.py --libdevice --nextafter' "$test_log" ||
+        fail 'raw GPU report is missing the Numba libdevice and nextafter command'
+    grep -Fq "PASS upstream @cuda.jit CUDA libdevice sin count=$self_renderer_numba_sin_count guards=2 max_error=$self_renderer_numba_sin_error stream=event-verified" "$test_log" ||
+        fail 'raw GPU report Numba sin results do not match renderer provenance'
+    grep -Fq "PASS upstream @cuda.jit CUDA libdevice nextafter count=$self_renderer_numba_nextafter_count guards=2 bitwise=exact stream=event-verified" "$test_log" ||
+        fail 'raw GPU report Numba nextafter results do not match renderer provenance'
+
+    printf 'renderer/libvulkan_nouveau.dylib\n' > "$package_root/renderer/DEPENDENCIES.txt"
+    otool -L "$renderer_path" | sed -n '2,$p' >> "$package_root/renderer/DEPENDENCIES.txt"
+    self_renderer_source_inputs_sha256=$(shasum -a 256 "$package_root/renderer/source-inputs.txt" | awk '{print $1}')
+    self_renderer_exports_sha256=$(shasum -a 256 "$package_root/renderer/exports.txt" | awk '{print $1}')
+    self_renderer_build_record_sha256=$(shasum -a 256 "$package_root/renderer/BUILD.txt" | awk '{print $1}')
+    self_renderer_nak_license_sha256=$(shasum -a 256 "$package_root/renderer/licenses/nvk-rust-crates.txt" | awk '{print $1}')
+    self_renderer_mesa_license_sha256=$(shasum -a 256 "$package_root/renderer/licenses/Mesa-license.rst" | awk '{print $1}')
+    self_renderer_nullmoth_license_sha256=$(shasum -a 256 "$package_root/renderer/licenses/NullMoth-LICENSE-PolyForm-Noncommercial-1.0.0.txt" | awk '{print $1}')
+    cat > "$package_root/renderer/PROVENANCE.txt" <<EOF
+NVK renderer provenance
+
+Renderer class: locally built NVK from a GeekAudio/HighDelay-derived source
+checkout; this is not an official prebuilt NullMoth v3.1 renderer.
+Source project: $self_renderer_source_project
+Source git revision: $self_renderer_source_revision (clean source inputs)
+Build script SHA-256: $self_renderer_builder_sha256
+Input provenance SHA-256: $self_renderer_provenance_sha256
+Source-input manifest SHA-256: $self_renderer_source_inputs_sha256
+Build record SHA-256: $self_renderer_build_record_sha256
+Export list SHA-256: $self_renderer_exports_sha256
+Mesa base commit: $mesa_base
+Raw build renderer SHA-256: $self_renderer_raw_sha256
+Signed renderer SHA-256: $self_renderer_sha256
+The signed renderer is byte-for-byte the deterministic ad-hoc signature of
+the raw build with identifier org.geekaudio.nvk-cuda.renderer. The raw build
+and packaged signed candidate were verified separately. The packaged renderer
+is not modified after the hardware tests.
+
+Runtime dependencies are listed in DEPENDENCIES.txt. Source-input files whose
+hashes appear in source-inputs.txt are preserved under source/. The builder,
+Mesa base marker, warning ceiling, Mesa license, NullMoth PolyForm license,
+and the exact NAK Rust-crate license list are retained with their SHA-256
+values: Mesa=$self_renderer_mesa_license_sha256,
+NullMoth=$self_renderer_nullmoth_license_sha256, NAK=$self_renderer_nak_license_sha256.
+
+Hardware gates: RTX 3080 / sm_86 on Intel x86_64 macOS.
+The unmodified virtual sm_52 nvJitLink cubin SHA-256 is
+$self_renderer_virtual52_sha256. It was passed directly to vector_add at four
+sizes with guards. Separately, nvvm_vector compiled vendor NVVM IR, confirmed
+the original sm_52 PTX target, and passed its 259-value numeric test with guards.
+Cross-module external-call result: $self_renderer_external_call_values values.
+Stock NVVM Numba libdevice sin: $self_renderer_numba_sin_count results,
+maximum absolute error $self_renderer_numba_sin_error, guards passed.
+Stock NVVM Numba nextafter: $self_renderer_numba_nextafter_count results,
+bitwise exact.
+Recorded test commands and results: tests/GPU-TESTS.txt (SHA-256 $self_renderer_test_report_sha256).
+The report binds both renderer hashes, source revision, and the exact raw
+virtual sm_52 fixture hash. Its input manifest path was
+$self_renderer_virtual52_relative; the fixture is preserved as
+tests/virtual52-sm86.cubin (physical sm_86, virtual sm_52). It records the
+hardware commands and results.
+EOF
+}
+
 verify_nvptx_fixture() {
     local path=$1
     local kernel=$2
@@ -448,6 +792,11 @@ verify_sha256 "$REPO_ROOT/cuda/kernels/vector_add.sm_86.nvfatbin" \
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/vector_add.clang.ptx" vector_add
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/conv2d_f32.ptx" nvk_cudnn_conv2d_f32
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/conv2d_backward_f32.ptx" nvk_cudnn_conv2d_backward_f32
+verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.ptx" nvk_cudnn_softmax_f32
+verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.ptx" \
+    50c375364e2ff659a3ab3fe641e1bd21361bd983cd2fef75706b5ce3ad7df309
+verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.sm_86.cubin" \
+    54fb113d356e1bb1168854d4855ec8c911447f73256f874001d31c5014d627fa
 
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32.ptx" nvk_cudnn_pointwise_f32
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32.sm_86.cubin" \
@@ -458,6 +807,8 @@ verify_sha256 "$REPO_ROOT/cuda/kernels/cufft/fft_kernels.sm_86.cubin" \
 
 if [[ -n $RENDERER_ARCHIVE ]]; then
     include_renderer
+elif [[ -n $RENDERER_BUILD_DIR ]]; then
+    include_self_built_renderer
 fi
 
 cat > "$package_root/VERSION" <<EOF
@@ -473,6 +824,14 @@ renderer=NullMoth-NVK-3.1
 renderer_sha256=$RENDERER_MEMBER_SHA256
 renderer_default=SDK-bundled
 EOF
+elif [[ -n $RENDERER_BUILD_DIR ]]; then
+    cat >> "$package_root/VERSION" <<EOF
+renderer=self-built-NVK
+renderer_source_project=$self_renderer_source_project
+renderer_source_revision=$self_renderer_source_revision
+renderer_sha256=$self_renderer_sha256
+renderer_default=SDK-bundled
+EOF
 else
     cat >> "$package_root/VERSION" <<'EOF'
 renderer=system
@@ -485,10 +844,11 @@ NVK CUDA Compatibility SDK for Intel macOS
 
 This experimental SDK provides a limited CUDA Driver API, CUDA Runtime API,
 cuBLAS matrix multiplication, cuFFT single-precision 1D transforms, and
-cuDNN-compatible FP32 convolution and operation graphs. It is for native
+cuDNN-compatible FP32 convolution, softmax and operation graphs. It is for native
 x86_64 macOS host programs that load compatible NVIDIA sm_86 cubins. Its GPU
-backend is a native NVIDIA NVK Vulkan ICD. A NullMoth v3.1 renderer can be
-included as an SDK-local option. It is not an NVIDIA CUDA Toolkit and does not
+backend is a native NVIDIA NVK Vulkan ICD. An SDK-local renderer may be a
+self-built NVK build or the separately identified official NullMoth v3.1
+binary. It is not an NVIDIA CUDA Toolkit and does not
 include NVCC, NVRTC, NVIDIA CUDA driver libraries, or a model.
 
 Requirements
@@ -509,6 +869,7 @@ From this extracted directory, run:
   NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin ./bin/runtime_matmul
   NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin ./bin/gemm_ex
   NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin ./bin/cudnn_forward
+  NVK_CUDNN_SOFTMAX_CUBIN=./cuda/kernels/cudnn/softmax_f32.sm_86.cubin ./bin/cudnn_softmax
   NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin \
     NVK_CUDNN_BACKWARD_CUBIN=./cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin \
     ./bin/cudnn_backward
@@ -580,7 +941,8 @@ batched, contiguous FP32 1D transforms on the GPU, including in-place real
 transforms with cuFFT padding. The cuBLAS subset provides FP32, FP16, and
 BF16 GEMM, including strided batches. The cuDNN subset
 provides FP32 NCHW/OIHW forward convolution and backward-data / backward-filter
-operations using ALGO_1. The Backend API executes FP32 convolution, matrix
+operations using ALGO_1, plus FP32 softmax forward/backward for INSTANCE and
+CHANNEL modes. The Backend API executes FP32 convolution, matrix
 multiplication and pointwise operation graphs. See tests/cudnn_graph.c for
 examples of batch broadcasting, pitched matrices and virtual intermediates.
 The optional C++ example uses NVIDIA cuDNN Frontend v1.33.0 headers with
@@ -694,18 +1056,62 @@ results had maximum absolute error 1.11e-16 with both guard values correct;
 all 26 nextafter values matched bit for bit.
 
 EOF
+elif [[ -n $RENDERER_BUILD_DIR ]]; then
+    cat >> "$package_root/README.txt" <<EOF
+Self-built NVK renderer and hardware evidence
+
+This package contains a renderer built from $self_renderer_source_project at
+source revision $self_renderer_source_revision. It is a self-built fork binary,
+not an official prebuilt NullMoth renderer. The packaged signed renderer SHA-256
+is $self_renderer_sha256; the raw build SHA-256 is $self_renderer_raw_sha256.
+Its runtime dependencies, exact build source inputs, builder script, Mesa base,
+and Mesa/NullMoth/NAK licenses are kept under renderer/. The signed dylib was
+reproduced from the raw build with the declared ad-hoc code-signing identity.
+
+On RTX 3080 / sm_86, the recorded raw virtual sm_52 cubin was passed directly
+to vector_add at four sizes with guards. Separately, nvvm_vector compiled
+vendor NVVM IR, confirmed the original sm_52 target, and passed its 259-value
+numerical test with guards. The cross-module external-call gate passed
+$self_renderer_external_call_values CPU-reference values. Stock NVVM Numba libdevice sin passed
+$self_renderer_numba_sin_count values with maximum absolute error
+$self_renderer_numba_sin_error and guards intact; nextafter passed
+$self_renderer_numba_nextafter_count values bit-for-bit. The original commands
+and output are in renderer/tests/GPU-TESTS.txt; its SHA-256 is
+$self_renderer_test_report_sha256.
+
+Select this renderer explicitly for an individual process:
+
+  CUDA_VK_ICD_LIBRARY="$PWD/renderer/libvulkan_nouveau.dylib" \\
+    ./bin/driver_link --require-external-call
+
+Recheck the bundled raw virtual sm_52 image and vendor NVVM target with your
+external NVIDIA libraries:
+
+  CUDA_VK_ICD_LIBRARY="$PWD/renderer/libvulkan_nouveau.dylib" \\
+  NVK_CUDA_LIBNVVM=/path/to/libnvvm.so \\
+  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 \\
+    ./bin/nvvm_vector --expect-target sm_52
+  CUDA_VK_ICD_LIBRARY="$PWD/renderer/libvulkan_nouveau.dylib" \\
+    ./bin/vector_add ./renderer/tests/virtual52-sm86.cubin
+
+The SDK does not replace or install a machine-wide renderer. The test evidence
+proves only the listed hardware cases and does not establish support for every
+CUDA binary or API.
+
+EOF
 else
     cat >> "$package_root/README.txt" <<'EOF'
-The optional NullMoth 3.1 renderer can be included at packaging time with
---renderer-archive. This system-only variant falls back to the installed ICD
-when no explicit path or CUDA_VK_ICD_LIBRARY override is set. Type-58
-external-call support depends on that renderer.
+This system-only variant falls back to the installed ICD when no explicit path
+or CUDA_VK_ICD_LIBRARY override is set. Type-58 external-call support depends
+on the renderer selected by that process. A separately packaged SDK can bundle
+either the official NullMoth 3.1 renderer or a source-identified self-built
+renderer.
 
 The strict stock-NVVM Numba `--libdevice --nextafter` test requires a native
 renderer that accepts the type-58 R_CUDA_ABS47_34 relocation. This system-only
-package does not include that renderer. Use the bundled NullMoth 3.1 variant
-or set CUDA_VK_ICD_LIBRARY to an independently verified type-58-capable NVK
-renderer for that process.
+package does not include that renderer. Use a bundled renderer variant or set
+CUDA_VK_ICD_LIBRARY to an independently verified type-58-capable NVK renderer
+for that process.
 
 EOF
 fi
@@ -805,6 +1211,7 @@ for relative_file in \
     bin/driver_link \
     bin/cudnn_backward \
     bin/cudnn_graph \
+    bin/cudnn_softmax \
     include/cudnn_graph.h \
     include/cudnn_backend.h \
     include/nvvm.h \
@@ -814,6 +1221,8 @@ for relative_file in \
     tests/nvvm_vector.c \
     tests/driver_link.c \
     tests/cudnn_graph.c \
+    tests/cudnn_softmax.c \
+    cuda/cudnn_api.c \
     tests/cudnn_frontend.cpp \
     tests/numba_cuda.py \
     cuda/kernels/cudnn/pointwise_f32.sm_86.cubin \
@@ -834,11 +1243,38 @@ for relative_file in \
     dlss/lnxlibc.h \
     cuda/kernels/cudnn/conv2d_backward_f32.cu \
     cuda/kernels/cudnn/conv2d_backward_f32.ptx \
-    cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin; do
+    cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin \
+    cuda/kernels/cudnn/softmax_f32.cu \
+    cuda/kernels/cudnn/softmax_f32.ptx \
+    cuda/kernels/cudnn/softmax_f32.sm_86.cubin \
+    cuda/kernels/cudnn/softmax_f32_abi.h \
+    cuda/kernels/cudnn/build_softmax_ptx.sh \
+    cuda/kernels/cudnn/build_softmax_cubin.sh; do
     if ! grep -Fqx "$package_name/$relative_file" "$stage/archive-files.txt"; then
         fail "archive is missing required SDK input: $relative_file"
     fi
 done
+
+if [[ -n $RENDERER_BUILD_DIR ]]; then
+    for relative_file in \
+        renderer/libvulkan_nouveau.dylib \
+        renderer/PROVENANCE.txt \
+        renderer/DEPENDENCIES.txt \
+        renderer/BUILD.txt \
+        renderer/exports.txt \
+        renderer/source-inputs.txt \
+        renderer/tests/GPU-TESTS.txt \
+        renderer/tests/virtual52-sm86.cubin \
+        renderer/licenses/Mesa-license.rst \
+        renderer/licenses/NullMoth-LICENSE-PolyForm-Noncommercial-1.0.0.txt \
+        renderer/licenses/nvk-rust-crates.txt \
+        renderer/source/build/build_nvk.sh \
+        renderer/source/nvk/MESA_BASE; do
+        if ! grep -Fqx "$package_name/$relative_file" "$stage/archive-files.txt"; then
+            fail "self-built renderer archive is missing required provenance: $relative_file"
+        fi
+    done
+fi
 
 shasum -a 256 "$temporary_archive" | sed "s|$temporary_archive|$archive_name|" > "$temporary_checksum"
 mv "$temporary_archive" "$archive_path"

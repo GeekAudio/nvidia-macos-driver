@@ -56,6 +56,8 @@ static bool test_primary_explicit_context_and_stream_abi()
     unsigned int primary_flags = ~0u;
     int primary_active = 0;
     int ordinal = -1;
+    unsigned long long primary_context_id = 0;
+    unsigned long long explicit_context_id = 0;
     unsigned long long context_id = 0;
     void *legacy_entry = nullptr;
     void *versioned_entry = nullptr;
@@ -143,14 +145,13 @@ static bool test_primary_explicit_context_and_stream_abi()
     if (!check_driver(cuCtxCreate_v2(&explicit_context, 0, device),
                       "cuCtxCreate_v2(explicit)") ||
         !explicit_context || explicit_context == runtime_primary ||
-        !check_driver(cuCtxGetId(runtime_primary, &context_id),
+        !check_driver(cuCtxGetId(runtime_primary, &primary_context_id),
                       "cuCtxGetId(noncurrent primary)") ||
-        context_id != static_cast<unsigned long long>(
-                          reinterpret_cast<uintptr_t>(runtime_primary)) ||
-        !check_driver(cuCtxGetId(explicit_context, &context_id),
+        primary_context_id == 0 ||
+        !check_driver(cuCtxGetId(explicit_context, &explicit_context_id),
                       "cuCtxGetId(explicit)") ||
-        context_id != static_cast<unsigned long long>(
-                          reinterpret_cast<uintptr_t>(explicit_context)) ||
+        explicit_context_id == 0 ||
+        explicit_context_id == primary_context_id ||
         !check_driver(cuStreamGetCtx(driver_stream, &stream_context),
                       "stream context while explicit context is current") ||
         stream_context != runtime_primary ||
@@ -163,8 +164,7 @@ static bool test_primary_explicit_context_and_stream_abi()
                       "cuCtxSetCurrent(primary)") ||
         !check_driver(cuCtxGetId(explicit_context, &context_id),
                       "cuCtxGetId(noncurrent explicit)") ||
-        context_id != static_cast<unsigned long long>(
-                          reinterpret_cast<uintptr_t>(explicit_context)) ||
+        context_id != explicit_context_id ||
         !check_driver(cuCtxDestroy_v2(explicit_context),
                       "cuCtxDestroy_v2(explicit)"))
         goto cleanup;

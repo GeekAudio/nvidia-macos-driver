@@ -30,7 +30,7 @@ ELF_HOST = ../dlss/elfhost.c ../dlss/lnxlibc.c
 ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
 ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libnvvm.dylib
 
-.PHONY: all test test-ptx test-cudnn-frontend test-link test-nvvm test-nvvm-gpu test-numba-jit probe
+.PHONY: all test test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector
 all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_graph $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin
 
@@ -97,6 +97,9 @@ test-link: $(OUT)/driver_link $(OUT)/ptxjit
 	"$(OUT)/driver_link"
 	env -u NVK_CUDA_NVJITLINK "$(OUT)/driver_link" --expect-no-compiler
 
+test-external-call: $(OUT)/driver_link $(OUT)/ptxjit
+	"$(OUT)/driver_link" --require-external-call
+
 test-nvvm: $(OUT)/nvvm_abi $(OUT)/nvvm_compile
 	"$(OUT)/nvvm_abi" $(if $(NVK_CUDA_LIBDEVICE),--libdevice "$(NVK_CUDA_LIBDEVICE)")
 
@@ -105,6 +108,9 @@ test-nvvm-gpu: $(OUT)/nvvm_vector $(OUT)/nvvm_compile $(OUT)/ptxjit
 
 test-numba-jit: $(LIB) $(RUNTIME) $(NVVM) $(OUT)/nvvm_compile $(OUT)/ptxjit
 	NVK_CUDA_SDK_BIN="$(abspath $(OUT))" ./numba-cuda-python tests/numba_jit.py --nextafter $(if $(NVK_CUDA_LIBNVVM),,--libdevice)
+
+test-numba-libdevice: $(LIB) $(RUNTIME) $(NVVM) $(OUT)/nvvm_compile $(OUT)/ptxjit
+	NVK_CUDA_SDK_BIN="$(abspath $(OUT))" ./numba-cuda-python tests/numba_jit.py --nextafter --libdevice
 
 $(OUT)/fft: tests/fft.c include/cufft.h include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(OUT)/libcufft.dylib $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \

@@ -546,38 +546,27 @@ static CUresult read_kernel_parameters(const uint8_t *image,
     return CUDA_SUCCESS;
 }
 
-static CUresult read_kernel_register_count(const uint8_t *image,
-                                           size_t image_size,
-                                           const struct ElfSectionView *text,
-                                           int *register_count,
-                                           bool *frame_size_known,
-                                           uint32_t *frame_size,
-                                           bool *minimum_stack_known,
-                                           uint32_t *minimum_stack_size,
-                                           bool *maximum_stack_known,
-                                           uint32_t *maximum_stack_size)
+struct CudaFunctionMetadata {
+    bool register_count_known;
+    uint32_t register_count;
+    bool frame_size_known;
+    uint32_t frame_size;
+    bool minimum_stack_known;
+    uint32_t minimum_stack_size;
+    bool maximum_stack_known;
+    uint32_t maximum_stack_size;
+};
+
+static CUresult read_function_metadata(const uint8_t *image,
+                                       size_t image_size,
+                                       uint32_t symbol_index,
+                                       struct CudaFunctionMetadata *metadata)
 {
     struct ElfSectionView info = {0};
-    uint32_t symbol_index;
-    uint32_t section_register_count;
-    bool found = false;
-    uint32_t recorded_register_count = 0;
 
-    if (!text || !register_count || !frame_size_known || !frame_size ||
-        !minimum_stack_known || !minimum_stack_size || !maximum_stack_known ||
-        !maximum_stack_size || text->type != 1 ||
-        !text->bytes || text->size == 0)
-        return CUDA_ERROR_INVALID_IMAGE;
-    *frame_size_known = false;
-    *frame_size = 0;
-    *minimum_stack_known = false;
-    *minimum_stack_size = 0;
-    *maximum_stack_known = false;
-    *maximum_stack_size = 0;
-    symbol_index = text->info & 0x00ffffffu;
-    section_register_count = text->info >> 24;
-    if (symbol_index == 0 || section_register_count == 0)
-        return CUDA_ERROR_INVALID_IMAGE;
+    if (!metadata || symbol_index == 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    memset(metadata, 0, sizeof(*metadata));
     if (!find_elf_section(image, image_size, ".nv.info", &info) ||
         info.type != 0x70000000u || !info.bytes)
         return CUDA_ERROR_NOT_SUPPORTED;
@@ -592,38 +581,37 @@ static CUresult read_kernel_register_count(const uint8_t *image,
         if (format == 0x04) {
             if (payload_size > info.size - offset)
                 return CUDA_ERROR_INVALID_IMAGE;
-            if (attribute == 0x2f || attribute == 0x11 || attribute == 0x12 ||
-                attribute == 0x23) {
+            if (attribute == 0x2f || attribute == 0x11 ||
+                attribute == 0x12 || attribute == 0x23) {
                 if (payload_size != 8)
                     return CUDA_ERROR_INVALID_IMAGE;
                 const uint32_t record_symbol = read_u32_le(info.bytes + offset);
                 const uint32_t record_value = read_u32_le(info.bytes + offset + 4);
-                if (record_symbol == symbol_index && attribute == 0x2f) {
-                    if (found && recorded_register_count != record_value)
+                if (record_symbol == symbol_index) {
+                    bool *known = NULL;
+                    uint32_t *value = NULL;
+                    if (attribute == 0x2f) {
+                        known = &metadata->register_count_known;
+                        value = &metadata->register_count;
+                    } else if (attribute == 0x11) {
+                        known = &metadata->frame_size_known;
+                        value = &metadata->frame_size;
+                    } else if (attribute == 0x12) {
+                        known = &metadata->minimum_stack_known;
+                        value = &metadata->minimum_stack_size;
+                    } else {
+                        known = &metadata->maximum_stack_known;
+                        value = &metadata->maximum_stack_size;
+                    }
+                    if (*known && *value != record_value)
                         return CUDA_ERROR_INVALID_IMAGE;
-                    found = true;
-                    recorded_register_count = record_value;
-                } else if (record_symbol == symbol_index && attribute == 0x11) {
-                    if (*frame_size_known && *frame_size != record_value)
-                        return CUDA_ERROR_INVALID_IMAGE;
-                    *frame_size_known = true;
-                    *frame_size = record_value;
-                } else if (record_symbol == symbol_index && attribute == 0x12) {
-                    if (*minimum_stack_known &&
-                        *minimum_stack_size != record_value)
-                        return CUDA_ERROR_INVALID_IMAGE;
-                    *minimum_stack_known = true;
-                    *minimum_stack_size = record_value;
-                } else if (record_symbol == symbol_index && attribute == 0x23) {
-                    if (*maximum_stack_known &&
-                        *maximum_stack_size != record_value)
-                        return CUDA_ERROR_INVALID_IMAGE;
-                    *maximum_stack_known = true;
-                    *maximum_stack_size = record_value;
+                    *known = true;
+                    *value = record_value;
                 }
             }
             offset += payload_size;
         } else if (format == 0x01 || format == 0x02 || format == 0x03) {
+            /* NVAL, BVAL, and HVAL store their value in the four-byte header. */
             continue;
         } else {
             return CUDA_ERROR_INVALID_IMAGE;
@@ -631,64 +619,271 @@ static CUresult read_kernel_register_count(const uint8_t *image,
     }
     if (offset != info.size)
         return CUDA_ERROR_INVALID_IMAGE;
-    if (!found)
-        return CUDA_ERROR_NOT_SUPPORTED;
-    if (recorded_register_count != section_register_count ||
-        recorded_register_count > INT_MAX)
-        return CUDA_ERROR_INVALID_IMAGE;
-
-    *register_count = (int)recorded_register_count;
     return CUDA_SUCCESS;
 }
 
-static CUresult kernel_has_unresolved_call(const uint8_t *image,
-                                          size_t image_size,
-                                          const char *name,
-                                          uint32_t symbol_index,
-                                          bool *has_call)
+static CUresult read_kernel_register_count(const uint8_t *image,
+                                           size_t image_size,
+                                           const struct ElfSectionView *text,
+                                           int *register_count,
+                                           bool *frame_size_known,
+                                           uint32_t *frame_size,
+                                           bool *minimum_stack_known,
+                                           uint32_t *minimum_stack_size,
+                                           bool *maximum_stack_known,
+                                           uint32_t *maximum_stack_size)
 {
-    char section_name[512];
-    struct ElfSectionView relocations = {0};
-    struct ElfSectionView callgraph = {0};
+    struct CudaFunctionMetadata metadata;
+    if (!text || !register_count || !frame_size_known || !frame_size ||
+        !minimum_stack_known || !minimum_stack_size || !maximum_stack_known ||
+        !maximum_stack_size || text->type != 1 || !text->bytes ||
+        text->size == 0)
+        return CUDA_ERROR_INVALID_IMAGE;
 
-    if (!name || !has_call ||
-        strlen(name) > sizeof(section_name) - sizeof(".rel.text."))
+    const uint32_t symbol_index = text->info & 0x00ffffffu;
+    if (symbol_index == 0)
+        return CUDA_ERROR_INVALID_IMAGE;
+    CUresult result = read_function_metadata(image, image_size, symbol_index,
+                                             &metadata);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!metadata.register_count_known)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    /* EIATTR_REGCOUNT is keyed by ELF symbol index and is the authoritative
+     * count. This vendor cubin has a different high byte in .text.sh_info
+     * (26) than EIATTR_REGCOUNT (44); comparing the two rejects valid code. */
+    if (metadata.register_count > INT_MAX)
+        return CUDA_ERROR_INVALID_IMAGE;
+
+    *register_count = (int)metadata.register_count;
+    *frame_size_known = metadata.frame_size_known;
+    *frame_size = metadata.frame_size;
+    *minimum_stack_known = metadata.minimum_stack_known;
+    *minimum_stack_size = metadata.minimum_stack_size;
+    *maximum_stack_known = metadata.maximum_stack_known;
+    *maximum_stack_size = metadata.maximum_stack_size;
+    return CUDA_SUCCESS;
+}
+
+struct CudaDirectCallSet {
+    bool callgraph_present;
+    uint32_t *symbols;
+    size_t count;
+};
+
+static void free_direct_call_set(struct CudaDirectCallSet *calls)
+{
+    if (!calls)
+        return;
+    free(calls->symbols);
+    memset(calls, 0, sizeof(*calls));
+}
+
+static CUresult append_unique_call_target(struct CudaDirectCallSet *calls,
+                                          uint32_t symbol_index)
+{
+    for (size_t index = 0; index < calls->count; ++index)
+        if (calls->symbols[index] == symbol_index)
+            return CUDA_SUCCESS;
+    if (calls->count >= SIZE_MAX / sizeof(*calls->symbols))
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    uint32_t *symbols = realloc(calls->symbols,
+                                (calls->count + 1) * sizeof(*symbols));
+    if (!symbols)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    calls->symbols = symbols;
+    calls->symbols[calls->count++] = symbol_index;
+    return CUDA_SUCCESS;
+}
+
+static bool call_set_contains(const struct CudaDirectCallSet *calls,
+                              uint32_t symbol_index)
+{
+    for (size_t index = 0; index < calls->count; ++index)
+        if (calls->symbols[index] == symbol_index)
+            return true;
+    return false;
+}
+
+static CUresult read_call_relocation_section(
+    const struct ElfSectionView *section,
+    struct CudaDirectCallSet *calls)
+{
+    size_t entry_size;
+    if (!section || !calls)
         return CUDA_ERROR_INVALID_VALUE;
-    *has_call = false;
-    snprintf(section_name, sizeof(section_name), ".rel.text.%s", name);
-    if (find_elf_section(image, image_size, section_name, &relocations)) {
-        if (relocations.type != 9 || !relocations.bytes ||
-            relocations.size % 16u != 0)
-            return CUDA_ERROR_NOT_SUPPORTED;
+    if (section->type == 9)
+        entry_size = 16;
+    else if (section->type == 4)
+        entry_size = 24;
+    else
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if ((section->size && !section->bytes) ||
+        section->size % entry_size != 0)
+        return CUDA_ERROR_INVALID_IMAGE;
 
-        for (size_t offset = 0; offset < relocations.size; offset += 16u) {
-            const uint64_t relocation_info = read_u64_le(relocations.bytes + offset + 8);
-            /* R_CUDA_ABS47_34 carries a function-call target in the cubins
-             * used by this sm_86 path. Do not infer a static stack bound
-             * while such a call remains unresolved. */
-            if ((uint32_t)relocation_info == 58u) {
-                *has_call = true;
-                break;
-            }
-        }
-    }
-    if (*has_call)
-        return CUDA_SUCCESS;
-
-    if (find_elf_section(image, image_size, ".nv.callgraph", &callgraph)) {
-        if (callgraph.type != 0x70000001u || !callgraph.bytes ||
-            callgraph.size % 8u != 0)
+    for (size_t offset = 0; offset < section->size; offset += entry_size) {
+        const uint64_t relocation_info =
+            read_u64_le(section->bytes + offset + 8);
+        const uint32_t relocation_type = (uint32_t)relocation_info;
+        /* R_CUDA_64 is also used by code that may contain an indirect or
+         * otherwise unclassified call target. Until that encoding is
+         * modeled alongside .nv.callgraph, don't treat the function as a
+         * leaf when deriving its stack footprint. */
+        if (relocation_type == 75u)
             return CUDA_ERROR_NOT_SUPPORTED;
-        for (size_t offset = 0; offset < callgraph.size; offset += 8u) {
-            const uint32_t caller = read_u32_le(callgraph.bytes + offset);
-            const uint32_t callee = read_u32_le(callgraph.bytes + offset + 4);
-            if (caller == symbol_index && callee != 0 && callee < 0xfffffffcu) {
-                *has_call = true;
-                break;
-            }
-        }
+        if (relocation_type != 58u)
+            continue;
+        const uint32_t target_symbol = (uint32_t)(relocation_info >> 32);
+        if (target_symbol == 0)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        CUresult result = append_unique_call_target(calls, target_symbol);
+        if (result != CUDA_SUCCESS)
+            return result;
     }
     return CUDA_SUCCESS;
+}
+
+static CUresult read_direct_call_set(const uint8_t *image,
+                                     size_t image_size,
+                                     const char *name,
+                                     uint32_t caller_symbol,
+                                     struct CudaDirectCallSet *calls)
+{
+    char section_name[512];
+    struct ElfSectionView section = {0};
+    struct CudaDirectCallSet graph_calls = {0};
+    struct CudaDirectCallSet relocation_calls = {0};
+    CUresult result = CUDA_SUCCESS;
+
+    if (!name || !calls || caller_symbol == 0 ||
+        strlen(name) > sizeof(section_name) - sizeof(".rela.text."))
+        return CUDA_ERROR_INVALID_VALUE;
+    memset(calls, 0, sizeof(*calls));
+
+    if (find_elf_section(image, image_size, ".nv.callgraph", &section)) {
+        graph_calls.callgraph_present = true;
+        if (section.type != 0x70000001u ||
+            (section.size && !section.bytes) || section.size % 8u != 0) {
+            result = CUDA_ERROR_INVALID_IMAGE;
+            goto done;
+        }
+        for (size_t offset = 0; offset < section.size; offset += 8u) {
+            const uint32_t caller = read_u32_le(section.bytes + offset);
+            const uint32_t callee = read_u32_le(section.bytes + offset + 4);
+            if (caller != caller_symbol)
+                continue;
+            /* Null and reserved callgraph targets do not identify a bounded
+             * direct callee, so stack use remains unknown. */
+            if (callee == 0 || callee >= 0xfffffffcu) {
+                result = CUDA_ERROR_NOT_SUPPORTED;
+                goto done;
+            }
+            result = append_unique_call_target(&graph_calls, callee);
+            if (result != CUDA_SUCCESS)
+                goto done;
+        }
+    }
+
+    const char *prefixes[] = {".rel.text.", ".rela.text."};
+    for (size_t index = 0; index < sizeof(prefixes) / sizeof(prefixes[0]);
+         ++index) {
+        int length = snprintf(section_name, sizeof(section_name), "%s%s",
+                              prefixes[index], name);
+        if (length < 0 || (size_t)length >= sizeof(section_name)) {
+            result = CUDA_ERROR_INVALID_VALUE;
+            goto done;
+        }
+        memset(&section, 0, sizeof(section));
+        if (!find_elf_section(image, image_size, section_name, &section))
+            continue;
+        result = read_call_relocation_section(&section, &relocation_calls);
+        if (result != CUDA_SUCCESS)
+            goto done;
+    }
+
+    if ((relocation_calls.count && !graph_calls.callgraph_present) ||
+        graph_calls.count != relocation_calls.count) {
+        result = CUDA_ERROR_NOT_SUPPORTED;
+        goto done;
+    }
+    for (size_t index = 0; index < graph_calls.count; ++index) {
+        if (!call_set_contains(&relocation_calls, graph_calls.symbols[index])) {
+            result = CUDA_ERROR_NOT_SUPPORTED;
+            goto done;
+        }
+    }
+
+    *calls = graph_calls;
+    memset(&graph_calls, 0, sizeof(graph_calls));
+
+done:
+    free_direct_call_set(&graph_calls);
+    free_direct_call_set(&relocation_calls);
+    return result;
+}
+
+static CUresult find_text_function_by_symbol(const uint8_t *image,
+                                             size_t image_size,
+                                             uint32_t symbol_index,
+                                             char *name,
+                                             size_t name_capacity,
+                                             struct ElfSectionView *text)
+{
+    static const char prefix[] = ".text.";
+    if (!name || !name_capacity || !text || symbol_index == 0 ||
+        !valid_cubin_elf(image, image_size))
+        return CUDA_ERROR_INVALID_IMAGE;
+    name[0] = '\0';
+
+    const uint64_t table_offset = read_u64_le(image + 0x28);
+    const uint16_t entry_size = read_u16_le(image + 0x3a);
+    const uint16_t section_count = read_u16_le(image + 0x3c);
+    const uint16_t strings_index = read_u16_le(image + 0x3e);
+    const uint8_t *strings_header = image + table_offset +
+                                    (uint64_t)entry_size * strings_index;
+    const uint64_t strings_offset = read_u64_le(strings_header + 0x18);
+    const uint64_t strings_size = read_u64_le(strings_header + 0x20);
+    const char *strings = (const char *)image + strings_offset;
+    bool found = false;
+
+    for (uint16_t index = 0; index < section_count; ++index) {
+        const uint8_t *header = image + table_offset +
+                                (uint64_t)entry_size * index;
+        const uint32_t name_offset = read_u32_le(header);
+        const uint32_t type = read_u32_le(header + 0x04);
+        const uint64_t offset = read_u64_le(header + 0x18);
+        const uint64_t size = read_u64_le(header + 0x20);
+        const uint32_t info = read_u32_le(header + 0x2c);
+        if (name_offset >= strings_size ||
+            (info & 0x00ffffffu) != symbol_index || type != 1 ||
+            (offset > image_size || size > image_size - offset))
+            continue;
+        const char *section_name = strings + name_offset;
+        const size_t remaining = (size_t)(strings_size - name_offset);
+        const char *end = memchr(section_name, '\0', remaining);
+        if (!end)
+            return CUDA_ERROR_INVALID_IMAGE;
+        const size_t section_name_length = (size_t)(end - section_name);
+        if (section_name_length <= sizeof(prefix) - 1 ||
+            memcmp(section_name, prefix, sizeof(prefix) - 1) != 0)
+            continue;
+        if (found)
+            return CUDA_ERROR_INVALID_IMAGE;
+        const char *suffix = section_name + sizeof(prefix) - 1;
+        const size_t suffix_length = section_name_length -
+                                     (sizeof(prefix) - 1);
+        if (suffix_length == 0 || suffix_length >= name_capacity)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        memcpy(name, suffix, suffix_length);
+        name[suffix_length] = '\0';
+        text->bytes = image + offset;
+        text->size = (size_t)size;
+        text->type = type;
+        text->info = info;
+        found = true;
+    }
+    return found ? CUDA_SUCCESS : CUDA_ERROR_NOT_SUPPORTED;
 }
 
 static CUresult read_kernel_local_size(const uint8_t *image,
@@ -705,47 +900,102 @@ static CUresult read_kernel_local_size(const uint8_t *image,
 {
     char section_name[512];
     struct ElfSectionView section = {0};
-    uint64_t stack_bytes;
-    bool has_call = false;
+    struct CudaDirectCallSet direct_calls = {0};
+    uint64_t stack_bytes = 0;
+    CUresult result;
 
     if (!name || !local_size ||
         strlen(name) > sizeof(section_name) - sizeof(".nv.local."))
         return CUDA_ERROR_INVALID_VALUE;
-
-    /* CUDA's local-size attribute includes per-thread stack storage. The
-     * frame and minimum-stack records are both needed to prove a zero; a
-     * nonzero maximum-stack record can raise the bound for a call chain. */
     if (!frame_size_known || !minimum_stack_known)
         return CUDA_ERROR_NOT_SUPPORTED;
-    if (!maximum_stack_known) {
-        CUresult call_result = kernel_has_unresolved_call(image, image_size,
-                                                          name, symbol_index,
-                                                          &has_call);
-        if (call_result != CUDA_SUCCESS)
-            return call_result;
-        if (has_call)
-            return CUDA_ERROR_NOT_SUPPORTED;
+
+    result = read_direct_call_set(image, image_size, name, symbol_index,
+                                  &direct_calls);
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    if (direct_calls.count == 0) {
+        if (frame_size > minimum_stack_size ||
+            (maximum_stack_known &&
+             maximum_stack_size != minimum_stack_size)) {
+            result = CUDA_ERROR_NOT_SUPPORTED;
+            goto done;
+        }
+        stack_bytes = minimum_stack_size;
+    } else {
+        uint64_t maximum_callee_frame = 0;
+        for (size_t index = 0; index < direct_calls.count; ++index) {
+            char callee_name[512];
+            struct ElfSectionView callee_text = {0};
+            struct CudaFunctionMetadata callee_metadata;
+            struct CudaDirectCallSet child_calls = {0};
+
+            result = find_text_function_by_symbol(
+                image, image_size, direct_calls.symbols[index],
+                callee_name, sizeof(callee_name), &callee_text);
+            if (result != CUDA_SUCCESS)
+                goto done;
+            result = read_function_metadata(image, image_size,
+                                            direct_calls.symbols[index],
+                                            &callee_metadata);
+            if (result != CUDA_SUCCESS)
+                goto done;
+            if (!callee_metadata.frame_size_known) {
+                result = CUDA_ERROR_NOT_SUPPORTED;
+                goto done;
+            }
+            result = read_direct_call_set(image, image_size, callee_name,
+                                          direct_calls.symbols[index],
+                                          &child_calls);
+            if (result != CUDA_SUCCESS) {
+                free_direct_call_set(&child_calls);
+                goto done;
+            }
+            /* This SDK proves only direct calls to leaf helpers. A child with
+             * outgoing calls could be recursive or require deeper metadata. */
+            if (child_calls.count != 0 ||
+                (callee_metadata.minimum_stack_known &&
+                 callee_metadata.minimum_stack_size !=
+                     callee_metadata.frame_size) ||
+                (callee_metadata.maximum_stack_known &&
+                 callee_metadata.maximum_stack_size !=
+                     callee_metadata.frame_size)) {
+                free_direct_call_set(&child_calls);
+                result = CUDA_ERROR_NOT_SUPPORTED;
+                goto done;
+            }
+            free_direct_call_set(&child_calls);
+            if (callee_metadata.frame_size > maximum_callee_frame)
+                maximum_callee_frame = callee_metadata.frame_size;
+        }
+
+        stack_bytes = (uint64_t)frame_size + maximum_callee_frame;
+        if (stack_bytes != minimum_stack_size ||
+            (maximum_stack_known && maximum_stack_size != stack_bytes)) {
+            result = CUDA_ERROR_NOT_SUPPORTED;
+            goto done;
+        }
     }
-    stack_bytes = frame_size > minimum_stack_size
-                      ? frame_size : minimum_stack_size;
-    if (maximum_stack_known && maximum_stack_size > stack_bytes)
-        stack_bytes = maximum_stack_size;
 
     snprintf(section_name, sizeof(section_name), ".nv.local.%s", name);
     if (find_elf_section(image, image_size, section_name, &section)) {
-        if (section.type != 1 && section.type != 8)
-            return CUDA_ERROR_NOT_SUPPORTED;
-        /* The section may overlap stack-frame storage; until its allocation
-         * relationship is known, only an empty section can be combined with
-         * the stack attributes without inventing a size. */
-        if (section.size != 0)
-            return CUDA_ERROR_NOT_SUPPORTED;
+        if ((section.type != 1 && section.type != 8) || section.size != 0) {
+            result = CUDA_ERROR_NOT_SUPPORTED;
+            goto done;
+        }
     }
-    if (stack_bytes > INT_MAX)
-        return CUDA_ERROR_INVALID_IMAGE;
+    if (stack_bytes > INT_MAX) {
+        result = CUDA_ERROR_INVALID_IMAGE;
+        goto done;
+    }
 
     *local_size = (int)stack_bytes;
-    return CUDA_SUCCESS;
+    result = CUDA_SUCCESS;
+
+done:
+    free_direct_call_set(&direct_calls);
+    return result;
 }
 
 static CUresult read_function_constant_bytes(const uint8_t *image,
@@ -899,6 +1149,7 @@ static CUresult read_kernel_resources(const uint8_t *image,
     uint32_t frame_size = 0;
     uint32_t minimum_stack_size = 0;
     uint32_t maximum_stack_size = 0;
+    uint32_t function_symbol_index = 0;
 
     if (!function || !name || !*name ||
         strlen(name) > sizeof(section_name) - sizeof(".nv.constant0."))
@@ -910,6 +1161,9 @@ static CUresult read_kernel_resources(const uint8_t *image,
     snprintf(section_name, sizeof(section_name), ".text.%s", name);
     if (!find_elf_section(image, image_size, section_name, &section))
         return CUDA_ERROR_NOT_FOUND;
+    function_symbol_index = section.info & 0x00ffffffu;
+    if (function_symbol_index == 0)
+        return CUDA_ERROR_INVALID_IMAGE;
     result = read_kernel_register_count(image, image_size, &section,
                                         &register_count, &frame_size_known,
                                         &frame_size, &minimum_stack_known,
@@ -948,7 +1202,7 @@ static CUresult read_kernel_resources(const uint8_t *image,
                                     frame_size_known, frame_size,
                                     minimum_stack_known, minimum_stack_size,
                                     maximum_stack_known, maximum_stack_size,
-                                    section.info & 0x00ffffffu,
+                                    function_symbol_index,
                                     &local_bytes);
     if (result == CUDA_SUCCESS) {
         function->resource_values[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] = local_bytes;
@@ -968,7 +1222,6 @@ static CUresult read_kernel_resources(const uint8_t *image,
     if (result == CUDA_SUCCESS &&
         function->resource_status[CU_FUNC_ATTRIBUTE_NUM_REGS] == CUDA_SUCCESS &&
         function->resource_status[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] == CUDA_SUCCESS &&
-        function->resource_status[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] == CUDA_SUCCESS &&
         register_count > 0 && register_count <= 64) {
         int max_threads = 0;
         int shared_limit = 0;

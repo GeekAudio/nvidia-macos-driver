@@ -15,9 +15,8 @@ typedef struct CudaVkBuffer CudaVkBuffer;
 typedef struct CudaVkModule CudaVkModule;
 typedef struct CudaVkFunction CudaVkFunction;
 
-/* Loads the packaged NVK ICD directly and creates a compute device on it. The
- * library path comes from CUDA_VK_ICD_LIBRARY, or the installed default when
- * both icd_library_path and the environment override are absent. */
+/* Selects icd_library_path, CUDA_VK_ICD_LIBRARY, the SDK's optional renderer,
+ * or the system-installed NVK ICD, in that order. */
 int cuda_vk_context_create(CudaVkContext **out,
                            const char *icd_library_path,
                            char *error,

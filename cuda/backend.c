@@ -1,11 +1,15 @@
+#define _DARWIN_C_SOURCE 1
 #include "backend.h"
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 
 #define CUDA_VK_DEFAULT_ICD_LIBRARY "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib"
 #define CUDA_VK_WAIT_NS (30ull * 1000ull * 1000ull * 1000ull)
@@ -816,6 +820,32 @@ wait_for_serial(CudaVkContext *context,
     return 0;
 }
 
+/* An installed SDK keeps the optional renderer beside its bin directory. */
+static const char *
+default_icd_library(char path[PATH_MAX])
+{
+    Dl_info image;
+    char binary[PATH_MAX];
+    if (!dladdr((void *)&default_icd_library, &image) || !image.dli_fname ||
+        !realpath(image.dli_fname, binary))
+        return CUDA_VK_DEFAULT_ICD_LIBRARY;
+    char *file = strrchr(binary, '/');
+    if (!file)
+        return CUDA_VK_DEFAULT_ICD_LIBRARY;
+    *file = '\0';
+    char *bin = strrchr(binary, '/');
+    if (!bin || strcmp(bin, "/bin") != 0)
+        return CUDA_VK_DEFAULT_ICD_LIBRARY;
+    *bin = '\0';
+    int n = snprintf(path, PATH_MAX, "%s/renderer/libvulkan_nouveau.dylib", binary);
+    if (n < 0 || n >= PATH_MAX)
+        return CUDA_VK_DEFAULT_ICD_LIBRARY;
+    struct stat st;
+    if (lstat(path, &st) == -1 && errno == ENOENT)
+        return CUDA_VK_DEFAULT_ICD_LIBRARY;
+    return path;
+}
+
 int
 cuda_vk_context_create(CudaVkContext **out,
                        const char *icd_library_path,
@@ -828,9 +858,12 @@ cuda_vk_context_create(CudaVkContext **out,
         return set_error(error, error_capacity, "context output pointer is null");
 
     const char *override_path = getenv("CUDA_VK_ICD_LIBRARY");
-    const char *library_path = icd_library_path && icd_library_path[0]
-        ? icd_library_path
-        : (override_path && override_path[0] ? override_path : CUDA_VK_DEFAULT_ICD_LIBRARY);
+    char packaged_path[PATH_MAX];
+    const char *library_path = icd_library_path;
+    if (!library_path || !library_path[0])
+        library_path = override_path;
+    if (!library_path || !library_path[0])
+        library_path = default_icd_library(packaged_path);
 
     CudaVkContext *context = calloc(1, sizeof(*context));
     if (!context)

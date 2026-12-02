@@ -20,6 +20,12 @@ enum {
 static const uint32_t kGuard = 0x6badc0deu;
 static const uint32_t kOutputSentinel = 0xfedcba98u;
 
+typedef enum ExternalCallMode {
+    kExternalCallLinkOnly,
+    kExternalCallDiagnostic,
+    kExternalCallRequired
+} ExternalCallMode;
+
 static char kAddKernelPtx[] =
     ".version 8.7\n"
     ".target sm_86\n"
@@ -804,7 +810,7 @@ cleanup:
     return passed;
 }
 
-static int run_cross_module_external_call(int attempt_module_load)
+static int run_cross_module_external_call(ExternalCallMode mode)
 {
     LinkLogs logs;
     CUlinkState link_state = NULL;
@@ -854,22 +860,38 @@ static int run_cross_module_external_call(int attempt_module_load)
         goto cleanup;
     }
     has_rel58 = cubin_has_rel58_for_combine(cubin, cubin_size);
-    if (!attempt_module_load) {
+    if (mode == kExternalCallLinkOnly) {
         printf("PASS cross-module PTX link completed (%zu-byte cubin); "
-               "combine_u32 REL58=%s; launch probe is opt-in via --external-call\n",
+               "combine_u32 REL58=%s; launch probe is opt-in via "
+               "--external-call or --require-external-call\n",
                cubin_size, has_rel58 ? "verified" : "not present");
         passed = 1;
+        goto cleanup;
+    }
+    if (mode == kExternalCallRequired && !has_rel58) {
+        fprintf(stderr,
+                "required external-call proof failed: linked cubin has no "
+                "type-58 .text relocation against combine_u32\n");
+        print_link_diagnostics(&logs);
         goto cleanup;
     }
 
     status = cuModuleLoadDataEx(&module, cubin, 0, NULL, NULL);
     if (status != CUDA_SUCCESS) {
         if (status == CUDA_ERROR_INVALID_IMAGE && has_rel58) {
-            puts("LINKED; device function calls require NVK relocation 58 "
-                 "(R_CUDA_ABS47_34): cubin contains a type-58 .text relocation "
-                 "against combine_u32, and module import returned "
-                 "CUDA_ERROR_INVALID_IMAGE.");
-            passed = 1;
+            if (mode == kExternalCallDiagnostic) {
+                puts("LINKED; device function calls require NVK relocation 58 "
+                     "(R_CUDA_ABS47_34): cubin contains a type-58 .text "
+                     "relocation against combine_u32, and module import "
+                     "returned CUDA_ERROR_INVALID_IMAGE.");
+                passed = 1;
+            } else {
+                fprintf(stderr,
+                        "required external device-function call was rejected: "
+                        "module import returned CUDA_ERROR_INVALID_IMAGE "
+                        "with combine_u32 REL58 present\n");
+                print_link_diagnostics(&logs);
+            }
             goto cleanup;
         }
         report_cuda_error(status, "cuModuleLoadDataEx(cross-module cubin)");
@@ -954,9 +976,13 @@ int main(int argc, char **argv)
                                 strcmp(argv[1], "--expect-no-compiler") == 0;
     int external_call_mode = argc == 2 &&
                              strcmp(argv[1], "--external-call") == 0;
+    int require_external_call_mode = argc == 2 &&
+                                    strcmp(argv[1], "--require-external-call") == 0;
     if (argc > 2 || (argc == 2 && !missing_compiler_mode &&
-                     !external_call_mode)) {
-        fprintf(stderr, "usage: %s [--external-call | --expect-no-compiler]\n",
+                     !external_call_mode && !require_external_call_mode)) {
+        fprintf(stderr,
+                "usage: %s [--external-call | --require-external-call | "
+                "--expect-no-compiler]\n",
                 argv[0]);
         return EXIT_FAILURE;
     }
@@ -974,9 +1000,13 @@ int main(int argc, char **argv)
     if (missing_compiler_mode) {
         passed = run_expected_missing_compiler_case();
     } else {
+        ExternalCallMode external_call_test_mode =
+            require_external_call_mode ? kExternalCallRequired :
+            external_call_mode ? kExternalCallDiagnostic :
+                                 kExternalCallLinkOnly;
         passed = run_malformed_ptx_case() &&
                  run_independent_ptx_link_and_launch() &&
-                 run_cross_module_external_call(external_call_mode);
+                 run_cross_module_external_call(external_call_test_mode);
     }
     if (!report_cuda_error(cuCtxDestroy_v2(context), "cuCtxDestroy"))
         passed = 0;

@@ -11,7 +11,7 @@ See [COMPATIBILITY.md](COMPATIBILITY.md) for the implemented API ranges, hardwar
 - Khronos Vulkan-Headers, available at `~/Vulkan-Headers/include` by default. Set `VULKAN_HEADERS` to another checkout when needed.
 - For the included binary fixtures, no CUDA Toolkit is needed. Device images are prebuilt and target `sm_86`.
 
-The backend opens `/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib` by default. To test another installed NVK build, set `CUDA_VK_ICD_LIBRARY` to its absolute dylib path. The Vulkan implementation must expose an NVIDIA device, buffer device addresses, and `VK_NVX_binary_import`.
+The SDK loads its optional `renderer/libvulkan_nouveau.dylib` in the calling process. SDKs without that file use `/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib`. Set `CUDA_VK_ICD_LIBRARY` to an absolute dylib path to override either choice. The Vulkan implementation must expose an NVIDIA device, buffer device addresses, and `VK_NVX_binary_import`.
 
 ## Build and run
 
@@ -80,12 +80,12 @@ To select NVIDIA's original CUDA 12.9.86 x86-64 Linux compiler, set `NVK_CUDA_LI
 ```sh
 export NVK_CUDA_LIBNVVM=/path/to/libnvvm.so
 "$SDK/bin/nvvm_vector" --arch compute_86 --expect-target sm_86
-"$SDK/bin/numba-cuda-python" "$SDK/tests/numba_jit.py" --nextafter
+"$SDK/bin/numba-cuda-python" "$SDK/tests/numba_jit.py" --libdevice --nextafter
 ```
 
-Both compilers passed the 26-case double-precision `libdevice.nextafter` test bit for bit, including signed zeros and subnormal inputs. With the native LLVM backend and the CUDA 12.9.86 libdevice, double-precision sine passed 259 values through ±DBL_MAX with maximum absolute error 1.11e−16. This path inlines the library's large-angle reduction routine to generate an importable kernel.
+Both compilers passed the 26-case double-precision `libdevice.nextafter` test bit for bit, including signed zeros and subnormal inputs. With CUDA 12.9.86 libdevice, both compilers also passed 259 double-precision sine values through ±DBL_MAX with maximum absolute error 1.11e−16 and two intact guard values. Native LLVM inlines the large-angle reduction. The original NVIDIA compiler emits an out-of-line device call, tested with the SDK's optional 3.1 renderer.
 
-Specify `compute_86` when using the vendor C API on this driver. With no options the compiler emits virtual `sm_52` PTX. The installed NVK importer rejects the resulting physical `sm_86` / virtual `sm_52` cubin. It also rejects a linked out-of-line device call that uses the ELF relocation `R_CUDA_ABS47_34` (58). This affects double-precision libdevice sine through the original compiler. `bin/driver_link --external-call` exercises that boundary.
+Specify `compute_86` when using the vendor C API. Its default virtual `sm_52` produces a physical `sm_86` / virtual `sm_52` cubin that the tested 3.0.5 and 3.1 NVK binaries reject. With the 3.1 user-space renderer, the Driver linker also executed a kernel calling a device function defined in a separate PTX input. All 67 values and both buffer guards matched. The 3.0.5 renderer rejects the call relocation during import. Run `bin/driver_link --require-external-call` with `NVK_CUDA_NVJITLINK` set to require a successful GPU launch and numerical comparison.
 
 ## Link a native host program
 
@@ -139,6 +139,8 @@ Build first, then package the matching libraries, headers, examples, tests, and 
 make -C cuda
 cuda/package-sdk.sh --output-dir ./dist
 ```
+
+To include the verified user-space renderer, add `--renderer-archive /path/to/nullmoth-nvidia-3.1.tar.gz`. The packager checks the release archive and extracted library. The SDK still uses the locally installed kernel driver. [NullMoth 3.1 release](https://github.com/nullmoth/nvidia-macos-driver/releases/tag/v3.1)
 
 The archive includes asynchronous-memory and cuFFT test programs, the FP32 FFT cubin and rebuild sources, `bin/clang_host_vector_add`, `bin/make_nvfatbin`, their source/header files, the official NVIDIA nvFatbin fixture, the Clang-generated `vector_add.clang.ptx`, and the cuDNN forward/backward cubins and tests. It also includes the optional `kernels/build-cu-app.sh` workflow. The SDK does not bundle LLVM or NVIDIA shared libraries.
 

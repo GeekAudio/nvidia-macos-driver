@@ -95,7 +95,8 @@ def build_info(tools, backend, source):
          "--backend-build was built from a different ggml source tree")
     need(cache(bc, "BUILD_GGML_CUDA_PLUGIN") == "ON", "CUDA plugin is not enabled in --backend-build")
     files = (tools / "llama-bench", tools / "llama-completion", backend / "libggml-cuda.dylib",
-             backend / "ggml_graph_client", backend / "ggml_q4k_preflight")
+             backend / "ggml_graph_client", backend / "ggml_q4k_preflight",
+             backend / "ggml_cuda_max_allocation_preflight")
     for f in files:
         need(f.is_file() and os.access(f, os.X_OK), "missing executable/build output: " + f.name)
     info = tools.parent / "common/build-info.cpp"
@@ -137,12 +138,16 @@ def check_tool_version(executable, name, commit, build_number, env):
     return "build {}, commit {}".format(actual_number, actual_commit)
 
 
-def validate(stage, disable_pdl, commit, build_number):
+def validate(stage, sdk, disable_pdl, commit, build_number):
     b, plugin, env = stage / "bin", stage / "bin/libggml-cuda.dylib", clean_env()
     results = []
     for name in ("llama-bench", "llama-completion"):
         identity = check_tool_version(b / name, name, commit, build_number, env)
         results.append((name + "_version", identity))
+    capacity = run([b / "ggml_cuda_max_allocation_preflight", plugin,
+                    sdk / "bin/libcuda_nvk.dylib"], env=env)
+    results.append(("max_allocation", pass_result(capacity.stdout, "ggml CUDA allocation limit",
+                                                  "allocation limit")))
     for name, flags, marker in GRAPHS:
         out = run([b / "ggml_graph_client", *flags, plugin], env=env).stdout
         results.append(("graph_" + name, pass_result(out, marker, marker)))
@@ -189,7 +194,7 @@ def relocate_sign(files, plugin, sdkname):
         if f == plugin:
             cmd.extend(("-add_rpath", "@loader_path/../../{}/bin".format(sdkname)))
         run(cmd + [f])
-        run(["lipo", "-verify_arch", "x86_64", f])
+        run(["lipo", f, "-verify_arch", "x86_64"])
         run(["codesign", "--force", "--sign", "-", f])
         run(["codesign", "--verify", "--strict", f])
 
@@ -209,7 +214,8 @@ def write_manifest(stage, sdk, sdkv, plugin_sha, tools_commit, build_number, res
             sums.append("{}  {}\n".format(digest(f), f.relative_to(stage).as_posix()))
     (stage / "SHA256SUMS").write_text("".join(sums), encoding="ascii")
     verify_sums(stage, {"VERSION", "LICENSE.llama.cpp", "bin/llama-bench", "bin/llama-completion",
-                        "bin/libggml-cuda.dylib", "bin/ggml_graph_client", "bin/ggml_q4k_preflight"})
+                        "bin/libggml-cuda.dylib", "bin/ggml_graph_client", "bin/ggml_q4k_preflight",
+                        "bin/ggml_cuda_max_allocation_preflight"})
 
 
 def main():
@@ -240,7 +246,8 @@ def main():
             tmp = Path(tmp)
             stage, b = tmp / final.name, tmp / final.name / "bin"
             shutil.copytree(str(tools), str(b), symlinks=True)
-            for name in ("libggml-cuda.dylib", "ggml_graph_client", "ggml_q4k_preflight"):
+            for name in ("libggml-cuda.dylib", "ggml_graph_client", "ggml_q4k_preflight",
+                         "ggml_cuda_max_allocation_preflight"):
                 shutil.copy2(str(backend / name), str(b / name))
             shutil.copy2(str(source / "LICENSE"), str(stage / "LICENSE.llama.cpp"))
             alias = b / "libggml-cuda.so"
@@ -256,7 +263,7 @@ def main():
                         f.resolve(strict=True).relative_to(stage)
                     except (OSError, ValueError):
                         need(False, "stage symlink is broken or escapes its root")
-            results = validate(stage, a.q4_disable_pdl, tools_commit, build_number)
+            results = validate(stage, sdk, a.q4_disable_pdl, tools_commit, build_number)
             write_manifest(stage, sdk, sdkv, plugin_sha, tools_commit, build_number,
                            results, a.q4_disable_pdl)
             need(not final.exists() and not final.is_symlink(), "refusing to overwrite " + final.name)

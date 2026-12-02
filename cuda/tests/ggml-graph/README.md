@@ -159,7 +159,7 @@ one-token matmuls at widths 256 and 512, each with balanced and varied
 Q8_1-compatible inputs. Checks run from `/` with loader/backend overrides
 cleared. `llama-bench --list-devices` runs without a backend-path override and
 discovers `libggml-cuda.so` beside itself. `VERSION` records the SDK identity,
-build identity, Q4_K PDL setting and all seven PASS results; `SHA256SUMS`
+build identity, checked allocation limit, Q4_K PDL setting and numerical results; `SHA256SUMS`
 covers staged regular files. The `.so` link targets the staged `.dylib`, and
 the llama.cpp license is included.
 

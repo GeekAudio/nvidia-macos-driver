@@ -325,6 +325,7 @@ required_build_files=(
     libcuda_nvk.dylib
     libcudart_nvk.dylib
     libcublas_nvk.dylib
+    libcublasLt_nvk.dylib
     libcudnn_nvk.dylib
     libcufft_nvk.dylib
     libnvvm_nvk.dylib
@@ -338,12 +339,15 @@ required_build_files=(
     matmul
     runtime_matmul
     gemm_ex
+    cublaslt_matmul
+    ggml_scale_driver
     runtime_vector_add
     cudnn_forward
     cudnn_backward
     cudnn_graph
     cudnn_softmax
     clang_host_vector_add
+    runtime_launch_config
     stream_events
     library_streams
     async_memory
@@ -399,7 +403,7 @@ for name in "${required_build_files[@]}"; do
     copy_built "$name"
 done
 
-for link in libcuda libcudart libcublas libcudnn libcufft libnvvm; do
+for link in libcuda libcudart libcublas libcublasLt libcudnn libcufft libnvvm; do
     ln -s "${link}_nvk.dylib" "$package_root/bin/$link.dylib"
     [[ $(readlink "$package_root/bin/$link.dylib") == "${link}_nvk.dylib" &&
         -e $package_root/bin/$link.dylib ]] || fail "invalid compatibility symlink: $link.dylib"
@@ -410,6 +414,7 @@ copy_source cuda/cuda_subset.h include/cuda.h
 copy_source cuda/include/cuda_runtime.h include/cuda_runtime.h
 copy_source cuda/include/cuda_runtime_api.h include/cuda_runtime_api.h
 copy_source cuda/include/cublas_v2.h include/cublas_v2.h
+copy_source cuda/include/cublasLt.h include/cublasLt.h
 copy_source cuda/include/cudnn.h include/cudnn.h
 copy_source cuda/include/cudnn_graph.h include/cudnn_graph.h
 copy_source cuda/include/cudnn_backend.h include/cudnn_backend.h
@@ -421,6 +426,13 @@ copy_source cuda/matmul.c examples/matmul.c
 copy_source cuda/runtime_vector_add.cpp examples/runtime_vector_add.cpp
 copy_source cuda/tests/runtime_matmul.c tests/runtime_matmul.c
 copy_source cuda/tests/gemm_ex.c tests/gemm_ex.c
+copy_source cuda/tests/cublaslt_matmul.c tests/cublaslt_matmul.c
+for component in README.md scale_driver.c scale_ggml_wrapper.cpp scale.sm_86.cubin LICENSE.llama.cpp; do
+    copy_source "cuda/tests/llama-scale/$component" "tests/llama-scale/$component"
+done
+for component in rebuild-scale.sh run_ggml_wrapper.sh; do
+    copy_source "cuda/tests/llama-scale/$component" "tests/llama-scale/$component" 755
+done
 copy_source cuda/tests/function_resources.c tests/function_resources.c
 copy_source cuda/tests/cudnn_forward.c tests/cudnn_forward.c
 copy_source cuda/tests/cudnn_backward.c tests/cudnn_backward.c
@@ -434,12 +446,20 @@ copy_source cuda/tests/nvvm_compile.c tests/nvvm_compile.c
 copy_source cuda/tests/nvvm_vector.c tests/nvvm_vector.c
 copy_source cuda/tests/driver_link.c tests/driver_link.c
 copy_source cuda/tests/clang_host_stub.cu tests/clang_host_stub.cu
+copy_source cuda/tests/runtime_launch_config.c tests/runtime_launch_config.c
 copy_source cuda/tests/stream_events.cu tests/stream_events.cu
 copy_source cuda/tests/library_streams.c tests/library_streams.c
 copy_source cuda/tests/async_memory.cu tests/async_memory.cu
 copy_source cuda/tests/fft.c tests/fft.c
 copy_source cuda/tests/clang_host_compat.h tests/clang_host_compat.h
 copy_source cuda/tests/make_nvfatbin.c tests/make_nvfatbin.c
+
+for component in README.md gemm.cu gemm_abi.h gemm.ptx gemm.sm_86.cubin; do
+    copy_source "cuda/kernels/cublaslt/$component" "cuda/kernels/cublaslt/$component"
+done
+for component in build_ptx.sh build_cubin.sh rebuild.sh verify_cubin.py; do
+    copy_source "cuda/kernels/cublaslt/$component" "cuda/kernels/cublaslt/$component" 755
+done
 
 copy_source cuda/kernels/README.md cuda/kernels/README.md
 copy_source cuda/kernels/ptxjit.c cuda/kernels/ptxjit.c
@@ -781,7 +801,7 @@ verify_nvptx_fixture() {
     local path=$1
     local kernel=$2
     grep -Fqx '.target sm_86' "$path" || fail "fixture is not targeted at sm_86: $path"
-    grep -Eq '^\.version 7\.[0-9]+$' "$path" || fail "fixture has no supported PTX version: $path"
+    grep -Eq "^\.version ${3:-7}\.[0-9]+$" "$path" || fail "fixture has no supported PTX version: $path"
     grep -Fq ".visible .entry $kernel(" "$path" || fail "fixture is missing kernel entry $kernel: $path"
 }
 
@@ -790,6 +810,16 @@ verify_sha256 "$REPO_ROOT/cuda/kernels/vector_add.clang.ptx" \
 verify_sha256 "$REPO_ROOT/cuda/kernels/vector_add.sm_86.nvfatbin" \
     343cbe0dbc4ce0e84d7cad4952cc3cf20882d16915feb4410c56a1cd678b096a
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/vector_add.clang.ptx" vector_add
+verify_sha256 "$REPO_ROOT/cuda/tests/llama-scale/LICENSE.llama.cpp" \
+    94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d
+verify_sha256 "$REPO_ROOT/cuda/tests/llama-scale/scale.sm_86.cubin" \
+    357a202a6c39136e39a60dddbd587899a8c4e0f106af56ff5ec3d3b48e0b57ec
+
+verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cublaslt/gemm.ptx" nvk_cublaslt_gemm 8
+verify_sha256 "$REPO_ROOT/cuda/kernels/cublaslt/gemm.ptx" \
+    e269435c84abf77056cf4be6b4379f6388ef05b03304fb23321537c46f8d3387
+verify_sha256 "$REPO_ROOT/cuda/kernels/cublaslt/gemm.sm_86.cubin" \
+    583a4ccb52b0eb7fb1c577951a07688a1977dc94a6d53459422ce6d70024da56
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/conv2d_f32.ptx" nvk_cudnn_conv2d_f32
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/conv2d_backward_f32.ptx" nvk_cudnn_conv2d_backward_f32
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.ptx" nvk_cudnn_softmax_f32
@@ -842,10 +872,10 @@ fi
 cat > "$package_root/README.txt" <<'EOF'
 NVK CUDA Compatibility SDK for Intel macOS
 
-This experimental SDK provides a limited CUDA Driver API, CUDA Runtime API,
-cuBLAS matrix multiplication, cuFFT single-precision 1D transforms, and
-cuDNN-compatible FP32 convolution, softmax and operation graphs. It is for native
-x86_64 macOS host programs that load compatible NVIDIA sm_86 cubins. Its GPU
+This experimental SDK provides limited CUDA Driver and Runtime APIs, cuBLAS,
+descriptor-based cuBLASLt matrix multiplication, cuFFT single-precision 1D
+transforms, and cuDNN-compatible FP32 convolution, softmax and operation graphs.
+It is for native x86_64 macOS host programs that load compatible NVIDIA sm_86 cubins. Its GPU
 backend is a native NVIDIA NVK Vulkan ICD. An SDK-local renderer may be a
 self-built NVK build or the separately identified official NullMoth v3.1
 binary. It is not an NVIDIA CUDA Toolkit and does not
@@ -866,8 +896,11 @@ From this extracted directory, run:
   ./bin/function_resources ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/matmul ./cuda/kernels/macuda/gemm.sm_86.cubin
   ./bin/runtime_vector_add ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/runtime_launch_config ./cuda/kernels/vector_add.sm_86.cubin
   NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin ./bin/runtime_matmul
   NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin ./bin/gemm_ex
+  ./bin/cublaslt_matmul
+  ./bin/ggml_scale_driver ./tests/llama-scale/scale.sm_86.cubin
   NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin ./bin/cudnn_forward
   NVK_CUDNN_SOFTMAX_CUBIN=./cuda/kernels/cudnn/softmax_f32.sm_86.cubin ./bin/cudnn_softmax
   NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin \
@@ -929,7 +962,7 @@ final location before compiling, then embed that location as an rpath. For
 example:
 
   clang++ -I/path/to/sdk/include app.cpp \
-    -L/path/to/sdk/bin -lcudart -lcublas -lcuda \
+    -L/path/to/sdk/bin -lcudart -lcublasLt -lcublas -lcuda \
     -Wl,-rpath,/path/to/sdk/bin -o app
 
 The implementation supports one owner thread. Explicit streams queue kernels
@@ -945,6 +978,50 @@ operations using ALGO_1, plus FP32 softmax forward/backward for INSTANCE and
 CHANNEL modes. The Backend API executes FP32 convolution, matrix
 multiplication and pointwise operation graphs. See tests/cudnn_graph.c for
 examples of batch broadcasting, pitched matrices and virtual intermediates.
+The Runtime `cudaLaunchKernelExC` path accepts no launch attributes or
+`cudaLaunchAttributeIgnore`; other known attributes return not-supported, and
+unknown IDs/configuration errors are rejected. Function attributes are read
+from cubin metadata and can be unavailable when the image does not establish
+all requested values; Runtime `cudaFuncGetAttributes` may fail as a whole when
+a required field is missing. When the image lacks recorded ptxas options, the
+Driver cache-mode query returns CUDA_ERROR_NOT_SUPPORTED and the Runtime
+cacheModeCA field uses the SDK default of 0.
+
+The cuBLASLt library exports these 16 calls: `cublasLtCreate`,
+`cublasLtDestroy`, `cublasLtMatrixLayoutCreate`,
+`cublasLtMatrixLayoutDestroy`, `cublasLtMatrixLayoutSetAttribute`,
+`cublasLtMatrixLayoutGetAttribute`, `cublasLtMatmulDescCreate`,
+`cublasLtMatmulDescDestroy`, `cublasLtMatmulDescSetAttribute`,
+`cublasLtMatmulDescGetAttribute`, `cublasLtMatmulPreferenceCreate`,
+`cublasLtMatmulPreferenceDestroy`, `cublasLtMatmulPreferenceSetAttribute`,
+`cublasLtMatmulPreferenceGetAttribute`, `cublasLtMatmulAlgoGetHeuristic`, and
+`cublasLtMatmul`. Its GEMM path requires A/B to share FP32, FP16, or BF16 type;
+C/D share an output type matching A/B or FP32. It uses FP32 accumulation and
+host FP32 alpha/beta values. Supported layouts are 2D row-major or column-major
+with leading dimensions, strided batches and single/zero-stride input
+broadcast. Output batches cannot overlap; in-place C/D requires the same
+layout descriptor, and omitted Cdesc uses Ddesc. The supported operation uses
+the default epilogue and one zero-workspace heuristic algorithm. Other types,
+compute modes, epilogues, pointer modes, batch modes, and algorithms are not
+implemented. The cubin path can be overridden with
+`NVK_CUBLASLT_GEMM_CUBIN`.
+
+The command above runs the checked-in llama.cpp b12921 `scale.cu` FP32 cubin
+directly through the Driver API. It checks 10 input/layout/stride/tail cases,
+CPU-reference outputs, padding and guards. The `tests/llama-scale/` directory
+also contains the source rebuild and wrapper reproduction materials. During
+validation, the `ggml_cuda_op_scale` wrapper used real ggml tensors and
+`scale_bias` values: 10 FP32 cases matched exactly (maximum absolute error 0)
+and one 257-element BF16 case matched bit for bit. The wrapper test used the
+default launch branch, a non-default stream, strict PTX/binary-version queries
+(86/86 in 11 calls), `ggml-base`, and minimal context/device/PDL shims; it did
+not link the full CUDA backend. This is not end-to-end llama.cpp CUDA or model
+support. An unoptimized image with private stack use and text relocations
+failed; the cause has not been isolated. The included
+`tests/llama-scale/rebuild-scale.sh` rebuilds from the pinned upstream source
+and requires its source checkout, official CUDA 12.9 headers/libdevice and
+Linux compiler libraries, LLVM with NVPTX, plus the NVIDIA link/fatbin tools.
+
 The optional C++ example uses NVIDIA cuDNN Frontend v1.33.0 headers with
 cuDNN 9.28.1 and CUDA 12.9 headers, including CRT, CCCL and NVRTC headers.
 From the extracted SDK, set FRONTEND_INCLUDE, CUDNN_INCLUDE and CUDA_INCLUDE
@@ -1209,6 +1286,15 @@ for relative_file in \
     bin/nvvm_abi \
     bin/nvvm_vector \
     bin/driver_link \
+    bin/libcublasLt_nvk.dylib \
+    bin/libcublasLt.dylib \
+    bin/cublaslt_matmul \
+    bin/ggml_scale_driver \
+    tests/llama-scale/scale.sm_86.cubin \
+    tests/llama-scale/LICENSE.llama.cpp \
+    tests/cublaslt_matmul.c \
+    include/cublasLt.h \
+    cuda/kernels/cublaslt/gemm.sm_86.cubin \
     bin/cudnn_backward \
     bin/cudnn_graph \
     bin/cudnn_softmax \
@@ -1227,6 +1313,8 @@ for relative_file in \
     tests/numba_cuda.py \
     cuda/kernels/cudnn/pointwise_f32.sm_86.cubin \
     bin/clang_host_vector_add \
+    bin/runtime_launch_config \
+    tests/runtime_launch_config.c \
     bin/make_nvfatbin \
     tests/clang_host_stub.cu \
     tests/clang_host_compat.h \

@@ -1662,7 +1662,6 @@ for relative_file in \
     cuda/kernels/nvjitlink_worker.c \
     cuda/kernels/nvvm_locale.c \
     cuda/kernels/nvvm_locale.h \
-    cuda/kernels/cache-nvjitlink.sh \
     tests/nvrtc_compile_run.c \
     tests/cudnn_graph.c \
     tests/cudnn_softmax.c \

@@ -122,9 +122,11 @@ def main() -> int:
     temporary.write_bytes(adapted)
     temporary.replace(args.output)
     adapter_sha = hashlib.sha256(adapted).hexdigest()
+    generator_sha = hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
     proof = (
         "Upstream file: ggml-cuda.cu\n"
         f"Upstream SHA-256: {source_sha}\n"
+        f"Adapter generator SHA-256: {generator_sha}\n"
         f"Adapter output SHA-256: {adapter_sha}\n"
         "Changed host behavior: device buffer type get_max_size callback only\n"
         "Capacity source: nvkCudaDeviceGetMaxAllocationSize(CUdevice)\n"

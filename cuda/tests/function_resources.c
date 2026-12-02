@@ -37,7 +37,7 @@ int main(int argc, char **argv)
                 argv[0]);
         return EXIT_FAILURE;
     }
-    const char *cubin_path = argc == 2 ? argv[1]
+    const char *cubin_path = argc >= 2 ? argv[1]
                                        : "kernels/vector_add.sm_86.cubin";
     if (argc == 6) {
         char *end = NULL;

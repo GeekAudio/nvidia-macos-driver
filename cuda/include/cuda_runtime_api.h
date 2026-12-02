@@ -36,6 +36,19 @@ typedef enum cudaError {
     cudaErrorNotSupported = 801
 } cudaError_t;
 
+/* CUDA Driver entry-point query flags and results (CUDA Runtime 12.9 ABI). */
+enum cudaGetDriverEntryPointFlags {
+    cudaEnableDefault = 0x0,
+    cudaEnableLegacyStream = 0x1,
+    cudaEnablePerThreadDefaultStream = 0x2
+};
+
+enum cudaDriverEntryPointQueryResult {
+    cudaDriverEntryPointSuccess = 0,
+    cudaDriverEntryPointSymbolNotFound = 1,
+    cudaDriverEntryPointVersionNotSufficent = 2
+};
+
 #if defined(__cplusplus)
 static_assert(cudaErrorNotReady == 600, "CUDA Runtime cudaErrorNotReady ABI");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -68,6 +81,7 @@ _Static_assert(cudaHostAllocDefault == 0 && cudaHostAllocPortable == 1 &&
 /* CUDA's stable attribute numbers with verified NVK mappings. Other device
  * attributes return cudaErrorNotSupported. */
 typedef enum cudaDeviceAttr {
+    cudaDevAttrMultiProcessorCount = 16,
     cudaDevAttrMaxThreadsPerBlock = 1,
     cudaDevAttrMaxBlockDimX = 2,
     cudaDevAttrMaxBlockDimY = 3,
@@ -81,9 +95,161 @@ typedef enum cudaDeviceAttr {
     cudaDevAttrComputeCapabilityMinor = 76
 } cudaDeviceAttr;
 
+/* CUDA Runtime 12.9 x86_64 ABI. Fields whose values cannot be established by
+ * this NVK implementation are returned as zero by cudaGetDeviceProperties_v2.
+ * The reserved tail is part of the binary layout. */
+#ifndef CU_UUID_HAS_BEEN_DEFINED
+#define CU_UUID_HAS_BEEN_DEFINED
+typedef struct CUuuid_st {
+    char bytes[16];
+} CUuuid;
+typedef struct CUuuid_st cudaUUID_t;
+#endif
+
+typedef struct cudaDeviceProp {
+    char name[256];
+    cudaUUID_t uuid;
+    char luid[8];
+    unsigned int luidDeviceNodeMask;
+    size_t totalGlobalMem;
+    size_t sharedMemPerBlock;
+    int regsPerBlock;
+    int warpSize;
+    size_t memPitch;
+    int maxThreadsPerBlock;
+    int maxThreadsDim[3];
+    int maxGridSize[3];
+    int clockRate;
+    size_t totalConstMem;
+    int major;
+    int minor;
+    size_t textureAlignment;
+    size_t texturePitchAlignment;
+    int deviceOverlap;
+    int multiProcessorCount;
+    int kernelExecTimeoutEnabled;
+    int integrated;
+    int canMapHostMemory;
+    int computeMode;
+    int maxTexture1D;
+    int maxTexture1DMipmap;
+    int maxTexture1DLinear;
+    int maxTexture2D[2];
+    int maxTexture2DMipmap[2];
+    int maxTexture2DLinear[3];
+    int maxTexture2DGather[2];
+    int maxTexture3D[3];
+    int maxTexture3DAlt[3];
+    int maxTextureCubemap;
+    int maxTexture1DLayered[2];
+    int maxTexture2DLayered[3];
+    int maxTextureCubemapLayered[2];
+    int maxSurface1D;
+    int maxSurface2D[2];
+    int maxSurface3D[3];
+    int maxSurface1DLayered[2];
+    int maxSurface2DLayered[3];
+    int maxSurfaceCubemap;
+    int maxSurfaceCubemapLayered[2];
+    size_t surfaceAlignment;
+    int concurrentKernels;
+    int ECCEnabled;
+    int pciBusID;
+    int pciDeviceID;
+    int pciDomainID;
+    int tccDriver;
+    int asyncEngineCount;
+    int unifiedAddressing;
+    int memoryClockRate;
+    int memoryBusWidth;
+    int l2CacheSize;
+    int persistingL2CacheMaxSize;
+    int maxThreadsPerMultiProcessor;
+    int streamPrioritiesSupported;
+    int globalL1CacheSupported;
+    int localL1CacheSupported;
+    size_t sharedMemPerMultiprocessor;
+    int regsPerMultiprocessor;
+    int managedMemory;
+    int isMultiGpuBoard;
+    int multiGpuBoardGroupID;
+    int hostNativeAtomicSupported;
+    int singleToDoublePrecisionPerfRatio;
+    int pageableMemoryAccess;
+    int concurrentManagedAccess;
+    int computePreemptionSupported;
+    int canUseHostPointerForRegisteredMem;
+    int cooperativeLaunch;
+    int cooperativeMultiDeviceLaunch;
+    size_t sharedMemPerBlockOptin;
+    int pageableMemoryAccessUsesHostPageTables;
+    int directManagedMemAccessFromHost;
+    int maxBlocksPerMultiProcessor;
+    int accessPolicyMaxWindowSize;
+    size_t reservedSharedMemPerBlock;
+    int hostRegisterSupported;
+    int sparseCudaArraySupported;
+    int hostRegisterReadOnlySupported;
+    int timelineSemaphoreInteropSupported;
+    int memoryPoolsSupported;
+    int gpuDirectRDMASupported;
+    unsigned int gpuDirectRDMAFlushWritesOptions;
+    int gpuDirectRDMAWritesOrdering;
+    unsigned int memoryPoolSupportedHandleTypes;
+    int deferredMappingCudaArraySupported;
+    int ipcEventSupported;
+    int clusterLaunch;
+    int unifiedFunctionPointers;
+    int reserved[63];
+} cudaDeviceProp;
+
+#if defined(__cplusplus)
+static_assert(sizeof(cudaDeviceProp) == 1032, "CUDA 12.9 device properties ABI");
+static_assert(alignof(cudaDeviceProp) == 8, "CUDA 12.9 device properties alignment");
+static_assert(offsetof(cudaDeviceProp, totalGlobalMem) == 288,
+              "CUDA 12.9 device properties field offset");
+static_assert(offsetof(cudaDeviceProp, maxThreadsPerBlock) == 320,
+              "CUDA 12.9 device properties field offset");
+static_assert(offsetof(cudaDeviceProp, reserved) == 780,
+              "CUDA 12.9 reserved fields offset");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(cudaDeviceProp) == 1032, "CUDA 12.9 device properties ABI");
+_Static_assert(_Alignof(cudaDeviceProp) == 8, "CUDA 12.9 device properties alignment");
+_Static_assert(offsetof(cudaDeviceProp, totalGlobalMem) == 288,
+               "CUDA 12.9 device properties field offset");
+_Static_assert(offsetof(cudaDeviceProp, maxThreadsPerBlock) == 320,
+               "CUDA 12.9 device properties field offset");
+_Static_assert(offsetof(cudaDeviceProp, reserved) == 780,
+               "CUDA 12.9 reserved fields offset");
+#endif
+
 /* Streams and events are opaque CUDA Runtime handles. */
 typedef struct CUstream_st *cudaStream_t;
 typedef struct CUevent_st *cudaEvent_t;
+typedef struct CUgraph_st *cudaGraph_t;
+typedef struct CUgraphNode_st *cudaGraphNode_t;
+
+typedef enum cudaStreamCaptureStatus {
+    cudaStreamCaptureStatusNone = 0,
+    cudaStreamCaptureStatusActive = 1,
+    cudaStreamCaptureStatusInvalidated = 2
+} cudaStreamCaptureStatus;
+
+typedef enum cudaMemoryType {
+    cudaMemoryTypeUnregistered = 0,
+    cudaMemoryTypeHost = 1,
+    cudaMemoryTypeDevice = 2,
+    cudaMemoryTypeManaged = 3
+} cudaMemoryType;
+
+struct cudaPointerAttributes {
+    enum cudaMemoryType type;
+    int device;
+    void *devicePointer;
+    void *hostPointer;
+};
+cudaError_t CUDARTAPI cudaPointerGetAttributes(struct cudaPointerAttributes *attributes,
+                                                const void *pointer);
 
 enum cudaStreamFlags {
     cudaStreamDefault = 0x00,
@@ -98,11 +264,15 @@ enum cudaEventFlags {
 };
 
 cudaError_t CUDARTAPI cudaGetDeviceCount(int *count);
+cudaError_t CUDARTAPI cudaRuntimeGetVersion(int *version);
 cudaError_t CUDARTAPI cudaGetDevice(int *device);
 cudaError_t CUDARTAPI cudaSetDevice(int device);
 cudaError_t CUDARTAPI cudaDeviceGetAttribute(int *value,
                                              enum cudaDeviceAttr attribute,
                                              int device);
+cudaError_t CUDARTAPI cudaGetDeviceProperties_v2(struct cudaDeviceProp *prop,
+                                                  int device);
+#define cudaGetDeviceProperties cudaGetDeviceProperties_v2
 
 cudaError_t CUDARTAPI cudaMalloc(void **device_pointer, size_t bytes);
 cudaError_t CUDARTAPI cudaFree(void *device_pointer);
@@ -139,6 +309,15 @@ cudaError_t CUDARTAPI cudaStreamCreateWithFlags(cudaStream_t *stream,
                                                 unsigned int flags);
 cudaError_t CUDARTAPI cudaStreamDestroy(cudaStream_t stream);
 cudaError_t CUDARTAPI cudaStreamQuery(cudaStream_t stream);
+cudaError_t CUDARTAPI cudaStreamIsCapturing(cudaStream_t stream,
+                                           enum cudaStreamCaptureStatus *status);
+cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v2(
+    cudaStream_t stream, enum cudaStreamCaptureStatus *status,
+    unsigned long long *id NVK_CUDART_DEFAULT_STREAM,
+    cudaGraph_t *graph NVK_CUDART_DEFAULT_STREAM,
+    const cudaGraphNode_t **dependencies NVK_CUDART_DEFAULT_STREAM,
+    size_t *dependency_count NVK_CUDART_DEFAULT_STREAM);
+#define cudaStreamGetCaptureInfo cudaStreamGetCaptureInfo_v2
 cudaError_t CUDARTAPI cudaStreamSynchronize(cudaStream_t stream);
 cudaError_t CUDARTAPI cudaStreamWaitEvent(cudaStream_t stream,
                                           cudaEvent_t event,
@@ -166,6 +345,53 @@ cudaError_t CUDARTAPI cudaGetLastError(void);
 cudaError_t CUDARTAPI cudaPeekAtLastError(void);
 const char *CUDARTAPI cudaGetErrorName(cudaError_t error);
 const char *CUDARTAPI cudaGetErrorString(cudaError_t error);
+
+cudaError_t CUDARTAPI cudaGetDriverEntryPoint(
+    const char *symbol,
+    void **funcPtr,
+    unsigned long long flags,
+#if defined(__cplusplus)
+    enum cudaDriverEntryPointQueryResult *driverStatus = NULL);
+#else
+    enum cudaDriverEntryPointQueryResult *driverStatus);
+#endif
+
+cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion(
+    const char *symbol,
+    void **funcPtr,
+    unsigned int cudaVersion,
+    unsigned long long flags,
+#if defined(__cplusplus)
+    enum cudaDriverEntryPointQueryResult *driverStatus = NULL);
+#else
+    enum cudaDriverEntryPointQueryResult *driverStatus);
+#endif
+
+cudaError_t CUDARTAPI cudaGetDriverEntryPoint_ptsz(
+    const char *symbol,
+    void **funcPtr,
+    unsigned long long flags,
+#if defined(__cplusplus)
+    enum cudaDriverEntryPointQueryResult *driverStatus = NULL);
+#else
+    enum cudaDriverEntryPointQueryResult *driverStatus);
+#endif
+
+cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion_ptsz(
+    const char *symbol,
+    void **funcPtr,
+    unsigned int cudaVersion,
+    unsigned long long flags,
+#if defined(__cplusplus)
+    enum cudaDriverEntryPointQueryResult *driverStatus = NULL);
+#else
+    enum cudaDriverEntryPointQueryResult *driverStatus);
+#endif
+
+#if defined(CUDA_API_PER_THREAD_DEFAULT_STREAM)
+#define cudaGetDriverEntryPoint cudaGetDriverEntryPoint_ptsz
+#define cudaGetDriverEntryPointByVersion cudaGetDriverEntryPointByVersion_ptsz
+#endif
 
 #ifdef __cplusplus
 }

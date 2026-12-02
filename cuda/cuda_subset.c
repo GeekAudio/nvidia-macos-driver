@@ -22,6 +22,10 @@ struct CUctx_st {
     CUcontext handle;
     CudaVkContext *vk;
     bool live;
+    bool primary;
+    unsigned int primary_retain_count;
+    uint64_t default_submission;
+    uint64_t legacy_barrier;
 };
 
 struct CUstream_st {
@@ -88,7 +92,8 @@ static pthread_once_t g_owner_once = PTHREAD_ONCE_INIT;
 static pthread_t g_owner_thread;
 static atomic_bool g_owner_established = ATOMIC_VAR_INIT(false);
 static CudaVkContext *g_vk_context;
-static CUcontext g_context;
+static CUcontext g_explicit_context;
+static CUcontext g_primary_context;
 static CUcontext g_current_context;
 static CUmodule g_modules;
 static CUfunction g_functions;
@@ -96,18 +101,35 @@ static struct CudaAllocation *g_allocations;
 static struct CudaHostAllocation *g_host_allocations;
 static CUstream g_streams;
 static CUevent g_events;
-/* Logical work visible to the legacy NULL stream. Nonblocking stream work is
- * kept out unless an explicit event wait makes it a dependency. */
-static uint64_t g_default_submission;
-/* Blocking streams inherit preceding operations explicitly enqueued on NULL.
- * They do not inherit independent work from other blocking streams. */
-static uint64_t g_legacy_barrier;
 static uintptr_t g_next_handle_token = (uintptr_t)0x10000u;
 
 static CUresult stream_get_last_submission(CUstream stream,
                                            CUcontext context,
                                            uint64_t *serial);
-static uint64_t record_stream_operation(CUstream handle, uint64_t dependency);
+static uint64_t record_stream_operation(CUcontext context,
+                                       CUstream handle,
+                                       uint64_t dependency);
+static CUresult release_inactive_primary_context(void);
+static CUresult destroy_context_resources(CUcontext context);
+
+static bool context_is_live(CUcontext context)
+{
+    return context && context->live &&
+           (context == g_explicit_context || context == g_primary_context);
+}
+
+static CUcontext find_context_by_handle(CUcontext handle)
+{
+    if (!handle)
+        return NULL;
+    if (g_explicit_context && g_explicit_context->live &&
+        g_explicit_context->handle == handle)
+        return g_explicit_context;
+    if (g_primary_context && g_primary_context->live &&
+        g_primary_context->handle == handle)
+        return g_primary_context;
+    return NULL;
+}
 
 static void *allocate_handle_token(void)
 {
@@ -136,8 +158,8 @@ static CUevent find_live_event(CUevent candidate)
 static CUresult validate_stream_for_context(CUstream candidate, CUcontext context)
 {
     if (!candidate)
-        return context && context == g_context && context->live
-                   ? CUDA_SUCCESS : CUDA_ERROR_INVALID_CONTEXT;
+        return context_is_live(context) ? CUDA_SUCCESS
+                                        : CUDA_ERROR_INVALID_CONTEXT;
     CUstream stream = find_live_stream(candidate);
     if (!stream)
         return CUDA_ERROR_INVALID_HANDLE;
@@ -272,7 +294,7 @@ static CUresult current_context(CUcontext *context)
 {
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
-    if (!g_current_context || !g_current_context->live)
+    if (!context_is_live(g_current_context))
         return CUDA_ERROR_INVALID_CONTEXT;
     if (context)
         *context = g_current_context;
@@ -677,6 +699,98 @@ CUresult cuDeviceGetName(char *name, int length, CUdevice device)
     return CUDA_SUCCESS;
 }
 
+CUresult cuDevicePrimaryCtxRetain(CUcontext *context, CUdevice device)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!context)
+        return CUDA_ERROR_INVALID_VALUE;
+    *context = NULL;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!valid_device(device))
+        return CUDA_ERROR_INVALID_DEVICE;
+
+    if (g_primary_context && g_primary_context->live) {
+        if (g_primary_context->primary_retain_count == UINT_MAX)
+            return CUDA_ERROR_INVALID_VALUE;
+        g_primary_context->primary_retain_count++;
+        *context = g_primary_context->handle;
+        return CUDA_SUCCESS;
+    }
+
+    CUresult result = ensure_vulkan_context();
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    CUcontext created = calloc(1, sizeof(*created));
+    if (!created)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    created->handle = allocate_handle_token();
+    if (!created->handle) {
+        free(created);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    created->vk = g_vk_context;
+    created->live = true;
+    created->primary = true;
+    created->primary_retain_count = 1;
+    g_primary_context = created;
+    *context = created->handle;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDevicePrimaryCtxRelease_v2(CUdevice device)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!valid_device(device))
+        return CUDA_ERROR_INVALID_DEVICE;
+    if (!g_primary_context || !g_primary_context->live ||
+        g_primary_context->primary_retain_count == 0)
+        return CUDA_ERROR_INVALID_CONTEXT;
+
+    if (g_primary_context->primary_retain_count > 1) {
+        g_primary_context->primary_retain_count--;
+        return CUDA_SUCCESS;
+    }
+    if (g_current_context == g_primary_context) {
+        g_primary_context->primary_retain_count = 0;
+        return CUDA_SUCCESS;
+    }
+    CUcontext context = g_primary_context;
+    context->primary_retain_count = 0;
+    CUresult result = destroy_context_resources(context);
+    if (result != CUDA_SUCCESS && g_primary_context == context)
+        context->primary_retain_count = 1;
+    return result;
+}
+
+CUresult cuDevicePrimaryCtxGetState(CUdevice device,
+                                    unsigned int *flags,
+                                    int *active)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!valid_device(device))
+        return CUDA_ERROR_INVALID_DEVICE;
+    if (!flags || !active)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    *flags = 0;
+    *active = g_primary_context && g_primary_context->live &&
+              (g_primary_context->primary_retain_count != 0 ||
+               g_current_context == g_primary_context);
+    return CUDA_SUCCESS;
+}
+
 CUresult nvkCuDeviceGetVulkanInfo(VkPhysicalDeviceProperties *properties,
                                   VkPhysicalDeviceMemoryProperties *memory_properties)
 {
@@ -693,9 +807,21 @@ CUresult nvkCuDeviceGetVulkanInfo(VkPhysicalDeviceProperties *properties,
                : CUDA_ERROR_UNKNOWN;
 }
 
+int nvkCuGetDeviceIdentity(
+    VkPhysicalDeviceIDProperties *id_properties,
+    VkPhysicalDevicePCIBusInfoPropertiesEXT *pci_bus_info,
+    int *pci_bus_info_available)
+{
+    if (ensure_vulkan_context() != CUDA_SUCCESS)
+        return -1;
+    return cuda_vk_device_identity(g_vk_context, id_properties, pci_bus_info,
+                                   pci_bus_info_available);
+}
+
 CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
 {
     CUcontext created;
+    CUcontext previous_context;
     CUresult result;
 
     CUresult owner_result = require_owner_thread();
@@ -708,7 +834,7 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
         return CUDA_ERROR_NOT_INITIALIZED;
     if (!valid_device(device))
         return CUDA_ERROR_INVALID_DEVICE;
-    if (g_context && g_context->live)
+    if (g_explicit_context && g_explicit_context->live)
         return CUDA_ERROR_NOT_SUPPORTED;
 
     result = ensure_vulkan_context();
@@ -725,10 +851,19 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
     }
     created->vk = g_vk_context;
     created->live = true;
-    g_context = created;
+    created->primary = false;
+    previous_context = g_current_context;
+    g_explicit_context = created;
     g_current_context = created;
-    g_default_submission = 0;
-    g_legacy_barrier = 0;
+    result = release_inactive_primary_context();
+    if (result != CUDA_SUCCESS) {
+        g_current_context = previous_context;
+        g_explicit_context = NULL;
+        created->vk = NULL;
+        created->live = false;
+        free(created);
+        return result;
+    }
     *context = created->handle;
     return CUDA_SUCCESS;
 }
@@ -755,8 +890,9 @@ CUresult cuCtxGetId(CUcontext context, unsigned long long *id)
         return CUDA_ERROR_NOT_INITIALIZED;
     if (!id)
         return CUDA_ERROR_INVALID_VALUE;
-    CUcontext state = context ? g_context : g_current_context;
-    if (!state || (context && context != state->handle))
+    CUcontext state = context ? find_context_by_handle(context)
+                              : g_current_context;
+    if (!context_is_live(state))
         return CUDA_ERROR_INVALID_CONTEXT;
     *id = (unsigned long long)(uintptr_t)state->handle;
     return CUDA_SUCCESS;
@@ -764,19 +900,28 @@ CUresult cuCtxGetId(CUcontext context, unsigned long long *id)
 
 CUresult cuCtxSetCurrent(CUcontext context)
 {
+    CUcontext previous_context;
     CUresult owner_result = require_owner_thread();
     if (owner_result != CUDA_SUCCESS)
         return owner_result;
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
+    previous_context = g_current_context;
     if (!context) {
         g_current_context = NULL;
-        return CUDA_SUCCESS;
+        owner_result = release_inactive_primary_context();
+        if (owner_result != CUDA_SUCCESS)
+            g_current_context = previous_context;
+        return owner_result;
     }
-    if (!g_context || context != g_context->handle)
+    CUcontext selected = find_context_by_handle(context);
+    if (!selected)
         return CUDA_ERROR_INVALID_CONTEXT;
-    g_current_context = g_context;
-    return CUDA_SUCCESS;
+    g_current_context = selected;
+    owner_result = release_inactive_primary_context();
+    if (owner_result != CUDA_SUCCESS)
+        g_current_context = previous_context;
+    return owner_result;
 }
 
 CUresult cuCtxSynchronize(void)
@@ -931,6 +1076,49 @@ CUresult cuStreamGetPriority(CUstream candidate, int *priority)
     return CUDA_SUCCESS;
 }
 
+CUresult cuStreamGetCtx(CUstream candidate, CUcontext *context)
+{
+    if (!context)
+        return CUDA_ERROR_INVALID_VALUE;
+    *context = NULL;
+
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+
+    /* The NULL, legacy, and per-thread streams are resolved through the
+     * calling thread's current context. A real stream carries its own. */
+    if (!candidate || candidate == (CUstream)(uintptr_t)0x1 ||
+        candidate == (CUstream)(uintptr_t)0x2) {
+        CUcontext current;
+        result = current_context(&current);
+        if (result != CUDA_SUCCESS)
+            return result;
+        *context = current->handle;
+        return CUDA_SUCCESS;
+    }
+
+    CUstream stream = find_live_stream(candidate);
+    if (!stream)
+        return CUDA_ERROR_INVALID_HANDLE;
+    if (!context_is_live(stream->context))
+        return CUDA_ERROR_INVALID_CONTEXT;
+    *context = stream->context->handle;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamGetCtx_v2(CUstream candidate,
+                           CUcontext *context,
+                           CUgreenCtx *green_context)
+{
+    if (!green_context)
+        return CUDA_ERROR_INVALID_VALUE;
+    *green_context = NULL;
+    return cuStreamGetCtx(candidate, context);
+}
+
 CUresult cuStreamWaitEvent(CUstream stream_candidate,
                            CUevent event_candidate,
                            unsigned int flags)
@@ -952,7 +1140,7 @@ CUresult cuStreamWaitEvent(CUstream stream_candidate,
     if (flags != 0)
         return CUDA_ERROR_INVALID_VALUE;
     if (event->recorded)
-        record_stream_operation(stream_candidate, event->submission);
+        record_stream_operation(context, stream_candidate, event->submission);
     return CUDA_SUCCESS;
 }
 
@@ -1033,7 +1221,7 @@ CUresult cuEventRecord(CUevent candidate, CUstream stream_candidate)
     result = validate_event_for_context(candidate, context, &event);
     if (result != CUDA_SUCCESS)
         return result;
-    event->submission = record_stream_operation(stream_candidate, 0);
+    event->submission = record_stream_operation(context, stream_candidate, 0);
     event->recorded = true;
     return CUDA_SUCCESS;
 }
@@ -1103,7 +1291,7 @@ static CUresult validate_stream_handle(CUstream stream, CUcontext context)
     CUresult result = require_owner_thread();
     if (result != CUDA_SUCCESS)
         return result;
-    if (!context || context != g_context || !context->live)
+    if (!context_is_live(context))
         return CUDA_ERROR_INVALID_CONTEXT;
     return validate_stream_for_context(stream, context);
 }
@@ -1119,29 +1307,31 @@ static CUresult stream_get_last_submission(CUstream stream,
     if (result != CUDA_SUCCESS)
         return result;
     CUstream state = find_live_stream(stream);
-    *serial = state ? state->last_submission : g_default_submission;
+    *serial = state ? state->last_submission : context->default_submission;
     return CUDA_SUCCESS;
 }
 
 /* Callers have already validated the handle on the context's owner thread.
  * A marker records the dependencies of its stream even when it needs no new
  * Vulkan submission. A wait snapshots the event at the time of the call. */
-static uint64_t record_stream_operation(CUstream handle, uint64_t dependency)
+static uint64_t record_stream_operation(CUcontext context,
+                                       CUstream handle,
+                                       uint64_t dependency)
 {
     if (!handle) {
-        if (dependency > g_default_submission)
-            g_default_submission = dependency;
-        g_legacy_barrier = g_default_submission;
-        return g_legacy_barrier;
+        if (dependency > context->default_submission)
+            context->default_submission = dependency;
+        context->legacy_barrier = context->default_submission;
+        return context->legacy_barrier;
     }
     CUstream stream = find_live_stream(handle);
     bool blocking = (stream->flags & CU_STREAM_NON_BLOCKING) == 0;
-    if (blocking && dependency < g_legacy_barrier)
-        dependency = g_legacy_barrier;
+    if (blocking && dependency < context->legacy_barrier)
+        dependency = context->legacy_barrier;
     if (dependency > stream->last_submission)
         stream->last_submission = dependency;
-    if (blocking && g_default_submission < stream->last_submission)
-        g_default_submission = stream->last_submission;
+    if (blocking && context->default_submission < stream->last_submission)
+        context->default_submission = stream->last_submission;
     return stream->last_submission;
 }
 
@@ -1461,7 +1651,8 @@ CUresult cuMemcpyDtoD_v2(CUdeviceptr destination, CUdeviceptr source, size_t byt
     return CUDA_SUCCESS;
 }
 
-static CUresult finish_async_copy(CUstream stream,
+static CUresult finish_async_copy(CUcontext context,
+                                  CUstream stream,
                                   uint64_t serial,
                                   int backend_result,
                                   const char *operation,
@@ -1472,7 +1663,7 @@ static CUresult finish_async_copy(CUstream stream,
                 error && error[0] ? error : "unknown Vulkan backend error");
         return CUDA_ERROR_UNKNOWN;
     }
-    record_stream_operation(stream, serial);
+    record_stream_operation(context, stream, serial);
     return CUDA_SUCCESS;
 }
 
@@ -1526,7 +1717,7 @@ CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination,
         : cuda_vk_buffer_upload_async(
               device_allocation->vk, device_offset, source, bytes, &serial,
               error, sizeof(error));
-    return finish_async_copy(stream, serial, backend_result,
+    return finish_async_copy(context, stream, serial, backend_result,
                              "asynchronous host-to-device copy", error);
 }
 
@@ -1576,7 +1767,7 @@ CUresult cuMemcpyDtoHAsync_v2(void *destination,
         int backend_result = cuda_vk_buffer_download_to_host_async(
             device_allocation->vk, device_offset, host_allocation->vk,
             host_offset, bytes, &serial, error, sizeof(error));
-        return finish_async_copy(stream, serial, backend_result,
+        return finish_async_copy(context, stream, serial, backend_result,
                                  "asynchronous device-to-pinned-host copy",
                                  error);
     }
@@ -1639,7 +1830,7 @@ CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr destination,
         destination_allocation->vk, destination_offset,
         source_allocation->vk, source_offset, bytes, &serial,
         error, sizeof(error));
-    return finish_async_copy(stream, serial, backend_result,
+    return finish_async_copy(context, stream, serial, backend_result,
                              "asynchronous device-to-device copy", error);
 }
 
@@ -1672,7 +1863,7 @@ CUresult cuMemsetD8Async(CUdeviceptr destination,
 
     int backend_result = cuda_vk_buffer_fill_async(
         allocation->vk, offset, value, bytes, &serial, error, sizeof(error));
-    return finish_async_copy(stream, serial, backend_result,
+    return finish_async_copy(context, stream, serial, backend_result,
                              "asynchronous device memset", error);
 }
 
@@ -1944,7 +2135,7 @@ CUresult cuLaunchKernel(CUfunction function,
                 error[0] ? error : "unknown NVK backend error");
         return CUDA_ERROR_UNKNOWN;
     }
-    record_stream_operation(stream, serial);
+    record_stream_operation(context, stream, serial);
     /* Preserve the synchronous default-stream behavior. Explicit streams return
      * after a real queue submission and expose completion through the CUDA API. */
     return stream ? CUDA_SUCCESS : wait_for_submission(context, serial);
@@ -1998,18 +2189,12 @@ CUresult cuModuleUnload(CUmodule module)
     return CUDA_ERROR_INVALID_HANDLE;
 }
 
-CUresult cuCtxDestroy_v2(CUcontext handle)
+static CUresult destroy_context_resources(CUcontext context)
 {
     char error[512] = {0};
-
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
-
-    if (!g_initialized)
-        return CUDA_ERROR_NOT_INITIALIZED;
-    CUcontext context = g_context;
-    if (!context || handle != context->handle)
+    if (!context_is_live(context))
+        return CUDA_ERROR_INVALID_CONTEXT;
+    if (context->primary && context->primary_retain_count != 0)
         return CUDA_ERROR_INVALID_CONTEXT;
 
     if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0) {
@@ -2074,17 +2259,45 @@ CUresult cuCtxDestroy_v2(CUcontext handle)
         free(allocation);
     }
 
-    cuda_vk_context_destroy(context->vk);
     context->vk = NULL;
     context->live = false;
-    g_vk_context = NULL;
-    g_context = NULL;
-    g_default_submission = 0;
-    g_legacy_barrier = 0;
+    if (context->primary)
+        g_primary_context = NULL;
+    else
+        g_explicit_context = NULL;
     if (g_current_context == context)
         g_current_context = NULL;
     free(context);
+
+    if (!g_primary_context && !g_explicit_context) {
+        if (g_vk_context)
+            cuda_vk_context_destroy(g_vk_context);
+        g_vk_context = NULL;
+    }
     return CUDA_SUCCESS;
+}
+
+static CUresult release_inactive_primary_context(void)
+{
+    if (!g_primary_context || !g_primary_context->live ||
+        g_primary_context->primary_retain_count != 0 ||
+        g_current_context == g_primary_context)
+        return CUDA_SUCCESS;
+    return destroy_context_resources(g_primary_context);
+}
+
+CUresult cuCtxDestroy_v2(CUcontext handle)
+{
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+
+    CUcontext context = find_context_by_handle(handle);
+    if (!context || context->primary)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    return destroy_context_resources(context);
 }
 
 static const char *error_name(CUresult error)

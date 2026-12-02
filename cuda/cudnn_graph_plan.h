@@ -1,0 +1,90 @@
+#ifndef NVK_CUDNN_GRAPH_PLAN_H
+#define NVK_CUDNN_GRAPH_PLAN_H
+
+#include "include/cudnn_backend.h"
+#include "cuda_subset.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum nvk_cudnn_graph_op_kind {
+    NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD = 1,
+    NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA = 2,
+    NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER = 3,
+    NVK_CUDNN_GRAPH_POINTWISE = 4
+} nvk_cudnn_graph_op_kind;
+
+typedef struct nvk_cudnn_tensor_view {
+    int64_t uid;
+    int rank;
+    int64_t dimensions[8];
+    int64_t strides[8];
+    cudnnDataType_t data_type;
+    size_t byte_alignment;
+    bool is_virtual;
+    bool present;
+    size_t workspace_offset;
+    size_t storage_bytes;
+} nvk_cudnn_tensor_view;
+
+typedef struct nvk_cudnn_convolution_view {
+    int spatial_dimensions;
+    int group_count;
+    int64_t pre_padding[6];
+    int64_t post_padding[6];
+    int64_t stride[6];
+    int64_t dilation[6];
+    cudnnConvolutionMode_t mode;
+    cudnnDataType_t compute_type;
+} nvk_cudnn_convolution_view;
+
+typedef struct nvk_cudnn_graph_node_view {
+    nvk_cudnn_graph_op_kind op_kind;
+
+    /* Forward uses x, w -> y. Backward-data uses b, w -> dx. Backward-filter
+     * uses x, b -> dw. Pointwise uses x, optional b -> y. */
+    nvk_cudnn_tensor_view x;
+    nvk_cudnn_tensor_view b;
+    nvk_cudnn_tensor_view w;
+    nvk_cudnn_tensor_view y;
+    nvk_cudnn_tensor_view dx;
+    nvk_cudnn_tensor_view dw;
+
+    nvk_cudnn_convolution_view convolution;
+    float alpha;
+    float beta;
+    int32_t forward_algorithm;
+    int32_t backward_data_algorithm;
+    int32_t backward_filter_algorithm;
+
+    int32_t pointwise_mode;
+    int32_t nan_propagation;
+    float alpha1;
+    float alpha2;
+    float relu_lower;
+    float relu_upper;
+    float relu_lower_slope;
+    size_t workspace_size;
+} nvk_cudnn_graph_node_view;
+
+typedef struct nvk_cudnn_graph_plan_view {
+    cudnnHandle_t handle;
+    CUcontext context;
+    size_t node_count;
+    size_t workspace_size;
+    size_t computed_intermediate_count;
+    const int64_t *computed_intermediate_uids;
+    size_t run_only_intermediate_count;
+    const int64_t *run_only_intermediate_uids;
+} nvk_cudnn_graph_plan_view;
+
+cudnnStatus_t nvk_cudnn_plan_get_view(cudnnBackendDescriptor_t plan,
+                                      nvk_cudnn_graph_plan_view *view);
+cudnnStatus_t nvk_cudnn_plan_validate_handle(cudnnBackendDescriptor_t plan,
+                                             cudnnHandle_t handle);
+cudnnStatus_t nvk_cudnn_plan_get_node(cudnnBackendDescriptor_t plan,
+                                      size_t index,
+                                      nvk_cudnn_graph_node_view *view);
+
+#endif

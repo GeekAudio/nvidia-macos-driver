@@ -119,6 +119,7 @@ required_build_files=(
     runtime_vector_add
     cudnn_forward
     cudnn_backward
+    cudnn_graph
     clang_host_vector_add
     stream_events
     library_streams
@@ -186,6 +187,8 @@ copy_source cuda/include/cuda_runtime.h include/cuda_runtime.h
 copy_source cuda/include/cuda_runtime_api.h include/cuda_runtime_api.h
 copy_source cuda/include/cublas_v2.h include/cublas_v2.h
 copy_source cuda/include/cudnn.h include/cudnn.h
+copy_source cuda/include/cudnn_graph.h include/cudnn_graph.h
+copy_source cuda/include/cudnn_backend.h include/cudnn_backend.h
 copy_source cuda/include/cufft.h include/cufft.h
 
 copy_source cuda/vector_add.c examples/vector_add.c
@@ -195,6 +198,8 @@ copy_source cuda/tests/runtime_matmul.c tests/runtime_matmul.c
 copy_source cuda/tests/gemm_ex.c tests/gemm_ex.c
 copy_source cuda/tests/cudnn_forward.c tests/cudnn_forward.c
 copy_source cuda/tests/cudnn_backward.c tests/cudnn_backward.c
+copy_source cuda/tests/cudnn_graph.c tests/cudnn_graph.c
+copy_source cuda/tests/cudnn_frontend.cpp tests/cudnn_frontend.cpp
 copy_source cuda/tests/clang_host_stub.cu tests/clang_host_stub.cu
 copy_source cuda/tests/stream_events.cu tests/stream_events.cu
 copy_source cuda/tests/library_streams.c tests/library_streams.c
@@ -227,6 +232,12 @@ copy_source cuda/kernels/cudnn/conv2d_f32_abi.h cuda/kernels/cudnn/conv2d_f32_ab
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.cu cuda/kernels/cudnn/conv2d_backward_f32.cu
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.ptx cuda/kernels/cudnn/conv2d_backward_f32.ptx
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin
+for pointwise_file in pointwise_f32.cu pointwise_f32.ptx pointwise_f32.sm_86.cubin; do
+    copy_source "cuda/kernels/cudnn/$pointwise_file" "cuda/kernels/cudnn/$pointwise_file"
+done
+for pointwise_script in build_pointwise_ptx.sh build_pointwise_cubin.sh; do
+    copy_source "cuda/kernels/cudnn/$pointwise_script" "cuda/kernels/cudnn/$pointwise_script" 755
+done
 for fft_file in fft32_abi.h fft_kernels.cu fft_kernels.ptx fft_kernels.sm_86.cubin README.md; do
     copy_source "cuda/kernels/cufft/$fft_file" "cuda/kernels/cufft/$fft_file"
 done
@@ -264,6 +275,9 @@ verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/vector_add.clang.ptx" vector_add
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/conv2d_f32.ptx" nvk_cudnn_conv2d_f32
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/conv2d_backward_f32.ptx" nvk_cudnn_conv2d_backward_f32
 
+verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32.ptx" nvk_cudnn_pointwise_f32
+verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32.sm_86.cubin" \
+    4773b3579c13348ff10f35015cdd70b22ad06a890408459d362f91641933b542
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cufft/fft_kernels.ptx" nvk_cufft_radix2_stage
 verify_sha256 "$REPO_ROOT/cuda/kernels/cufft/fft_kernels.sm_86.cubin" \
     35542b0494b8a64eb71912d033ddd3ea67e3b04ef95d179b7a744246d6b6bc4b
@@ -281,7 +295,7 @@ NVK CUDA Compatibility SDK for Intel macOS
 
 This experimental SDK provides a limited CUDA Driver API, CUDA Runtime API,
 cuBLAS matrix multiplication, cuFFT single-precision 1D transforms, and
-cuDNN-compatible FP32 2D forward and backward convolution calls. It is for native
+cuDNN-compatible FP32 convolution and operation graphs. It is for native
 x86_64 macOS host programs that load compatible NVIDIA sm_86 cubins. Its GPU
 backend is the NVIDIA NVK Vulkan ICD supplied by the installed GeekAudio /
 HighDelay driver. It is not an NVIDIA CUDA Toolkit and does not include NVCC,
@@ -307,6 +321,7 @@ From this extracted directory, run:
   NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin \
     NVK_CUDNN_BACKWARD_CUBIN=./cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin \
     ./bin/cudnn_backward
+  ./bin/cudnn_graph
   ./bin/clang_host_vector_add
   ./bin/stream_events
   ./bin/library_streams
@@ -369,7 +384,21 @@ batched, contiguous FP32 1D transforms on the GPU, including in-place real
 transforms with cuFFT padding. The cuBLAS subset provides FP32, FP16, and
 BF16 GEMM. The cuDNN subset
 provides FP32 NCHW/OIHW forward convolution and backward-data / backward-filter
-operations using ALGO_1. The headers describe supported entry points.
+operations using ALGO_1. The Backend API can execute supported FP32 convolution
+and pointwise operation graphs. See tests/cudnn_graph.c for a native example.
+The optional C++ example uses NVIDIA cuDNN Frontend v1.33.0 headers with
+cuDNN 9.28.1 and CUDA 12.9 headers, including CRT, CCCL and NVRTC headers.
+From the extracted SDK, set FRONTEND_INCLUDE, CUDNN_INCLUDE and CUDA_INCLUDE
+to those official include directories. Add -isystem for any separate CUDA
+component include directories, then build and run:
+
+  clang++ -std=c++17 -O2 tests/cudnn_frontend.cpp \
+    -isystem "$FRONTEND_INCLUDE" -isystem "$CUDNN_INCLUDE" -isystem "$CUDA_INCLUDE" \
+    -L"$PWD/bin" -lcudnn -lcudart -Wl,-rpath,@executable_path/bin -o frontend-example
+  ./frontend-example
+
+The version queries identify this SDK's reference ABIs. The bundled headers
+declare its supported entry points.
 Unsupported options return an error. Kernel inputs can be prebuilt sm_86 cubins. The included PTX
 fixture can be compiled at module load if a compatible NVIDIA Linux x86_64
 nvJitLink 12.9 library is supplied separately through NVK_CUDA_NVJITLINK.
@@ -461,6 +490,12 @@ if ! grep -q "^$package_name/SHA256SUMS$" "$stage/archive-files.txt"; then
 fi
 for relative_file in \
     bin/cudnn_backward \
+    bin/cudnn_graph \
+    include/cudnn_graph.h \
+    include/cudnn_backend.h \
+    tests/cudnn_graph.c \
+    tests/cudnn_frontend.cpp \
+    cuda/kernels/cudnn/pointwise_f32.sm_86.cubin \
     bin/clang_host_vector_add \
     bin/make_nvfatbin \
     tests/clang_host_stub.cu \

@@ -17,6 +17,43 @@ These files provide narrow cuDNN-compatible FP32 forward and gradient kernels. T
 
 The host must bound each tensor and the selected gradient destination to fewer than 2^32 elements. Flat indices and divisions are 32-bit; tensor address offsets use 64-bit arithmetic. The dX inverse-stride coordinates use unsigned 32-bit arithmetic with underflow and divisibility checks. Coordinate spans must fit the host's validated signed 32-bit bounds.
 
+## Pointwise forward
+
+`pointwise_f32.cu` provides `nvk_cudnn_pointwise_f32` for contiguous four-
+dimensional NCHW FP32 output. It supports the backend ADD, MUL, and RELU_FWD
+modes. ADD computes `alpha1 * X + alpha2 * B`; MUL computes
+`(alpha1 * X) * (alpha2 * B)`. ReLU applies `alpha1` before lower and upper
+clipping, using the configured lower clip slope and NaN propagation mode. A
+zero lower slope directly returns the lower clip for values below that bound,
+including negative infinity. Input element strides encode dimensions broadcast from size one. The wrapper
+submits the kernel to the requested stream and retains its module per CUDA
+context. These three pointwise operations are the current implementation; the
+kernel does not cover other cuDNN pointwise modes.
+
+Rebuild the checked-in `sm_86` image with Clang/LLVM's NVPTX backend and NVIDIA
+nvJitLink 12.9.86:
+
+```sh
+CLANG=/path/to/llvm/bin/clang LLC=/path/to/llvm/bin/llc \
+  ./cuda/kernels/cudnn/build_pointwise_ptx.sh
+./cuda/kernels/cudnn/build_pointwise_cubin.sh \
+  ./cuda/build/ptxjit /path/to/libnvJitLink.so.12
+```
+
+The cubin has one visible global kernel entry and 23 scalar ABI parameters. Its
+PTX and cubin rebuild byte-for-byte with the recorded toolchain. An RTX 3080
+`sm_86` probe passed broadcast ADD/MUL with non-unit alpha values, explicit
+stream ordering, and output guards. Standard ReLU and nonzero clip/slope ReLU
+passed NaN and infinity checks. The zero-slope branch returns the clip for
+negative infinity. The standalone wrapper probe does not replace validation of
+full operation graphs.
+
+SHA-256:
+
+- Pointwise CUDA source: `309fc4bc184bc16a44b4924398aa354119958418094fcdbe261fbc8f75bada54`
+- Pointwise PTX: `7d3c4819aa60038ecfaab2103352a15da2525f86146dd1bbd9ba2d0aa63b367e`
+- Pointwise sm_86 cubin: `4773b3579c13348ff10f35015cdd70b22ad06a890408459d362f91641933b542`
+
 ## Rebuild
 
 The PTX is generated from CUDA C with Clang/LLVM 21.1.8's NVPTX backend. nvJitLink 12.9.86 links each PTX input into a compact sm_86 cubin. The runtime imports the prebuilt cubin through `VK_NVX_binary_import`; it does not require a CUDA compiler or JIT linker.

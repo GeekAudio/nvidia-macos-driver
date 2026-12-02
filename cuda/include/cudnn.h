@@ -158,6 +158,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetStream(cudnnHandle_t handle,
                                                  cudaStream_t stream_id);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetStream(cudnnHandle_t handle,
                                                  cudaStream_t *stream_id);
+/* Version of the public cuDNN ABI targeted by this compatibility subset. */
+CUDNNAPI size_t CUDNNWINAPI cudnnGetVersion(void);
 CUDNNAPI const char *CUDNNWINAPI cudnnGetErrorString(cudnnStatus_t status);
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
@@ -275,6 +277,10 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardFilter(
     cudnnConvolutionBwdFilterAlgo_t algo, void *workspace,
     size_t workspace_size_in_bytes, const void *beta,
     const cudnnFilterDescriptor_t dw_desc, void *dw);
+
+/* cuDNN 9 exposes the graph API from the master header. Keep the same direct
+ * include behavior while retaining cudnn_graph.h as an independent entrypoint. */
+#include "cudnn_graph.h"
 
 #ifdef __cplusplus
 }

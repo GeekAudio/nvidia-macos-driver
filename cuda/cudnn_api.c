@@ -1,6 +1,7 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
 #include "include/cudnn.h"
+#include "cudnn_error_internal.h"
 #include "kernels/cudnn/conv2d_f32_abi.h"
 
 #include <dlfcn.h>
@@ -881,7 +882,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardWorkspaceSize(
   return CUDNN_STATUS_SUCCESS;
 }
 
-CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionForward(
+static cudnnStatus_t nvk_cudnn_convolution_forward_impl(
     cudnnHandle_t candidate, const void *alpha,
     const cudnnTensorDescriptor_t x_desc, const void *x,
     const cudnnFilterDescriptor_t w_desc, const void *w,
@@ -941,7 +942,9 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionForward(
       find_convolution((cudnnConvolutionDescriptor_t)conv_desc);
   nvk_cudnn_conv2d_params params;
   fill_conv_params(&params, x, w, y, xd, wd, conv, oh, ow, alpha, beta, 0);
-  CUresult result = cuMemcpyHtoD_v2(handle->params, &params, sizeof(params));
+  CUresult result = cuMemcpyHtoDAsync_v2(handle->params, &params,
+                                         sizeof(params),
+                                         (CUstream)handle->stream);
   if (result != CUDA_SUCCESS)
     return map_driver_error(result);
   CUdeviceptr params_device = handle->params;
@@ -950,6 +953,25 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionForward(
   result = cuLaunchKernel(handle->function, grid, 1, 1, 128, 1, 1, 0,
                           (CUstream)handle->stream, kernel_params, NULL);
   return map_driver_error(result);
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionForward(
+    cudnnHandle_t candidate, const void *alpha,
+    const cudnnTensorDescriptor_t x_desc, const void *x,
+    const cudnnFilterDescriptor_t w_desc, const void *w,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    cudnnConvolutionFwdAlgo_t algo, void *workspace, size_t workspace_size,
+    const void *beta, const cudnnTensorDescriptor_t y_desc, void *y)
+{
+  cudnnStatus_t status = nvk_cudnn_convolution_forward_impl(
+      candidate, alpha, x_desc, x, w_desc, w, conv_desc, algo, workspace,
+      workspace_size, beta, y_desc, y);
+  nvk_cudnn_error_record(status, "cudnnConvolutionForward", NULL);
+  return status;
+}
+
+CUDNNAPI size_t CUDNNWINAPI cudnnGetVersion(void) {
+  return 92801; /* cuDNN 9.28.1 public ABI */
 }
 
 CUDNNAPI const char *CUDNNWINAPI cudnnGetErrorString(cudnnStatus_t status) {
@@ -1036,6 +1058,13 @@ static cudnnStatus_t ensure_backward_state(cudnnHandle_t handle) {
   return CUDNN_STATUS_SUCCESS;
 }
 
+cudnnStatus_t nvk_cudnn_prepare_backward(cudnnHandle_t candidate) {
+  cudnnHandle_t handle = NULL;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  return status == CUDNN_STATUS_SUCCESS ? ensure_backward_state(handle)
+                                        : status;
+}
+
 static cudnnStatus_t unload_backward_state(cudnnHandle_t handle) {
   if (!handle->backward_module) {
     handle->backward_function = NULL;
@@ -1092,7 +1121,9 @@ static cudnnStatus_t launch_backward(cudnnHandle_t handle,
   cudnnStatus_t status = ensure_backward_state(handle);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  CUresult result = cuMemcpyHtoD_v2(handle->params, params, sizeof(*params));
+  CUresult result = cuMemcpyHtoDAsync_v2(handle->params, params,
+                                         sizeof(*params),
+                                         (CUstream)handle->stream);
   if (result != CUDA_SUCCESS)
     return map_driver_error(result);
   CUdeviceptr params_device = handle->params;
@@ -1140,7 +1171,7 @@ cudnnGetConvolutionBackwardDataWorkspaceSize(
   return CUDNN_STATUS_SUCCESS;
 }
 
-CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardData(
+static cudnnStatus_t nvk_cudnn_convolution_backward_data_impl(
     cudnnHandle_t candidate, const void *alpha,
     const cudnnFilterDescriptor_t w_desc, const void *w,
     const cudnnTensorDescriptor_t dy_desc, const void *dy,
@@ -1195,6 +1226,22 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardData(
   return launch_backward(handle, &params, outputs);
 }
 
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardData(
+    cudnnHandle_t candidate, const void *alpha,
+    const cudnnFilterDescriptor_t w_desc, const void *w,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    cudnnConvolutionBwdDataAlgo_t algo, void *workspace,
+    size_t workspace_size, const void *beta,
+    const cudnnTensorDescriptor_t dx_desc, void *dx)
+{
+  cudnnStatus_t status = nvk_cudnn_convolution_backward_data_impl(
+      candidate, alpha, w_desc, w, dy_desc, dy, conv_desc, algo, workspace,
+      workspace_size, beta, dx_desc, dx);
+  nvk_cudnn_error_record(status, "cudnnConvolutionBackwardData", NULL);
+  return status;
+}
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnGetConvolutionBackwardFilterWorkspaceSize(
     cudnnHandle_t candidate, const cudnnTensorDescriptor_t x_desc,
@@ -1232,7 +1279,7 @@ cudnnGetConvolutionBackwardFilterWorkspaceSize(
   return CUDNN_STATUS_SUCCESS;
 }
 
-CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardFilter(
+static cudnnStatus_t nvk_cudnn_convolution_backward_filter_impl(
     cudnnHandle_t candidate, const void *alpha,
     const cudnnTensorDescriptor_t x_desc, const void *x,
     const cudnnTensorDescriptor_t dy_desc, const void *dy,
@@ -1287,4 +1334,20 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardFilter(
   fill_conv_params(&params, x, dw, dy, xd, dwd, conv, out_h, out_w, alpha, beta,
                    2);
   return launch_backward(handle, &params, outputs);
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardFilter(
+    cudnnHandle_t candidate, const void *alpha,
+    const cudnnTensorDescriptor_t x_desc, const void *x,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    cudnnConvolutionBwdFilterAlgo_t algo, void *workspace,
+    size_t workspace_size, const void *beta,
+    const cudnnFilterDescriptor_t dw_desc, void *dw)
+{
+  cudnnStatus_t status = nvk_cudnn_convolution_backward_filter_impl(
+      candidate, alpha, x_desc, x, dy_desc, dy, conv_desc, algo, workspace,
+      workspace_size, beta, dw_desc, dw);
+  nvk_cudnn_error_record(status, "cudnnConvolutionBackwardFilter", NULL);
+  return status;
 }

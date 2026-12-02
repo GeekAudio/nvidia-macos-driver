@@ -1,0 +1,2006 @@
+#include "cudnn_backend_internal.h"
+#include "cudnn_graph_plan.h"
+
+#include <float.h>
+#include <limits.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define NVK_GRAPH_MAX_OPS 256u
+#define NVK_GRAPH_MAX_TENSORS (NVK_GRAPH_MAX_OPS * 6u)
+#define NVK_GRAPH_WORKSPACE_ALIGNMENT 256u
+
+typedef struct nvk_graph_tensor {
+    nvk_cudnn_tensor_view view;
+    int producer;
+    size_t consumer_count;
+} nvk_graph_tensor;
+
+typedef struct nvk_graph_node {
+    nvk_cudnn_graph_node_view view;
+    int tensor_indices[6];
+} nvk_graph_node;
+
+typedef struct nvk_compiled_graph {
+    cudnnHandle_t handle;
+    CUcontext context;
+    size_t node_count;
+    nvk_cudnn_graph_node_view *nodes;
+    size_t workspace_size;
+    size_t virtual_count;
+    int64_t *virtual_uids;
+} nvk_compiled_graph;
+
+typedef struct nvk_compiled_plan {
+    nvk_compiled_graph *graph;
+    cudnnHandle_t handle;
+    CUcontext context;
+    cudnnBackendDescriptor_t kernel_cache_descriptor;
+    size_t workspace_size;
+    size_t computed_count;
+    int64_t *computed_uids;
+    size_t run_only_count;
+    int64_t *run_only_uids;
+} nvk_compiled_plan;
+
+typedef struct nvk_compiled_kernel_cache {
+    cudnnBackendDescriptor_t graph_descriptor;
+    nvk_compiled_graph *graph;
+    CUcontext context;
+} nvk_compiled_kernel_cache;
+
+typedef struct nvk_heuristics_state {
+    cudnnBackendDescriptor_t graph_descriptor;
+    cudnnBackendHeurMode_t mode;
+    CUcontext context;
+} nvk_heuristics_state;
+
+typedef struct nvk_execution_candidate {
+    nvk_graph_node *nodes;
+    size_t node_count;
+    nvk_graph_tensor *tensors;
+    size_t tensor_count;
+    cudnnHandle_t handle;
+    CUcontext context;
+} nvk_execution_candidate;
+
+static cudnnStatus_t set_read_only(cudnnBackendDescriptor_t descriptor,
+                                   cudnnBackendAttributeName_t name,
+                                   cudnnBackendAttributeType_t type,
+                                   int64_t count,
+                                   const void *value)
+{
+    return nvk_cudnn_backend_set_internal(descriptor, name, type, count,
+                                          value);
+}
+
+static cudnnStatus_t get_required_attribute(
+    cudnnBackendDescriptor_t descriptor,
+    cudnnBackendAttributeName_t name,
+    cudnnBackendAttributeType_t type,
+    const void **values,
+    int64_t *count)
+{
+    cudnnStatus_t status = nvk_cudnn_backend_get_attribute_data(
+        descriptor, name, type, values, count);
+    if (status != CUDNN_STATUS_SUCCESS) {
+        if (status == CUDNN_STATUS_BAD_PARAM ||
+            status == CUDNN_STATUS_NOT_SUPPORTED)
+            return CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED;
+        return status;
+    }
+    if (!*values || *count <= 0)
+        return CUDNN_STATUS_BAD_PARAM;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t get_one_descriptor(
+    cudnnBackendDescriptor_t owner,
+    cudnnBackendAttributeName_t name,
+    cudnnBackendDescriptor_t *descriptor_out)
+{
+    const void *values = NULL;
+    int64_t count = 0;
+    cudnnStatus_t status = get_required_attribute(
+        owner, name, CUDNN_TYPE_BACKEND_DESCRIPTOR, &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+    *descriptor_out = *(cudnnBackendDescriptor_t const *)values;
+    return *descriptor_out ? CUDNN_STATUS_SUCCESS : CUDNN_STATUS_BAD_PARAM;
+}
+
+static cudnnStatus_t get_scalar_float(cudnnBackendDescriptor_t owner,
+                                      cudnnBackendAttributeName_t name,
+                                      float *value_out)
+{
+    const void *values = NULL;
+    int64_t count = 0;
+    cudnnStatus_t status = nvk_cudnn_backend_get_attribute_data(
+        owner, name, CUDNN_TYPE_FLOAT, &values, &count);
+    if (status == CUDNN_STATUS_SUCCESS) {
+        if (!values || count != 1)
+            return CUDNN_STATUS_BAD_PARAM;
+        *value_out = *(const float *)values;
+        return isfinite(*value_out) ? CUDNN_STATUS_SUCCESS
+                                    : CUDNN_STATUS_BAD_PARAM;
+    }
+    status = nvk_cudnn_backend_get_attribute_data(
+        owner, name, CUDNN_TYPE_DOUBLE, &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS) {
+        if (status == CUDNN_STATUS_BAD_PARAM ||
+            status == CUDNN_STATUS_NOT_SUPPORTED)
+            return CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED;
+        return status;
+    }
+    if (!values || count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+    double value = *(const double *)values;
+    if (!isfinite(value) || value < -FLT_MAX || value > FLT_MAX)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    *value_out = (float)value;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t get_optional_float(cudnnBackendDescriptor_t owner,
+                                        cudnnBackendAttributeName_t name,
+                                        float default_value,
+                                        float *value_out)
+{
+    cudnnStatus_t status = get_scalar_float(owner, name, value_out);
+    if (status == CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED) {
+        *value_out = default_value;
+        return CUDNN_STATUS_SUCCESS;
+    }
+    return status;
+}
+
+static cudnnStatus_t get_scalar_clip(cudnnBackendDescriptor_t owner,
+                                     cudnnBackendAttributeName_t name,
+                                     float *value_out)
+{
+    const void *values = NULL;
+    int64_t count = 0;
+    cudnnStatus_t status = nvk_cudnn_backend_get_attribute_data(
+        owner, name, CUDNN_TYPE_FLOAT, &values, &count);
+    if (status == CUDNN_STATUS_SUCCESS) {
+        if (!values || count != 1)
+            return CUDNN_STATUS_BAD_PARAM;
+        float value = *(const float *)values;
+        if (isnan(value))
+            return CUDNN_STATUS_BAD_PARAM;
+        *value_out = value;
+        return CUDNN_STATUS_SUCCESS;
+    }
+
+    status = nvk_cudnn_backend_get_attribute_data(
+        owner, name, CUDNN_TYPE_DOUBLE, &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS) {
+        if (status == CUDNN_STATUS_BAD_PARAM ||
+            status == CUDNN_STATUS_NOT_SUPPORTED)
+            return CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED;
+        return status;
+    }
+    if (!values || count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+    double value = *(const double *)values;
+    if (isnan(value))
+        return CUDNN_STATUS_BAD_PARAM;
+    if (isfinite(value) && value > FLT_MAX)
+        value = FLT_MAX;
+    else if (isfinite(value) && value < -FLT_MAX)
+        value = -FLT_MAX;
+    *value_out = (float)value;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t get_optional_clip(cudnnBackendDescriptor_t owner,
+                                       cudnnBackendAttributeName_t name,
+                                       float default_value,
+                                       float *value_out)
+{
+    cudnnStatus_t status = get_scalar_clip(owner, name, value_out);
+    if (status == CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED) {
+        *value_out = default_value;
+        return CUDNN_STATUS_SUCCESS;
+    }
+    return status;
+}
+
+static cudnnStatus_t get_optional_int64(cudnnBackendDescriptor_t owner,
+                                        cudnnBackendAttributeName_t name,
+                                        int64_t default_value,
+                                        int64_t *value_out)
+{
+    const void *values = NULL;
+    int64_t count = 0;
+    cudnnStatus_t status = nvk_cudnn_backend_get_attribute_data(
+        owner, name, CUDNN_TYPE_INT64, &values, &count);
+    if (status == CUDNN_STATUS_BAD_PARAM ||
+        status == CUDNN_STATUS_NOT_SUPPORTED) {
+        *value_out = default_value;
+        return CUDNN_STATUS_SUCCESS;
+    }
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (!values || count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+    *value_out = *(const int64_t *)values;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t get_optional_boolean(cudnnBackendDescriptor_t owner,
+                                          cudnnBackendAttributeName_t name,
+                                          bool default_value,
+                                          bool *value_out)
+{
+    const void *values = NULL;
+    int64_t count = 0;
+    cudnnStatus_t status = nvk_cudnn_backend_get_attribute_data(
+        owner, name, CUDNN_TYPE_BOOLEAN, &values, &count);
+    if (status == CUDNN_STATUS_BAD_PARAM ||
+        status == CUDNN_STATUS_NOT_SUPPORTED) {
+        *value_out = default_value;
+        return CUDNN_STATUS_SUCCESS;
+    }
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (!values || count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+    *value_out = *(const bool *)values;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static bool checked_tensor_bytes(nvk_cudnn_tensor_view *tensor)
+{
+    uint64_t last_element = 0;
+    if (!tensor || tensor->rank <= 0 || tensor->rank > 8)
+        return false;
+    for (int axis = 0; axis < tensor->rank; ++axis) {
+        if (tensor->dimensions[axis] <= 0 || tensor->strides[axis] < 0)
+            return false;
+        uint64_t extent = (uint64_t)(tensor->dimensions[axis] - 1);
+        uint64_t stride = (uint64_t)tensor->strides[axis];
+        if (extent && stride > (UINT64_MAX - last_element) / extent)
+            return false;
+        last_element += extent * stride;
+    }
+    if (last_element == UINT64_MAX ||
+        last_element + 1u > SIZE_MAX / sizeof(float))
+        return false;
+    tensor->storage_bytes = (size_t)(last_element + 1u) * sizeof(float);
+    return true;
+}
+
+static cudnnStatus_t read_tensor(cudnnBackendDescriptor_t descriptor,
+                                 nvk_cudnn_tensor_view *tensor)
+{
+    struct cudnnBackendDescriptorStruct *entry = NULL;
+    cudnnStatus_t status = nvk_cudnn_backend_lookup(
+        descriptor, CUDNN_BACKEND_TENSOR_DESCRIPTOR, true, &entry);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return CUDNN_STATUS_BAD_PARAM;
+
+    const void *values = NULL;
+    int64_t count = 0;
+    status = get_required_attribute(descriptor, CUDNN_ATTR_TENSOR_UNIQUE_ID,
+                                    CUDNN_TYPE_INT64, &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS || count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+    tensor->uid = *(const int64_t *)values;
+
+    status = get_required_attribute(descriptor, CUDNN_ATTR_TENSOR_DATA_TYPE,
+                                    CUDNN_TYPE_DATA_TYPE, &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS || count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+    tensor->data_type = *(const cudnnDataType_t *)values;
+    if (tensor->data_type != CUDNN_DATA_FLOAT)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+
+    status = get_required_attribute(descriptor, CUDNN_ATTR_TENSOR_DIMENSIONS,
+                                    CUDNN_TYPE_INT64, &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS || count != 4 || count > 8)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    tensor->rank = (int)count;
+    memcpy(tensor->dimensions, values, (size_t)count * sizeof(int64_t));
+
+    status = get_required_attribute(descriptor, CUDNN_ATTR_TENSOR_STRIDES,
+                                    CUDNN_TYPE_INT64, &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS || count != tensor->rank)
+        return CUDNN_STATUS_BAD_PARAM;
+    memcpy(tensor->strides, values, (size_t)count * sizeof(int64_t));
+
+    int64_t byte_alignment = 1;
+    status = get_optional_int64(descriptor, CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT,
+                                1, &byte_alignment);
+    if (status != CUDNN_STATUS_SUCCESS || byte_alignment <= 0 ||
+        (uint64_t)byte_alignment > SIZE_MAX ||
+        ((uint64_t)byte_alignment & ((uint64_t)byte_alignment - 1u)) != 0)
+        return CUDNN_STATUS_BAD_PARAM;
+    tensor->byte_alignment = (size_t)byte_alignment;
+
+    int64_t vector_count = 1;
+    status = get_optional_int64(descriptor, CUDNN_ATTR_TENSOR_VECTOR_COUNT,
+                                1, &vector_count);
+    if (status != CUDNN_STATUS_SUCCESS || vector_count != 1)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+
+    status = get_optional_boolean(descriptor, CUDNN_ATTR_TENSOR_IS_VIRTUAL,
+                                  false, &tensor->is_virtual);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    tensor->present = true;
+    return checked_tensor_bytes(tensor) ? CUDNN_STATUS_SUCCESS
+                                        : CUDNN_STATUS_BAD_PARAM;
+}
+
+static bool tensor_metadata_equal(const nvk_cudnn_tensor_view *left,
+                                  const nvk_cudnn_tensor_view *right)
+{
+    return left->uid == right->uid && left->rank == right->rank &&
+           left->data_type == right->data_type &&
+           left->byte_alignment == right->byte_alignment &&
+           left->is_virtual == right->is_virtual &&
+           memcmp(left->dimensions, right->dimensions,
+                  (size_t)left->rank * sizeof(int64_t)) == 0 &&
+           memcmp(left->strides, right->strides,
+                  (size_t)left->rank * sizeof(int64_t)) == 0;
+}
+
+static cudnnStatus_t intern_tensor(nvk_graph_tensor *tensors,
+                                   size_t *tensor_count,
+                                   const nvk_cudnn_tensor_view *candidate,
+                                   int *index_out)
+{
+    for (size_t index = 0; index < *tensor_count; ++index) {
+        if (tensors[index].view.uid != candidate->uid)
+            continue;
+        if (!tensor_metadata_equal(&tensors[index].view, candidate))
+            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+        *index_out = (int)index;
+        return CUDNN_STATUS_SUCCESS;
+    }
+    if (*tensor_count >= NVK_GRAPH_MAX_TENSORS)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    size_t index = (*tensor_count)++;
+    tensors[index].view = *candidate;
+    tensors[index].producer = -1;
+    tensors[index].consumer_count = 0;
+    *index_out = (int)index;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static bool is_contiguous_nchw(const nvk_cudnn_tensor_view *tensor)
+{
+    if (!tensor || tensor->rank != 4)
+        return false;
+    int64_t expected = 1;
+    for (int axis = 3; axis >= 0; --axis) {
+        if (tensor->strides[axis] != expected ||
+            tensor->dimensions[axis] > INT64_MAX / expected)
+            return false;
+        expected *= tensor->dimensions[axis];
+    }
+    return true;
+}
+
+static cudnnStatus_t read_convolution(cudnnBackendDescriptor_t descriptor,
+                                      nvk_cudnn_convolution_view *convolution)
+{
+    struct cudnnBackendDescriptorStruct *entry = NULL;
+    cudnnStatus_t status = nvk_cudnn_backend_lookup(
+        descriptor, CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR, true, &entry);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return CUDNN_STATUS_BAD_PARAM;
+
+    const void *values = NULL;
+    int64_t count = 0;
+    status = get_required_attribute(
+        descriptor, CUDNN_ATTR_CONVOLUTION_COMP_TYPE,
+        CUDNN_TYPE_DATA_TYPE, &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS || count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+    convolution->compute_type = *(const cudnnDataType_t *)values;
+    if (convolution->compute_type != CUDNN_DATA_FLOAT)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+
+    status = get_required_attribute(
+        descriptor, CUDNN_ATTR_CONVOLUTION_CONV_MODE,
+        CUDNN_TYPE_CONVOLUTION_MODE, &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS || count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+    convolution->mode = *(const cudnnConvolutionMode_t *)values;
+    if (convolution->mode != CUDNN_CONVOLUTION &&
+        convolution->mode != CUDNN_CROSS_CORRELATION)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+
+    status = get_required_attribute(
+        descriptor, CUDNN_ATTR_CONVOLUTION_SPATIAL_DIMS,
+        CUDNN_TYPE_INT64, &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS || count != 1 ||
+        *(const int64_t *)values != 2)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    convolution->spatial_dimensions = 2;
+    convolution->group_count = 1;
+
+    const cudnnBackendAttributeName_t array_names[] = {
+        CUDNN_ATTR_CONVOLUTION_PRE_PADDINGS,
+        CUDNN_ATTR_CONVOLUTION_POST_PADDINGS,
+        CUDNN_ATTR_CONVOLUTION_FILTER_STRIDES,
+        CUDNN_ATTR_CONVOLUTION_DILATIONS,
+    };
+    int64_t *array_destinations[] = {
+        convolution->pre_padding,
+        convolution->post_padding,
+        convolution->stride,
+        convolution->dilation,
+    };
+    for (size_t index = 0; index < 4; ++index) {
+        status = get_required_attribute(descriptor, array_names[index],
+                                        CUDNN_TYPE_INT64, &values, &count);
+        if (status != CUDNN_STATUS_SUCCESS || count != 2)
+            return CUDNN_STATUS_BAD_PARAM;
+        memcpy(array_destinations[index], values, 2u * sizeof(int64_t));
+    }
+    for (size_t axis = 0; axis < 2; ++axis) {
+        if (convolution->pre_padding[axis] < 0 ||
+            convolution->post_padding[axis] < 0 ||
+            convolution->stride[axis] <= 0 ||
+            convolution->dilation[axis] <= 0)
+            return CUDNN_STATUS_BAD_PARAM;
+        if (convolution->pre_padding[axis] !=
+            convolution->post_padding[axis])
+            return CUDNN_STATUS_NOT_SUPPORTED;
+    }
+    (void)entry;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t read_operation_alpha_beta(
+    cudnnBackendDescriptor_t descriptor,
+    cudnnBackendAttributeName_t alpha_name,
+    cudnnBackendAttributeName_t beta_name,
+    nvk_cudnn_graph_node_view *node)
+{
+    cudnnStatus_t status = get_scalar_float(descriptor, alpha_name,
+                                            &node->alpha);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    return get_scalar_float(descriptor, beta_name, &node->beta);
+}
+
+static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
+                                    cudnnBackendDescriptorType_t type,
+                                    nvk_graph_node *node,
+                                    nvk_graph_tensor *tensors,
+                                    size_t *tensor_count,
+                                    CUcontext graph_context)
+{
+    struct cudnnBackendDescriptorStruct *entry = NULL;
+    cudnnStatus_t status = nvk_cudnn_backend_lookup(descriptor, type, true,
+                                                     &entry);
+    if (status != CUDNN_STATUS_SUCCESS || entry->context != graph_context)
+        return CUDNN_STATUS_BAD_PARAM;
+
+    cudnnBackendDescriptor_t tensor_descriptors[6] = {0};
+    cudnnBackendDescriptor_t convolution_descriptor = NULL;
+    cudnnBackendDescriptor_t pointwise_descriptor = NULL;
+    cudnnBackendAttributeName_t alpha_name = CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_ALPHA;
+    cudnnBackendAttributeName_t beta_name = CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_BETA;
+
+    switch (type) {
+    case CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR:
+        node->view.op_kind = NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD;
+        status = read_operation_alpha_beta(
+            descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_ALPHA,
+            CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_BETA, &node->view);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        if ((status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_CONV_DESC,
+                 &convolution_descriptor)) != CUDNN_STATUS_SUCCESS ||
+            (status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_X,
+                 &tensor_descriptors[0])) != CUDNN_STATUS_SUCCESS ||
+            (status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_W,
+                 &tensor_descriptors[2])) != CUDNN_STATUS_SUCCESS ||
+            (status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_Y,
+                 &tensor_descriptors[3])) != CUDNN_STATUS_SUCCESS)
+            return status;
+        node->view.forward_algorithm =
+            CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM;
+        break;
+    case CUDNN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_DATA_DESCRIPTOR:
+        node->view.op_kind = NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA;
+        alpha_name = CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_ALPHA;
+        beta_name = CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_BETA;
+        status = read_operation_alpha_beta(descriptor, alpha_name, beta_name,
+                                           &node->view);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        if ((status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_CONV_DESC,
+                 &convolution_descriptor)) != CUDNN_STATUS_SUCCESS ||
+            (status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_W,
+                 &tensor_descriptors[2])) != CUDNN_STATUS_SUCCESS ||
+            (status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DX,
+                 &tensor_descriptors[4])) != CUDNN_STATUS_SUCCESS ||
+            (status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DY,
+                 &tensor_descriptors[1])) != CUDNN_STATUS_SUCCESS)
+            return status;
+        node->view.backward_data_algorithm =
+            CUDNN_CONVOLUTION_BWD_DATA_ALGO_1;
+        break;
+    case CUDNN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_FILTER_DESCRIPTOR:
+        node->view.op_kind = NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER;
+        alpha_name = CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_ALPHA;
+        beta_name = CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_BETA;
+        status = read_operation_alpha_beta(descriptor, alpha_name, beta_name,
+                                           &node->view);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        if ((status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_CONV_DESC,
+                 &convolution_descriptor)) != CUDNN_STATUS_SUCCESS ||
+            (status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_X,
+                 &tensor_descriptors[0])) != CUDNN_STATUS_SUCCESS ||
+            (status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DY,
+                 &tensor_descriptors[1])) != CUDNN_STATUS_SUCCESS ||
+            (status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DW,
+                 &tensor_descriptors[5])) != CUDNN_STATUS_SUCCESS)
+            return status;
+        node->view.backward_filter_algorithm =
+            CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1;
+        break;
+    case CUDNN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR:
+        node->view.op_kind = NVK_CUDNN_GRAPH_POINTWISE;
+        if ((status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_POINTWISE_PW_DESCRIPTOR,
+                 &pointwise_descriptor)) != CUDNN_STATUS_SUCCESS ||
+            (status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_POINTWISE_XDESC,
+                 &tensor_descriptors[0])) != CUDNN_STATUS_SUCCESS ||
+            (status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_POINTWISE_YDESC,
+                 &tensor_descriptors[3])) != CUDNN_STATUS_SUCCESS)
+            return status;
+        {
+            const void *values = NULL;
+            int64_t count = 0;
+            status = nvk_cudnn_backend_get_attribute_data(
+                pointwise_descriptor, CUDNN_ATTR_POINTWISE_MODE,
+                CUDNN_TYPE_POINTWISE_MODE, &values, &count);
+            if (status != CUDNN_STATUS_SUCCESS || !values || count != 1)
+                return CUDNN_STATUS_BAD_PARAM;
+            node->view.pointwise_mode = *(const cudnnPointwiseMode_t *)values;
+            if (node->view.pointwise_mode != CUDNN_POINTWISE_ADD &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_MUL &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_RELU_FWD)
+                return CUDNN_STATUS_NOT_SUPPORTED;
+            status = nvk_cudnn_backend_get_attribute_data(
+                pointwise_descriptor, CUDNN_ATTR_POINTWISE_MATH_PREC,
+                CUDNN_TYPE_DATA_TYPE, &values, &count);
+            if (status != CUDNN_STATUS_SUCCESS || !values || count != 1 ||
+                *(const cudnnDataType_t *)values != CUDNN_DATA_FLOAT)
+                return CUDNN_STATUS_NOT_SUPPORTED;
+            status = nvk_cudnn_backend_get_attribute_data(
+                pointwise_descriptor, CUDNN_ATTR_POINTWISE_NAN_PROPAGATION,
+                CUDNN_TYPE_NAN_PROPOGATION, &values, &count);
+            if (status == CUDNN_STATUS_BAD_PARAM ||
+                status == CUDNN_STATUS_NOT_SUPPORTED) {
+                node->view.nan_propagation = CUDNN_NOT_PROPAGATE_NAN;
+            } else if (status != CUDNN_STATUS_SUCCESS || !values || count != 1) {
+                return status == CUDNN_STATUS_SUCCESS
+                           ? CUDNN_STATUS_BAD_PARAM
+                           : status;
+            } else {
+                node->view.nan_propagation =
+                    *(const cudnnNanPropagation_t *)values;
+            }
+            status = get_optional_clip(pointwise_descriptor,
+                                       CUDNN_ATTR_POINTWISE_RELU_LOWER_CLIP,
+                                       0.0f, &node->view.relu_lower);
+            if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+            status = get_optional_clip(pointwise_descriptor,
+                                       CUDNN_ATTR_POINTWISE_RELU_UPPER_CLIP,
+                                       FLT_MAX, &node->view.relu_upper);
+            if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+            status = get_optional_float(
+                pointwise_descriptor,
+                CUDNN_ATTR_POINTWISE_RELU_LOWER_CLIP_SLOPE, 0.0f,
+                &node->view.relu_lower_slope);
+            if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+            status = get_optional_float(descriptor,
+                                        CUDNN_ATTR_OPERATION_POINTWISE_ALPHA1,
+                                        1.0f, &node->view.alpha1);
+            if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+            status = get_optional_float(descriptor,
+                                        CUDNN_ATTR_OPERATION_POINTWISE_ALPHA2,
+                                        1.0f, &node->view.alpha2);
+            if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+            if (node->view.pointwise_mode == CUDNN_POINTWISE_RELU_FWD &&
+                tensor_descriptors[1] != NULL)
+                return CUDNN_STATUS_BAD_PARAM;
+            if ((node->view.pointwise_mode == CUDNN_POINTWISE_ADD ||
+                 node->view.pointwise_mode == CUDNN_POINTWISE_MUL) &&
+                get_one_descriptor(descriptor,
+                                   CUDNN_ATTR_OPERATION_POINTWISE_BDESC,
+                                   &tensor_descriptors[1]) !=
+                    CUDNN_STATUS_SUCCESS)
+                return CUDNN_STATUS_BAD_PARAM;
+            if (node->view.relu_upper < node->view.relu_lower ||
+                node->view.relu_lower_slope < 0.0f)
+                return CUDNN_STATUS_BAD_PARAM;
+        }
+        break;
+    default:
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    }
+
+    if (convolution_descriptor) {
+        status = read_convolution(convolution_descriptor,
+                                  &node->view.convolution);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+    }
+
+    for (size_t role = 0; role < 6; ++role)
+        node->tensor_indices[role] = -1;
+    for (size_t role = 0; role < 6; ++role) {
+        if (!tensor_descriptors[role])
+            continue;
+        nvk_cudnn_tensor_view tensor = {0};
+        status = read_tensor(tensor_descriptors[role], &tensor);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        struct cudnnBackendDescriptorStruct *tensor_entry = NULL;
+        status = nvk_cudnn_backend_lookup(
+            tensor_descriptors[role], CUDNN_BACKEND_TENSOR_DESCRIPTOR, true,
+            &tensor_entry);
+        if (status != CUDNN_STATUS_SUCCESS ||
+            tensor_entry->context != graph_context)
+            return CUDNN_STATUS_BAD_PARAM;
+        int tensor_index = -1;
+        status = intern_tensor(tensors, tensor_count, &tensor, &tensor_index);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        node->tensor_indices[role] = tensor_index;
+    }
+
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static nvk_cudnn_tensor_view *node_tensor(nvk_graph_node *node, size_t role)
+{
+    nvk_cudnn_tensor_view *fields[] = {
+        &node->view.x, &node->view.b, &node->view.w,
+        &node->view.y, &node->view.dx, &node->view.dw,
+    };
+    return role < 6 ? fields[role] : NULL;
+}
+
+static void materialize_node_tensors(nvk_graph_node *node,
+                                     nvk_graph_tensor *tensors)
+{
+    for (size_t role = 0; role < 6; ++role) {
+        int tensor_index = node->tensor_indices[role];
+        if (tensor_index >= 0)
+            *node_tensor(node, role) = tensors[tensor_index].view;
+    }
+}
+
+static cudnnStatus_t validate_convolution_node(
+    nvk_cudnn_graph_node_view *node)
+{
+    const nvk_cudnn_tensor_view *input = NULL;
+    const nvk_cudnn_tensor_view *filter = &node->w;
+    const nvk_cudnn_tensor_view *output = NULL;
+    if (node->op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD) {
+        input = &node->x;
+        output = &node->y;
+    } else if (node->op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA) {
+        input = &node->dx;
+        output = &node->b;
+    } else {
+        input = &node->x;
+        filter = &node->dw;
+        output = &node->b;
+    }
+    if (!input->present || !filter->present || !output->present ||
+        input->data_type != CUDNN_DATA_FLOAT ||
+        filter->data_type != CUDNN_DATA_FLOAT ||
+        output->data_type != CUDNN_DATA_FLOAT ||
+        !is_contiguous_nchw(input) || !is_contiguous_nchw(filter) ||
+        !is_contiguous_nchw(output))
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    const nvk_cudnn_tensor_view *x = input;
+    const nvk_cudnn_tensor_view *w = filter;
+    const nvk_cudnn_tensor_view *y = node->op_kind ==
+        NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA ? &node->b :
+        (node->op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER
+             ? &node->b : &node->y);
+    if (node->op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA)
+        x = &node->dx;
+    if (node->op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER)
+        x = &node->x;
+    if (x->rank != 4 || w->rank != 4 || y->rank != 4 ||
+        x->dimensions[0] != y->dimensions[0] ||
+        x->dimensions[1] % w->dimensions[1] != 0 ||
+        x->dimensions[1] / w->dimensions[1] > INT_MAX ||
+        w->dimensions[0] % (x->dimensions[1] / w->dimensions[1]) != 0 ||
+        w->dimensions[0] != y->dimensions[1])
+        return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    node->convolution.group_count =
+        (int)(x->dimensions[1] / w->dimensions[1]);
+
+    if (w->dimensions[2] - 1 >
+            (INT64_MAX - 1) / node->convolution.dilation[0] ||
+        w->dimensions[3] - 1 >
+            (INT64_MAX - 1) / node->convolution.dilation[1])
+        return CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND;
+    int64_t effective_height =
+        (w->dimensions[2] - 1) * node->convolution.dilation[0] + 1;
+    int64_t effective_width =
+        (w->dimensions[3] - 1) * node->convolution.dilation[1] + 1;
+    int64_t padded_height = x->dimensions[2];
+    int64_t padded_width = x->dimensions[3];
+    if (node->convolution.pre_padding[0] >
+            INT64_MAX - padded_height ||
+        node->convolution.post_padding[0] >
+            INT64_MAX - padded_height - node->convolution.pre_padding[0] ||
+        node->convolution.pre_padding[1] >
+            INT64_MAX - padded_width ||
+        node->convolution.post_padding[1] >
+            INT64_MAX - padded_width - node->convolution.pre_padding[1])
+        return CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND;
+    padded_height += node->convolution.pre_padding[0] +
+                     node->convolution.post_padding[0];
+    padded_width += node->convolution.pre_padding[1] +
+                    node->convolution.post_padding[1];
+    int64_t numerator_height = padded_height - effective_height;
+    int64_t numerator_width = padded_width - effective_width;
+    if (numerator_height < 0 || numerator_width < 0 ||
+        (numerator_height / node->convolution.stride[0]) + 1 !=
+            y->dimensions[2] ||
+        (numerator_width / node->convolution.stride[1]) + 1 !=
+            y->dimensions[3])
+        return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t validate_pointwise_node(
+    nvk_cudnn_graph_node_view *node)
+{
+    if (!node->x.present || !node->y.present || node->x.rank != 4 ||
+        node->y.rank != 4 || node->x.data_type != CUDNN_DATA_FLOAT ||
+        node->y.data_type != CUDNN_DATA_FLOAT ||
+        !is_contiguous_nchw(&node->y))
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    for (int axis = 0; axis < 4; ++axis) {
+        if (node->x.dimensions[axis] != node->y.dimensions[axis] &&
+            node->x.dimensions[axis] != 1)
+            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+        if (node->x.dimensions[axis] == 1 && node->y.dimensions[axis] != 1)
+            node->x.strides[axis] = 0;
+    }
+    bool binary = node->pointwise_mode == CUDNN_POINTWISE_ADD ||
+                  node->pointwise_mode == CUDNN_POINTWISE_MUL;
+    if (binary != node->b.present)
+        return CUDNN_STATUS_BAD_PARAM;
+    if (binary) {
+        if (node->b.rank != 4 || node->b.data_type != CUDNN_DATA_FLOAT)
+            return CUDNN_STATUS_NOT_SUPPORTED;
+        for (int axis = 0; axis < 4; ++axis) {
+            if (node->b.dimensions[axis] != node->y.dimensions[axis] &&
+                node->b.dimensions[axis] != 1)
+                return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+            if (node->b.dimensions[axis] == 1 && node->y.dimensions[axis] != 1)
+                node->b.strides[axis] = 0;
+        }
+    }
+    if (node->pointwise_mode == CUDNN_POINTWISE_RELU_FWD &&
+        node->nan_propagation != 0 && node->nan_propagation != 1)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t get_graph_for_descriptor(
+    cudnnBackendDescriptor_t descriptor,
+    cudnnBackendAttributeName_t graph_attribute,
+    nvk_compiled_graph **graph_out,
+    cudnnBackendDescriptor_t *graph_descriptor_out)
+{
+    cudnnBackendDescriptor_t graph_descriptor = NULL;
+    cudnnStatus_t status = get_one_descriptor(descriptor, graph_attribute,
+                                              &graph_descriptor);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    struct cudnnBackendDescriptorStruct *graph_entry = NULL;
+    status = nvk_cudnn_backend_lookup(graph_descriptor,
+                                      CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR,
+                                      true, &graph_entry);
+    if (status != CUDNN_STATUS_SUCCESS || !graph_entry->implementation_data)
+        return CUDNN_STATUS_BAD_PARAM;
+    *graph_out = (nvk_compiled_graph *)graph_entry->implementation_data;
+    if (graph_descriptor_out)
+        *graph_descriptor_out = graph_descriptor;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
+                                struct cudnnBackendDescriptorStruct *entry,
+                                nvk_compiled_graph **compiled_out)
+{
+    const void *values = NULL;
+    int64_t count = 0;
+    cudnnStatus_t status = get_required_attribute(
+        descriptor, CUDNN_ATTR_OPERATIONGRAPH_HANDLE, CUDNN_TYPE_HANDLE,
+        &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS || count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+    cudnnHandle_t handle = *(cudnnHandle_t const *)values;
+    cudaStream_t ignored_stream = NULL;
+    status = cudnnGetStream(handle, &ignored_stream);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return CUDNN_STATUS_BAD_PARAM;
+    CUcontext context = NULL;
+    if (cuCtxGetCurrent(&context) != CUDA_SUCCESS || !context ||
+        context != entry->context)
+        return CUDNN_STATUS_NOT_INITIALIZED;
+
+    bool dynamic_shape = false;
+    status = get_optional_boolean(
+        descriptor, CUDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED,
+        false, &dynamic_shape);
+    if (status != CUDNN_STATUS_SUCCESS || dynamic_shape)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+
+    status = get_required_attribute(descriptor, CUDNN_ATTR_OPERATIONGRAPH_OPS,
+                                    CUDNN_TYPE_BACKEND_DESCRIPTOR,
+                                    &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS || count <= 0 ||
+        count > NVK_GRAPH_MAX_OPS)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+
+    nvk_execution_candidate candidate = {0};
+    candidate.node_count = (size_t)count;
+    candidate.nodes = calloc(candidate.node_count, sizeof(*candidate.nodes));
+    candidate.tensors = calloc(NVK_GRAPH_MAX_TENSORS,
+                               sizeof(*candidate.tensors));
+    if (!candidate.nodes || !candidate.tensors) {
+        free(candidate.nodes);
+        free(candidate.tensors);
+        return CUDNN_STATUS_ALLOC_FAILED;
+    }
+    candidate.handle = handle;
+    candidate.context = context;
+    size_t tensor_count = 0;
+    cudnnBackendDescriptor_t const *operations = values;
+
+    for (size_t index = 0; index < candidate.node_count; ++index) {
+        struct cudnnBackendDescriptorStruct *operation_entry = NULL;
+        status = nvk_cudnn_backend_lookup(operations[index],
+                                          (cudnnBackendDescriptorType_t)-1,
+                                          true, &operation_entry);
+        if (status != CUDNN_STATUS_SUCCESS ||
+            operation_entry->context != context) {
+            status = CUDNN_STATUS_BAD_PARAM;
+            goto cleanup_candidate;
+        }
+        status = read_operation(operations[index], operation_entry->type,
+                                &candidate.nodes[index],
+                                candidate.tensors, &tensor_count, context);
+        if (status != CUDNN_STATUS_SUCCESS)
+            goto cleanup_candidate;
+    }
+
+    /* Operation arrays are sets. Use tensor UIDs to build dependencies and
+     * recover a topological order independently of caller array order. */
+    size_t edge_count = candidate.node_count * candidate.node_count;
+    unsigned char *edges = calloc(edge_count, sizeof(*edges));
+    unsigned int *indegree = calloc(candidate.node_count, sizeof(*indegree));
+    unsigned char *visited = calloc(candidate.node_count, sizeof(*visited));
+    size_t *order = calloc(candidate.node_count, sizeof(*order));
+    if (!edges || !indegree || !visited || !order) {
+        free(edges);
+        free(indegree);
+        free(visited);
+        free(order);
+        status = CUDNN_STATUS_ALLOC_FAILED;
+        goto cleanup_candidate;
+    }
+
+    for (size_t node_index = 0; node_index < candidate.node_count;
+         ++node_index) {
+        nvk_graph_node *node = &candidate.nodes[node_index];
+        size_t output_roles[2];
+        size_t output_count = 0;
+        if (node->view.op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD ||
+            node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE)
+            output_roles[output_count++] = 3;
+        else if (node->view.op_kind ==
+                 NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA)
+            output_roles[output_count++] = 4;
+        else
+            output_roles[output_count++] = 5;
+        for (size_t output_index = 0; output_index < output_count;
+             ++output_index) {
+            int tensor_index = node->tensor_indices[output_roles[output_index]];
+            if (tensor_index < 0 ||
+                candidate.tensors[tensor_index].producer >= 0) {
+                status = CUDNN_STATUS_BAD_PARAM_DUPLICATED_ENTRIES;
+                goto cleanup_graph;
+            }
+            candidate.tensors[tensor_index].producer = (int)node_index;
+        }
+    }
+
+    for (size_t node_index = 0; node_index < candidate.node_count;
+         ++node_index) {
+        nvk_graph_node *node = &candidate.nodes[node_index];
+        size_t input_roles[4];
+        size_t input_count = 0;
+        switch (node->view.op_kind) {
+        case NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD:
+            input_roles[input_count++] = 0;
+            input_roles[input_count++] = 2;
+            break;
+        case NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA:
+            input_roles[input_count++] = 1;
+            input_roles[input_count++] = 2;
+            break;
+        case NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER:
+            input_roles[input_count++] = 0;
+            input_roles[input_count++] = 1;
+            break;
+        case NVK_CUDNN_GRAPH_POINTWISE:
+            input_roles[input_count++] = 0;
+            if (node->tensor_indices[1] >= 0)
+                input_roles[input_count++] = 1;
+            break;
+        default:
+            status = CUDNN_STATUS_NOT_SUPPORTED;
+            goto cleanup_graph;
+        }
+        for (size_t input_index = 0; input_index < input_count; ++input_index) {
+            int tensor_index = node->tensor_indices[input_roles[input_index]];
+            if (tensor_index < 0) {
+                status = CUDNN_STATUS_BAD_PARAM;
+                goto cleanup_graph;
+            }
+            nvk_graph_tensor *tensor = &candidate.tensors[tensor_index];
+            tensor->consumer_count++;
+            if (tensor->view.is_virtual && tensor->producer < 0) {
+                status = CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN;
+                goto cleanup_graph;
+            }
+            if (tensor->producer < 0)
+                continue;
+            if ((size_t)tensor->producer == node_index) {
+                status = CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN;
+                goto cleanup_graph;
+            }
+            size_t edge_offset = (size_t)tensor->producer *
+                                 candidate.node_count + node_index;
+            if (!edges[edge_offset]) {
+                edges[edge_offset] = 1;
+                indegree[node_index]++;
+            }
+        }
+    }
+
+    for (size_t tensor_index = 0; tensor_index < tensor_count; ++tensor_index) {
+        if (candidate.tensors[tensor_index].view.is_virtual &&
+            (candidate.tensors[tensor_index].producer < 0 ||
+             candidate.tensors[tensor_index].consumer_count == 0)) {
+            status = CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN;
+            goto cleanup_graph;
+        }
+    }
+
+    for (size_t output_index = 0; output_index < candidate.node_count;
+         ++output_index) {
+        size_t selected = candidate.node_count;
+        for (size_t node_index = 0; node_index < candidate.node_count;
+             ++node_index) {
+            if (!visited[node_index] && indegree[node_index] == 0) {
+                selected = node_index;
+                break;
+            }
+        }
+        if (selected == candidate.node_count) {
+            status = CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN;
+            goto cleanup_graph;
+        }
+        visited[selected] = 1;
+        order[output_index] = selected;
+        for (size_t successor = 0; successor < candidate.node_count;
+             ++successor) {
+            if (edges[selected * candidate.node_count + successor])
+                indegree[successor]--;
+        }
+    }
+
+    nvk_graph_node *ordered_nodes = calloc(candidate.node_count,
+                                           sizeof(*ordered_nodes));
+    if (!ordered_nodes) {
+        status = CUDNN_STATUS_ALLOC_FAILED;
+        goto cleanup_graph;
+    }
+    for (size_t index = 0; index < candidate.node_count; ++index)
+        ordered_nodes[index] =
+            candidate.nodes[order[index]];
+    free(candidate.nodes);
+    candidate.nodes = ordered_nodes;
+
+    size_t workspace_cursor = 0;
+    size_t virtual_count = 0;
+    for (size_t tensor_index = 0; tensor_index < tensor_count; ++tensor_index) {
+        nvk_graph_tensor *tensor = &candidate.tensors[tensor_index];
+        if (!tensor->view.is_virtual)
+            continue;
+        size_t alignment = tensor->view.byte_alignment;
+        if (alignment > NVK_GRAPH_WORKSPACE_ALIGNMENT) {
+            status = CUDNN_STATUS_NOT_SUPPORTED;
+            goto cleanup_graph;
+        }
+        if (alignment < NVK_GRAPH_WORKSPACE_ALIGNMENT)
+            alignment = NVK_GRAPH_WORKSPACE_ALIGNMENT;
+        size_t alignment_mask = alignment - 1u;
+        if (workspace_cursor > SIZE_MAX - alignment_mask) {
+            status = CUDNN_STATUS_NOT_SUPPORTED;
+            goto cleanup_graph;
+        }
+        workspace_cursor = (workspace_cursor + alignment_mask) &
+                           ~alignment_mask;
+        tensor->view.workspace_offset = workspace_cursor;
+        if (tensor->view.storage_bytes > SIZE_MAX - workspace_cursor) {
+            status = CUDNN_STATUS_NOT_SUPPORTED;
+            goto cleanup_graph;
+        }
+        workspace_cursor += tensor->view.storage_bytes;
+        virtual_count++;
+    }
+    if (workspace_cursor > 0) {
+        if (workspace_cursor > SIZE_MAX - (NVK_GRAPH_WORKSPACE_ALIGNMENT - 1u)) {
+            status = CUDNN_STATUS_NOT_SUPPORTED;
+            goto cleanup_graph;
+        }
+        workspace_cursor = (workspace_cursor +
+                            (NVK_GRAPH_WORKSPACE_ALIGNMENT - 1u)) &
+                           ~(size_t)(NVK_GRAPH_WORKSPACE_ALIGNMENT - 1u);
+    }
+
+    for (size_t node_index = 0; node_index < candidate.node_count;
+         ++node_index) {
+        nvk_graph_node *node = &candidate.nodes[node_index];
+        materialize_node_tensors(node, candidate.tensors);
+        if (node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE)
+            status = validate_pointwise_node(&node->view);
+        else
+            status = validate_convolution_node(&node->view);
+        if (status != CUDNN_STATUS_SUCCESS)
+            goto cleanup_graph;
+    }
+
+    nvk_compiled_graph *compiled = calloc(1, sizeof(*compiled));
+    if (!compiled) {
+        status = CUDNN_STATUS_ALLOC_FAILED;
+        goto cleanup_graph;
+    }
+    compiled->handle = candidate.handle;
+    compiled->context = candidate.context;
+    compiled->node_count = candidate.node_count;
+    compiled->nodes = calloc(candidate.node_count, sizeof(*compiled->nodes));
+    compiled->workspace_size = workspace_cursor;
+    compiled->virtual_count = virtual_count;
+    compiled->virtual_uids = calloc(virtual_count ? virtual_count : 1u,
+                                    sizeof(*compiled->virtual_uids));
+    if (!compiled->nodes || !compiled->virtual_uids) {
+        free(compiled->nodes);
+        free(compiled->virtual_uids);
+        free(compiled);
+        status = CUDNN_STATUS_ALLOC_FAILED;
+        goto cleanup_graph;
+    }
+    for (size_t index = 0; index < candidate.node_count; ++index) {
+        nvk_graph_node *node = &candidate.nodes[index];
+        materialize_node_tensors(node, candidate.tensors);
+        if (node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE) {
+            status = validate_pointwise_node(&node->view);
+            if (status != CUDNN_STATUS_SUCCESS) {
+                free(compiled->nodes);
+                free(compiled->virtual_uids);
+                free(compiled);
+                goto cleanup_graph;
+            }
+        }
+        compiled->nodes[index] = node->view;
+    }
+    size_t virtual_index = 0;
+    for (size_t index = 0; index < tensor_count; ++index) {
+        if (candidate.tensors[index].view.is_virtual)
+            compiled->virtual_uids[virtual_index++] =
+                candidate.tensors[index].view.uid;
+    }
+
+    *compiled_out = compiled;
+    status = CUDNN_STATUS_SUCCESS;
+
+cleanup_graph:
+    free(edges);
+    free(indegree);
+    free(visited);
+    free(order);
+cleanup_candidate:
+    free(candidate.nodes);
+    free(candidate.tensors);
+    return status;
+}
+
+static cudnnStatus_t get_scalar_int64(cudnnBackendDescriptor_t descriptor,
+                                      cudnnBackendAttributeName_t name,
+                                      int64_t *value_out)
+{
+    const void *values = NULL;
+    int64_t count = 0;
+    cudnnStatus_t status = get_required_attribute(
+        descriptor, name, CUDNN_TYPE_INT64, &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+    *value_out = *(const int64_t *)values;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t get_handle_context(cudnnHandle_t handle,
+                                       CUcontext *context_out)
+{
+    cudaStream_t stream = NULL;
+    cudnnStatus_t status = cudnnGetStream(handle, &stream);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return CUDNN_STATUS_BAD_PARAM;
+    CUcontext context = NULL;
+    if (cuCtxGetCurrent(&context) != CUDA_SUCCESS || !context)
+        return CUDNN_STATUS_NOT_INITIALIZED;
+    *context_out = context;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t get_engine_graph(cudnnBackendDescriptor_t engine,
+                                      cudnnBackendDescriptor_t *graph_desc_out,
+                                      nvk_compiled_graph **graph_out)
+{
+    struct cudnnBackendDescriptorStruct *engine_entry = NULL;
+    cudnnStatus_t status = nvk_cudnn_backend_lookup(
+        engine, CUDNN_BACKEND_ENGINE_DESCRIPTOR, true, &engine_entry);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    cudnnBackendDescriptor_t graph_descriptor = NULL;
+    status = get_one_descriptor(engine, CUDNN_ATTR_ENGINE_OPERATION_GRAPH,
+                                &graph_descriptor);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    struct cudnnBackendDescriptorStruct *graph_entry = NULL;
+    status = nvk_cudnn_backend_lookup(
+        graph_descriptor, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, true,
+        &graph_entry);
+    if (status != CUDNN_STATUS_SUCCESS || !graph_entry->implementation_data)
+        return CUDNN_STATUS_BAD_PARAM;
+    if (engine_entry->context != graph_entry->context)
+        return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+    if (graph_desc_out)
+        *graph_desc_out = graph_descriptor;
+    if (graph_out)
+        *graph_out = (nvk_compiled_graph *)graph_entry->implementation_data;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t finalize_engine(cudnnBackendDescriptor_t descriptor,
+                                    struct cudnnBackendDescriptorStruct *entry)
+{
+    cudnnBackendDescriptor_t graph_descriptor = NULL;
+    nvk_compiled_graph *graph = NULL;
+    cudnnStatus_t status = get_graph_for_descriptor(
+        descriptor, CUDNN_ATTR_ENGINE_OPERATION_GRAPH, &graph,
+        &graph_descriptor);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    struct cudnnBackendDescriptorStruct *graph_entry = NULL;
+    status = nvk_cudnn_backend_lookup(
+        graph_descriptor, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, true,
+        &graph_entry);
+    if (status != CUDNN_STATUS_SUCCESS || graph_entry->context != entry->context)
+        return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+    int64_t global_index = -1;
+    status = get_scalar_int64(descriptor, CUDNN_ATTR_ENGINE_GLOBAL_INDEX,
+                              &global_index);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (global_index != 0)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    if (graph->node_count == 0)
+        return CUDNN_STATUS_BAD_PARAM;
+    return nvk_cudnn_backend_mark_finalized(descriptor);
+}
+
+static cudnnStatus_t finalize_engine_config(
+    cudnnBackendDescriptor_t descriptor,
+    struct cudnnBackendDescriptorStruct *entry)
+{
+    cudnnBackendDescriptor_t engine = NULL;
+    cudnnStatus_t status = get_one_descriptor(
+        descriptor, CUDNN_ATTR_ENGINECFG_ENGINE, &engine);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    nvk_compiled_graph *graph = NULL;
+    status = get_engine_graph(engine, NULL, &graph);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    struct cudnnBackendDescriptorStruct *engine_entry = NULL;
+    status = nvk_cudnn_backend_lookup(engine, CUDNN_BACKEND_ENGINE_DESCRIPTOR,
+                                     true, &engine_entry);
+    if (status != CUDNN_STATUS_SUCCESS || engine_entry->context != entry->context)
+        return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+    if (graph->workspace_size > (size_t)INT64_MAX)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    int64_t workspace_size = (int64_t)graph->workspace_size;
+    status = set_read_only(descriptor, CUDNN_ATTR_ENGINECFG_WORKSPACE_SIZE,
+                           CUDNN_TYPE_INT64, 1, &workspace_size);
+    int32_t shared_memory_size = 0;
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = set_read_only(
+            descriptor, CUDNN_ATTR_ENGINECFG_SHARED_MEMORY_USED,
+            CUDNN_TYPE_INT32, 1, &shared_memory_size);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    return nvk_cudnn_backend_mark_finalized(descriptor);
+}
+
+static cudnnStatus_t finalize_engine_heuristics(
+    cudnnBackendDescriptor_t descriptor,
+    struct cudnnBackendDescriptorStruct *entry)
+{
+    cudnnBackendDescriptor_t graph_descriptor = NULL;
+    nvk_compiled_graph *graph = NULL;
+    cudnnStatus_t status = get_graph_for_descriptor(
+        descriptor, CUDNN_ATTR_ENGINEHEUR_OPERATION_GRAPH, &graph,
+        &graph_descriptor);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    (void)graph_descriptor;
+    if (!graph->node_count)
+        return CUDNN_STATUS_BAD_PARAM;
+
+    const void *values = NULL;
+    int64_t count = 0;
+    status = get_required_attribute(descriptor, CUDNN_ATTR_ENGINEHEUR_MODE,
+                                    CUDNN_TYPE_HEUR_MODE, &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS || count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+    cudnnBackendHeurMode_t mode = *(const cudnnBackendHeurMode_t *)values;
+    if (mode != CUDNN_HEUR_MODE_A && mode != CUDNN_HEUR_MODE_INSTANT)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+
+    struct cudnnBackendDescriptorStruct *graph_entry = NULL;
+    status = nvk_cudnn_backend_lookup(
+        graph_descriptor, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, true,
+        &graph_entry);
+    if (status != CUDNN_STATUS_SUCCESS || graph_entry->context != entry->context)
+        return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+
+    nvk_heuristics_state *state = calloc(1, sizeof(*state));
+    if (!state)
+        return CUDNN_STATUS_ALLOC_FAILED;
+    state->graph_descriptor = graph_descriptor;
+    state->mode = mode;
+    state->context = entry->context;
+    status = nvk_cudnn_backend_mark_finalized(descriptor);
+    if (status != CUDNN_STATUS_SUCCESS) {
+        free(state);
+        return status;
+    }
+    entry->implementation_data = state;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t finalize_kernel_cache(
+    cudnnBackendDescriptor_t descriptor,
+    struct cudnnBackendDescriptorStruct *entry)
+{
+    const void *json_values = NULL;
+    int64_t json_count = 0;
+    cudnnStatus_t status = nvk_cudnn_backend_get_attribute_data(
+        descriptor, CUDNN_ATTR_KERNEL_CACHE_JSON_REPRESENTATION,
+        CUDNN_TYPE_CHAR, &json_values, &json_count);
+    if (status == CUDNN_STATUS_SUCCESS)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    if (status != CUDNN_STATUS_NOT_SUPPORTED &&
+        status != CUDNN_STATUS_BAD_PARAM)
+        return status;
+
+    cudnnBackendDescriptor_t graph_descriptor = NULL;
+    status = get_one_descriptor(descriptor,
+                                CUDNN_ATTR_KERNEL_CACHE_OPERATION_GRAPH,
+                                &graph_descriptor);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    struct cudnnBackendDescriptorStruct *graph_entry = NULL;
+    status = nvk_cudnn_backend_lookup(
+        graph_descriptor, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, true,
+        &graph_entry);
+    if (status != CUDNN_STATUS_SUCCESS ||
+        !graph_entry->implementation_data)
+        return CUDNN_STATUS_BAD_PARAM;
+    if (entry->context != graph_entry->context)
+        return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+
+    nvk_compiled_kernel_cache *cache = calloc(1, sizeof(*cache));
+    if (!cache)
+        return CUDNN_STATUS_ALLOC_FAILED;
+    cache->graph_descriptor = graph_descriptor;
+    cache->graph = graph_entry->implementation_data;
+    cache->context = graph_entry->context;
+
+    /* This cache binds to the graph's already-compiled plan data and the
+     * existing prebuilt sm_86 kernels. It does not JIT or insert kernels. */
+    status = nvk_cudnn_backend_mark_finalized(descriptor);
+    if (status != CUDNN_STATUS_SUCCESS) {
+        free(cache);
+        return status;
+    }
+    entry->implementation_data = cache;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t finalize_execution_plan(
+    cudnnBackendDescriptor_t descriptor,
+    struct cudnnBackendDescriptorStruct *entry)
+{
+    const void *handle_values = NULL;
+    int64_t handle_count = 0;
+    cudnnStatus_t status = nvk_cudnn_backend_get_attribute_data(
+        descriptor, CUDNN_ATTR_EXECUTION_PLAN_HANDLE, CUDNN_TYPE_HANDLE,
+        &handle_values, &handle_count);
+    bool has_explicit_handle = status == CUDNN_STATUS_SUCCESS;
+    cudnnHandle_t handle = NULL;
+    CUcontext context = NULL;
+    if (has_explicit_handle) {
+        if (!handle_values || handle_count != 1)
+            return CUDNN_STATUS_BAD_PARAM;
+        handle = *(cudnnHandle_t const *)handle_values;
+        status = get_handle_context(handle, &context);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        if (context != entry->context)
+            return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+    } else if (status != CUDNN_STATUS_BAD_PARAM &&
+               status != CUDNN_STATUS_NOT_SUPPORTED) {
+        return status;
+    }
+
+    cudnnBackendDescriptor_t engine_config = NULL;
+    status = get_one_descriptor(descriptor,
+                                CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG,
+                                &engine_config);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    struct cudnnBackendDescriptorStruct *config_entry = NULL;
+    status = nvk_cudnn_backend_lookup(
+        engine_config, CUDNN_BACKEND_ENGINECFG_DESCRIPTOR, true,
+        &config_entry);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+
+    cudnnBackendDescriptor_t engine = NULL;
+    status = get_one_descriptor(engine_config, CUDNN_ATTR_ENGINECFG_ENGINE,
+                                &engine);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    cudnnBackendDescriptor_t graph_descriptor = NULL;
+    nvk_compiled_graph *graph = NULL;
+    status = get_engine_graph(engine, &graph_descriptor, &graph);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (!has_explicit_handle) {
+        handle = graph->handle;
+        status = get_handle_context(handle, &context);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+    }
+    if (!handle || !context || entry->context != context ||
+        config_entry->context != context || graph->handle != handle ||
+        graph->context != context)
+        return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+
+    cudnnBackendDescriptor_t kernel_cache_descriptor = NULL;
+    const void *kernel_cache_values = NULL;
+    int64_t kernel_cache_count = 0;
+    status = nvk_cudnn_backend_get_attribute_data(
+        descriptor, CUDNN_ATTR_EXECUTION_PLAN_KERNEL_CACHE,
+        CUDNN_TYPE_BACKEND_DESCRIPTOR, &kernel_cache_values,
+        &kernel_cache_count);
+    if (status == CUDNN_STATUS_SUCCESS) {
+        if (!kernel_cache_values || kernel_cache_count != 1)
+            return CUDNN_STATUS_BAD_PARAM;
+        kernel_cache_descriptor =
+            *(cudnnBackendDescriptor_t const *)kernel_cache_values;
+        struct cudnnBackendDescriptorStruct *cache_entry = NULL;
+        status = nvk_cudnn_backend_lookup(
+            kernel_cache_descriptor, CUDNN_BACKEND_KERNEL_CACHE_DESCRIPTOR,
+            true, &cache_entry);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        if (cache_entry->context != context)
+            return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+        nvk_compiled_kernel_cache *cache = cache_entry->implementation_data;
+        if (!cache)
+            return CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED;
+        if (cache->graph_descriptor != graph_descriptor ||
+            cache->graph != graph || cache->context != context)
+            return CUDNN_STATUS_BAD_PARAM;
+        /* Reuse the exact graph view and prebuilt kernel path held by cache. */
+        graph = cache->graph;
+    } else if (status != CUDNN_STATUS_NOT_SUPPORTED &&
+               status != CUDNN_STATUS_BAD_PARAM) {
+        return status;
+    }
+
+    const void *run_only_values = NULL;
+    int64_t run_only_count = 0;
+    status = nvk_cudnn_backend_get_attribute_data(
+        descriptor, CUDNN_ATTR_EXECUTION_PLAN_RUN_ONLY_INTERMEDIATE_UIDS,
+        CUDNN_TYPE_INT64, &run_only_values, &run_only_count);
+    if (status == CUDNN_STATUS_SUCCESS && run_only_count != 0)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    if (status != CUDNN_STATUS_SUCCESS && status != CUDNN_STATUS_BAD_PARAM &&
+        status != CUDNN_STATUS_NOT_SUPPORTED)
+        return status;
+    const void *requested_computed = NULL;
+    int64_t requested_computed_count = 0;
+    status = nvk_cudnn_backend_get_attribute_data(
+        descriptor, CUDNN_ATTR_EXECUTION_PLAN_COMPUTED_INTERMEDIATE_UIDS,
+        CUDNN_TYPE_INT64, &requested_computed, &requested_computed_count);
+    if (status == CUDNN_STATUS_SUCCESS && requested_computed_count != 0)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    if (status != CUDNN_STATUS_SUCCESS && status != CUDNN_STATUS_BAD_PARAM &&
+        status != CUDNN_STATUS_NOT_SUPPORTED)
+        return status;
+
+    if (graph->workspace_size > (size_t)INT64_MAX)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    nvk_compiled_plan *plan = calloc(1, sizeof(*plan));
+    if (!plan)
+        return CUDNN_STATUS_ALLOC_FAILED;
+    plan->graph = graph;
+    plan->handle = handle;
+    plan->context = context;
+    plan->kernel_cache_descriptor = kernel_cache_descriptor;
+    plan->workspace_size = graph->workspace_size;
+    plan->computed_count = graph->virtual_count;
+    if (plan->computed_count) {
+        plan->computed_uids = malloc(plan->computed_count *
+                                     sizeof(*plan->computed_uids));
+        if (!plan->computed_uids) {
+            free(plan);
+            return CUDNN_STATUS_ALLOC_FAILED;
+        }
+        memcpy(plan->computed_uids, graph->virtual_uids,
+               plan->computed_count * sizeof(*plan->computed_uids));
+    }
+
+    int64_t workspace_size = (int64_t)plan->workspace_size;
+    status = set_read_only(descriptor,
+                           CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE,
+                           CUDNN_TYPE_INT64, 1, &workspace_size);
+    if (status == CUDNN_STATUS_SUCCESS && plan->computed_count)
+        status = set_read_only(
+            descriptor, CUDNN_ATTR_EXECUTION_PLAN_COMPUTED_INTERMEDIATE_UIDS,
+            CUDNN_TYPE_INT64, (int64_t)plan->computed_count,
+            plan->computed_uids);
+    if (status != CUDNN_STATUS_SUCCESS) {
+        free(plan->computed_uids);
+        free(plan);
+        return status;
+    }
+
+    status = nvk_cudnn_backend_mark_finalized(descriptor);
+    if (status != CUDNN_STATUS_SUCCESS) {
+        free(plan->computed_uids);
+        free(plan);
+        return status;
+    }
+    entry->implementation_data = plan;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+cudnnStatus_t nvk_cudnn_graph_finalize_descriptor(
+    cudnnBackendDescriptor_t descriptor)
+{
+    struct cudnnBackendDescriptorStruct *entry = NULL;
+    cudnnStatus_t status = nvk_cudnn_backend_lookup(
+        descriptor, (cudnnBackendDescriptorType_t)-1, false, &entry);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (entry->finalized)
+        return CUDNN_STATUS_BAD_PARAM;
+
+    switch (entry->type) {
+    case CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR: {
+        nvk_compiled_graph *graph = NULL;
+        status = build_graph(descriptor, entry, &graph);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        int64_t engine_count = 1;
+        status = set_read_only(
+            descriptor, CUDNN_ATTR_OPERATIONGRAPH_ENGINE_GLOBAL_COUNT,
+            CUDNN_TYPE_INT64, 1, &engine_count);
+        if (status == CUDNN_STATUS_SUCCESS)
+            status = nvk_cudnn_backend_mark_finalized(descriptor);
+        if (status != CUDNN_STATUS_SUCCESS) {
+            free(graph->nodes);
+            free(graph->virtual_uids);
+            free(graph);
+            return status;
+        }
+        entry->implementation_data = graph;
+        return CUDNN_STATUS_SUCCESS;
+    }
+    case CUDNN_BACKEND_ENGINE_DESCRIPTOR:
+        return finalize_engine(descriptor, entry);
+    case CUDNN_BACKEND_ENGINECFG_DESCRIPTOR:
+        return finalize_engine_config(descriptor, entry);
+    case CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR:
+        return finalize_engine_heuristics(descriptor, entry);
+    case CUDNN_BACKEND_KERNEL_CACHE_DESCRIPTOR:
+        return finalize_kernel_cache(descriptor, entry);
+    case CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR:
+        return finalize_execution_plan(descriptor, entry);
+    default:
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    }
+}
+
+static cudnnStatus_t populate_engine_config(
+    cudnnBackendDescriptor_t config,
+    cudnnBackendDescriptor_t graph)
+{
+    cudnnBackendDescriptor_t engine = NULL;
+    int64_t global_index = 0;
+    struct cudnnBackendDescriptorStruct *config_entry = NULL;
+    cudnnStatus_t status = nvk_cudnn_backend_lookup(
+        config, CUDNN_BACKEND_ENGINECFG_DESCRIPTOR, false, &config_entry);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (config_entry->finalized)
+        return CUDNN_STATUS_BAD_PARAM;
+    struct cudnnBackendDescriptorStruct *graph_entry = NULL;
+    status = nvk_cudnn_backend_lookup(
+        graph, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, true, &graph_entry);
+    if (status != CUDNN_STATUS_SUCCESS ||
+        graph_entry->context != config_entry->context)
+        return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+
+    status = nvk_cudnn_backend_create_owned_internal(
+        CUDNN_BACKEND_ENGINE_DESCRIPTOR, &engine);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    status = nvk_cudnn_backend_set_internal(
+        engine, CUDNN_ATTR_ENGINE_OPERATION_GRAPH,
+        CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &graph);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = nvk_cudnn_backend_set_internal(
+            engine, CUDNN_ATTR_ENGINE_GLOBAL_INDEX, CUDNN_TYPE_INT64, 1,
+            &global_index);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = nvk_cudnn_graph_finalize_descriptor(engine);
+    if (status != CUDNN_STATUS_SUCCESS)
+        goto cleanup;
+
+    status = nvk_cudnn_backend_set_internal(
+        config, CUDNN_ATTR_ENGINECFG_ENGINE,
+        CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &engine);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = finalize_engine_config(config, config_entry);
+    if (status != CUDNN_STATUS_SUCCESS)
+        goto cleanup;
+
+    return CUDNN_STATUS_SUCCESS;
+
+cleanup:
+    if (engine)
+        (void)cudnnBackendDestroyDescriptor(engine);
+    return status;
+}
+
+static cudnnStatus_t get_destination_descriptor(
+    void *array_of_elements, int64_t requested_count,
+    cudnnBackendDescriptorType_t expected_type,
+    cudnnBackendDescriptor_t *destination_out)
+{
+    if (!array_of_elements || !destination_out || requested_count <= 0)
+        return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+    cudnnBackendDescriptor_t destination =
+        (cudnnBackendDescriptor_t)array_of_elements;
+    struct cudnnBackendDescriptorStruct *entry = NULL;
+    cudnnStatus_t status = nvk_cudnn_backend_lookup(
+        destination, (cudnnBackendDescriptorType_t)-1, false, &entry);
+    if (status == CUDNN_STATUS_SUCCESS) {
+        if (entry->type != expected_type)
+            return CUDNN_STATUS_BAD_PARAM_DESCRIPTOR_TYPE;
+        *destination_out = destination;
+        return CUDNN_STATUS_SUCCESS;
+    }
+
+    destination = ((cudnnBackendDescriptor_t *)array_of_elements)[0];
+    status = nvk_cudnn_backend_lookup(destination, expected_type, false,
+                                      &entry);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    *destination_out = destination;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t populate_engine_descriptor(
+    cudnnBackendDescriptor_t destination,
+    cudnnBackendDescriptor_t source)
+{
+    struct cudnnBackendDescriptorStruct *destination_entry = NULL;
+    cudnnStatus_t status = nvk_cudnn_backend_lookup(
+        destination, CUDNN_BACKEND_ENGINE_DESCRIPTOR, false,
+        &destination_entry);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (destination_entry->finalized)
+        return CUDNN_STATUS_BAD_PARAM;
+    struct cudnnBackendDescriptorStruct *source_entry = NULL;
+    status = nvk_cudnn_backend_lookup(
+        source, CUDNN_BACKEND_ENGINE_DESCRIPTOR, true, &source_entry);
+    if (status != CUDNN_STATUS_SUCCESS ||
+        source_entry->context != destination_entry->context)
+        return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+    cudnnBackendDescriptor_t graph = NULL;
+    status = get_one_descriptor(source, CUDNN_ATTR_ENGINE_OPERATION_GRAPH,
+                                &graph);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    int64_t global_index = -1;
+    status = get_scalar_int64(source, CUDNN_ATTR_ENGINE_GLOBAL_INDEX,
+                              &global_index);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    status = nvk_cudnn_backend_set_internal(
+        destination, CUDNN_ATTR_ENGINE_OPERATION_GRAPH,
+        CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &graph);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = nvk_cudnn_backend_set_internal(
+            destination, CUDNN_ATTR_ENGINE_GLOBAL_INDEX, CUDNN_TYPE_INT64,
+            1, &global_index);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = nvk_cudnn_graph_finalize_descriptor(destination);
+    return status;
+}
+
+cudnnStatus_t nvk_cudnn_graph_get_attribute(
+    cudnnBackendDescriptor_t descriptor,
+    cudnnBackendAttributeName_t attribute_name,
+    cudnnBackendAttributeType_t attribute_type, int64_t *element_count,
+    void *array_of_elements)
+{
+    if (!element_count)
+        return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+    int64_t requested_count = *element_count;
+    if (requested_count < 0)
+        return CUDNN_STATUS_BAD_PARAM;
+
+    if (attribute_name == CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE) {
+        if (attribute_type != CUDNN_TYPE_INT64)
+            return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
+        struct cudnnBackendDescriptorStruct *plan_entry = NULL;
+        cudnnStatus_t status = nvk_cudnn_backend_lookup(
+            descriptor, CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR, true,
+            &plan_entry);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        nvk_compiled_plan *plan = plan_entry->implementation_data;
+        if (!plan)
+            return CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED;
+        if (plan->workspace_size > (size_t)INT64_MAX)
+            return CUDNN_STATUS_NOT_SUPPORTED;
+        *element_count = 1;
+        if (!requested_count)
+            return CUDNN_STATUS_SUCCESS;
+        if (!array_of_elements)
+            return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+        *(int64_t *)array_of_elements = (int64_t)plan->workspace_size;
+        return CUDNN_STATUS_SUCCESS;
+    }
+
+    if (attribute_name == CUDNN_ATTR_ENGINECFG_WORKSPACE_SIZE ||
+        attribute_name == CUDNN_ATTR_ENGINECFG_SHARED_MEMORY_USED) {
+        bool is_workspace_size =
+            attribute_name == CUDNN_ATTR_ENGINECFG_WORKSPACE_SIZE;
+        cudnnBackendAttributeType_t expected_type =
+            is_workspace_size ? CUDNN_TYPE_INT64 : CUDNN_TYPE_INT32;
+        if (attribute_type != expected_type)
+            return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
+        struct cudnnBackendDescriptorStruct *config_entry = NULL;
+        cudnnStatus_t status = nvk_cudnn_backend_lookup(
+            descriptor, CUDNN_BACKEND_ENGINECFG_DESCRIPTOR, true,
+            &config_entry);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        (void)config_entry;
+        cudnnBackendDescriptor_t engine = NULL;
+        status = get_one_descriptor(descriptor, CUDNN_ATTR_ENGINECFG_ENGINE,
+                                    &engine);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        nvk_compiled_graph *graph = NULL;
+        status = get_engine_graph(engine, NULL, &graph);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        if (config_entry->context != graph->context)
+            return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+        if (is_workspace_size && graph->workspace_size > (size_t)INT64_MAX)
+            return CUDNN_STATUS_NOT_SUPPORTED;
+        *element_count = 1;
+        if (!requested_count)
+            return CUDNN_STATUS_SUCCESS;
+        if (!array_of_elements)
+            return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+        if (is_workspace_size)
+            *(int64_t *)array_of_elements = (int64_t)graph->workspace_size;
+        else
+            *(int32_t *)array_of_elements = 0;
+        return CUDNN_STATUS_SUCCESS;
+    }
+
+    /* Engine notes describe properties of the selected precompiled engine.
+     * This implementation has no additional numerical or behavior notes to
+     * report; an empty result is the truthful value for these attributes. */
+    if (attribute_name == CUDNN_ATTR_ENGINE_NUMERICAL_NOTE ||
+        attribute_name == CUDNN_ATTR_ENGINE_BEHAVIOR_NOTE) {
+        cudnnBackendAttributeType_t expected_type =
+            attribute_name == CUDNN_ATTR_ENGINE_NUMERICAL_NOTE
+                ? CUDNN_TYPE_NUMERICAL_NOTE
+                : CUDNN_TYPE_BEHAVIOR_NOTE;
+        if (attribute_type != expected_type)
+            return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
+        struct cudnnBackendDescriptorStruct *engine_entry = NULL;
+        cudnnStatus_t status = nvk_cudnn_backend_lookup(
+            descriptor, CUDNN_BACKEND_ENGINE_DESCRIPTOR, true,
+            &engine_entry);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        (void)engine_entry;
+        *element_count = 0;
+        return CUDNN_STATUS_SUCCESS;
+    }
+
+    if (attribute_name == CUDNN_ATTR_ENGINECFG_KNOB_CHOICES) {
+        if (attribute_type != CUDNN_TYPE_BACKEND_DESCRIPTOR)
+            return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
+        struct cudnnBackendDescriptorStruct *config_entry = NULL;
+        cudnnStatus_t status = nvk_cudnn_backend_lookup(
+            descriptor, CUDNN_BACKEND_ENGINECFG_DESCRIPTOR, true,
+            &config_entry);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        (void)config_entry;
+        *element_count = 0;
+        return CUDNN_STATUS_SUCCESS;
+    }
+
+    if (attribute_name ==
+        CUDNN_ATTR_KERNEL_CACHE_IS_ENGINECFG_KERNEL_CACHED) {
+        if (attribute_type != CUDNN_TYPE_BACKEND_DESCRIPTOR)
+            return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
+        if (!array_of_elements)
+            return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+        if (requested_count > 1)
+            return CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND;
+
+        struct cudnnBackendDescriptorStruct *cache_entry = NULL;
+        cudnnStatus_t status = nvk_cudnn_backend_lookup(
+            descriptor, CUDNN_BACKEND_KERNEL_CACHE_DESCRIPTOR, true,
+            &cache_entry);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        nvk_compiled_kernel_cache *cache = cache_entry->implementation_data;
+        if (!cache)
+            return CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED;
+
+        /* cuDNN's special query contract passes the ENGINECFG descriptor
+         * itself as array_of_elements, then returns the cached result in
+         * element_count. This cache binds graph identity but has no dynamic
+         * shape kernel entries, so a compatible config is not cached. */
+        cudnnBackendDescriptor_t config =
+            (cudnnBackendDescriptor_t)array_of_elements;
+        struct cudnnBackendDescriptorStruct *config_entry = NULL;
+        status = nvk_cudnn_backend_lookup(
+            config, CUDNN_BACKEND_ENGINECFG_DESCRIPTOR, true,
+            &config_entry);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        if (config_entry->context != cache->context)
+            return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+
+        cudnnBackendDescriptor_t engine = NULL;
+        status = get_one_descriptor(config, CUDNN_ATTR_ENGINECFG_ENGINE,
+                                    &engine);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        cudnnBackendDescriptor_t graph_descriptor = NULL;
+        nvk_compiled_graph *graph = NULL;
+        status = get_engine_graph(engine, &graph_descriptor, &graph);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        if (graph_descriptor != cache->graph_descriptor ||
+            graph != cache->graph || graph->context != cache->context)
+            return CUDNN_STATUS_BAD_PARAM;
+
+        *element_count = 0;
+        return CUDNN_STATUS_SUCCESS;
+    }
+
+    if (attribute_type != CUDNN_TYPE_BACKEND_DESCRIPTOR)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    struct cudnnBackendDescriptorStruct *entry = NULL;
+    if (attribute_name == CUDNN_ATTR_ENGINEHEUR_RESULTS) {
+        cudnnStatus_t status = nvk_cudnn_backend_lookup(
+            descriptor, CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR, true, &entry);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        nvk_heuristics_state *state = entry->implementation_data;
+        if (!state)
+            return CUDNN_STATUS_INTERNAL_ERROR;
+        *element_count = 1;
+        if (requested_count == 0)
+            return CUDNN_STATUS_SUCCESS;
+        cudnnBackendDescriptor_t config = NULL;
+        status = get_destination_descriptor(
+            array_of_elements, requested_count,
+            CUDNN_BACKEND_ENGINECFG_DESCRIPTOR, &config);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        return populate_engine_config(config, state->graph_descriptor);
+    }
+    if (attribute_name == CUDNN_ATTR_ENGINECFG_ENGINE) {
+        cudnnStatus_t status = nvk_cudnn_backend_lookup(
+            descriptor, CUDNN_BACKEND_ENGINECFG_DESCRIPTOR, true, &entry);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        cudnnBackendDescriptor_t source = NULL;
+        status = get_one_descriptor(descriptor, CUDNN_ATTR_ENGINECFG_ENGINE,
+                                    &source);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        *element_count = 1;
+        if (requested_count == 0)
+            return CUDNN_STATUS_SUCCESS;
+        cudnnBackendDescriptor_t target = NULL;
+        status = get_destination_descriptor(
+            array_of_elements, requested_count, CUDNN_BACKEND_ENGINE_DESCRIPTOR,
+            &target);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        return populate_engine_descriptor(target, source);
+    }
+    return CUDNN_STATUS_NOT_SUPPORTED;
+}
+
+cudnnStatus_t nvk_cudnn_graph_destroy_descriptor(
+    cudnnBackendDescriptor_t descriptor)
+{
+    struct cudnnBackendDescriptorStruct *entry = NULL;
+    cudnnStatus_t status = nvk_cudnn_backend_lookup(
+        descriptor, (cudnnBackendDescriptorType_t)-1, false, &entry);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (!entry->implementation_data)
+        return CUDNN_STATUS_SUCCESS;
+    switch (entry->type) {
+    case CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR: {
+        nvk_compiled_graph *graph = entry->implementation_data;
+        free(graph->nodes);
+        free(graph->virtual_uids);
+        free(graph);
+        break;
+    }
+    case CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR: {
+        nvk_compiled_plan *plan = entry->implementation_data;
+        free(plan->computed_uids);
+        free(plan->run_only_uids);
+        free(plan);
+        break;
+    }
+    case CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR:
+        free(entry->implementation_data);
+        break;
+    case CUDNN_BACKEND_KERNEL_CACHE_DESCRIPTOR:
+        free(entry->implementation_data);
+        break;
+    default:
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    }
+    entry->implementation_data = NULL;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+cudnnStatus_t nvk_cudnn_plan_get_view(cudnnBackendDescriptor_t descriptor,
+                                      nvk_cudnn_graph_plan_view *view)
+{
+    if (!view)
+        return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+    struct cudnnBackendDescriptorStruct *entry = NULL;
+    cudnnStatus_t status = nvk_cudnn_backend_lookup(
+        descriptor, CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR, true, &entry);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    nvk_compiled_plan *plan = entry->implementation_data;
+    if (!plan)
+        return CUDNN_STATUS_BAD_PARAM;
+    view->handle = plan->handle;
+    view->context = plan->context;
+    view->node_count = plan->graph->node_count;
+    view->workspace_size = plan->workspace_size;
+    view->computed_intermediate_count = plan->computed_count;
+    view->computed_intermediate_uids = plan->computed_uids;
+    view->run_only_intermediate_count = plan->run_only_count;
+    view->run_only_intermediate_uids = plan->run_only_uids;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+cudnnStatus_t nvk_cudnn_plan_validate_handle(
+    cudnnBackendDescriptor_t descriptor, cudnnHandle_t handle)
+{
+    struct cudnnBackendDescriptorStruct *entry = NULL;
+    cudnnStatus_t status = nvk_cudnn_backend_lookup(
+        descriptor, CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR, true, &entry);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    nvk_compiled_plan *plan = entry->implementation_data;
+    if (!plan || plan->handle != handle)
+        return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+    CUcontext context = NULL;
+    status = get_handle_context(handle, &context);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    return context == plan->context ? CUDNN_STATUS_SUCCESS
+                                    : CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+}
+
+cudnnStatus_t nvk_cudnn_plan_get_node(cudnnBackendDescriptor_t descriptor,
+                                      size_t index,
+                                      nvk_cudnn_graph_node_view *view)
+{
+    if (!view)
+        return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+    struct cudnnBackendDescriptorStruct *entry = NULL;
+    cudnnStatus_t status = nvk_cudnn_backend_lookup(
+        descriptor, CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR, true, &entry);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    nvk_compiled_plan *plan = entry->implementation_data;
+    if (!plan || index >= plan->graph->node_count)
+        return CUDNN_STATUS_BAD_PARAM;
+    *view = plan->graph->nodes[index];
+    return CUDNN_STATUS_SUCCESS;
+}

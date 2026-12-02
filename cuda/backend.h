@@ -32,9 +32,18 @@ uint32_t cuda_vk_context_device_id(const CudaVkContext *context);
 int cuda_vk_device_info(const CudaVkContext *context,
                        VkPhysicalDeviceProperties *properties,
                        VkPhysicalDeviceMemoryProperties *memory_properties);
+int cuda_vk_device_identity(
+    const CudaVkContext *context,
+    VkPhysicalDeviceIDProperties *id_properties,
+    VkPhysicalDevicePCIBusInfoPropertiesEXT *pci_bus_info,
+    int *pci_bus_info_available);
 /* Internal device-query bridge for the public CUDA Driver stubs. */
 int nvkCuDeviceGetVulkanInfo(VkPhysicalDeviceProperties *properties,
                              VkPhysicalDeviceMemoryProperties *memory_properties);
+int nvkCuGetDeviceIdentity(
+    VkPhysicalDeviceIDProperties *id_properties,
+    VkPhysicalDevicePCIBusInfoPropertiesEXT *pci_bus_info,
+    int *pci_bus_info_available);
 int cuda_vk_synchronize(CudaVkContext *context, char *error, size_t error_capacity);
 
 /* Kernel submissions share one Vulkan compute queue. serial is a monotonically

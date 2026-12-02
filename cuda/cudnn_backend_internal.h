@@ -1,0 +1,71 @@
+#ifndef NVK_CUDNN_BACKEND_INTERNAL_H
+#define NVK_CUDNN_BACKEND_INTERNAL_H
+
+#include "include/cudnn_backend.h"
+#include "cuda_subset.h"
+
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct nvk_cudnn_backend_attribute {
+  cudnnBackendAttributeName_t name;
+  cudnnBackendAttributeType_t type;
+  int64_t count;
+  void *values;
+} nvk_cudnn_backend_attribute;
+
+struct cudnnBackendDescriptorStruct {
+  uint64_t magic;
+  cudnnBackendDescriptorType_t type;
+  bool finalized;
+  bool client_released;
+  bool auto_destroy_when_unreferenced;
+  pthread_t owner;
+  CUcontext context;
+  nvk_cudnn_backend_attribute *attributes;
+  size_t attribute_count;
+  size_t dependent_count;
+  void *implementation_data;
+  struct cudnnBackendDescriptorStruct *next;
+};
+
+/* expected_type == (cudnnBackendDescriptorType_t)-1 skips the type check.
+ * Returned attribute arrays are borrowed and remain valid until the owning
+ * descriptor is changed or destroyed. */
+cudnnStatus_t nvk_cudnn_backend_lookup(
+    cudnnBackendDescriptor_t descriptor,
+    cudnnBackendDescriptorType_t expected_type, bool require_finalized,
+    struct cudnnBackendDescriptorStruct **entry_out);
+cudnnStatus_t nvk_cudnn_backend_get_attribute_data(
+    cudnnBackendDescriptor_t descriptor,
+    cudnnBackendAttributeName_t attribute_name,
+    cudnnBackendAttributeType_t attribute_type, const void **values_out,
+    int64_t *count_out);
+cudnnStatus_t nvk_cudnn_backend_create_internal(
+    cudnnBackendDescriptorType_t descriptor_type,
+    cudnnBackendDescriptor_t *descriptor_out);
+cudnnStatus_t nvk_cudnn_backend_create_owned_internal(
+    cudnnBackendDescriptorType_t descriptor_type,
+    cudnnBackendDescriptor_t *descriptor_out);
+cudnnStatus_t nvk_cudnn_backend_set_internal(
+    cudnnBackendDescriptor_t descriptor,
+    cudnnBackendAttributeName_t attribute_name,
+    cudnnBackendAttributeType_t attribute_type, int64_t element_count,
+    const void *array_of_elements);
+cudnnStatus_t nvk_cudnn_backend_mark_finalized(
+    cudnnBackendDescriptor_t descriptor);
+
+/* Implemented by cudnn_graph_plan.c. Graph-specific validation may add
+ * read-only attributes with the internal setter before marking finalization. */
+cudnnStatus_t nvk_cudnn_graph_finalize_descriptor(
+    cudnnBackendDescriptor_t descriptor);
+cudnnStatus_t nvk_cudnn_graph_get_attribute(
+    cudnnBackendDescriptor_t descriptor,
+    cudnnBackendAttributeName_t attribute_name,
+    cudnnBackendAttributeType_t attribute_type, int64_t *element_count,
+    void *array_of_elements);
+cudnnStatus_t nvk_cudnn_graph_destroy_descriptor(
+    cudnnBackendDescriptor_t descriptor);
+
+#endif

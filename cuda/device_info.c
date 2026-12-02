@@ -1,9 +1,13 @@
 #include "cuda_subset.h"
 
 #include "backend.h"
+#include "include/cuda_runtime_api.h"
+#include "runtime_internal.h"
 
 #include <limits.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
 static CUresult
 query_vulkan_device(CUdevice device,
@@ -140,4 +144,123 @@ cuDeviceTotalMem_v2(size_t *bytes, CUdevice device)
 
     *bytes = (size_t)total;
     return CUDA_SUCCESS;
+}
+
+cudaError_t
+nvkCuDeviceGetRuntimeProperties(struct cudaDeviceProp *output, int device)
+{
+    if (!output)
+        return cudaErrorInvalidValue;
+    if (device != 0)
+        return cudaErrorInvalidDevice;
+
+    VkPhysicalDeviceProperties vk_properties;
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    CUresult result = query_vulkan_device((CUdevice)device, &vk_properties,
+                                          &memory_properties);
+    if (result != CUDA_SUCCESS)
+        return result == CUDA_ERROR_INVALID_DEVICE ? cudaErrorInvalidDevice
+                                                  : cudaErrorNotSupported;
+
+    struct cudaDeviceProp properties;
+    memset(&properties, 0, sizeof(properties));
+    snprintf(properties.name, sizeof(properties.name), "%s",
+             vk_properties.deviceName);
+
+    uint64_t total_memory = 0;
+    for (uint32_t index = 0; index < memory_properties.memoryHeapCount; ++index) {
+        const VkMemoryHeap *heap = &memory_properties.memoryHeaps[index];
+        if ((heap->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0)
+            continue;
+        if (heap->size > SIZE_MAX - total_memory)
+            return cudaErrorUnknown;
+        total_memory += heap->size;
+    }
+    if (total_memory == 0)
+        return cudaErrorNotSupported;
+    properties.totalGlobalMem = (size_t)total_memory;
+
+    int major = 0;
+    int minor = 0;
+    result = compute_capability(&vk_properties, &major, &minor);
+    if (result != CUDA_SUCCESS)
+        return cudaErrorNotSupported;
+    properties.major = major;
+    properties.minor = minor;
+
+    int attribute = 0;
+    result = cuDeviceGetAttribute(&attribute,
+                                 CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                                 (CUdevice)device);
+    if (result != CUDA_SUCCESS || attribute <= 0)
+        return cudaErrorNotSupported;
+    properties.maxThreadsPerBlock = attribute;
+    for (int axis = 0; axis < 3; ++axis) {
+        static const CUdevice_attribute block_attributes[3] = {
+            CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X,
+            CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y,
+            CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z};
+        static const CUdevice_attribute grid_attributes[3] = {
+            CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
+            CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y,
+            CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z};
+        int block_dimension = 0;
+        int grid_dimension = 0;
+        result = cuDeviceGetAttribute(&block_dimension, block_attributes[axis],
+                                      (CUdevice)device);
+        if (result != CUDA_SUCCESS || block_dimension <= 0)
+            return cudaErrorNotSupported;
+        result = cuDeviceGetAttribute(&grid_dimension, grid_attributes[axis],
+                                      (CUdevice)device);
+        if (result != CUDA_SUCCESS || grid_dimension <= 0)
+            return cudaErrorNotSupported;
+        properties.maxThreadsDim[axis] = block_dimension;
+        properties.maxGridSize[axis] = grid_dimension;
+    }
+
+    result = cuDeviceGetAttribute(&attribute,
+                                 CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+                                 (CUdevice)device);
+    if (result != CUDA_SUCCESS || attribute <= 0)
+        return cudaErrorNotSupported;
+    properties.sharedMemPerBlock = (size_t)attribute;
+    properties.sharedMemPerBlockOptin = properties.sharedMemPerBlock;
+
+    VkPhysicalDeviceIDProperties id_properties = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+    };
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci_bus_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT,
+    };
+    int pci_bus_info_available = 0;
+    if (nvkCuGetDeviceIdentity(&id_properties, &pci_bus_info,
+                               &pci_bus_info_available) != 0)
+        return cudaErrorNotSupported;
+    int uuid_available = 0;
+    for (size_t index = 0; index < sizeof(id_properties.deviceUUID); ++index)
+        uuid_available |= id_properties.deviceUUID[index] != 0;
+    if (uuid_available)
+        memcpy(properties.uuid.bytes, id_properties.deviceUUID,
+               sizeof(properties.uuid.bytes));
+    if (pci_bus_info_available) {
+        properties.pciDomainID = (int)pci_bus_info.pciDomain;
+        properties.pciBusID = (int)pci_bus_info.pciBus;
+        properties.pciDeviceID = (int)pci_bus_info.pciDevice;
+    }
+
+    /* The imported device image and all tested kernels target the desktop
+     * RTX 3080. These values describe its CUDA architecture, not Vulkan queue
+     * concurrency. Fields without an established value stay zero. */
+    properties.warpSize = 32;
+    properties.totalConstMem = 64u * 1024u;
+    if (vk_properties.deviceID == 0x2206) {
+        properties.multiProcessorCount = 68;
+        properties.regsPerBlock = 65536;
+        properties.regsPerMultiprocessor = 65536;
+        properties.maxThreadsPerMultiProcessor = 1536;
+        properties.singleToDoublePrecisionPerfRatio = 64;
+    }
+
+    *output = properties;
+    return cudaSuccess;
 }

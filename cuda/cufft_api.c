@@ -22,6 +22,7 @@ struct nvk_cufft_plan {
     int batch;
     cufftType type;
     CUcontext context;
+    unsigned long long context_id;
     cudaStream_t stream;
     CUmodule module;
     CUfunction bit_reverse;
@@ -40,20 +41,27 @@ struct nvk_cufft_plan {
 };
 
 static CUcontext g_context;
+static unsigned long long g_context_id;
 static uint32_t g_max_kernel_elements;
 static cufftHandle g_next_handle = 1;
 static struct nvk_cufft_plan *g_plans;
 
-/* Context destruction releases its modules and device allocations in the
- * Driver. Once a new, non-reused public context handle is current, discard
- * only the stale host registry nodes; never pass their freed GPU handles back
- * to the Driver. */
-static void discard_plans_from_other_contexts(CUcontext current_context)
+/* Primary and explicit contexts can both remain live. Keep plans bound to
+ * either one; discard only host records whose owning context no longer exists.
+ * Context destruction already released every module and device allocation, so
+ * stale GPU handles must not be passed back to the Driver. */
+static void discard_destroyed_context_plans(void)
 {
     struct nvk_cufft_plan **link = &g_plans;
     while (*link) {
         struct nvk_cufft_plan *plan = *link;
-        if (plan->context == current_context) {
+        unsigned long long context_id = 0;
+        CUresult result = cuCtxGetId(plan->context, &context_id);
+        if (result == CUDA_SUCCESS && context_id == plan->context_id) {
+            link = &plan->next;
+            continue;
+        }
+        if (result != CUDA_ERROR_INVALID_CONTEXT) {
             link = &plan->next;
             continue;
         }
@@ -130,9 +138,9 @@ static cufftResult query_kernel_element_limit(int device,
     return CUFFT_SUCCESS;
 }
 
-/* Let the Driver API enforce its owner-thread rule. Public context handles
- * are stable and never reused, so an old plan can be invalidated when the
- * caller destroys its context and creates a replacement on the same thread. */
+/* Let the Driver API enforce its owner-thread rule. A plan is usable only
+ * while its owning context is current, but other still-live contexts keep
+ * their plans for a later switch back. */
 static cufftResult require_owner(void)
 {
     int device = 0;
@@ -144,16 +152,21 @@ static cufftResult require_owner(void)
     if (result != CUDA_SUCCESS || !current_context)
         return result != CUDA_SUCCESS ? map_driver_error(result)
                                       : CUFFT_SETUP_FAILED;
+    unsigned long long current_context_id = 0;
+    result = cuCtxGetId(current_context, &current_context_id);
+    if (result != CUDA_SUCCESS)
+        return map_driver_error(result);
 
-    if (current_context != g_context) {
+    if (current_context != g_context || current_context_id != g_context_id) {
         uint32_t element_limit = 0;
         cufftResult status = query_kernel_element_limit(device, &element_limit);
         if (status != CUFFT_SUCCESS)
             return status;
         g_context = current_context;
+        g_context_id = current_context_id;
         g_max_kernel_elements = element_limit;
-        discard_plans_from_other_contexts(current_context);
     }
+    discard_destroyed_context_plans();
     return CUFFT_SUCCESS;
 }
 
@@ -204,7 +217,7 @@ static cufftResult validate_plan(cufftHandle id, struct nvk_cufft_plan **out)
     struct nvk_cufft_plan *plan = find_plan(id);
     if (!plan)
         return CUFFT_INVALID_PLAN;
-    if (plan->context != g_context)
+    if (plan->context != g_context || plan->context_id != g_context_id)
         return CUFFT_INVALID_PLAN;
     *out = plan;
     return CUFFT_SUCCESS;
@@ -549,6 +562,7 @@ cufftResult CUFFTAPI cufftPlan1d(cufftHandle *plan_out,
     plan->batch = batch;
     plan->type = type;
     plan->context = g_context;
+    plan->context_id = g_context_id;
     plan->complex_bytes = complex_bytes;
     plan->real_bytes = real_bytes;
 

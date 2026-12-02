@@ -262,8 +262,17 @@ static cudaError_t initialize_runtime(void)
     return from_driver(cuInit(0));
 }
 
+cudaError_t CUDARTAPI cudaRuntimeGetVersion(int *version)
+{
+    if (!version)
+        return remember_error(cudaErrorInvalidValue);
+    *version = 12090; /* Runtime ABI selected at build time, independent of the loaded ICD. */
+    return cudaSuccess;
+}
+
 cudaError_t cuda_runtime_ensure_context(void)
 {
+    static CUcontext runtime_primary_context;
     CUcontext current = NULL;
     CUdevice device = 0;
     CUresult result = cuInit(0);
@@ -276,12 +285,28 @@ cudaError_t cuda_runtime_ensure_context(void)
     if (current)
         return cudaSuccess;
 
+    if (runtime_primary_context) {
+        result = cuCtxSetCurrent(runtime_primary_context);
+        if (result == CUDA_SUCCESS)
+            return cudaSuccess;
+        runtime_primary_context = NULL;
+    }
+
     result = cuDeviceGet(&device, g_current_device);
     if (result != CUDA_SUCCESS)
         return remember_error(from_driver(result));
 
-    result = cuCtxCreate_v2(&current, 0, device);
-    return remember_error(from_driver(result));
+    result = cuDevicePrimaryCtxRetain(&runtime_primary_context, device);
+    if (result != CUDA_SUCCESS)
+        return remember_error(from_driver(result));
+
+    result = cuCtxSetCurrent(runtime_primary_context);
+    if (result != CUDA_SUCCESS) {
+        (void)cuDevicePrimaryCtxRelease_v2(device);
+        runtime_primary_context = NULL;
+        return remember_error(from_driver(result));
+    }
+    return cudaSuccess;
 }
 
 cudaError_t CUDARTAPI cudaGetDeviceCount(int *count)
@@ -331,10 +356,33 @@ cudaError_t CUDARTAPI cudaDeviceGetAttribute(int *value,
     if (error != cudaSuccess)
         return error;
 
+    if (attribute == cudaDevAttrMultiProcessorCount) {
+        struct cudaDeviceProp properties;
+        error = cudaGetDeviceProperties_v2(&properties, device);
+        if (error != cudaSuccess)
+            return error;
+        *value = properties.multiProcessorCount;
+        return cudaSuccess;
+    }
+
     CUresult result = cuDeviceGetAttribute(value,
                                            (CUdevice_attribute)attribute,
                                            (CUdevice)device);
     return remember_error(from_driver(result));
+}
+
+cudaError_t CUDARTAPI cudaGetDeviceProperties_v2(struct cudaDeviceProp *prop,
+                                                  int device)
+{
+    if (!prop)
+        return remember_error(cudaErrorInvalidValue);
+    if (device != 0)
+        return remember_error(cudaErrorInvalidDevice);
+
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    return remember_error(nvkCuDeviceGetRuntimeProperties(prop, device));
 }
 
 cudaError_t CUDARTAPI cudaMalloc(void **device_pointer, size_t bytes)
@@ -643,6 +691,59 @@ cudaError_t CUDARTAPI cudaStreamWaitEvent(cudaStream_t stream,
         return error;
     return remember_error(from_driver(
         cuStreamWaitEvent(stream, event, flags)));
+}
+
+cudaError_t CUDARTAPI cudaPointerGetAttributes(struct cudaPointerAttributes *attributes,
+                                                const void *pointer)
+{
+    if (!attributes || !pointer)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    RuntimeCopyPointerInfo info;
+    error = classify_memcpy_pointer(pointer, &info);
+    if (error != cudaSuccess)
+        return remember_error(error);
+    struct cudaPointerAttributes result = {0};
+    if (info.type == RUNTIME_COPY_DEVICE) {
+        result.type = cudaMemoryTypeDevice;
+        result.device = g_current_device;
+        result.devicePointer = (void *)pointer;
+    } else {
+        result.type = info.type == RUNTIME_COPY_HOST_PINNED
+                          ? cudaMemoryTypeHost : cudaMemoryTypeUnregistered;
+        result.device = info.type == RUNTIME_COPY_HOST_PINNED ? g_current_device : -1;
+        result.hostPointer = (void *)pointer;
+    }
+    *attributes = result;
+    return cudaSuccess;
+}
+
+cudaError_t CUDARTAPI cudaStreamIsCapturing(cudaStream_t stream,
+                                           enum cudaStreamCaptureStatus *status)
+{
+    if (!status)
+        return remember_error(cudaErrorInvalidValue);
+    unsigned int flags = 0;
+    /* CUDA uses handle 1 for the explicit legacy default stream. */
+    cudaError_t error = cudaStreamGetFlags((uintptr_t)stream == 1 ? NULL : stream, &flags);
+    if (error == cudaSuccess)
+        *status = cudaStreamCaptureStatusNone;
+    return error;
+}
+
+cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v2(
+    cudaStream_t stream, enum cudaStreamCaptureStatus *status,
+    unsigned long long *id, cudaGraph_t *graph,
+    const cudaGraphNode_t **dependencies, size_t *dependency_count)
+{
+    /* CUDA defines these additional outputs only during active capture. */
+    (void)id;
+    (void)graph;
+    (void)dependencies;
+    (void)dependency_count;
+    return cudaStreamIsCapturing(stream, status);
 }
 
 cudaError_t CUDARTAPI cudaStreamGetFlags(cudaStream_t stream,

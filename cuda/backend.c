@@ -71,6 +71,9 @@ struct CudaVkContext {
     VkPhysicalDeviceMemoryProperties memory_properties;
     VkPhysicalDeviceProperties properties;
     VkPhysicalDeviceDriverProperties driver_properties;
+    VkPhysicalDeviceIDProperties id_properties;
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci_bus_info;
+    int pci_bus_info_available;
     VkPhysicalDeviceFeatures2 features;
     VkPhysicalDeviceBufferDeviceAddressFeatures address_features;
     struct CudaVkFunctions vk;
@@ -268,12 +271,15 @@ load_device_dispatch(CudaVkContext *context, char *error, size_t capacity)
 }
 
 static int
-device_has_extension(CudaVkContext *context, const char *extension_name,
-                     char *error, size_t capacity)
+device_has_extension(CudaVkContext *context,
+                     VkPhysicalDevice physical_device,
+                     const char *extension_name,
+                     char *error,
+                     size_t capacity)
 {
     uint32_t count = 0;
     VkResult result = context->vk.EnumerateDeviceExtensionProperties(
-        context->physical_device, NULL, &count, NULL);
+        physical_device, NULL, &count, NULL);
     if (result != VK_SUCCESS)
         return vk_error(error, capacity, "vkEnumerateDeviceExtensionProperties", result);
 
@@ -282,7 +288,7 @@ device_has_extension(CudaVkContext *context, const char *extension_name,
         return set_error(error, capacity, "out of memory listing Vulkan device extensions");
 
     result = context->vk.EnumerateDeviceExtensionProperties(
-        context->physical_device, NULL, &count, extensions);
+        physical_device, NULL, &count, extensions);
     if (result != VK_SUCCESS) {
         free(extensions);
         return vk_error(error, capacity, "vkEnumerateDeviceExtensionProperties", result);
@@ -322,10 +328,24 @@ select_physical_device(CudaVkContext *context, char *error, size_t capacity)
         VkPhysicalDeviceDriverProperties driver = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
         };
+        VkPhysicalDevicePCIBusInfoPropertiesEXT pci_bus_info = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT,
+        };
+        VkPhysicalDeviceIDProperties id_properties = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+            .pNext = &pci_bus_info,
+        };
         VkPhysicalDeviceProperties2 properties = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
             .pNext = &driver,
         };
+        char pci_extension_error[256] = {0};
+        int has_pci_bus_info = device_has_extension(
+            context, devices[i], VK_EXT_PCI_BUS_INFO_EXTENSION_NAME,
+            pci_extension_error, sizeof(pci_extension_error));
+        if (has_pci_bus_info != 1)
+            id_properties.pNext = NULL;
+        driver.pNext = &id_properties;
         context->vk.GetPhysicalDeviceProperties2(devices[i], &properties);
         if (properties.properties.vendorID != 0x10de)
             continue;
@@ -338,6 +358,10 @@ select_physical_device(CudaVkContext *context, char *error, size_t capacity)
         context->physical_device = devices[i];
         context->properties = properties.properties;
         context->driver_properties = driver;
+        context->id_properties = id_properties;
+        context->id_properties.pNext = NULL;
+        context->pci_bus_info = pci_bus_info;
+        context->pci_bus_info_available = has_pci_bus_info == 1;
         break;
     }
     free(devices);
@@ -353,7 +377,9 @@ select_physical_device(CudaVkContext *context, char *error, size_t capacity)
     if (!context->address_features.bufferDeviceAddress)
         return set_error(error, capacity, "NVK device does not support buffer device addresses");
 
-    int has_nvx = device_has_extension(context, VK_NVX_BINARY_IMPORT_EXTENSION_NAME, error, capacity);
+    int has_nvx = device_has_extension(context, context->physical_device,
+                                       VK_NVX_BINARY_IMPORT_EXTENSION_NAME,
+                                       error, capacity);
     if (has_nvx < 0)
         return -1;
     if (!has_nvx)
@@ -928,6 +954,25 @@ cuda_vk_device_info(const CudaVkContext *context,
         *properties = context->properties;
     if (memory_properties)
         *memory_properties = context->memory_properties;
+    return 0;
+}
+
+int
+cuda_vk_device_identity(
+    const CudaVkContext *context,
+    VkPhysicalDeviceIDProperties *id_properties,
+    VkPhysicalDevicePCIBusInfoPropertiesEXT *pci_bus_info,
+    int *pci_bus_info_available)
+{
+    if (!context || !id_properties || !pci_bus_info_available)
+        return -1;
+    *id_properties = context->id_properties;
+    id_properties->pNext = NULL;
+    *pci_bus_info_available = context->pci_bus_info_available;
+    if (pci_bus_info && context->pci_bus_info_available)
+        *pci_bus_info = context->pci_bus_info;
+    else if (pci_bus_info)
+        memset(pci_bus_info, 0, sizeof(*pci_bus_info));
     return 0;
 }
 

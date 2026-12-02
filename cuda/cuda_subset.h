@@ -7,11 +7,11 @@
 /* Experimental subset of the CUDA Driver API backed by the packaged NVK ICD.
  * This is not the complete NVIDIA Driver API. The thread that first calls
  * cuInit owns stateful calls; calls from other threads return
- * CUDA_ERROR_NOT_SUPPORTED. It permits one current context (created with
- * flags == 0), synchronous device memory operations plus queued async copies
- * and fill, including pinned host allocations. Streams are ordered on one
- * shared Vulkan queue, with API-level stream serial tracking. Events use
- * completion serials on that queue. Modules
+ * CUDA_ERROR_NOT_SUPPORTED. It permits one current context (explicit or
+ * primary), one live explicit context, synchronous device memory operations
+ * plus queued async copies and fill, including pinned host allocations.
+ * Streams are ordered on one shared Vulkan queue, with API-level serial
+ * tracking. Events use completion serials on that queue. Modules
  * accept compatible ELF64 CUDA cubins (EM_CUDA 190) and uncompressed
  * sm_86 cubin fatbins. Optional bounded PTX loading from a file or memory
  * uses the sidecar nvJitLink helper; cuModuleLoadDataEx accepts zero JIT
@@ -25,6 +25,7 @@ typedef int CUdevice;
 typedef int CUjit_option;
 typedef uint64_t CUdeviceptr;
 typedef struct CUctx_st *CUcontext;
+typedef struct CUgreenCtx_st *CUgreenCtx;
 typedef struct CUmod_st *CUmodule;
 typedef struct CUfunc_st *CUfunction;
 typedef struct CUstream_st *CUstream;
@@ -97,6 +98,11 @@ CUresult cuDeviceGetName(char *name, int length, CUdevice device);
 CUresult cuDeviceGetAttribute(int *value, CUdevice_attribute attribute, CUdevice device);
 CUresult cuDeviceComputeCapability(int *major, int *minor, CUdevice device);
 CUresult cuDeviceTotalMem_v2(size_t *bytes, CUdevice device);
+CUresult cuDevicePrimaryCtxRetain(CUcontext *context, CUdevice device);
+CUresult cuDevicePrimaryCtxRelease_v2(CUdevice device);
+CUresult cuDevicePrimaryCtxGetState(CUdevice device,
+                                    unsigned int *flags,
+                                    int *active);
 
 CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device);
 CUresult cuCtxDestroy_v2(CUcontext context);
@@ -112,6 +118,10 @@ CUresult cuStreamQuery(CUstream stream);
 CUresult cuStreamSynchronize(CUstream stream);
 CUresult cuStreamGetFlags(CUstream stream, unsigned int *flags);
 CUresult cuStreamGetPriority(CUstream stream, int *priority);
+CUresult cuStreamGetCtx(CUstream stream, CUcontext *context);
+CUresult cuStreamGetCtx_v2(CUstream stream,
+                           CUcontext *context,
+                           CUgreenCtx *green_context);
 CUresult cuStreamWaitEvent(CUstream stream, CUevent event, unsigned int flags);
 
 CUresult cuEventCreate(CUevent *event, unsigned int flags);
@@ -189,6 +199,7 @@ CUresult cuGetErrorString(CUresult error, const char **description);
 #define cuMemcpyDtoDAsync cuMemcpyDtoDAsync_v2
 #define cuMemGetAddressRange cuMemGetAddressRange_v2
 #define cuDeviceTotalMem cuDeviceTotalMem_v2
+#define cuDevicePrimaryCtxRelease cuDevicePrimaryCtxRelease_v2
 #endif
 
 #ifdef __cplusplus

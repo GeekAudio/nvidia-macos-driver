@@ -1,0 +1,177 @@
+#include "include/cuda_runtime_api.h"
+
+#include "cuda_subset.h"
+
+#include <stdbool.h>
+#include <string.h>
+
+/* This runtime subset is based on the CUDA 12.9 ABI. Do not resolve a
+ * requested future ABI until its exact signatures have been verified. */
+enum { NVK_CUDART_ENTRYPOINT_VERSION = 12090 };
+
+typedef enum DriverEntryPointId {
+    DRIVER_ENTRY_CU_DEVICE_GET,
+    DRIVER_ENTRY_CU_CTX_GET_CURRENT,
+    DRIVER_ENTRY_CU_CTX_SET_CURRENT,
+    DRIVER_ENTRY_CU_DEVICE_PRIMARY_CTX_RETAIN,
+    DRIVER_ENTRY_CU_STREAM_GET_CTX,
+    DRIVER_ENTRY_CU_STREAM_GET_CTX_V2
+} DriverEntryPointId;
+
+/* POSIX platforms used by this project represent function and object pointers
+ * with the same size. Keeping the function pointer types in this union avoids
+ * guessing a callable signature when returning an entry point. */
+typedef union DriverEntryPointAddress {
+    void *object;
+    CUresult (*device_get)(CUdevice *, int);
+    CUresult (*ctx_get_current)(CUcontext *);
+    CUresult (*ctx_set_current)(CUcontext);
+    CUresult (*device_primary_ctx_retain)(CUcontext *, CUdevice);
+    CUresult (*stream_get_ctx)(CUstream, CUcontext *);
+    CUresult (*stream_get_ctx_v2)(CUstream, CUcontext *, CUgreenCtx *);
+} DriverEntryPointAddress;
+
+_Static_assert(sizeof(DriverEntryPointAddress) == sizeof(void *),
+               "Driver function pointers must match the platform pointer ABI");
+
+static bool valid_entrypoint_flags(unsigned long long flags)
+{
+    return flags == cudaEnableDefault ||
+           flags == cudaEnableLegacyStream ||
+           flags == cudaEnablePerThreadDefaultStream;
+}
+
+static bool lookup_driver_entrypoint(const char *symbol,
+                                     DriverEntryPointId *entrypoint,
+                                     unsigned int *introduced_version)
+{
+    if (strcmp(symbol, "cuDeviceGet") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_DEVICE_GET;
+        *introduced_version = 2000;
+    } else if (strcmp(symbol, "cuCtxGetCurrent") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_CTX_GET_CURRENT;
+        *introduced_version = 4000;
+    } else if (strcmp(symbol, "cuCtxSetCurrent") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_CTX_SET_CURRENT;
+        *introduced_version = 4000;
+    } else if (strcmp(symbol, "cuDevicePrimaryCtxRetain") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_DEVICE_PRIMARY_CTX_RETAIN;
+        *introduced_version = 7000;
+    } else if (strcmp(symbol, "cuStreamGetCtx") == 0) {
+        /* CUDA 12.5 introduced the three-argument cuStreamGetCtx_v2 ABI. */
+        *entrypoint = DRIVER_ENTRY_CU_STREAM_GET_CTX;
+        *introduced_version = 9020;
+    } else if (strcmp(symbol, "cuStreamGetCtx_v2") == 0) {
+        *entrypoint = DRIVER_ENTRY_CU_STREAM_GET_CTX_V2;
+        *introduced_version = 12050;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static void *driver_entrypoint_address(DriverEntryPointId entrypoint,
+                                      unsigned int cuda_version)
+{
+    DriverEntryPointAddress address = { .object = NULL };
+
+    switch (entrypoint) {
+    case DRIVER_ENTRY_CU_DEVICE_GET:
+        address.device_get = cuDeviceGet;
+        break;
+    case DRIVER_ENTRY_CU_CTX_GET_CURRENT:
+        address.ctx_get_current = cuCtxGetCurrent;
+        break;
+    case DRIVER_ENTRY_CU_CTX_SET_CURRENT:
+        address.ctx_set_current = cuCtxSetCurrent;
+        break;
+    case DRIVER_ENTRY_CU_DEVICE_PRIMARY_CTX_RETAIN:
+        address.device_primary_ctx_retain = cuDevicePrimaryCtxRetain;
+        break;
+    case DRIVER_ENTRY_CU_STREAM_GET_CTX:
+        if (cuda_version >= 12050)
+            address.stream_get_ctx_v2 = cuStreamGetCtx_v2;
+        else
+            address.stream_get_ctx = cuStreamGetCtx;
+        break;
+    case DRIVER_ENTRY_CU_STREAM_GET_CTX_V2:
+        address.stream_get_ctx_v2 = cuStreamGetCtx_v2;
+        break;
+    }
+    return address.object;
+}
+
+cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion(
+    const char *symbol,
+    void **funcPtr,
+    unsigned int cudaVersion,
+    unsigned long long flags,
+    enum cudaDriverEntryPointQueryResult *driverStatus)
+{
+    DriverEntryPointId entrypoint;
+    unsigned int introduced_version;
+
+    if (funcPtr)
+        *funcPtr = NULL;
+    if (!symbol || !funcPtr || cudaVersion == 0 ||
+        !valid_entrypoint_flags(flags))
+        return cudaErrorInvalidValue;
+
+    if (!lookup_driver_entrypoint(symbol, &entrypoint, &introduced_version)) {
+        if (driverStatus)
+            *driverStatus = cudaDriverEntryPointSymbolNotFound;
+        return cudaSuccess;
+    }
+
+    if (cudaVersion < introduced_version ||
+        cudaVersion > NVK_CUDART_ENTRYPOINT_VERSION) {
+        if (driverStatus)
+            *driverStatus = cudaDriverEntryPointVersionNotSufficent;
+        return cudaSuccess;
+    }
+
+    *funcPtr = driver_entrypoint_address(entrypoint, cudaVersion);
+    if (!*funcPtr) {
+        if (driverStatus)
+            *driverStatus = cudaDriverEntryPointSymbolNotFound;
+        return cudaSuccess;
+    }
+
+    if (driverStatus)
+        *driverStatus = cudaDriverEntryPointSuccess;
+    return cudaSuccess;
+}
+
+cudaError_t CUDARTAPI cudaGetDriverEntryPoint(
+    const char *symbol,
+    void **funcPtr,
+    unsigned long long flags,
+    enum cudaDriverEntryPointQueryResult *driverStatus)
+{
+    return cudaGetDriverEntryPointByVersion(symbol, funcPtr,
+                                             NVK_CUDART_ENTRYPOINT_VERSION,
+                                             flags, driverStatus);
+}
+
+/* CUDA's public header redirects these names when the caller requests
+ * per-thread default-stream semantics. The subset treats the special stream
+ * handles equivalently, so the same validated resolver serves both modes. */
+cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion_ptsz(
+    const char *symbol,
+    void **funcPtr,
+    unsigned int cudaVersion,
+    unsigned long long flags,
+    enum cudaDriverEntryPointQueryResult *driverStatus)
+{
+    return cudaGetDriverEntryPointByVersion(symbol, funcPtr, cudaVersion,
+                                             flags, driverStatus);
+}
+
+cudaError_t CUDARTAPI cudaGetDriverEntryPoint_ptsz(
+    const char *symbol,
+    void **funcPtr,
+    unsigned long long flags,
+    enum cudaDriverEntryPointQueryResult *driverStatus)
+{
+    return cudaGetDriverEntryPoint(symbol, funcPtr, flags, driverStatus);
+}

@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include <cuda.h>
 #include <cstdio>
 #include <cstdint>
 #include <cmath>
@@ -27,6 +28,188 @@ static bool check_query(cudaError_t error, const char *operation)
     if (error == cudaSuccess || error == cudaErrorNotReady)
         return true;
     return check(error, operation);
+}
+
+using StreamGetCtxV1 = CUresult (*)(CUstream, CUcontext *);
+using StreamGetCtxV2 = CUresult (*)(CUstream, CUcontext *, CUgreenCtx *);
+
+static bool check_driver(CUresult result, const char *operation)
+{
+    if (result == CUDA_SUCCESS)
+        return true;
+    std::fprintf(stderr, "%s failed with Driver result %d\n",
+                 operation, result);
+    return false;
+}
+
+static bool test_primary_explicit_context_and_stream_abi()
+{
+    CUdevice device = -1;
+    CUcontext runtime_primary = nullptr;
+    CUcontext retained_primary = nullptr;
+    CUcontext explicit_context = nullptr;
+    CUcontext current = nullptr;
+    CUcontext stream_context = nullptr;
+    CUstream driver_stream = nullptr;
+    cudaStream_t runtime_stream = nullptr;
+    CUgreenCtx green_context = reinterpret_cast<CUgreenCtx>(uintptr_t{1});
+    unsigned int primary_flags = ~0u;
+    int primary_active = 0;
+    int ordinal = -1;
+    unsigned long long context_id = 0;
+    void *legacy_entry = nullptr;
+    void *versioned_entry = nullptr;
+    void *direct_versioned_entry = nullptr;
+    enum cudaDriverEntryPointQueryResult query_result =
+        cudaDriverEntryPointSymbolNotFound;
+    StreamGetCtxV1 get_ctx_v1 = nullptr;
+    StreamGetCtxV2 get_ctx_v2 = nullptr;
+    StreamGetCtxV2 get_ctx_v2_direct = nullptr;
+    bool retained = false;
+    bool passed = false;
+
+    if (!check_driver(cuInit(0), "cuInit") ||
+        !check_driver(cuCtxGetCurrent(&runtime_primary),
+                      "cuCtxGetCurrent(runtime primary)") ||
+        !runtime_primary ||
+        !check_driver(cuDeviceGet(&device, 0), "cuDeviceGet"))
+        goto cleanup;
+    if (!check_driver(cuDevicePrimaryCtxRetain(&retained_primary, device),
+                      "cuDevicePrimaryCtxRetain"))
+        goto cleanup;
+    retained = true;
+    if (retained_primary != runtime_primary) {
+        std::fprintf(stderr, "Runtime and Driver primary handles differ\n");
+        goto cleanup;
+    }
+
+    if (!check_driver(cuDevicePrimaryCtxGetState(
+                          device, &primary_flags, &primary_active),
+                      "cuDevicePrimaryCtxGetState") ||
+        primary_flags != 0 || !primary_active ||
+        !check(cudaStreamCreateWithFlags(&runtime_stream,
+                                         cudaStreamNonBlocking),
+               "cudaStreamCreateWithFlags(context test)"))
+        goto cleanup;
+    driver_stream = reinterpret_cast<CUstream>(runtime_stream);
+
+    query_result = cudaDriverEntryPointSymbolNotFound;
+    if (!check(cudaGetDriverEntryPointByVersion(
+                   "cuStreamGetCtx", &legacy_entry, 12000,
+                   cudaEnableDefault, &query_result),
+               "resolve CUDA 12.0 cuStreamGetCtx") ||
+        query_result != cudaDriverEntryPointSuccess || !legacy_entry)
+        goto cleanup;
+    get_ctx_v1 = reinterpret_cast<StreamGetCtxV1>(legacy_entry);
+
+    query_result = cudaDriverEntryPointSymbolNotFound;
+    if (!check(cudaGetDriverEntryPointByVersion(
+                   "cuStreamGetCtx", &versioned_entry, 12050,
+                   cudaEnableDefault, &query_result),
+               "resolve CUDA 12.5 cuStreamGetCtx") ||
+        query_result != cudaDriverEntryPointSuccess || !versioned_entry ||
+        versioned_entry == legacy_entry) {
+        std::fprintf(stderr, "CUDA 12.5 resolver did not select the v2 ABI\n");
+        goto cleanup;
+    }
+    get_ctx_v2 = reinterpret_cast<StreamGetCtxV2>(versioned_entry);
+
+    query_result = cudaDriverEntryPointSymbolNotFound;
+    if (!check(cudaGetDriverEntryPointByVersion(
+                   "cuStreamGetCtx_v2", &direct_versioned_entry, 12050,
+                   cudaEnableDefault, &query_result),
+               "resolve cuStreamGetCtx_v2") ||
+        query_result != cudaDriverEntryPointSuccess ||
+        direct_versioned_entry != versioned_entry)
+        goto cleanup;
+    get_ctx_v2_direct = reinterpret_cast<StreamGetCtxV2>(direct_versioned_entry);
+
+    if (!check_driver(cuStreamGetCtx(driver_stream, &stream_context),
+                      "cuStreamGetCtx") ||
+        stream_context != runtime_primary ||
+        !check_driver(get_ctx_v1(driver_stream, &stream_context),
+                      "resolved two-argument cuStreamGetCtx") ||
+        stream_context != runtime_primary ||
+        !check_driver(get_ctx_v2(driver_stream, &stream_context,
+                                 &green_context),
+                      "resolved three-argument cuStreamGetCtx") ||
+        stream_context != runtime_primary || green_context != nullptr ||
+        !check_driver(get_ctx_v2_direct(driver_stream, &stream_context,
+                                       &green_context),
+                      "resolved cuStreamGetCtx_v2") ||
+        stream_context != runtime_primary || green_context != nullptr)
+        goto cleanup;
+
+    if (!check_driver(cuCtxCreate_v2(&explicit_context, 0, device),
+                      "cuCtxCreate_v2(explicit)") ||
+        !explicit_context || explicit_context == runtime_primary ||
+        !check_driver(cuCtxGetId(runtime_primary, &context_id),
+                      "cuCtxGetId(noncurrent primary)") ||
+        context_id != static_cast<unsigned long long>(
+                          reinterpret_cast<uintptr_t>(runtime_primary)) ||
+        !check_driver(cuCtxGetId(explicit_context, &context_id),
+                      "cuCtxGetId(explicit)") ||
+        context_id != static_cast<unsigned long long>(
+                          reinterpret_cast<uintptr_t>(explicit_context)) ||
+        !check_driver(cuStreamGetCtx(driver_stream, &stream_context),
+                      "stream context while explicit context is current") ||
+        stream_context != runtime_primary ||
+        !check_driver(cuStreamGetCtx(nullptr, &stream_context),
+                      "default stream context") ||
+        stream_context != explicit_context)
+        goto cleanup;
+
+    if (!check_driver(cuCtxSetCurrent(runtime_primary),
+                      "cuCtxSetCurrent(primary)") ||
+        !check_driver(cuCtxGetId(explicit_context, &context_id),
+                      "cuCtxGetId(noncurrent explicit)") ||
+        context_id != static_cast<unsigned long long>(
+                          reinterpret_cast<uintptr_t>(explicit_context)) ||
+        !check_driver(cuCtxDestroy_v2(explicit_context),
+                      "cuCtxDestroy_v2(explicit)"))
+        goto cleanup;
+    explicit_context = nullptr;
+    if (!check_driver(cuCtxGetCurrent(&current),
+                      "current context after explicit destroy") ||
+        current != runtime_primary ||
+        !check_driver(cuStreamGetCtx(driver_stream, &stream_context),
+                      "primary stream after explicit destroy") ||
+        stream_context != runtime_primary)
+        goto cleanup;
+
+    if (!check_driver(cuDevicePrimaryCtxRelease_v2(device),
+                      "cuDevicePrimaryCtxRelease_v2(extra retain)"))
+        goto cleanup;
+    retained = false;
+    if (!check_driver(cuCtxSetCurrent(nullptr), "cuCtxSetCurrent(NULL)") ||
+        !check_driver(cuCtxGetCurrent(&current),
+                      "cuCtxGetCurrent after clearing") ||
+        current != nullptr ||
+        !check(cudaGetDevice(&ordinal), "cudaGetDevice(primary rebind)") ||
+        ordinal != 0 ||
+        !check_driver(cuCtxGetCurrent(&current),
+                      "cuCtxGetCurrent after Runtime rebind") ||
+        current != runtime_primary ||
+        !check(cudaStreamDestroy(runtime_stream),
+               "cudaStreamDestroy(context test)"))
+        goto cleanup;
+    runtime_stream = nullptr;
+    passed = true;
+
+cleanup:
+    if (explicit_context)
+        (void)cuCtxDestroy_v2(explicit_context);
+    if (runtime_primary)
+        (void)cuCtxSetCurrent(runtime_primary);
+    if (runtime_stream)
+        (void)cudaStreamDestroy(runtime_stream);
+    if (retained)
+        (void)cuDevicePrimaryCtxRelease_v2(device);
+    if (passed)
+        std::puts("PASS primary/explicit contexts and CUDA 12.0/12.5 stream entry points");
+    else
+        std::fprintf(stderr, "FAIL primary/explicit context regression\n");
+    return passed;
 }
 
 #define TRY(call)                                                             \
@@ -168,6 +351,9 @@ int main()
     }
 
     do {
+        TRY(cudaSetDevice(0));
+        if (!test_primary_explicit_context_and_stream_abi())
+            goto cleanup;
         TRY(cudaStreamCreateWithFlags(&first_stream, cudaStreamNonBlocking));
         TRY(cudaStreamCreateWithFlags(&second_stream, cudaStreamNonBlocking));
         TRY(cudaStreamGetFlags(first_stream, &stream_flags));

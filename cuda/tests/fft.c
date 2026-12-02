@@ -788,6 +788,182 @@ static int test_context_lifetime(void)
     return 1;
 }
 
+static int run_context_c2c_roundtrip(cufftHandle plan,
+                                    cufftComplex *device_input,
+                                    cufftComplex *device_output,
+                                    const char *name)
+{
+    enum { length = 8 };
+    cufftComplex input[length] = {{0.0f, 0.0f}};
+    cufftComplex spectrum[length];
+    cufftComplex result[length];
+    input[0].x = 1.0f;
+
+    if (!check_cuda(cudaMemcpy(device_input, input, sizeof(input),
+                               cudaMemcpyHostToDevice), name) ||
+        !check_cufft(cufftExecC2C(plan, device_input, device_output,
+                                  CUFFT_FORWARD), name) ||
+        !check_cuda(cudaDeviceSynchronize(), name) ||
+        !check_cuda(cudaMemcpy(spectrum, device_output, sizeof(spectrum),
+                               cudaMemcpyDeviceToHost), name))
+        return 0;
+    for (int index = 0; index < length; ++index) {
+        if (!close_float(spectrum[index].x, 1.0f) ||
+            !close_float(spectrum[index].y, 0.0f)) {
+            fprintf(stderr, "%s forward result mismatch at %d\n", name, index);
+            return 0;
+        }
+    }
+
+    if (!check_cufft(cufftExecC2C(plan, device_output, device_input,
+                                  CUFFT_INVERSE), name) ||
+        !check_cuda(cudaDeviceSynchronize(), name) ||
+        !check_cuda(cudaMemcpy(result, device_input, sizeof(result),
+                               cudaMemcpyDeviceToHost), name))
+        return 0;
+    for (int index = 0; index < length; ++index) {
+        const float expected = index == 0 ? (float)length : 0.0f;
+        if (!close_float(result[index].x, expected) ||
+            !close_float(result[index].y, 0.0f)) {
+            fprintf(stderr, "%s inverse result mismatch at %d\n", name, index);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int test_interleaved_context_plans(void)
+{
+    int passed = 0;
+    CUdevice device = 0;
+    CUcontext primary = NULL;
+    CUcontext explicit_context = NULL;
+    CUcontext retained_primary = NULL;
+    cufftHandle primary_plan = 0;
+    cufftHandle explicit_plan = 0;
+    cufftComplex *primary_input = NULL, *primary_output = NULL;
+    cufftComplex *explicit_input = NULL, *explicit_output = NULL;
+    int primary_retained = 0;
+
+    if (!check_cuda(cuDeviceGet(&device, 0), "cuDeviceGet") ||
+        !check_cuda(cuCtxGetCurrent(&primary), "cuCtxGetCurrent(primary)") ||
+        !primary ||
+        !check_cuda(cuDevicePrimaryCtxRetain(&retained_primary, device),
+                    "cuDevicePrimaryCtxRetain") ||
+        retained_primary != primary) {
+        fprintf(stderr, "could not retain the current primary context\n");
+        goto cleanup;
+    }
+    primary_retained = 1;
+    if (!check_cufft(cufftPlan1d(&primary_plan, 8, CUFFT_C2C, 1),
+                     "primary cufftPlan1d") ||
+        !check_cuda(cudaMalloc((void **)&primary_input,
+                               8u * sizeof(*primary_input)),
+                    "primary cudaMalloc(input)") ||
+        !check_cuda(cudaMalloc((void **)&primary_output,
+                               8u * sizeof(*primary_output)),
+                    "primary cudaMalloc(output)"))
+        goto cleanup;
+
+    if (!check_cuda(cuCtxCreate(&explicit_context, 0, device),
+                    "cuCtxCreate(explicit)") ||
+        !check_cufft(cufftPlan1d(&explicit_plan, 8, CUFFT_C2C, 1),
+                     "explicit cufftPlan1d") ||
+        !check_cuda(cudaMalloc((void **)&explicit_input,
+                               8u * sizeof(*explicit_input)),
+                    "explicit cudaMalloc(input)") ||
+        !check_cuda(cudaMalloc((void **)&explicit_output,
+                               8u * sizeof(*explicit_output)),
+                    "explicit cudaMalloc(output)"))
+        goto cleanup;
+
+    if (!run_context_c2c_roundtrip(explicit_plan, explicit_input,
+                                   explicit_output, "explicit context FFT"))
+        goto cleanup;
+    if (!check_cuda(cuCtxSetCurrent(primary), "cuCtxSetCurrent(primary)"))
+        goto cleanup;
+    if (cufftExecC2C(explicit_plan, explicit_input, explicit_output,
+                     CUFFT_FORWARD) != CUFFT_INVALID_PLAN) {
+        fprintf(stderr, "explicit plan was accepted in the primary context\n");
+        goto cleanup;
+    }
+    if (!run_context_c2c_roundtrip(primary_plan, primary_input,
+                                   primary_output, "primary context FFT"))
+        goto cleanup;
+
+    if (!check_cuda(cuCtxSetCurrent(explicit_context),
+                    "cuCtxSetCurrent(explicit)"))
+        goto cleanup;
+    if (cufftExecC2C(primary_plan, primary_input, primary_output,
+                     CUFFT_FORWARD) != CUFFT_INVALID_PLAN) {
+        fprintf(stderr, "primary plan was accepted in the explicit context\n");
+        goto cleanup;
+    }
+    if (!run_context_c2c_roundtrip(explicit_plan, explicit_input,
+                                   explicit_output, "explicit context FFT"))
+        goto cleanup;
+
+    if (!check_cuda(cuCtxSetCurrent(primary), "cuCtxSetCurrent(primary)") ||
+        !run_context_c2c_roundtrip(primary_plan, primary_input,
+                                   primary_output, "primary context FFT"))
+        goto cleanup;
+
+    if (!check_cuda(cuCtxSetCurrent(explicit_context),
+                    "cuCtxSetCurrent(explicit cleanup)") ||
+        !check_cufft(cufftDestroy(explicit_plan),
+                     "cufftDestroy(explicit)") ||
+        !check_cuda(cudaFree(explicit_output), "cudaFree(explicit output)"))
+        goto cleanup;
+    explicit_plan = 0;
+    explicit_output = NULL;
+    if (!check_cuda(cudaFree(explicit_input), "cudaFree(explicit input)"))
+        goto cleanup;
+    explicit_input = NULL;
+    if (!check_cuda(cuCtxDestroy(explicit_context), "cuCtxDestroy(explicit)"))
+        goto cleanup;
+    explicit_context = NULL;
+    if (!check_cuda(cuCtxSetCurrent(primary), "cuCtxSetCurrent(primary after destroy)"))
+        goto cleanup;
+
+    /* The destroyed plan becomes stale; pruning it must leave the retained
+     * primary plan and its device allocations untouched. */
+    if (cufftExecC2C(explicit_plan, NULL, NULL, CUFFT_FORWARD) !=
+            CUFFT_INVALID_PLAN ||
+        cufftDestroy(explicit_plan) != CUFFT_INVALID_PLAN ||
+        !run_context_c2c_roundtrip(primary_plan, primary_input,
+                                   primary_output, "primary after explicit destroy")) {
+        fprintf(stderr, "destroyed explicit plan invalidated the primary plan\n");
+        goto cleanup;
+    }
+
+    puts("PASS interleaved cuFFT plans in retained primary and explicit contexts");
+    passed = 1;
+
+cleanup:
+    if (explicit_context) {
+        (void)cuCtxSetCurrent(explicit_context);
+        if (explicit_plan)
+            (void)cufftDestroy(explicit_plan);
+        if (explicit_output)
+            (void)cudaFree(explicit_output);
+        if (explicit_input)
+            (void)cudaFree(explicit_input);
+        (void)cuCtxDestroy(explicit_context);
+    }
+    if (primary) {
+        (void)cuCtxSetCurrent(primary);
+        if (primary_plan)
+            (void)cufftDestroy(primary_plan);
+        if (primary_output)
+            (void)cudaFree(primary_output);
+        if (primary_input)
+            (void)cudaFree(primary_input);
+    }
+    if (primary_retained)
+        (void)cuDevicePrimaryCtxRelease_v2(device);
+    return passed;
+}
+
 int main(void)
 {
     cudaStream_t stream = NULL;
@@ -805,6 +981,8 @@ int main(void)
         !test_r2c_c2r_out_of_place(15, 2, stream) ||
         !test_r2c_c2r_in_place(16, 2, stream) ||
         !test_r2c_c2r_in_place(15, 2, stream))
+        goto cleanup;
+    if (!test_interleaved_context_plans())
         goto cleanup;
     passed = 1;
     printf("PASS cuFFT single precision 1D suite\n");

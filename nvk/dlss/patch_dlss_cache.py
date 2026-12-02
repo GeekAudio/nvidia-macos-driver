@@ -32,6 +32,42 @@ def edit(rel, old, new, count=1):
     os.replace(p + ".tmp", p)
 
 
+# Cubin e_flags layout changed with the CUDA ELF ABI. ABI 7 stores the physical
+# target in the low byte and the virtual target in bits 16..23; ABI 8 moves the
+# physical target to bits 8..15. OSABI is not a reliable discriminator for
+# these cubins: nvJitLink 12.9 emits OSABI 0x33 / ABI 7 with sm_86 SASS and a
+# virtual-sm_52 marker. Keep Mesa's former OSABI-based rule for unrecognized
+# ABI versions, so older formats outside the known layouts retain behavior.
+edit("src/nouveau/cubin/nv_cubin_defs.h",
+     "#include <stdint.h>\n",
+     "#include <stdint.h>\n\n"
+     "/* Physical CUDA architecture in ELF e_flags; the virtual-SM field is not the SASS target. */\n"
+     "static inline uint32_t\n"
+     "nv_cubin_arch_from_elf_flags(uint8_t osabi, uint8_t abi_version, uint32_t e_flags)\n"
+     "{\n"
+     "   switch (abi_version) {\n"
+     "   case 7: return e_flags & 0xff;\n"
+     "   case 8: return (e_flags >> 8) & 0xff;\n"
+     "   default:\n"
+     "      /* Compatibility fallback for older/future ABI variants not covered above. */\n"
+     "      return osabi >= 0x41 ? (e_flags >> 8) & 0xff : (e_flags >> 16) & 0xff;\n"
+     "   }\n"
+     "}\n")
+
+edit("src/nouveau/cubin/nv_cubin.c",
+     """   /* new version encodes e_flags differently... */
+   if (module->abi >= NV_ELF_OSABI_41)
+      module->sm = (ehdr->e_flags >> 8) & 0xFF;
+   else
+      module->sm = (ehdr->e_flags >> 16) & 0xFF;
+""",
+     """   /* Decode the physical architecture from the ELF ABI layout, not the virtual-SM marker. */
+   module->sm = nv_cubin_arch_from_elf_flags(ehdr->e_ident[EI_OSABI],
+                                              ehdr->e_ident[EI_ABIVERSION],
+                                              ehdr->e_flags);
+""")
+
+
 # 1. the raw PTX object of a fatbin (the cache key is computed over these exact bytes)
 edit("src/nouveau/cubin/nv_fatbin.h",
      "bool nv_is_sm_compatible(uint32_t device_sm, uint32_t requested_sm, bool backwards_compat);",

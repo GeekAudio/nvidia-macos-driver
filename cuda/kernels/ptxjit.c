@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,13 +25,16 @@ typedef int (*jl_destroy_t)(jl_handle *);
 enum {
     JL_INPUT_CUBIN = 1,
     JL_INPUT_PTX = 2,
-    JL_MAX_INPUTS = 64
+    JL_MAX_INPUTS = 64,
+    JL_MAX_KERNELS_USED = 64
 };
 
 #define PTX_MAX_SIZE (64u * 1024u * 1024u)
 #define CUBIN_MAX_SIZE (256u * 1024u * 1024u)
 #define LINK_LOG_MAX (1024u * 1024u)
 #define NAME_MAX_SIZE 255u
+#define KERNEL_NAMES_MAX_SIZE (64u * 1024u)
+#define OUTPUT_PATH_MAX_SIZE 4096u
 
 typedef struct link_input {
     int type;
@@ -38,6 +42,12 @@ typedef struct link_input {
     unsigned char *data;
     size_t size;
 } link_input;
+
+typedef struct kernel_name_list {
+    unsigned char *storage;
+    char *items[JL_MAX_KERNELS_USED];
+    size_t count;
+} kernel_name_list;
 
 static jl_create_t jl_create;
 static jl_add_t jl_add;
@@ -49,6 +59,7 @@ static jl_size_t jl_error_size;
 static jl_get_t jl_error;
 static jl_size_t jl_info_size;
 static jl_get_t jl_info;
+static elfhost_module *jl_module;
 
 static uint32_t read_u32_le(const uint8_t *data) {
     return (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
@@ -115,6 +126,130 @@ static bool looks_like_ptx(const unsigned char *data, size_t size,
     return next == ' ' || next == '\t' || next == '\r' || next == '\n';
 }
 
+static bool ascii_alpha(unsigned char value) {
+    return (value >= 'a' && value <= 'z') ||
+           (value >= 'A' && value <= 'Z');
+}
+
+static bool ptx_identifier_start(unsigned char value) {
+    return ascii_alpha(value) || value == '_' || value == '$';
+}
+
+static bool ptx_identifier_continue(unsigned char value) {
+    return ptx_identifier_start(value) || (value >= '0' && value <= '9');
+}
+
+static bool valid_ptx_entry_name(const unsigned char *name, size_t size) {
+    if (!name || size == 0 || size > NAME_MAX_SIZE ||
+        !ptx_identifier_start(name[0]))
+        return false;
+    for (size_t index = 1; index < size; ++index)
+        if (!ptx_identifier_continue(name[index]))
+            return false;
+    return true;
+}
+
+static bool skip_ptx_string(const unsigned char *data, size_t size,
+                            size_t *offset) {
+    if (!data || !offset || *offset >= size || data[*offset] != '"')
+        return false;
+    ++*offset;
+    while (*offset < size) {
+        if (data[*offset] == '\\') {
+            ++*offset;
+            if (*offset >= size)
+                return false;
+            ++*offset;
+        } else if (data[*offset] == '"') {
+            ++*offset;
+            return true;
+        } else {
+            ++*offset;
+        }
+    }
+    return false;
+}
+
+static bool validate_ptx_kernel_entries(const unsigned char *data,
+                                        size_t size,
+                                        const kernel_name_list *names) {
+    bool found[JL_MAX_KERNELS_USED] = {false};
+    size_t offset = 0;
+
+    if (!data || !names || names->count == 0 ||
+        names->count > JL_MAX_KERNELS_USED)
+        return false;
+
+    while (offset < size) {
+        if (!skip_space_and_comments(data, size, &offset)) {
+            fprintf(stderr, "ptxjit: malformed comment in PTX input\n");
+            return false;
+        }
+        if (offset >= size)
+            break;
+        if (data[offset] == '"') {
+            if (!skip_ptx_string(data, size, &offset)) {
+                fprintf(stderr, "ptxjit: unterminated string in PTX input\n");
+                return false;
+            }
+            continue;
+        }
+
+        if (data[offset] == '.' || ptx_identifier_start(data[offset])) {
+            size_t token_start = offset;
+            while (offset < size &&
+                   (data[offset] == '.' ||
+                    ptx_identifier_continue(data[offset])))
+                ++offset;
+            if (offset - token_start != sizeof(".entry") - 1u ||
+                memcmp(data + token_start, ".entry", sizeof(".entry") - 1u))
+                continue;
+
+            if (!skip_space_and_comments(data, size, &offset) ||
+                offset >= size || !ptx_identifier_start(data[offset])) {
+                fprintf(stderr, "ptxjit: malformed .entry declaration\n");
+                return false;
+            }
+            size_t entry_start = offset;
+            while (offset < size && ptx_identifier_continue(data[offset]))
+                ++offset;
+            size_t entry_size = offset - entry_start;
+            if (entry_size == 0 ||
+                (offset < size && data[offset] != '(' &&
+                 data[offset] != ' ' && data[offset] != '\t' &&
+                 data[offset] != '\r' && data[offset] != '\n' &&
+                 data[offset] != '\f' && data[offset] != '\v')) {
+                fprintf(stderr, "ptxjit: malformed .entry symbol\n");
+                return false;
+            }
+
+            for (size_t index = 0; index < names->count; ++index) {
+                size_t requested_size = strlen(names->items[index]);
+                if (entry_size != requested_size ||
+                    memcmp(data + entry_start, names->items[index], entry_size))
+                    continue;
+                if (found[index]) {
+                    fprintf(stderr, "ptxjit: duplicate .entry in PTX: %s\n",
+                            names->items[index]);
+                    return false;
+                }
+                found[index] = true;
+            }
+            continue;
+        }
+        ++offset;
+    }
+
+    for (size_t index = 0; index < names->count; ++index) {
+        if (!found[index]) {
+            fprintf(stderr, "ptxjit: requested kernel is not a PTX .entry: %s\n",
+                    names->items[index]);
+            return false;
+        }
+    }
+    return true;
+}
+
 static void *required_symbol(elfhost_module *module, const char *base) {
     char name[128];
     int count = snprintf(name, sizeof(name), "__%s_12_9", base);
@@ -126,6 +261,32 @@ static void *required_symbol(elfhost_module *module, const char *base) {
     return symbol;
 }
 
+static bool initialize_nvjitlink_api(const char *library_path) {
+    char load_error[512] = {0};
+    jl_module = elfhost_load(library_path, NULL, NULL,
+                             load_error, sizeof(load_error));
+    if (!jl_module || elfhost_unresolved(jl_module)) {
+        fprintf(stderr, "ptxjit: cannot load nvJitLink: %s\n", load_error);
+        return false;
+    }
+
+    jl_create = (jl_create_t)required_symbol(jl_module, "nvJitLinkCreate");
+    jl_add = (jl_add_t)required_symbol(jl_module, "nvJitLinkAddData");
+    jl_complete = (jl_complete_t)required_symbol(jl_module, "nvJitLinkComplete");
+    jl_destroy = (jl_destroy_t)required_symbol(jl_module, "nvJitLinkDestroy");
+    jl_cubin_size = (jl_size_t)required_symbol(jl_module,
+                                               "nvJitLinkGetLinkedCubinSize");
+    jl_cubin = (jl_get_t)required_symbol(jl_module, "nvJitLinkGetLinkedCubin");
+    jl_error_size = (jl_size_t)required_symbol(jl_module,
+                                               "nvJitLinkGetErrorLogSize");
+    jl_error = (jl_get_t)required_symbol(jl_module, "nvJitLinkGetErrorLog");
+    jl_info_size = (jl_size_t)required_symbol(jl_module,
+                                              "nvJitLinkGetInfoLogSize");
+    jl_info = (jl_get_t)required_symbol(jl_module, "nvJitLinkGetInfoLog");
+    return jl_create && jl_add && jl_complete && jl_destroy && jl_cubin_size &&
+           jl_cubin && jl_error_size && jl_error && jl_info_size && jl_info;
+}
+
 static bool read_regular_file(const char *path, size_t max_size,
                               unsigned char **data_out, size_t *size_out) {
     int descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -135,10 +296,25 @@ static bool read_regular_file(const char *path, size_t max_size,
         return false;
     }
     struct stat status;
-    if (fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode) ||
-        status.st_size <= 0 || (uint64_t)status.st_size > max_size) {
-        fprintf(stderr, "ptxjit: input %s is not a regular file within its size limit\n",
-                path);
+    if (fstat(descriptor, &status) != 0) {
+        fprintf(stderr, "ptxjit: cannot inspect input %s: %s\n", path,
+                strerror(errno));
+        close(descriptor);
+        return false;
+    }
+    if (!S_ISREG(status.st_mode)) {
+        fprintf(stderr, "ptxjit: input %s is not a regular file\n", path);
+        close(descriptor);
+        return false;
+    }
+    if (status.st_size <= 0) {
+        fprintf(stderr, "ptxjit: input %s is empty\n", path);
+        close(descriptor);
+        return false;
+    }
+    if ((uint64_t)status.st_size > max_size) {
+        fprintf(stderr, "ptxjit: input %s exceeds the %zu-byte size limit\n",
+                path, max_size);
         close(descriptor);
         return false;
     }
@@ -166,6 +342,68 @@ static bool read_regular_file(const char *path, size_t max_size,
     data[size] = '\0';
     *data_out = data;
     *size_out = size;
+    return true;
+}
+
+static bool read_kernel_name_list(const char *path, kernel_name_list *names) {
+    unsigned char *storage = NULL;
+    size_t size = 0;
+    if (!path || !names)
+        return false;
+    memset(names, 0, sizeof(*names));
+    if (!read_regular_file(path, KERNEL_NAMES_MAX_SIZE, &storage, &size))
+        return false;
+
+    size_t offset = 0;
+    size_t line_number = 0;
+    while (offset < size) {
+        size_t end = offset;
+        while (end < size && storage[end] != '\n')
+            ++end;
+        size_t name_size = end - offset;
+        if (name_size > 0 && storage[offset + name_size - 1] == '\r')
+            --name_size;
+
+        ++line_number;
+        if (name_size == 0 || name_size > NAME_MAX_SIZE ||
+            memchr(storage + offset, '\0', end - offset) != NULL ||
+            !valid_ptx_entry_name(storage + offset, name_size)) {
+            fprintf(stderr,
+                    "ptxjit: invalid PTX kernel name on line %zu\n",
+                    line_number);
+            free(storage);
+            memset(names, 0, sizeof(*names));
+            return false;
+        }
+        if (names->count >= JL_MAX_KERNELS_USED) {
+            fprintf(stderr, "ptxjit: kernel name list exceeds %u entries\n",
+                    JL_MAX_KERNELS_USED);
+            free(storage);
+            memset(names, 0, sizeof(*names));
+            return false;
+        }
+
+        storage[offset + name_size] = '\0';
+        char *name = (char *)storage + offset;
+        for (size_t index = 0; index < names->count; ++index) {
+            if (strcmp(names->items[index], name) == 0) {
+                fprintf(stderr, "ptxjit: duplicate kernel name: %s\n", name);
+                free(storage);
+                memset(names, 0, sizeof(*names));
+                return false;
+            }
+        }
+        names->items[names->count++] = name;
+        offset = end < size ? end + 1u : size;
+    }
+
+    if (names->count == 0) {
+        fprintf(stderr, "ptxjit: kernel name list is empty\n");
+        free(storage);
+        memset(names, 0, sizeof(*names));
+        return false;
+    }
+    names->storage = storage;
     return true;
 }
 
@@ -347,6 +585,77 @@ static bool write_file(const char *path, const void *data, size_t size) {
     return true;
 }
 
+static bool write_file_atomic(const char *path, const void *data, size_t size) {
+    static const char temporary_suffix[] = ".tmp.XXXXXX";
+    if (!path || !data) {
+        fprintf(stderr, "ptxjit: invalid atomic output request\n");
+        return false;
+    }
+    size_t path_size = strlen(path);
+    if (path_size == 0 || path_size >= OUTPUT_PATH_MAX_SIZE ||
+        path_size > OUTPUT_PATH_MAX_SIZE - sizeof(temporary_suffix)) {
+        fprintf(stderr, "ptxjit: output path is too long\n");
+        return false;
+    }
+    char *temporary_path = malloc(path_size + sizeof(temporary_suffix));
+    if (!temporary_path) {
+        fprintf(stderr, "ptxjit: out of memory creating temporary output path\n");
+        return false;
+    }
+    memcpy(temporary_path, path, path_size);
+    memcpy(temporary_path + path_size, temporary_suffix,
+           sizeof(temporary_suffix));
+
+    int descriptor = mkstemp(temporary_path);
+    if (descriptor < 0) {
+        fprintf(stderr, "ptxjit: cannot create temporary output for %s: %s\n",
+                path, strerror(errno));
+        free(temporary_path);
+        return false;
+    }
+    bool success = true;
+    if (fcntl(descriptor, F_SETFD, FD_CLOEXEC) != 0 ||
+        fchmod(descriptor, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH) != 0) {
+        fprintf(stderr, "ptxjit: cannot set temporary output metadata: %s\n",
+                strerror(errno));
+        success = false;
+    }
+
+    const unsigned char *bytes = data;
+    size_t written = 0;
+    while (success && written < size) {
+        ssize_t amount = write(descriptor, bytes + written, size - written);
+        if (amount < 0 && errno == EINTR)
+            continue;
+        if (amount <= 0) {
+            fprintf(stderr, "ptxjit: could not write temporary cubin: %s\n",
+                    amount < 0 ? strerror(errno) : "short write");
+            success = false;
+            break;
+        }
+        written += (size_t)amount;
+    }
+    if (success && fsync(descriptor) != 0) {
+        fprintf(stderr, "ptxjit: could not sync temporary cubin: %s\n",
+                strerror(errno));
+        success = false;
+    }
+    if (close(descriptor) != 0) {
+        fprintf(stderr, "ptxjit: could not close temporary cubin: %s\n",
+                strerror(errno));
+        success = false;
+    }
+    if (success && rename(temporary_path, path) != 0) {
+        fprintf(stderr, "ptxjit: could not atomically replace cubin %s: %s\n",
+                path, strerror(errno));
+        success = false;
+    }
+    if (!success)
+        unlink(temporary_path);
+    free(temporary_path);
+    return success;
+}
+
 static void print_link_log(jl_handle handle, jl_size_t size_function,
                            jl_get_t get_function, FILE *destination) {
     size_t size = 0;
@@ -367,52 +676,26 @@ static void print_link_log(jl_handle handle, jl_size_t size_function,
     free(log);
 }
 
-static int link_inputs(const char *library_path, const char *directory,
-                       const char *output_path, const char *manifest_path,
-                       bool verbose) {
-    char load_error[512] = {0};
-    elfhost_module *module = elfhost_load(library_path, NULL, NULL,
-                                          load_error, sizeof(load_error));
-    if (!module || elfhost_unresolved(module)) {
-        fprintf(stderr, "ptxjit: cannot load nvJitLink: %s\n", load_error);
-        return 2;
-    }
-
-    jl_create = (jl_create_t)required_symbol(module, "nvJitLinkCreate");
-    jl_add = (jl_add_t)required_symbol(module, "nvJitLinkAddData");
-    jl_complete = (jl_complete_t)required_symbol(module, "nvJitLinkComplete");
-    jl_destroy = (jl_destroy_t)required_symbol(module, "nvJitLinkDestroy");
-    jl_cubin_size = (jl_size_t)required_symbol(module,
-                                               "nvJitLinkGetLinkedCubinSize");
-    jl_cubin = (jl_get_t)required_symbol(module, "nvJitLinkGetLinkedCubin");
-    jl_error_size = (jl_size_t)required_symbol(module,
-                                               "nvJitLinkGetErrorLogSize");
-    jl_error = (jl_get_t)required_symbol(module, "nvJitLinkGetErrorLog");
-    jl_info_size = (jl_size_t)required_symbol(module,
-                                              "nvJitLinkGetInfoLogSize");
-    jl_info = (jl_get_t)required_symbol(module, "nvJitLinkGetInfoLog");
-    if (!jl_create || !jl_add || !jl_complete || !jl_destroy ||
-        !jl_cubin_size || !jl_cubin || !jl_error_size || !jl_error ||
-        !jl_info_size || !jl_info)
-        return 2;
-
-    link_input inputs[JL_MAX_INPUTS] = {0};
-    size_t input_count = 0;
-    if (!parse_manifest(manifest_path, inputs, &input_count))
+static int link_loaded_inputs(const char *output_path,
+                              const link_input *inputs,
+                              size_t input_count,
+                              const char **options,
+                              size_t option_count,
+                              bool atomic_output,
+                              size_t *cubin_size_out) {
+    if (!output_path || !inputs || input_count == 0 || !options ||
+        option_count == 0 || option_count > UINT_MAX || !cubin_size_out) {
+        fprintf(stderr, "ptxjit: invalid prepared nvJitLink request\n");
         return 3;
-    if (!load_manifest_inputs(directory, inputs, input_count)) {
-        for (size_t i = 0; i < input_count; ++i) {
-            free(inputs[i].name);
-            free(inputs[i].data);
-        }
-        return 1;
     }
 
-    const char *options[2] = {"-arch=sm_86", "-verbose"};
     jl_handle handle = NULL;
-    int result = jl_create(&handle, verbose ? 2u : 1u, options);
+    int result = jl_create(&handle, (unsigned)option_count, options);
     if (result != 0) {
         fprintf(stderr, "ptxjit: nvJitLinkCreate failed with code %d\n", result);
+    } else if (!handle) {
+        fprintf(stderr, "ptxjit: nvJitLinkCreate returned an empty handle\n");
+        result = -1;
     } else {
         for (size_t index = 0; index < input_count; ++index) {
             result = jl_add(handle, inputs[index].type, inputs[index].data,
@@ -433,7 +716,7 @@ static int link_inputs(const char *library_path, const char *directory,
     }
 
     size_t cubin_size = 0;
-    void *cubin = NULL;
+    unsigned char *cubin = NULL;
     if (result == 0) {
         result = jl_cubin_size(handle, &cubin_size);
         if (result != 0 || cubin_size < 64 || cubin_size > CUBIN_MAX_SIZE) {
@@ -457,27 +740,154 @@ static int link_inputs(const char *library_path, const char *directory,
             else if (!nvk_cubin_elf_is_sm86(cubin, cubin_size)) {
                 fprintf(stderr, "ptxjit: linked output is not an sm_86 cubin\n");
                 result = -1;
-            } else if (!write_file(output_path, cubin, cubin_size)) {
-                result = -1;
             }
         }
     }
-    free(cubin);
 
     if (handle) {
         print_link_log(handle, jl_info_size, jl_info, stdout);
         print_link_log(handle, jl_error_size, jl_error, stderr);
-        (void)jl_destroy(&handle);
+        int destroy_result = jl_destroy(&handle);
+        if (destroy_result != 0) {
+            fprintf(stderr, "ptxjit: nvJitLinkDestroy failed with code %d\n",
+                    destroy_result);
+            if (result == 0)
+                result = destroy_result;
+        }
     }
+
+    if (result == 0) {
+        bool written = atomic_output
+                           ? write_file_atomic(output_path, cubin, cubin_size)
+                           : write_file(output_path, cubin, cubin_size);
+        if (!written)
+            result = -1;
+    }
+    free(cubin);
+    if (result != 0)
+        return result < 0 ? 3 : 1;
+    *cubin_size_out = cubin_size;
+    return 0;
+}
+
+static int link_inputs(const char *library_path, const char *directory,
+                       const char *output_path, const char *manifest_path,
+                       bool verbose) {
+    if (!initialize_nvjitlink_api(library_path))
+        return 2;
+
+    link_input inputs[JL_MAX_INPUTS] = {0};
+    size_t input_count = 0;
+    if (!parse_manifest(manifest_path, inputs, &input_count))
+        return 3;
+    if (!load_manifest_inputs(directory, inputs, input_count)) {
+        for (size_t i = 0; i < input_count; ++i) {
+            free(inputs[i].name);
+            free(inputs[i].data);
+        }
+        return 1;
+    }
+
+    const char *options[2] = {"-arch=sm_86", "-verbose"};
+    size_t cubin_size = 0;
+    int result = link_loaded_inputs(output_path, inputs, input_count, options,
+                                    verbose ? 2u : 1u, false, &cubin_size);
 
     for (size_t i = 0; i < input_count; ++i) {
         free(inputs[i].name);
         free(inputs[i].data);
     }
     if (result != 0)
-        return result < 0 ? 3 : 1;
+        return result;
     (void)printf("linked sm_86 cubin (%zu bytes)\n", cubin_size);
     return 0;
+}
+
+static int link_ptx_kernels_used(const char *library_path,
+                                 const char *input_path,
+                                 const char *output_path,
+                                 const char *names_path) {
+    unsigned char *ptx = NULL;
+    size_t ptx_size = 0;
+    kernel_name_list names = {0};
+    const char **options = NULL;
+    char **owned_options = NULL;
+    size_t cubin_size = 0;
+    int exit_status = 1;
+
+    if (!read_regular_file(input_path, PTX_MAX_SIZE, &ptx, &ptx_size))
+        goto cleanup;
+    if (!looks_like_ptx(ptx, ptx_size, false)) {
+        fprintf(stderr, "ptxjit: input is not valid PTX\n");
+        goto cleanup;
+    }
+    ptx[ptx_size] = '\0';
+    if (!read_kernel_name_list(names_path, &names) ||
+        !validate_ptx_kernel_entries(ptx, ptx_size, &names))
+        goto cleanup;
+
+    if (!initialize_nvjitlink_api(library_path)) {
+        exit_status = 2;
+        goto cleanup;
+    }
+
+    size_t option_count = names.count + 2u;
+    options = calloc(option_count, sizeof(*options));
+    owned_options = calloc(names.count, sizeof(*owned_options));
+    if (!options || !owned_options) {
+        fprintf(stderr, "ptxjit: out of memory building nvJitLink options\n");
+        exit_status = 3;
+        goto cleanup;
+    }
+    options[0] = "-arch=sm_86";
+    options[1] = "-verbose";
+    const size_t option_prefix_size = sizeof("-kernels-used=") - 1u;
+    for (size_t index = 0; index < names.count; ++index) {
+        size_t name_size = strlen(names.items[index]);
+        if (name_size > SIZE_MAX - option_prefix_size - 1u) {
+            fprintf(stderr, "ptxjit: kernel option length overflow\n");
+            exit_status = 3;
+            goto cleanup;
+        }
+        size_t option_size = option_prefix_size + name_size;
+        owned_options[index] = malloc(option_size + 1u);
+        if (!owned_options[index]) {
+            fprintf(stderr, "ptxjit: out of memory building kernel option\n");
+            exit_status = 3;
+            goto cleanup;
+        }
+        memcpy(owned_options[index], "-kernels-used=", option_prefix_size);
+        memcpy(owned_options[index] + option_prefix_size,
+               names.items[index], name_size + 1u);
+        options[index + 2u] = owned_options[index];
+    }
+
+    link_input input = {
+        .type = JL_INPUT_PTX,
+        .name = "kernels-used.ptx",
+        .data = ptx,
+        .size = ptx_size + 1u,
+    };
+    int result = link_loaded_inputs(output_path, &input, 1, options,
+                                    option_count, true, &cubin_size);
+    if (result != 0) {
+        exit_status = result;
+        goto cleanup;
+    }
+    (void)printf("linked selected sm_86 cubin (%zu bytes, %zu kernels)\n",
+                 cubin_size, names.count);
+    exit_status = 0;
+
+cleanup:
+    if (owned_options) {
+        for (size_t index = 0; index < names.count; ++index)
+            free(owned_options[index]);
+    }
+    free(owned_options);
+    free(options);
+    free(names.storage);
+    free(ptx);
+    return exit_status;
 }
 
 static bool parse_verbose(const char *value, bool *verbose_out) {
@@ -493,6 +903,9 @@ static bool parse_verbose(const char *value, bool *verbose_out) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 6 && strcmp(argv[1], "--kernels-used") == 0)
+        return link_ptx_kernels_used(argv[2], argv[3], argv[4], argv[5]);
+
     if (argc == 4 && strcmp(argv[1], "--link") != 0) {
         /* Keep the original single-PTX CLI used by fixture rebuild scripts. */
         unsigned char *data = NULL;
@@ -559,6 +972,7 @@ int main(int argc, char **argv) {
         !parse_verbose(argv[2], &verbose)) {
         fprintf(stderr,
                 "usage: ptxjit --link [--verbose|--quiet] <libnvJitLink.so.12> <private-dir> <output.cubin> <manifest>\n"
+                "   or: ptxjit --kernels-used <libnvJitLink.so.12> <input.ptx> <output.cubin> <names.txt>\n"
                 "   or: ptxjit <libnvJitLink.so.12> <input.ptx> <output.cubin>\n");
         return 2;
     }

@@ -313,7 +313,7 @@ load_device_dispatch(CudaVkContext *context, char *error, size_t capacity)
 }
 
 static int
-device_has_extension(CudaVkContext *context,
+device_has_extension(const CudaVkContext *context,
                      VkPhysicalDevice physical_device,
                      const char *extension_name,
                      char *error,
@@ -1108,6 +1108,66 @@ cuda_vk_device_info(const CudaVkContext *context,
         *properties = context->properties;
     if (memory_properties)
         *memory_properties = context->memory_properties;
+    return 0;
+}
+
+static int
+vulkan_api_version_at_least(uint32_t version, uint32_t major, uint32_t minor)
+{
+    uint32_t current_major = VK_API_VERSION_MAJOR(version);
+    uint32_t current_minor = VK_API_VERSION_MINOR(version);
+    return current_major > major ||
+           (current_major == major && current_minor >= minor);
+}
+
+int
+cuda_vk_device_allocation_limits(const CudaVkContext *context,
+                                 VkDeviceSize *max_buffer_size,
+                                 VkDeviceSize *max_memory_allocation_size)
+{
+    if (!context || !max_buffer_size || !max_memory_allocation_size ||
+        !context->vk.GetPhysicalDeviceProperties2 ||
+        !context->vk.EnumerateDeviceExtensionProperties)
+        return -1;
+
+    char extension_error[256] = {0};
+    if (!vulkan_api_version_at_least(context->properties.apiVersion, 1, 1)) {
+        int supported = device_has_extension(context, context->physical_device,
+                                             VK_KHR_MAINTENANCE_3_EXTENSION_NAME,
+                                             extension_error,
+                                             sizeof(extension_error));
+        if (supported != 1)
+            return -1;
+    }
+    if (!vulkan_api_version_at_least(context->properties.apiVersion, 1, 3)) {
+        int supported = device_has_extension(context, context->physical_device,
+                                             VK_KHR_MAINTENANCE_4_EXTENSION_NAME,
+                                             extension_error,
+                                             sizeof(extension_error));
+        if (supported != 1)
+            return -1;
+    }
+
+    VkPhysicalDeviceMaintenance4Properties maintenance4 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES,
+    };
+    VkPhysicalDeviceMaintenance3Properties maintenance3 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES,
+        .pNext = &maintenance4,
+    };
+    VkPhysicalDeviceProperties2 properties = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = &maintenance3,
+    };
+    context->vk.GetPhysicalDeviceProperties2(context->physical_device,
+                                              &properties);
+
+    if (maintenance3.maxMemoryAllocationSize == 0 ||
+        maintenance4.maxBufferSize == 0)
+        return -1;
+
+    *max_buffer_size = maintenance4.maxBufferSize;
+    *max_memory_allocation_size = maintenance3.maxMemoryAllocationSize;
     return 0;
 }
 

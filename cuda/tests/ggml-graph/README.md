@@ -84,6 +84,17 @@ The `quantize.cu` build rule uses a source-pinned multi-image recipe for llama.c
 
 This path is specific to the pinned source, its host-registration ABI and sm_86. It is not a general multi-architecture split. Set `NVK_CUDA_SDK_BIN`, `CUBLAS_INCLUDE`, `NVML_INCLUDE`, `NVJITLINK` and `NVFATBIN` as for `compile-cu-object`; the selected SDK `bin/ptxjit` and `bin/make_nvfatbin` are dependencies of the quantize object rule. The recipe retains the full PTX/cubin/fatbin, selected Q8 image, object files and self-check report in a generation directory, then atomically switches the `current` symlink after all validations pass. For Ampere Q4 graph checks, use `GGML_CUDA_PDL=0`.
 
+The same target builds a host-only max-allocation adapter for the pinned `ggml-cuda.cu`. It checks the upstream file hash, changes only the device buffer type's `get_max_size` callback, and calls the private `nvkCudaDeviceGetMaxAllocationSize` query from `libcuda_nvk`. A successful query reports the Vulkan `maxBufferSize` and `maxMemoryAllocationSize` minimum; a transient query failure logs a warning and retains ggml's original `SIZE_MAX` behavior. The recipe builds stock and adapted source copies and requires byte-identical sm_86 PTX and cubin before publishing the adapted object. The pinned ggml allocator then groups tensors into buffers within the reported limit.
+
+Build and run the capacity preflight after the backend target:
+
+```sh
+cmake --build full-build --target ggml_cuda_max_allocation_preflight
+full-build/ggml_cuda_max_allocation_preflight full-build/libggml-cuda.dylib "$NVK_CUDA_SDK_BIN/libcuda.dylib"
+```
+
+The preflight compares the ggml buffer type limit with the driver's physical-device query. It does not allocate a multi-gigabyte buffer or launch a kernel; full model allocation and inference remain separate runtime checks.
+
 ## Running a model with the packaged renderer
 
 For the tested Intel macOS RTX 3080 configuration, reserve CPU virtual addresses
@@ -95,15 +106,16 @@ matches the tested private NVK renderer's 8 GiB GPU address-space base.
 
 ```sh
 NVK_CUDA_VA_GUARD_RANGE=0x200000000:0x1000000000 GGML_CUDA_PDL=0 \
-  "$LLAMA_BIN/llama-completion" -m "$QWEN_GGUF" --device CUDA0 -ngl 2 \
+  "$LLAMA_BIN/llama-completion" -m "$QWEN_GGUF" --device CUDA0 -ngl 37 \
   -c 256 -b 1 -ub 1 -t 4 -n 6 --temp 0 --no-conversation --no-warmup \
   --no-display-prompt -p "The capital of France is"
 ```
 
 Here `LLAMA_BIN` is the staged tools directory containing the CPU and CUDA
-plugins. With b12921, `-ngl 2` assigns the output layer and one transformer
-block to CUDA0. Model-level numerical comparisons are in the SDK compatibility
-matrix.
+plugins. On Qwen3-8B Q4_K_M, `-ngl 37` assigns all 36 transformer blocks
+and the output layer to CUDA0. The input embedding remains CPU-mapped.
+The tested renderer's 2 GiB limit allows ggml to distribute the 4455.34 MiB
+of GPU weights across multiple allocations. See the [model-level comparisons](../../COMPATIBILITY.md#evidence-and-how-to-verify).
 
 ## Testing individual operator paths
 
@@ -125,6 +137,11 @@ versioned CUDA SDK and matching source tree. It creates a new
 `llama-cuda-b12921-<sdk-root-name>` directory beside the SDK and refuses to
 replace an existing directory. Keep the staged directory and SDK together when
 moving them; the backend uses a relative SDK rpath.
+
+For a verified b12921 source archive built outside its own Git checkout,
+configure the tools with `-DLLAMA_BUILD_NUMBER=12921 -DLLAMA_BUILD_COMMIT=08dc1cea
+-DGGML_BUILD_COMMIT=08dc1cea -DGIT_EXE:FILEPATH=` to preserve the source identity.
+The staging command checks both relocated executables against that identity.
 
 Run the staging command with the matching local build inputs:
 

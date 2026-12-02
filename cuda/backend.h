@@ -44,6 +44,11 @@ uint32_t cuda_vk_context_device_id(const CudaVkContext *context);
 int cuda_vk_device_info(const CudaVkContext *context,
                        VkPhysicalDeviceProperties *properties,
                        VkPhysicalDeviceMemoryProperties *memory_properties);
+/* Returns nonzero unless both Vulkan per-buffer and per-allocation ceilings
+ * are exposed by the selected physical device. */
+int cuda_vk_device_allocation_limits(const CudaVkContext *context,
+                                     VkDeviceSize *max_buffer_size,
+                                     VkDeviceSize *max_memory_allocation_size);
 /* Returns the selected NVK physical device's VK_NV_shader_sm_builtins count. */
 int cuda_vk_context_sm_count(const CudaVkContext *context,
                              uint32_t *sm_count);

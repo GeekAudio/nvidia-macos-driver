@@ -15,6 +15,9 @@ import tempfile
 GRAPHS = (("scale", (), "SCALE -> SCALE"),
           ("softmax", ("--scale-softmax",), "SCALE -> SOFT_MAX"),
           ("rms_scale_mul", ("--rms-scale-weight",), "RMS_NORM -> MUL"))
+LLAMA_COMMIT_FULL = "08dc1cea9e96f2f6fab5ba0dcb29d5f2b802090d"
+LLAMA_COMMITS = {LLAMA_COMMIT_FULL, LLAMA_COMMIT_FULL[:8]}
+LLAMA_BUILD_NUMBER = "12921"
 STRIP_NAMES = {"CUDA_VK_ICD_LIBRARY", "VK_ICD_FILENAMES", "VK_DRIVER_FILES",
                "VK_ADD_DRIVER_FILES", "VK_LAYER_PATH", "VK_INSTANCE_LAYERS"}
 
@@ -91,16 +94,20 @@ def build_info(tools, backend, source):
     need(Path(cache(bc, "GGML_SOURCE_DIR")).resolve() == (source / "ggml").resolve(),
          "--backend-build was built from a different ggml source tree")
     need(cache(bc, "BUILD_GGML_CUDA_PLUGIN") == "ON", "CUDA plugin is not enabled in --backend-build")
-    files = (tools / "llama-bench", backend / "libggml-cuda.dylib",
+    files = (tools / "llama-bench", tools / "llama-completion", backend / "libggml-cuda.dylib",
              backend / "ggml_graph_client", backend / "ggml_q4k_preflight")
     for f in files:
         need(f.is_file() and os.access(f, os.X_OK), "missing executable/build output: " + f.name)
-    commit, info = "unknown", tools.parent / "common/build-info.cpp"
-    if info.is_file():
-        m = re.search(r'LLAMA_COMMIT\s*=\s*"([^"]+)"', info.read_text())
-        if m:
-            commit = m.group(1)
-    return digest(backend / "libggml-cuda.dylib"), commit
+    info = tools.parent / "common/build-info.cpp"
+    need(info.is_file(), "llama CMake build-info.cpp is missing")
+    text = info.read_text()
+    commit = re.search(r'LLAMA_COMMIT\s*=\s*"([^"]+)"', text)
+    number = re.search(r"LLAMA_BUILD_NUMBER\s*=\s*(\d+)", text)
+    need(commit and number, "llama CMake build-info.cpp has no commit/build number")
+    need(commit.group(1).lower() in LLAMA_COMMITS and number.group(1) == LLAMA_BUILD_NUMBER,
+         "tools build identity must be b12921 / {} (got {} / {})".format(
+             LLAMA_COMMIT_FULL[:8], commit.group(1), number.group(1)))
+    return digest(backend / "libggml-cuda.dylib"), commit.group(1), number.group(1)
 
 
 def clean_env(pdl=False):
@@ -118,9 +125,24 @@ def pass_result(stdout, marker, label):
     return found[0]
 
 
-def validate(stage, disable_pdl):
+def check_tool_version(executable, name, commit, build_number, env):
+    result = run([executable, "--version"], env=env)
+    match = re.search(r"\bbuild\s+(\d+),\s+commit\s+([0-9a-fA-F]+)",
+                      result.stdout + result.stderr)
+    need(match is not None, name + " --version did not report a build identity")
+    actual_number, actual_commit = match.group(1), match.group(2).lower()
+    need(actual_number == build_number and actual_commit == commit.lower(),
+         "relocated {} reports unexpected build identity: {} / {}".format(
+             name, actual_number, actual_commit))
+    return "build {}, commit {}".format(actual_number, actual_commit)
+
+
+def validate(stage, disable_pdl, commit, build_number):
     b, plugin, env = stage / "bin", stage / "bin/libggml-cuda.dylib", clean_env()
     results = []
+    for name in ("llama-bench", "llama-completion"):
+        identity = check_tool_version(b / name, name, commit, build_number, env)
+        results.append((name + "_version", identity))
     for name, flags, marker in GRAPHS:
         out = run([b / "ggml_graph_client", *flags, plugin], env=env).stdout
         results.append(("graph_" + name, pass_result(out, marker, marker)))
@@ -172,10 +194,11 @@ def relocate_sign(files, plugin, sdkname):
         run(["codesign", "--verify", "--strict", f])
 
 
-def write_manifest(stage, sdk, sdkv, plugin_sha, tools_commit, results, disable_pdl):
+def write_manifest(stage, sdk, sdkv, plugin_sha, tools_commit, build_number, results, disable_pdl):
     fields = ["sdk_root=" + sdk.name,
               "sdk_source_commit=" + sdkv.get("source_commit", "unknown"),
               "llama_tools_commit=" + tools_commit, "backend_build_sha256=" + plugin_sha,
+              "llama_build_number=" + build_number,
               "q4_pdl=" + ("0 (Q4_K checks only)" if disable_pdl else "default"),
               "plugin_alias=bin/libggml-cuda.so -> libggml-cuda.dylib"]
     fields.extend("{}={}".format(k, v) for k, v in results)
@@ -185,7 +208,7 @@ def write_manifest(stage, sdk, sdkv, plugin_sha, tools_commit, results, disable_
         if f.is_file() and not f.is_symlink() and f.name != "SHA256SUMS":
             sums.append("{}  {}\n".format(digest(f), f.relative_to(stage).as_posix()))
     (stage / "SHA256SUMS").write_text("".join(sums), encoding="ascii")
-    verify_sums(stage, {"VERSION", "LICENSE.llama.cpp", "bin/llama-bench",
+    verify_sums(stage, {"VERSION", "LICENSE.llama.cpp", "bin/llama-bench", "bin/llama-completion",
                         "bin/libggml-cuda.dylib", "bin/ggml_graph_client", "bin/ggml_q4k_preflight"})
 
 
@@ -208,7 +231,8 @@ def main():
         sdk = raw_sdk.resolve(strict=True)
         need(sdk.name == raw_sdk.name and sdk.parent == output,
              "--sdk must be a versioned sibling under --output")
-        sdkv, (plugin_sha, tools_commit) = sdk_info(sdk), build_info(tools, backend, source)
+        sdkv = sdk_info(sdk)
+        plugin_sha, tools_commit, build_number = build_info(tools, backend, source)
         final = output / ("llama-cuda-b12921-" + sdk.name)
         need(not final.exists() and not final.is_symlink(), "refusing to overwrite " + final.name)
 
@@ -232,8 +256,9 @@ def main():
                         f.resolve(strict=True).relative_to(stage)
                     except (OSError, ValueError):
                         need(False, "stage symlink is broken or escapes its root")
-            results = validate(stage, a.q4_disable_pdl)
-            write_manifest(stage, sdk, sdkv, plugin_sha, tools_commit, results, a.q4_disable_pdl)
+            results = validate(stage, a.q4_disable_pdl, tools_commit, build_number)
+            write_manifest(stage, sdk, sdkv, plugin_sha, tools_commit, build_number,
+                           results, a.q4_disable_pdl)
             need(not final.exists() and not final.is_symlink(), "refusing to overwrite " + final.name)
             stage.rename(final)
 

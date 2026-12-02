@@ -33,4 +33,12 @@ set_target_properties(ggml_q4k_preflight PROPERTIES
 option(BUILD_GGML_CUDA_PLUGIN "Compile and strictly link the pinned upstream CUDA backend" OFF)
 if(BUILD_GGML_CUDA_PLUGIN)
     include(build-backend.cmake)
+
+    add_executable(ggml_cuda_max_allocation_preflight ggml_cuda_max_allocation_preflight.cpp)
+    target_compile_features(ggml_cuda_max_allocation_preflight PRIVATE cxx_std_17)
+    target_include_directories(ggml_cuda_max_allocation_preflight PRIVATE
+        "${CMAKE_CURRENT_LIST_DIR}/../../include")
+    target_link_libraries(ggml_cuda_max_allocation_preflight PRIVATE ggml_base ${CMAKE_DL_LIBS})
+    set_target_properties(ggml_cuda_max_allocation_preflight PROPERTIES
+        BUILD_RPATH "${GGML_BASE_LIBRARY_DIR};${NVK_CUDA_SDK_BIN}")
 endif()

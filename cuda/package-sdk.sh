@@ -350,6 +350,7 @@ required_build_files=(
     device_pci
     device_flags
     device_va_guard
+    device_max_allocation_size
     runtime_capabilities
     occupancy
     ggml_scale_driver
@@ -452,11 +453,13 @@ copy_source cuda/tests/occupancy.cpp tests/occupancy.cpp
 copy_source cuda/tests/occupancy_kernel.cu tests/occupancy_kernel.cu
 copy_source cuda/runtime_occupancy.c cuda/runtime_occupancy.c
 for component in README.md CMakeLists.txt build-backend.cmake ggml_graph_client.cpp ggml_q4k_preflight.cpp \
-    source.sha256 quantize-registration-abi.txt quantize-split-glue.c.in assemble-quantize-split.py; do
+    source.sha256 quantize-registration-abi.txt quantize-split-glue.c.in assemble-quantize-split.py \
+    prepare-cuda-max-allocation-adapter.py ggml_cuda_max_allocation_preflight.cpp; do
     copy_source "cuda/tests/ggml-graph/$component" "tests/ggml-graph/$component"
 done
 copy_source cuda/tests/ggml-graph/build-operator-probe.sh tests/ggml-graph/build-operator-probe.sh 755
 copy_source cuda/tests/ggml-graph/build-quantize-split.sh tests/ggml-graph/build-quantize-split.sh 755
+copy_source cuda/tests/ggml-graph/build-cuda-max-allocation-adapter.sh tests/ggml-graph/build-cuda-max-allocation-adapter.sh 755
 copy_source cuda/tests/ggml-graph/stage-llama-framework.py tests/ggml-graph/stage-llama-framework.py 755
 copy_source cuda/kernels/compile-cu-object.sh bin/compile-cu-object 755
 copy_source cuda/tests/verify_host_entries_test.py tests/verify_host_entries_test.py
@@ -478,6 +481,7 @@ copy_source cuda/runtime_internal.h cuda/runtime_internal.h
 copy_source cuda/va_guard.c cuda/va_guard.c
 copy_source cuda/va_guard.h cuda/va_guard.h
 copy_source cuda/tests/device_va_guard.c tests/device_va_guard.c
+copy_source cuda/tests/device_max_allocation_size.c tests/device_max_allocation_size.c
 copy_source cuda/tests/host_register.c tests/host_register.c
 copy_source cuda/cudnn_api.c cuda/cudnn_api.c
 copy_source cuda/tests/cudnn_frontend.cpp tests/cudnn_frontend.cpp
@@ -1008,6 +1012,7 @@ From this extracted directory, run:
   ./bin/device_attributes
   ./bin/device_flags
   ./bin/device_va_guard
+  ./bin/device_max_allocation_size
   ./bin/runtime_capabilities
   ./bin/occupancy
   ./bin/default_stream_handles
@@ -1490,6 +1495,7 @@ for relative_file in \
     bin/legacy_argument_sizes \
     bin/device_flags \
     bin/device_va_guard \
+    bin/device_max_allocation_size \
     bin/runtime_capabilities \
     bin/occupancy \
     bin/host_register \
@@ -1500,6 +1506,7 @@ for relative_file in \
     cuda/kernels/legacy_argument_sizes.sm_86.nvfatbin \
     cuda/kernels/rebuild-legacy-argument-sizes.sh \
     tests/device_flags.c \
+    tests/device_max_allocation_size.c \
     tests/runtime_capabilities.c \
     tests/occupancy.cpp \
     tests/occupancy_kernel.cu \

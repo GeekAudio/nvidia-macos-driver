@@ -63,7 +63,36 @@ file(GLOB_RECURSE cuda_headers CONFIGURE_DEPENDS "${cuda_src}/*.cuh" "${cuda_src
 set(objects)
 foreach(unit IN LISTS units)
     file(RELATIVE_PATH relative_unit "${cuda_src}" "${unit}")
-    if("${relative_unit}" STREQUAL "quantize.cu")
+    if("${relative_unit}" STREQUAL "ggml-cuda.cu")
+        set(max_alloc_adapter_recipe "${CMAKE_CURRENT_LIST_DIR}/build-cuda-max-allocation-adapter.sh")
+        set(max_alloc_adapter_patcher "${CMAKE_CURRENT_LIST_DIR}/prepare-cuda-max-allocation-adapter.py")
+        foreach(input IN ITEMS "${max_alloc_adapter_recipe}" "${max_alloc_adapter_patcher}"
+                "${CMAKE_CURRENT_LIST_DIR}/source.sha256")
+            if(NOT EXISTS "${input}")
+                message(FATAL_ERROR "Missing CUDA max-allocation adapter input ${input}")
+            endif()
+        endforeach()
+        set(adapter_root "${CMAKE_CURRENT_BINARY_DIR}/cuda-objects/ggml-cuda-max-allocation")
+        set(object "${adapter_root}/current/ggml-cuda.cu.o")
+        add_custom_command(OUTPUT "${object}"
+            COMMAND "${CMAKE_COMMAND}" -E env
+                "GGML_SOURCE_DIR=${GGML_SOURCE_DIR}"
+                "NVK_CUDA_SDK_BIN=${NVK_CUDA_SDK_BIN}"
+                "NVML_INCLUDE=${NVML_INCLUDE}"
+                "CUBLAS_INCLUDE=${CUBLAS_INCLUDE}"
+                "COMPILE_CU_OBJECT=${COMPILE_CU_OBJECT}"
+                "ENTRY_CHECKER=${entry_checker}"
+                "PTXJIT=${quantize_ptxjit}"
+                "MAKE_NVFATBIN=${quantize_make_nvfatbin}"
+                "MAX_ALLOC_ADAPTER_OUT=${adapter_root}"
+                "${max_alloc_adapter_recipe}" -- ${compile_flags}
+            DEPENDS "${unit}" "${max_alloc_adapter_recipe}" "${max_alloc_adapter_patcher}"
+                "${CMAKE_CURRENT_LIST_DIR}/source.sha256"
+                "${COMPILE_CU_OBJECT}" "${entry_checker}" "${quantize_ptxjit}"
+                "${quantize_make_nvfatbin}" ${cuda_headers} ${public_headers}
+            VERBATIM)
+        list(APPEND objects "${object}")
+    elseif("${relative_unit}" STREQUAL "quantize.cu")
         foreach(input IN ITEMS "${quantize_split_recipe}" "${quantize_split_assembler}"
                 "${CMAKE_CURRENT_LIST_DIR}/quantize-registration-abi.txt"
                 "${CMAKE_CURRENT_LIST_DIR}/quantize-split-glue.c.in"

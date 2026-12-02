@@ -36,9 +36,10 @@ ELF_HOST = ../dlss/elfhost.c ../dlss/lnxlibc.c
 ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
 ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libnvvm.dylib
 
-.PHONY: all test test-legacy-argument-sizes test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
+.PHONY: all test test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
+all: $(OUT)/device_max_allocation_size
 all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublas_gemm_batched_ex $(OUT)/cublas_strsm_batched $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_activation $(OUT)/cudnn_graph $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/legacy_argument_sizes $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin $(OUT)/host_register
 
 $(OUT):
@@ -50,6 +51,7 @@ $(LIB): Makefile $(DRIVER_SOURCES) backend.h va_guard.h cuda_subset.h driver_lin
 	    '-Wl,-exported_symbol,_cu[A-Z]*' '-Wl,-exported_symbol,_nvkCuModuleLoadCubin' \
 	    '-Wl,-exported_symbol,_nvkCuFunctionGetParameter*' \
 	    '-Wl,-exported_symbol,_nvkCuDeviceGetRuntimeProperties' \
+	    '-Wl,-exported_symbol,_nvkCudaDeviceGetMaxAllocationSize' \
 	    '-Wl,-exported_symbol,_nvkCuRuntimeSetDeviceFlags' \
 	    '-Wl,-exported_symbol,_nvkCuRuntimeEnsureMapHost' \
 	    $(DRIVER_SOURCES) $(LDFLAGS) -o "$@"
@@ -155,6 +157,13 @@ $(OUT)/cubin_elf_test: tests/cubin_elf.c cubin_elf.h | $(OUT)
 
 $(OUT)/device_va_guard: tests/device_va_guard.c va_guard.c va_guard.h | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. tests/device_va_guard.c va_guard.c $(LDFLAGS) -o "$@"
+
+$(OUT)/device_max_allocation_size: tests/device_max_allocation_size.c include/cuda.h cuda_subset.h $(LIB)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
+	    $(LOCAL_LINK) -lcuda_nvk $(LDFLAGS) -o "$@"
+
+test-device-max-allocation-size: $(OUT)/device_max_allocation_size
+	"$(OUT)/device_max_allocation_size"
 
 $(OUT)/runtime_launch_config: tests/runtime_launch_config.c include/cuda_runtime.h include/cuda_runtime_api.h $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
@@ -272,6 +281,7 @@ probe: $(VECTOR)
 
 test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	"$(OUT)/device_va_guard"
+	"$(OUT)/device_max_allocation_size"
 	python3 -B tests/verify_host_entries_test.py
 	"$(OUT)/pitched_copy"
 	"$(OUT)/pitched_alloc"

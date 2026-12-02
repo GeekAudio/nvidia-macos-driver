@@ -1960,6 +1960,42 @@ CUresult nvkCuDeviceGetVulkanInfo(VkPhysicalDeviceProperties *properties,
                : CUDA_ERROR_UNKNOWN;
 }
 
+CUresult
+nvkCudaDeviceGetMaxAllocationSize(size_t *bytes, CUdevice device)
+{
+    if (!bytes)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    CUresult owner_result = require_owner_thread();
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!valid_device(device))
+        return CUDA_ERROR_INVALID_DEVICE;
+
+    CUresult result = ensure_vulkan_context();
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    VkDeviceSize max_buffer_size = 0;
+    VkDeviceSize max_memory_allocation_size = 0;
+    if (cuda_vk_device_allocation_limits(g_vk_context, &max_buffer_size,
+                                        &max_memory_allocation_size) != 0)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    VkDeviceSize limit = max_buffer_size < max_memory_allocation_size
+                             ? max_buffer_size
+                             : max_memory_allocation_size;
+    if (limit == 0)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (limit > (VkDeviceSize)SIZE_MAX)
+        limit = (VkDeviceSize)SIZE_MAX;
+
+    *bytes = (size_t)limit;
+    return CUDA_SUCCESS;
+}
+
 int nvkCuDeviceGetShaderSMCount(uint32_t *sm_count)
 {
     if (!sm_count)

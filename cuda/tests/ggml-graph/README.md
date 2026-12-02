@@ -21,11 +21,12 @@ The `ggml_q4k_preflight` target is a single-token matrix-vector check for the
 upstream Q4_K path. It creates FP32 weights, quantizes them with
 `ggml_quantize_chunk`, uploads the exact packed bytes to a CUDA backend buffer,
 and compares the result with a CPU reference dequantized through ggml's public
-Q4_K type trait. The nonuniform token values lie on the 1/256 grid; every
-32-value Q8_1 group contains +127/256 and -127/256 and sums to zero. This makes
-the upstream Q8_1 activation quantization exact and cancels the Q4_K minimum
-correction term, so the 2e-4 absolute plus relative tolerance covers floating
-point accumulation order. It defaults to a 512-input by 384-output case; pass
+Q4_K type trait. Each invocation checks two activation patterns. The first uses a scale
+of 1/256 and a zero sum in each 32-value group. The second cycles through
+scales of 1/128, 1/256 and 1/512 and alternates the sign of the group sum
+to exercise Q4_K's minimum correction. Both patterns and their group sums
+are exactly representable by Q8_1. The absolute plus relative tolerance is
+2e-4 + 2e-4 × |reference|. It defaults to a 512-input by 384-output case; pass
 `256` as the second argument for a 256-input case. The plugin is loaded with
 `RTLD_NOW`.
 
@@ -35,7 +36,35 @@ build/ggml_q4k_preflight "$GGML_CUDA_LIBRARY" 256
 build/ggml_q4k_preflight "$GGML_CUDA_LIBRARY" 512
 ```
 
-This preflight exercises one `GGML_OP_MUL_MAT` graph and does not run a model.
+This synthetic preflight exercises one `GGML_OP_MUL_MAT` graph and does not run a model.
+
+An optional `--gguf <model> <tensor-name>` mode reads the selected tensor's
+metadata through upstream `gguf.h`, validates that it is a Q4_K matrix, then
+reads only that tensor's packed byte range. The CPU reference uses ggml's public
+Q4_K `to_float` trait and a double-precision dot product against the generated
+activation vector. It runs balanced and varied Q8_1-compatible activation
+patterns; the varied pattern asserts that every 32-value group has a nonzero
+sum. It does not load the rest of the model or perform inference.
+
+For a local Qwen3-8B Q4_K_M file, set `QWEN_GGUF` to its path,
+`GGML_CUDA_LIBRARY` to the selected CUDA backend, and `NVK_CUDA_RENDERER` to
+the SDK's `renderer/libvulkan_nouveau.dylib`. Then check the first-layer
+attention query weight:
+
+```sh
+CUDA_VK_ICD_LIBRARY="$NVK_CUDA_RENDERER" GGML_CUDA_PDL=0 \
+  build/ggml_q4k_preflight "$GGML_CUDA_LIBRARY" --gguf "$QWEN_GGUF" \
+  blk.0.attn_q.weight
+```
+
+The recorded run used the full b12921 sm_86 plugin built by the CMake target
+below, with PDL disabled and eager symbol resolution (`RTLD_NOW`). On the RTX 3080,
+`blk.0.attn_q.weight` passed at shape 4096 × 4096 using its
+9,437,184 packed bytes. The balanced activation run had maximum absolute and
+relative errors of 1.26194209e-7 and 1.71696013e-4; the varied run had 128/128
+nonzero group sums and maximum absolute and relative errors of 1.54133886e-7
+and 8.90217058e-4. These are single-tensor operator checks, not a Qwen model
+or whole-backend inference result.
 
 SCALE → SCALE and SCALE → SOFT_MAX use a 17 × 3 FP32 tensor. RMS_NORM → MUL uses four rows of 4096 FP32 values and 4096 distinct column weights with epsilon 1e−6. A symbol-only check with `--lazy-probe` stops before initialization or GPU computation.
 
@@ -51,6 +80,10 @@ cmake --build full-build --target ggml-cuda --parallel 2
 
 This target selects all 152 translation units for the pinned upstream configuration, including the chosen template instances. It builds for sm_86 with VMM, peer copy, flash attention and CUDA Graph capture disabled. A strict link diagnoses missing imports before application startup. A successful link establishes that the symbols resolve. Run the graph client against `full-build/libggml-cuda.dylib` to check numerical execution.
 
+The `quantize.cu` build rule uses a source-pinned multi-image recipe for llama.cpp b12921. It requires the exact upstream `quantize.cu` SHA recorded in `source.sha256` and the 38-name Darwin host-registration ABI in `quantize-registration-abi.txt`. The compiler-generated host module keeps all 38 registrations and the complete original sm_86 image. The recipe uses the official `ptxjit --kernels-used` path to link the 26 Q8_1 entries into a second image; the other 12 registrations continue to use the original image. It does not remove an upstream registration or provide a substitute kernel. The generated proof checks that the four initialized PTX string globals belong only to `no_device_code`, so the two modules do not share mutable device globals.
+
+This path is specific to the pinned source, its host-registration ABI and sm_86. It is not a general multi-architecture split. Set `NVK_CUDA_SDK_BIN`, `CUBLAS_INCLUDE`, `NVML_INCLUDE`, `NVJITLINK` and `NVFATBIN` as for `compile-cu-object`; the selected SDK `bin/ptxjit` and `bin/make_nvfatbin` are dependencies of the quantize object rule. The recipe retains the full PTX/cubin/fatbin, selected Q8 image, object files and self-check report in a generation directory, then atomically switches the `current` symlink after all validations pass. For Ampere Q4 graph checks, use `GGML_CUDA_PDL=0`.
+
 ## Testing individual operator paths
 
 To exercise supported paths during development, set `BUILD_OUT` to a writable scratch directory and run:
@@ -63,5 +96,38 @@ build/ggml_graph_client --run-partial-backend --rms-scale-weight "$BUILD_OUT/lib
 ```
 
 This recipe verifies the source hashes and compiles six original upstream translation units, including the backend initializer, fusion code and selected operators. Its library and client opt into lazy binding for this diagnostic. A passing result applies to the graph, shapes and data type shown in the output. Model inference requires a separate run with the model and backend under test.
+
+## Staging the optional local llama backend
+
+`stage-llama-framework.py` takes the llama.cpp tools, strict-linked backend,
+versioned CUDA SDK and matching source tree. It creates a new
+`llama-cuda-b12921-<sdk-root-name>` directory beside the SDK and refuses to
+replace an existing directory. Keep the staged directory and SDK together when
+moving them; the backend uses a relative SDK rpath.
+
+Run the staging command with the matching local build inputs:
+
+```sh
+python3 stage-llama-framework.py \
+  --tools-bin "$LLAMA_TOOLS_BIN" \
+  --backend-build "$CUDA_BACKEND_BUILD" \
+  --sdk "$CUDA_SDK_VERSION_ROOT" \
+  --upstream "$LLAMA_CPP_SOURCE" \
+  --output "$CUDA_SDK_PARENT"
+```
+
+The command stages only after all checks pass: three graph cases and Q4_K
+one-token matmuls at widths 256 and 512, each with balanced and varied
+Q8_1-compatible inputs. Checks run from `/` with loader/backend overrides
+cleared. `llama-bench --list-devices` runs without a backend-path override and
+discovers `libggml-cuda.so` beside itself. `VERSION` records the SDK identity,
+build identity, Q4_K PDL setting and all seven PASS results; `SHA256SUMS`
+covers staged regular files. The `.so` link targets the staged `.dylib`, and
+the llama.cpp license is included.
+
+If Q4_K requires the current PDL workaround, add `--q4-disable-pdl`. This sets
+`GGML_CUDA_PDL=0` only for the two Q4_K checks and records it in `VERSION`.
+Graph checks and llama-bench do not receive that override. These checks validate
+the staged operators and device discovery; they do not run model inference.
 
 Pinned sources and build rules are in [llama.cpp b12921](https://github.com/ggml-org/llama.cpp/tree/08dc1cea9e96f2f6fab5ba0dcb29d5f2b802090d/ggml/src/ggml-cuda).

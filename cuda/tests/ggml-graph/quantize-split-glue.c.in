@@ -1,0 +1,78 @@
+#include <cuda_runtime.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    const void *data;
+    const void *filename_or_fatbins;
+} NvkFatbinWrapper;
+
+extern const NvkFatbinWrapper nvk_quantize_q8_fatbin_wrapper;
+
+static const char *const q8_names[] = {
+@Q8_KERNEL_NAMES@
+};
+static pthread_mutex_t q8_handle_lock = PTHREAD_MUTEX_INITIALIZER;
+static void **q8_registration;
+static size_t q8_registration_count;
+
+static bool is_q8_registration(const char *name) {
+    if (!name) return false;
+    for (size_t i = 0; i < sizeof(q8_names) / sizeof(q8_names[0]); ++i) {
+        if (strcmp(name, q8_names[i]) == 0) return true;
+    }
+    return false;
+}
+
+static void **get_q8_registration(void) {
+    pthread_mutex_lock(&q8_handle_lock);
+    if (!q8_registration) {
+        q8_registration = __cudaRegisterFatBinary((void *)&nvk_quantize_q8_fatbin_wrapper);
+    }
+    void **result = q8_registration;
+    pthread_mutex_unlock(&q8_handle_lock);
+    return result;
+}
+
+/* Clang's host IR expects an i32 result but does not inspect its value. */
+__attribute__((visibility("hidden")))
+int nvk_quantize_route_register_function(
+        void **original_handle, const char *host_function, char *device_function,
+        const char *device_name, int thread_limit, uint3 *thread_id, uint3 *block_id,
+        dim3 *block_dimension, dim3 *grid_dimension, int *warp_size) {
+    const char *name = device_name && *device_name ? device_name : device_function;
+    bool route_q8 = is_q8_registration(name);
+    void **target = route_q8 ? get_q8_registration() : original_handle;
+    __cudaRegisterFunction(target, host_function, device_function, device_name,
+                           thread_limit, thread_id, block_id, block_dimension,
+                           grid_dimension, warp_size);
+
+    bool finalize_q8 = false;
+    if (route_q8 && target) {
+        pthread_mutex_lock(&q8_handle_lock);
+        if (q8_registration == target &&
+            q8_registration_count < sizeof(q8_names) / sizeof(q8_names[0])) {
+            ++q8_registration_count;
+            finalize_q8 = q8_registration_count == sizeof(q8_names) / sizeof(q8_names[0]);
+        }
+        pthread_mutex_unlock(&q8_handle_lock);
+    }
+    if (finalize_q8) __cudaRegisterFatBinaryEnd(target);
+    return 0;
+}
+
+__attribute__((visibility("hidden")))
+void nvk_quantize_route_unregister_fatbinary(void **original_handle) {
+    pthread_mutex_lock(&q8_handle_lock);
+    void **subset_handle = q8_registration;
+    q8_registration = NULL;
+    q8_registration_count = 0;
+    pthread_mutex_unlock(&q8_handle_lock);
+
+    if (subset_handle) __cudaUnregisterFatBinary(subset_handle);
+    if (original_handle) __cudaUnregisterFatBinary(original_handle);
+}

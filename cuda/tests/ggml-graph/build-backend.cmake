@@ -19,6 +19,21 @@ if(NOT entry_checker)
 endif()
 set(CUBLAS_INCLUDE "$ENV{CUBLAS_INCLUDE}" CACHE PATH "Official cuBLAS headers")
 set(NVML_INCLUDE "$ENV{NVML_INCLUDE}" CACHE PATH "Official NVML headers")
+set(quantize_split_recipe "${CMAKE_CURRENT_LIST_DIR}/build-quantize-split.sh")
+set(quantize_split_assembler "${CMAKE_CURRENT_LIST_DIR}/assemble-quantize-split.py")
+set(quantize_ptxjit "$ENV{PTXJIT}")
+if(NOT quantize_ptxjit)
+    set(quantize_ptxjit "${compiler_dir}/ptxjit")
+endif()
+set(quantize_make_nvfatbin "$ENV{MAKE_NVFATBIN}")
+if(NOT quantize_make_nvfatbin)
+    set(quantize_make_nvfatbin "${compiler_dir}/make_nvfatbin")
+endif()
+foreach(input IN ITEMS "${quantize_ptxjit}" "${quantize_make_nvfatbin}")
+    if(NOT EXISTS "${input}")
+        message(FATAL_ERROR "Missing quantize split tool ${input}")
+    endif()
+endforeach()
 foreach(input IN ITEMS "${COMPILE_CU_OBJECT}" "${entry_checker}" "${CUBLAS_INCLUDE}/cublas_v2.h" "${NVML_INCLUDE}/nvml.h")
     if(NOT EXISTS "${input}")
         message(FATAL_ERROR "Missing CUDA backend build input ${input}")
@@ -48,14 +63,48 @@ file(GLOB_RECURSE cuda_headers CONFIGURE_DEPENDS "${cuda_src}/*.cuh" "${cuda_src
 set(objects)
 foreach(unit IN LISTS units)
     file(RELATIVE_PATH relative_unit "${cuda_src}" "${unit}")
-    set(object "${CMAKE_CURRENT_BINARY_DIR}/cuda-objects/${relative_unit}.o")
-    get_filename_component(object_dir "${object}" DIRECTORY)
-    add_custom_command(OUTPUT "${object}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${object_dir}"
-        COMMAND "${COMPILE_CU_OBJECT}" ${compile_flags} -c "${unit}" -o "${object}"
-        DEPENDS "${unit}" "${COMPILE_CU_OBJECT}" "${entry_checker}" ${cuda_headers} ${public_headers}
-        VERBATIM)
-    list(APPEND objects "${object}")
+    if("${relative_unit}" STREQUAL "quantize.cu")
+        foreach(input IN ITEMS "${quantize_split_recipe}" "${quantize_split_assembler}"
+                "${CMAKE_CURRENT_LIST_DIR}/quantize-registration-abi.txt"
+                "${CMAKE_CURRENT_LIST_DIR}/quantize-split-glue.c.in"
+                "${CMAKE_CURRENT_LIST_DIR}/source.sha256")
+            if(NOT EXISTS "${input}")
+                message(FATAL_ERROR "Missing quantize split recipe input ${input}")
+            endif()
+        endforeach()
+        set(split_root "${CMAKE_CURRENT_BINARY_DIR}/cuda-objects/quantize-split")
+        set(object "${split_root}/current/quantize.cu.o")
+        set(glue_object "${split_root}/current/quantize-split-glue.o")
+        add_custom_command(OUTPUT "${object}" "${glue_object}"
+            COMMAND "${CMAKE_COMMAND}" -E env
+                "GGML_SOURCE_DIR=${GGML_SOURCE_DIR}"
+                "NVK_CUDA_SDK_BIN=${NVK_CUDA_SDK_BIN}"
+                "NVML_INCLUDE=${NVML_INCLUDE}"
+                "CUBLAS_INCLUDE=${CUBLAS_INCLUDE}"
+                "COMPILE_CU_OBJECT=${COMPILE_CU_OBJECT}"
+                "ENTRY_CHECKER=${entry_checker}"
+                "PTXJIT=${quantize_ptxjit}"
+                "MAKE_NVFATBIN=${quantize_make_nvfatbin}"
+                "QUANTIZE_SPLIT_OUT=${split_root}"
+                "${quantize_split_recipe}" -- ${compile_flags}
+            DEPENDS "${unit}" "${quantize_split_recipe}" "${quantize_split_assembler}"
+                "${CMAKE_CURRENT_LIST_DIR}/quantize-registration-abi.txt"
+                "${CMAKE_CURRENT_LIST_DIR}/quantize-split-glue.c.in"
+                "${CMAKE_CURRENT_LIST_DIR}/source.sha256"
+                "${COMPILE_CU_OBJECT}" "${entry_checker}" "${quantize_ptxjit}"
+                "${quantize_make_nvfatbin}" ${cuda_headers} ${public_headers}
+            VERBATIM)
+        list(APPEND objects "${object}" "${glue_object}")
+    else()
+        set(object "${CMAKE_CURRENT_BINARY_DIR}/cuda-objects/${relative_unit}.o")
+        get_filename_component(object_dir "${object}" DIRECTORY)
+        add_custom_command(OUTPUT "${object}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${object_dir}"
+            COMMAND "${COMPILE_CU_OBJECT}" ${compile_flags} -c "${unit}" -o "${object}"
+            DEPENDS "${unit}" "${COMPILE_CU_OBJECT}" "${entry_checker}" ${cuda_headers} ${public_headers}
+            VERBATIM)
+        list(APPEND objects "${object}")
+    endif()
 endforeach()
 
 set_source_files_properties(${objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)

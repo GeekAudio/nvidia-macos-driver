@@ -450,10 +450,13 @@ copy_source cuda/tests/runtime_capabilities.c tests/runtime_capabilities.c
 copy_source cuda/tests/occupancy.cpp tests/occupancy.cpp
 copy_source cuda/tests/occupancy_kernel.cu tests/occupancy_kernel.cu
 copy_source cuda/runtime_occupancy.c cuda/runtime_occupancy.c
-for component in README.md CMakeLists.txt build-backend.cmake ggml_graph_client.cpp ggml_q4k_preflight.cpp source.sha256; do
+for component in README.md CMakeLists.txt build-backend.cmake ggml_graph_client.cpp ggml_q4k_preflight.cpp \
+    source.sha256 quantize-registration-abi.txt quantize-split-glue.c.in assemble-quantize-split.py; do
     copy_source "cuda/tests/ggml-graph/$component" "tests/ggml-graph/$component"
 done
 copy_source cuda/tests/ggml-graph/build-operator-probe.sh tests/ggml-graph/build-operator-probe.sh 755
+copy_source cuda/tests/ggml-graph/build-quantize-split.sh tests/ggml-graph/build-quantize-split.sh 755
+copy_source cuda/tests/ggml-graph/stage-llama-framework.py tests/ggml-graph/stage-llama-framework.py 755
 copy_source cuda/kernels/compile-cu-object.sh bin/compile-cu-object 755
 copy_source cuda/tests/verify_host_entries_test.py tests/verify_host_entries_test.py
 copy_source cuda/kernels/verify_host_entries.py bin/verify_host_entries.py 755

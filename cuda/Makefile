@@ -45,7 +45,7 @@ DNN_POOLING_KERNEL = kernels/cudnn/pooling_f32.sm_86.cubin
 DNN_RESAMPLE_KERNEL = kernels/cudnn/resample_f32.sm_86.cubin
 DNN_RESAMPLE3D_KERNEL = kernels/cudnn/resample3d_f32.sm_86.cubin
 DNN_SOURCES = cudnn_api.c cudnn_error.c cudnn_backend.c cudnn_graph_plan.c cudnn_graph_execute.c cudnn_pointwise.c cudnn_pooling.c
-DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h include/library_types.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/batchnorm_inference_f32_abi.h kernels/cudnn/batchnorm_training_f32_abi.h kernels/cudnn/batchnorm_graph_f32_abi.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
+DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h include/library_types.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/pointwise_abi.h kernels/cudnn/batchnorm_inference_f32_abi.h kernels/cudnn/batchnorm_training_f32_abi.h kernels/cudnn/batchnorm_graph_f32_abi.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
 WARNINGS = -Wall -Wextra -Werror
 LOCAL_LINK = -L"$(OUT)" -Wl,-rpath,@loader_path
 DRIVER_SOURCES = backend.c va_guard.c cuda_subset.c cuda_graph.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c driver_entrypoints.c
@@ -334,7 +334,7 @@ test-cudnn-pooling: $(OUT)/cudnn_pooling
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_POOLING_CUBIN="$(abspath $(DNN_POOLING_KERNEL))" NVK_CUDNN_RESAMPLE_CUBIN="$(abspath $(DNN_RESAMPLE_KERNEL))" "$(OUT)/cudnn_pooling"
 
 $(OUT)/cudnn_activation: $(DNN_ACTIVATION_KERNEL)
-$(OUT)/cudnn_graph: tests/cudnn_test_float16.h $(DNN_KERNEL) $(DNN_BACKWARD_KERNEL) $(DNN_CONV3D_KERNEL) $(DNN_BATCHNORM_GRAPH_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL) $(DNN_RESAMPLE_KERNEL) $(DNN_RESAMPLE3D_KERNEL)
+$(OUT)/cudnn_graph: tests/cudnn_test_float16.h $(DNN_KERNEL) $(DNN_BACKWARD_KERNEL) $(DNN_CONV3D_KERNEL) $(DNN_POINTWISE_KERNEL) $(DNN_BATCHNORM_GRAPH_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL) $(DNN_RESAMPLE_KERNEL) $(DNN_RESAMPLE3D_KERNEL)
 $(OUT)/cudnn_batchnorm: $(DNN_BATCHNORM_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL)
 
 $(OUT)/runtime_vector_add: runtime_vector_add.cpp $(OUT)/libcudart.dylib
@@ -451,7 +451,7 @@ test-cublas-strsm-batched: $(OUT)/cublas_strsm_batched
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUBLAS_STRSM_BATCHED_CUBIN="$(abspath $(BLAS_STRSM_BATCHED_KERNEL))" "$(OUT)/cublas_strsm_batched"
 
 # Use NVIDIA's Frontend, cuDNN and CUDA headers via CUDNN_FRONTEND_CPPFLAGS.
-test-cudnn-frontend: $(DNN) $(RUNTIME) $(DNN_KERNEL) $(DNN_BACKWARD_KERNEL) $(DNN_CONV3D_KERNEL) tests/cudnn_frontend.cpp tests/cudnn_test_float16.h $(DNN_BATCHNORM_GRAPH_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL) $(DNN_RESAMPLE_KERNEL) $(DNN_RESAMPLE3D_KERNEL)
+test-cudnn-frontend: $(DNN) $(RUNTIME) $(DNN_KERNEL) $(DNN_BACKWARD_KERNEL) $(DNN_CONV3D_KERNEL) $(DNN_POINTWISE_KERNEL) tests/cudnn_frontend.cpp tests/cudnn_test_float16.h $(DNN_BATCHNORM_GRAPH_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL) $(DNN_RESAMPLE_KERNEL) $(DNN_RESAMPLE3D_KERNEL)
 	$(CXX) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -std=c++17 $(CUDNN_FRONTEND_CPPFLAGS) tests/cudnn_frontend.cpp \
 	    $(LOCAL_LINK) -lcudnn_nvk -lcudart_nvk $(LDFLAGS) -o "$(OUT)/cudnn_frontend"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_CONV3D_CUBIN="$(abspath $(DNN_CONV3D_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" NVK_CUDNN_BATCHNORM_GRAPH_CUBIN="$(abspath $(DNN_BATCHNORM_GRAPH_KERNEL))" NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" NVK_CUDNN_RESAMPLE_CUBIN="$(abspath $(DNN_RESAMPLE_KERNEL))" NVK_CUDNN_RESAMPLE3D_CUBIN="$(abspath $(DNN_RESAMPLE3D_KERNEL))" "$(OUT)/cudnn_frontend"

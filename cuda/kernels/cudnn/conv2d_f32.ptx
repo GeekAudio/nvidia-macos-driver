@@ -821,3 +821,425 @@ $L__BB3_6:
 	ret;
                                         // -- End function
 }
+	// .globl	nvk_cudnn_conv2d_f16_f32_v3 // -- Begin function nvk_cudnn_conv2d_f16_f32_v3
+.visible .entry nvk_cudnn_conv2d_f16_f32_v3(
+	.param .align 8 .b8 nvk_cudnn_conv2d_f16_f32_v3_param_0[152]
+)                                       // @nvk_cudnn_conv2d_f16_f32_v3
+{
+	.reg .pred 	%p<17>;
+	.reg .b16 	%rs<3>;
+	.reg .b32 	%r<73>;
+	.reg .b64 	%rd<62>;
+
+// %bb.0:
+	mov.u32 	%r23, %ctaid.x;
+	mov.u32 	%r24, %ntid.x;
+	mov.u32 	%r25, %tid.x;
+	mad.lo.s32 	%r1, %r23, %r24, %r25;
+	ld.param.b32 	%r26, [nvk_cudnn_conv2d_f16_f32_v3_param_0+24];
+	ld.param.b32 	%r2, [nvk_cudnn_conv2d_f16_f32_v3_param_0+40];
+	mul.lo.s32 	%r27, %r2, %r26;
+	ld.param.b32 	%r3, [nvk_cudnn_conv2d_f16_f32_v3_param_0+52];
+	mul.lo.s32 	%r28, %r27, %r3;
+	ld.param.b32 	%r4, [nvk_cudnn_conv2d_f16_f32_v3_param_0+56];
+	mul.lo.s32 	%r29, %r28, %r4;
+	setp.ge.u32 	%p1, %r1, %r29;
+	@%p1 bra 	$L__BB4_6;
+// %bb.1:
+	mov.b64 	%rd1, nvk_cudnn_conv2d_f16_f32_v3_param_0;
+	div.u32 	%r30, %r1, %r4;
+	mul.lo.s32 	%r31, %r30, %r4;
+	sub.s32 	%r5, %r1, %r31;
+	div.u32 	%r32, %r30, %r3;
+	mul.lo.s32 	%r33, %r32, %r3;
+	sub.s32 	%r6, %r30, %r33;
+	div.u32 	%r7, %r32, %r2;
+	mul.lo.s32 	%r34, %r7, %r2;
+	sub.s32 	%r8, %r32, %r34;
+	ld.param.b32 	%r9, [%rd1+84];
+	ld.param.b32 	%r35, [%rd1+28];
+	div.s32 	%r10, %r35, %r9;
+	setp.gt.s32 	%p2, %r10, 0;
+	@%p2 bra 	$L__BB4_7;
+	bra.uni 	$L__BB4_2;
+$L__BB4_7:
+	div.s32 	%r36, %r2, %r9;
+	div.s32 	%r37, %r8, %r36;
+	mul.lo.s32 	%r11, %r37, %r10;
+	ld.param.b32 	%rd11, [%rd1+44];
+	ld.param.b32 	%r38, [%rd1+60];
+	mul.lo.s32 	%r39, %r38, %r6;
+	ld.param.v2.b32 	{%r40, %r41}, [%rd1+64];
+	sub.s32 	%r12, %r39, %r41;
+	ld.param.v2.b32 	{%r42, %r13}, [%rd1+72];
+	ld.param.v2.b32 	{%r14, %r15}, [%rd1+32];
+	ld.param.b32 	%r16, [%rd1+88];
+	ld.param.b32 	%rd12, [%rd1+48];
+	mul.lo.s32 	%r43, %r40, %r5;
+	sub.s32 	%r17, %r43, %r42;
+	ld.param.b32 	%r18, [%rd1+80];
+	cvt.u64.u32 	%rd57, %r7;
+	ld.param.v2.b32 	{%r44, %r45}, [%rd1+104];
+	mul.wide.u32 	%rd18, %r44, %r7;
+	cvt.u64.u32 	%rd2, %r45;
+	ld.param.v2.b32 	{%r46, %r47}, [%rd1+112];
+	cvt.u64.u32 	%rd3, %r46;
+	cvt.u64.u32 	%rd4, %r47;
+	cvt.u64.u32 	%rd56, %r8;
+	ld.param.v2.b32 	{%r48, %r49}, [%rd1+120];
+	mul.wide.u32 	%rd19, %r48, %r8;
+	cvt.u64.u32 	%rd5, %r49;
+	ld.param.v2.b32 	{%r50, %r51}, [%rd1+128];
+	cvt.u64.u32 	%rd6, %r50;
+	cvt.u64.u32 	%rd7, %r51;
+	ld.param.b64 	%rd20, [%rd1];
+	cvta.to.global.u64 	%rd21, %rd20;
+	shl.b64 	%rd22, %rd18, 1;
+	add.s64 	%rd8, %rd21, %rd22;
+	ld.param.b64 	%rd23, [%rd1+8];
+	cvta.to.global.u64 	%rd24, %rd23;
+	shl.b64 	%rd25, %rd19, 1;
+	add.s64 	%rd9, %rd24, %rd25;
+	cvt.u64.u32 	%rd10, %r10;
+	mov.b32 	%r72, 0f00000000;
+	mov.b64 	%rd58, 0;
+	setp.eq.b32 	%p9, %r16, 0;
+	bra.uni 	$L__BB4_8;
+$L__BB4_16:                             //   in Loop: Header=BB4_8 Depth=1
+	add.s64 	%rd58, %rd58, 1;
+	setp.eq.b64 	%p15, %rd58, %rd10;
+	@%p15 bra 	$L__BB4_3;
+$L__BB4_8:                              // =>This Loop Header: Depth=1
+                                        //     Child Loop BB4_10 Depth 2
+                                        //       Child Loop BB4_12 Depth 3
+	cvt.u32.u64 	%r52, %rd11;
+	setp.lt.s32 	%p3, %r52, 1;
+	@%p3 bra 	$L__BB4_16;
+// %bb.9:                               //   in Loop: Header=BB4_8 Depth=1
+	cvt.u32.u64 	%r53, %rd58;
+	add.s32 	%r54, %r11, %r53;
+	cvt.u64.u32 	%rd26, %r54;
+	mul.lo.s64 	%rd27, %rd2, %rd26;
+	mul.lo.s64 	%rd28, %rd58, %rd5;
+	shl.b64 	%rd29, %rd27, 1;
+	add.s64 	%rd14, %rd8, %rd29;
+	shl.b64 	%rd30, %rd28, 1;
+	add.s64 	%rd15, %rd9, %rd30;
+	mov.b64 	%rd59, 0;
+	bra.uni 	$L__BB4_10;
+$L__BB4_15:                             //   in Loop: Header=BB4_10 Depth=2
+	add.s64 	%rd59, %rd59, 1;
+	setp.eq.b64 	%p14, %rd59, %rd11;
+	@%p14 bra 	$L__BB4_16;
+$L__BB4_10:                             //   Parent Loop BB4_8 Depth=1
+                                        // =>  This Loop Header: Depth=2
+                                        //       Child Loop BB4_12 Depth 3
+	cvt.u32.u64 	%r55, %rd12;
+	setp.lt.s32 	%p4, %r55, 1;
+	cvt.u32.u64 	%r19, %rd59;
+	mad.lo.s32 	%r20, %r13, %r19, %r12;
+	setp.lt.s32 	%p5, %r20, 0;
+	setp.ge.s32 	%p6, %r20, %r14;
+	or.pred 	%p7, %p5, %p4;
+	or.pred 	%p8, %p7, %p6;
+	@%p8 bra 	$L__BB4_15;
+// %bb.11:                              //   in Loop: Header=BB4_10 Depth=2
+	not.b32 	%r56, %r19;
+	add.s32 	%r57, %r52, %r56;
+	selp.b32 	%r58, %r19, %r57, %p9;
+	cvt.u64.u32 	%rd31, %r20;
+	mul.lo.s64 	%rd32, %rd3, %rd31;
+	cvt.u64.u32 	%rd33, %r58;
+	mul.lo.s64 	%rd34, %rd6, %rd33;
+	shl.b64 	%rd35, %rd32, 1;
+	add.s64 	%rd16, %rd14, %rd35;
+	shl.b64 	%rd36, %rd34, 1;
+	add.s64 	%rd17, %rd15, %rd36;
+	mov.b64 	%rd61, 0;
+	mov.b64 	%rd60, %rd12;
+	bra.uni 	$L__BB4_12;
+$L__BB4_14:                             //   in Loop: Header=BB4_12 Depth=3
+	add.s64 	%rd61, %rd61, 1;
+	add.s64 	%rd60, %rd60, -1;
+	setp.ne.b64 	%p13, %rd60, 0;
+	@%p13 bra 	$L__BB4_12;
+	bra.uni 	$L__BB4_15;
+$L__BB4_12:                             //   Parent Loop BB4_8 Depth=1
+                                        //     Parent Loop BB4_10 Depth=2
+                                        // =>    This Inner Loop Header: Depth=3
+	cvt.u32.u64 	%r21, %rd61;
+	mad.lo.s32 	%r22, %r18, %r21, %r17;
+	setp.lt.s32 	%p10, %r22, 0;
+	setp.ge.s32 	%p11, %r22, %r15;
+	or.pred 	%p12, %p10, %p11;
+	@%p12 bra 	$L__BB4_14;
+// %bb.13:                              //   in Loop: Header=BB4_12 Depth=3
+	cvt.u32.u64 	%r61, %rd60;
+	add.s32 	%r62, %r61, -1;
+	selp.b32 	%r63, %r21, %r62, %p9;
+	cvt.u64.u32 	%rd37, %r22;
+	mul.lo.s64 	%rd38, %rd4, %rd37;
+	cvt.u64.u32 	%rd39, %r63;
+	mul.lo.s64 	%rd40, %rd7, %rd39;
+	shl.b64 	%rd41, %rd38, 1;
+	add.s64 	%rd42, %rd16, %rd41;
+	ld.global.b16 	%rs1, [%rd42];
+	// begin inline asm
+	cvt.f32.f16 %r59, %rs1;
+	// end inline asm
+	shl.b64 	%rd43, %rd40, 1;
+	add.s64 	%rd44, %rd17, %rd43;
+	ld.global.b16 	%rs2, [%rd44];
+	// begin inline asm
+	cvt.f32.f16 %r60, %rs2;
+	// end inline asm
+	// begin inline asm
+	fma.rn.f32 %r72, %r59, %r60, %r72;
+	// end inline asm
+	bra.uni 	$L__BB4_14;
+$L__BB4_2:
+	cvt.u64.u32 	%rd57, %r7;
+	cvt.u64.u32 	%rd56, %r8;
+	mov.b32 	%r72, 0f00000000;
+$L__BB4_3:
+	ld.param.v2.b32 	{%r64, %r65}, [%rd1+136];
+	cvt.u64.u32 	%rd45, %r64;
+	mul.lo.s64 	%rd46, %rd57, %rd45;
+	cvt.u64.u32 	%rd47, %r65;
+	mad.lo.s64 	%rd48, %rd56, %rd47, %rd46;
+	ld.param.v2.b32 	{%r66, %r67}, [%rd1+144];
+	mul.wide.u32 	%rd49, %r66, %r6;
+	add.s64 	%rd50, %rd48, %rd49;
+	mul.wide.u32 	%rd51, %r67, %r5;
+	add.s64 	%rd52, %rd50, %rd51;
+	ld.param.b64 	%rd53, [%rd1+16];
+	ld.param.b32 	%r68, [%rd1+92];
+	ld.param.b32 	%r69, [%rd1+96];
+	mul.rn.f32 	%r71, %r72, %r68;
+	setp.eq.f32 	%p16, %r69, 0f00000000;
+	cvta.to.global.u64 	%rd54, %rd53;
+	shl.b64 	%rd55, %rd52, 2;
+	add.s64 	%rd13, %rd54, %rd55;
+	@%p16 bra 	$L__BB4_5;
+// %bb.4:
+	ld.global.b32 	%r70, [%rd13];
+	// begin inline asm
+	fma.rn.f32 %r71, %r69, %r70, %r71;
+	// end inline asm
+$L__BB4_5:
+	st.global.b32 	[%rd13], %r71;
+$L__BB4_6:
+	ret;
+                                        // -- End function
+}
+	// .globl	nvk_cudnn_conv2d_bf16_f32_v3 // -- Begin function nvk_cudnn_conv2d_bf16_f32_v3
+.visible .entry nvk_cudnn_conv2d_bf16_f32_v3(
+	.param .align 8 .b8 nvk_cudnn_conv2d_bf16_f32_v3_param_0[152]
+)                                       // @nvk_cudnn_conv2d_bf16_f32_v3
+{
+	.reg .pred 	%p<17>;
+	.reg .b16 	%rs<3>;
+	.reg .b32 	%r<73>;
+	.reg .b64 	%rd<62>;
+
+// %bb.0:
+	mov.u32 	%r23, %ctaid.x;
+	mov.u32 	%r24, %ntid.x;
+	mov.u32 	%r25, %tid.x;
+	mad.lo.s32 	%r1, %r23, %r24, %r25;
+	ld.param.b32 	%r26, [nvk_cudnn_conv2d_bf16_f32_v3_param_0+24];
+	ld.param.b32 	%r2, [nvk_cudnn_conv2d_bf16_f32_v3_param_0+40];
+	mul.lo.s32 	%r27, %r2, %r26;
+	ld.param.b32 	%r3, [nvk_cudnn_conv2d_bf16_f32_v3_param_0+52];
+	mul.lo.s32 	%r28, %r27, %r3;
+	ld.param.b32 	%r4, [nvk_cudnn_conv2d_bf16_f32_v3_param_0+56];
+	mul.lo.s32 	%r29, %r28, %r4;
+	setp.ge.u32 	%p1, %r1, %r29;
+	@%p1 bra 	$L__BB5_6;
+// %bb.1:
+	mov.b64 	%rd1, nvk_cudnn_conv2d_bf16_f32_v3_param_0;
+	div.u32 	%r30, %r1, %r4;
+	mul.lo.s32 	%r31, %r30, %r4;
+	sub.s32 	%r5, %r1, %r31;
+	div.u32 	%r32, %r30, %r3;
+	mul.lo.s32 	%r33, %r32, %r3;
+	sub.s32 	%r6, %r30, %r33;
+	div.u32 	%r7, %r32, %r2;
+	mul.lo.s32 	%r34, %r7, %r2;
+	sub.s32 	%r8, %r32, %r34;
+	ld.param.b32 	%r9, [%rd1+84];
+	ld.param.b32 	%r35, [%rd1+28];
+	div.s32 	%r10, %r35, %r9;
+	setp.gt.s32 	%p2, %r10, 0;
+	@%p2 bra 	$L__BB5_7;
+	bra.uni 	$L__BB5_2;
+$L__BB5_7:
+	div.s32 	%r36, %r2, %r9;
+	div.s32 	%r37, %r8, %r36;
+	mul.lo.s32 	%r11, %r37, %r10;
+	ld.param.b32 	%rd11, [%rd1+44];
+	ld.param.b32 	%r38, [%rd1+60];
+	mul.lo.s32 	%r39, %r38, %r6;
+	ld.param.v2.b32 	{%r40, %r41}, [%rd1+64];
+	sub.s32 	%r12, %r39, %r41;
+	ld.param.v2.b32 	{%r42, %r13}, [%rd1+72];
+	ld.param.v2.b32 	{%r14, %r15}, [%rd1+32];
+	ld.param.b32 	%r16, [%rd1+88];
+	ld.param.b32 	%rd12, [%rd1+48];
+	mul.lo.s32 	%r43, %r40, %r5;
+	sub.s32 	%r17, %r43, %r42;
+	ld.param.b32 	%r18, [%rd1+80];
+	cvt.u64.u32 	%rd57, %r7;
+	ld.param.v2.b32 	{%r44, %r45}, [%rd1+104];
+	mul.wide.u32 	%rd18, %r44, %r7;
+	cvt.u64.u32 	%rd2, %r45;
+	ld.param.v2.b32 	{%r46, %r47}, [%rd1+112];
+	cvt.u64.u32 	%rd3, %r46;
+	cvt.u64.u32 	%rd4, %r47;
+	cvt.u64.u32 	%rd56, %r8;
+	ld.param.v2.b32 	{%r48, %r49}, [%rd1+120];
+	mul.wide.u32 	%rd19, %r48, %r8;
+	cvt.u64.u32 	%rd5, %r49;
+	ld.param.v2.b32 	{%r50, %r51}, [%rd1+128];
+	cvt.u64.u32 	%rd6, %r50;
+	cvt.u64.u32 	%rd7, %r51;
+	ld.param.b64 	%rd20, [%rd1];
+	cvta.to.global.u64 	%rd21, %rd20;
+	shl.b64 	%rd22, %rd18, 1;
+	add.s64 	%rd8, %rd21, %rd22;
+	ld.param.b64 	%rd23, [%rd1+8];
+	cvta.to.global.u64 	%rd24, %rd23;
+	shl.b64 	%rd25, %rd19, 1;
+	add.s64 	%rd9, %rd24, %rd25;
+	cvt.u64.u32 	%rd10, %r10;
+	mov.b32 	%r72, 0f00000000;
+	mov.b64 	%rd58, 0;
+	setp.eq.b32 	%p9, %r16, 0;
+	bra.uni 	$L__BB5_8;
+$L__BB5_16:                             //   in Loop: Header=BB5_8 Depth=1
+	add.s64 	%rd58, %rd58, 1;
+	setp.eq.b64 	%p15, %rd58, %rd10;
+	@%p15 bra 	$L__BB5_3;
+$L__BB5_8:                              // =>This Loop Header: Depth=1
+                                        //     Child Loop BB5_10 Depth 2
+                                        //       Child Loop BB5_12 Depth 3
+	cvt.u32.u64 	%r52, %rd11;
+	setp.lt.s32 	%p3, %r52, 1;
+	@%p3 bra 	$L__BB5_16;
+// %bb.9:                               //   in Loop: Header=BB5_8 Depth=1
+	cvt.u32.u64 	%r53, %rd58;
+	add.s32 	%r54, %r11, %r53;
+	cvt.u64.u32 	%rd26, %r54;
+	mul.lo.s64 	%rd27, %rd2, %rd26;
+	mul.lo.s64 	%rd28, %rd58, %rd5;
+	shl.b64 	%rd29, %rd27, 1;
+	add.s64 	%rd14, %rd8, %rd29;
+	shl.b64 	%rd30, %rd28, 1;
+	add.s64 	%rd15, %rd9, %rd30;
+	mov.b64 	%rd59, 0;
+	bra.uni 	$L__BB5_10;
+$L__BB5_15:                             //   in Loop: Header=BB5_10 Depth=2
+	add.s64 	%rd59, %rd59, 1;
+	setp.eq.b64 	%p14, %rd59, %rd11;
+	@%p14 bra 	$L__BB5_16;
+$L__BB5_10:                             //   Parent Loop BB5_8 Depth=1
+                                        // =>  This Loop Header: Depth=2
+                                        //       Child Loop BB5_12 Depth 3
+	cvt.u32.u64 	%r55, %rd12;
+	setp.lt.s32 	%p4, %r55, 1;
+	cvt.u32.u64 	%r19, %rd59;
+	mad.lo.s32 	%r20, %r13, %r19, %r12;
+	setp.lt.s32 	%p5, %r20, 0;
+	setp.ge.s32 	%p6, %r20, %r14;
+	or.pred 	%p7, %p5, %p4;
+	or.pred 	%p8, %p7, %p6;
+	@%p8 bra 	$L__BB5_15;
+// %bb.11:                              //   in Loop: Header=BB5_10 Depth=2
+	not.b32 	%r56, %r19;
+	add.s32 	%r57, %r52, %r56;
+	selp.b32 	%r58, %r19, %r57, %p9;
+	cvt.u64.u32 	%rd31, %r20;
+	mul.lo.s64 	%rd32, %rd3, %rd31;
+	cvt.u64.u32 	%rd33, %r58;
+	mul.lo.s64 	%rd34, %rd6, %rd33;
+	shl.b64 	%rd35, %rd32, 1;
+	add.s64 	%rd16, %rd14, %rd35;
+	shl.b64 	%rd36, %rd34, 1;
+	add.s64 	%rd17, %rd15, %rd36;
+	mov.b64 	%rd61, 0;
+	mov.b64 	%rd60, %rd12;
+	bra.uni 	$L__BB5_12;
+$L__BB5_14:                             //   in Loop: Header=BB5_12 Depth=3
+	add.s64 	%rd61, %rd61, 1;
+	add.s64 	%rd60, %rd60, -1;
+	setp.ne.b64 	%p13, %rd60, 0;
+	@%p13 bra 	$L__BB5_12;
+	bra.uni 	$L__BB5_15;
+$L__BB5_12:                             //   Parent Loop BB5_8 Depth=1
+                                        //     Parent Loop BB5_10 Depth=2
+                                        // =>    This Inner Loop Header: Depth=3
+	cvt.u32.u64 	%r21, %rd61;
+	mad.lo.s32 	%r22, %r18, %r21, %r17;
+	setp.lt.s32 	%p10, %r22, 0;
+	setp.ge.s32 	%p11, %r22, %r15;
+	or.pred 	%p12, %p10, %p11;
+	@%p12 bra 	$L__BB5_14;
+// %bb.13:                              //   in Loop: Header=BB5_12 Depth=3
+	cvt.u32.u64 	%r61, %rd60;
+	add.s32 	%r62, %r61, -1;
+	selp.b32 	%r63, %r21, %r62, %p9;
+	cvt.u64.u32 	%rd37, %r22;
+	mul.lo.s64 	%rd38, %rd4, %rd37;
+	cvt.u64.u32 	%rd39, %r63;
+	mul.lo.s64 	%rd40, %rd7, %rd39;
+	shl.b64 	%rd41, %rd38, 1;
+	add.s64 	%rd42, %rd16, %rd41;
+	ld.global.b16 	%rs1, [%rd42];
+	// begin inline asm
+	cvt.f32.bf16 %r59, %rs1;
+	// end inline asm
+	shl.b64 	%rd43, %rd40, 1;
+	add.s64 	%rd44, %rd17, %rd43;
+	ld.global.b16 	%rs2, [%rd44];
+	// begin inline asm
+	cvt.f32.bf16 %r60, %rs2;
+	// end inline asm
+	// begin inline asm
+	fma.rn.f32 %r72, %r59, %r60, %r72;
+	// end inline asm
+	bra.uni 	$L__BB5_14;
+$L__BB5_2:
+	cvt.u64.u32 	%rd57, %r7;
+	cvt.u64.u32 	%rd56, %r8;
+	mov.b32 	%r72, 0f00000000;
+$L__BB5_3:
+	ld.param.v2.b32 	{%r64, %r65}, [%rd1+136];
+	cvt.u64.u32 	%rd45, %r64;
+	mul.lo.s64 	%rd46, %rd57, %rd45;
+	cvt.u64.u32 	%rd47, %r65;
+	mad.lo.s64 	%rd48, %rd56, %rd47, %rd46;
+	ld.param.v2.b32 	{%r66, %r67}, [%rd1+144];
+	mul.wide.u32 	%rd49, %r66, %r6;
+	add.s64 	%rd50, %rd48, %rd49;
+	mul.wide.u32 	%rd51, %r67, %r5;
+	add.s64 	%rd52, %rd50, %rd51;
+	ld.param.b64 	%rd53, [%rd1+16];
+	ld.param.b32 	%r68, [%rd1+92];
+	ld.param.b32 	%r69, [%rd1+96];
+	mul.rn.f32 	%r71, %r72, %r68;
+	setp.eq.f32 	%p16, %r69, 0f00000000;
+	cvta.to.global.u64 	%rd54, %rd53;
+	shl.b64 	%rd55, %rd52, 2;
+	add.s64 	%rd13, %rd54, %rd55;
+	@%p16 bra 	$L__BB5_5;
+// %bb.4:
+	ld.global.b32 	%r70, [%rd13];
+	// begin inline asm
+	fma.rn.f32 %r71, %r69, %r70, %r71;
+	// end inline asm
+$L__BB5_5:
+	st.global.b32 	[%rd13], %r71;
+$L__BB5_6:
+	ret;
+                                        // -- End function
+}

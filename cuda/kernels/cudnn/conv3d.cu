@@ -127,7 +127,7 @@ NVK_DEVICE_INLINE float filter_gradient(const nvk_cudnn_conv3d_params &p, const 
     return sum;
 }
 
-template <uint32_t Type, nvk_cudnn_convolution_direction Direction>
+template <uint32_t Type, nvk_cudnn_convolution_direction Direction, uint32_t Destination>
 NVK_DEVICE_INLINE void convolution(const nvk_cudnn_conv3d_params &p)
 {
     const nvk_cudnn_conv3d_tensor &target = Direction == NVK_CUDNN_CONV_FORWARD
@@ -153,23 +153,25 @@ NVK_DEVICE_INLINE void convolution(const nvk_cudnn_conv3d_params &p)
     const uint64_t offset = tensor_offset(target, coordinates);
     float value = p.alpha * sum;
     if (p.beta != 0.0f)
-        value = nvk_gemm_fma(p.beta, nvk_gemm_load(target.address, offset, Type), value);
-    nvk_gemm_store(target.address, offset, Type, value);
+        value = nvk_gemm_fma(p.beta, nvk_gemm_load(target.address, offset, Destination), value);
+    nvk_gemm_store(target.address, offset, Destination, value);
 }
 
 // Static destinations keep the parameter fields in registers during index decoding.
-#define CONVOLUTION_ENTRY(Name, Type, Direction)                            \
-    extern "C" __global__ void nvk_cudnn_conv3d_##Name(                      \
-        const nvk_cudnn_conv3d_params p)                                    \
-    {                                                                      \
-        convolution<Type, Direction>(p);                                   \
+#define CONVOLUTION_ENTRY(Name, Type, Direction, Destination)                 \
+    extern "C" __global__ void nvk_cudnn_conv3d_##Name(                        \
+        const nvk_cudnn_conv3d_params p)                                      \
+    {                                                                        \
+        convolution<Type, Direction, Destination>(p);                        \
     }
 
-#define CONVOLUTION_STORAGE(Name, Type)                                    \
-    CONVOLUTION_ENTRY(fwd_##Name, Type, NVK_CUDNN_CONV_FORWARD)             \
-    CONVOLUTION_ENTRY(dx_##Name, Type, NVK_CUDNN_CONV_INPUT_GRADIENT)         \
-    CONVOLUTION_ENTRY(dw_##Name, Type, NVK_CUDNN_CONV_FILTER_GRADIENT)
+#define CONVOLUTION_STORAGE(Name, Type, Destination)                         \
+    CONVOLUTION_ENTRY(fwd_##Name, Type, NVK_CUDNN_CONV_FORWARD, Destination)  \
+    CONVOLUTION_ENTRY(dx_##Name, Type, NVK_CUDNN_CONV_INPUT_GRADIENT, Destination) \
+    CONVOLUTION_ENTRY(dw_##Name, Type, NVK_CUDNN_CONV_FILTER_GRADIENT, Destination)
 
-CONVOLUTION_STORAGE(f32, NVK_GEMM_TYPE_F32)
-CONVOLUTION_STORAGE(f16, NVK_GEMM_TYPE_F16)
-CONVOLUTION_STORAGE(bf16, NVK_GEMM_TYPE_BF16)
+CONVOLUTION_STORAGE(f32, NVK_GEMM_TYPE_F32, NVK_GEMM_TYPE_F32)
+CONVOLUTION_STORAGE(f16, NVK_GEMM_TYPE_F16, NVK_GEMM_TYPE_F16)
+CONVOLUTION_STORAGE(bf16, NVK_GEMM_TYPE_BF16, NVK_GEMM_TYPE_BF16)
+CONVOLUTION_STORAGE(f16_f32, NVK_GEMM_TYPE_F16, NVK_GEMM_TYPE_F32)
+CONVOLUTION_STORAGE(bf16_f32, NVK_GEMM_TYPE_BF16, NVK_GEMM_TYPE_F32)

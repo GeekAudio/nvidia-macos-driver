@@ -3,7 +3,6 @@
 
 #include <dlfcn.h>
 #include <limits.h>
-#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,6 +19,7 @@ struct PointwiseModuleCache {
   unsigned long long context_id;
   CUmodule module;
   CUfunction function;
+  CUfunction strided_function;
   uint32_t max_grid_x;
   struct PointwiseModuleCache *next;
 };
@@ -73,6 +73,7 @@ static bool find_kernel_path(char *path, size_t capacity)
 
   static const char *const candidates[] = {
       "../kernels/cudnn/pointwise_f32.sm_86.cubin",
+      "../../kernels/cudnn/pointwise_f32.sm_86.cubin",
       "../cuda/kernels/cudnn/pointwise_f32.sm_86.cubin",
       "kernels/cudnn/pointwise_f32.sm_86.cubin",
       "../share/nvk-cuda/kernels/cudnn/pointwise_f32.sm_86.cubin"};
@@ -184,110 +185,75 @@ module_load_failed: {
 }
 }
 
-cudnnStatus_t nvk_cudnn_pointwise_prepare(void)
+static cudnnStatus_t select_kernel(struct PointwiseModuleCache *entry,
+                                   bool strided, CUfunction *function)
 {
-  struct PointwiseModuleCache *entry = NULL;
-  return ensure_kernel(&entry);
-}
-
-static bool checked_geometry(const int32_t dims[4],
-                             const int32_t strides[4],
-                             uint32_t *element_count)
-{
-  uint64_t elements = 1u;
-  uint64_t max_offset = 0u;
-  for (size_t axis = 0; axis < 4u; ++axis) {
-    if (dims[axis] <= 0 || strides[axis] < 0)
-      return false;
-    elements *= (uint32_t)dims[axis];
-    if (elements > UINT32_MAX)
-      return false;
-    max_offset += (uint64_t)(uint32_t)(dims[axis] - 1) *
-                  (uint32_t)strides[axis];
-    if (max_offset > UINT32_MAX)
-      return false;
+  if (!strided) {
+    *function = entry->function;
+    return CUDNN_STATUS_SUCCESS;
   }
-  *element_count = (uint32_t)elements;
-  return true;
+  if (!entry->strided_function) {
+    CUfunction candidate = NULL;
+    CUresult result = cuModuleGetFunction(&candidate, entry->module,
+                                          "nvk_cudnn_pointwise_strided_v2");
+    if (result == CUDA_ERROR_NOT_FOUND)
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    if (result != CUDA_SUCCESS)
+      return map_driver_error(result);
+    uint32_t count = 0;
+    size_t offset = 0, size = 0;
+    result = nvkCuFunctionGetParameterCount(candidate, &count);
+    if (result == CUDA_SUCCESS && count == 1)
+      result = cuFuncGetParamInfo(candidate, 0, &offset, &size);
+    if (result != CUDA_SUCCESS)
+      return map_driver_error(result);
+    if (count != 1 || offset != 0 || size != sizeof(nvk_cudnn_pointwise_params))
+      return CUDNN_STATUS_ARCH_MISMATCH;
+    entry->strided_function = candidate;
+  }
+  *function = entry->strided_function;
+  return CUDNN_STATUS_SUCCESS;
 }
 
-cudnnStatus_t nvk_cudnn_pointwise_execute(
-    CUdeviceptr x,
-    CUdeviceptr b,
-    CUdeviceptr z,
-    const int32_t z_dims[4],
-    const int32_t x_strides[4],
-    const int32_t b_strides[4],
-    nvk_cudnn_pointwise_kind kind,
-    float alpha1,
-    float alpha2,
-    float relu_lower_clip,
-    float relu_upper_clip,
-    float relu_lower_slope,
-    int32_t nan_propagation,
-    cudaStream_t stream)
+cudnnStatus_t nvk_cudnn_pointwise_prepare(bool strided)
 {
-  if (!x || !z || !z_dims || !x_strides || !b_strides)
-    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
-  if (kind != NVK_CUDNN_POINTWISE_ADD && kind != NVK_CUDNN_POINTWISE_MUL &&
-      kind != NVK_CUDNN_POINTWISE_RELU_FWD)
-    return CUDNN_STATUS_NOT_SUPPORTED;
-  if (kind != NVK_CUDNN_POINTWISE_RELU_FWD && !b)
-    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
-  if (nan_propagation != 0 && nan_propagation != 1)
-    return CUDNN_STATUS_NOT_SUPPORTED;
-  if (kind == NVK_CUDNN_POINTWISE_RELU_FWD &&
-      (isnan(relu_lower_clip) || isnan(relu_upper_clip) ||
-       relu_lower_clip > relu_upper_clip || !isfinite(relu_lower_slope)))
-    return CUDNN_STATUS_BAD_PARAM;
-
-  uint32_t element_count = 0;
-  if (!checked_geometry(z_dims, x_strides, &element_count) ||
-      !checked_geometry(z_dims, b_strides, &(uint32_t){0}))
-    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
   struct PointwiseModuleCache *entry = NULL;
   cudnnStatus_t status = ensure_kernel(&entry);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
+  CUfunction function;
+  return select_kernel(entry, strided, &function);
+}
 
-  uint64_t block_count =
-      ((uint64_t)element_count + POINTWISE_BLOCK_SIZE - 1u) /
-      POINTWISE_BLOCK_SIZE;
-  if (block_count > entry->max_grid_x)
+cudnnStatus_t nvk_cudnn_pointwise_execute(nvk_cudnn_pointwise_params *p,
+                                        bool strided, cudaStream_t stream)
+{
+  if (!p->x || !p->z || (p->kind != NVK_CUDNN_POINTWISE_RELU_FWD && !p->b))
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  struct PointwiseModuleCache *entry = NULL;
+  cudnnStatus_t status = ensure_kernel(&entry);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  CUfunction function;
+  status = select_kernel(entry, strided, &function);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  const uint64_t block_count =
+      ((uint64_t)p->count + POINTWISE_BLOCK_SIZE - 1u) / POINTWISE_BLOCK_SIZE;
+  if (block_count == 0 || block_count > entry->max_grid_x)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
 
-  CUdeviceptr x_arg = x;
-  CUdeviceptr b_arg = b;
-  CUdeviceptr z_arg = z;
-  uint32_t count_arg = element_count;
-  uint32_t n_arg = (uint32_t)z_dims[0];
-  uint32_t c_arg = (uint32_t)z_dims[1];
-  uint32_t h_arg = (uint32_t)z_dims[2];
-  uint32_t w_arg = (uint32_t)z_dims[3];
-  uint32_t xs_n = (uint32_t)x_strides[0];
-  uint32_t xs_c = (uint32_t)x_strides[1];
-  uint32_t xs_h = (uint32_t)x_strides[2];
-  uint32_t xs_w = (uint32_t)x_strides[3];
-  uint32_t bs_n = (uint32_t)b_strides[0];
-  uint32_t bs_c = (uint32_t)b_strides[1];
-  uint32_t bs_h = (uint32_t)b_strides[2];
-  uint32_t bs_w = (uint32_t)b_strides[3];
-  uint32_t mode_arg = (uint32_t)kind;
-  float alpha1_arg = alpha1;
-  float alpha2_arg = alpha2;
-  float lower_arg = relu_lower_clip;
-  float upper_arg = relu_upper_clip;
-  float slope_arg = relu_lower_slope;
-  uint32_t propagate_arg = (uint32_t)nan_propagation;
-  void *parameters[] = {
-      &x_arg,     &b_arg,       &z_arg,       &count_arg,
-      &n_arg,     &c_arg,       &h_arg,       &w_arg,
-      &xs_n,      &xs_c,        &xs_h,        &xs_w,
-      &bs_n,      &bs_c,        &bs_h,        &bs_w,
-      &mode_arg,  &alpha1_arg,  &alpha2_arg,  &lower_arg,
-      &upper_arg, &slope_arg,   &propagate_arg};
+  void *strided_parameters[] = {p};
+  void *dense_parameters[] = {
+      &p->x, &p->b, &p->z, &p->count,
+      &p->dimensions[1], &p->dimensions[2], &p->dimensions[3], &p->dimensions[4],
+      &p->x_strides[1], &p->x_strides[2], &p->x_strides[3], &p->x_strides[4],
+      &p->b_strides[1], &p->b_strides[2], &p->b_strides[3], &p->b_strides[4],
+      &p->kind, &p->alpha1, &p->alpha2, &p->relu_lower,
+      &p->relu_upper, &p->relu_slope, &p->propagate_nan};
   CUresult result = cuLaunchKernel(
-      entry->function, (unsigned int)block_count, 1, 1, POINTWISE_BLOCK_SIZE, 1, 1,
-      0, (CUstream)stream, parameters, NULL);
+      function, (unsigned int)block_count, 1, 1, POINTWISE_BLOCK_SIZE, 1, 1,
+      0, (CUstream)stream, strided ? strided_parameters : dense_parameters, NULL);
   return map_driver_error(result);
 }

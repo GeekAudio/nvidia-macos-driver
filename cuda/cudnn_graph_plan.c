@@ -460,21 +460,6 @@ bool nvk_cudnn_convolution_filter_format(const nvk_cudnn_tensor_view *tensor,
     return false;
 }
 
-static bool is_contiguous_row_major(const nvk_cudnn_tensor_view *tensor)
-{
-    if (!tensor || tensor->rank < 3 || tensor->rank > 4)
-        return false;
-    int64_t expected = 1;
-    for (int axis = tensor->rank - 1; axis >= 0; --axis) {
-        if (tensor->dimensions[axis] <= 0 ||
-            tensor->strides[axis] != expected ||
-            tensor->dimensions[axis] > INT64_MAX / expected)
-            return false;
-        expected *= tensor->dimensions[axis];
-    }
-    return true;
-}
-
 static cudnnStatus_t read_convolution(cudnnBackendDescriptor_t descriptor,
                                       nvk_cudnn_convolution_view *convolution)
 {
@@ -891,8 +876,6 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                  descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_Y,
                  &tensor_descriptors[3])) != CUDNN_STATUS_SUCCESS)
             return status;
-        node->view.forward_algorithm =
-            CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM;
         break;
     case CUDNN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_DATA_DESCRIPTOR:
         node->view.op_kind = NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA;
@@ -915,8 +898,6 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                  descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DY,
                  &tensor_descriptors[1])) != CUDNN_STATUS_SUCCESS)
             return status;
-        node->view.backward_data_algorithm =
-            CUDNN_CONVOLUTION_BWD_DATA_ALGO_1;
         break;
     case CUDNN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_FILTER_DESCRIPTOR:
         node->view.op_kind = NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER;
@@ -939,8 +920,6 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                  descriptor, CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DW,
                  &tensor_descriptors[5])) != CUDNN_STATUS_SUCCESS)
             return status;
-        node->view.backward_filter_algorithm =
-            CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1;
         break;
     case CUDNN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR:
         node->view.op_kind = NVK_CUDNN_GRAPH_POINTWISE;
@@ -1145,7 +1124,8 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
             continue;
         nvk_cudnn_tensor_view tensor = {0};
         status = read_tensor(tensor_descriptors[role], role == NVK_CUDNN_GRAPH_RESAMPLE_INDEX,
-                             resample || convolution_descriptor != NULL, &tensor);
+                             resample || convolution_descriptor != NULL ||
+                             node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE, &tensor);
         if (status != CUDNN_STATUS_SUCCESS)
             return status;
         const bool host_scalar =
@@ -1189,10 +1169,12 @@ static cudnnStatus_t validate_convolution_node(
     const nvk_cudnn_tensor_view *w = backward_filter ? &node->dw : &node->w;
     const nvk_cudnn_tensor_view *y = backward_data || backward_filter ? &node->b : &node->y;
     const int rank = node->convolution.spatial_dimensions + 2;
+    const nvk_cudnn_convolution_direction direction = backward_data ? NVK_CUDNN_CONV_INPUT_GRADIENT :
+        backward_filter ? NVK_CUDNN_CONV_FILTER_GRADIENT : NVK_CUDNN_CONV_FORWARD;
     if (!x->present || !w->present || !y->present ||
         x->rank != rank || w->rank != rank || y->rank != rank ||
-        !nvk_cudnn_float_storage_bytes(x->data_type) ||
-        w->data_type != x->data_type || y->data_type != x->data_type ||
+        !nvk_cudnn_convolution_supports_storage(x->data_type, w->data_type, y->data_type,
+                                               direction, true) ||
         !nvk_cudnn_convolution_filter_format(w, NULL) ||
         !tensor_has_nonoverlapping_positive_strides(x) ||
         !tensor_has_nonoverlapping_positive_strides(y))
@@ -1229,41 +1211,25 @@ static cudnnStatus_t validate_convolution_node(
     return CUDNN_STATUS_SUCCESS;
 }
 
-static cudnnStatus_t validate_pointwise_node(
-    nvk_cudnn_graph_node_view *node)
+static cudnnStatus_t validate_pointwise_node(const nvk_cudnn_graph_node_view *node)
 {
-    if (!node->x.present || !node->y.present ||
-        node->x.rank < 3 || node->x.rank > 4 ||
-        node->y.rank != node->x.rank ||
-        node->x.data_type != CUDNN_DATA_FLOAT ||
-        node->y.data_type != CUDNN_DATA_FLOAT ||
-        !is_contiguous_row_major(&node->y))
+    const int rank = node->y.rank;
+    const bool binary = node->pointwise_mode == CUDNN_POINTWISE_ADD ||
+                        node->pointwise_mode == CUDNN_POINTWISE_MUL;
+    if (!node->x.present || !node->y.present || rank < 3 || rank > 5 ||
+        node->x.rank != rank || (binary && node->b.rank != rank) ||
+        !tensor_has_nonoverlapping_positive_strides(&node->y))
         return CUDNN_STATUS_NOT_SUPPORTED;
-    for (int axis = 0; axis < node->y.rank; ++axis) {
-        if (node->x.dimensions[axis] != node->y.dimensions[axis] &&
-            node->x.dimensions[axis] != 1)
-            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
-        if (node->x.dimensions[axis] == 1 && node->y.dimensions[axis] != 1)
-            node->x.strides[axis] = 0;
-    }
-    bool binary = node->pointwise_mode == CUDNN_POINTWISE_ADD ||
-                  node->pointwise_mode == CUDNN_POINTWISE_MUL;
     if (binary != node->b.present)
         return CUDNN_STATUS_BAD_PARAM;
-    if (binary) {
-        if (node->b.rank != node->y.rank ||
-            node->b.data_type != CUDNN_DATA_FLOAT)
-            return CUDNN_STATUS_NOT_SUPPORTED;
-        for (int axis = 0; axis < node->y.rank; ++axis) {
-            if (node->b.dimensions[axis] != node->y.dimensions[axis] &&
-                node->b.dimensions[axis] != 1)
-                return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
-            if (node->b.dimensions[axis] == 1 && node->y.dimensions[axis] != 1)
-                node->b.strides[axis] = 0;
-        }
+    for (int axis = 0; axis < rank; ++axis) {
+        if ((node->x.dimensions[axis] != node->y.dimensions[axis] &&
+             node->x.dimensions[axis] != 1) ||
+            (binary && node->b.dimensions[axis] != node->y.dimensions[axis] &&
+             node->b.dimensions[axis] != 1))
+            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
     }
-    if (node->pointwise_mode == CUDNN_POINTWISE_RELU_FWD &&
-        node->nan_propagation != 0 && node->nan_propagation != 1)
+    if (!binary && node->nan_propagation != 0 && node->nan_propagation != 1)
         return CUDNN_STATUS_NOT_SUPPORTED;
     return CUDNN_STATUS_SUCCESS;
 }
@@ -1771,15 +1737,6 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
     for (size_t index = 0; index < candidate.node_count; ++index) {
         nvk_graph_node *node = &candidate.nodes[index];
         materialize_node_tensors(node, candidate.tensors);
-        if (node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE) {
-            status = validate_pointwise_node(&node->view);
-            if (status != CUDNN_STATUS_SUCCESS) {
-                free(compiled->nodes);
-                free(compiled->virtual_uids);
-                free(compiled);
-                goto cleanup_graph;
-            }
-        }
         compiled->nodes[index] = node->view;
     }
     size_t virtual_index = 0;

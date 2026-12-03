@@ -5,6 +5,7 @@
 #include "cudnn_matmul_internal.h"
 #include "cudnn_pointwise_internal.h"
 #include "cudnn_pooling_internal.h"
+#include "kernels/cublaslt/gemm_type_codes.h"
 #include "include/cublas_v2.h"
 
 #include <limits.h>
@@ -37,10 +38,8 @@ typedef struct graph_tensor_binding {
 } graph_tensor_binding;
 
 typedef struct pointwise_arguments {
-  int32_t output_dimensions[4];
-  int32_t x_strides[4];
-  int32_t b_strides[4];
-  nvk_cudnn_pointwise_kind kind;
+  nvk_cudnn_pointwise_params params;
+  bool strided;
 } pointwise_arguments;
 
 typedef struct matmul_arguments {
@@ -69,6 +68,7 @@ typedef struct prepared_graph_node {
   cudnnFilterDescriptor_t w;
   cudnnFilterDescriptor_t dw;
   cudnnConvolutionDescriptor_t convolution;
+  pointwise_arguments pointwise;
   matmul_arguments matmul;
   double epsilon, momentum;
 } prepared_graph_node;
@@ -507,128 +507,101 @@ static bool validate_matmul_tensor_span(
   return true;
 }
 
-static bool pointwise_input_geometry(const int32_t dimensions[4],
-                                     const int32_t strides[4],
-                                     uint32_t *element_count)
+static uint32_t pointwise_storage(cudnnDataType_t type)
 {
-  uint64_t elements = 1;
-  uint64_t maximum_offset = 0;
-  for (size_t axis = 0; axis < 4; ++axis) {
-    if (dimensions[axis] <= 0 || strides[axis] < 0)
-      return false;
-    elements *= (uint32_t)dimensions[axis];
-    if (elements > UINT32_MAX)
-      return false;
-    uint64_t extent = (uint64_t)(uint32_t)(dimensions[axis] - 1) *
-                      (uint32_t)strides[axis];
-    if (extent > UINT32_MAX || maximum_offset > UINT32_MAX - extent)
-      return false;
-    maximum_offset += extent;
+  switch (type) {
+  case CUDNN_DATA_FLOAT:
+    return NVK_GEMM_TYPE_F32;
+  case CUDNN_DATA_HALF:
+    return NVK_GEMM_TYPE_F16;
+  case CUDNN_DATA_BFLOAT16:
+    return NVK_GEMM_TYPE_BF16;
+  default:
+    return UINT32_MAX;
   }
-  *element_count = (uint32_t)elements;
-  return true;
 }
 
 static cudnnStatus_t make_pointwise_arguments(
     const nvk_cudnn_graph_node_view *node, pointwise_arguments *arguments)
 {
-  if (!node || !arguments || !node->x.present || !node->y.present ||
-      (node->x.rank != 3 && node->x.rank != 4) ||
-      node->x.rank != node->y.rank ||
-      node->x.data_type != CUDNN_DATA_FLOAT ||
-      node->y.data_type != CUDNN_DATA_FLOAT)
-    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-  int rank = node->y.rank;
-  int axis_offset = 4 - rank;
+  nvk_cudnn_pointwise_params *p = &arguments->params;
   memset(arguments, 0, sizeof(*arguments));
-
   switch ((cudnnPointwiseMode_t)node->pointwise_mode) {
   case CUDNN_POINTWISE_ADD:
-    arguments->kind = NVK_CUDNN_POINTWISE_ADD;
+    p->kind = NVK_CUDNN_POINTWISE_ADD;
     break;
   case CUDNN_POINTWISE_MUL:
-    arguments->kind = NVK_CUDNN_POINTWISE_MUL;
+    p->kind = NVK_CUDNN_POINTWISE_MUL;
     break;
   case CUDNN_POINTWISE_RELU_FWD:
-    arguments->kind = NVK_CUDNN_POINTWISE_RELU_FWD;
+    p->kind = NVK_CUDNN_POINTWISE_RELU_FWD;
     break;
   default:
     return CUDNN_STATUS_NOT_SUPPORTED;
   }
-
-  if ((arguments->kind != NVK_CUDNN_POINTWISE_RELU_FWD) != node->b.present)
-    return CUDNN_STATUS_BAD_PARAM;
-  if (node->nan_propagation != 0 && node->nan_propagation != 1)
+  const bool binary = p->kind != NVK_CUDNN_POINTWISE_RELU_FWD;
+  const int rank = node->y.rank;
+  if (rank < 3 || rank > 5 || !node->x.present || !node->y.present ||
+      node->x.rank != rank || binary != node->b.present ||
+      (binary && node->b.rank != rank))
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  p->x_type = pointwise_storage(node->x.data_type);
+  p->b_type = binary ? pointwise_storage(node->b.data_type) : NVK_GEMM_TYPE_F32;
+  p->z_type = pointwise_storage(node->y.data_type);
+  if (p->x_type == UINT32_MAX || p->b_type == UINT32_MAX || p->z_type == UINT32_MAX)
+    return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+  if (!binary && (node->nan_propagation != 0 && node->nan_propagation != 1))
     return CUDNN_STATUS_NOT_SUPPORTED;
-  if (arguments->kind == NVK_CUDNN_POINTWISE_RELU_FWD &&
-      (isnan(node->relu_lower) || isnan(node->relu_upper) ||
-       node->relu_lower > node->relu_upper ||
-       !isfinite(node->relu_lower_slope)))
+  if (!binary && (isnan(node->relu_lower) || isnan(node->relu_upper) ||
+                  node->relu_lower > node->relu_upper || !isfinite(node->relu_lower_slope)))
     return CUDNN_STATUS_BAD_PARAM;
 
-  int64_t expected_stride = 1;
-  for (int logical_axis = rank - 1; logical_axis >= 0; --logical_axis) {
-    if (node->y.dimensions[logical_axis] <= 0 ||
-        node->y.dimensions[logical_axis] > INT32_MAX ||
-        node->y.strides[logical_axis] != expected_stride)
-      return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-    if (expected_stride > INT64_MAX / node->y.dimensions[logical_axis])
-      return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-    expected_stride *= node->y.dimensions[logical_axis];
-  }
-
-  for (int axis = 0; axis < 4; ++axis) {
-    if (axis < axis_offset) {
-      arguments->output_dimensions[axis] = 1;
-      arguments->x_strides[axis] = 0;
-      arguments->b_strides[axis] = 0;
+  uint64_t count = 1;
+  bool dense = rank < 5 && p->x_type == NVK_GEMM_TYPE_F32 &&
+               p->b_type == NVK_GEMM_TYPE_F32 && p->z_type == NVK_GEMM_TYPE_F32 &&
+               node->x.storage_bytes / sizeof(float) <= (uint64_t)UINT32_MAX + 1 &&
+               node->b.storage_bytes / sizeof(float) <= (uint64_t)UINT32_MAX + 1;
+  const nvk_cudnn_tensor_view *views[] = {&node->x, &node->b, &node->y};
+  uint32_t *strides[] = {p->x_strides, p->b_strides, p->z_strides};
+  for (int axis = 4; axis >= 0; --axis) {
+    const int logical_axis = axis - (5 - rank);
+    if (logical_axis < 0) {
+      p->dimensions[axis] = 1;
       continue;
     }
-    int logical_axis = axis - axis_offset;
-    int64_t y_dimension = node->y.dimensions[logical_axis];
-    int64_t x_dimension = node->x.dimensions[logical_axis];
-    int64_t x_stride = node->x.strides[logical_axis];
-    if (x_dimension <= 0 || x_dimension > y_dimension ||
-        (x_dimension != y_dimension && x_dimension != 1) ||
-        x_stride < 0 || x_stride > INT32_MAX)
+    const int64_t dim = node->y.dimensions[logical_axis];
+    if (dim <= 0 || (uint64_t)dim > UINT32_MAX / count)
       return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-    arguments->output_dimensions[axis] = (int32_t)y_dimension;
-    arguments->x_strides[axis] =
-        (int32_t)((x_dimension == 1 && y_dimension != 1) ? 0 : x_stride);
-
-    if (node->b.present) {
-      int64_t b_dimension = node->b.dimensions[logical_axis];
-      int64_t b_stride = node->b.strides[logical_axis];
-      if (node->b.rank != rank ||
-          node->b.data_type != CUDNN_DATA_FLOAT ||
-          b_dimension <= 0 || b_dimension > y_dimension ||
-          (b_dimension != y_dimension && b_dimension != 1) ||
-          b_stride < 0 || b_stride > INT32_MAX)
+    p->dimensions[axis] = (uint32_t)dim;
+    dense = dense && node->y.strides[logical_axis] == (int64_t)count;
+    count *= (uint64_t)dim;
+    for (size_t role = 0; role < sizeof(views) / sizeof(views[0]); ++role) {
+      if (!views[role]->present)
+        continue;
+      const int64_t extent = views[role]->dimensions[logical_axis];
+      const int64_t stride = views[role]->strides[logical_axis];
+      if ((extent != dim && extent != 1) || stride < 0 || stride > UINT32_MAX)
         return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-      arguments->b_strides[axis] =
-          (int32_t)((b_dimension == 1 && y_dimension != 1) ? 0 : b_stride);
+      strides[role][axis] = (extent == 1 && dim != 1) ? 0 : (uint32_t)stride;
     }
   }
-
-  uint32_t element_count = 0;
-  if (!pointwise_input_geometry(arguments->output_dimensions,
-                                arguments->x_strides, &element_count) ||
-      !pointwise_input_geometry(arguments->output_dimensions,
-                                arguments->b_strides, &(uint32_t){0}))
-    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  p->count = (uint32_t)count;
+  p->alpha1 = node->alpha1;
+  p->alpha2 = node->alpha2;
+  p->relu_lower = node->relu_lower;
+  p->relu_upper = node->relu_upper;
+  p->relu_slope = node->relu_lower_slope;
+  p->propagate_nan = (uint32_t)node->nan_propagation;
+  arguments->strided = !dense;
 
   CUdevice device = 0;
   int max_grid_x = 0;
   CUresult result = cuDeviceGet(&device, 0);
   if (result == CUDA_SUCCESS)
-    result = cuDeviceGetAttribute(&max_grid_x,
-                                  CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
-                                  device);
+    result = cuDeviceGetAttribute(&max_grid_x, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X, device);
   if (result != CUDA_SUCCESS)
     return CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER;
-  if (max_grid_x <= 0 ||
-      ((uint64_t)element_count + 127u) / 128u >
-          (uint64_t)(unsigned int)max_grid_x)
+  if (max_grid_x <= 0 || (count + 127u) / 128u > (uint64_t)max_grid_x)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
   return CUDNN_STATUS_SUCCESS;
 }
@@ -963,17 +936,10 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
                                            &prepared->convolution);
     if (status != CUDNN_STATUS_SUCCESS)
       return status;
-    size_t workspace_size = 0;
-    status = cudnnGetConvolutionForwardWorkspaceSize(
-        handle, prepared->x, prepared->w, prepared->convolution,
-        prepared->y, (cudnnConvolutionFwdAlgo_t)node->forward_algorithm,
-        &workspace_size);
-    if (status != CUDNN_STATUS_SUCCESS)
-      return status;
-    if (workspace_size != 0 || node->workspace_size != 0)
+    if (node->workspace_size != 0)
       return CUDNN_STATUS_NOT_SUPPORTED;
-    return nvk_cudnn_prepare_convolution(handle, prepared->x, prepared->w,
-                                         prepared->y, NVK_CUDNN_CONV_FORWARD);
+    return nvk_cudnn_prepare_convolution(handle, prepared->x, prepared->w, prepared->y,
+                                         prepared->convolution, NVK_CUDNN_CONV_FORWARD);
   }
   case NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA: {
     status = create_filter_descriptor(&node->w, &prepared->w);
@@ -989,18 +955,10 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
                                            &prepared->convolution);
     if (status != CUDNN_STATUS_SUCCESS)
       return status;
-    size_t workspace_size = 0;
-    status = cudnnGetConvolutionBackwardDataWorkspaceSize(
-        handle, prepared->w, prepared->b, prepared->convolution,
-        prepared->dx,
-        (cudnnConvolutionBwdDataAlgo_t)node->backward_data_algorithm,
-        &workspace_size);
-    if (status != CUDNN_STATUS_SUCCESS)
-      return status;
-    if (workspace_size != 0 || node->workspace_size != 0)
+    if (node->workspace_size != 0)
       return CUDNN_STATUS_NOT_SUPPORTED;
-    return nvk_cudnn_prepare_convolution(handle, prepared->dx, prepared->w,
-                                         prepared->b, NVK_CUDNN_CONV_INPUT_GRADIENT);
+    return nvk_cudnn_prepare_convolution(handle, prepared->dx, prepared->w, prepared->b,
+                                         prepared->convolution, NVK_CUDNN_CONV_INPUT_GRADIENT);
   }
   case NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER: {
     status = create_tensor_descriptor(&node->x, &prepared->x);
@@ -1016,26 +974,18 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
                                            &prepared->convolution);
     if (status != CUDNN_STATUS_SUCCESS)
       return status;
-    size_t workspace_size = 0;
-    status = cudnnGetConvolutionBackwardFilterWorkspaceSize(
-        handle, prepared->x, prepared->b, prepared->convolution,
-        prepared->dw,
-        (cudnnConvolutionBwdFilterAlgo_t)node->backward_filter_algorithm,
-        &workspace_size);
-    if (status != CUDNN_STATUS_SUCCESS)
-      return status;
-    if (workspace_size != 0 || node->workspace_size != 0)
+    if (node->workspace_size != 0)
       return CUDNN_STATUS_NOT_SUPPORTED;
-    return nvk_cudnn_prepare_convolution(handle, prepared->x, prepared->dw,
-                                         prepared->b, NVK_CUDNN_CONV_FILTER_GRADIENT);
+    return nvk_cudnn_prepare_convolution(handle, prepared->x, prepared->dw, prepared->b,
+                                         prepared->convolution, NVK_CUDNN_CONV_FILTER_GRADIENT);
   }
   case NVK_CUDNN_GRAPH_POINTWISE:
     if (node->workspace_size != 0)
       return CUDNN_STATUS_NOT_SUPPORTED;
-    {
-      pointwise_arguments arguments;
-      return make_pointwise_arguments(node, &arguments);
-    }
+    status = make_pointwise_arguments(node, &prepared->pointwise);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+    return nvk_cudnn_pointwise_prepare(prepared->pointwise.strided);
   case NVK_CUDNN_GRAPH_RESAMPLE_FORWARD:
   case NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD:
   case NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE:
@@ -1079,11 +1029,6 @@ static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
     cudnnStatus_t status = nvk_cudnn_plan_get_node(plan, index, &node);
     if (status != CUDNN_STATUS_SUCCESS)
       return status;
-    if (node.op_kind == NVK_CUDNN_GRAPH_POINTWISE) {
-      status = nvk_cudnn_pointwise_prepare();
-      if (status != CUDNN_STATUS_SUCCESS)
-        return status;
-    }
     if (node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE) {
       status = nvk_cudnn_graph_batchnorm_prepare(handle);
       if (status != CUDNN_STATUS_SUCCESS)
@@ -1259,47 +1204,32 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
   float beta = node->beta;
   switch (node->op_kind) {
   case NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD:
-    return cudnnConvolutionForward(
-        handle, &alpha, prepared->x, resolve_tensor(bindings, binding_count,
-                                                     &node->x),
-        prepared->w, resolve_tensor(bindings, binding_count, &node->w),
-        prepared->convolution,
-        (cudnnConvolutionFwdAlgo_t)node->forward_algorithm, NULL, 0, &beta,
-        prepared->y, resolve_tensor(bindings, binding_count, &node->y));
+    return nvk_cudnn_execute_convolution(
+        handle, prepared->x, prepared->w, prepared->y, prepared->convolution,
+        resolve_tensor(bindings, binding_count, &node->x),
+        resolve_tensor(bindings, binding_count, &node->w),
+        resolve_tensor(bindings, binding_count, &node->y),
+        alpha, beta, NVK_CUDNN_CONV_FORWARD);
   case NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA:
-    return cudnnConvolutionBackwardData(
-        handle, &alpha, prepared->w,
-        resolve_tensor(bindings, binding_count, &node->w), prepared->b,
+    return nvk_cudnn_execute_convolution(
+        handle, prepared->dx, prepared->w, prepared->b, prepared->convolution,
+        resolve_tensor(bindings, binding_count, &node->dx),
+        resolve_tensor(bindings, binding_count, &node->w),
         resolve_tensor(bindings, binding_count, &node->b),
-        prepared->convolution,
-        (cudnnConvolutionBwdDataAlgo_t)node->backward_data_algorithm,
-        NULL, 0, &beta, prepared->dx,
-        resolve_tensor(bindings, binding_count, &node->dx));
+        alpha, beta, NVK_CUDNN_CONV_INPUT_GRADIENT);
   case NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER:
-    return cudnnConvolutionBackwardFilter(
-        handle, &alpha, prepared->x,
-        resolve_tensor(bindings, binding_count, &node->x), prepared->b,
+    return nvk_cudnn_execute_convolution(
+        handle, prepared->x, prepared->dw, prepared->b, prepared->convolution,
+        resolve_tensor(bindings, binding_count, &node->x),
+        resolve_tensor(bindings, binding_count, &node->dw),
         resolve_tensor(bindings, binding_count, &node->b),
-        prepared->convolution,
-        (cudnnConvolutionBwdFilterAlgo_t)node->backward_filter_algorithm,
-        NULL, 0, &beta, prepared->dw,
-        resolve_tensor(bindings, binding_count, &node->dw));
+        alpha, beta, NVK_CUDNN_CONV_FILTER_GRADIENT);
   case NVK_CUDNN_GRAPH_POINTWISE: {
-    pointwise_arguments arguments;
-    cudnnStatus_t status = make_pointwise_arguments(node, &arguments);
-    if (status != CUDNN_STATUS_SUCCESS)
-      return status;
-    return nvk_cudnn_pointwise_execute(
-        (CUdeviceptr)(uintptr_t)resolve_tensor(bindings, binding_count,
-                                                &node->x),
-        (CUdeviceptr)(uintptr_t)resolve_tensor(bindings, binding_count,
-                                                &node->b),
-        (CUdeviceptr)(uintptr_t)resolve_tensor(bindings, binding_count,
-                                                &node->y),
-        arguments.output_dimensions, arguments.x_strides,
-        arguments.b_strides, arguments.kind,
-        node->alpha1, node->alpha2, node->relu_lower, node->relu_upper,
-        node->relu_lower_slope, node->nan_propagation, stream);
+    nvk_cudnn_pointwise_params p = prepared->pointwise.params;
+    p.x = (CUdeviceptr)(uintptr_t)resolve_tensor(bindings, binding_count, &node->x);
+    p.b = (CUdeviceptr)(uintptr_t)resolve_tensor(bindings, binding_count, &node->b);
+    p.z = (CUdeviceptr)(uintptr_t)resolve_tensor(bindings, binding_count, &node->y);
+    return nvk_cudnn_pointwise_execute(&p, prepared->pointwise.strided, stream);
   }
   case NVK_CUDNN_GRAPH_RESAMPLE_FORWARD:
   case NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD:

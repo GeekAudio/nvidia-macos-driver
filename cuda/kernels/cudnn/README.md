@@ -9,8 +9,8 @@ The packed FP32 NCHW/OIHW path still uses the v2 kernel entries with one
 104-byte launch parameter block. Each cubin also supplies three v3 entries
 for FP32, FP16 and BF16. A 152-byte v3 block appends the input, weight and
 output element strides in logical NCHW/OIHW axis order. This supports pitched
-data tensors and packed OIHW or OHWI filters. CUDA Graph retains the argument
-block by value per node. Overrides must export the selected entry with its
+data tensors and packed OIHW or OHWI filters. Mixed entries also write FP32 outputs or gradients from FP16 or BF16 sources.
+CUDA Graph retains the argument block by value per node. Overrides must export the selected entry with its
 corresponding argument ABI.
 
 ## Forward
@@ -35,7 +35,8 @@ entries for FP32, FP16 and BF16. Each entry takes one 200-byte parameter
 block. The block contains addresses, extents and element strides for the input,
 filter and output tensors, plus padding, step, dilation, group count, mode
 and FP32 scaling. The runtime selects the entry for the operation and storage
-type. Each thread gathers one destination value with FP32 accumulation.
+type. Mixed entries use the same parameter block and write an FP32 result.
+Each thread gathers one destination value with FP32 accumulation.
 
 Legacy convolution accepts symmetric padding via Nd descriptors. Backend
 plans may supply different pre/post padding. Kernels use pre-padding to
@@ -53,8 +54,8 @@ fixture=./cuda/kernels/cudnn/conv3d
 
 | File | SHA-256 |
 | --- | --- |
-| `conv3d.ptx` | `3bb4d7b62c73147390d9c7068e704746d8829917917dea58e07a2478c5949e8a` |
-| `conv3d.sm_86.cubin` | `64cb087d4129875c0be23dc223a5514192f4f59894b678c9d5841b68e34d222d` |
+| `conv3d.ptx` | `cae8a3963489873c69d63e2c84cc5be71ae95bf5cd81115c75a8e3e5e739101f` |
+| `conv3d.sm_86.cubin` | `b4d480ae64adf1490aba5cd5f18b50f89457347fb56ca9d65b59f71d2bfb0f39` |
 
 ## Softmax forward and backward
 
@@ -74,40 +75,32 @@ CLANG=/usr/bin/clang LLC=/path/to/llvm-22/bin/llc ./cuda/kernels/cudnn/build_sof
 
 ## Pointwise forward
 
-`pointwise_f32.cu` provides `nvk_cudnn_pointwise_f32` for contiguous four-
-dimensional NCHW FP32 output. It supports the backend ADD, MUL, and RELU_FWD
-modes. ADD computes `alpha1 * X + alpha2 * B`; MUL computes
-`(alpha1 * X) * (alpha2 * B)`. ReLU applies `alpha1` before lower and upper
-clipping, using the configured lower clip slope and NaN propagation mode. A
-zero lower slope directly returns the lower clip for values below that bound,
-including negative infinity. Input element strides encode dimensions broadcast from size one. The wrapper
-submits the kernel to the requested stream and retains its module per CUDA
-context. These three pointwise operations are the current implementation; the
-kernel does not cover other cuDNN pointwise modes.
+The ADD, MUL and ReLU kernels use FP32 arithmetic. ADD computes
+`alpha1 * X + alpha2 * B`. MUL computes `(alpha1 * X) * (alpha2 * B)`.
+ReLU applies the scale, lower and upper clips, lower slope and NaN policy.
+A zero lower slope returns the lower clip even for negative infinity.
 
-Rebuild the checked-in `sm_86` image with Clang/LLVM's NVPTX backend and NVIDIA
-nvJitLink 12.9.86:
+The original `nvk_cudnn_pointwise_f32` entry uses 23 scalar parameters for
+dense rank-3 or rank-4 FP32 output. The `nvk_cudnn_pointwise_strided_v2` entry
+uses one 152-byte by-value launch block for rank-3 through rank-5 output.
+It supports independent FP32, FP16 and BF16 storage on X, B and Z, explicit
+element strides, and zero strides for broadcast input axes. Both entries are
+in the same sm_86 cubin and use the same context-local module cache.
+
+Rebuild with the same Clang, LLVM and nvJitLink used for convolution.
 
 ```sh
-CLANG=/path/to/llvm/bin/clang LLC=/path/to/llvm/bin/llc \
-  ./cuda/kernels/cudnn/build_pointwise_ptx.sh
+CLANG=clang LLC=llc ./cuda/kernels/cudnn/build_pointwise_ptx.sh
 ./cuda/kernels/cudnn/build_pointwise_cubin.sh \
   ./cuda/build/ptxjit /path/to/libnvJitLink.so.12
 ```
 
-The cubin has one visible global kernel entry and 23 scalar ABI parameters. Its
-PTX and cubin rebuild byte-for-byte with the recorded toolchain. An RTX 3080
-`sm_86` probe passed broadcast ADD/MUL with non-unit alpha values, explicit
-stream ordering, and output guards. Standard ReLU and nonzero clip/slope ReLU
-passed NaN and infinity checks. The zero-slope branch returns the clip for
-negative infinity. The standalone wrapper probe does not replace validation of
-full operation graphs.
-
-SHA-256:
-
-- Pointwise CUDA source: `309fc4bc184bc16a44b4924398aa354119958418094fcdbe261fbc8f75bada54`
-- Pointwise PTX: `7d3c4819aa60038ecfaab2103352a15da2525f86146dd1bbd9ba2d0aa63b367e`
-- Pointwise sm_86 cubin: `4773b3579c13348ff10f35015cdd70b22ad06a890408459d362f91641933b542`
+| File | SHA-256 |
+| --- | --- |
+| `pointwise_f32.cu` | `d12997fc199176563739a9e190e2a73da9a5017f29a90f4159cf3145b460cc09` |
+| `pointwise_abi.h` | `474b29d55a81a78f03a1f840ba6f0a2ffcd489e5aa51ec2ad7ca5183a6b71306` |
+| `pointwise_f32.ptx` | `9aac96e2dddc6af2e70be528ea8e5106240e05b3d1addbb9c3dc8e6b990ecde2` |
+| `pointwise_f32.sm_86.cubin` | `7f54fb1ac501ed345db7261539184901f88d84cb09b59de0f262bbd6a7d5f1a6` |
 
 ## Legacy activation forward and backward
 
@@ -207,8 +200,8 @@ CLANG=clang LLC=llc ./cuda/kernels/cudnn/build_ptx.sh \
   ./cuda/kernels/cudnn/conv2d_backward_f32.ptx
 ```
 
-Each cubin exports one v2 entry with a 104-byte parameter and three v3 entries
-with 152-byte parameters. Both regenerated images reproduced byte for byte.
+Each 2D cubin exports one v2 entry with a 104-byte parameter and five v3
+entries with 152-byte parameters. Both regenerated images reproduced byte for byte.
 
 ## Validation and limits
 
@@ -220,11 +213,11 @@ checked 72 FP16/BF16 forward and gradient values.
 
 | File | SHA-256 |
 | --- | --- |
-| `conv2d_f32.cu` | `dc6ad3b233f24eb4d6cdb37bf8cf0cd146b151d8a76bf56db2a254e6be67ae90` |
-| `conv2d_f32.ptx` | `e29aaf37415170fc62ac7efd97558d42f68572a0f0df404621d1799793639222` |
-| `conv2d_f32.sm_86.cubin` | `990dd0537ed699a0a623b92d0deb3903b01b6e16cb2521c160effa01052b0de4` |
-| `conv2d_backward_f32.cu` | `019b7a1cbb148c7aea3159447cb78a6c3429f4170c3ae43f6a7ec5a385fe28e0` |
-| `conv2d_backward_f32.ptx` | `2b1d2929c9da651bf7ea0e8c62b1cbb3d6ad30c23891a5fd017915861c54a8b1` |
-| `conv2d_backward_f32.sm_86.cubin` | `8c6696caa79a5ac98cec59960b8a0bbe585c33ad5467745d4cddb7652a154af0` |
+| `conv2d_f32.cu` | `bdff72ddb3d97bb1bcea4c39eb590ba1153a00897018ff07bad7b6858b5e4263` |
+| `conv2d_f32.ptx` | `ddc2ebb52da6176afecd7cd6a28119d28f71fbca5ba2b862100d93153e3c938f` |
+| `conv2d_f32.sm_86.cubin` | `35dedbe6d75a17faa6406f81b950ed94d95b99e650e172ef5e4cd8b569ddf310` |
+| `conv2d_backward_f32.cu` | `86e7fba0e7b7e919688512376904ded62527619b0b709001265a199187343f63` |
+| `conv2d_backward_f32.ptx` | `4f6700197cf2a1f5f55b192409e08ff1f1c0207be9a6e8bce4fdce719c1e0bf9` |
+| `conv2d_backward_f32.sm_86.cubin` | `a5f22c6041ac5e629f762989bbd145d7e6f13f336d147ca86650430f0ce35bf4` |
 | `conv2d_f32_abi.h` | `e10a31219ca5a72751dfd5d9c1f0897a1300c056be016100930996134c4d9e55` |
 | `conv2d_device.h` | `38c9767a11b9f00296dff24cf0513e16e92d3e1b241c0794d5581f1e1ff8dea9` |

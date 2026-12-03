@@ -111,9 +111,6 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_resample_view resample;
     float alpha;
     float beta;
-    int32_t forward_algorithm;
-    int32_t backward_data_algorithm;
-    int32_t backward_filter_algorithm;
 
     int32_t pointwise_mode;
     int32_t nan_propagation;
@@ -173,9 +170,18 @@ cudnnStatus_t nvk_cudnn_set_convolution_geometry(
     cudnnConvolutionDescriptor_t descriptor, int rank, const int pre[],
     const int post[], const int stride[], const int dilation[],
     cudnnConvolutionMode_t mode, cudnnDataType_t compute_type);
+bool nvk_cudnn_convolution_supports_storage(
+    cudnnDataType_t x, cudnnDataType_t w, cudnnDataType_t y,
+    nvk_cudnn_convolution_direction direction, bool mixed);
 cudnnStatus_t nvk_cudnn_prepare_convolution(cudnnHandle_t handle,
     cudnnTensorDescriptor_t x, cudnnFilterDescriptor_t w,
-    cudnnTensorDescriptor_t y, nvk_cudnn_convolution_direction direction);
+    cudnnTensorDescriptor_t y, cudnnConvolutionDescriptor_t convolution,
+    nvk_cudnn_convolution_direction direction);
+cudnnStatus_t nvk_cudnn_execute_convolution(cudnnHandle_t handle,
+    cudnnTensorDescriptor_t xd, cudnnFilterDescriptor_t wd,
+    cudnnTensorDescriptor_t yd, cudnnConvolutionDescriptor_t convolution,
+    const void *x, const void *w, const void *y, float alpha, float beta,
+    nvk_cudnn_convolution_direction direction);
 
 cudnnStatus_t nvk_cudnn_graph_resample_prepare(cudnnHandle_t candidate,
                                                cudnnDataType_t storage_type,

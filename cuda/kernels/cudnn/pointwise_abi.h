@@ -1,0 +1,28 @@
+#ifndef NVK_CUDNN_POINTWISE_ABI_H
+#define NVK_CUDNN_POINTWISE_ABI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum nvk_cudnn_pointwise_kind {
+    NVK_CUDNN_POINTWISE_ADD,
+    NVK_CUDNN_POINTWISE_MUL,
+    NVK_CUDNN_POINTWISE_RELU_FWD
+} nvk_cudnn_pointwise_kind;
+
+typedef struct nvk_cudnn_pointwise_params {
+    uint64_t x, b, z;
+    uint32_t dimensions[5], x_strides[5], b_strides[5], z_strides[5];
+    uint32_t count, kind, x_type, b_type, z_type, propagate_nan;
+    float alpha1, alpha2, relu_lower, relu_upper, relu_slope;
+} nvk_cudnn_pointwise_params;
+
+#ifdef __cplusplus
+static_assert(sizeof(nvk_cudnn_pointwise_params) == 152, "cuDNN pointwise ABI size");
+static_assert(offsetof(nvk_cudnn_pointwise_params, count) == 104, "cuDNN pointwise ABI layout");
+#else
+_Static_assert(sizeof(nvk_cudnn_pointwise_params) == 152, "cuDNN pointwise ABI size");
+_Static_assert(offsetof(nvk_cudnn_pointwise_params, count) == 104, "cuDNN pointwise ABI layout");
+#endif
+
+#endif

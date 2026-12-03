@@ -1,6 +1,6 @@
 #include "conv2d_device.h"
 
-template <uint32_t Type, bool Strided>
+template <uint32_t Type, bool Strided, uint32_t Destination = Type>
 NVK_DEVICE_INLINE void conv_forward(const nvk_cudnn_conv2d_params &params,
                                    const uint32_t xs[4], const uint32_t ws[4],
                                    const uint32_t ys[4])
@@ -68,7 +68,7 @@ NVK_DEVICE_INLINE void conv_forward(const nvk_cudnn_conv2d_params &params,
 
     const uint64_t output_offset = Strided ? conv_offset<true>(
         ys, batch, output_channel, output_y, output_x, out_k, out_h, out_w) : output_index;
-    conv_store<Type>(params.y, output_offset, sum, params.alpha, params.beta);
+    conv_store<Destination>(params.y, output_offset, sum, params.alpha, params.beta);
 }
 
 extern "C" __global__ void nvk_cudnn_conv2d_f32_v2(const nvk_cudnn_conv2d_params params)
@@ -94,5 +94,19 @@ extern "C" __global__ void nvk_cudnn_conv2d_bf16_v3(
     const nvk_cudnn_conv2d_strided_params params)
 {
     conv_forward<NVK_GEMM_TYPE_BF16, true>(
+        params.base, params.x_strides, params.w_strides, params.y_strides);
+}
+
+extern "C" __global__ void nvk_cudnn_conv2d_f16_f32_v3(
+    const nvk_cudnn_conv2d_strided_params params)
+{
+    conv_forward<NVK_GEMM_TYPE_F16, true, NVK_GEMM_TYPE_F32>(
+        params.base, params.x_strides, params.w_strides, params.y_strides);
+}
+
+extern "C" __global__ void nvk_cudnn_conv2d_bf16_f32_v3(
+    const nvk_cudnn_conv2d_strided_params params)
+{
+    conv_forward<NVK_GEMM_TYPE_BF16, true, NVK_GEMM_TYPE_F32>(
         params.base, params.x_strides, params.w_strides, params.y_strides);
 }

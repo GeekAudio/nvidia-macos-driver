@@ -623,7 +623,7 @@ done
 for activation_script in build_activation_ptx.sh build_activation_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$activation_script" "cuda/kernels/cudnn/$activation_script" 755
 done
-for pointwise_file in pointwise_f32.cu pointwise_f32.ptx pointwise_f32.sm_86.cubin; do
+for pointwise_file in pointwise_f32.cu pointwise_f32.ptx pointwise_f32.sm_86.cubin pointwise_abi.h; do
     copy_source "cuda/kernels/cudnn/$pointwise_file" "cuda/kernels/cudnn/$pointwise_file"
 done
 for pointwise_script in build_pointwise_ptx.sh build_pointwise_cubin.sh; do
@@ -992,17 +992,17 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     fail 'batched STRSM PTX/cubin ABI verification failed'
 conv_fixture="$REPO_ROOT/cuda/kernels/cudnn/conv2d_f32"
 conv_backward_fixture="$REPO_ROOT/cuda/kernels/cudnn/conv2d_backward_f32"
-verify_sha256 "$conv_fixture.ptx" e29aaf37415170fc62ac7efd97558d42f68572a0f0df404621d1799793639222
-verify_sha256 "$conv_fixture.sm_86.cubin" 990dd0537ed699a0a623b92d0deb3903b01b6e16cb2521c160effa01052b0de4
-verify_sha256 "$conv_backward_fixture.ptx" 2b1d2929c9da651bf7ea0e8c62b1cbb3d6ad30c23891a5fd017915861c54a8b1
-verify_sha256 "$conv_backward_fixture.sm_86.cubin" 8c6696caa79a5ac98cec59960b8a0bbe585c33ad5467745d4cddb7652a154af0
+verify_sha256 "$conv_fixture.ptx" ddc2ebb52da6176afecd7cd6a28119d28f71fbca5ba2b862100d93153e3c938f
+verify_sha256 "$conv_fixture.sm_86.cubin" 35dedbe6d75a17faa6406f81b950ed94d95b99e650e172ef5e4cd8b569ddf310
+verify_sha256 "$conv_backward_fixture.ptx" 4f6700197cf2a1f5f55b192409e08ff1f1c0207be9a6e8bce4fdce719c1e0bf9
+verify_sha256 "$conv_backward_fixture.sm_86.cubin" a5f22c6041ac5e629f762989bbd145d7e6f13f336d147ca86650430f0ce35bf4
 for fixture in "$conv_fixture" "$conv_backward_fixture"; do
     entry="nvk_cudnn_${fixture##*/}_v2"
     verify_nvptx_fixture "$fixture.ptx" "$entry"
     python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
         --entry "$entry" --parameter-size 104 --ptx "$fixture.ptx" --cubin "$fixture.sm_86.cubin" ||
         fail 'cuDNN convolution PTX/cubin ABI verification failed'
-    for format in f32 f16 bf16; do
+    for format in f32 f16 bf16 f16_f32 bf16_f32; do
         entry="nvk_cudnn_${fixture##*/}"
         entry="${entry%_f32}_${format}_v3"
         verify_nvptx_fixture "$fixture.ptx" "$entry"
@@ -1012,10 +1012,10 @@ for fixture in "$conv_fixture" "$conv_backward_fixture"; do
     done
 done
 conv3d_fixture="$REPO_ROOT/cuda/kernels/cudnn/conv3d"
-verify_sha256 "$conv3d_fixture.ptx" 3bb4d7b62c73147390d9c7068e704746d8829917917dea58e07a2478c5949e8a
-verify_sha256 "$conv3d_fixture.sm_86.cubin" 64cb087d4129875c0be23dc223a5514192f4f59894b678c9d5841b68e34d222d
+verify_sha256 "$conv3d_fixture.ptx" cae8a3963489873c69d63e2c84cc5be71ae95bf5cd81115c75a8e3e5e739101f
+verify_sha256 "$conv3d_fixture.sm_86.cubin" b4d480ae64adf1490aba5cd5f18b50f89457347fb56ca9d65b59f71d2bfb0f39
 for direction in fwd dx dw; do
-    for format in f32 f16 bf16; do
+    for format in f32 f16 bf16 f16_f32 bf16_f32; do
         entry="nvk_cudnn_conv3d_${direction}_${format}"
         verify_nvptx_fixture "$conv3d_fixture.ptx" "$entry"
         python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
@@ -1101,9 +1101,15 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --cubin "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.sm_86.cubin" ||
     fail 'cuDNN activation PTX/cubin ABI verification failed'
 
-verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32.ptx" nvk_cudnn_pointwise_f32
-verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32.sm_86.cubin" \
-    4773b3579c13348ff10f35015cdd70b22ad06a890408459d362f91641933b542
+pointwise_fixture="$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32"
+verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_f32
+verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_strided_v2
+verify_sha256 "$pointwise_fixture.ptx" 9aac96e2dddc6af2e70be528ea8e5106240e05b3d1addbb9c3dc8e6b990ecde2
+verify_sha256 "$pointwise_fixture.sm_86.cubin" 7f54fb1ac501ed345db7261539184901f88d84cb09b59de0f262bbd6a7d5f1a6
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_pointwise_strided_v2 --parameter-size 152 \
+    --ptx "$pointwise_fixture.ptx" --cubin "$pointwise_fixture.sm_86.cubin" ||
+    fail 'cuDNN strided pointwise PTX/cubin ABI verification failed'
 spmv_fixture="$REPO_ROOT/cuda/kernels/cusparse/spmv"
 verify_nvptx_fixture "$spmv_fixture.ptx" nvk_cusparse_spmv
 verify_sha256 "$spmv_fixture.ptx" 82712766492255a9ad974ef8c3ef6f86de72e2a50dd08f456492166fd2560181
@@ -1328,8 +1334,9 @@ provides FP32/FP16/BF16 2D and 3D convolution forward, backward-data and
 backward-filter with FP32 accumulation, positive-stride data tensors and
 packed OIHW/OHWI or OIDHW/ODHWI filters.
 It also provides FP32 softmax forward/backward for INSTANCE and
-CHANNEL modes, FP32/FP16/BF16 2D and 3D pooling forward/backward and FP32 rank-4 batch normalization inference and training with input and parameter gradients. The Backend API executes FP32/FP16/BF16 convolution, FP32 matrix
-multiplication and pointwise operations, FP32/FP16/BF16 2D and 3D Resample pooling and batch normalization inference and training graphs. See tests/cudnn_graph.c for
+CHANNEL modes, FP32/FP16/BF16 2D and 3D pooling forward/backward and FP32 rank-4 batch normalization inference and training with input and parameter gradients. The Backend API executes FP32/FP16/BF16 convolution, supports FP32 destinations
+from narrow convolution inputs, and provides mixed-storage pointwise operations,
+FP32 matrix multiplication, FP32/FP16/BF16 2D and 3D Resample pooling and batch normalization inference and training graphs. See tests/cudnn_graph.c for
 examples of batch broadcasting, pitched matrices and virtual intermediates.
 The kernel rebuild script verifies the sm_86 legacy pooling and Backend
 Resample PTX/cubin fixtures. From the SDK root, supply LLVM, NVIDIA's Linux
@@ -1869,6 +1876,7 @@ for relative_file in \
     tests/cudnn_test_float16.h \
     tests/numba_cuda.py \
     cuda/kernels/cudnn/pointwise_f32.sm_86.cubin \
+    cuda/kernels/cudnn/pointwise_abi.h \
     cuda/kernels/cudnn/pooling_f32_abi.h \
     cuda/kernels/cudnn/conv2d_device.h \
     cuda/kernels/cudnn/conv3d_abi.h \

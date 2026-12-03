@@ -738,7 +738,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 217 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. Legacy attention training, broader RNN configurations and FFT causal Conv1d backward remain open. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 219 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. Broader legacy attention and RNN configurations, fused operations and FFT causal Conv1d backward remain open. [Export audit](tests/audit-cudnn-exports.py)
 
 `cudnnBackendPopulateCudaGraph` records a finalized plan into an empty CUDA
 graph. `cudnnBackendUpdateCudaGraph` replaces captured pointers for the same
@@ -816,8 +816,16 @@ non-default sequence axes, variable lengths, clipped attention windows and
 single-query execution. Inference buffer queries omit the training reserve
 size output. Weight queries cover projections and biases, with a null
 address and zero tensor metadata for disabled weights.
-Training forward and backward remain open.
+FP32 training supports packed time/batch/beam/vector sequences with one beam,
+identity Q/K/V projections, an output projection and optional output bias,
+and dropout disabled. Forward saves a caller-allocated reserve.
+`cudnnMultiHeadAttnBackwardData` computes dQ, dK and dV.
+`cudnnMultiHeadAttnBackwardWeights` computes the output matrix and bias
+gradients with ADD or SET, after backward data on the forward stream.
+RTX 3080 tests compare two streams against a CPU reference, including
+reserve reuse and the inference path.
 [Legacy MHA test](tests/cudnn_attn_f32_gpu_regression.c) · [NVIDIA cuDNN Advanced API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.1/api/cudnn-adv-library.html)
+[Legacy MHA training regression](tests/cudnn_mha_training_f32_gpu_regression.c)
 
 The subquadratic library supports contiguous FP32 depthwise causal Conv1d
 forward and backward in NHW and NWH order, with bias and identity or SiLU activation.

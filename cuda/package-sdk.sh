@@ -425,6 +425,7 @@ required_build_files=(
     cudnn_gnn_mha_gat_v2_cuda
     cudnn_gnn_mha_gat_v2_backward_cuda
     cudnn_attn_f32_gpu_regression
+    cudnn_mha_training_f32_gpu_regression
     cudnn_b2b_causal_conv1d_gpu
     cudnn_fft_causal_conv1d_gpu
     cudnn_rnn_tanh_f32_cuda
@@ -695,12 +696,25 @@ for file in cudnn_gnn_mha_gat_v2_backward_cuda.c cudnn_gnn_mha_gat_v2_backward_l
     copy_source "cuda/tests/$file" "tests/$file"
 done
 copy_source cuda/cudnn_attn.c cuda/cudnn_attn.c
+copy_source cuda/cudnn_attn_training.c cuda/cudnn_attn_training.c
+copy_source cuda/cudnn_attn_training_internal.h cuda/cudnn_attn_training_internal.h
+copy_source cuda/kernels/cudnn/mha_training_f32.cu cuda/kernels/cudnn/mha_training_f32.cu
+copy_source cuda/kernels/cudnn/mha_training_f32.ptx cuda/kernels/cudnn/mha_training_f32.ptx
+copy_source cuda/kernels/cudnn/mha_training_f32.sm_86.cubin cuda/kernels/cudnn/mha_training_f32.sm_86.cubin
+copy_source cuda/kernels/cudnn/mha_training_f32_abi.h cuda/kernels/cudnn/mha_training_f32_abi.h
+copy_source cuda/kernels/cudnn/build_mha_training_f32_ptx.sh cuda/kernels/cudnn/build_mha_training_f32_ptx.sh 755
+copy_source cuda/kernels/cudnn/build_mha_training_f32_cubin.sh cuda/kernels/cudnn/build_mha_training_f32_cubin.sh 755
 for file in cudnn_attn_f32_gpu_regression.c cudnn_attn_f32_oracle.c \
     cudnn_attn_f32_oracle.h cudnn_attn_f32_oracle_test.c cudnn_attn_official_abi.c; do
     copy_source "cuda/tests/$file" "tests/$file"
 done
 copy_source cuda/tests/run_cudnn_attn_f32_gpu_regression.sh \
     tests/run_cudnn_attn_f32_gpu_regression.sh 755
+copy_source cuda/tests/cudnn_mha_training_f32_gpu_regression.c tests/cudnn_mha_training_f32_gpu_regression.c
+copy_source cuda/tests/cudnn_mha_training_f32_oracle.c tests/cudnn_mha_training_f32_oracle.c
+copy_source cuda/tests/cudnn_mha_training_f32_oracle.h tests/cudnn_mha_training_f32_oracle.h
+copy_source cuda/tests/cudnn_mha_training_f32_oracle_test.c tests/cudnn_mha_training_f32_oracle_test.c
+copy_source cuda/tests/run_cudnn_mha_training_f32_gpu_regression.sh tests/run_cudnn_mha_training_f32_gpu_regression.sh 755
 copy_source cuda/cudnn_b2b_causal_conv1d_fwd.c cuda/cudnn_b2b_causal_conv1d_fwd.c
 copy_source cuda/cudnn_fft_causal_conv1d_fwd.c cuda/cudnn_fft_causal_conv1d_fwd.c
 for file in cudnn_b2b_causal_conv1d_gpu.c cudnn_b2b_causal_conv1d_official_abi.c \
@@ -2084,6 +2098,18 @@ for pass in zero scores features reduce_source reduce_weights; do
         fail "cuDNN GNN GATv2 backward ABI verification failed: $entry"
 done
 
+mha_training_fixture="$REPO_ROOT/cuda/kernels/cudnn/mha_training_f32"
+verify_sha256 "$mha_training_fixture.ptx" 8b55594e56a4eefa490239a1448ad3af7ea0379030b68ef1b7a64506b2c1bab4
+verify_sha256 "$mha_training_fixture.sm_86.cubin" c673a2d3fecb0bbfc8ce9fe5dea373ff596d50d84343cafffb6e3a35b2a65109
+for pass in forward output bwd_query bwd_kv bwd_reduce_q bwd_reduce_k bwd_reduce_v bwd_weights; do
+    entry="nvk_cudnn_mha_train_${pass}_v1"
+    verify_nvptx_fixture "$mha_training_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 216 \
+        --ptx "$mha_training_fixture.ptx" --cubin "$mha_training_fixture.sm_86.cubin" ||
+        fail "cuDNN legacy MHA training ABI verification failed: $entry"
+done
+
 attn_fixture="$REPO_ROOT/cuda/kernels/cudnn/multihead_attn_f32"
 verify_sha256 "$attn_fixture.ptx" bd6d9cea331baf83ad403725573c51be3c637cff3c2fe83d466cb933df73360a
 verify_sha256 "$attn_fixture.sm_86.cubin" b7bcd0bf78e4462100a514ba4cfecdc96046decc67882200b3ebc76b5d20d139
@@ -2579,6 +2605,7 @@ From this extracted directory, run:
   ./bin/cudnn_gnn_mha_gat_v2_cuda
   ./bin/cudnn_gnn_mha_gat_v2_backward_cuda
   ./bin/cudnn_attn_f32_gpu_regression
+  ./bin/cudnn_mha_training_f32_gpu_regression
   ./bin/cudnn_b2b_causal_conv1d_gpu
   ./bin/cudnn_fft_causal_conv1d_gpu
   ./bin/cudnn_rnn_tanh_f32_cuda
@@ -3442,6 +3469,7 @@ for relative_file in \
     bin/cudnn_gnn_mha_gat_v2_cuda \
     bin/cudnn_gnn_mha_gat_v2_backward_cuda \
     bin/cudnn_attn_f32_gpu_regression \
+    bin/cudnn_mha_training_f32_gpu_regression \
     bin/cudnn_b2b_causal_conv1d_gpu \
     bin/cudnn_fft_causal_conv1d_gpu \
     bin/cudnn_rnn_tanh_f32_cuda \
@@ -3585,6 +3613,19 @@ for relative_file in \
     tests/cudnn_attn_f32_oracle_test.c \
     tests/cudnn_attn_official_abi.c \
     tests/run_cudnn_attn_f32_gpu_regression.sh \
+    cuda/cudnn_attn_training.c \
+    cuda/cudnn_attn_training_internal.h \
+    cuda/kernels/cudnn/mha_training_f32.cu \
+    cuda/kernels/cudnn/mha_training_f32.ptx \
+    cuda/kernels/cudnn/mha_training_f32.sm_86.cubin \
+    cuda/kernels/cudnn/mha_training_f32_abi.h \
+    cuda/kernels/cudnn/build_mha_training_f32_ptx.sh \
+    cuda/kernels/cudnn/build_mha_training_f32_cubin.sh \
+    tests/cudnn_mha_training_f32_gpu_regression.c \
+    tests/cudnn_mha_training_f32_oracle.c \
+    tests/cudnn_mha_training_f32_oracle.h \
+    tests/cudnn_mha_training_f32_oracle_test.c \
+    tests/run_cudnn_mha_training_f32_gpu_regression.sh \
     tests/cudnn_b2b_causal_conv1d_gpu.c \
     tests/cudnn_fft_causal_conv1d_gpu.c \
     tests/cudnn_fft_causal_conv1d_official_abi.c \

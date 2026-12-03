@@ -128,5 +128,33 @@ int main(void) {
   CHECK(cudnnDestroyAttnDescriptor(descriptor) == CUDNN_STATUS_SUCCESS);
   CHECK(cudnnDestroyAttnDescriptor(descriptor) == CUDNN_STATUS_BAD_PARAM);
   CHECK(cudnnDestroyAttnDescriptor(NULL) == CUDNN_STATUS_SUCCESS);
+
+  cudnnAttnDescriptor_t training_descriptor = NULL;
+  CHECK(cudnnCreateAttnDescriptor(&training_descriptor) == CUDNN_STATUS_SUCCESS);
+  CHECK(cudnnSetAttnDescriptor(
+            training_descriptor, CUDNN_ATTN_ENABLE_PROJ_BIASES, 2, 0.5,
+            CUDNN_DATA_FLOAT, CUDNN_DATA_FLOAT, CUDNN_DEFAULT_MATH, NULL, NULL,
+            2, 2, 2, 0, 0, 0, 3, 4, 5, 2, 1) == CUDNN_STATUS_SUCCESS);
+  reserve_bytes = 0;
+  weight_bytes = 0;
+  workspace_bytes = SIZE_MAX;
+  CHECK(cudnnGetMultiHeadAttnBuffers(handle, training_descriptor, &weight_bytes,
+                                     &workspace_bytes, &reserve_bytes) ==
+        CUDNN_STATUS_SUCCESS);
+  CHECK(weight_bytes == 72 && workspace_bytes == 0 && reserve_bytes == 1344);
+  CHECK(cudnnMultiHeadAttnForward(
+            handle, training_descriptor, 0, NULL, NULL, NULL, NULL, NULL,
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, 0, NULL,
+            reserve_bytes, (void *)(uintptr_t)0x10000) ==
+        CUDNN_STATUS_NOT_SUPPORTED);
+  CHECK(cudnnMultiHeadAttnBackwardData(
+            handle, training_descriptor, NULL, NULL, NULL, NULL, NULL, NULL,
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL,
+            0, NULL, 0, NULL) == CUDNN_STATUS_BAD_PARAM);
+  CHECK(cudnnMultiHeadAttnBackwardWeights(
+            handle, training_descriptor, (cudnnWgradMode_t)-1, NULL, NULL,
+            NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, 0, NULL, 0,
+            NULL) == CUDNN_STATUS_BAD_PARAM);
+  CHECK(cudnnDestroyAttnDescriptor(training_descriptor) == CUDNN_STATUS_SUCCESS);
   return 0;
 }

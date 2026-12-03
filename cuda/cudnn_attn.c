@@ -1,6 +1,7 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
 #include "include/cudnn_attn.h"
+#include "cudnn_attn_training_internal.h"
 #include "cudnn_error_internal.h"
 #include "kernels/cudnn/multihead_attn_f32_abi.h"
 
@@ -325,11 +326,13 @@ cudnnGetMultiHeadAttnBuffers(cudnnHandle_t handle,
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
 
-  /* This lane implements inference buffer queries only. The fused inference
-   * path uses no external workspace; training/reserve semantics stay out of
-   * this subset. NVIDIA's private internal ordering is not assumed here. */
-  if (reserve_space_size_in_bytes)
-    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (reserve_space_size_in_bytes) {
+    status = nvk_cudnn_mha_training_reserve_size(
+        (cudnnAttnDescriptor_t)candidate,
+        reserve_space_size_in_bytes);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+  }
   *weight_size_in_bytes = total_size;
   *work_space_size_in_bytes = 0;
   return CUDNN_STATUS_SUCCESS;
@@ -724,13 +727,18 @@ cudnnMultiHeadAttnForward(cudnnHandle_t handle,
   cudnnDropoutDescriptor_t attn_dropout_desc = NULL;
   cudnnDropoutDescriptor_t post_dropout_desc = NULL;
 
+  if (reserve_space_size_in_bytes != 0 || reserve_space)
+    return nvk_cudnn_mha_training_forward(
+        handle, attn_desc, curr_idx, lo_window_idx, hi_window_idx,
+        dev_seq_lengths_qo, dev_seq_lengths_kv, q_desc, queries, residuals,
+        k_desc, keys, v_desc, values, o_desc, out, weight_size_in_bytes,
+        weights, work_space_size_in_bytes, work_space,
+        reserve_space_size_in_bytes, reserve_space);
+
   if (!lo_window_idx || !hi_window_idx || !dev_seq_lengths_qo ||
       !dev_seq_lengths_kv || !queries || !keys || !values || !out || !q_desc ||
       !k_desc || !v_desc || !o_desc)
     return attn_record(CUDNN_STATUS_BAD_PARAM, "cudnnMultiHeadAttnForward");
-  if (reserve_space_size_in_bytes != 0 || reserve_space)
-    return attn_record(CUDNN_STATUS_NOT_SUPPORTED,
-                       "cudnnMultiHeadAttnForward");
   if (work_space_size_in_bytes != 0 && !work_space)
     return attn_record(CUDNN_STATUS_BAD_PARAM, "cudnnMultiHeadAttnForward");
 

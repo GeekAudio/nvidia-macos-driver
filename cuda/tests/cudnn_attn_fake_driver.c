@@ -118,6 +118,18 @@ CUresult cuDeviceGetAttribute(int *value, CUdevice_attribute attribute,
   return CUDA_ERROR_NOT_SUPPORTED;
 }
 
+CUresult cuMemGetAddressRange_v2(CUdeviceptr *base, size_t *size,
+                                 CUdeviceptr pointer) {
+  (void)base;
+  (void)size;
+  (void)pointer;
+  return CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult cuStreamQuery(CUstream stream) {
+  return stream == &g_stream ? CUDA_ERROR_NOT_READY : CUDA_ERROR_INVALID_HANDLE;
+}
+
 CUresult cuModuleLoad(CUmodule *module, const char *path) {
   if (!module || !path)
     return CUDA_ERROR_INVALID_VALUE;

@@ -16,7 +16,8 @@ touch "$TMP_DIR/fake.cubin"
   -o "$TMP_DIR/cudnn-attn-official-abi.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pthread \
   -I"$CUDA_DIR/include" -I"$CUDA_DIR" \
-  "$CUDA_DIR/cudnn_attn.c" "$CUDA_DIR/cudnn_seq_data.c" \
+  "$CUDA_DIR/cudnn_attn.c" "$CUDA_DIR/cudnn_attn_training.c" \
+  "$CUDA_DIR/cudnn_seq_data.c" \
   "$SCRIPT_DIR/cudnn_attn_fake_driver.c" \
   "$TMP_DIR/cudnn-attn-official-abi.o" \
   -o "$TMP_DIR/cudnn-attn-fixture"
@@ -24,7 +25,8 @@ touch "$TMP_DIR/fake.cubin"
 
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pthread \
   -I"$CUDA_DIR/include" -I"$CUDA_DIR" \
-  "$CUDA_DIR/cudnn_attn.c" "$CUDA_DIR/cudnn_seq_data.c" \
+  "$CUDA_DIR/cudnn_attn.c" "$CUDA_DIR/cudnn_attn_training.c" \
+  "$CUDA_DIR/cudnn_seq_data.c" \
   "$SCRIPT_DIR/cudnn_attn_fake_driver.c" \
   "$SCRIPT_DIR/cudnn_attn_dispatch_test.c" \
   -o "$TMP_DIR/cudnn-attn-dispatch"
@@ -36,3 +38,24 @@ NVK_CUDNN_ATTN_F32_CUBIN="$TMP_DIR/fake.cubin" \
   "$SCRIPT_DIR/cudnn_attn_f32_oracle_test.c" -lm \
   -o "$TMP_DIR/cudnn-attn-oracle"
 "$TMP_DIR/cudnn-attn-oracle"
+
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I"$SCRIPT_DIR" \
+  "$SCRIPT_DIR/cudnn_mha_training_f32_oracle.c" \
+  "$SCRIPT_DIR/cudnn_mha_training_f32_oracle_test.c" -lm \
+  -o "$TMP_DIR/cudnn-mha-training-oracle"
+"$TMP_DIR/cudnn-mha-training-oracle"
+
+VERIFY_CUBIN="$CUDA_DIR/kernels/cudnn/../cublaslt/verify_cubin.py"
+for entry in \
+    nvk_cudnn_mha_train_forward_v1 \
+    nvk_cudnn_mha_train_output_v1 \
+    nvk_cudnn_mha_train_bwd_query_v1 \
+    nvk_cudnn_mha_train_bwd_kv_v1 \
+    nvk_cudnn_mha_train_bwd_reduce_q_v1 \
+    nvk_cudnn_mha_train_bwd_reduce_k_v1 \
+    nvk_cudnn_mha_train_bwd_reduce_v_v1 \
+    nvk_cudnn_mha_train_bwd_weights_v1; do
+  python3 "$VERIFY_CUBIN" --entry "$entry" --parameter-size 216 \
+    --ptx "$CUDA_DIR/kernels/cudnn/mha_training_f32.ptx" \
+    --cubin "$CUDA_DIR/kernels/cudnn/mha_training_f32.sm_86.cubin"
+done

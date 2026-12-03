@@ -94,10 +94,44 @@ cudnnMultiHeadAttnForward(cudnnHandle_t handle,
                           size_t reserve_space_size_in_bytes,
                           void *reserve_space);
 
-/* `cudnnGetMultiHeadAttnBuffers` supports inference queries only (pass NULL
- * for reserve_space_size_in_bytes) and reports a zero external workspace for
- * this subset. The forward path supports FP32 descriptors with no dropout;
- * training and gradient APIs remain unsupported. */
+/* Scoped FP32 training subset. Training supports beam size one, full-sequence
+ * currIdx < 0, no dropout, no Q/K/V projection, and enabled O projection.
+ * O weights and optional O bias receive real gradients. */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnMultiHeadAttnBackwardData(
+    cudnnHandle_t handle, const cudnnAttnDescriptor_t attn_desc,
+    const int lo_window_idx[], const int hi_window_idx[],
+    const int dev_seq_lengths_dqdo[], const int dev_seq_lengths_dkdv[],
+    const cudnnSeqDataDescriptor_t dout_desc, const void *dout,
+    const cudnnSeqDataDescriptor_t dqueries_desc, void *dqueries,
+    const void *queries, const cudnnSeqDataDescriptor_t dkeys_desc,
+    void *dkeys, const void *keys, const cudnnSeqDataDescriptor_t dvalues_desc,
+    void *dvalues, const void *values, size_t weight_size_in_bytes,
+    const void *weights, size_t work_space_size_in_bytes, void *work_space,
+    size_t reserve_space_size_in_bytes, void *reserve_space);
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnMultiHeadAttnBackwardWeights(
+    cudnnHandle_t handle, const cudnnAttnDescriptor_t attn_desc,
+    cudnnWgradMode_t add_grad, const cudnnSeqDataDescriptor_t q_desc,
+    const void *queries, const cudnnSeqDataDescriptor_t k_desc,
+    const void *keys, const cudnnSeqDataDescriptor_t v_desc,
+    const void *values, const cudnnSeqDataDescriptor_t dout_desc,
+    const void *dout, size_t weight_size_in_bytes, const void *weights,
+    void *dweights, size_t work_space_size_in_bytes, void *work_space,
+    size_t reserve_space_size_in_bytes, void *reserve_space);
+
+/* Pass NULL for reserve_space_size_in_bytes to query inference buffers;
+ * provide it to query the supported training reserve. Both paths report zero
+ * external workspace. The training reserve is an implementation-defined,
+ * 16-byte-aligned buffer sized
+ * by the query API. BackwardData and BackwardWeights must use the same reserve,
+ * stream, descriptors, inputs, weights, and sequence-length pointers from the
+ * matching training forward. This scoped subset requires packed
+ * [TIME,BATCH,BEAM,VECT] descriptors with beam size one, full-sequence
+ * currIdx < 0, FP32/no-dropout, identity Q/K/V, enabled O projection, and a
+ * single BackwardData then BackwardWeights chain per reserve. For a forward
+ * residual path, the caller must add dout to dqueries after BackwardData. */
 
 #ifdef __cplusplus
 }

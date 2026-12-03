@@ -71,6 +71,16 @@ typedef struct CUmemoryPool_st *CUmemoryPool;
 typedef struct CUgraph_st *CUgraph;
 typedef struct CUgraphNode_st *CUgraphNode;
 typedef struct CUgraphExec_st *CUgraphExec;
+typedef struct CUuserObject_st *CUuserObject;
+typedef void (*CUhostFn)(void *userData);
+
+typedef enum CUuserObject_flags_enum {
+    CU_USER_OBJECT_NO_DESTRUCTOR_SYNC = 1
+} CUuserObject_flags;
+
+typedef enum CUuserObjectRetain_flags_enum {
+    CU_GRAPH_USER_OBJECT_MOVE = 1
+} CUuserObjectRetain_flags;
 
 typedef struct CUDA_KERNEL_NODE_PARAMS_v1_st {
     CUfunction func;
@@ -564,6 +574,7 @@ typedef enum CUevent_wait_flags_enum {
 CUresult cuGetProcAddress(const char *symbol, void **function, int version, uint64_t flags);
 CUresult cuGetProcAddress_v2(const char *symbol, void **function, int version, uint64_t flags,
                              CUdriverProcAddressQueryResult *status);
+CUresult cuGetExportTable(const void **table, const CUuuid *table_uuid);
 CUresult cuInit(unsigned int flags);
 CUresult cuDriverGetVersion(int *driver_version);
 CUresult cuDeviceGetCount(int *count);
@@ -598,6 +609,8 @@ CUresult cuCtxCreate_v4(CUcontext *context, CUctxCreateParams *params,
                         unsigned int flags, CUdevice device);
 CUresult cuCtxDestroy_v2(CUcontext context);
 CUresult cuCtxGetCurrent(CUcontext *context);
+CUresult cuProfilerStart(void);
+CUresult cuProfilerStop(void);
 CUresult cuCtxGetFlags(unsigned int *flags);
 CUresult cuCtxSetFlags(unsigned int flags);
 CUresult cuCtxGetDevice(CUdevice *device);
@@ -630,6 +643,10 @@ CUresult cuStreamGetCaptureInfo_v2(CUstream stream, CUstreamCaptureStatus *statu
 CUresult cuThreadExchangeStreamCaptureMode(CUstreamCaptureMode *mode);
 CUresult cuGraphCreate(CUgraph *graph, unsigned int flags);
 CUresult cuGraphDestroy(CUgraph graph);
+CUresult cuGraphRetainUserObject(CUgraph graph, CUuserObject object,
+                                 unsigned int count, unsigned int flags);
+CUresult cuGraphReleaseUserObject(CUgraph graph, CUuserObject object,
+                                  unsigned int count);
 CUresult cuGraphDestroyNode(CUgraphNode node);
 CUresult cuGraphClone(CUgraph *clone, CUgraph original_graph);
 CUresult cuGraphNodeFindInClone(CUgraphNode *clone_node,
@@ -713,6 +730,11 @@ CUresult cuGraphExecKernelNodeSetParams_v2(CUgraphExec exec, CUgraphNode node,
 CUresult cuGraphExecChildGraphNodeSetParams(CUgraphExec exec, CUgraphNode node,
                                             CUgraph child_graph);
 CUresult cuGraphExecUpdate_v2(CUgraphExec exec, CUgraph graph, CUgraphExecUpdateResultInfo *info);
+CUresult cuUserObjectCreate(CUuserObject *object_out, void *ptr,
+                            CUhostFn destroy, unsigned int initialRefcount,
+                            unsigned int flags);
+CUresult cuUserObjectRetain(CUuserObject object, unsigned int count);
+CUresult cuUserObjectRelease(CUuserObject object, unsigned int count);
 #ifndef CUDA_SUBSET_NO_V2_SOURCE_ALIASES
 #define cuStreamBeginCapture cuStreamBeginCapture_v2
 #define cuStreamGetCaptureInfo cuStreamGetCaptureInfo_v2

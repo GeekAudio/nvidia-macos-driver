@@ -35,10 +35,11 @@ typedef struct dim3 {
 
 #if defined(_WIN32)
 #define CUDARTAPI __stdcall
+#define CUDART_CB __stdcall
 #else
 #define CUDARTAPI
-#endif
 #define CUDART_CB
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -482,6 +483,16 @@ struct cudaMemPoolProps {
 
 typedef struct CUgraph_st *cudaGraph_t;
 typedef struct CUgraphExec_st *cudaGraphExec_t;
+typedef struct CUuserObject_st *cudaUserObject_t;
+typedef void (CUDART_CB *cudaHostFn_t)(void *userData);
+
+enum cudaUserObjectFlags {
+    cudaUserObjectNoDestructorSync = 0x1
+};
+
+enum cudaUserObjectRetainFlags {
+    cudaGraphUserObjectMove = 0x1
+};
 
 struct cudaKernelNodeParams {
     void *func;
@@ -851,9 +862,11 @@ cudaError_t CUDARTAPI cudaMemcpyFromSymbol_ptds(
 #ifdef __cplusplus
 #define NVK_CUDART_DEFAULT_STREAM = nullptr
 #define NVK_CUDART_DEFAULT_FLAGS = 0
+#define NVK_CUDART_DEFAULT_COUNT(value) = value
 #else
 #define NVK_CUDART_DEFAULT_STREAM
 #define NVK_CUDART_DEFAULT_FLAGS
+#define NVK_CUDART_DEFAULT_COUNT(value)
 #endif
 cudaError_t CUDARTAPI cudaMemcpy2D(void *destination, size_t destination_pitch,
                                   const void *source, size_t source_pitch,
@@ -962,6 +975,24 @@ cudaError_t CUDARTAPI cudaStreamEndCapture_ptsz(cudaStream_t stream, cudaGraph_t
 cudaError_t CUDARTAPI cudaThreadExchangeStreamCaptureMode(enum cudaStreamCaptureMode *mode);
 cudaError_t CUDARTAPI cudaGraphCreate(cudaGraph_t *graph, unsigned int flags);
 cudaError_t CUDARTAPI cudaGraphDestroy(cudaGraph_t graph);
+cudaError_t CUDARTAPI cudaUserObjectCreate(cudaUserObject_t *object_out,
+                                           void *ptr,
+                                           cudaHostFn_t destroy,
+                                           unsigned int initialRefcount,
+                                           unsigned int flags);
+cudaError_t CUDARTAPI cudaUserObjectRetain(
+    cudaUserObject_t object,
+    unsigned int count NVK_CUDART_DEFAULT_COUNT(1));
+cudaError_t CUDARTAPI cudaUserObjectRelease(
+    cudaUserObject_t object,
+    unsigned int count NVK_CUDART_DEFAULT_COUNT(1));
+cudaError_t CUDARTAPI cudaGraphRetainUserObject(
+    cudaGraph_t graph, cudaUserObject_t object,
+    unsigned int count NVK_CUDART_DEFAULT_COUNT(1),
+    unsigned int flags NVK_CUDART_DEFAULT_COUNT(0));
+cudaError_t CUDARTAPI cudaGraphReleaseUserObject(
+    cudaGraph_t graph, cudaUserObject_t object,
+    unsigned int count NVK_CUDART_DEFAULT_COUNT(1));
 cudaError_t CUDARTAPI cudaGraphDestroyNode(cudaGraphNode_t node);
 cudaError_t CUDARTAPI cudaGraphClone(cudaGraph_t *clone, cudaGraph_t original_graph);
 cudaError_t CUDARTAPI cudaGraphNodeFindInClone(cudaGraphNode_t *clone_node,

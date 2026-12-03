@@ -2,6 +2,7 @@
 #define NVK_CUDA_GRAPH_INTERNAL_H
 
 #include "cuda_subset.h"
+#include "cuda_user_object.h"
 
 #include <stdbool.h>
 
@@ -89,5 +90,10 @@ CUresult nvk_graph_check_context(CUcontext context, bool includes_all_streams);
 void nvk_graph_destroy_stream(CUcontext context, CUstream stream);
 void nvk_graph_destroy_event(CUcontext context, CUevent event);
 void nvk_graph_destroy_context(CUcontext context);
+CUresult nvk_graph_stream_last_submission(CUcontext context, CUstream stream,
+                                          uint64_t *serial);
+void nvk_graph_reap_user_object_leases(CUcontext context,
+                                      uint64_t completed_serial);
+void nvk_graph_reap_completed_user_objects(CUcontext context);
 
 #endif

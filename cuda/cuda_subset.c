@@ -3,6 +3,7 @@
 #include "backend.h"
 #include "cubin_elf.h"
 #include "cuda_graph_internal.h"
+#include "context_local_storage.h"
 #include "driver_link_internal.h"
 #include "ptx_loader.h"
 
@@ -344,6 +345,7 @@ static CUresult query_submission(CUcontext context, uint64_t serial)
                 error[0] ? error : "unknown Vulkan backend error");
         return CUDA_ERROR_UNKNOWN;
     }
+    nvk_graph_reap_user_object_leases(context->handle, completed);
     return completed >= serial ? CUDA_SUCCESS : CUDA_ERROR_NOT_READY;
 }
 
@@ -357,6 +359,7 @@ static CUresult wait_for_submission(CUcontext context, uint64_t serial)
                 error[0] ? error : "unknown Vulkan backend error");
         return CUDA_ERROR_UNKNOWN;
     }
+    nvk_graph_reap_user_object_leases(context->handle, serial);
     return CUDA_SUCCESS;
 }
 
@@ -372,6 +375,18 @@ static CUresult require_owner_thread(void)
         return CUDA_ERROR_NOT_INITIALIZED;
     return pthread_equal(g_owner_thread, pthread_self())
                ? CUDA_SUCCESS : CUDA_ERROR_NOT_SUPPORTED;
+}
+
+void nvk_graph_reap_completed_user_objects(CUcontext handle)
+{
+    if (require_owner_thread() != CUDA_SUCCESS)
+        return;
+    CUcontext context = find_context_by_handle(handle);
+    if (!context)
+        return;
+    uint64_t completed = 0;
+    if (cuda_vk_completed_serial(context->vk, &completed, NULL, 0) == 0)
+        nvk_graph_reap_user_object_leases(handle, completed);
 }
 
 struct ElfSectionView {
@@ -2401,6 +2416,26 @@ CUresult cuCtxGetCurrent(CUcontext *context)
     return CUDA_SUCCESS;
 }
 
+static CUresult validate_profiler_context(void)
+{
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    return current_context(NULL);
+}
+
+/* This backend has no attached profiling provider. With a valid context
+ * the profiler controls complete without collecting activity records. */
+CUresult cuProfilerStart(void)
+{
+    return validate_profiler_context();
+}
+
+CUresult cuProfilerStop(void)
+{
+    return validate_profiler_context();
+}
+
 CUresult cuCtxGetFlags(unsigned int *flags)
 {
     CUcontext context;
@@ -2620,6 +2655,7 @@ CUresult cuCtxSynchronize(void)
         return result;
     if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0)
         return CUDA_ERROR_UNKNOWN;
+    nvk_graph_reap_user_object_leases(context->handle, UINT64_MAX);
     return reap_memory_pools(NULL, 0, true, NULL);
 }
 
@@ -3111,6 +3147,18 @@ static CUresult stream_get_last_submission(CUstream stream,
         return CUDA_ERROR_INVALID_HANDLE;
     *serial = state->last_submission;
     return CUDA_SUCCESS;
+}
+
+CUresult nvk_graph_stream_last_submission(CUcontext handle, CUstream stream,
+                                          uint64_t *serial)
+{
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUcontext context = find_context_by_handle(handle);
+    if (!context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    return stream_get_last_submission(stream, context, serial);
 }
 
 /* Callers have already validated the handle on the context's owner thread.
@@ -5785,6 +5833,7 @@ static CUresult destroy_context_resources(CUcontext context,
                 error[0] ? error : "unknown Vulkan backend error");
         return CUDA_ERROR_UNKNOWN;
     }
+    nvk_graph_reap_user_object_leases(context->handle, UINT64_MAX);
 
     struct CudaHostAllocation **host_link = &g_host_allocations;
     while (*host_link) {
@@ -5806,6 +5855,8 @@ static CUresult destroy_context_resources(CUcontext context,
             cuda_vk_buffer_destroy(allocation->vk);
         free(allocation);
     }
+
+    nvkCudaContextLocalStorageDestroyContext(context->handle);
 
     nvk_graph_destroy_context(context->handle);
     nvk_driver_link_context_destroy(context->handle);

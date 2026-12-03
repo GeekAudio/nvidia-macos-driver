@@ -1,6 +1,8 @@
 #include "cuda_graph_internal.h"
+#include "cuda_user_object.h"
 
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,6 +74,8 @@ struct CUgraph_st {
     unsigned depth;
     const void *owner_key;
     CapturedEvent *events;
+    CudaGraphUserObjectRef *user_objects;
+    size_t user_object_count, user_object_capacity;
     CUgraph next;
 };
 
@@ -89,6 +93,8 @@ struct CUgraphExec_st {
     CUgraphExec *children; /* Recursive, immutable snapshots for child nodes. */
     CUgraphExec *retired_children; /* Keep prior snapshots alive for queued work. */
     size_t retired_child_count, retired_child_capacity;
+    CudaGraphUserObjectRef *user_objects;
+    size_t user_object_count, user_object_capacity;
     CUgraph source_graph;
     bool memory_nodes;
     bool auto_free;
@@ -96,11 +102,20 @@ struct CUgraphExec_st {
     CUgraphExec next;
 };
 
+typedef struct DeferredUserObjectLease {
+    CUcontext context;
+    uint64_t serial;
+    CudaGraphUserObjectRef *user_objects;
+    size_t user_object_count, user_object_capacity;
+    struct DeferredUserObjectLease *next;
+} DeferredUserObjectLease;
+
 static CUgraph graphs;
 static CUgraphExec executables;
 static size_t active_captures;
 static CUstreamCaptureMode thread_mode;
 static CudaGraphReplayPhase replay_phase;
+static DeferredUserObjectLease *deferred_user_object_leases;
 
 /* Nested graph traversal is recursive. Bound it before allocating or walking
  * untrusted graph trees so a malformed host-side graph cannot exhaust stack. */
@@ -117,6 +132,12 @@ static CUresult locate_graph_node(CUgraphNode handle, CUgraph *graph_out,
                                   size_t *index_out, GraphNode **node_out);
 static CUresult retain_cloned_node_owner(const GraphNode *source, GraphNode *clone);
 static GraphNode **find_node_slot(CUcontext context, CUgraphNode handle);
+static CUresult collect_exec_user_objects(CUgraphExec exec,
+                                          CudaGraphUserObjectRef **refs,
+                                          size_t *count, size_t *capacity,
+                                          unsigned depth);
+static void release_exec_user_objects(CUgraphExec exec, unsigned depth);
+static void append_user_object_lease(DeferredUserObjectLease *lease);
 
 static void *grow_array(void *current, size_t *capacity, size_t length, size_t width)
 {
@@ -246,6 +267,8 @@ static bool valid_edge_data(CUgraph graph, size_t from, size_t to,
 static CUresult graph_context(CUcontext *context)
 {
     CUresult result = cuCtxGetCurrent(context);
+    if (result == CUDA_SUCCESS && *context)
+        nvk_graph_reap_completed_user_objects(*context);
     if (result != CUDA_SUCCESS)
         return result;
     return *context ? CUDA_SUCCESS : CUDA_ERROR_INVALID_CONTEXT;
@@ -373,6 +396,27 @@ static void free_node(GraphNode *node)
     free(node);
 }
 
+static void release_graph_user_objects(CUgraph graph)
+{
+    nvk_user_object_set_destroy(graph->user_objects, graph->user_object_count);
+    graph->user_objects = NULL;
+    graph->user_object_count = 0;
+    graph->user_object_capacity = 0;
+    for (size_t i = 0; i < graph->count; ++i)
+        if (graph->nodes[i]->child_graph)
+            release_graph_user_objects(graph->nodes[i]->child_graph);
+}
+
+static void release_source_node(GraphNode *node)
+{
+    /* A retained node keeps its borrowed graph handle live for inspection.
+     * Only executable snapshots and active launches keep its object ownership
+     * after the node is detached from its source graph. */
+    if (node->references > 1 && node->child_graph)
+        release_graph_user_objects(node->child_graph);
+    free_node(node);
+}
+
 static void end_capture(CUgraph graph)
 {
     if (!graph->streams)
@@ -408,7 +452,8 @@ static void delete_graph(CUgraph graph)
     *link = graph->next;
     end_capture(graph);
     for (size_t i = 0; i < graph->count; ++i)
-        free_node(graph->nodes[i]);
+        release_source_node(graph->nodes[i]);
+    nvk_user_object_set_destroy(graph->user_objects, graph->user_object_count);
     free(graph->nodes);
     free(graph->edges);
     free(graph);
@@ -425,6 +470,7 @@ static void delete_exec_object(CUgraphExec exec)
         delete_exec_object(exec->retired_children[i]);
     for (size_t i = 0; i < exec->count; ++i)
         free_node(exec->nodes[i]);
+    nvk_user_object_set_destroy(exec->user_objects, exec->user_object_count);
     free(exec->children);
     free(exec->retired_children);
     free(exec->nodes);
@@ -1126,6 +1172,58 @@ CUresult cuGraphCreate(CUgraph *out, unsigned int flags)
     return CUDA_SUCCESS;
 }
 
+CUresult cuGraphRetainUserObject(CUgraph graph_handle, CUuserObject object,
+                                 unsigned int count, unsigned int flags)
+{
+    if (!object || !count || count > INT_MAX ||
+        (flags & ~CU_GRAPH_USER_OBJECT_MOVE))
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph graph = find_graph(context, graph_handle);
+    if (!graph)
+        return CUDA_ERROR_INVALID_VALUE;
+    return nvk_user_object_set_add(&graph->user_objects,
+                                   &graph->user_object_count,
+                                   &graph->user_object_capacity,
+                                   object, count,
+                                   (flags & CU_GRAPH_USER_OBJECT_MOVE) != 0);
+}
+
+CUresult cuGraphReleaseUserObject(CUgraph graph_handle, CUuserObject object,
+                                  unsigned int count)
+{
+    if (!object || !count || count > INT_MAX)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph graph = find_graph(context, graph_handle);
+    if (!graph)
+        return CUDA_ERROR_INVALID_VALUE;
+    size_t index = 0;
+    for (; index < graph->user_object_count; ++index)
+        if (graph->user_objects[index].object == object)
+            break;
+    if (index == graph->user_object_count ||
+        graph->user_objects[index].count < count)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = nvk_user_object_graph_release(object, count);
+    if (result != CUDA_SUCCESS)
+        return result;
+    graph->user_objects[index].count -= count;
+    if (!graph->user_objects[index].count) {
+        memmove(&graph->user_objects[index], &graph->user_objects[index + 1],
+                (graph->user_object_count - index - 1) *
+                    sizeof(*graph->user_objects));
+        --graph->user_object_count;
+    }
+    return CUDA_SUCCESS;
+}
+
 CUresult cuGraphDestroy(CUgraph handle)
 {
     CUcontext context;
@@ -1190,7 +1288,7 @@ CUresult cuGraphDestroyNode(CUgraphNode handle)
 
     /* Executable graphs own independent edge arrays and retain their node
      * objects. Releasing this graph's reference preserves those snapshots. */
-    free_node(removed);
+    release_source_node(removed);
     return CUDA_SUCCESS;
 }
 
@@ -1296,7 +1394,7 @@ static CUresult replace_node_child_graph(GraphNode **slot, CUgraph candidate,
         return result;
     }
     *slot = copy;
-    free_node(original);
+    release_source_node(original);
     return CUDA_SUCCESS;
 }
 
@@ -1557,6 +1655,14 @@ static CUresult clone_graph_object(CUgraph original, bool embedded,
     clone->embedded = embedded;
     clone->depth = depth;
     clone->owner_key = original->owner_key;
+    CUresult result = nvk_user_object_set_clone(
+        &clone->user_objects, &clone->user_object_count,
+        &clone->user_object_capacity, original->user_objects,
+        original->user_object_count);
+    if (result != CUDA_SUCCESS) {
+        delete_graph(clone);
+        return result;
+    }
     if (original->count) {
         clone->nodes = calloc(original->count, sizeof(*clone->nodes));
         if (!clone->nodes) {
@@ -1578,7 +1684,7 @@ static CUresult clone_graph_object(CUgraph original, bool embedded,
 
     for (size_t i = 0; i < original->count; ++i) {
         GraphNode *node = NULL;
-        CUresult result = clone_graph_node(original->nodes[i], depth, &node);
+        result = clone_graph_node(original->nodes[i], depth, &node);
         if (result != CUDA_SUCCESS) {
             delete_graph(clone);
             return result;
@@ -2476,14 +2582,22 @@ static CUresult build_exec_snapshot(CUgraph graph, unsigned long long flags,
     }
     if (graph->edge_count)
         memcpy(exec->edges, graph->edges, graph->edge_count * sizeof(*exec->edges));
+    exec->order = order;
+    result = nvk_user_object_set_clone(
+        &exec->user_objects, &exec->user_object_count,
+        &exec->user_object_capacity, graph->user_objects,
+        graph->user_object_count);
+    if (result != CUDA_SUCCESS) {
+        delete_exec_object(exec);
+        return result;
+    }
     for (size_t i = 0; i < graph->count; ++i) {
         exec->nodes[i] = graph->nodes[i];
         exec->nodes[i]->references++;
-        exec->source_nodes[i] = graph->nodes[i]->handle;
+        exec->source_nodes[i] = exec->nodes[i]->handle;
         exec->source_node_present[i] = true;
         exec->node_enabled[i] = true;
     }
-    exec->order = order;
     exec->count = graph->count;
     exec->edge_count = graph->edge_count;
     exec->context = graph->context;
@@ -2654,6 +2768,100 @@ static CUresult replay_exec_snapshot(CUgraphExec exec, CUstream stream)
     return CUDA_SUCCESS;
 }
 
+static CUresult collect_exec_user_objects(CUgraphExec exec,
+                                          CudaGraphUserObjectRef **refs,
+                                          size_t *count, size_t *capacity,
+                                          unsigned depth)
+{
+    if (!exec || depth > CUDA_GRAPH_MAX_NESTING)
+        return CUDA_ERROR_INVALID_VALUE;
+    for (size_t i = 0; i < exec->user_object_count; ++i) {
+        CUresult result = nvk_user_object_set_add(
+            refs, count, capacity, exec->user_objects[i].object,
+            exec->user_objects[i].count, false);
+        if (result != CUDA_SUCCESS)
+            return result;
+    }
+    if (exec->children)
+        for (size_t i = 0; i < exec->count; ++i)
+            if (exec->children[i]) {
+                CUresult result = collect_exec_user_objects(
+                    exec->children[i], refs, count, capacity, depth + 1);
+                if (result != CUDA_SUCCESS)
+                    return result;
+            }
+    return CUDA_SUCCESS;
+}
+
+static void release_exec_user_objects(CUgraphExec exec, unsigned depth)
+{
+    if (!exec || depth > CUDA_GRAPH_MAX_NESTING)
+        return;
+    if (exec->children)
+        for (size_t i = 0; i < exec->count; ++i)
+            if (exec->children[i])
+                release_exec_user_objects(exec->children[i], depth + 1);
+    for (size_t i = 0; i < exec->retired_child_count; ++i)
+        release_exec_user_objects(exec->retired_children[i], depth + 1);
+    nvk_user_object_set_destroy(exec->user_objects, exec->user_object_count);
+    exec->user_objects = NULL;
+    exec->user_object_count = 0;
+    exec->user_object_capacity = 0;
+}
+
+static CUresult create_user_object_launch_lease(CUgraphExec exec,
+                                                CUcontext context,
+                                                DeferredUserObjectLease **out)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    *out = NULL;
+    DeferredUserObjectLease *lease = calloc(1, sizeof(*lease));
+    if (!lease)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    CUresult result = collect_exec_user_objects(
+        exec, &lease->user_objects, &lease->user_object_count,
+        &lease->user_object_capacity, 0);
+    if (result != CUDA_SUCCESS) {
+        nvk_user_object_set_destroy(lease->user_objects,
+                                    lease->user_object_count);
+        free(lease);
+        return result;
+    }
+    if (!lease->user_object_count) {
+        free(lease);
+        return CUDA_SUCCESS;
+    }
+    lease->context = context;
+    *out = lease;
+    return CUDA_SUCCESS;
+}
+
+static void append_user_object_lease(DeferredUserObjectLease *lease)
+{
+    if (!lease)
+        return;
+    lease->next = deferred_user_object_leases;
+    deferred_user_object_leases = lease;
+}
+
+void nvk_graph_reap_user_object_leases(CUcontext context,
+                                      uint64_t completed_serial)
+{
+    DeferredUserObjectLease **link = &deferred_user_object_leases;
+    while (*link) {
+        DeferredUserObjectLease *lease = *link;
+        if (lease->context != context || lease->serial > completed_serial) {
+            link = &lease->next;
+            continue;
+        }
+        *link = lease->next;
+        nvk_user_object_set_destroy(lease->user_objects,
+                                    lease->user_object_count);
+        free(lease);
+    }
+}
+
 CUresult cuGraphLaunch(CUgraphExec handle, CUstream stream)
 {
     CUcontext context;
@@ -2677,11 +2885,32 @@ CUresult cuGraphLaunch(CUgraphExec handle, CUstream stream)
         for (size_t i = 0; i < exec->count; ++i)
             if (exec->nodes[i]->allocation)
                 nvk_graph_clear_allocation_validation(exec->nodes[i]->allocation);
+    DeferredUserObjectLease *lease = NULL;
+    if (result == CUDA_SUCCESS)
+        result = create_user_object_launch_lease(exec, context, &lease);
     if (result == CUDA_SUCCESS) {
         replay_phase = GRAPH_REPLAY_ENQUEUE;
         result = replay_exec_snapshot(exec, stream);
     }
     replay_phase = GRAPH_REPLAY_NONE;
+    if (lease) {
+        uint64_t serial = 0;
+        CUresult serial_result = nvk_graph_stream_last_submission(
+            context, stream, &serial);
+        if (serial_result != CUDA_SUCCESS) {
+            lease->serial = UINT64_MAX;
+            append_user_object_lease(lease);
+            if (result == CUDA_SUCCESS)
+                result = serial_result;
+        } else if (!serial) {
+            nvk_user_object_set_destroy(lease->user_objects,
+                                        lease->user_object_count);
+            free(lease);
+        } else {
+            lease->serial = serial;
+            append_user_object_lease(lease);
+        }
+    }
     return result;
 }
 
@@ -3014,8 +3243,13 @@ CUresult cuGraphExecChildGraphNodeSetParams(CUgraphExec exec_handle,
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     exec->retired_children = retired;
-    exec->retired_children[exec->retired_child_count++] = exec->children[exec_index];
+    CUgraphExec previous = exec->children[exec_index];
+    exec->retired_children[exec->retired_child_count++] = previous;
     exec->children[exec_index] = replacement;
+    /* Graph launches hold their own references through the completion serial.
+     * Drop the old snapshot's references now, while keeping its node snapshot
+     * alive for any earlier queued launch. */
+    release_exec_user_objects(previous, 0);
     return CUDA_SUCCESS;
 }
 
@@ -3102,6 +3336,17 @@ CUresult cuGraphExecUpdate_v2(CUgraphExec exec_handle, CUgraph graph_handle,
     }
     if (graph->edge_count)
         memcpy(new_edges, graph->edges, graph->edge_count * sizeof(*new_edges));
+    CudaGraphUserObjectRef *new_user_objects = NULL;
+    size_t new_user_object_count = 0, new_user_object_capacity = 0;
+    result = nvk_user_object_set_clone(
+        &new_user_objects, &new_user_object_count, &new_user_object_capacity,
+        graph->user_objects, graph->user_object_count);
+    if (result != CUDA_SUCCESS) {
+        nvk_user_object_set_destroy(new_user_objects, new_user_object_count);
+        free(new_edges);
+        free(new_order);
+        return result;
+    }
     for (size_t i = 0; i < graph->count; ++i) {
         free_node(exec->nodes[i]);
         exec->nodes[i] = graph->nodes[i];
@@ -3112,6 +3357,12 @@ CUresult cuGraphExecUpdate_v2(CUgraphExec exec_handle, CUgraph graph_handle,
     exec->edges = new_edges;
     exec->edge_count = graph->edge_count;
     exec->order = new_order;
+    CudaGraphUserObjectRef *old_user_objects = exec->user_objects;
+    size_t old_user_object_count = exec->user_object_count;
+    exec->user_objects = new_user_objects;
+    exec->user_object_count = new_user_object_count;
+    exec->user_object_capacity = new_user_object_capacity;
+    nvk_user_object_set_destroy(old_user_objects, old_user_object_count);
     info->result = CU_GRAPH_EXEC_UPDATE_SUCCESS;
     return CUDA_SUCCESS;
 }

@@ -76,8 +76,8 @@ The isolated NVIDIA NVRTC, nvJitLink and libNVVM workers passed compile,
 link and GPU execution checks on RTX 3080. Unmodified Numba 0.59.1 also
 passed CUDA C++ compilation through NVRTC and mixed-type and libdevice
 kernels through NVIDIA libNVVM. The original cuDNN 9.28.1 ELF passed its
-LRN descriptor lifecycle on the CPU. Original CUDA Runtime device
-enumeration and original cuDNN execution remain pending.
+LRN descriptor lifecycle on the CPU. Original CUDA Runtime device enumeration
+and original cuDNN GPU execution have no passing result.
 
 ### Device reset and context lifetimes
 
@@ -105,6 +105,21 @@ and checked 259 GPU results and output guards. The original NVIDIA typed and
 X LU samples completed their Runtime reset calls.
 
 [Reset test](tests/device_reset.c) · [NVIDIA Runtime reset](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-runtime-api/group__CUDART__DEVICE.html#cudaDeviceReset) · [NVIDIA primary context reset](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-driver-api/group__CUDA__PRIMARY__CTX.html#cuDevicePrimaryCtxReset)
+
+### Context Local Storage and profiler control
+
+The Driver exposes the CUDART Context Local Storage v0301 table through
+`cuGetExportTable`. Storage is scoped to a context. The RTX 3080 test
+verified lookup during callback reentry and destruction during primary
+context reset. Other private export tables require individual support.
+[Host test](tests/context_local_storage_cpu.c)
+
+`cuProfilerStart`, `cuProfilerStop`, `cudaProfilerStart` and
+`cudaProfilerStop` expose the profiler control ABI. On RTX 3080 the test
+verified Driver context validation, versioned lookup and repeated calls
+through both interfaces with no attached profiler. CUPTI and profiling
+data collection are outside this scope.
+[Profiler test](tests/cuda_profiler_control.c)
 
 ### CUDA Graph capture and replay
 
@@ -178,6 +193,15 @@ Runtime declarations match their public ABI.
 [Executable node enable regression](tests/cuda_graph_node_enabled.c) ·
 [CUDA 12.9 Runtime Graph APIs](https://docs.nvidia.com/cuda/archive/12.9.2/cuda-runtime-api/group__CUDART__GRAPH.html)
 The focused fixture passed on RTX 3080.
+
+The CUDA 11.3 Driver and Runtime user-object APIs support shared references,
+ownership transfer to graphs and asynchronous destruction. Graph clones,
+executable snapshots and queued launches retain the references they use.
+The RTX 3080 test replayed a captured fill after destroying its source and
+clone, verified the output and observed exactly one destructor call after
+destroying the executable.
+[Graph user-object host test](tests/cuda_graph_user_object_host.c) ·
+[CUDA 11.3 ABI test](tests/cuda_user_object_abi.c)
 
 Instantiation with flags zero
 retains captured kernel arguments independently of the graph handle. Replay

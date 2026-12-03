@@ -1,0 +1,575 @@
+#include "../cuda_graph_internal.h"
+#include "../cuda_user_object.h"
+#include "../runtime_internal.h"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <time.h>
+
+static CUcontext fixture_context = (CUcontext)(uintptr_t)0x5a;
+static uintptr_t next_handle = 0x100;
+static uint64_t fixture_submission;
+static cudaError_t fixture_runtime_last_error;
+
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    bool called;
+    int payload;
+} CallbackProbe;
+
+static int check(bool condition, const char *label)
+{
+    if (condition)
+        return 1;
+    fprintf(stderr, "FAIL: %s\n", label);
+    return 0;
+}
+
+static void init_probe(CallbackProbe *probe)
+{
+    *probe = (CallbackProbe){.payload = 73};
+    pthread_mutex_init(&probe->lock, NULL);
+    pthread_cond_init(&probe->ready, NULL);
+}
+
+static void destroy_probe(void *data)
+{
+    CallbackProbe *probe = data;
+    pthread_mutex_lock(&probe->lock);
+    probe->called = true;
+    pthread_cond_signal(&probe->ready);
+    pthread_mutex_unlock(&probe->lock);
+}
+
+static bool wait_for_probe(CallbackProbe *probe)
+{
+    struct timespec deadline;
+    if (clock_gettime(CLOCK_REALTIME, &deadline) != 0)
+        return false;
+    deadline.tv_sec += 5;
+    pthread_mutex_lock(&probe->lock);
+    while (!probe->called) {
+        if (pthread_cond_timedwait(&probe->ready, &probe->lock, &deadline) != 0) {
+            pthread_mutex_unlock(&probe->lock);
+            return false;
+        }
+    }
+    bool valid = probe->payload == 73;
+    pthread_mutex_unlock(&probe->lock);
+    return valid;
+}
+
+static bool probe_called(CallbackProbe *probe)
+{
+    pthread_mutex_lock(&probe->lock);
+    bool called = probe->called;
+    pthread_mutex_unlock(&probe->lock);
+    return called;
+}
+
+static void destroy_probe_sync(CallbackProbe *probe)
+{
+    pthread_cond_destroy(&probe->ready);
+    pthread_mutex_destroy(&probe->lock);
+}
+
+static CUuserObject create_object(CallbackProbe *probe)
+{
+    CUuserObject object = NULL;
+    if (cuUserObjectCreate(&object, probe, destroy_probe, 1,
+                           CU_USER_OBJECT_NO_DESTRUCTOR_SYNC) != CUDA_SUCCESS)
+        return NULL;
+    return object;
+}
+
+static int test_graph_retain_release(void)
+{
+    int passed = 1;
+    CallbackProbe probe;
+    init_probe(&probe);
+    CUuserObject object = create_object(&probe);
+    CUgraph graph = NULL;
+    passed &= check(object != NULL, "create object for graph retain/release");
+    passed &= check(cuGraphCreate(&graph, 0) == CUDA_SUCCESS,
+                    "create graph without a GPU context");
+    passed &= check(cuGraphRetainUserObject(graph, object, 2, 0) == CUDA_SUCCESS,
+                    "graph retains a multiplicity of two");
+    passed &= check(cuGraphReleaseUserObject(graph, object, 3) ==
+                        CUDA_ERROR_INVALID_VALUE,
+                    "graph release rejects association underflow");
+    passed &= check(cuGraphRetainUserObject(graph, object, 1, 2) ==
+                        CUDA_ERROR_INVALID_VALUE,
+                    "graph retain rejects unknown flag bits");
+    passed &= check(cuGraphReleaseUserObject(graph, object, 2) == CUDA_SUCCESS,
+                    "graph releases exact association multiplicity");
+    passed &= check(cuUserObjectRelease(object, 1) == CUDA_SUCCESS,
+                    "caller releases independent reference");
+    passed &= check(cuGraphDestroy(graph) == CUDA_SUCCESS,
+                    "destroy graph after explicit reference release");
+    passed &= check(wait_for_probe(&probe), "graph release dispatches destructor");
+    destroy_probe_sync(&probe);
+    return passed;
+}
+
+static int test_clone_exec_child_update(void)
+{
+    int passed = 1;
+    CallbackProbe old_probe, new_probe;
+    init_probe(&old_probe);
+    init_probe(&new_probe);
+    CUuserObject old_object = create_object(&old_probe);
+    CUuserObject new_object = create_object(&new_probe);
+    CUgraph old_child = NULL, parent = NULL, parent_clone = NULL, candidate = NULL;
+    CUgraphExec exec = NULL;
+    CUgraphNode child_node = NULL;
+
+    passed &= check(old_object && new_object, "create child snapshot objects");
+    passed &= check(cuGraphCreate(&old_child, 0) == CUDA_SUCCESS &&
+                    cuGraphRetainUserObject(old_child, old_object, 1,
+                                            CU_GRAPH_USER_OBJECT_MOVE) == CUDA_SUCCESS,
+                    "move old object reference into source child graph");
+    passed &= check(cuGraphCreate(&parent, 0) == CUDA_SUCCESS &&
+                    cuGraphAddChildGraphNode(&child_node, parent, NULL, 0,
+                                             old_child) == CUDA_SUCCESS,
+                    "parent graph snapshots child and its references");
+    passed &= check(cuGraphClone(&parent_clone, parent) == CUDA_SUCCESS,
+                    "graph clone copies nested user-object references");
+    passed &= check(cuGraphDestroy(old_child) == CUDA_SUCCESS,
+                    "source child can be destroyed after child-node snapshot");
+    passed &= check(cuGraphInstantiateWithFlags(&exec, parent, 0) == CUDA_SUCCESS,
+                    "instantiate recursively snapshots child references");
+
+    fixture_submission = 100;
+    passed &= check(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS,
+                    "launch snapshot records deferred object lease");
+
+    passed &= check(cuGraphCreate(&candidate, 0) == CUDA_SUCCESS &&
+                    cuGraphRetainUserObject(candidate, new_object, 1,
+                                            CU_GRAPH_USER_OBJECT_MOVE) == CUDA_SUCCESS,
+                    "move replacement object into candidate child graph");
+    passed &= check(cuGraphExecChildGraphNodeSetParams(exec, child_node,
+                                                       candidate) == CUDA_SUCCESS,
+                    "replace child graph snapshot");
+    passed &= check(cuGraphDestroy(candidate) == CUDA_SUCCESS,
+                    "destroy replacement source graph after snapshot");
+    candidate = NULL;
+    passed &= check(cuGraphDestroy(parent) == CUDA_SUCCESS,
+                    "destroy source parent graph after instantiation");
+    parent = NULL;
+    passed &= check(cuGraphDestroy(parent_clone) == CUDA_SUCCESS,
+                    "destroy cloned parent graph");
+    parent_clone = NULL;
+    passed &= check(!probe_called(&old_probe),
+                    "queued launch lease keeps replaced object alive");
+    passed &= check(!probe_called(&new_probe),
+                    "replacement exec snapshot keeps new object alive");
+
+    nvk_graph_reap_user_object_leases(fixture_context, 99);
+    passed &= check(!probe_called(&old_probe),
+                    "old object survives before launch serial completes");
+    nvk_graph_reap_user_object_leases(fixture_context, 100);
+    passed &= check(wait_for_probe(&old_probe),
+                    "old object is released at launch completion serial");
+
+    passed &= check(cuGraphExecDestroy(exec) == CUDA_SUCCESS,
+                    "destroy exec and release replacement snapshot");
+    exec = NULL;
+    passed &= check(wait_for_probe(&new_probe),
+                    "replacement object is released with exec snapshot");
+    destroy_probe_sync(&old_probe);
+    destroy_probe_sync(&new_probe);
+    return passed;
+}
+
+static int test_exec_update_and_failed_update(void)
+{
+    int passed = 1;
+    CallbackProbe old_probe, new_probe, failed_probe;
+    init_probe(&old_probe);
+    init_probe(&new_probe);
+    init_probe(&failed_probe);
+    CUuserObject old_object = create_object(&old_probe);
+    CUuserObject new_object = create_object(&new_probe);
+    CUuserObject failed_object = create_object(&failed_probe);
+    CUgraph original = NULL, replacement = NULL, incompatible = NULL;
+    CUgraphExec exec = NULL;
+    CUgraphExecUpdateResultInfo info;
+
+    passed &= check(cuGraphCreate(&original, 0) == CUDA_SUCCESS &&
+                    cuGraphRetainUserObject(original, old_object, 1,
+                                            CU_GRAPH_USER_OBJECT_MOVE) == CUDA_SUCCESS,
+                    "original graph owns old exec reference");
+    passed &= check(cuGraphInstantiateWithFlags(&exec, original, 0) == CUDA_SUCCESS,
+                    "instantiate original user-object graph");
+    passed &= check(cuGraphCreate(&replacement, 0) == CUDA_SUCCESS &&
+                    cuGraphRetainUserObject(replacement, new_object, 1,
+                                            CU_GRAPH_USER_OBJECT_MOVE) == CUDA_SUCCESS,
+                    "replacement graph owns new reference");
+    passed &= check(cuGraphExecUpdate_v2(exec, replacement, &info) == CUDA_SUCCESS &&
+                    info.result == CU_GRAPH_EXEC_UPDATE_SUCCESS,
+                    "successful exec update replaces object references");
+
+    passed &= check(cuGraphCreate(&incompatible, 0) == CUDA_SUCCESS &&
+                    cuGraphRetainUserObject(incompatible, failed_object, 1,
+                                            CU_GRAPH_USER_OBJECT_MOVE) == CUDA_SUCCESS,
+                    "incompatible graph owns failure-case reference");
+    CUgraphNode empty_node = NULL;
+    passed &= check(cuGraphAddEmptyNode(&empty_node, incompatible, NULL, 0) ==
+                        CUDA_SUCCESS,
+                    "make candidate topology incompatible");
+    passed &= check(cuGraphExecUpdate_v2(exec, incompatible, &info) != CUDA_SUCCESS &&
+                    info.result == CU_GRAPH_EXEC_UPDATE_ERROR_TOPOLOGY_CHANGED,
+                    "failed exec update reports topology change");
+
+    passed &= check(cuGraphDestroy(original) == CUDA_SUCCESS,
+                    "destroy original source after update");
+    original = NULL;
+    passed &= check(wait_for_probe(&old_probe),
+                    "successful update releases old exec reference");
+    passed &= check(cuGraphDestroy(incompatible) == CUDA_SUCCESS,
+                    "destroy failed candidate source graph");
+    incompatible = NULL;
+    passed &= check(wait_for_probe(&failed_probe),
+                    "failed update did not retain candidate object");
+    passed &= check(!probe_called(&new_probe),
+                    "failed update left successful replacement installed");
+    passed &= check(cuGraphDestroy(replacement) == CUDA_SUCCESS,
+                    "destroy successful replacement source graph");
+    replacement = NULL;
+    passed &= check(cuGraphExecDestroy(exec) == CUDA_SUCCESS,
+                    "destroy updated exec");
+    exec = NULL;
+    passed &= check(wait_for_probe(&new_probe),
+                    "updated exec releases replacement object");
+    destroy_probe_sync(&old_probe);
+    destroy_probe_sync(&new_probe);
+    destroy_probe_sync(&failed_probe);
+    return passed;
+}
+
+static int test_runtime_user_object_wrappers(void)
+{
+    int passed = 1;
+    CallbackProbe moved_probe, caller_probe;
+    init_probe(&moved_probe);
+    init_probe(&caller_probe);
+
+    cudaUserObject_t moved_object = NULL;
+    cudaGraph_t graph = NULL;
+    passed &= check(cudaUserObjectCreate(&moved_object, &moved_probe,
+                                        destroy_probe, 1,
+                                        cudaUserObjectNoDestructorSync) ==
+                        cudaSuccess,
+                    "Runtime creates user object");
+    passed &= check(cuGraphCreate((CUgraph *)&graph, 0) == CUDA_SUCCESS,
+                    "create graph for Runtime wrapper host fixture");
+    passed &= check(cudaGraphRetainUserObject(graph, moved_object, 1,
+                                              cudaGraphUserObjectMove) ==
+                        cudaSuccess,
+                    "Runtime graph moves caller-owned reference");
+    passed &= check(cudaUserObjectRelease(moved_object, 1) ==
+                        cudaErrorInvalidValue &&
+                    fixture_runtime_last_error == cudaErrorInvalidValue,
+                    "Runtime maps rejected moved-reference release");
+    passed &= check(!probe_called(&moved_probe),
+                    "Runtime graph keeps moved object alive");
+    passed &= check(cudaGraphReleaseUserObject(graph, moved_object, 1) ==
+                        cudaSuccess,
+                    "Runtime releases graph-owned reference");
+    passed &= check(wait_for_probe(&moved_probe),
+                    "Runtime graph release asynchronously destroys moved object");
+    passed &= check(cudaGraphReleaseUserObject(graph, moved_object, 1) ==
+                        cudaErrorInvalidValue &&
+                    fixture_runtime_last_error == cudaErrorInvalidValue,
+                    "Runtime maps missing graph reference to invalid value");
+    passed &= check(cuGraphDestroy((CUgraph)graph) == CUDA_SUCCESS,
+                    "destroy Runtime wrapper graph in host fixture");
+
+    cudaUserObject_t caller_object = NULL;
+    passed &= check(cudaUserObjectCreate(&caller_object, &caller_probe,
+                                         destroy_probe, 1,
+                                         cudaUserObjectNoDestructorSync) ==
+                        cudaSuccess,
+                    "Runtime creates caller-owned reference");
+    passed &= check(cudaUserObjectRetain(caller_object, 2) == cudaSuccess,
+                    "Runtime retain adds caller references");
+    passed &= check(cudaUserObjectRelease(caller_object, 2) == cudaSuccess &&
+                    !probe_called(&caller_probe),
+                    "Runtime release removes only requested caller references");
+    passed &= check(cudaUserObjectRelease(caller_object, 1) == cudaSuccess,
+                    "Runtime releases final caller reference");
+    passed &= check(wait_for_probe(&caller_probe),
+                    "Runtime caller release asynchronously destroys object");
+
+    destroy_probe_sync(&moved_probe);
+    destroy_probe_sync(&caller_probe);
+    return passed;
+}
+
+/* The fixture links the real graph/user-object implementations against these
+ * host-only context and stream stubs. They never initialize a Vulkan device. */
+CUresult cuCtxGetCurrent(CUcontext *context)
+{
+    if (!context)
+        return CUDA_ERROR_INVALID_VALUE;
+    *context = fixture_context;
+    return CUDA_SUCCESS;
+}
+
+cudaError_t cuda_runtime_ensure_context(void)
+{
+    return cudaSuccess;
+}
+
+cudaError_t nvkCudaRuntimeFromDriver(CUresult result)
+{
+    switch (result) {
+    case CUDA_SUCCESS:
+        return cudaSuccess;
+    case CUDA_ERROR_INVALID_VALUE:
+        return cudaErrorInvalidValue;
+    case CUDA_ERROR_OUT_OF_MEMORY:
+        return cudaErrorMemoryAllocation;
+    default:
+        return cudaErrorUnknown;
+    }
+}
+
+cudaError_t nvkCudaRuntimeSetLastError(cudaError_t error)
+{
+    if (error != cudaSuccess)
+        fixture_runtime_last_error = error;
+    return error;
+}
+
+CUresult cuStreamGetFlags(CUstream stream, unsigned int *flags)
+{
+    (void)stream;
+    if (!flags)
+        return CUDA_ERROR_INVALID_VALUE;
+    *flags = 0;
+    return CUDA_SUCCESS;
+}
+
+void *nvk_cuda_handle_token(void)
+{
+    return (void *)next_handle++;
+}
+
+CUresult nvk_graph_stream_last_submission(CUcontext context, CUstream stream,
+                                          uint64_t *serial)
+{
+    (void)stream;
+    if (context != fixture_context || !serial)
+        return CUDA_ERROR_INVALID_VALUE;
+    *serial = fixture_submission;
+    return CUDA_SUCCESS;
+}
+
+void nvk_graph_reap_completed_user_objects(CUcontext context)
+{
+    (void)context;
+}
+
+CUresult nvk_graph_check_stream(CUcontext context, CUstream stream)
+{
+    (void)stream;
+    return context == fixture_context ? CUDA_SUCCESS : CUDA_ERROR_INVALID_CONTEXT;
+}
+
+CUresult nvk_graph_validate_event(CUevent event, bool wait)
+{
+    (void)event;
+    (void)wait;
+    return CUDA_SUCCESS;
+}
+
+bool nvk_graph_kernel_live(CUfunction function, const void *identity)
+{
+    (void)function;
+    (void)identity;
+    return false;
+}
+
+const char *nvk_graph_kernel_name(CUfunction function, const void *identity)
+{
+    (void)function;
+    (void)identity;
+    return "fixture";
+}
+
+CUresult nvk_graph_kernel_get_identity(CUcontext context, CUfunction function,
+                                       const void **identity)
+{
+    (void)context;
+    (void)function;
+    if (!identity)
+        return CUDA_ERROR_INVALID_VALUE;
+    *identity = NULL;
+    return CUDA_ERROR_INVALID_HANDLE;
+}
+
+CUresult nvkCuFunctionGetParameterCount(CUfunction function, uint32_t *count)
+{
+    (void)function;
+    if (!count)
+        return CUDA_ERROR_INVALID_VALUE;
+    *count = 0;
+    return CUDA_SUCCESS;
+}
+
+CUresult nvkCuFunctionGetParameterInfo(CUfunction function, uint32_t ordinal,
+                                       uint32_t *offset, uint32_t *size)
+{
+    (void)function;
+    (void)ordinal;
+    if (!offset || !size)
+        return CUDA_ERROR_INVALID_VALUE;
+    *offset = *size = 0;
+    return CUDA_SUCCESS;
+}
+
+CudaGraphAllocation *nvk_graph_find_allocation(CUcontext context,
+                                                CUdeviceptr address)
+{
+    (void)context;
+    (void)address;
+    return NULL;
+}
+
+CUresult nvk_graph_reserve_allocation(CUcontext context, CUgraph owner,
+                                      bool capturing, size_t bytes,
+                                      CudaGraphAllocation **out,
+                                      CUdeviceptr *address)
+{
+    (void)context;
+    (void)owner;
+    (void)capturing;
+    (void)bytes;
+    if (out)
+        *out = NULL;
+    if (address)
+        *address = 0;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+bool nvk_graph_hold_free(CudaGraphAllocation *block, CUgraph graph, bool capturing)
+{
+    (void)block;
+    (void)graph;
+    (void)capturing;
+    return false;
+}
+
+void nvk_graph_release_allocation(CudaGraphAllocation *block, bool free_node)
+{
+    (void)block;
+    (void)free_node;
+}
+
+void nvk_graph_end_allocation_capture(CudaGraphAllocation *block)
+{
+    (void)block;
+}
+
+void nvk_graph_clear_allocation_validation(CudaGraphAllocation *block)
+{
+    (void)block;
+}
+
+CUresult nvk_graph_allocate_on_launch(CudaGraphAllocation *block,
+                                      CUstream stream, bool auto_free)
+{
+    (void)block;
+    (void)stream;
+    (void)auto_free;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult nvk_graph_free_on_launch(CudaGraphAllocation *block, CUstream stream)
+{
+    (void)block;
+    (void)stream;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult cuEventRecord(CUevent event, CUstream stream)
+{
+    (void)event;
+    (void)stream;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamWaitEvent(CUstream stream, CUevent event, unsigned int flags)
+{
+    (void)stream;
+    (void)event;
+    (void)flags;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuFuncGetAttribute(int *value, CUfunction_attribute attribute,
+                            CUfunction function)
+{
+    (void)value;
+    (void)attribute;
+    (void)function;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult cuLaunchKernel(CUfunction function, unsigned int gx, unsigned int gy,
+                        unsigned int gz, unsigned int bx, unsigned int by,
+                        unsigned int bz, unsigned int shared, CUstream stream,
+                        void **parameters, void **extra)
+{
+    (void)function;
+    (void)gx; (void)gy; (void)gz;
+    (void)bx; (void)by; (void)bz;
+    (void)shared;
+    (void)stream;
+    (void)parameters;
+    (void)extra;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination, const void *source,
+                              size_t bytes, CUstream stream)
+{
+    (void)destination; (void)source; (void)bytes; (void)stream;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult cuMemcpyDtoHAsync_v2(void *destination, CUdeviceptr source,
+                              size_t bytes, CUstream stream)
+{
+    (void)destination; (void)source; (void)bytes; (void)stream;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr destination, CUdeviceptr source,
+                              size_t bytes, CUstream stream)
+{
+    (void)destination; (void)source; (void)bytes; (void)stream;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult cuMemsetD8Async(CUdeviceptr destination, unsigned char value,
+                         size_t bytes, CUstream stream)
+{
+    (void)destination; (void)value; (void)bytes; (void)stream;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+int main(void)
+{
+    int passed = 1;
+    passed &= test_graph_retain_release();
+    passed &= test_clone_exec_child_update();
+    passed &= test_exec_update_and_failed_update();
+    passed &= test_runtime_user_object_wrappers();
+    if (!passed)
+        return 1;
+    puts("PASS CUDA Driver/Runtime user-object APIs, graph lifecycle and completion leases (host-only)");
+    return 0;
+}

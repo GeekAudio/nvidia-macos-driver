@@ -474,6 +474,7 @@ required_build_files=(
     cuda_graph_exec_kernel_params
     cuda_graph_exec_event_setters
     cuda_graph_node_enabled
+    cuda_profiler_control
     graph_dot
     library_streams
     async_memory
@@ -588,6 +589,7 @@ copy_source cuda/cuda_subset.h include/cuda_subset.h
 copy_source cuda/cuda_subset.h include/cuda.h
 copy_source cuda/include/cuda_runtime.h include/cuda_runtime.h
 copy_source cuda/include/cuda_runtime_api.h include/cuda_runtime_api.h
+copy_source cuda/include/cuda_profiler_api.h include/cuda_profiler_api.h
 copy_source cuda/include/cublas_v2.h include/cublas_v2.h
 copy_source cuda/include/cuComplex.h include/cuComplex.h
 copy_source cuda/include/library_types.h include/library_types.h
@@ -910,6 +912,18 @@ done
 copy_source cuda/tests/pytorch-toolchain/run-probe.sh tests/pytorch-toolchain/run-probe.sh 755
 copy_source cuda/cuda_graph.c cuda/cuda_graph.c
 copy_source cuda/cuda_graph_internal.h cuda/cuda_graph_internal.h
+copy_source cuda/cuda_user_object.c cuda/cuda_user_object.c
+copy_source cuda/cuda_user_object.h cuda/cuda_user_object.h
+copy_source cuda/runtime_user_object.c cuda/runtime_user_object.c
+copy_source cuda/context_local_storage.c cuda/context_local_storage.c
+copy_source cuda/context_local_storage.h cuda/context_local_storage.h
+copy_source cuda/tests/cuda_user_object_host.c tests/cuda_user_object_host.c
+copy_source cuda/tests/cuda_graph_user_object_host.c tests/cuda_graph_user_object_host.c
+copy_source cuda/tests/cuda_user_object_abi.c tests/cuda_user_object_abi.c
+copy_source cuda/tests/cuda_user_object_runtime_abi.c tests/cuda_user_object_runtime_abi.c
+copy_source cuda/tests/cuda_user_object_runtime_local_abi.cpp tests/cuda_user_object_runtime_local_abi.cpp
+copy_source cuda/tests/context_local_storage_cpu.c tests/context_local_storage_cpu.c
+copy_source cuda/tests/cuda_profiler_control.c tests/cuda_profiler_control.c
 copy_source cuda/tests/library_streams.c tests/library_streams.c
 copy_source cuda/tests/async_memory.cu tests/async_memory.cu
 copy_source cuda/tests/memory_pools.c tests/memory_pools.c
@@ -2960,6 +2974,7 @@ From this extracted directory, run:
     ./cuda/kernels/legacy_argument_sizes.sm_86.cubin
   ./bin/cuda_graph_exec_event_setters
   ./bin/cuda_graph_node_enabled ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/cuda_profiler_control
   ./bin/graph_dot ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/library_streams
   ./bin/async_memory
@@ -3593,6 +3608,7 @@ for relative_file in \
     bin/cuda_graph_exec_kernel_params \
     bin/cuda_graph_exec_event_setters \
     bin/cuda_graph_node_enabled \
+    bin/cuda_profiler_control \
     bin/graph_dot \
     bin/memory_pools \
     tests/memory_pools.c \
@@ -4113,6 +4129,19 @@ for relative_file in \
     tests/graph_dot.c \
     cuda/cuda_graph.c \
     cuda/cuda_graph_internal.h \
+    include/cuda_profiler_api.h \
+    cuda/cuda_user_object.c \
+    cuda/cuda_user_object.h \
+    cuda/runtime_user_object.c \
+    cuda/context_local_storage.c \
+    cuda/context_local_storage.h \
+    tests/cuda_user_object_host.c \
+    tests/cuda_graph_user_object_host.c \
+    tests/cuda_user_object_abi.c \
+    tests/cuda_user_object_runtime_abi.c \
+    tests/cuda_user_object_runtime_local_abi.cpp \
+    tests/context_local_storage_cpu.c \
+    tests/cuda_profiler_control.c \
     cuda/nvrtc_api.c \
     cuda/nvrtc_transport.c \
     cuda/nvrtc_compile_internal.h \

@@ -1,4 +1,5 @@
 #include "include/cuda_runtime_api.h"
+#include "include/cuda_profiler_api.h"
 
 #include "cuda_subset.h"
 #include "runtime_internal.h"
@@ -449,6 +450,24 @@ cudaError_t CUDARTAPI cudaGetDevice(int *device)
 
     *device = g_current_device;
     return cudaSuccess;
+}
+
+static cudaError_t runtime_profiler_control(CUresult (*operation)(void))
+{
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    return nvkCudaRuntimeSetLastError(nvkCudaRuntimeFromDriver(operation()));
+}
+
+cudaError_t CUDARTAPI cudaProfilerStart(void)
+{
+    return runtime_profiler_control(cuProfilerStart);
+}
+
+cudaError_t CUDARTAPI cudaProfilerStop(void)
+{
+    return runtime_profiler_control(cuProfilerStop);
 }
 
 cudaError_t CUDARTAPI cudaSetDevice(int device)

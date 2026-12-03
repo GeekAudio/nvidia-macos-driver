@@ -2,6 +2,7 @@
 
 #include "backend.h"
 #include "cubin_elf.h"
+#include "context_thread_state.h"
 #include "cuda_graph_internal.h"
 #include "context_local_storage.h"
 #include "driver_link_internal.h"
@@ -53,7 +54,6 @@ struct CUctx_st {
     unsigned int primary_retain_count;
     unsigned int flags;
     uint64_t default_submission;
-    uint64_t per_thread_submission;
     uint64_t legacy_barrier;
     struct CudaVmmPhysical *vmm_physical;
 };
@@ -175,11 +175,10 @@ static CUcontext g_explicit_context;
 static CUcontext g_primary_context;
 static bool g_runtime_primary_retained;
 static unsigned int g_primary_context_flags;
-/* Context state is owned by the thread that first needs it. Entries are live
- * objects, and are removed before a context object is released. */
-static CUcontext *g_current_context_stack;
-static size_t g_current_context_stack_size;
-static size_t g_current_context_stack_capacity;
+static pthread_mutex_t g_context_registry_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Per-thread current-context stacks and PTDS serials live in
+ * context_thread_state.c. It stores monotonic context handle tokens rather
+ * than CUcontext object pointers so invalidation cannot leave dangling TLS. */
 static CUmodule g_modules;
 static CUfunction g_functions;
 static struct CudaAllocation *g_allocations;
@@ -215,6 +214,18 @@ static CUresult destroy_context_resources(CUcontext context,
 static bool host_allocation_context_matches(
     const struct CudaHostAllocation *allocation, CUcontext context);
 static bool context_stack_contains(CUcontext context);
+
+static CUresult context_thread_state_result(int result)
+{
+    switch (result) {
+    case CUDA_THREAD_STATE_SUCCESS:
+        return CUDA_SUCCESS;
+    case CUDA_THREAD_STATE_OUT_OF_MEMORY:
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    default:
+        return CUDA_ERROR_UNKNOWN;
+    }
+}
 
 static bool primary_has_live_pool_allocations(CUcontext context)
 {
@@ -284,6 +295,16 @@ static CUcontext find_context_by_handle(CUcontext handle)
         g_primary_context->handle == handle)
         return g_primary_context;
     return NULL;
+}
+
+static bool context_handle_is_live(CUcontext handle)
+{
+    bool live;
+    if (pthread_mutex_lock(&g_context_registry_mutex) != 0)
+        return false;
+    live = context_is_live(find_context_by_handle(handle));
+    pthread_mutex_unlock(&g_context_registry_mutex);
+    return live;
 }
 
 void *nvk_cuda_handle_token(void)
@@ -475,7 +496,11 @@ static bool valid_cubin_elf(const uint8_t *image, size_t image_size)
 
 static CUcontext context_stack_top(void)
 {
-    return g_current_context_stack_size ? g_current_context_stack[g_current_context_stack_size - 1] : NULL;
+    uintptr_t token = 0;
+    if (cuda_thread_context_stack_top(&token) != CUDA_THREAD_STATE_SUCCESS ||
+        token == 0)
+        return NULL;
+    return find_context_by_handle((CUcontext)token);
 }
 
 static CUresult current_context(CUcontext *context)
@@ -493,52 +518,25 @@ static CUresult current_context(CUcontext *context)
 
 static bool context_stack_contains(CUcontext context)
 {
-    for (size_t index = 0; index < g_current_context_stack_size; ++index)
-        if (g_current_context_stack[index] == context)
-            return true;
-    return false;
+    if (!context)
+        return false;
+    size_t references = 0;
+    int status = cuda_thread_context_stack_references(
+        (uintptr_t)context->handle, &references);
+    /* A registry lock failure must never be mistaken for a context that is
+     * unused; retaining it is the conservative result. */
+    return status != CUDA_THREAD_STATE_SUCCESS || references != 0;
 }
 
-static CUresult reserve_current_context_stack(size_t required_capacity)
+static void invalidate_context_in_thread_states(CUcontext context)
 {
-    if (required_capacity <= g_current_context_stack_capacity)
-        return CUDA_SUCCESS;
-    if (required_capacity > SIZE_MAX / sizeof(*g_current_context_stack))
-        return CUDA_ERROR_OUT_OF_MEMORY;
-
-    size_t capacity = g_current_context_stack_capacity
-                          ? g_current_context_stack_capacity
-                          : 4;
-    while (capacity < required_capacity) {
-        if (capacity > SIZE_MAX / 2) {
-            capacity = required_capacity;
-            break;
-        }
-        capacity *= 2;
+    if (context &&
+        cuda_thread_context_invalidate((uintptr_t)context->handle) !=
+            CUDA_THREAD_STATE_SUCCESS) {
+        /* Stacks contain only monotonic opaque tokens, so a failed cleanup is
+         * safe and cuCtxGetCurrent lazily removes stale tokens. */
+        fprintf(stderr, "cuda_subset: could not invalidate context TLS token\n");
     }
-    if (capacity > SIZE_MAX / sizeof(*g_current_context_stack))
-        return CUDA_ERROR_OUT_OF_MEMORY;
-
-    CUcontext *stack = realloc(g_current_context_stack,
-                               capacity * sizeof(*g_current_context_stack));
-    if (!stack)
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    g_current_context_stack = stack;
-    g_current_context_stack_capacity = capacity;
-    return CUDA_SUCCESS;
-}
-
-static void remove_context_from_current_stack(CUcontext context)
-{
-    size_t write_index = 0;
-    for (size_t read_index = 0;
-         read_index < g_current_context_stack_size;
-         ++read_index) {
-        CUcontext entry = g_current_context_stack[read_index];
-        if (entry != context)
-            g_current_context_stack[write_index++] = entry;
-    }
-    g_current_context_stack_size = write_index;
 }
 
 static CUresult ensure_vulkan_context(void)
@@ -2049,7 +2047,9 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *context, CUdevice device)
     CUcontext created = create_primary_context(1, false);
     if (!created)
         return CUDA_ERROR_OUT_OF_MEMORY;
+    pthread_mutex_lock(&g_context_registry_mutex);
     g_primary_context = created;
+    pthread_mutex_unlock(&g_context_registry_mutex);
     *context = created->handle;
     return CUDA_SUCCESS;
 }
@@ -2097,7 +2097,9 @@ static CUresult reset_primary_context(CUdevice device, bool from_runtime, CUcont
         return result;
     }
 
+    pthread_mutex_lock(&g_context_registry_mutex);
     g_primary_context = replacement;
+    pthread_mutex_unlock(&g_context_registry_mutex);
     g_current_pool = &g_default_pool;
     if (from_runtime)
         g_runtime_primary_retained = false;
@@ -2380,12 +2382,6 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
     if (g_explicit_context && g_explicit_context->live)
         return CUDA_ERROR_NOT_SUPPORTED;
 
-    if (g_current_context_stack_size == SIZE_MAX)
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    result = reserve_current_context_stack(g_current_context_stack_size + 1);
-    if (result != CUDA_SUCCESS)
-        return result;
-
     result = ensure_vulkan_context();
     if (result != CUDA_SUCCESS)
         return result;
@@ -2402,12 +2398,30 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
     created->live = true;
     created->primary = false;
     created->flags = flags;
+    pthread_mutex_lock(&g_context_registry_mutex);
     g_explicit_context = created;
-    g_current_context_stack[g_current_context_stack_size++] = created;
+    pthread_mutex_unlock(&g_context_registry_mutex);
+    result = context_thread_state_result(cuda_thread_context_ptds_ensure(
+        (uintptr_t)created->handle));
+    if (result == CUDA_SUCCESS)
+        result = context_thread_state_result(cuda_thread_context_stack_push(
+            (uintptr_t)created->handle));
+    if (result != CUDA_SUCCESS) {
+        invalidate_context_in_thread_states(created);
+        pthread_mutex_lock(&g_context_registry_mutex);
+        g_explicit_context = NULL;
+        pthread_mutex_unlock(&g_context_registry_mutex);
+        created->vk = NULL;
+        created->live = false;
+        free(created);
+        return result;
+    }
     result = release_inactive_primary_context();
     if (result != CUDA_SUCCESS) {
-        remove_context_from_current_stack(created);
+        invalidate_context_in_thread_states(created);
+        pthread_mutex_lock(&g_context_registry_mutex);
         g_explicit_context = NULL;
+        pthread_mutex_unlock(&g_context_registry_mutex);
         created->vk = NULL;
         created->live = false;
         free(created);
@@ -2424,13 +2438,22 @@ CUresult cuCtxGetCurrent(CUcontext *context)
     CUresult result = wait_for_device();
     if (result != CUDA_SUCCESS)
         return result;
-    if (!g_is_context_owner) {
-        *context = NULL;
-        return CUDA_SUCCESS;
+    uintptr_t token = 0;
+    result = context_thread_state_result(
+        cuda_thread_context_stack_top(&token));
+    if (result != CUDA_SUCCESS)
+        return result;
+    while (token != 0 && !context_handle_is_live((CUcontext)token)) {
+        result = context_thread_state_result(
+            cuda_thread_context_stack_remove(token));
+        if (result != CUDA_SUCCESS)
+            return result;
+        result = context_thread_state_result(
+            cuda_thread_context_stack_top(&token));
+        if (result != CUDA_SUCCESS)
+            return result;
     }
-
-    CUcontext active = context_stack_top();
-    *context = active ? active->handle : NULL;
+    *context = (CUcontext)token;
     return CUDA_SUCCESS;
 }
 
@@ -2565,44 +2588,54 @@ CUresult cuCtxGetId(CUcontext context, unsigned long long *id)
 
 CUresult cuCtxSetCurrent(CUcontext context)
 {
-    CUcontext previous_context;
-    size_t previous_stack_size;
+    uintptr_t previous_token = 0;
+    bool had_previous = false;
     CUresult owner_result = require_owner_thread();
     if (owner_result != CUDA_SUCCESS)
         return owner_result;
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
-    previous_stack_size = g_current_context_stack_size;
-    previous_context = context_stack_top();
     if (!context) {
-        if (g_current_context_stack_size == 0)
+        size_t depth = 0;
+        CUresult result = context_thread_state_result(
+            cuda_thread_context_stack_depth(&depth));
+        if (result != CUDA_SUCCESS)
+            return result;
+        if (depth == 0)
             return CUDA_SUCCESS;
-        g_current_context_stack_size--;
+        result = context_thread_state_result(
+            cuda_thread_context_stack_pop(&previous_token));
+        if (result != CUDA_SUCCESS)
+            return result;
         owner_result = release_inactive_primary_context();
         if (owner_result != CUDA_SUCCESS) {
-            g_current_context_stack[g_current_context_stack_size++] =
-                previous_context;
+            (void)cuda_thread_context_stack_push(previous_token);
         }
         return owner_result;
     }
     CUcontext selected = find_context_by_handle(context);
     if (!selected)
         return CUDA_ERROR_INVALID_CONTEXT;
-    if (g_current_context_stack_size == 0) {
-        owner_result = reserve_current_context_stack(1);
-        if (owner_result != CUDA_SUCCESS)
-            return owner_result;
-        g_current_context_stack[g_current_context_stack_size++] = selected;
-    } else {
-        g_current_context_stack[g_current_context_stack_size - 1] = selected;
-    }
+    owner_result = context_thread_state_result(
+        cuda_thread_context_ptds_ensure((uintptr_t)selected->handle));
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
+    owner_result = context_thread_state_result(
+        cuda_thread_context_stack_replace_top((uintptr_t)selected->handle,
+                                             &previous_token,
+                                             &had_previous));
+    if (owner_result != CUDA_SUCCESS)
+        return owner_result;
     owner_result = release_inactive_primary_context();
     if (owner_result != CUDA_SUCCESS) {
-        if (previous_stack_size == 0) {
-            g_current_context_stack_size = 0;
+        if (had_previous) {
+            uintptr_t replaced_token = 0;
+            bool replaced_had_previous = false;
+            (void)cuda_thread_context_stack_replace_top(previous_token,
+                                                       &replaced_token,
+                                                       &replaced_had_previous);
         } else {
-            g_current_context_stack[g_current_context_stack_size - 1] =
-                previous_context;
+            (void)cuda_thread_context_stack_pop(&previous_token);
         }
     }
     return owner_result;
@@ -2619,15 +2652,12 @@ CUresult cuCtxPushCurrent_v2(CUcontext handle)
     CUcontext context = find_context_by_handle(handle);
     if (!context)
         return CUDA_ERROR_INVALID_CONTEXT;
-    if (g_current_context_stack_size == SIZE_MAX)
-        return CUDA_ERROR_OUT_OF_MEMORY;
-
-    CUresult result = reserve_current_context_stack(
-        g_current_context_stack_size + 1);
+    CUresult result = context_thread_state_result(
+        cuda_thread_context_ptds_ensure((uintptr_t)context->handle));
     if (result != CUDA_SUCCESS)
         return result;
-    g_current_context_stack[g_current_context_stack_size++] = context;
-    return CUDA_SUCCESS;
+    return context_thread_state_result(cuda_thread_context_stack_push(
+        (uintptr_t)context->handle));
 }
 
 CUresult cuCtxPopCurrent_v2(CUcontext *handle)
@@ -2639,19 +2669,27 @@ CUresult cuCtxPopCurrent_v2(CUcontext *handle)
         return CUDA_ERROR_NOT_INITIALIZED;
     if (!handle)
         return CUDA_ERROR_INVALID_VALUE;
-    if (g_current_context_stack_size == 0)
+    size_t depth = 0;
+    CUresult result = context_thread_state_result(
+        cuda_thread_context_stack_depth(&depth));
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (depth == 0)
         return CUDA_ERROR_INVALID_CONTEXT;
 
-    CUcontext popped = g_current_context_stack[
-        g_current_context_stack_size - 1];
+    uintptr_t popped_token = 0;
+    result = context_thread_state_result(
+        cuda_thread_context_stack_pop(&popped_token));
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUcontext popped = find_context_by_handle((CUcontext)popped_token);
     if (!context_is_live(popped))
         return CUDA_ERROR_INVALID_CONTEXT;
     CUcontext popped_handle = popped->handle;
 
-    g_current_context_stack_size--;
-    CUresult result = release_inactive_primary_context();
+    result = release_inactive_primary_context();
     if (result != CUDA_SUCCESS) {
-        g_current_context_stack[g_current_context_stack_size++] = popped;
+        (void)cuda_thread_context_stack_push(popped_token);
         return result;
     }
 
@@ -3185,8 +3223,8 @@ static CUresult stream_get_last_submission(CUstream stream,
         return CUDA_SUCCESS;
     }
     if (stream == CU_STREAM_PER_THREAD) {
-        *serial = context->per_thread_submission;
-        return CUDA_SUCCESS;
+        return context_thread_state_result(cuda_thread_context_ptds_get(
+            (uintptr_t)context->handle, serial));
     }
     CUstream state = find_live_stream(stream);
     if (!state)
@@ -3223,11 +3261,14 @@ static uint64_t record_stream_operation(CUcontext context,
     if (handle == CU_STREAM_PER_THREAD) {
         if (dependency < context->legacy_barrier)
             dependency = context->legacy_barrier;
-        if (dependency > context->per_thread_submission)
-            context->per_thread_submission = dependency;
-        if (context->default_submission < context->per_thread_submission)
-            context->default_submission = context->per_thread_submission;
-        return context->per_thread_submission;
+        uint64_t serial = 0;
+        if (cuda_thread_context_ptds_record((uintptr_t)context->handle,
+                                            dependency, &serial) !=
+            CUDA_THREAD_STATE_SUCCESS)
+            return 0;
+        if (context->default_submission < serial)
+            context->default_submission = serial;
+        return serial;
     }
     CUstream stream = find_live_stream(handle);
     if (!stream)
@@ -5903,9 +5944,9 @@ static CUresult destroy_context_resources(CUcontext context,
     nvk_graph_destroy_context(context->handle);
     nvk_driver_link_context_destroy(context->handle);
 
-    /* A destroyed context may have appeared more than once in the stack.
-     * Remove every occurrence before freeing its state object. */
-    remove_context_from_current_stack(context);
+    /* Remove this token from every host-thread stack and PTDS slot before
+     * releasing the context object. TLS contains tokens, never object pointers. */
+    invalidate_context_in_thread_states(context);
 
     CUstream *stream_link = &g_streams;
     while (*stream_link) {
@@ -5976,11 +6017,13 @@ static CUresult destroy_context_resources(CUcontext context,
     collect_destroyed_pools();
 
     context->vk = NULL;
+    pthread_mutex_lock(&g_context_registry_mutex);
     context->live = false;
     if (context->primary)
         g_primary_context = NULL;
     else
         g_explicit_context = NULL;
+    pthread_mutex_unlock(&g_context_registry_mutex);
     free(context);
 
     if (!g_primary_context && !g_explicit_context && !replacement) {

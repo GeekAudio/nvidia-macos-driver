@@ -927,6 +927,8 @@ copy_source cuda/cuda_user_object.h cuda/cuda_user_object.h
 copy_source cuda/runtime_user_object.c cuda/runtime_user_object.c
 copy_source cuda/context_local_storage.c cuda/context_local_storage.c
 copy_source cuda/context_local_storage.h cuda/context_local_storage.h
+copy_source cuda/context_thread_state.c cuda/context_thread_state.c
+copy_source cuda/context_thread_state.h cuda/context_thread_state.h
 copy_source cuda/init_coordinator.h cuda/init_coordinator.h
 copy_source cuda/tests/cuda_user_object_host.c tests/cuda_user_object_host.c
 copy_source cuda/tests/cuda_graph_user_object_host.c tests/cuda_graph_user_object_host.c
@@ -939,6 +941,8 @@ copy_source cuda/tests/cuda_device_discovery_threads.c tests/cuda_device_discove
 copy_source cuda/tests/cuda_host_function.c tests/cuda_host_function.c
 copy_source cuda/tests/init_coordinator_host.c tests/init_coordinator_host.c
 copy_source cuda/tests/run_init_coordinator_host.sh tests/run_init_coordinator_host.sh 755
+copy_source cuda/tests/context_thread_state_host.c tests/context_thread_state_host.c
+copy_source cuda/tests/run_context_thread_state_host.sh tests/run_context_thread_state_host.sh 755
 copy_source cuda/tests/library_streams.c tests/library_streams.c
 copy_source cuda/tests/async_memory.cu tests/async_memory.cu
 copy_source cuda/tests/memory_pools.c tests/memory_pools.c
@@ -4168,6 +4172,8 @@ for relative_file in \
     cuda/runtime_user_object.c \
     cuda/context_local_storage.c \
     cuda/context_local_storage.h \
+    cuda/context_thread_state.c \
+    cuda/context_thread_state.h \
     cuda/init_coordinator.h \
     tests/cuda_user_object_host.c \
     tests/cuda_graph_user_object_host.c \
@@ -4180,6 +4186,8 @@ for relative_file in \
     tests/cuda_host_function.c \
     tests/init_coordinator_host.c \
     tests/run_init_coordinator_host.sh \
+    tests/context_thread_state_host.c \
+    tests/run_context_thread_state_host.sh \
     cuda/nvrtc_api.c \
     cuda/nvrtc_transport.c \
     cuda/nvrtc_compile_internal.h \

@@ -651,12 +651,19 @@ cudaError_t CUDARTAPI cudaGetDeviceProperties_v2(struct cudaDeviceProp *prop,
 cudaError_t CUDARTAPI cudaLaunchKernelExC(const cudaLaunchConfig_t *config,
                                           const void *function,
                                           void **arguments);
+cudaError_t CUDARTAPI cudaLaunchKernelExC_ptsz(const cudaLaunchConfig_t *config,
+                                               const void *function, void **arguments);
 cudaError_t CUDARTAPI cudaLaunchCooperativeKernel(const void *function,
                                                   dim3 grid,
                                                   dim3 block,
                                                   void **arguments,
                                                   size_t shared_memory_bytes,
                                                   cudaStream_t stream);
+cudaError_t CUDARTAPI cudaLaunchCooperativeKernel_ptsz(const void *function,
+                                                       dim3 grid, dim3 block,
+                                                       void **arguments,
+                                                       size_t shared_memory_bytes,
+                                                       cudaStream_t stream);
 
 cudaError_t CUDARTAPI cudaMallocPitch(void **device_pointer, size_t *pitch,
                                       size_t width, size_t height);
@@ -693,6 +700,8 @@ cudaError_t CUDARTAPI cudaMemcpy(void *destination,
                                  const void *source,
                                  size_t bytes,
                                  cudaMemcpyKind kind);
+cudaError_t CUDARTAPI cudaMemcpy_ptds(void *destination, const void *source,
+                                      size_t bytes, cudaMemcpyKind kind);
 #ifdef __cplusplus
 #define NVK_CUDART_DEFAULT_STREAM = nullptr
 #define NVK_CUDART_DEFAULT_FLAGS = 0
@@ -703,23 +712,36 @@ cudaError_t CUDARTAPI cudaMemcpy(void *destination,
 cudaError_t CUDARTAPI cudaMemcpy2D(void *destination, size_t destination_pitch,
                                   const void *source, size_t source_pitch,
                                   size_t width, size_t height, cudaMemcpyKind kind);
+cudaError_t CUDARTAPI cudaMemcpy2D_ptds(void *destination, size_t destination_pitch,
+                                       const void *source, size_t source_pitch,
+                                       size_t width, size_t height, cudaMemcpyKind kind);
 cudaError_t CUDARTAPI cudaMemcpy2DAsync(void *destination, size_t destination_pitch,
                                        const void *source, size_t source_pitch,
                                        size_t width, size_t height, cudaMemcpyKind kind,
                                        cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaMemcpy2DAsync_ptsz(void *destination, size_t destination_pitch,
+                                            const void *source, size_t source_pitch,
+                                            size_t width, size_t height, cudaMemcpyKind kind,
+                                            cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
 cudaError_t CUDARTAPI cudaMemcpyAsync(void *destination,
                                       const void *source,
                                       size_t bytes,
                                       cudaMemcpyKind kind,
                                       cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaMemcpyAsync_ptsz(void *destination, const void *source, size_t bytes,
+                                           cudaMemcpyKind kind,
+                                           cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
 cudaError_t CUDARTAPI cudaMemcpyPeerAsync(void *destination, int destination_device,
                                           const void *source, int source_device,
                                           size_t bytes, cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
 cudaError_t CUDARTAPI cudaMemset(void *device_pointer, int value, size_t bytes);
+cudaError_t CUDARTAPI cudaMemset_ptds(void *device_pointer, int value, size_t bytes);
 cudaError_t CUDARTAPI cudaMemsetAsync(void *device_pointer,
                                       int value,
                                       size_t bytes,
                                       cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaMemsetAsync_ptsz(void *device_pointer, int value, size_t bytes,
+                                           cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
 cudaError_t CUDARTAPI cudaDeviceSynchronize(void);
 
 cudaError_t CUDARTAPI cudaDeviceGetStreamPriorityRange(int *least_priority, int *greatest_priority);
@@ -730,8 +752,11 @@ cudaError_t CUDARTAPI cudaStreamCreateWithFlags(cudaStream_t *stream,
                                                 unsigned int flags);
 cudaError_t CUDARTAPI cudaStreamDestroy(cudaStream_t stream);
 cudaError_t CUDARTAPI cudaStreamQuery(cudaStream_t stream);
+cudaError_t CUDARTAPI cudaStreamQuery_ptsz(cudaStream_t stream);
 cudaError_t CUDARTAPI cudaStreamBeginCapture(cudaStream_t stream, enum cudaStreamCaptureMode mode);
 cudaError_t CUDARTAPI cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t *graph);
+cudaError_t CUDARTAPI cudaStreamBeginCapture_ptsz(cudaStream_t stream, enum cudaStreamCaptureMode mode);
+cudaError_t CUDARTAPI cudaStreamEndCapture_ptsz(cudaStream_t stream, cudaGraph_t *graph);
 cudaError_t CUDARTAPI cudaThreadExchangeStreamCaptureMode(enum cudaStreamCaptureMode *mode);
 cudaError_t CUDARTAPI cudaGraphCreate(cudaGraph_t *graph, unsigned int flags);
 cudaError_t CUDARTAPI cudaGraphDestroy(cudaGraph_t graph);
@@ -789,11 +814,14 @@ cudaError_t CUDARTAPI cudaGraphInstantiate(cudaGraphExec_t *exec, cudaGraph_t gr
 cudaError_t CUDARTAPI cudaGraphInstantiateWithFlags(cudaGraphExec_t *exec, cudaGraph_t graph,
                                                     unsigned long long flags);
 cudaError_t CUDARTAPI cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t stream);
+cudaError_t CUDARTAPI cudaGraphLaunch_ptsz(cudaGraphExec_t exec, cudaStream_t stream);
 cudaError_t CUDARTAPI cudaGraphExecDestroy(cudaGraphExec_t exec);
 cudaError_t CUDARTAPI cudaGraphExecUpdate(cudaGraphExec_t exec, cudaGraph_t graph,
                                          cudaGraphExecUpdateResultInfo *info);
 cudaError_t CUDARTAPI cudaStreamIsCapturing(cudaStream_t stream,
                                            enum cudaStreamCaptureStatus *status);
+cudaError_t CUDARTAPI cudaStreamIsCapturing_ptsz(cudaStream_t stream,
+                                                enum cudaStreamCaptureStatus *status);
 cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v2(
     cudaStream_t stream, enum cudaStreamCaptureStatus *status,
     unsigned long long *id NVK_CUDART_DEFAULT_STREAM,
@@ -802,9 +830,12 @@ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v2(
     size_t *dependency_count NVK_CUDART_DEFAULT_STREAM);
 #define cudaStreamGetCaptureInfo cudaStreamGetCaptureInfo_v2
 cudaError_t CUDARTAPI cudaStreamSynchronize(cudaStream_t stream);
+cudaError_t CUDARTAPI cudaStreamSynchronize_ptsz(cudaStream_t stream);
 cudaError_t CUDARTAPI cudaStreamWaitEvent(cudaStream_t stream,
                                           cudaEvent_t event,
                                           unsigned int flags NVK_CUDART_DEFAULT_FLAGS);
+cudaError_t CUDARTAPI cudaStreamWaitEvent_ptsz(cudaStream_t stream, cudaEvent_t event,
+                                               unsigned int flags NVK_CUDART_DEFAULT_FLAGS);
 
 cudaError_t CUDARTAPI cudaEventCreate(cudaEvent_t *event);
 cudaError_t CUDARTAPI cudaEventCreateWithFlags(cudaEvent_t *event,
@@ -812,9 +843,14 @@ cudaError_t CUDARTAPI cudaEventCreateWithFlags(cudaEvent_t *event,
 cudaError_t CUDARTAPI cudaEventDestroy(cudaEvent_t event);
 cudaError_t CUDARTAPI cudaEventRecord(cudaEvent_t event,
                                       cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaEventRecord_ptsz(cudaEvent_t event,
+                                           cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
 cudaError_t CUDARTAPI cudaEventRecordWithFlags(cudaEvent_t event,
                                                cudaStream_t stream NVK_CUDART_DEFAULT_STREAM,
                                                unsigned int flags NVK_CUDART_DEFAULT_FLAGS);
+cudaError_t CUDARTAPI cudaEventRecordWithFlags_ptsz(cudaEvent_t event,
+                                                    cudaStream_t stream NVK_CUDART_DEFAULT_STREAM,
+                                                    unsigned int flags NVK_CUDART_DEFAULT_FLAGS);
 #undef NVK_CUDART_DEFAULT_FLAGS
 #undef NVK_CUDART_DEFAULT_STREAM
 cudaError_t CUDARTAPI cudaEventQuery(cudaEvent_t event);
@@ -829,6 +865,8 @@ cudaError_t CUDARTAPI cudaEventElapsedTime_v2(float *milliseconds,
 cudaError_t CUDARTAPI cudaStreamGetFlags(cudaStream_t stream,
                                          unsigned int *flags);
 cudaError_t CUDARTAPI cudaStreamGetPriority(cudaStream_t stream, int *priority);
+cudaError_t CUDARTAPI cudaStreamGetFlags_ptsz(cudaStream_t stream, unsigned int *flags);
+cudaError_t CUDARTAPI cudaStreamGetPriority_ptsz(cudaStream_t stream, int *priority);
 
 cudaError_t CUDARTAPI cudaGetLastError(void);
 cudaError_t CUDARTAPI cudaPeekAtLastError(void);
@@ -878,6 +916,25 @@ cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion_ptsz(
 #endif
 
 #if defined(CUDA_API_PER_THREAD_DEFAULT_STREAM)
+#define cudaMemcpy cudaMemcpy_ptds
+#define cudaMemcpyAsync cudaMemcpyAsync_ptsz
+#define cudaMemcpy2D cudaMemcpy2D_ptds
+#define cudaMemcpy2DAsync cudaMemcpy2DAsync_ptsz
+#define cudaMemset cudaMemset_ptds
+#define cudaMemsetAsync cudaMemsetAsync_ptsz
+#define cudaStreamQuery cudaStreamQuery_ptsz
+#define cudaStreamSynchronize cudaStreamSynchronize_ptsz
+#define cudaStreamGetFlags cudaStreamGetFlags_ptsz
+#define cudaStreamGetPriority cudaStreamGetPriority_ptsz
+#define cudaStreamBeginCapture cudaStreamBeginCapture_ptsz
+#define cudaStreamEndCapture cudaStreamEndCapture_ptsz
+#define cudaStreamIsCapturing cudaStreamIsCapturing_ptsz
+#define cudaStreamWaitEvent cudaStreamWaitEvent_ptsz
+#define cudaEventRecord cudaEventRecord_ptsz
+#define cudaEventRecordWithFlags cudaEventRecordWithFlags_ptsz
+#define cudaGraphLaunch cudaGraphLaunch_ptsz
+#define cudaLaunchKernelExC cudaLaunchKernelExC_ptsz
+#define cudaLaunchCooperativeKernel cudaLaunchCooperativeKernel_ptsz
 #define cudaGetDriverEntryPoint cudaGetDriverEntryPoint_ptsz
 #define cudaGetDriverEntryPointByVersion cudaGetDriverEntryPointByVersion_ptsz
 #endif

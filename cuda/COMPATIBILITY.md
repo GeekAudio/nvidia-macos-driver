@@ -284,6 +284,29 @@ The standalone legacy activation calls support FP32 sigmoid, ReLU, tanh, clipped
 
 The two Driver entry-point ABIs and the Runtime query share 137 versioned entries for 124 base names. The version thresholds match the published CUDA 12.9 function-pointer typedefs. For every entry, the resolved legacy and per-thread function pointers matched the exported symbols. The tested CUDA 12.9 client resolves the correct regular context and stream query signatures across version boundaries, launches a kernel using the per-thread default stream and checks 65 values and two guard words. The same client passed with the bundled and NVIDIA headers, each compiled for legacy and per-thread default streams. Queries for unavailable features and newer API versions return a null function pointer. From API version 12.4, `cuFuncGetParamInfo` reports parameter offsets and sizes from the loaded cubin. The Driver supports offset-only queries. The matching Runtime call resolves registered host functions. RTX 3080 checks read the vector kernel’s four parameters, the 1-, 2-, 3-, 4-, 5- and 8-byte arguments of the legacy launch fixture, and the pooling kernel’s 168-byte argument.
 
+### Per-thread default-stream memory and launches
+
+The CUDA 12.9 Runtime PTDS entries for linear and pitched copies and byte
+fills select the per-thread default stream. Runtime kernel and extended
+kernel launch and stream query entries select that stream for a null handle.
+The SDK still uses one CUDA owner host thread and one shared GPU queue.
+
+Pageable host-to-device copies retire the selected stream's prior work
+before staging the source. Pinned host-to-device operations wait for
+completion. Device-to-host operations complete before returning, using GPU
+staging for a pageable destination. Device-to-device copies and device fills
+can be recorded in a PTDS capture. Calls that require host access or stream
+completion reject capture of the selected stream. Mapped pinned-host fills
+complete before the CPU can read the result. Legacy entry points retain
+their existing behavior. [NVIDIA synchronization rules](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-runtime-api/api-sync-behavior.html) · [NVIDIA default streams](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-runtime-api/stream-sync-behavior.html)
+
+RTX 3080 checks cover staging, guarded linear and pitched transfers, recorded
+copy and fill nodes, capture isolation and a dependent ordinary and extended
+kernel launch. The complete graph regression runs with official CUDA 12.9
+headers in both default-stream modes. All 27 PTDS/PTSZ variants declared by
+those headers for already-exported Runtime entry points are present in the
+library's symbol table. [Driver test](tests/driver_proc_address.c) · [Runtime launch test](tests/runtime_launch_config.c) · [Pitched-copy test](tests/pitched_copy.c)
+
 ### CUDA event timing
 
 `cuEventElapsedTime`, `cudaEventElapsedTime` and their `_v2` forms measure GPU

@@ -612,10 +612,11 @@ cudaError_t CUDARTAPI cudaFreeHost(void *host_pointer)
     return remember_error(from_driver(cuMemFreeHost(host_pointer)));
 }
 
-cudaError_t CUDARTAPI cudaMemcpy(void *destination,
-                                  const void *source,
-                                  size_t bytes,
-                                  cudaMemcpyKind kind)
+static cudaError_t memcpy_default_stream(void *destination,
+                                         const void *source,
+                                         size_t bytes,
+                                         cudaMemcpyKind kind,
+                                         bool per_thread)
 {
     RuntimeCopyPointerInfo destination_info;
     RuntimeCopyPointerInfo source_info;
@@ -660,7 +661,8 @@ cudaError_t CUDARTAPI cudaMemcpy(void *destination,
         return remember_error(error);
 
     if (kind == cudaMemcpyHostToHost) {
-        error = from_driver(cuStreamSynchronize(NULL));
+        CUstream stream = per_thread ? CU_STREAM_PER_THREAD : CU_STREAM_LEGACY;
+        error = from_driver(cuStreamSynchronize(stream));
         if (error != cudaSuccess)
             return remember_error(error);
         memmove(destination, source, bytes);
@@ -673,19 +675,34 @@ cudaError_t CUDARTAPI cudaMemcpy(void *destination,
 
     switch (kind) {
     case cudaMemcpyHostToDevice:
-        result = cuMemcpyHtoD_v2(destination_device, source, bytes);
+        result = per_thread ? cuMemcpyHtoD_v2_ptds(destination_device, source, bytes)
+                            : cuMemcpyHtoD_v2(destination_device, source, bytes);
         break;
     case cudaMemcpyDeviceToHost:
-        result = cuMemcpyDtoH_v2(destination, source_device, bytes);
+        result = per_thread ? cuMemcpyDtoH_v2_ptds(destination, source_device, bytes)
+                            : cuMemcpyDtoH_v2(destination, source_device, bytes);
         break;
     case cudaMemcpyDeviceToDevice:
-        result = cuMemcpyDtoD_v2(destination_device, source_device, bytes);
+        result = per_thread ? cuMemcpyDtoD_v2_ptds(destination_device, source_device, bytes)
+                            : cuMemcpyDtoD_v2(destination_device, source_device, bytes);
         break;
     default:
         return remember_error(cudaErrorInvalidMemcpyDirection);
     }
 
     return remember_error(from_device_pointer_result(result));
+}
+
+cudaError_t CUDARTAPI cudaMemcpy(void *destination, const void *source,
+                                  size_t bytes, cudaMemcpyKind kind)
+{
+    return memcpy_default_stream(destination, source, bytes, kind, false);
+}
+
+cudaError_t CUDARTAPI cudaMemcpy_ptds(void *destination, const void *source,
+                                       size_t bytes, cudaMemcpyKind kind)
+{
+    return memcpy_default_stream(destination, source, bytes, kind, true);
 }
 
 cudaError_t CUDARTAPI cudaMemcpyAsync(void *destination,
@@ -761,7 +778,8 @@ cudaError_t CUDARTAPI cudaMemcpyPeerAsync(void *destination, int destination_dev
     return cudaMemcpyAsync(destination, source, bytes, cudaMemcpyDeviceToDevice, stream);
 }
 
-cudaError_t CUDARTAPI cudaMemset(void *device_pointer, int value, size_t bytes)
+static cudaError_t memset_default_stream(void *device_pointer, int value, size_t bytes,
+                                         bool per_thread)
 {
     if (bytes == 0)
         return cudaSuccess;
@@ -772,10 +790,21 @@ cudaError_t CUDARTAPI cudaMemset(void *device_pointer, int value, size_t bytes)
     if (error != cudaSuccess)
         return error;
 
-    CUresult result = cuMemsetD8_v2((CUdeviceptr)(uintptr_t)device_pointer,
-                                    (unsigned char)value,
-                                    bytes);
+    CUdeviceptr destination = (CUdeviceptr)(uintptr_t)device_pointer;
+    const unsigned char byte = (unsigned char)value;
+    CUresult result = per_thread ? cuMemsetD8_v2_ptds(destination, byte, bytes)
+                                 : cuMemsetD8_v2(destination, byte, bytes);
     return remember_error(from_device_pointer_result(result));
+}
+
+cudaError_t CUDARTAPI cudaMemset(void *device_pointer, int value, size_t bytes)
+{
+    return memset_default_stream(device_pointer, value, bytes, false);
+}
+
+cudaError_t CUDARTAPI cudaMemset_ptds(void *device_pointer, int value, size_t bytes)
+{
+    return memset_default_stream(device_pointer, value, bytes, true);
 }
 
 cudaError_t CUDARTAPI cudaMemsetAsync(void *device_pointer,
@@ -1149,6 +1178,11 @@ cudaError_t CUDARTAPI cudaStreamSynchronize_ptsz(cudaStream_t stream)
     return cudaStreamSynchronize(stream ? stream : cudaStreamPerThread);
 }
 
+cudaError_t CUDARTAPI cudaStreamQuery_ptsz(cudaStream_t stream)
+{
+    return cudaStreamQuery(stream ? stream : cudaStreamPerThread);
+}
+
 cudaError_t CUDARTAPI cudaEventRecord_ptsz(cudaEvent_t event, cudaStream_t stream)
 {
     return cudaEventRecord(event, stream ? stream : cudaStreamPerThread);
@@ -1223,6 +1257,16 @@ cudaError_t CUDARTAPI cudaStreamGetPriority(cudaStream_t stream, int *priority)
     if (error != cudaSuccess)
         return error;
     return remember_error(from_driver(cuStreamGetPriority(stream, priority)));
+}
+
+cudaError_t CUDARTAPI cudaStreamGetFlags_ptsz(cudaStream_t stream, unsigned int *flags)
+{
+    return cudaStreamGetFlags(stream ? stream : cudaStreamPerThread, flags);
+}
+
+cudaError_t CUDARTAPI cudaStreamGetPriority_ptsz(cudaStream_t stream, int *priority)
+{
+    return cudaStreamGetPriority(stream ? stream : cudaStreamPerThread, priority);
 }
 
 cudaError_t CUDARTAPI cudaEventCreate(cudaEvent_t *event)

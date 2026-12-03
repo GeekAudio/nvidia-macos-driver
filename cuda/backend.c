@@ -1995,6 +1995,44 @@ cuda_vk_buffer_download_to_host_async(CudaVkBuffer *source,
 }
 
 int
+cuda_vk_buffer_is_host_pinned(const CudaVkBuffer *buffer)
+{
+    return buffer && buffer->host_pinned;
+}
+
+int
+cuda_vk_buffer_download_staged(CudaVkBuffer *source,
+                               size_t source_offset,
+                               void *destination,
+                               size_t size,
+                               uint64_t *submission_serial,
+                               char *error,
+                               size_t error_capacity)
+{
+    CudaVkContext *context = source->context;
+    CudaVkBuffer *staging = NULL;
+    *submission_serial = 0;
+    if (buffer_create_internal(context, size, 0, 0, &staging,
+                               error, error_capacity) != 0)
+        return -1;
+
+    int result = async_copy_buffers(staging, 0, source, source_offset, size, NULL,
+                                    submission_serial, error, error_capacity);
+    if (result == 0)
+        result = wait_for_serial(context, *submission_serial, 1, error, error_capacity);
+    if (result == 0)
+        result = buffer_cache_operation(staging, 0, 0, size, error, error_capacity);
+    if (result == 0)
+        memcpy(destination, staging->mapped, size);
+
+    /* A failed fence leaves the still-referenced Vulkan storage quarantined. */
+    if (*submission_serial > context->completed_serial)
+        context->poisoned = 1;
+    buffer_finalize(staging);
+    return result;
+}
+
+int
 cuda_vk_buffer_copy_async(CudaVkBuffer *destination,
                           size_t destination_offset,
                           CudaVkBuffer *source,

@@ -6,6 +6,13 @@
 #include <cstdio>
 #include <cstring>
 
+/* Explicit PTDS entry points are exercised even when this test is built with
+ * the legacy default-stream compile mode. */
+extern "C" cudaError_t CUDARTAPI cudaMemcpy_ptds(
+    void *dst, const void *src, size_t count, cudaMemcpyKind kind);
+extern "C" cudaError_t CUDARTAPI cudaMemset_ptds(
+    void *pointer, int value, size_t count);
+
 extern "C" __global__ void vector_add(const unsigned int *left,
                                       const unsigned int *right,
                                       unsigned int *output,
@@ -636,6 +643,319 @@ cleanup:
     return passed;
 }
 
+bool test_ptds_copy_and_fill()
+{
+    constexpr size_t payload = 73;
+    constexpr size_t storage = payload + 2;
+    constexpr unsigned char guard = 0xd3u;
+    constexpr unsigned char fill_value = 0x6bu;
+    unsigned char source[storage];
+    unsigned char pageable_source[storage];
+    unsigned char pageable_h2h[storage];
+    unsigned char actual[storage];
+    unsigned char *pinned_source = nullptr;
+    unsigned char *pinned_destination = nullptr;
+    unsigned char *device_source = nullptr;
+    unsigned char *device_fill = nullptr;
+    unsigned char *device_copy = nullptr;
+    cudaStream_t unrelated_capture = nullptr;
+    cudaGraph_t ptds_graph = nullptr;
+    cudaGraphExec_t ptds_exec = nullptr;
+    cudaGraph_t rejected_graph = nullptr;
+    cudaGraph_t unrelated_graph = nullptr;
+    cudaGraphNode_t nodes[4] = {};
+    size_t node_count = 0;
+    enum cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    bool ptds_capture_active = false;
+    bool unrelated_capture_active = false;
+    bool passed = false;
+
+    std::memset(source, guard, sizeof(source));
+    std::memset(pageable_source, guard, sizeof(pageable_source));
+    std::memset(pageable_h2h, guard, sizeof(pageable_h2h));
+    std::memset(actual, guard, sizeof(actual));
+    for (size_t index = 0; index < payload; ++index) {
+        const unsigned char value =
+            static_cast<unsigned char>((index * 37u + 11u) & 0xffu);
+        source[index + 1] = value;
+        pageable_source[index + 1] =
+            static_cast<unsigned char>((index * 19u + 7u) & 0xffu);
+    }
+
+    do {
+        TRY(cudaHostAlloc(reinterpret_cast<void **>(&pinned_source), storage,
+                          cudaHostAllocDefault));
+        TRY(cudaHostAlloc(reinterpret_cast<void **>(&pinned_destination), storage,
+                          cudaHostAllocDefault));
+        std::memcpy(pinned_source, source, storage);
+        std::memset(pinned_destination, guard, storage);
+        TRY(cudaMalloc(reinterpret_cast<void **>(&device_source), storage));
+        TRY(cudaMalloc(reinterpret_cast<void **>(&device_fill), storage));
+        TRY(cudaMalloc(reinterpret_cast<void **>(&device_copy), storage));
+        TRY(cudaMemset(device_source, guard, storage));
+        TRY(cudaMemset(device_fill, guard, storage));
+        TRY(cudaMemset(device_copy, guard, storage));
+        TRY(cudaStreamCreate(&unrelated_capture));
+
+        /* Host-dependent copies reject capture on the selected PTDS stream,
+         * and an unsupported call invalidates only that capture attempt. */
+        struct CaptureRejectCase {
+            void *dst;
+            const void *src;
+            cudaMemcpyKind kind;
+            const char *name;
+        };
+        const CaptureRejectCase rejected_copies[] = {
+            {device_source + 1, pinned_source + 1, cudaMemcpyHostToDevice,
+             "PTDS pinned H2D during capture"},
+            {device_source + 1, pageable_source + 1, cudaMemcpyHostToDevice,
+             "PTDS pageable H2D during capture"},
+            {pinned_destination + 1, device_source + 1, cudaMemcpyDeviceToHost,
+             "PTDS D2H during capture"},
+        };
+        for (const CaptureRejectCase &item : rejected_copies) {
+            if (!check(cudaStreamBeginCapture(cudaStreamPerThread,
+                                              cudaStreamCaptureModeThreadLocal),
+                       "begin PTDS host-copy rejection capture"))
+                goto cleanup;
+            ptds_capture_active = true;
+            if (!expect(cudaMemcpy_ptds(item.dst, item.src, payload, item.kind),
+                        cudaErrorStreamCaptureUnsupported, item.name))
+                goto cleanup;
+            const cudaError_t end_status =
+                cudaStreamEndCapture(cudaStreamPerThread, &rejected_graph);
+            ptds_capture_active = false;
+            if (!expect(end_status, cudaErrorStreamCaptureInvalidated,
+                        "end rejected PTDS host-copy capture") || rejected_graph) {
+                if (rejected_graph) {
+                    (void)cudaGraphDestroy(rejected_graph);
+                    rejected_graph = nullptr;
+                }
+                std::fprintf(stderr,
+                             "rejected PTDS host transfer produced a capture graph\n");
+                goto cleanup;
+            }
+        }
+
+        /* Pinned H2D and D2H complete on return; the host-visible D2H bytes
+         * are checked before any later synchronization can hide a short wait. */
+        TRY(cudaMemcpy_ptds(device_source + 1, pinned_source + 1, payload,
+                            cudaMemcpyHostToDevice));
+        TRY(cudaMemcpy_ptds(pinned_destination + 1, device_source + 1, payload,
+                            cudaMemcpyDeviceToHost));
+        if (pinned_destination[0] != guard ||
+            pinned_destination[storage - 1] != guard ||
+            std::memcmp(pinned_destination + 1, source + 1, payload) != 0) {
+            std::fprintf(stderr,
+                         "PTDS pinned H2D/D2H visibility or host guards differ\n");
+            goto cleanup;
+        }
+
+        /* Pageable H2D stages the bytes on the host, then finishes on the
+         * per-thread stream. Synchronize that stream before checking device data. */
+        TRY(cudaMemcpy_ptds(device_source + 1, pageable_source + 1, payload,
+                            cudaMemcpyHostToDevice));
+        TRY(cudaStreamSynchronize(cudaStreamPerThread));
+        std::memset(pinned_destination, guard, storage);
+        TRY(cudaMemcpy_ptds(pinned_destination + 1, device_source + 1, payload,
+                            cudaMemcpyDeviceToHost));
+        if (std::memcmp(pinned_destination, pageable_source, storage) != 0) {
+            std::fprintf(stderr,
+                         "PTDS pageable H2D result or pinned D2H guards differ\n");
+            goto cleanup;
+        }
+
+        /* H2H must fence earlier work in the selected stream before copying
+         * a pinned D2H result into pageable host memory. */
+        TRY(cudaMemcpyAsync(pinned_destination + 1, device_source + 1, payload,
+                            cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        TRY(cudaMemcpy_ptds(pageable_h2h + 1, pinned_destination + 1, payload,
+                            cudaMemcpyHostToHost));
+        if (pageable_h2h[0] != guard ||
+            pageable_h2h[storage - 1] != guard ||
+            std::memcmp(pageable_h2h + 1, pageable_source + 1, payload) != 0) {
+            std::fprintf(stderr,
+                         "PTDS H2H did not expose the preceding D2H result\n");
+            goto cleanup;
+        }
+
+        /* Capture on PTDS: both synchronous API variants must target the
+         * per-thread stream and remain enqueue-only while capture is active. */
+        TRY(cudaMemset(device_fill, guard, storage));
+        TRY(cudaMemset(device_copy, guard, storage));
+        TRY(cudaStreamBeginCapture(cudaStreamPerThread,
+                                   cudaStreamCaptureModeThreadLocal));
+        ptds_capture_active = true;
+        if (!expect(cudaStreamIsCapturing(cudaStreamLegacy, &capture_status),
+                    cudaErrorStreamCaptureImplicit,
+                    "legacy stream status during PTDS capture"))
+            goto cleanup;
+        TRY(cudaMemset_ptds(device_fill + 1, fill_value, payload));
+        TRY(cudaMemcpy_ptds(device_copy + 1, device_source + 1, payload,
+                            cudaMemcpyDeviceToDevice));
+        TRY(cudaStreamEndCapture(cudaStreamPerThread, &ptds_graph));
+        ptds_capture_active = false;
+
+        node_count = 0;
+        TRY(cudaGraphGetNodes(ptds_graph, nullptr, &node_count));
+        if (node_count != 2) {
+            std::fprintf(stderr,
+                         "PTDS capture recorded %zu nodes, expected memset + D2D\n",
+                         node_count);
+            goto cleanup;
+        }
+        TRY(cudaGraphGetNodes(ptds_graph, nodes, &node_count));
+        size_t memset_nodes = 0;
+        size_t copy_nodes = 0;
+        for (size_t index = 0; index < node_count; ++index) {
+            enum cudaGraphNodeType type;
+            TRY(cudaGraphNodeGetType(nodes[index], &type));
+            memset_nodes += type == cudaGraphNodeTypeMemset;
+            copy_nodes += type == cudaGraphNodeTypeMemcpy;
+        }
+        if (memset_nodes != 1 || copy_nodes != 1) {
+            std::fprintf(stderr,
+                         "PTDS graph node types: memset=%zu memcpy=%zu\n",
+                         memset_nodes, copy_nodes);
+            goto cleanup;
+        }
+        TRY(cudaGraphInstantiate(&ptds_exec, ptds_graph, 0));
+        TRY(cudaGraphLaunch(ptds_exec, cudaStreamPerThread));
+        TRY(cudaStreamSynchronize(cudaStreamPerThread));
+
+        TRY(cudaMemcpy(actual, device_fill, storage, cudaMemcpyDeviceToHost));
+        for (size_t index = 0; index < storage; ++index) {
+            const unsigned char expected =
+                index > 0 && index + 1 < storage ? fill_value : guard;
+            if (actual[index] != expected) {
+                std::fprintf(stderr,
+                             "captured PTDS memset byte %zu: expected %02x, got %02x\n",
+                             index, expected, actual[index]);
+                goto cleanup;
+            }
+        }
+        std::memcpy(actual, pageable_source, storage);
+        TRY(cudaMemcpy(pageable_source, device_copy, storage,
+                       cudaMemcpyDeviceToHost));
+        for (size_t index = 0; index < storage; ++index) {
+            const unsigned char expected =
+                index > 0 && index + 1 < storage ? actual[index] : guard;
+            if (pageable_source[index] != expected) {
+                std::fprintf(stderr,
+                             "captured PTDS D2D byte %zu: expected %02x, got %02x\n",
+                             index, expected, pageable_source[index]);
+                goto cleanup;
+            }
+        }
+
+        /* While an unrelated blocking stream is captured, PTDS operations and
+         * a host transfer must stay outside its graph. The sentinel async fill
+         * is the graph's sole node. */
+        TRY(cudaStreamBeginCapture(unrelated_capture,
+                                   cudaStreamCaptureModeThreadLocal));
+        unrelated_capture_active = true;
+        TRY(cudaMemsetAsync(device_fill + 1, 0x22, payload,
+                            unrelated_capture));
+        TRY(cudaMemset_ptds(device_fill + 1, fill_value, payload));
+        TRY(cudaMemcpy_ptds(device_copy + 1, device_source + 1, payload,
+                            cudaMemcpyDeviceToDevice));
+        TRY(cudaMemcpy_ptds(pinned_destination + 1, device_copy + 1, payload,
+                            cudaMemcpyDeviceToHost));
+        TRY(cudaStreamEndCapture(unrelated_capture, &unrelated_graph));
+        unrelated_capture_active = false;
+        node_count = 0;
+        TRY(cudaGraphGetNodes(unrelated_graph, nullptr, &node_count));
+        if (node_count != 1) {
+            std::fprintf(stderr,
+                         "PTDS calls changed unrelated stream capture: %zu nodes, expected 1\n",
+                         node_count);
+            goto cleanup;
+        }
+        TRY(cudaGraphGetNodes(unrelated_graph, nodes, &node_count));
+        {
+            enum cudaGraphNodeType type;
+            TRY(cudaGraphNodeGetType(nodes[0], &type));
+            if (type != cudaGraphNodeTypeMemset) {
+                std::fprintf(stderr,
+                             "unrelated capture sentinel changed graph node type\n");
+                goto cleanup;
+            }
+        }
+        if (std::memcmp(pinned_destination + 1, pageable_source + 1,
+                        payload) != 0) {
+            std::fprintf(stderr,
+                         "PTDS D2H was not host-visible during unrelated capture\n");
+            goto cleanup;
+        }
+        TRY(cudaMemcpy(actual, device_fill, storage, cudaMemcpyDeviceToHost));
+        for (size_t index = 0; index < storage; ++index) {
+            const unsigned char expected =
+                index > 0 && index + 1 < storage ? fill_value : guard;
+            if (actual[index] != expected) {
+                std::fprintf(stderr,
+                             "PTDS fill escaped its stream during unrelated capture at %zu\n",
+                             index);
+                goto cleanup;
+            }
+        }
+
+        if (!expect(cudaMemcpy_ptds(device_copy + storage - 1,
+                                   pinned_source, 2,
+                                   cudaMemcpyHostToDevice),
+                    cudaErrorInvalidDevicePointer, "PTDS H2D range overrun") ||
+            !expect(cudaMemcpy_ptds(device_copy + 1,
+                                   device_source + storage - 1, 2,
+                                   cudaMemcpyDeviceToDevice),
+                    cudaErrorInvalidDevicePointer, "PTDS D2D range overrun") ||
+            !expect(cudaMemset_ptds(device_fill + storage - 1, fill_value, 2),
+                    cudaErrorInvalidDevicePointer, "PTDS memset range overrun") ||
+            !expect(cudaGetLastError(), cudaErrorInvalidDevicePointer,
+                    "PTDS invalid-call last-error status"))
+            goto cleanup;
+        if (!expect(cudaMemcpy_ptds(nullptr, nullptr, 0, cudaMemcpyDefault),
+                    cudaSuccess, "zero-byte PTDS copy") ||
+            !expect(cudaMemset_ptds(nullptr, 0, 0), cudaSuccess,
+                    "zero-byte PTDS memset") ||
+            !expect(cudaMemcpy_ptds(nullptr, pinned_source, 1,
+                                   cudaMemcpyHostToDevice),
+                    cudaErrorInvalidValue, "null positive-length PTDS copy") ||
+            !expect(cudaMemset_ptds(nullptr, 0, 1), cudaErrorInvalidValue,
+                    "null positive-length PTDS memset") ||
+            !expect(cudaGetLastError(), cudaErrorInvalidValue,
+                    "PTDS null-call last-error status"))
+            goto cleanup;
+
+        passed = true;
+    } while (false);
+
+    if (passed)
+        std::puts("PASS PTDS sync copies/fill: capture routing, legacy isolation, host visibility, guards, and range failures");
+
+cleanup:
+    if (ptds_capture_active) {
+        cudaGraph_t abandoned = nullptr;
+        (void)cudaStreamEndCapture(cudaStreamPerThread, &abandoned);
+        if (abandoned)
+            (void)cudaGraphDestroy(abandoned);
+    }
+    if (unrelated_capture_active) {
+        cudaGraph_t abandoned = nullptr;
+        (void)cudaStreamEndCapture(unrelated_capture, &abandoned);
+        if (abandoned)
+            (void)cudaGraphDestroy(abandoned);
+    }
+    if (unrelated_graph) (void)cudaGraphDestroy(unrelated_graph);
+    if (ptds_exec) (void)cudaGraphExecDestroy(ptds_exec);
+    if (ptds_graph) (void)cudaGraphDestroy(ptds_graph);
+    if (unrelated_capture) (void)cudaStreamDestroy(unrelated_capture);
+    if (device_copy) (void)cudaFree(device_copy);
+    if (device_fill) (void)cudaFree(device_fill);
+    if (device_source) (void)cudaFree(device_source);
+    if (pinned_destination) (void)cudaFreeHost(pinned_destination);
+    if (pinned_source) (void)cudaFreeHost(pinned_source);
+    return passed;
+}
+
 bool test_pending_pinned_free()
 {
     constexpr size_t copy_size = 4u * 1024u * 1024u;
@@ -904,6 +1224,8 @@ int main()
     if (!test_unaligned_byte_copies_and_fills())
         return 1;
     if (!test_default_stream_and_pageable_staging())
+        return 1;
+    if (!test_ptds_copy_and_fill())
         return 1;
     if (!test_pending_pinned_free())
         return 1;

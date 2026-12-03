@@ -119,26 +119,6 @@ CUresult cuStreamWaitEvent_ptsz(CUstream stream, CUevent event, unsigned flags)
     return cuStreamWaitEvent(per_thread(stream), event, flags);
 }
 
-CUresult cuMemcpyHtoD_v2_ptds(CUdeviceptr dst, const void *src, size_t bytes)
-{
-    return cuMemcpyHtoD_v2(dst, src, bytes);
-}
-
-CUresult cuMemcpyDtoH_v2_ptds(void *dst, CUdeviceptr src, size_t bytes)
-{
-    return cuMemcpyDtoH_v2(dst, src, bytes);
-}
-
-CUresult cuMemcpyDtoD_v2_ptds(CUdeviceptr dst, CUdeviceptr src, size_t bytes)
-{
-    return cuMemcpyDtoD_v2(dst, src, bytes);
-}
-
-CUresult cuMemsetD8_v2_ptds(CUdeviceptr dst, unsigned char value, size_t bytes)
-{
-    return cuMemsetD8_v2(dst, value, bytes);
-}
-
 CUresult cuStreamBeginCapture(CUstream stream)
 {
     return cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_GLOBAL);

@@ -1186,6 +1186,8 @@ adapter supports PTX linking and device-LTO linking through an isolated worker.
 CUDA Graph supports selected kernel and memory nodes, event wait and record
 nodes, event-linked stream capture, executable update and replay. Its event
 record nodes update CUDA events using GPU timestamps when timing is enabled.
+The CUDA 12.9 per-thread default-stream ABI covers the implemented copies,
+fills, stream queries and launch paths on the SDK's CUDA owner thread.
 It is for native x86_64 macOS host programs that load compatible NVIDIA sm_86 cubins. Its GPU
 backend is a native NVIDIA NVK Vulkan ICD. An SDK-local renderer may be a
 self-built NVK build or the separately identified official NullMoth v3.1

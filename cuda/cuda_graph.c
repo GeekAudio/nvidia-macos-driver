@@ -303,8 +303,7 @@ static CudaCaptureStream *new_participant(CUgraph graph, CUstream stream, unsign
     if (!participant)
         return NULL;
     participant->stream = stream;
-    participant->blocks_legacy = stream != CU_STREAM_PER_THREAD &&
-                                 !(flags & CU_STREAM_NON_BLOCKING);
+    participant->blocks_legacy = !(flags & CU_STREAM_NON_BLOCKING);
     participant->graph = graph;
     participant->next = graph->streams;
     graph->streams = participant;

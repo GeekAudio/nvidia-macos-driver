@@ -4110,10 +4110,11 @@ static CUresult finish_async_copy(CUcontext context,
     return CUDA_SUCCESS;
 }
 
-CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination,
-                             const void *source,
-                             size_t bytes,
-                             CUstream stream)
+static CUresult copy_host_to_device(CUdeviceptr destination,
+                                    const void *source,
+                                    size_t bytes,
+                                    CUstream stream,
+                                    bool synchronous)
 {
     CUcontext context;
     struct CudaAllocation *device_allocation = NULL;
@@ -4143,6 +4144,8 @@ CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination,
     result = nvk_graph_capture_target(context->handle, stream, &capture);
     if (result != CUDA_SUCCESS)
         return result;
+    if (capture && synchronous)
+        return nvk_graph_unsupported(capture);
     CUgraph owner = nvk_graph_capture_owner(capture);
     result = find_buffer_range_scoped(context, destination, bytes,
                                &device_allocation, &device_offset, owner, false);
@@ -4171,6 +4174,13 @@ CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination,
     if (phase == GRAPH_REPLAY_VALIDATE)
         return CUDA_SUCCESS;
 
+    if (synchronous && (!host_allocation || !host_allocation->vk)) {
+        /* Staging reads CPU memory. Retire the selected stream's prior
+         * dependencies before touching pageable or externally registered data. */
+        result = wait_for_submission(context, record_stream_operation(context, stream, 0));
+        if (result != CUDA_SUCCESS)
+            return result;
+    }
     int backend_result = host_allocation && host_allocation->vk
         ? cuda_vk_buffer_upload_from_host_async(
               device_allocation->vk, device_offset, host_allocation->vk,
@@ -4178,14 +4188,29 @@ CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination,
         : cuda_vk_buffer_upload_async(
               device_allocation->vk, device_offset, source, bytes, &serial,
               error, sizeof(error));
-    return finish_async_copy(context, stream, serial, backend_result,
-                             "asynchronous host-to-device copy", error);
+    result = finish_async_copy(context, stream, serial, backend_result,
+                               "host-to-device copy", error);
+    if (result == CUDA_SUCCESS && synchronous && host_allocation)
+        result = wait_for_submission(context, serial);
+    return result;
 }
 
-CUresult cuMemcpyDtoHAsync_v2(void *destination,
-                             CUdeviceptr source,
-                             size_t bytes,
-                             CUstream stream)
+CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination, const void *source,
+                              size_t bytes, CUstream stream)
+{
+    return copy_host_to_device(destination, source, bytes, stream, false);
+}
+
+CUresult cuMemcpyHtoD_v2_ptds(CUdeviceptr destination, const void *source, size_t bytes)
+{
+    return copy_host_to_device(destination, source, bytes, CU_STREAM_PER_THREAD, true);
+}
+
+static CUresult copy_device_to_host(void *destination,
+                                    CUdeviceptr source,
+                                    size_t bytes,
+                                    CUstream stream,
+                                    bool synchronous)
 {
     CUcontext context;
     struct CudaAllocation *device_allocation = NULL;
@@ -4215,6 +4240,8 @@ CUresult cuMemcpyDtoHAsync_v2(void *destination,
     result = nvk_graph_capture_target(context->handle, stream, &capture);
     if (result != CUDA_SUCCESS)
         return result;
+    if (capture && synchronous)
+        return nvk_graph_unsupported(capture);
     CUgraph owner = nvk_graph_capture_owner(capture);
     result = find_buffer_range_scoped(context, source, bytes,
                                &device_allocation, &device_offset, owner, false);
@@ -4249,9 +4276,18 @@ CUresult cuMemcpyDtoHAsync_v2(void *destination,
         int backend_result = cuda_vk_buffer_download_to_host_async(
             device_allocation->vk, device_offset, host_allocation->vk,
             host_offset, bytes, &serial, error, sizeof(error));
+        result = finish_async_copy(context, stream, serial, backend_result,
+                                   "device-to-pinned-host copy", error);
+        if (result == CUDA_SUCCESS && synchronous)
+            result = wait_for_submission(context, serial);
+        return result;
+    }
+    if (synchronous) {
+        int backend_result = cuda_vk_buffer_download_staged(
+            device_allocation->vk, device_offset, destination, bytes, &serial,
+            error, sizeof(error));
         return finish_async_copy(context, stream, serial, backend_result,
-                                 "asynchronous device-to-pinned-host copy",
-                                 error);
+                                 "staged device-to-host copy", error);
     }
 
     /* Pageable and OS-registered external destinations are staged through
@@ -4266,6 +4302,17 @@ CUresult cuMemcpyDtoHAsync_v2(void *destination,
         return CUDA_ERROR_UNKNOWN;
     }
     return CUDA_SUCCESS;
+}
+
+CUresult cuMemcpyDtoHAsync_v2(void *destination, CUdeviceptr source,
+                              size_t bytes, CUstream stream)
+{
+    return copy_device_to_host(destination, source, bytes, stream, false);
+}
+
+CUresult cuMemcpyDtoH_v2_ptds(void *destination, CUdeviceptr source, size_t bytes)
+{
+    return copy_device_to_host(destination, source, bytes, CU_STREAM_PER_THREAD, true);
 }
 
 CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr destination,
@@ -4327,10 +4374,16 @@ CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr destination,
                              "asynchronous device-to-device copy", error);
 }
 
-CUresult cuMemsetD8Async(CUdeviceptr destination,
-                         unsigned char value,
-                         size_t bytes,
-                         CUstream stream)
+CUresult cuMemcpyDtoD_v2_ptds(CUdeviceptr destination, CUdeviceptr source, size_t bytes)
+{
+    return cuMemcpyDtoDAsync_v2(destination, source, bytes, CU_STREAM_PER_THREAD);
+}
+
+static CUresult fill_device_stream(CUdeviceptr destination,
+                                    unsigned char value,
+                                    size_t bytes,
+                                    CUstream stream,
+                                    bool synchronous)
 {
     CUcontext context;
     struct CudaAllocation *allocation = NULL;
@@ -4358,6 +4411,9 @@ CUresult cuMemsetD8Async(CUdeviceptr destination,
     result = find_buffer_range_scoped(context, destination, bytes, &allocation, &offset, owner, false);
     if (result != CUDA_SUCCESS)
         return result;
+    const bool wait_for_host = synchronous && cuda_vk_buffer_is_host_pinned(allocation->vk);
+    if (capture && wait_for_host)
+        return nvk_graph_unsupported(capture);
 
     CudaGraphReplayPhase phase = nvk_graph_replay_phase();
     if (capture)
@@ -4368,8 +4424,21 @@ CUresult cuMemsetD8Async(CUdeviceptr destination,
 
     int backend_result = cuda_vk_buffer_fill_async(
         allocation->vk, offset, value, bytes, &serial, error, sizeof(error));
-    return finish_async_copy(context, stream, serial, backend_result,
-                             "asynchronous device memset", error);
+    result = finish_async_copy(context, stream, serial, backend_result, "device memset", error);
+    if (result == CUDA_SUCCESS && wait_for_host)
+        result = wait_for_submission(context, serial);
+    return result;
+}
+
+CUresult cuMemsetD8Async(CUdeviceptr destination, unsigned char value,
+                         size_t bytes, CUstream stream)
+{
+    return fill_device_stream(destination, value, bytes, stream, false);
+}
+
+CUresult cuMemsetD8_v2_ptds(CUdeviceptr destination, unsigned char value, size_t bytes)
+{
+    return fill_device_stream(destination, value, bytes, CU_STREAM_PER_THREAD, true);
 }
 
 static CUresult memset_device_range(CUdeviceptr destination,

@@ -662,6 +662,18 @@ cudaError_t cudaLaunchKernel(const void *function,
     return nvkCudaRuntimeSetLastError(result);
 }
 
+cudaError_t CUDARTAPI cudaLaunchKernel_ptsz(const void *function,
+                                            dim3 grid,
+                                            dim3 block,
+                                            void **arguments,
+                                            size_t shared_memory_bytes,
+                                            cudaStream_t stream)
+{
+    return cudaLaunchKernel(function, grid, block, arguments,
+                            shared_memory_bytes,
+                            stream ? stream : cudaStreamPerThread);
+}
+
 unsigned CUDARTAPI __cudaPushCallConfiguration(dim3 grid,
                                                dim3 block,
                                                size_t shared_memory_bytes,
@@ -713,9 +725,10 @@ cudaError_t CUDARTAPI __cudaPopCallConfiguration(dim3 *grid,
     return nvkCudaRuntimeSetLastError(cudaSuccess);
 }
 
-cudaError_t CUDARTAPI cudaLaunchKernelExC(const cudaLaunchConfig_t *config,
-                                          const void *function,
-                                          void **arguments)
+static cudaError_t launch_kernel_ex(const cudaLaunchConfig_t *config,
+                                    const void *function,
+                                    void **arguments,
+                                    bool per_thread_default)
 {
     if (!config || !function)
         return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
@@ -737,6 +750,36 @@ cudaError_t CUDARTAPI cudaLaunchKernelExC(const cudaLaunchConfig_t *config,
         return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
     }
 
+    cudaStream_t stream = config->stream;
+    if (per_thread_default && !stream)
+        stream = cudaStreamPerThread;
     return cudaLaunchKernel(function, config->gridDim, config->blockDim,
-                            arguments, config->dynamicSmemBytes, config->stream);
+                            arguments, config->dynamicSmemBytes, stream);
+}
+
+cudaError_t CUDARTAPI cudaLaunchKernelExC(const cudaLaunchConfig_t *config,
+                                          const void *function,
+                                          void **arguments)
+{
+    return launch_kernel_ex(config, function, arguments, false);
+}
+
+cudaError_t CUDARTAPI cudaLaunchKernelExC_ptsz(const cudaLaunchConfig_t *config,
+                                               const void *function,
+                                               void **arguments)
+{
+    return launch_kernel_ex(config, function, arguments, true);
+}
+
+cudaError_t CUDARTAPI cudaLaunchCooperativeKernel_ptsz(
+    const void *function,
+    dim3 grid,
+    dim3 block,
+    void **arguments,
+    size_t shared_memory_bytes,
+    cudaStream_t stream)
+{
+    return cudaLaunchCooperativeKernel(
+        function, grid, block, arguments, shared_memory_bytes,
+        stream ? stream : cudaStreamPerThread);
 }

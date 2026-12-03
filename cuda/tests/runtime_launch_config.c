@@ -229,6 +229,8 @@ static int launch_vector_add(const char *cubin_path)
     cudaStream_t stream = NULL;
     cudaEvent_t start = NULL;
     cudaEvent_t stop = NULL;
+    cudaGraph_t graph = NULL;
+    cudaGraphExec_t exec = NULL;
     int passed = 0;
 
     if (!read_file(cubin_path, &cubin, &cubin_size)) {
@@ -380,9 +382,58 @@ static int launch_vector_add(const char *cubin_path)
 
     printf("PASS cudaLaunchKernelExC: %d elements, guards intact, GPU event interval %.6f ms\n",
            element_count, elapsed_ms);
+
+    /* NULL in a PTDS launch must address the capturing per-thread stream. */
+    config.stream = NULL;
+    config.numAttrs = 0;
+    void *second_arguments[] = {&device_output, &device_b, &device_output, &count};
+    if (!check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal),
+               cudaSuccess, "start per-thread capture"))
+        goto cleanup;
+    const void *function = (const void *)&host_kernel_stub;
+    cudaError_t first = cudaLaunchKernel_ptsz(function, config.gridDim, config.blockDim,
+                                               arguments, config.dynamicSmemBytes, NULL);
+    cudaError_t second = cudaLaunchKernelExC_ptsz(&config, function, second_arguments);
+    cudaError_t ended = cudaStreamEndCapture(cudaStreamPerThread, &graph);
+    if (!check(first, cudaSuccess, "capture a PTDS launch") ||
+        !check(second, cudaSuccess, "capture a PTDS extended launch") ||
+        !check(ended, cudaSuccess, "end per-thread capture"))
+        goto cleanup;
+    size_t nodes = 0;
+    if (!check(cudaGraphGetNodes(graph, NULL, &nodes), cudaSuccess, "read PTDS graph nodes") ||
+        nodes != 2 ||
+        !check(cudaGraphInstantiateWithFlags(&exec, graph, 0), cudaSuccess, "instantiate PTDS graph") ||
+        !check(cudaGraphLaunch_ptsz(exec, NULL), cudaSuccess, "launch on implicit PTDS") ||
+        !check(cudaMemcpy_ptds(host_output, device_output, sizeof(host_output),
+                               cudaMemcpyDeviceToHost), cudaSuccess, "download PTDS launch results"))
+        goto cleanup;
+    for (size_t index = 0; index < output_capacity; ++index) {
+        const uint32_t expected = index < element_count
+            ? host_a[index] + host_b[index] + host_b[index] : sentinel;
+        if (host_output[index] != expected) {
+            fprintf(stderr, "PTDS launch index %zu expected %08x, got %08x\n",
+                    index, expected, host_output[index]);
+            goto cleanup;
+        }
+    }
+    unsigned int flags;
+    int priority;
+    if (!check(cudaStreamGetFlags_ptsz(NULL, &flags), cudaSuccess, "PTDS stream flags") ||
+        !check(cudaStreamGetPriority_ptsz(NULL, &priority), cudaSuccess, "PTDS stream priority") ||
+        flags != cudaStreamDefault || priority != 0 ||
+        !check(cudaLaunchCooperativeKernel_ptsz(function, config.gridDim, config.blockDim,
+                                                arguments, 0, NULL),
+               cudaErrorNotSupported, "PTDS unsupported cooperative launch"))
+        goto cleanup;
+    printf("PASS CUDA Runtime PTDS kernel and extended launch, %d elements and guards\n",
+           element_count);
     passed = 1;
 
 cleanup:
+    if (exec)
+        check(cudaGraphExecDestroy(exec), cudaSuccess, "destroy executable graph");
+    if (graph)
+        check(cudaGraphDestroy(graph), cudaSuccess, "destroy graph");
     if (stop)
         check(cudaEventDestroy(stop), cudaSuccess, "destroy stop event");
     if (start)

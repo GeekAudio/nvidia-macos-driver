@@ -264,11 +264,17 @@ static CUresult copy_row(void *destination,
             memmove(destination, source, bytes);
             return CUDA_SUCCESS;
         case cudaMemcpyHostToDevice:
-            return cuMemcpyHtoD_v2(destination_device, source, bytes);
+            return stream == cudaStreamPerThread
+                ? cuMemcpyHtoD_v2_ptds(destination_device, source, bytes)
+                : cuMemcpyHtoD_v2(destination_device, source, bytes);
         case cudaMemcpyDeviceToHost:
-            return cuMemcpyDtoH_v2(destination, source_device, bytes);
+            return stream == cudaStreamPerThread
+                ? cuMemcpyDtoH_v2_ptds(destination, source_device, bytes)
+                : cuMemcpyDtoH_v2(destination, source_device, bytes);
         case cudaMemcpyDeviceToDevice:
-            return cuMemcpyDtoD_v2(destination_device, source_device, bytes);
+            return stream == cudaStreamPerThread
+                ? cuMemcpyDtoD_v2_ptds(destination_device, source_device, bytes)
+                : cuMemcpyDtoD_v2(destination_device, source_device, bytes);
         default:
             return CUDA_ERROR_INVALID_VALUE;
         }
@@ -331,13 +337,14 @@ static bool runtime_was_initialized_for_host_copy(void)
     return true;
 }
 
-cudaError_t CUDARTAPI cudaMemcpy2D(void *destination,
-                                   size_t destination_pitch,
-                                   const void *source,
-                                   size_t source_pitch,
-                                   size_t width,
-                                   size_t height,
-                                   cudaMemcpyKind kind)
+static cudaError_t memcpy2d_sync(void *destination,
+                                 size_t destination_pitch,
+                                 const void *source,
+                                 size_t source_pitch,
+                                 size_t width,
+                                 size_t height,
+                                 cudaMemcpyKind kind,
+                                 cudaStream_t stream)
 {
     if (kind < cudaMemcpyHostToHost || kind > cudaMemcpyDefault)
         return return_error(cudaErrorInvalidMemcpyDirection);
@@ -351,18 +358,42 @@ cudaError_t CUDARTAPI cudaMemcpy2D(void *destination,
     Runtime2DPlan plan = { .kind = kind };
     cudaError_t status = prepare_plan(
         &plan, destination, destination_pitch, source, source_pitch,
-        width, height, kind, false, NULL, initialized);
+        width, height, kind, false, stream, initialized);
     if (status != cudaSuccess)
         return return_error(status);
 
     if (initialized && plan.kind == cudaMemcpyHostToHost) {
-        CUresult result = cuStreamSynchronize(NULL);
+        CUresult result = cuStreamSynchronize(stream);
         if (result != CUDA_SUCCESS)
             return driver_error(result);
     }
 
-    status = execute_plan(&plan, false, NULL);
+    status = execute_plan(&plan, false, stream);
     return return_error(status);
+}
+
+cudaError_t CUDARTAPI cudaMemcpy2D(void *destination,
+                                   size_t destination_pitch,
+                                   const void *source,
+                                   size_t source_pitch,
+                                   size_t width,
+                                   size_t height,
+                                   cudaMemcpyKind kind)
+{
+    return memcpy2d_sync(destination, destination_pitch, source, source_pitch,
+                         width, height, kind, cudaStreamLegacy);
+}
+
+cudaError_t CUDARTAPI cudaMemcpy2D_ptds(void *destination,
+                                        size_t destination_pitch,
+                                        const void *source,
+                                        size_t source_pitch,
+                                        size_t width,
+                                        size_t height,
+                                        cudaMemcpyKind kind)
+{
+    return memcpy2d_sync(destination, destination_pitch, source, source_pitch,
+                         width, height, kind, cudaStreamPerThread);
 }
 
 cudaError_t CUDARTAPI cudaMemcpy2DAsync(void *destination,
@@ -388,4 +419,18 @@ cudaError_t CUDARTAPI cudaMemcpy2DAsync(void *destination,
 
     status = execute_plan(&plan, true, stream);
     return return_error(status);
+}
+
+cudaError_t CUDARTAPI cudaMemcpy2DAsync_ptsz(void *destination,
+                                             size_t destination_pitch,
+                                             const void *source,
+                                             size_t source_pitch,
+                                             size_t width,
+                                             size_t height,
+                                             cudaMemcpyKind kind,
+                                             cudaStream_t stream)
+{
+    return cudaMemcpy2DAsync(destination, destination_pitch, source,
+                             source_pitch, width, height, kind,
+                             stream ? stream : cudaStreamPerThread);
 }

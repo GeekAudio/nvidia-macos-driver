@@ -48,6 +48,56 @@ static void check_missing(const char *name, int version, CUdriverProcAddressQuer
     __typeof__(&declaration) local = (__typeof__(&declaration))resolve(base, version, flags)
 #define OK(expr) check((expr) == CUDA_SUCCESS, #expr)
 
+static void check_ptds_memory_entrypoints(void)
+{
+    const unsigned ptsz = CU_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM;
+    BIND(upload, cuMemcpyHtoD, "cuMemcpyHtoD", 12090, ptsz);
+    BIND(download, cuMemcpyDtoH, "cuMemcpyDtoH", 12090, ptsz);
+    BIND(copy, cuMemcpyDtoD, "cuMemcpyDtoD", 12090, ptsz);
+    BIND(fill, cuMemsetD8, "cuMemsetD8", 12090, ptsz);
+    enum { N = 1024 };
+    CUdeviceptr src, dst, mapped;
+    void *host = NULL;
+    unsigned char input[N - 2], actual[N];
+    memset(input, 0x37, sizeof(input));
+    OK(cuMemAlloc(&src, N));
+    OK(cuMemAlloc(&dst, N));
+    OK(fill(dst, 0x46, N));
+    OK(upload(src + 1, input, sizeof(input)));
+    memset(input, 0, sizeof(input));
+
+    CUgraph graph;
+    CUgraphExec exec;
+    OK(cuStreamBeginCapture(CU_STREAM_PER_THREAD, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
+    OK(fill(dst + 1, 0x55, N - 2));
+    OK(copy(dst + 1, src + 1, N - 2));
+    OK(cuStreamEndCapture(CU_STREAM_PER_THREAD, &graph));
+    size_t count = 0;
+    OK(cuGraphGetNodes(graph, NULL, &count));
+    check(count == 2, "resolved PTDS fill and copy became graph nodes");
+    OK(cuGraphInstantiateWithFlags(&exec, graph, 0));
+    OK(cuGraphLaunch(exec, CU_STREAM_PER_THREAD));
+    OK(download(actual, dst, N));
+    check(actual[0] == 0x46 && actual[N - 1] == 0x46, "PTDS device copy guards");
+    for (size_t i = 1; i < N - 1; ++i)
+        check(actual[i] == 0x37, "PTDS staged host copy and graph replay");
+    OK(cuGraphExecDestroy(exec));
+    OK(cuGraphDestroy(graph));
+
+    OK(cuMemAllocHost(&host, N));
+    memset(host, 0x47, N);
+    OK(cuMemHostGetDevicePointer(&mapped, host, 0));
+    OK(fill(mapped + 1, 0x68, N - 2));
+    const unsigned char *pinned = host;
+    check(pinned[0] == 0x47 && pinned[N - 1] == 0x47, "mapped-host fill guards");
+    for (size_t i = 1; i < N - 1; ++i)
+        check(pinned[i] == 0x68, "PTDS pinned-host fill complete on return");
+    OK(cuMemFreeHost(host));
+    OK(cuMemFree(dst));
+    OK(cuMemFree(src));
+    puts("PASS CUDA Driver PTDS memory lookup, captured copy/fill, staged download and mapped-host completion");
+}
+
 static void check_graph_event_entrypoints(CUdevice device)
 {
     const struct {
@@ -310,6 +360,7 @@ int main(int argc, char **argv)
         check(actual[i + 1] == left[i] + right[i], "resolved launch result");
     check(actual[0] == 0xa5a5a5a5u && actual[N + 1] == 0xa5a5a5a5u, "output guards");
     check_event_timing(event);
+    check_ptds_memory_entrypoints();
     check_graph_event_entrypoints(device);
     OK(destroy_event(event));
     OK(unload(module));

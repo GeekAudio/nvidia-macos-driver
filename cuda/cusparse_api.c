@@ -1,6 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
-#include "include/cusparse.h"
+#include "cusparse_internal.h"
 #include "kernels/cusparse/spmv_abi.h"
 #include "kernels/cusparse/spmm_abi.h"
 #include "kernels/cusparse/coo_abi.h"
@@ -19,7 +19,8 @@
 #include <unistd.h>
 
 enum { SPMV_KERNEL, SPMM_KERNEL, SPMV_COO_KERNEL, SPMM_COO_KERNEL,
-       SPSV_HOST_KERNEL, SPSV_DEVICE_KERNEL, SPGEMM_KERNEL, SPARSE_KERNEL_COUNT };
+       SPSV_HOST_KERNEL, SPSV_DEVICE_KERNEL, SPGEMM_KERNEL, SDDMM_KERNEL,
+       SPARSE_KERNEL_COUNT };
 enum { SPARSE_MAX_BATCHES = 65535 };
 
 typedef struct {
@@ -867,12 +868,12 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMV_preprocess(cusparseHandle_t handle,
     return validate_spmv(handle, op, alpha, matrix, x, beta, y, type, algorithm, &call);
 }
 
-static bool device_span(const void *data, uint64_t count, size_t width, size_t *bytes)
+bool nvk_cusparse_device_span(const void *data, uint64_t count, size_t width, size_t *bytes)
 {
     *bytes = 0;
     if (!count)
         return true;
-    if (!data || (uintptr_t)data % width || count > SIZE_MAX / width)
+    if (!data || !width || (uintptr_t)data % width || count > SIZE_MAX / width)
         return false;
     CUdeviceptr address = (uintptr_t)data, base = 0;
     size_t capacity = 0, span = (size_t)count * width;
@@ -883,7 +884,7 @@ static bool device_span(const void *data, uint64_t count, size_t width, size_t *
     return true;
 }
 
-static bool overlaps(const void *a, size_t as, const void *b, size_t bs)
+bool nvk_cusparse_overlaps(const void *a, size_t as, const void *b, size_t bs)
 {
     if (!as || !bs)
         return false;
@@ -932,7 +933,9 @@ static cusparseStatus_t prepare_kernel(cusparseHandle_t handle, int index)
         [SPSV_DEVICE_KERNEL] = {"NVK_CUSPARSE_SPSV_CUBIN", "spsv.sm_86.cubin",
                                 "nvk_cusparse_spsv_device"},
         [SPGEMM_KERNEL] = {"NVK_CUSPARSE_SPGEMM_CUBIN", "spgemm.sm_86.cubin",
-                           "nvk_cusparse_spgemm"}};
+                           "nvk_cusparse_spgemm"},
+        [SDDMM_KERNEL] = {"NVK_CUSPARSE_SDDMM_CUBIN", "sddmm.sm_86.cubin",
+                          "nvk_cusparse_sddmm"}};
     SparseKernel *kernel = &handle->kernels[index];
     if (kernel->function)
         return CUSPARSE_STATUS_SUCCESS;
@@ -972,9 +975,9 @@ static cusparseStatus_t pack_scalars(cusparseHandle_t handle, cudaDataType type,
     if (handle->pointer_mode == CUSPARSE_POINTER_MODE_DEVICE) {
         size_t alpha_size, beta_size;
         const size_t width = scalar_size(type);
-        if (!device_span(alpha, 1, width, &alpha_size) || !device_span(beta, 1, width, &beta_size) ||
-            overlaps(alpha, alpha_size, output, output_span) ||
-            overlaps(beta, beta_size, output, output_span))
+        if (!nvk_cusparse_device_span(alpha, 1, width, &alpha_size) || !nvk_cusparse_device_span(beta, 1, width, &beta_size) ||
+            nvk_cusparse_overlaps(alpha, alpha_size, output, output_span) ||
+            nvk_cusparse_overlaps(beta, beta_size, output, output_span))
             return CUSPARSE_STATUS_INVALID_VALUE;
         *device_alpha = (uintptr_t)alpha;
         *device_beta = (uintptr_t)beta;
@@ -996,6 +999,20 @@ static cusparseStatus_t launch_sparse_kernel(cusparseHandle_t handle, int kernel
     return from_driver(cuLaunchKernel(handle->kernels[kernel].function, blocks,
                                       1, 1, NVK_SPMV_THREADS, 1, 1,
                                       0, (CUstream)handle->stream, args, NULL));
+}
+
+cusparseStatus_t nvk_cusparse_sddmm_launch(cusparseHandle_t handle,
+                                           void *parameters, uint64_t count)
+{
+    if (!parameters)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    cusparseStatus_t status = validate_handle(handle);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    status = prepare_kernel(handle, SDDMM_KERNEL);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    return launch_sparse_kernel(handle, SDDMM_KERNEL, parameters, count);
 }
 
 typedef struct {
@@ -1081,31 +1098,31 @@ static cusparseStatus_t validate_spsv(cusparseHandle_t handle,
     const size_t offset_width = index_size(call->matrix->offset_type);
     const size_t index_width = index_size(call->matrix->index_type);
     size_t offset_span = 0, index_span = 0, value_span = 0;
-    if (rows && (!device_span(call->matrix->offsets, rows + 1, offset_width,
+    if (rows && (!nvk_cusparse_device_span(call->matrix->offsets, rows + 1, offset_width,
                               &offset_span) ||
-                 !device_span(call->x->values, rows, width, &call->x_span) ||
-                 !device_span(call->y->values, rows, width, &call->y_span)))
+                 !nvk_cusparse_device_span(call->x->values, rows, width, &call->x_span) ||
+                 !nvk_cusparse_device_span(call->y->values, rows, width, &call->y_span)))
         return CUSPARSE_STATUS_INVALID_VALUE;
     if (!rows) {
         call->x_span = call->y_span = 0;
     }
     if (nonzeros &&
-        (!device_span(call->matrix->indices, nonzeros, index_width, &index_span) ||
-         !device_span(call->matrix->values, nonzeros, width, &value_span)))
+        (!nvk_cusparse_device_span(call->matrix->indices, nonzeros, index_width, &index_span) ||
+         !nvk_cusparse_device_span(call->matrix->values, nonzeros, width, &value_span)))
         return CUSPARSE_STATUS_INVALID_VALUE;
-    if (overlaps(call->matrix->offsets, offset_span, call->y->values, call->y_span) ||
-        overlaps(call->matrix->indices, index_span, call->y->values, call->y_span) ||
-        overlaps(call->matrix->values, value_span, call->y->values, call->y_span) ||
+    if (nvk_cusparse_overlaps(call->matrix->offsets, offset_span, call->y->values, call->y_span) ||
+        nvk_cusparse_overlaps(call->matrix->indices, index_span, call->y->values, call->y_span) ||
+        nvk_cusparse_overlaps(call->matrix->values, value_span, call->y->values, call->y_span) ||
         (call->x->values != call->y->values &&
-         overlaps(call->x->values, call->x_span, call->y->values, call->y_span)))
+         nvk_cusparse_overlaps(call->x->values, call->x_span, call->y->values, call->y_span)))
         return CUSPARSE_STATUS_INVALID_VALUE;
 
     call->values = call->matrix->values;
     call->device_alpha = handle->pointer_mode == CUSPARSE_POINTER_MODE_DEVICE;
     if (call->device_alpha) {
         size_t alpha_span = 0;
-        if (!device_span(alpha, 1, width, &alpha_span) ||
-            overlaps(alpha, alpha_span, call->y->values, call->y_span))
+        if (!nvk_cusparse_device_span(alpha, 1, width, &alpha_span) ||
+            nvk_cusparse_overlaps(alpha, alpha_span, call->y->values, call->y_span))
             return CUSPARSE_STATUS_INVALID_VALUE;
     } else {
         double ignored;
@@ -1280,8 +1297,8 @@ cusparseStatus_t CUSPARSEAPI cusparseSpSV_solve(cusparseHandle_t handle,
     const size_t width = scalar_size(compute_type);
     size_t value_span = 0;
     if (call.matrix->nnz &&
-        (!device_span(call.values, (uint64_t)call.matrix->nnz, width, &value_span) ||
-         overlaps(call.values, value_span, call.y->values, call.y_span)))
+        (!nvk_cusparse_device_span(call.values, (uint64_t)call.matrix->nnz, width, &value_span) ||
+         nvk_cusparse_overlaps(call.values, value_span, call.y->values, call.y_span)))
         return CUSPARSE_STATUS_INVALID_VALUE;
     unsigned flags;
     CUresult result = cuStreamGetFlags((CUstream)handle->stream, &flags);
@@ -1318,13 +1335,13 @@ cusparseStatus_t CUSPARSEAPI cusparseSpSV_updateMatrix(cusparseHandle_t handle,
     size_t span = 0;
     const size_t width = scalar_size(descriptor->compute_type);
     if (descriptor->nnz &&
-        !device_span(new_values, (uint64_t)descriptor->nnz, width, &span))
+        !nvk_cusparse_device_span(new_values, (uint64_t)descriptor->nnz, width, &span))
         return CUSPARSE_STATUS_INVALID_VALUE;
     if (descriptor->nnz) {
         size_t output_span = 0;
-        if (!device_span(descriptor->y->values, (uint64_t)descriptor->rows,
+        if (!nvk_cusparse_device_span(descriptor->y->values, (uint64_t)descriptor->rows,
                          width, &output_span) ||
-            overlaps(new_values, span, descriptor->y->values, output_span))
+            nvk_cusparse_overlaps(new_values, span, descriptor->y->values, output_span))
             return CUSPARSE_STATUS_INVALID_VALUE;
     }
     descriptor->solve_values = new_values;
@@ -1350,7 +1367,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMV(cusparseHandle_t handle,
     uint64_t columns = (uint64_t)(call.coo || !call.csc ? matrix->columns : matrix->rows);
     const size_t width = scalar_size(type);
     size_t y_span;
-    if (!device_span(y->values, (uint64_t)y->size, width, &y_span))
+    if (!nvk_cusparse_device_span(y->values, (uint64_t)y->size, width, &y_span))
         return CUSPARSE_STATUS_INVALID_VALUE;
 
     nvk_cusparse_spmv_params p = {
@@ -1371,8 +1388,8 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMV(cusparseHandle_t handle,
             {matrix->values, p.nonzeros, width}, {x->values, (uint64_t)x->size, width}};
         for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
             size_t bytes;
-            if (!device_span(inputs[i].data, inputs[i].count, inputs[i].width, &bytes) ||
-                overlaps(inputs[i].data, bytes, y->values, y_span))
+            if (!nvk_cusparse_device_span(inputs[i].data, inputs[i].count, inputs[i].width, &bytes) ||
+                nvk_cusparse_overlaps(inputs[i].data, bytes, y->values, y_span))
                 return CUSPARSE_STATUS_INVALID_VALUE;
         }
     }
@@ -1731,7 +1748,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMM(cusparseHandle_t handle,
     nvk_cusparse_spmm_params *p = &plan.parameters;
     const size_t width = scalar_size(type);
     size_t c_span;
-    if (!device_span(c->values, plan.c_extent, width, &c_span))
+    if (!nvk_cusparse_device_span(c->values, plan.c_extent, width, &c_span))
         return CUSPARSE_STATUS_INVALID_VALUE;
     if (p->nonzeros) {
         const struct {
@@ -1744,8 +1761,8 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMM(cusparseHandle_t handle,
             {a->values, plan.sparse_extent, width}, {b->values, plan.b_extent, width}};
         for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
             size_t span;
-            if (!device_span(inputs[i].data, inputs[i].count, inputs[i].width, &span) ||
-                overlaps(inputs[i].data, span, c->values, c_span))
+            if (!nvk_cusparse_device_span(inputs[i].data, inputs[i].count, inputs[i].width, &span) ||
+                nvk_cusparse_overlaps(inputs[i].data, span, c->values, c_span))
                 return CUSPARSE_STATUS_INVALID_VALUE;
         }
     }
@@ -1918,7 +1935,7 @@ static bool spgemm_scalar(cusparseHandle_t handle, const void *pointer,
         return false;
     if (handle->pointer_mode == CUSPARSE_POINTER_MODE_DEVICE) {
         size_t span = 0;
-        if (!device_span(pointer, 1, scalar_size(type), &span))
+        if (!nvk_cusparse_device_span(pointer, 1, scalar_size(type), &span))
             return false;
         *device = pointer;
         return true;
@@ -2023,20 +2040,20 @@ static cusparseStatus_t validate_spgemm(cusparseHandle_t handle,
     const size_t c_offset_width = index_size(c->offset_type);
     const size_t c_index_width = index_size(c->index_type);
     const size_t value_width = scalar_size(compute_type);
-    if (!device_span(a->offsets, (uint64_t)a->rows + 1u, a_offset_width, &span) ||
-        (a->nnz && (!device_span(a->indices, (uint64_t)a->nnz, a_index_width, &span) ||
-                    !device_span(a->values, (uint64_t)a->nnz, value_width, &span))) ||
-        !device_span(b->offsets, (uint64_t)b->rows + 1u, b_offset_width, &span) ||
-        (b->nnz && (!device_span(b->indices, (uint64_t)b->nnz, b_index_width, &span) ||
-                    !device_span(b->values, (uint64_t)b->nnz, value_width, &span))) ||
-        (c->nnz && (!device_span(c->indices, (uint64_t)c->nnz, c_index_width, &span) ||
-                    !device_span(c->values, (uint64_t)c->nnz, value_width, &span))))
+    if (!nvk_cusparse_device_span(a->offsets, (uint64_t)a->rows + 1u, a_offset_width, &span) ||
+        (a->nnz && (!nvk_cusparse_device_span(a->indices, (uint64_t)a->nnz, a_index_width, &span) ||
+                    !nvk_cusparse_device_span(a->values, (uint64_t)a->nnz, value_width, &span))) ||
+        !nvk_cusparse_device_span(b->offsets, (uint64_t)b->rows + 1u, b_offset_width, &span) ||
+        (b->nnz && (!nvk_cusparse_device_span(b->indices, (uint64_t)b->nnz, b_index_width, &span) ||
+                    !nvk_cusparse_device_span(b->values, (uint64_t)b->nnz, value_width, &span))) ||
+        (c->nnz && (!nvk_cusparse_device_span(c->indices, (uint64_t)c->nnz, c_index_width, &span) ||
+                    !nvk_cusparse_device_span(c->values, (uint64_t)c->nnz, value_width, &span))))
         return CUSPARSE_STATUS_INVALID_VALUE;
     if ((!call->device_scalars && call->beta != 0.0) || call->device_scalars) {
         if (c->nnz && !c->offsets &&
             (!call->device_scalars && call->beta != 0.0))
             return CUSPARSE_STATUS_INVALID_VALUE;
-        if (c->offsets && !device_span(c->offsets, (uint64_t)c->rows + 1u,
+        if (c->offsets && !nvk_cusparse_device_span(c->offsets, (uint64_t)c->rows + 1u,
                                        c_offset_width, &span))
             return CUSPARSE_STATUS_INVALID_VALUE;
     }
@@ -2081,12 +2098,12 @@ static bool spgemm_workspace_separate(const SpGEMMCall *call,
     for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
         size_t input_size = 0;
         if (inputs[i].count &&
-            (!device_span(inputs[i].data, inputs[i].count, inputs[i].width, &input_size) ||
-             overlaps(workspace, workspace_size, inputs[i].data, input_size)))
+            (!nvk_cusparse_device_span(inputs[i].data, inputs[i].count, inputs[i].width, &input_size) ||
+             nvk_cusparse_overlaps(workspace, workspace_size, inputs[i].data, input_size)))
             return false;
     }
     if (include_work1 && descriptor->workspace1 &&
-        overlaps(workspace, workspace_size, descriptor->workspace1,
+        nvk_cusparse_overlaps(workspace, workspace_size, descriptor->workspace1,
                  descriptor->workspace1_size))
         return false;
     return true;
@@ -2265,7 +2282,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_workEstimation(
     if (*buffer_size < required)
         return CUSPARSE_STATUS_INVALID_VALUE;
     size_t workspace_span = 0;
-    if (!device_span(workspace, required, 1, &workspace_span) ||
+    if (!nvk_cusparse_device_span(workspace, required, 1, &workspace_span) ||
         workspace_span != required ||
         !spgemm_workspace_separate(&call, workspace, required, true, false,
                                    descriptor))
@@ -2368,14 +2385,14 @@ cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_compute(
     if (*buffer_size < required)
         return CUSPARSE_STATUS_INVALID_VALUE;
     size_t workspace_span = 0;
-    if (!device_span(workspace, required, 1, &workspace_span) ||
+    if (!nvk_cusparse_device_span(workspace, required, 1, &workspace_span) ||
         workspace_span != required ||
         !spgemm_workspace_separate(&call, workspace, required, true, true,
                                    descriptor))
         return CUSPARSE_STATUS_INVALID_VALUE;
     if (!descriptor->workspace1 ||
         !descriptor->workspace1_size ||
-        overlaps(workspace, required, descriptor->workspace1,
+        nvk_cusparse_overlaps(workspace, required, descriptor->workspace1,
                  descriptor->workspace1_size))
         return CUSPARSE_STATUS_INVALID_VALUE;
 
@@ -2455,20 +2472,20 @@ cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_copy(
         (!call.c->indices || !call.c->values)))
         return CUSPARSE_STATUS_INVALID_VALUE;
     size_t offsets_span = 0, indices_span = 0, values_span = 0;
-    if (!device_span(call.c->offsets, (uint64_t)call.c->rows + 1u,
+    if (!nvk_cusparse_device_span(call.c->offsets, (uint64_t)call.c->rows + 1u,
                      index_size(call.c->offset_type), &offsets_span) ||
-        !device_span(call.c->indices, (uint64_t)descriptor->result_nnz,
+        !nvk_cusparse_device_span(call.c->indices, (uint64_t)descriptor->result_nnz,
                      index_size(call.c->index_type), &indices_span) ||
-        !device_span(call.c->values, (uint64_t)descriptor->result_nnz,
+        !nvk_cusparse_device_span(call.c->values, (uint64_t)descriptor->result_nnz,
                      scalar_size(compute_type), &values_span) ||
-        overlaps(call.c->offsets, offsets_span, call.c->indices, indices_span) ||
-        overlaps(call.c->offsets, offsets_span, call.c->values, values_span) ||
-        overlaps(call.c->indices, indices_span, call.c->values, values_span) ||
-        overlaps(call.c->offsets, offsets_span, descriptor->workspace2,
+        nvk_cusparse_overlaps(call.c->offsets, offsets_span, call.c->indices, indices_span) ||
+        nvk_cusparse_overlaps(call.c->offsets, offsets_span, call.c->values, values_span) ||
+        nvk_cusparse_overlaps(call.c->indices, indices_span, call.c->values, values_span) ||
+        nvk_cusparse_overlaps(call.c->offsets, offsets_span, descriptor->workspace2,
                  descriptor->workspace2_size) ||
-        overlaps(call.c->indices, indices_span, descriptor->workspace2,
+        nvk_cusparse_overlaps(call.c->indices, indices_span, descriptor->workspace2,
                  descriptor->workspace2_size) ||
-        overlaps(call.c->values, values_span, descriptor->workspace2,
+        nvk_cusparse_overlaps(call.c->values, values_span, descriptor->workspace2,
                  descriptor->workspace2_size))
         return CUSPARSE_STATUS_INVALID_VALUE;
 

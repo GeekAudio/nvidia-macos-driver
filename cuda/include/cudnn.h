@@ -140,6 +140,22 @@ typedef enum {
   CUDNN_PROPAGATE_NAN = 1
 } cudnnNanPropagation_t;
 
+/* cuDNN 9 CTC loss normalization and out-of-bounds gradient behavior. */
+typedef enum {
+  CUDNN_LOSS_NORMALIZATION_NONE = 0,
+  CUDNN_LOSS_NORMALIZATION_SOFTMAX = 1
+} cudnnLossNormalizationMode_t;
+
+typedef enum {
+  CUDNN_CTC_ZERO_OOB_GRADIENTS = 0,
+  CUDNN_CTC_SKIP_OOB_GRADIENTS = 1
+} cudnnCTCGradMode_t;
+
+typedef enum {
+  CUDNN_CTC_LOSS_ALGO_DETERMINISTIC = 0,
+  CUDNN_CTC_LOSS_ALGO_NON_DETERMINISTIC = 1
+} cudnnCTCLossAlgo_t;
+
 typedef enum {
   CUDNN_OP_TENSOR_ADD = 0,
   CUDNN_OP_TENSOR_MUL = 1,
@@ -282,6 +298,7 @@ typedef struct cudnnRNNStruct *cudnnRNNDescriptor_t;
 struct cudnnRNNDataStruct;
 typedef struct cudnnRNNDataStruct *cudnnRNNDataDescriptor_t;
 typedef struct cudnnSpatialTransformerStruct *cudnnSpatialTransformerDescriptor_t;
+typedef struct cudnnCTCLossStruct *cudnnCTCLossDescriptor_t;
 
 typedef enum {
   CUDNN_SEQDATA_TIME_DIM = 0,
@@ -1225,6 +1242,82 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardFilter(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardBias(
     cudnnHandle_t handle, const void *alpha, const cudnnTensorDescriptor_t dy_desc,
     const void *dy, const void *beta, const cudnnTensorDescriptor_t db_desc, void *db);
+
+/* cuDNN 9.28.1 CTC loss descriptor and time-major FP32 execution ABI. */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnCreateCTCLossDescriptor(cudnnCTCLossDescriptor_t *ctc_loss_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnDestroyCTCLossDescriptor(cudnnCTCLossDescriptor_t ctc_loss_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnSetCTCLossDescriptor(cudnnCTCLossDescriptor_t ctc_loss_desc,
+                          cudnnDataType_t compute_type);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnSetCTCLossDescriptorEx(cudnnCTCLossDescriptor_t ctc_loss_desc,
+                             cudnnDataType_t compute_type,
+                             cudnnLossNormalizationMode_t normalization,
+                             cudnnNanPropagation_t gradient_mode);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnSetCTCLossDescriptor_v8(cudnnCTCLossDescriptor_t ctc_loss_desc,
+                              cudnnDataType_t compute_type,
+                              cudnnLossNormalizationMode_t normalization,
+                              cudnnNanPropagation_t gradient_mode,
+                              int max_label_length);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnSetCTCLossDescriptor_v9(cudnnCTCLossDescriptor_t ctc_loss_desc,
+                              cudnnDataType_t compute_type,
+                              cudnnLossNormalizationMode_t normalization,
+                              cudnnCTCGradMode_t gradient_mode,
+                              int max_label_length);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetCTCLossDescriptor(cudnnCTCLossDescriptor_t ctc_loss_desc,
+                          cudnnDataType_t *compute_type);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetCTCLossDescriptorEx(cudnnCTCLossDescriptor_t ctc_loss_desc,
+                             cudnnDataType_t *compute_type,
+                             cudnnLossNormalizationMode_t *normalization,
+                             cudnnNanPropagation_t *gradient_mode);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetCTCLossDescriptor_v8(cudnnCTCLossDescriptor_t ctc_loss_desc,
+                              cudnnDataType_t *compute_type,
+                              cudnnLossNormalizationMode_t *normalization,
+                              cudnnNanPropagation_t *gradient_mode,
+                              int *max_label_length);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetCTCLossDescriptor_v9(cudnnCTCLossDescriptor_t ctc_loss_desc,
+                              cudnnDataType_t *compute_type,
+                              cudnnLossNormalizationMode_t *normalization,
+                              cudnnCTCGradMode_t *gradient_mode,
+                              int *max_label_length);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetCTCLossWorkspaceSize(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t probs_desc,
+    const cudnnTensorDescriptor_t gradients_desc, const int *labels,
+    const int *label_lengths, const int *input_lengths,
+    cudnnCTCLossAlgo_t algo, cudnnCTCLossDescriptor_t ctc_loss_desc,
+    size_t *size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetCTCLossWorkspaceSize_v8(
+    cudnnHandle_t handle, cudnnCTCLossAlgo_t algo,
+    cudnnCTCLossDescriptor_t ctc_loss_desc,
+    const cudnnTensorDescriptor_t probs_desc,
+    const cudnnTensorDescriptor_t gradients_desc, size_t *size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnCTCLoss(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t probs_desc,
+    const void *probs, const int host_labels[],
+    const int host_label_lengths[], const int host_input_lengths[],
+    void *costs, const cudnnTensorDescriptor_t gradients_desc,
+    void *gradients, cudnnCTCLossAlgo_t algo,
+    cudnnCTCLossDescriptor_t ctc_loss_desc, void *workspace,
+    size_t workspace_size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnCTCLoss_v8(
+    cudnnHandle_t handle, cudnnCTCLossAlgo_t algo,
+    cudnnCTCLossDescriptor_t ctc_loss_desc,
+    const cudnnTensorDescriptor_t probs_desc, const void *probs,
+    const int labels[], const int label_lengths[], const int input_lengths[],
+    void *costs, const cudnnTensorDescriptor_t gradients_desc,
+    void *gradients, size_t workspace_size_in_bytes, void *workspace);
 
 /* cuDNN 9 exposes the graph API from the master header. Keep the same direct
  * include behavior while retaining cudnn_graph.h as an independent entrypoint. */

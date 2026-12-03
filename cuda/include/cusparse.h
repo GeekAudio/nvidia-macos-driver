@@ -47,6 +47,13 @@ typedef enum {
 } cusparseIndexBase_t;
 
 typedef enum {
+    CUSPARSE_MATRIX_TYPE_GENERAL = 0,
+    CUSPARSE_MATRIX_TYPE_SYMMETRIC = 1,
+    CUSPARSE_MATRIX_TYPE_HERMITIAN = 2,
+    CUSPARSE_MATRIX_TYPE_TRIANGULAR = 3
+} cusparseMatrixType_t;
+
+typedef enum {
     CUSPARSE_OPERATION_NON_TRANSPOSE = 0,
     CUSPARSE_OPERATION_TRANSPOSE = 1,
     CUSPARSE_OPERATION_CONJUGATE_TRANSPOSE = 2
@@ -104,6 +111,10 @@ typedef enum {
 } cusparseSpGEMMAlg_t;
 
 typedef enum {
+    CUSPARSE_SDDMM_ALG_DEFAULT = 0
+} cusparseSDDMMAlg_t;
+
+typedef enum {
     CUSPARSE_FILL_MODE_LOWER = 0,
     CUSPARSE_FILL_MODE_UPPER = 1
 } cusparseFillMode_t;
@@ -128,6 +139,7 @@ typedef enum {
 } cusparseSpSVUpdate_t;
 
 typedef struct cusparseContext *cusparseHandle_t;
+typedef struct cusparseMatDescr *cusparseMatDescr_t;
 typedef struct cusparseSpMatDescr *cusparseSpMatDescr_t;
 typedef const struct cusparseSpMatDescr *cusparseConstSpMatDescr_t;
 typedef struct cusparseDnVecDescr *cusparseDnVecDescr_t;
@@ -147,6 +159,29 @@ cusparseStatus_t CUSPARSEAPI cusparseSetStream(cusparseHandle_t handle, cudaStre
 cusparseStatus_t CUSPARSEAPI cusparseGetStream(cusparseHandle_t handle, cudaStream_t *stream);
 cusparseStatus_t CUSPARSEAPI cusparseSetPointerMode(cusparseHandle_t handle, cusparsePointerMode_t mode);
 cusparseStatus_t CUSPARSEAPI cusparseGetPointerMode(cusparseHandle_t handle, cusparsePointerMode_t *mode);
+
+/* Legacy matrix-descriptor metadata used by the deprecated sparse routines. */
+cusparseStatus_t CUSPARSEAPI cusparseCreateMatDescr(cusparseMatDescr_t *descrA);
+cusparseStatus_t CUSPARSEAPI cusparseDestroyMatDescr(cusparseMatDescr_t descrA);
+cusparseStatus_t CUSPARSEAPI cusparseSetMatType(cusparseMatDescr_t descrA,
+                                                  cusparseMatrixType_t type);
+cusparseMatrixType_t CUSPARSEAPI cusparseGetMatType(const cusparseMatDescr_t descrA);
+cusparseStatus_t CUSPARSEAPI cusparseSetMatFillMode(cusparseMatDescr_t descrA,
+                                                      cusparseFillMode_t fillMode);
+cusparseFillMode_t CUSPARSEAPI cusparseGetMatFillMode(const cusparseMatDescr_t descrA);
+cusparseStatus_t CUSPARSEAPI cusparseSetMatDiagType(cusparseMatDescr_t descrA,
+                                                     cusparseDiagType_t diagType);
+cusparseDiagType_t CUSPARSEAPI cusparseGetMatDiagType(const cusparseMatDescr_t descrA);
+cusparseStatus_t CUSPARSEAPI cusparseSetMatIndexBase(cusparseMatDescr_t descrA,
+                                                       cusparseIndexBase_t base);
+cusparseIndexBase_t CUSPARSEAPI cusparseGetMatIndexBase(const cusparseMatDescr_t descrA);
+
+/* Legacy asynchronous sparse-format utilities. */
+cusparseStatus_t CUSPARSEAPI cusparseCreateIdentityPermutation(
+    cusparseHandle_t handle, int n, int *p);
+cusparseStatus_t CUSPARSEAPI cusparseXcoo2csr(
+    cusparseHandle_t handle, const int *cooRowInd, int nnz, int m,
+    int *csrSortedRowPtr, cusparseIndexBase_t idxBase);
 
 cusparseStatus_t CUSPARSEAPI cusparseCreateCsr(
     cusparseSpMatDescr_t *matrix, int64_t rows, int64_t cols, int64_t nnz,
@@ -285,6 +320,26 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMM(
     const void *alpha, cusparseConstSpMatDescr_t a, cusparseConstDnMatDescr_t b,
     const void *beta, cusparseDnMatDescr_t c, cudaDataType compute,
     cusparseSpMMAlg_t algorithm, void *workspace);
+
+/* Implemented SDDMM subset: real FP32/FP64 CSR or COO values, 32/64-bit
+ * indices, zero/one index bases, row/column-major dense operands, real
+ * N/T/C operations, host/device alpha and beta, and ALG_DEFAULT. No external
+ * workspace or preprocess state is required. */
+cusparseStatus_t CUSPARSEAPI cusparseSDDMM_bufferSize(
+    cusparseHandle_t handle, cusparseOperation_t op_a, cusparseOperation_t op_b,
+    const void *alpha, cusparseConstDnMatDescr_t a, cusparseConstDnMatDescr_t b,
+    const void *beta, cusparseSpMatDescr_t c, cudaDataType compute,
+    cusparseSDDMMAlg_t algorithm, size_t *bytes);
+cusparseStatus_t CUSPARSEAPI cusparseSDDMM_preprocess(
+    cusparseHandle_t handle, cusparseOperation_t op_a, cusparseOperation_t op_b,
+    const void *alpha, cusparseConstDnMatDescr_t a, cusparseConstDnMatDescr_t b,
+    const void *beta, cusparseSpMatDescr_t c, cudaDataType compute,
+    cusparseSDDMMAlg_t algorithm, void *workspace);
+cusparseStatus_t CUSPARSEAPI cusparseSDDMM(
+    cusparseHandle_t handle, cusparseOperation_t op_a, cusparseOperation_t op_b,
+    const void *alpha, cusparseConstDnMatDescr_t a, cusparseConstDnMatDescr_t b,
+    const void *beta, cusparseSpMatDescr_t c, cudaDataType compute,
+    cusparseSDDMMAlg_t algorithm, void *workspace);
 
 /* Supported SpGEMM path: non-transposed CSR x CSR, FP32/FP64, 32/64-bit
  * row offsets and column indices, and the DEFAULT or deterministic CSR

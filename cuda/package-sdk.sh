@@ -411,6 +411,8 @@ required_build_files=(
     cudnn_graph_cuda
     cudnn_spatial_transformer_gpu
     cudnn_runtime_error
+    cudnn_gnn_agg_simple_cuda
+    cudnn_ctc_gpu_regression
     cudnn_seq_data
     cudnn_error_callback
     cudnn_transform_tensor
@@ -449,6 +451,8 @@ required_build_files=(
     cusparse_spmm
     cusparse_coo
     cusparse_spsv
+    cusparse_legacy_gpu
+    cusparse_sddmm_gpu
     cusparse_spgemm
     cusolver_cholesky
     cusolver_potri
@@ -529,6 +533,7 @@ copy_source cuda/include/cublasLt.h include/cublasLt.h
 copy_source cuda/include/cudnn.h include/cudnn.h
 copy_source cuda/include/cudnn_graph.h include/cudnn_graph.h
 copy_source cuda/include/cudnn_backend.h include/cudnn_backend.h
+copy_source cuda/include/cudnn_gnn_ops.h include/cudnn_gnn_ops.h
 copy_source cuda/include/cufft.h include/cufft.h
 copy_source cuda/include/cufftXt.h include/cufftXt.h
 copy_source cuda/include/curand.h include/curand.h
@@ -591,6 +596,14 @@ copy_source cuda/tests/cudnn_spatial_transformer_oracle.c tests/cudnn_spatial_tr
 copy_source cuda/tests/cudnn_spatial_transformer_official_abi.c tests/cudnn_spatial_transformer_official_abi.c
 copy_source cuda/tests/cudnn_runtime_error.c tests/cudnn_runtime_error.c
 copy_source cuda/cudnn_spatial_transformer.c cuda/cudnn_spatial_transformer.c
+copy_source cuda/cudnn_gnn_ops.c cuda/cudnn_gnn_ops.c
+copy_source cuda/tests/cudnn_gnn_agg_simple_cuda.c tests/cudnn_gnn_agg_simple_cuda.c
+copy_source cuda/tests/cudnn_gnn_agg_simple_cpu_oracle.c tests/cudnn_gnn_agg_simple_cpu_oracle.c
+copy_source cuda/tests/cudnn_gnn_agg_simple_official_abi.c tests/cudnn_gnn_agg_simple_official_abi.c
+copy_source cuda/cudnn_ctc.c cuda/cudnn_ctc.c
+copy_source cuda/tests/cudnn_ctc_gpu_regression.c tests/cudnn_ctc_gpu_regression.c
+copy_source cuda/tests/cudnn_ctc_cpu_oracle.c tests/cudnn_ctc_cpu_oracle.c
+copy_source cuda/tests/cudnn_ctc_official_abi.c tests/cudnn_ctc_official_abi.c
 copy_source cuda/tests/cudnn_seq_data.c tests/cudnn_seq_data.c
 copy_source cuda/tests/cudnn_error_callback.c tests/cudnn_error_callback.c
 copy_source cuda/tests/cudnn_transform_tensor.c tests/cudnn_transform_tensor.c
@@ -694,6 +707,17 @@ copy_source cuda/tests/cusparse_spsv.c tests/cusparse_spsv.c
 copy_source cuda/tests/cusparse_spgemm.c tests/cusparse_spgemm.c
 copy_source cuda/tests/cusparse_test_util.h tests/cusparse_test_util.h
 copy_source cuda/cusparse_api.c cuda/cusparse_api.c
+copy_source cuda/cusparse_internal.h cuda/cusparse_internal.h
+copy_source cuda/cusparse_legacy.c cuda/cusparse_legacy.c
+copy_source cuda/tests/cusparse_legacy_gpu.c tests/cusparse_legacy_gpu.c
+copy_source cuda/tests/cusparse_legacy_descriptor_cpu.c tests/cusparse_legacy_descriptor_cpu.c
+copy_source cuda/tests/cusparse_legacy_official_abi.c tests/cusparse_legacy_official_abi.c
+copy_source cuda/cusparse_sddmm.c cuda/cusparse_sddmm.c
+copy_source cuda/tests/cusparse_sddmm_gpu.c tests/cusparse_sddmm_gpu.c
+copy_source cuda/tests/cusparse_sddmm_oracle.c tests/cusparse_sddmm_oracle.c
+copy_source cuda/tests/cusparse_sddmm_oracle.h tests/cusparse_sddmm_oracle.h
+copy_source cuda/tests/cusparse_sddmm_oracle_test.c tests/cusparse_sddmm_oracle_test.c
+copy_source cuda/tests/cusparse_sddmm_official_abi.c tests/cusparse_sddmm_official_abi.c
 copy_source cuda/tests/cusolver_cholesky.c tests/cusolver_cholesky.c
 copy_source cuda/tests/cusolver_potri.c tests/cusolver_potri.c
 copy_source cuda/tests/cusolver_lu.c tests/cusolver_lu.c
@@ -786,6 +810,18 @@ for spatial_file in spatial_transformer_f32.cu spatial_transformer_f32.ptx spati
 done
 for spatial_script in build_spatial_transformer_f32_ptx.sh build_spatial_transformer_f32_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$spatial_script" "cuda/kernels/cudnn/$spatial_script" 755
+done
+for gnn_file in gnn_agg_simple_f32.cu gnn_agg_simple_f32.ptx gnn_agg_simple_f32.sm_86.cubin gnn_agg_simple_abi.h; do
+    copy_source "cuda/kernels/cudnn/$gnn_file" "cuda/kernels/cudnn/$gnn_file"
+done
+for gnn_script in build_gnn_agg_simple_f32_ptx.sh build_gnn_agg_simple_f32_cubin.sh; do
+    copy_source "cuda/kernels/cudnn/$gnn_script" "cuda/kernels/cudnn/$gnn_script" 755
+done
+for ctc_file in ctc_f32.cu ctc_f32.ptx ctc_f32.sm_86.cubin ctc_f32_abi.h; do
+    copy_source "cuda/kernels/cudnn/$ctc_file" "cuda/kernels/cudnn/$ctc_file"
+done
+for ctc_script in build_ctc_f32_ptx.sh build_ctc_f32_cubin.sh; do
+    copy_source "cuda/kernels/cudnn/$ctc_script" "cuda/kernels/cudnn/$ctc_script" 755
 done
 for conv_file in conv3d.cu conv3d.ptx conv3d.sm_86.cubin conv3d_abi.h \
                  conv_bias.cu conv_bias.ptx conv_bias.sm_86.cubin conv_bias_abi.h; do
@@ -894,6 +930,14 @@ for file in spsv_abi.h spsv.cu spsv.ptx spsv.sm_86.cubin; do
     copy_source "cuda/kernels/cusparse/$file" "cuda/kernels/cusparse/$file"
 done
 copy_source cuda/kernels/cusparse/rebuild-spsv.sh cuda/kernels/cusparse/rebuild-spsv.sh 755
+for file in legacy_abi.h legacy.cu legacy.ptx legacy.sm_86.cubin; do
+    copy_source "cuda/kernels/cusparse/$file" "cuda/kernels/cusparse/$file"
+done
+copy_source cuda/kernels/cusparse/rebuild-legacy.sh cuda/kernels/cusparse/rebuild-legacy.sh 755
+for file in sddmm_abi.h sddmm.cu sddmm.ptx sddmm.sm_86.cubin; do
+    copy_source "cuda/kernels/cusparse/$file" "cuda/kernels/cusparse/$file"
+done
+copy_source cuda/kernels/cusparse/rebuild-sddmm.sh cuda/kernels/cusparse/rebuild-sddmm.sh 755
 for file in spgemm_abi.h spgemm.cu spgemm.ptx spgemm.sm_86.cubin; do
     copy_source "cuda/kernels/cusparse/$file" "cuda/kernels/cusparse/$file"
 done
@@ -1538,6 +1582,30 @@ for spec in grid_forward:32 grid_backward:32 sampler_forward:80 sampler_backward
         fail "cuDNN spatial transformer PTX/cubin ABI verification failed: $entry"
 done
 
+gnn_fixture="$REPO_ROOT/cuda/kernels/cudnn/gnn_agg_simple_f32"
+verify_sha256 "$gnn_fixture.ptx" c6203d1078699908b2c40c3ae19f3e5fd2ac3f7bc3e0b6f6cd4a6b4d2525040c
+verify_sha256 "$gnn_fixture.sm_86.cubin" 5d6c67e0826b86ffc7d81b345ff29276613e36a27f133a418923273bb9605722
+for direction in forward backward; do
+    entry="nvk_cudnn_gnn_agg_simple_${direction}_f32_v1"
+    verify_nvptx_fixture "$gnn_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 136 \
+        --ptx "$gnn_fixture.ptx" --cubin "$gnn_fixture.sm_86.cubin" ||
+        fail "cuDNN GNN PTX/cubin ABI verification failed: $entry"
+done
+
+ctc_fixture="$REPO_ROOT/cuda/kernels/cudnn/ctc_f32"
+verify_sha256 "$ctc_fixture.ptx" a7c42f1060ffdfe2f3e2d36915d9f8afacb05f2353379a8ea60a7d47e1b58f06
+verify_sha256 "$ctc_fixture.sm_86.cubin" b12bca70cb3ae671f310d7d706b04f6fa912673fe550c3c974498d5505807db6
+for spec in preprocess:32 loss:96; do
+    entry="nvk_cudnn_ctc_${spec%%:*}_f32_v1"
+    verify_nvptx_fixture "$ctc_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size "${spec##*:}" \
+        --ptx "$ctc_fixture.ptx" --cubin "$ctc_fixture.sm_86.cubin" ||
+        fail "cuDNN CTC PTX/cubin ABI verification failed: $entry"
+done
+
 lrn_fixture="$REPO_ROOT/cuda/kernels/cudnn/lrn_f32"
 verify_sha256 "$lrn_fixture.ptx" ea7a195e1c86a5e381c86a8271e59d0542067d657eb95880626af101055d1c9d
 verify_sha256 "$lrn_fixture.sm_86.cubin" 892a507428a04497bc7c2f65a15452d8e5664b91cebfd93b9896d20344a3045c
@@ -1613,6 +1681,27 @@ for mode in host device; do
         --ptx "$spsv_fixture.ptx" --cubin "$spsv_fixture.sm_86.cubin" ||
         fail "cuSPARSE SpSV $mode PTX/cubin ABI verification failed"
 done
+legacy_sparse_fixture="$REPO_ROOT/cuda/kernels/cusparse/legacy"
+verify_sha256 "$legacy_sparse_fixture.ptx" 1b16796d2d064218da2e82ddc30f41b8833c7e44bbc7714f277b2d51710cee2e
+verify_sha256 "$legacy_sparse_fixture.sm_86.cubin" 1a9e734566cf4313d461145a7b02987422877fe71503a4a2668098f36cc7576a
+for spec in identity_permutation:16 xcoo2csr:32; do
+    entry="nvk_cusparse_${spec%%:*}"
+    verify_nvptx_fixture "$legacy_sparse_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size "${spec##*:}" \
+        --ptx "$legacy_sparse_fixture.ptx" --cubin "$legacy_sparse_fixture.sm_86.cubin" ||
+        fail "cuSPARSE legacy PTX/cubin ABI verification failed: $entry"
+done
+
+sddmm_fixture="$REPO_ROOT/cuda/kernels/cusparse/sddmm"
+verify_sha256 "$sddmm_fixture.ptx" 9bee11716b5bcef9d9311b0dd893b57306811274545288e786b12973fcc6047b
+verify_sha256 "$sddmm_fixture.sm_86.cubin" dfdaf983d1722852a058f35b444b7f8b00f072cc4480b790a1530045a9bbe91c
+verify_nvptx_fixture "$sddmm_fixture.ptx" nvk_cusparse_sddmm
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cusparse_sddmm --parameter-size 176 \
+    --ptx "$sddmm_fixture.ptx" --cubin "$sddmm_fixture.sm_86.cubin" ||
+    fail 'cuSPARSE SDDMM PTX/cubin ABI verification failed'
+
 spgemm_fixture="$REPO_ROOT/cuda/kernels/cusparse/spgemm"
 verify_nvptx_fixture "$spgemm_fixture.ptx" nvk_cusparse_spgemm
 verify_sha256 "$spgemm_fixture.ptx" bb42286117c0a9f57c5e9a47d59aaa457ea9cb2dcaea4129812f7259e49270f5
@@ -1877,6 +1966,8 @@ From this extracted directory, run:
   ./bin/cusparse_spmm
   ./bin/cusparse_coo
   ./bin/cusparse_spsv
+  ./bin/cusparse_legacy_gpu
+  ./bin/cusparse_sddmm_gpu
   ./bin/cusparse_spgemm
   ./bin/cusolver_cholesky
   ./bin/cusolver_potri
@@ -1899,6 +1990,8 @@ From this extracted directory, run:
   ./bin/cudnn_graph_cuda
   ./bin/cudnn_spatial_transformer_gpu
   ./bin/cudnn_runtime_error
+  ./bin/cudnn_gnn_agg_simple_cuda
+  ./bin/cudnn_ctc_gpu_regression
   ./bin/cudnn_seq_data
   ./bin/cudnn_error_callback
   ./bin/cudnn_transform_tensor
@@ -2508,6 +2601,12 @@ for relative_file in \
     cuda/kernels/cusparse/spmm_coo.sm_86.cubin \
     cuda/kernels/cusparse/rebuild-coo.sh \
     bin/cusparse_spsv \
+    bin/cusparse_legacy_gpu \
+    bin/cusparse_sddmm_gpu \
+    tests/cusparse_legacy_gpu.c \
+    cuda/kernels/cusparse/legacy.sm_86.cubin \
+    tests/cusparse_sddmm_gpu.c \
+    cuda/kernels/cusparse/sddmm.sm_86.cubin \
     tests/cusparse_spsv.c \
     cuda/kernels/cusparse/spsv_abi.h \
     cuda/kernels/cusparse/spsv.cu \
@@ -2629,6 +2728,8 @@ for relative_file in \
     bin/cudnn_graph_cuda \
     bin/cudnn_spatial_transformer_gpu \
     bin/cudnn_runtime_error \
+    bin/cudnn_gnn_agg_simple_cuda \
+    bin/cudnn_ctc_gpu_regression \
     bin/cudnn_seq_data \
     bin/cudnn_error_callback \
     bin/cudnn_transform_tensor \
@@ -2700,6 +2801,11 @@ for relative_file in \
     tests/cudnn_graph_cuda.c \
     tests/cudnn_spatial_transformer_gpu.c \
     tests/cudnn_runtime_error.c \
+    tests/cudnn_gnn_agg_simple_cuda.c \
+    include/cudnn_gnn_ops.h \
+    cuda/kernels/cudnn/gnn_agg_simple_f32.sm_86.cubin \
+    tests/cudnn_ctc_gpu_regression.c \
+    cuda/kernels/cudnn/ctc_f32.sm_86.cubin \
     cuda/kernels/cudnn/spatial_transformer_f32.sm_86.cubin \
     tests/cudnn_seq_data.c \
     tests/cudnn_error_callback.c \

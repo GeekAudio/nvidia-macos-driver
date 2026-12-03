@@ -16,6 +16,8 @@ CURAND_KERNEL = kernels/curand/curand_philox.sm_86.cubin
 SPARSE = $(OUT)/libcusparse_nvk.dylib
 SPGEMM_KERNEL = kernels/cusparse/spgemm.sm_86.cubin
 SPSV_KERNEL = kernels/cusparse/spsv.sm_86.cubin
+SPARSE_LEGACY_KERNEL = kernels/cusparse/legacy.sm_86.cubin
+SPARSE_SDDMM_KERNEL = kernels/cusparse/sddmm.sm_86.cubin
 SPMV_COO_KERNEL = kernels/cusparse/spmv_coo.sm_86.cubin
 SPMM_COO_KERNEL = kernels/cusparse/spmm_coo.sm_86.cubin
 SOLVER = $(OUT)/libcusolver_nvk.dylib
@@ -63,6 +65,8 @@ DNN_OP_TENSOR_KERNEL = kernels/cudnn/op_tensor_f32.sm_86.cubin
 DNN_TRANSFORM_TENSOR_KERNEL = kernels/cudnn/transform_tensor_f32.sm_86.cubin
 DNN_IM2COL_KERNEL = kernels/cudnn/im2col_f32.sm_86.cubin
 DNN_SPATIAL_KERNEL = kernels/cudnn/spatial_transformer_f32.sm_86.cubin
+DNN_GNN_AGG_KERNEL = kernels/cudnn/gnn_agg_simple_f32.sm_86.cubin
+DNN_CTC_KERNEL = kernels/cudnn/ctc_f32.sm_86.cubin
 DNN_LRN_KERNEL = kernels/cudnn/lrn_f32.sm_86.cubin
 DNN_REDUCE_KERNEL = kernels/cudnn/reduce_f32.sm_86.cubin
 DNN_DROPOUT_KERNEL = kernels/cudnn/dropout_f32.sm_86.cubin
@@ -77,13 +81,17 @@ DNN_SOURCES = cudnn_api.c cudnn_error.c cudnn_backend.c cudnn_graph_plan.c cudnn
 DNN_SOURCES += cudnn_lrn.c cudnn_reduce.c cudnn_dropout.c
 DNN_SOURCES += cudnn_seq_data.c cudnn_transform_ex.c cudnn_im2col.c cudnn_normalization.c cudnn_rnn_descriptor.c
 DNN_SOURCES += cudnn_spatial_transformer.c
+DNN_SOURCES += cudnn_gnn_ops.c cudnn_ctc.c
 DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h include/library_types.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/pointwise_abi.h kernels/cudnn/batchnorm_inference_f32_abi.h kernels/cudnn/batchnorm_training_f32_abi.h kernels/cudnn/batchnorm_graph_f32_abi.h kernels/cudnn/norm_forward_abi.h kernels/cudnn/tensor_fill_f32_abi.h kernels/cudnn/tensor_update_f32_abi.h kernels/cudnn/op_tensor_f32_abi.h kernels/cudnn/sdpa_forward_abi.h kernels/cudnn/sdpa_backward_abi.h kernels/cudnn/norm_backward_abi.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
 DNN_HEADERS += kernels/cudnn/transform_tensor_abi.h kernels/cudnn/lrn_f32_abi.h kernels/cudnn/reduce_f32_abi.h
 DNN_HEADERS += kernels/cudnn/dropout_f32_abi.h kernels/cudnn/im2col_f32_abi.h
 DNN_HEADERS += kernels/cudnn/spatial_transformer_f32_abi.h
+DNN_HEADERS += include/cudnn_gnn_ops.h kernels/cudnn/gnn_agg_simple_abi.h
+DNN_HEADERS += kernels/cudnn/ctc_f32_abi.h
 DNN_LEGACY_TESTS = $(addprefix $(OUT)/,cudnn_metadata cudnn_transform_tensor cudnn_transform_tensor_ex cudnn_lrn_reference cudnn_reduce cudnn_convolution_bias_activation cudnn_dropout cudnn_batchnorm_ex cudnn_seq_data cudnn_error_callback)
 DNN_LEGACY_TESTS += $(OUT)/cudnn_im2col $(OUT)/cudnn_normalization $(OUT)/cudnn_derive_filter_regression $(OUT)/cudnn_rnn_descriptor
 DNN_LEGACY_TESTS += $(OUT)/cudnn_spatial_transformer_gpu $(OUT)/cudnn_runtime_error
+DNN_LEGACY_TESTS += $(OUT)/cudnn_gnn_agg_simple_cuda $(OUT)/cudnn_ctc_gpu_regression
 WARNINGS = -Wall -Wextra -Werror
 LOCAL_LINK = -L"$(OUT)" -Wl,-rpath,@loader_path
 DRIVER_SOURCES = backend.c va_guard.c cuda_subset.c cuda_graph.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c driver_entrypoints.c driver_copy3d.c
@@ -97,6 +105,7 @@ ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(O
 all: $(OUT)/driver_copy2d $(OUT)/driver_copy2d_ptds $(OUT)/cusolver_potri $(OUT)/cublas_reductions_double $(OUT)/nvrtc_pch_artifact $(OUT)/cusolver_ormqr $(OUT)/driver_copy3d $(OUT)/driver_copy3d_ptds $(OUT)/cublas_vectors_double $(OUT)/cusparse_spsv $(OUT)/cusparse_spgemm $(OUT)/fft_plan_many $(OUT)/cudnn_tensor_utilities $(OUT)/cublas_reductions $(OUT)/cusolver_orgqr $(OUT)/cublas_vectors $(OUT)/cusparse_coo $(OUT)/fft_double $(OUT)/cudnn_op_tensor $(OUT)/cusolver_qr $(OUT)/nvrtc_extended_abi $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds $(OUT)/curand_philox
 all: $(OUT)/driver_vmm $(OUT)/runtime_graph_dependencies $(OUT)/graph_dot $(OUT)/fft_xt_workarea
 all: $(DNN_LEGACY_TESTS)
+all: $(OUT)/cusparse_legacy_gpu $(OUT)/cusparse_sddmm_gpu
 all: $(OUT)/cudnn_graph_cuda
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
@@ -165,15 +174,15 @@ $(OUT)/curand_philox: tests/curand_philox.c include/curand.h $(OUT)/libcurand.dy
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
 	    $(LOCAL_LINK) -lcurand -lcudart $(LDFLAGS) -o "$@"
 
-$(SPARSE): Makefile cusparse_api.c kernels/cusparse/spmv_abi.h kernels/cusparse/spmm_abi.h kernels/cusparse/coo_abi.h kernels/cusparse/spsv_abi.h $(SPSV_KERNEL) kernels/cusparse/spgemm_abi.h $(SPGEMM_KERNEL) include/cusparse.h include/library_types.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
+$(SPARSE): Makefile cusparse_api.c cusparse_legacy.c cusparse_sddmm.c cusparse_internal.h kernels/cusparse/spmv_abi.h kernels/cusparse/spmm_abi.h kernels/cusparse/coo_abi.h kernels/cusparse/spsv_abi.h $(SPSV_KERNEL) kernels/cusparse/spgemm_abi.h $(SPGEMM_KERNEL) kernels/cusparse/legacy_abi.h $(SPARSE_LEGACY_KERNEL) kernels/cusparse/sddmm_abi.h $(SPARSE_SDDMM_KERNEL) include/cusparse.h include/library_types.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcusparse_nvk.dylib '-Wl,-exported_symbol,_cusparse*' \
-	    cusparse_api.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
+	    cusparse_api.c cusparse_legacy.c cusparse_sddmm.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
 $(OUT)/libcusparse.dylib: $(SPARSE)
 	ln -sfn libcusparse_nvk.dylib "$@"
 
-$(OUT)/cusparse_spmv $(OUT)/cusparse_spmm $(OUT)/cusparse_coo $(OUT)/cusparse_spsv $(OUT)/cusparse_spgemm: $(OUT)/%: tests/%.c tests/cusparse_test_util.h include/cusparse.h include/library_types.h $(OUT)/libcusparse.dylib $(OUT)/libcudart.dylib
+$(OUT)/cusparse_spmv $(OUT)/cusparse_spmm $(OUT)/cusparse_coo $(OUT)/cusparse_spsv $(OUT)/cusparse_spgemm $(OUT)/cusparse_legacy_gpu: $(OUT)/%: tests/%.c tests/cusparse_test_util.h include/cusparse.h include/library_types.h $(OUT)/libcusparse.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
 	    $(LOCAL_LINK) -lcusparse -lcudart $(LDFLAGS) -o "$@"
 
@@ -182,6 +191,11 @@ $(OUT)/cusparse_spmm: kernels/cusparse/spmm.sm_86.cubin
 $(OUT)/cusparse_coo: $(SPMV_COO_KERNEL) $(SPMM_COO_KERNEL)
 $(OUT)/cusparse_spsv: $(SPSV_KERNEL)
 $(OUT)/cusparse_spgemm: $(SPGEMM_KERNEL)
+$(OUT)/cusparse_legacy_gpu: $(SPARSE_LEGACY_KERNEL)
+
+$(OUT)/cusparse_sddmm_gpu: tests/cusparse_sddmm_gpu.c tests/cusparse_sddmm_oracle.c tests/cusparse_sddmm_oracle.h tests/cusparse_test_util.h include/cusparse.h $(OUT)/libcusparse.dylib $(OUT)/libcudart.dylib $(SPARSE_SDDMM_KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" tests/cusparse_sddmm_oracle.c \
+	    $(LOCAL_LINK) -lcusparse -lcudart $(LDFLAGS) -o "$@"
 
 $(SOLVER): Makefile cusolver_api.c kernels/cusolver/cholesky_abi.h kernels/cusolver/cholesky.sm_86.cubin kernels/cusolver/lu_abi.h kernels/cusolver/lu.sm_86.cubin kernels/cusolver/geqrf_abi.h $(SOLVER_QR_KERNEL) kernels/cusolver/orgqr_abi.h $(SOLVER_ORGQR_KERNEL) kernels/cusolver/ormqr_abi.h $(SOLVER_ORMQR_KERNEL) kernels/cusolver/potri_abi.h $(SOLVER_POTRI_KERNEL) include/cusolver_common.h include/cusolverDn.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
@@ -502,6 +516,8 @@ $(OUT)/cudnn_transform_tensor_ex: $(DNN_TRANSFORM_TENSOR_KERNEL)
 $(OUT)/cudnn_derive_filter_regression: $(DNN_TRANSFORM_TENSOR_KERNEL)
 $(OUT)/cudnn_im2col: $(DNN_IM2COL_KERNEL)
 $(OUT)/cudnn_spatial_transformer_gpu: $(DNN_SPATIAL_KERNEL)
+$(OUT)/cudnn_gnn_agg_simple_cuda: $(DNN_GNN_AGG_KERNEL)
+$(OUT)/cudnn_ctc_gpu_regression: $(DNN_CTC_KERNEL) tests/cudnn_ctc_cpu_oracle.c
 $(OUT)/cudnn_runtime_error: $(DNN_BATCHNORM_TRAINING_KERNEL)
 $(OUT)/cudnn_normalization: $(DNN_BATCHNORM_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL)
 $(OUT)/cudnn_lrn_reference: CUDNN_TEST_CPPFLAGS = -DNVK_CUDNN_LRN_GPU_TEST -ffp-contract=off
@@ -653,6 +669,8 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	"$(OUT)/cudnn_rnn_descriptor"
 	NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" "$(OUT)/cudnn_graph_cuda"
 	NVK_CUDNN_SPATIAL_TRANSFORMER_CUBIN="$(abspath $(DNN_SPATIAL_KERNEL))" "$(OUT)/cudnn_spatial_transformer_gpu"
+	NVK_CUDNN_GNN_AGG_SIMPLE_CUBIN="$(abspath $(DNN_GNN_AGG_KERNEL))" "$(OUT)/cudnn_gnn_agg_simple_cuda"
+	NVK_CUDNN_CTC_CUBIN="$(abspath $(DNN_CTC_KERNEL))" "$(OUT)/cudnn_ctc_gpu_regression"
 	NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" "$(OUT)/cudnn_runtime_error"
 	"$(OUT)/cudnn_seq_data"
 	"$(OUT)/cudnn_error_callback"
@@ -682,6 +700,8 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUSPARSE_SPMM_CUBIN="$(abspath kernels/cusparse/spmm.sm_86.cubin)" "$(OUT)/cusparse_spmm"
 	NVK_CUSPARSE_SPMV_COO_CUBIN="$(abspath $(SPMV_COO_KERNEL))" NVK_CUSPARSE_SPMM_COO_CUBIN="$(abspath $(SPMM_COO_KERNEL))" "$(OUT)/cusparse_coo"
 	NVK_CUSPARSE_SPSV_CUBIN="$(abspath $(SPSV_KERNEL))" "$(OUT)/cusparse_spsv"
+	NVK_CUSPARSE_LEGACY_CUBIN="$(abspath $(SPARSE_LEGACY_KERNEL))" "$(OUT)/cusparse_legacy_gpu"
+	NVK_CUSPARSE_SDDMM_CUBIN="$(abspath $(SPARSE_SDDMM_KERNEL))" "$(OUT)/cusparse_sddmm_gpu"
 	NVK_CUSPARSE_SPGEMM_CUBIN="$(abspath $(SPGEMM_KERNEL))" "$(OUT)/cusparse_spgemm"
 	NVK_CUSOLVER_CUBIN="$(abspath $(SOLVER_KERNEL))" "$(OUT)/cusolver_cholesky"
 	NVK_CUSOLVER_CUBIN="$(abspath $(SOLVER_KERNEL))" NVK_CUSOLVER_POTRI_CUBIN="$(abspath $(SOLVER_POTRI_KERNEL))" "$(OUT)/cusolver_potri"

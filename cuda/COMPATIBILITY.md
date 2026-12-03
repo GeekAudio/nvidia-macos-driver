@@ -315,6 +315,22 @@ matrix value updates and output guards. The current kernel handles the
 solve serially and reports zero external workspace.
 [Hardware test](tests/cusparse_spsv.c)
 
+### cuSPARSE SDDMM and legacy conversion
+
+SDDMM supports real FP32/FP64 CSR or COO, 32- or 64-bit indices, both index
+bases, row- and column-major dense inputs, transpose, and host or device
+scalars. Its buffer-size query returns zero external workspace. RTX 3080
+tests built with the official cuSPARSE 12.5.10.65 headers compare three
+CSR/COO cases with a CPU reference and exercise buffer guards.
+[SDDMM test](tests/cusparse_sddmm_gpu.c)
+
+The legacy matrix descriptor exposes its type, fill, diagonal and index
+base attributes. `cusparseXcoo2csr` computes CSR row offsets from sorted
+32-bit COO row indices, and `cusparseCreateIdentityPermutation` writes
+zero-based identity indices. Tests use an explicit stream and cover zero
+and one bases, empty rows, duplicates, short buffers, and a partially
+overlapping allocation. [Legacy cuSPARSE test](tests/cusparse_legacy_gpu.c)
+
 ### cuSPARSE CSR SpGEMM
 
 The staged descriptor, work-estimation, compute and copy APIs support
@@ -587,7 +603,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 174 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. The ADV exports manage sequence and RNN descriptors. RNN, GNN and subquadratic execution remain open. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 190 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. RNN execution, the remaining GNN modes and subquadratic operations remain open. [Export audit](tests/audit-cudnn-exports.py)
 
 `cudnnBackendPopulateCudaGraph` records a finalized plan into an empty CUDA
 graph. `cudnnBackendUpdateCudaGraph` replaces captured pointers for the same
@@ -611,6 +627,20 @@ forward-training overflow through the handle's diagnostic state. The RTX 3080
 regression covers asynchronous polling, stream switching, read-and-clear,
 and BatchNorm capture and replay. During capture the batch-normalization
 kernel omits overflow telemetry. [Runtime error regression](tests/cudnn_runtime_error.c)
+
+CTC supports FP32 loss and gradients for packed time-major tensors of shape
+`[T,N,A]` or the equivalent trailing-singleton `[T,N,A,1]`. The legacy
+interface stages host labels. The v8 interface reads labels and lengths
+from device memory on the selected stream. Official-header RTX 3080 tests
+match a CPU oracle that enumerates valid CTC paths, cover repeated labels
+and varying input lengths, and verify v8 CUDA Graph replay and output
+guards. [CTC regression](tests/cudnn_ctc_gpu_regression.c) · [NVIDIA CTC API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.1/api/cudnn-adv-library.html#cudnnctcloss-v8)
+
+GNN AggSimple supports FP32 SUM and MEAN forward and backward with CSC
+graphs and 32- or 64-bit indices. The RTX 3080 regression uses different
+source and destination counts, node, edge and concatenated features, and
+checks input and output guards. MAX, MIN and graph attention remain open.
+[GNN regression](tests/cudnn_gnn_agg_simple_cuda.c)
 
 Legacy RNN descriptor creation, configuration, clip settings and queries
 support host-side metadata for FP16, FP32 and FP64 data descriptors.

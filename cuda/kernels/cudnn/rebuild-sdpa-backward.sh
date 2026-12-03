@@ -10,7 +10,7 @@ PTXJIT=${PTXJIT:-"$REPO_ROOT/cuda/build/ptxjit"}
 NVJITLINK=${NVJITLINK:-"$REPO_ROOT/cuda/build/nvvm-probe/libnvJitLink.so.12"}
 PYTHON=${PYTHON:-python3}
 OUTPUT_DIR=${1:-$SCRIPT_DIR}
-PARAMETER_BYTES=768
+PARAMETER_BYTES=832
 TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/nvk-cudnn-sdpa-backward.XXXXXX")
 trap 'rm -rf "$TEMP_DIR"' EXIT HUP INT TERM
 

@@ -110,13 +110,14 @@ static bool descriptor_has_attribute(cudnnBackendDescriptorType_t type,
     return (name >= CUDNN_ATTR_OPERATION_SDPA_FWD_QDESC &&
             name <= CUDNN_ATTR_OPERATION_SDPA_FWD_SCALEDESC) ||
            (name >= CUDNN_ATTR_OPERATION_SDPA_FWD_SEQ_LEN_QDESC &&
-            name <= CUDNN_ATTR_OPERATION_SDPA_FWD_SOFTMAX_DESC);
+            name <= CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_PROBABILITY);
   case CUDNN_BACKEND_OPERATION_SDPA_BWD_DESCRIPTOR:
     return (name >= CUDNN_ATTR_OPERATION_SDPA_BWD_QDESC &&
             name <= CUDNN_ATTR_OPERATION_SDPA_BWD_DODDESC) ||
            (name >= CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH &&
             name <= CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH_OUTPUT_UID) ||
-           name == CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_PROBABILITY;
+           (name >= CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_SEED_DESC &&
+            name <= CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_PROBABILITY);
   case CUDNN_BACKEND_OPERATION_DIAGONAL_BAND_MASK_DESCRIPTOR:
     return name >= CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_XDESC &&
            name <= CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_COMPARISON_MODE;
@@ -124,6 +125,12 @@ static bool descriptor_has_attribute(cudnnBackendDescriptorType_t type,
     return (name >= CUDNN_ATTR_OPERATION_SOFTMAX_XDESC &&
             name <= CUDNN_ATTR_OPERATION_SOFTMAX_SUM_EXP_DESC) ||
            name == CUDNN_ATTR_OPERATION_SOFTMAX_STATS_LOG2;
+  case CUDNN_BACKEND_RNG_DESCRIPTOR:
+    return name == CUDNN_ATTR_RNG_DISTRIBUTION ||
+           name == CUDNN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY;
+  case CUDNN_BACKEND_OPERATION_RNG_DESCRIPTOR:
+    return name >= CUDNN_ATTR_OPERATION_RNG_YDESC &&
+           name <= CUDNN_ATTR_OPERATION_RNG_OFFSET_DESC;
   case CUDNN_BACKEND_REDUCTION_DESCRIPTOR:
     return name >= CUDNN_ATTR_REDUCTION_OPERATOR &&
            name <= CUDNN_ATTR_REDUCTION_IS_DETERMINISTIC;
@@ -188,6 +195,9 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   case CUDNN_ATTR_POINTWISE_MODE:
     schema->type = CUDNN_TYPE_POINTWISE_MODE;
     break;
+  case CUDNN_ATTR_RNG_DISTRIBUTION:
+    schema->type = CUDNN_TYPE_RNG_DISTRIBUTION;
+    break;
   case CUDNN_ATTR_REDUCTION_OPERATOR:
     schema->type = CUDNN_TYPE_REDUCTION_OPERATOR_TYPE;
     break;
@@ -224,9 +234,11 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   case CUDNN_ATTR_OPERATION_RESAMPLE_BWD_BETA:
   case CUDNN_ATTR_OPERATION_POINTWISE_ALPHA1:
   case CUDNN_ATTR_OPERATION_POINTWISE_ALPHA2:
+  case CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_PROBABILITY:
   case CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_PROBABILITY:
     schema->type = CUDNN_TYPE_FLOAT;
     break;
+  case CUDNN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY:
   case CUDNN_ATTR_MATMUL_PADDING_VALUE:
     schema->type = CUDNN_TYPE_DOUBLE;
     break;
@@ -330,6 +342,11 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   case CUDNN_ATTR_OPERATION_SDPA_BWD_DVDESC:
   case CUDNN_ATTR_OPERATION_SDPA_BWD_DODDESC:
   case CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH:
+  case CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_SEED_DESC:
+  case CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_OFFSET_DESC:
+  case CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_RNG_DUMP_DESC:
+  case CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_SEED_DESC:
+  case CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_OFFSET_DESC:
   case CUDNN_ATTR_OPERATION_SDPA_FWD_SOFTMAX_DESC:
   case CUDNN_ATTR_OPERATION_SOFTMAX_XDESC:
   case CUDNN_ATTR_OPERATION_SOFTMAX_YDESC:
@@ -339,6 +356,10 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   case CUDNN_ATTR_OPERATION_REDUCTION_XDESC:
   case CUDNN_ATTR_OPERATION_REDUCTION_YDESC:
   case CUDNN_ATTR_OPERATION_REDUCTION_DESC:
+  case CUDNN_ATTR_OPERATION_RNG_YDESC:
+  case CUDNN_ATTR_OPERATION_RNG_SEED:
+  case CUDNN_ATTR_OPERATION_RNG_DESC:
+  case CUDNN_ATTR_OPERATION_RNG_OFFSET_DESC:
   case CUDNN_ATTR_OPERATION_RESHAPE_XDESC:
   case CUDNN_ATTR_OPERATION_RESHAPE_YDESC:
   case CUDNN_ATTR_OPERATION_MATMUL_ADESC:
@@ -534,6 +555,8 @@ static size_t attribute_type_size(cudnnBackendAttributeType_t type)
     return sizeof(cudnnBackendNormFwdPhase_t);
   case CUDNN_TYPE_POINTWISE_MODE:
     return sizeof(cudnnPointwiseMode_t);
+  case CUDNN_TYPE_RNG_DISTRIBUTION:
+    return sizeof(cudnnRngDistribution_t);
   case CUDNN_TYPE_REDUCTION_OPERATOR_TYPE:
     return sizeof(cudnnReduceTensorOp_t);
   case CUDNN_TYPE_RESHAPE_MODE:
@@ -1003,6 +1026,24 @@ static cudnnStatus_t validate_child_attributes(
   return CUDNN_STATUS_SUCCESS;
 }
 
+static cudnnStatus_t validate_sdpa_dropout(struct cudnnBackendDescriptorStruct *entry,
+                                            bool backward)
+{
+  const nvk_cudnn_backend_attribute *probability = find_attribute(entry, backward
+      ? CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_PROBABILITY
+      : CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_PROBABILITY);
+  const float p = probability ? *(const float *)probability->values : 0.0f;
+  if (!(p >= 0.0f && p <= 1.0f) || (backward && p == 1.0f))
+    return CUDNN_STATUS_BAD_PARAM;
+  const bool seed = find_attribute(entry, backward ? CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_SEED_DESC
+                                                   : CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_SEED_DESC) != NULL;
+  const bool offset = find_attribute(entry, backward ? CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_OFFSET_DESC
+                                                     : CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_OFFSET_DESC) != NULL;
+  if (seed != offset || (p > 0.0f && !seed))
+    return CUDNN_STATUS_BAD_PARAM;
+  return CUDNN_STATUS_SUCCESS;
+}
+
 static cudnnStatus_t validate_required_attributes(
     struct cudnnBackendDescriptorStruct *entry)
 {
@@ -1150,7 +1191,7 @@ static cudnnStatus_t validate_required_attributes(
         (find_attribute(entry, CUDNN_ATTR_OPERATION_SDPA_FWD_STATSDESC) &&
          find_attribute(entry, CUDNN_ATTR_OPERATION_SDPA_FWD_SOFTMAX_DESC)))
       return CUDNN_STATUS_BAD_PARAM;
-    break;
+    return validate_sdpa_dropout(entry, false);
   }
   case CUDNN_BACKEND_OPERATION_SDPA_BWD_DESCRIPTOR: {
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_SDPA_BWD_QDESC);
@@ -1169,11 +1210,7 @@ static cudnnStatus_t validate_required_attributes(
     const bool output_uid = find_attribute(entry, CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH_OUTPUT_UID) != NULL;
     if (seq_q != seq_kv || subgraph != input_uid || subgraph != output_uid)
       return CUDNN_STATUS_BAD_PARAM;
-    const nvk_cudnn_backend_attribute *dropout =
-        find_attribute(entry, CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_PROBABILITY);
-    if (dropout && *(const float *)dropout->values != 0.0f)
-      return CUDNN_STATUS_NOT_SUPPORTED;
-    break;
+    return validate_sdpa_dropout(entry, true);
   }
   case CUDNN_BACKEND_OPERATION_DIAGONAL_BAND_MASK_DESCRIPTOR: {
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_XDESC);
@@ -1274,6 +1311,25 @@ static cudnnStatus_t validate_required_attributes(
       REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_BWD_EPSILON_DESC);
     break;
   }
+  case CUDNN_BACKEND_RNG_DESCRIPTOR: {
+    REQUIRE_ATTR(CUDNN_ATTR_RNG_DISTRIBUTION);
+    REQUIRE_ATTR(CUDNN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY);
+    const cudnnRngDistribution_t distribution = *(const cudnnRngDistribution_t *)
+        find_attribute(entry, CUDNN_ATTR_RNG_DISTRIBUTION)->values;
+    const double probability = *(const double *)
+        find_attribute(entry, CUDNN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY)->values;
+    if (distribution != CUDNN_RNG_DISTRIBUTION_BERNOULLI)
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    if (!(probability >= 0.0 && probability <= 1.0))
+      return CUDNN_STATUS_BAD_PARAM;
+    break;
+  }
+  case CUDNN_BACKEND_OPERATION_RNG_DESCRIPTOR:
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_RNG_YDESC);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_RNG_SEED);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_RNG_DESC);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_RNG_OFFSET_DESC);
+    break;
   case CUDNN_BACKEND_REDUCTION_DESCRIPTOR:
     REQUIRE_ATTR(CUDNN_ATTR_REDUCTION_OPERATOR);
     REQUIRE_ATTR(CUDNN_ATTR_REDUCTION_COMP_TYPE);

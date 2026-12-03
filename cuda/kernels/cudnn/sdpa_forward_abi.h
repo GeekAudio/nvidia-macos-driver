@@ -26,6 +26,13 @@ typedef struct nvk_cudnn_sdpa_band {
   uint32_t present, shifted;
 } nvk_cudnn_sdpa_band;
 
+typedef struct nvk_cudnn_sdpa_dropout {
+  uint64_t seed_address, offset_address, dump_address;
+  uint64_t dump_strides[4];
+  uint32_t threshold;
+  float inverse_keep;
+} nvk_cudnn_sdpa_dropout;
+
 typedef struct nvk_cudnn_sdpa_forward_params {
   uint64_t addresses[NVK_SDPA_TENSOR_COUNT];
   uint64_t strides[NVK_SDPA_TENSOR_COUNT][4];
@@ -41,13 +48,14 @@ typedef struct nvk_cudnn_sdpa_forward_params {
   float host_scale;
   uint32_t reserved;
   nvk_cudnn_sdpa_band bands[NVK_SDPA_BAND_SIDES];
+  nvk_cudnn_sdpa_dropout dropout;
 } nvk_cudnn_sdpa_forward_params;
 
 #ifdef __cplusplus
-static_assert(sizeof(nvk_cudnn_sdpa_forward_params) == 512, "SDPA launch ABI");
+static_assert(sizeof(nvk_cudnn_sdpa_forward_params) == 576, "SDPA launch ABI");
 static_assert(offsetof(nvk_cudnn_sdpa_forward_params, bands) == 384, "SDPA band offsets");
 #else
-_Static_assert(sizeof(nvk_cudnn_sdpa_forward_params) == 512, "SDPA launch ABI");
+_Static_assert(sizeof(nvk_cudnn_sdpa_forward_params) == 576, "SDPA launch ABI");
 _Static_assert(offsetof(nvk_cudnn_sdpa_forward_params, bands) == 384, "SDPA band offsets");
 #endif
 

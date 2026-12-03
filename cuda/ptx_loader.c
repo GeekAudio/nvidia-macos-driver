@@ -759,6 +759,7 @@ done:
 int
 nvk_ptx_compile_memory(const char *source,
                        size_t source_size,
+                       uint32_t embedded_version,
                        uint8_t **image,
                        size_t *image_size,
                        char *error,
@@ -768,23 +769,38 @@ nvk_ptx_compile_memory(const char *source,
         return set_error(error, error_capacity, "invalid PTX module arguments");
     *image = NULL;
     *image_size = 0;
-    if (source_size == 0 || source_size > NVK_PTX_MAX_SIZE ||
-        !looks_like_ptx(source, source_size))
+    if (source_size == 0 || source_size > NVK_PTX_MAX_SIZE)
         return set_invalid_source(error, error_capacity,
                                   "module is neither a supported cubin nor PTX source");
-    if (source_size == SIZE_MAX)
-        return set_invalid_source(error, error_capacity,
-                                  "PTX source size overflows linker input");
-    char *terminated_source = malloc(source_size + 1u);
+
+    char version_line[32];
+    size_t version_size = 0;
+    if (!looks_like_ptx(source, source_size)) {
+        /* nvFatbin can store the .version directive in the object header. */
+        unsigned int major = embedded_version >> 16;
+        unsigned int minor = embedded_version & 0xffffu;
+        if (!major || memchr(source, '\0', source_size))
+            return set_invalid_source(error, error_capacity,
+                                      "module is neither a supported cubin nor PTX source");
+        int length = snprintf(version_line, sizeof(version_line), ".version %u.%u\n", major, minor);
+        if (length < 0 || (size_t)length >= sizeof(version_line) ||
+            (size_t)length > NVK_PTX_MAX_SIZE - source_size)
+            return set_invalid_source(error, error_capacity,
+                                      "PTX source with restored version exceeds the linker limit");
+        version_size = (size_t)length;
+    }
+    size_t terminated_size = version_size + source_size + 1u;
+    char *terminated_source = malloc(terminated_size);
     if (!terminated_source)
         return set_error(error, error_capacity,
                          "out of memory preparing PTX input");
-    memcpy(terminated_source, source, source_size);
-    terminated_source[source_size] = '\0';
+    memcpy(terminated_source, version_line, version_size);
+    memcpy(terminated_source + version_size, source, source_size);
+    terminated_source[terminated_size - 1u] = '\0';
     const nvk_ptx_link_input input = {
         .type = NVK_PTX_LINK_INPUT_PTX,
         .data = terminated_source,
-        .size = source_size + 1u,
+        .size = terminated_size,
         .name = "module.ptx",
     };
     int result = nvk_ptx_link_memory(&input, 1, false, image, image_size,
@@ -810,7 +826,7 @@ nvk_ptx_compile_file(const char *path,
                                    error, error_capacity);
     if (result != NVK_PTX_SUCCESS)
         return result;
-    result = nvk_ptx_compile_memory((const char *)source, source_size,
+    result = nvk_ptx_compile_memory((const char *)source, source_size, 0,
                                     image, image_size, error, error_capacity);
     free(source);
     return result;

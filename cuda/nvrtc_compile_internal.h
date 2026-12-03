@@ -25,6 +25,7 @@ extern "C" {
 #define NVK_NVRTC_MAX_CUBIN_BYTES ((size_t)128u * 1024u * 1024u)
 #define NVK_NVRTC_MAX_LTOIR_BYTES ((size_t)128u * 1024u * 1024u)
 #define NVK_NVRTC_MAX_NVVM_BYTES ((size_t)128u * 1024u * 1024u)
+#define NVK_NVRTC_MAX_OPTIXIR_BYTES ((size_t)128u * 1024u * 1024u)
 #define NVK_NVRTC_MAX_LOG_BYTES ((size_t)8u * 1024u * 1024u)
 #define NVK_NVRTC_WORKER_TIMEOUT_SECONDS 180
 #define NVK_NVRTC_STATUS_NOT_CALLED ((nvrtcResult)-1)
@@ -102,6 +103,14 @@ struct nvk_nvrtc_reply {
     char *nvvm;
     size_t nvvm_size;
     size_t nvvm_data_size;
+    nvrtcResult optixir_status;
+    nvrtcResult optixir_get_status;
+    char *optixir;
+    size_t optixir_size;
+    size_t optixir_data_size;
+    nvrtcResult pch_create_status;
+    nvrtcResult pch_heap_size_required_status;
+    size_t pch_heap_size_required;
     nvrtcResult log_status;
     nvrtcResult log_get_status;
     char *log;

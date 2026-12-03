@@ -727,9 +727,9 @@ static int test_errors(void)
                 (int)result);
         return 0;
     }
-    result = cufftPlan1d(&plan, 8, CUFFT_Z2Z, 1);
-    if (result != CUFFT_NOT_SUPPORTED) {
-        fprintf(stderr, "unsupported Z2Z plan returned %d, expected NOT_SUPPORTED\n",
+    result = cufftPlan1d(&plan, 8, (cufftType)0x7fff, 1);
+    if (result != CUFFT_INVALID_TYPE) {
+        fprintf(stderr, "invalid transform type returned %d, expected INVALID_TYPE\n",
                 (int)result);
         if (plan) (void)cufftDestroy(plan);
         return 0;

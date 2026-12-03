@@ -40,6 +40,9 @@ typedef struct nvk_cublaslt_matmul_snapshot {
   cublasOperation_t transa;
   cublasOperation_t transb;
   cublasLtEpilogue_t epilogue;
+  const void *bias_pointer;
+  int64_t bias_batch_stride;
+  int32_t bias_data_type;
   nvk_cublaslt_matrix_snapshot a;
   nvk_cublaslt_matrix_snapshot b;
   nvk_cublaslt_matrix_snapshot c;

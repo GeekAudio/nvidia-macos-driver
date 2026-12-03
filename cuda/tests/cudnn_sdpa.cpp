@@ -25,7 +25,7 @@ void *cudnn_dlhandle = nullptr;
 
 namespace {
 using Shape = std::array<int64_t, 4>;
-enum Role { Q, K, V, O, STATS, SCALE, SEQ_Q, SEQ_KV, MAX, SUM_EXP, ROLE_COUNT };
+enum Role { Q, K, V, O, STATS, SCALE, SEQ_Q, SEQ_KV, MAX, SUM_EXP, SEED, OFFSET, RNG_DUMP, ROLE_COUNT };
 constexpr int B = 2, H = 4, HK = 1, HV = 2, SQ = 5, SK = 257, D = 32;
 constexpr int guard = 32;
 constexpr unsigned char canary = 0xa5;
@@ -125,21 +125,44 @@ struct Band {
     int right = -1;
 };
 
+struct Dropout {
+    float probability = 0.0f;
+    uint64_t seed = UINT64_C(0x31f0a6549b008cf2);
+    uint64_t offset = 7;
+    bool dump = false;
+};
+
+// Independent host reference for the SDK's logical row-major Philox mapping.
+uint32_t philox_word(uint64_t seed, uint64_t index) {
+    std::array<uint32_t, 4> c{(uint32_t)(index / 4), (uint32_t)(index >> 34), 0, 0};
+    uint32_t k0 = seed, k1 = seed >> 32;
+    for (int i = 0; i < 10; ++i) {
+        const uint64_t a = UINT64_C(0xd2511f53) * c[0], b = UINT64_C(0xcd9e8d57) * c[2];
+        c = {(uint32_t)(b >> 32) ^ c[1] ^ k0, (uint32_t)b,
+             (uint32_t)(a >> 32) ^ c[3] ^ k1, (uint32_t)a};
+        k0 += UINT32_C(0x9e3779b9);
+        k1 += UINT32_C(0xbb67ae85);
+    }
+    return c[index % 4];
+}
+
 struct Data {
     const Band band;
+    Dropout dropout;
     const bool stats, padding, log2, scale_on_device, score_stats;
     const float scale;
     const int dv, sq, hk, hv;
     const std::array<int32_t, B> q_len;
     const std::array<int64_t, B> kv_len;
     Tensor q, k, v, o, stats_out, scale_in, q_lengths, kv_lengths, max_out, sum_out;
+    Tensor seed_in, offset_in, rng_dump;
     const std::array<Tensor *, ROLE_COUNT> tensors;
 
     Data(cudnnDataType_t storage, int value_depth, float scale_value, bool generate_stats,
          bool mask_padding, bool log2_stats, bool device_scale, bool score_outputs = false,
          Band diagonal = {}, std::array<int64_t, B> lengths = {213, 179}, int queries = SQ,
-         int key_heads = HK, int value_heads = HV)
-        : band(diagonal), stats(generate_stats), padding(mask_padding), log2(log2_stats),
+         int key_heads = HK, int value_heads = HV, Dropout dropout_value = {})
+        : band(diagonal), dropout(dropout_value), stats(generate_stats), padding(mask_padding), log2(log2_stats),
           scale_on_device(device_scale), score_stats(score_outputs), scale(scale_value), dv(value_depth), sq(queries),
           hk(key_heads), hv(value_heads),
           q_len{sq, sq - 2}, kv_len(lengths),
@@ -150,7 +173,10 @@ struct Data {
           q_lengths({B, 1, 1, 1}, CUDNN_DATA_INT32, 4),
           kv_lengths({B, 1, 1, 1}, CUDNN_DATA_INT64, 8),
           max_out({B, H, sq, 1}, CUDNN_DATA_FLOAT, 4), sum_out({B, H, sq, 1}, CUDNN_DATA_FLOAT, 4),
-          tensors{&q, &k, &v, &o, &stats_out, &scale_in, &q_lengths, &kv_lengths, &max_out, &sum_out} {
+          seed_in({1, 1, 1, 1}, CUDNN_DATA_INT64, 8), offset_in({1, 1, 1, 1}, CUDNN_DATA_INT64, 8),
+          rng_dump(dropout.dump ? Shape{B, H, sq, SK} : Shape{1, 1, 1, 1}, CUDNN_DATA_FLOAT, 4),
+          tensors{&q, &k, &v, &o, &stats_out, &scale_in, &q_lengths, &kv_lengths, &max_out, &sum_out,
+                  &seed_in, &offset_in, &rng_dump} {
         for (int role : {Q, K, V}) {
             auto &tensor = *tensors[role];
             for (int b = 0; b < tensor.dim[0]; ++b)
@@ -168,8 +194,12 @@ struct Data {
             std::memcpy(&kv_lengths.host[kv_lengths.offset(b, 0, 0, 0)], &kv_len[b], sizeof(kv_len[b]));
         }
         scale_in.write(scale_in.host, scale_in.offset(0, 0, 0, 0), scale);
+        std::memcpy(&seed_in.host[seed_in.offset(0, 0, 0, 0)], &dropout.seed, sizeof(dropout.seed));
+        std::memcpy(&offset_in.host[offset_in.offset(0, 0, 0, 0)], &dropout.offset, sizeof(dropout.offset));
         for (auto *tensor : tensors) tensor->upload();
-
+        make_reference();
+    }
+    void make_reference() {
         for (int b = 0; b < B; ++b)
             for (int h = 0; h < H; ++h)
                 for (int s = 0; s < sq; ++s) {
@@ -195,6 +225,12 @@ struct Data {
                     stats_out.write(stats_out.expected, stats_out.offset(b, h, s, 0), (float)lse);
                     max_out.write(max_out.expected, max_out.offset(b, h, s, 0), (float)maximum);
                     sum_out.write(sum_out.expected, sum_out.offset(b, h, s, 0), (float)sum);
+                    if (dropout.dump)
+                        for (int key = 0; key < SK; ++key)
+                            rng_dump.write(rng_dump.expected, rng_dump.offset(b, h, s, key),
+                                           keep(b, h, s, key) ? 1.0f : 0.0f);
+                    for (int key = first; key < last; ++key)
+                        scores[key] *= dropout_multiplier(b, h, s, key);
                     for (int d = 0; d < dv; ++d) {
                         double value = 0.0;
                         for (int key = first; key < last; ++key)
@@ -202,6 +238,23 @@ struct Data {
                         o.write(o.expected, o.offset(b, h, s, d), first < last ? (float)(value / sum) : 0.0f);
                     }
                 }
+    }
+    bool keep(int batch, int head, int query, int key) const {
+        if (dropout.probability == 0.0f) return true;
+        if (dropout.probability == 1.0f) return false;
+        const uint64_t index = (((uint64_t)batch * H + head) * sq + query) * SK + key;
+        const float keep_probability = 1.0f - dropout.probability;
+        const uint64_t reject = (uint64_t)((1.0 - keep_probability) * 4294967296.0);
+        return (uint64_t)philox_word(dropout.seed, dropout.offset + index) >= reject;
+    }
+    float dropout_multiplier(int batch, int head, int query, int key) const {
+        return keep(batch, head, query, key) ? 1.0f / (1.0f - dropout.probability) : 0.0f;
+    }
+    void advance_dropout_offset(uint64_t offset) {
+        dropout.offset = offset;
+        std::memcpy(&offset_in.host[offset_in.offset(0, 0, 0, 0)], &offset, sizeof(offset));
+        offset_in.upload();
+        make_reference();
     }
     std::array<int, 2> key_range(int batch, int query) const {
         const int valid_q = padding ? q_len[batch] : sq;
@@ -216,15 +269,19 @@ struct Data {
         stats_out.upload();
         max_out.upload();
         sum_out.upload();
+        rng_dump.upload();
     }
     bool present(int role) const {
         return role < STATS || (role == STATS && stats) || (role == SCALE && scale_on_device) ||
-               (role >= SEQ_Q && role <= SEQ_KV && padding);
+               (role >= SEQ_Q && role <= SEQ_KV && padding) ||
+               ((role == SEED || role == OFFSET) && dropout.probability > 0.0f) ||
+               (role == RNG_DUMP && dropout.dump);
     }
     void verify() const {
         for (int role = 0; role < ROLE_COUNT; ++role)
             tensors[role]->verify(role == O || (role == STATS && stats) ||
-                                  ((role == MAX || role == SUM_EXP) && score_stats));
+                                  ((role == MAX || role == SUM_EXP) && score_stats) ||
+                                  (role == RNG_DUMP && dropout.dump));
     }
 };
 
@@ -308,12 +365,13 @@ struct Gradients {
                             score += (double)a.q.read(a.q.host, a.q.offset(b, h, s, d)) *
                                      a.k.read(a.k.host, a.k.offset(b, kh, t, d));
                         const double prob = std::exp(score * a.scale - lse);
+                        const double mask = a.dropout_multiplier(b, h, s, t);
                         for (int d = 0; d < a.dv; ++d) {
                             const double g = dout.read(dout.host, dout.offset(b, h, s, d));
                             dprob += g * a.v.read(a.v.host, a.v.offset(b, vh, t, d));
-                            accum[DV][dv.offset(b, vh, t, d) / dv.width] += prob * g;
+                            accum[DV][dv.offset(b, vh, t, d) / dv.width] += prob * mask * g;
                         }
-                        const double dscore = a.scale * prob * (dprob - delta);
+                        const double dscore = a.scale * prob * (dprob * mask - delta);
                         for (int d = 0; d < D; ++d) {
                             accum[DQ][dq.offset(b, h, s, d) / dq.width] +=
                                 dscore * a.k.read(a.k.host, a.k.offset(b, kh, t, d));
@@ -468,15 +526,30 @@ void run_backend(const Session &session, Data &data, Gradients *gradients = null
         require(cudnnBackendFinalize(backward.value) != CUDNN_STATUS_SUCCESS, "incomplete backward accepted");
     }
     for (int role = 0; role < ROLE_COUNT; ++role) {
-        if (!data.present(role)) continue;
+        if (!data.present(role) || (role == RNG_DUMP && !run_forward)) continue;
         const auto &t = *data.tensors[role];
         auto &desc = tensors[role];
         const int64_t uid = 100 + role;
         const bool is_virtual = virtual_saved && (role == O || role == STATS);
         describe_tensor(desc, t.dim, t.stride, t.type, uid, is_virtual, false);
-        if (run_forward && !(reject_log2 && role == STATS))
-            op.set(names[role], CUDNN_TYPE_BACKEND_DESCRIPTOR, &desc.value);
-        if (gradients) backward.set(backward_names[role], CUDNN_TYPE_BACKEND_DESCRIPTOR, &desc.value);
+        if (role <= SEQ_KV) {
+            if (run_forward && !(reject_log2 && role == STATS))
+                op.set(names[role], CUDNN_TYPE_BACKEND_DESCRIPTOR, &desc.value);
+            if (gradients)
+                backward.set(backward_names[role], CUDNN_TYPE_BACKEND_DESCRIPTOR, &desc.value);
+        } else if (role == RNG_DUMP) {
+            op.set(CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_RNG_DUMP_DESC,
+                   CUDNN_TYPE_BACKEND_DESCRIPTOR, &desc.value);
+        } else {
+            if (run_forward)
+                op.set(role == SEED ? CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_SEED_DESC
+                                    : CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_OFFSET_DESC,
+                       CUDNN_TYPE_BACKEND_DESCRIPTOR, &desc.value);
+            if (gradients)
+                backward.set(role == SEED ? CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_SEED_DESC
+                                          : CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_OFFSET_DESC,
+                             CUDNN_TYPE_BACKEND_DESCRIPTOR, &desc.value);
+        }
         if (!is_virtual) {
             addresses.push_back(t.data());
             uids.push_back(uid);
@@ -500,7 +573,12 @@ void run_backend(const Session &session, Data &data, Gradients *gradients = null
         softmax.finalize();
         op.set(CUDNN_ATTR_OPERATION_SDPA_FWD_SOFTMAX_DESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, &softmax.value);
     }
-    if (run_forward) op.finalize();
+    if (run_forward) {
+        if (data.dropout.probability > 0.0f)
+            op.set(CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_PROBABILITY,
+                   CUDNN_TYPE_FLOAT, &data.dropout.probability);
+        op.finalize();
+    }
     if (gradients) {
         const std::array<cudnnBackendAttributeName_t, Gradients::COUNT> names{
             CUDNN_ATTR_OPERATION_SDPA_BWD_DQDESC, CUDNN_ATTR_OPERATION_SDPA_BWD_DKDESC,
@@ -514,11 +592,12 @@ void run_backend(const Session &session, Data &data, Gradients *gradients = null
             addresses.push_back(tensor.data());
             uids.push_back(uid);
         }
-        const float nonzero_dropout = 0.125f, zero_dropout = 0.0f;
-        backward.set(CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_PROBABILITY, CUDNN_TYPE_FLOAT, &nonzero_dropout);
-        require(cudnnBackendFinalize(backward.value) == CUDNN_STATUS_NOT_SUPPORTED,
-                "unimplemented backward dropout accepted");
-        backward.set(CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_PROBABILITY, CUDNN_TYPE_FLOAT, &zero_dropout);
+        const float invalid_probability = data.dropout.probability ? 1.0f : 0.125f;
+        backward.set(CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_PROBABILITY, CUDNN_TYPE_FLOAT, &invalid_probability);
+        require(cudnnBackendFinalize(backward.value) == CUDNN_STATUS_BAD_PARAM,
+                "backward accepted probability one or missing RNG state");
+        backward.set(CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_PROBABILITY,
+                     CUDNN_TYPE_FLOAT, &data.dropout.probability);
         backward.finalize();
     }
     std::vector<cudnnBackendDescriptor_t> operations;
@@ -571,16 +650,25 @@ void run_backend(const Session &session, Data &data, Gradients *gradients = null
     auto execute = [&] { check(cudnnBackendExecute(session.handle, plan.value, pack.value)); };
     if (gradients) {
         execute_and_capture(session, *gradients, execute, gradients->fused ? 4 : 3);
-        for (const auto *tensor : data.tensors)
-            tensor->verify(false);
+        for (size_t i = 0; i < data.tensors.size(); ++i)
+            data.tensors[i]->verify(i == RNG_DUMP && data.dropout.dump && run_forward);
         const char *type = data.q.type == CUDNN_DATA_HALF ? "FP16" :
                            data.q.type == CUDNN_DATA_BFLOAT16 ? "BF16" : "FP32";
-        std::printf("PASS cuDNN Backend SDPA backward %s, Sq=%d, %s%s, dQ/dK/dV and graph replay\n",
+        std::printf("PASS cuDNN Backend SDPA backward %s, Sq=%d, %s%s%s, dQ/dK/dV and graph replay\n",
                     type, data.sq, gradients->fused ? "virtual saved tensors" : "external saved tensors",
-                    windowed ? " with masked attention" : "");
+                    windowed ? " with masked attention" : "",
+                    data.dropout.probability > 0.0f ? " and seeded dropout" : "");
         return;
     }
     execute_and_capture(session, data, execute);
+    if (data.dropout.probability > 0.0f && data.dropout.probability < 1.0f) {
+        const auto first_dump = data.rng_dump.expected;
+        data.advance_dropout_offset(data.dropout.offset + 11);
+        require(first_dump != data.rng_dump.expected, "Philox reference did not change its mask");
+        execute_and_capture(session, data, execute);
+        std::puts("PASS cuDNN Backend SDPA seeded dropout, exact mask and changed device offset");
+        return;
+    }
     std::printf("PASS cuDNN Backend SDPA FP32, Dv=%d, %s\n",
                 data.dv, windowed ? "reversed diagonal band, invalid-fill preflight and graph replay" :
                 data.padding ? "padding, device scale, LSE and graph replay" : "default scale and graph replay");
@@ -630,6 +718,15 @@ void run_frontend(const Session &session, Data &data, fe::DataType_t type) {
         ? fe::DiagonalAlignment_t::BOTTOM_RIGHT : fe::DiagonalAlignment_t::TOP_LEFT);
     if (data.band.left >= 0) options.set_diagonal_band_left_bound(data.band.left);
     if (data.band.right >= 0) options.set_diagonal_band_right_bound(data.band.right);
+    if (data.dropout.probability > 0.0f) {
+        options.set_dropout(data.dropout.probability, input(SEED, fe::DataType_t::INT64),
+                            input(OFFSET, fe::DataType_t::INT64));
+        if (data.dropout.dump) {
+            auto rng = input(RNG_DUMP, fe::DataType_t::FLOAT);
+            rng->set_output(true);
+            options.set_rng_dump(rng);
+        }
+    }
     auto [o, stats] = graph.sdpa(input(Q, type), input(K, type), input(V, type), options);
     set_layout(o->set_output(true), data.o, type, O);
     bindings[100 + O] = data.o.data();
@@ -648,9 +745,9 @@ void run_frontend(const Session &session, Data &data, fe::DataType_t type) {
     execute_and_capture(session, data, [&] { check(graph.execute(session.handle, bindings, nullptr)); });
     const char *alignment = data.band.left < 0 && data.band.right < 0 ? "" :
         data.band.bottom_right ? "bottom-right band, " : "top-left band, ";
-    std::printf("PASS NVIDIA Frontend SDPA %s, %s%s%s and graph replay\n",
+    std::printf("PASS NVIDIA Frontend SDPA %s, %s%s%s%s and graph replay\n",
                 type == fe::DataType_t::HALF ? "FP16" : "BF16",
-                data.padding ? "padding, " : "", alignment,
+                data.padding ? "padding, " : "", alignment, data.dropout.probability > 0.0f ? "seeded dropout, " : "",
                 data.stats ? (data.log2 ? "base-2 LSE" : "natural LSE") :
                 data.score_stats ? "row maximum and sum of exponentials" : "inference");
 }
@@ -690,6 +787,15 @@ void run_frontend_backward(const Session &session, Data &data, Gradients &gradie
         options.set_padding_mask(true).set_seq_len_q(bind(data.q_lengths, fe::DataType_t::INT32, 110))
             .set_seq_len_kv(bind(data.kv_lengths, fe::DataType_t::INT64, 111));
     }
+    if (data.dropout.probability > 0.0f) {
+        options.set_dropout(data.dropout.probability, bind(data.seed_in, fe::DataType_t::INT64, 112),
+                            bind(data.offset_in, fe::DataType_t::INT64, 113));
+        if (data.dropout.dump) {
+            auto rng = bind(data.rng_dump, fe::DataType_t::FLOAT, 114);
+            rng->set_output(true);
+            options.set_rng_dump(rng);
+        }
+    }
     auto result = graph.sdpa_backward(q, k, v, o, d_o, stats, options);
     for (size_t role = 0; role < result.size(); ++role) {
         const int uid = 106 + (int)role;
@@ -724,13 +830,14 @@ void run_frontend_backward(const Session &session, Data &data, Gradients &gradie
     execute_and_capture(session, gradients, execute, 3);
     if (deterministic)
         require(snapshot_gradients() == direct, "deterministic CUDA Graph replay changed gradients");
-    for (const auto *tensor : data.tensors)
-        tensor->verify(false);
-    std::printf("PASS NVIDIA Frontend SDPA backward %s %s %s%s, %sgraph replay\n",
+    for (size_t i = 0; i < data.tensors.size(); ++i)
+        data.tensors[i]->verify(i == RNG_DUMP && data.dropout.dump);
+    std::printf("PASS NVIDIA Frontend SDPA backward %s %s %s%s, %s%sgraph replay\n",
                 storage == fe::DataType_t::HALF ? "FP16" : "BF16",
                 data.hk == H && data.hv == H ? "MHA" : "GQA",
                 data.padding ? "variable lengths, " : "",
                 data.band.left >= 0 ? "sliding window" : data.band.right >= 0 ? "causal" : "dense",
+                data.dropout.probability > 0.0f ? "seeded dropout, " : "",
                 deterministic ? "bitwise deterministic " : "");
 }
 
@@ -759,6 +866,15 @@ int main() {
         Data log2(CUDNN_DATA_FLOAT, D, 0.03125f, true, false, true, true);
         Gradients incompatible(log2, true);
         run_backend(session, log2, &incompatible);
+        Data dropout_forward(CUDNN_DATA_FLOAT, D, 0.015625f, true, true, false, true, false,
+                             {true, 129, 0}, {213, 2}, SQ, HK, HV,
+                             {0.25f, UINT64_C(0xf145fea6ba09880a), UINT64_C(0x40000000d), true});
+        run_backend(session, dropout_forward);
+        Data dropout_training(CUDNN_DATA_FLOAT, D, 0.0078125f, true, true, false, true, false,
+                              {true, 129, 0}, {213, 2}, SQ, HK, HV,
+                              {0.375f, UINT64_C(0x3849702fba092e1b), 31, true});
+        Gradients dropout_gradients(dropout_training, true);
+        run_backend(session, dropout_training, &dropout_gradients);
 #else
         select_libraries();
         Data f16(CUDNN_DATA_HALF, D, 0.375f, false, false, false, false);
@@ -800,6 +916,11 @@ int main() {
         run_frontend(session, variable, fe::DataType_t::BFLOAT16);
         Gradients variable_gradients(variable, false, true);
         run_frontend_backward(session, variable, variable_gradients, fe::DataType_t::BFLOAT16, false);
+        Data dropout(CUDNN_DATA_HALF, D, 0.03125f, true, false, false, false, false,
+                     {}, {213, 179}, SQ, HK, HV, {0.25f, UINT64_C(0x79482fe0ea429b27), 19, true});
+        run_frontend(session, dropout, fe::DataType_t::HALF);
+        Gradients dropout_gradients(dropout, false, true);
+        run_frontend_backward(session, dropout, dropout_gradients, fe::DataType_t::HALF, false);
 #endif
     } catch (const std::exception &error) {
         std::fprintf(stderr, "SDPA: %s\n", error.what());

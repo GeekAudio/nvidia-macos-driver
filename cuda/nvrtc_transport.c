@@ -26,7 +26,7 @@ extern char **environ;
 
 #define NVK_NVRTC_WORKER_NAME "nvrtc_compile"
 #define NVK_NVRTC_MAX_REQUEST_BYTES ((uint64_t)256u * 1024u * 1024u)
-#define NVK_NVRTC_MAX_RESPONSE_BYTES ((uint64_t)640u * 1024u * 1024u)
+#define NVK_NVRTC_MAX_RESPONSE_BYTES ((uint64_t)768u * 1024u * 1024u)
 
 static int g_nvrtc_transport_anchor;
 
@@ -738,6 +738,11 @@ parse_response(FILE *file,
         uint64_t ltoir_data_size;
         uint64_t nvvm_size;
         uint64_t nvvm_data_size;
+        uint64_t optixir_size;
+        uint64_t optixir_data_size;
+        uint64_t pch_heap_size_required;
+        int32_t pch_create_status;
+        int32_t pch_heap_size_required_status;
         uint64_t payload_total = NVK_NVRTC_WIRE_RESPONSE_HEADER_SIZE +
                                  NVK_NVRTC_WIRE_COMPILE_RESPONSE_FIXED_SIZE;
 
@@ -752,6 +757,16 @@ parse_response(FILE *file,
                                   &reply->ltoir_get_status) ||
             !read_artifact_status(file, &reply->nvvm_status,
                                   &reply->nvvm_get_status) ||
+            !read_artifact_status(file, &reply->optixir_status,
+                                  &reply->optixir_get_status) ||
+            !nvk_nvrtc_wire_read_i32(file, &pch_create_status) ||
+            (pch_create_status != (int32_t)NVK_NVRTC_STATUS_NOT_CALLED &&
+             !valid_result(pch_create_status)) ||
+            !nvk_nvrtc_wire_read_i32(file,
+                                     &pch_heap_size_required_status) ||
+            (pch_heap_size_required_status !=
+                 (int32_t)NVK_NVRTC_STATUS_NOT_CALLED &&
+             !valid_result(pch_heap_size_required_status)) ||
             !nvk_nvrtc_wire_read_u32(file, &lowered_count) ||
             !nvk_nvrtc_wire_read_u32(file, &reserved) || reserved != 0 ||
             !nvk_nvrtc_wire_read_u64(file, &ptx_size) ||
@@ -764,6 +779,9 @@ parse_response(FILE *file,
             !nvk_nvrtc_wire_read_u64(file, &ltoir_data_size) ||
             !nvk_nvrtc_wire_read_u64(file, &nvvm_size) ||
             !nvk_nvrtc_wire_read_u64(file, &nvvm_data_size) ||
+            !nvk_nvrtc_wire_read_u64(file, &optixir_size) ||
+            !nvk_nvrtc_wire_read_u64(file, &optixir_data_size) ||
+            !nvk_nvrtc_wire_read_u64(file, &pch_heap_size_required) ||
             (lowered_count != expected_expression_count &&
              !(lowered_count == 0 && reply->status != NVRTC_SUCCESS)) ||
             ptx_size > NVK_NVRTC_MAX_PTX_BYTES ||
@@ -776,6 +794,8 @@ parse_response(FILE *file,
             ltoir_data_size > NVK_NVRTC_MAX_LTOIR_BYTES ||
             nvvm_size > NVK_NVRTC_MAX_NVVM_BYTES ||
             nvvm_data_size > NVK_NVRTC_MAX_NVVM_BYTES ||
+            optixir_size > NVK_NVRTC_MAX_OPTIXIR_BYTES ||
+            optixir_data_size > NVK_NVRTC_MAX_OPTIXIR_BYTES ||
             (reply->ptx_get_status == NVRTC_SUCCESS &&
              ptx_data_size != ptx_size) ||
             (reply->cubin_get_status == NVRTC_SUCCESS &&
@@ -786,6 +806,8 @@ parse_response(FILE *file,
              ltoir_data_size != ltoir_size) ||
             (reply->nvvm_get_status == NVRTC_SUCCESS &&
              nvvm_data_size != nvvm_size) ||
+            (reply->optixir_get_status == NVRTC_SUCCESS &&
+             optixir_data_size != optixir_size) ||
             (reply->ptx_get_status != NVRTC_SUCCESS && ptx_data_size != 0) ||
             (reply->cubin_get_status != NVRTC_SUCCESS &&
              cubin_data_size != 0) ||
@@ -795,12 +817,19 @@ parse_response(FILE *file,
              ltoir_data_size != 0) ||
             (reply->nvvm_get_status != NVRTC_SUCCESS && nvvm_data_size != 0))
             return false;
+        if ((reply->optixir_get_status != NVRTC_SUCCESS &&
+             optixir_data_size != 0) ||
+            (pch_heap_size_required_status != NVRTC_SUCCESS &&
+             pch_heap_size_required != 0) ||
+            pch_heap_size_required > SIZE_MAX)
+            return false;
 
         if (!add_u64(&payload_total, ptx_data_size) ||
             !add_u64(&payload_total, cubin_data_size) ||
             !add_u64(&payload_total, log_data_size) ||
             !add_u64(&payload_total, ltoir_data_size) ||
-            !add_u64(&payload_total, nvvm_data_size))
+            !add_u64(&payload_total, nvvm_data_size) ||
+            !add_u64(&payload_total, optixir_data_size))
             return false;
         if (!read_buffer(file, ptx_data_size, NVK_NVRTC_MAX_PTX_BYTES,
                          &reply->ptx) ||
@@ -811,7 +840,9 @@ parse_response(FILE *file,
             !read_buffer(file, ltoir_data_size, NVK_NVRTC_MAX_LTOIR_BYTES,
                          &reply->ltoir) ||
             !read_buffer(file, nvvm_data_size, NVK_NVRTC_MAX_NVVM_BYTES,
-                         &reply->nvvm))
+                         &reply->nvvm) ||
+            !read_buffer(file, optixir_data_size, NVK_NVRTC_MAX_OPTIXIR_BYTES,
+                         &reply->optixir))
             return false;
         if ((reply->ptx_get_status == NVRTC_SUCCESS && ptx_data_size &&
              (reply->ptx[ptx_data_size - 1u] != '\0' ||
@@ -830,6 +861,12 @@ parse_response(FILE *file,
         reply->ltoir_data_size = (size_t)ltoir_data_size;
         reply->nvvm_size = (size_t)nvvm_size;
         reply->nvvm_data_size = (size_t)nvvm_data_size;
+        reply->optixir_size = (size_t)optixir_size;
+        reply->optixir_data_size = (size_t)optixir_data_size;
+        reply->pch_create_status = (nvrtcResult)pch_create_status;
+        reply->pch_heap_size_required_status =
+            (nvrtcResult)pch_heap_size_required_status;
+        reply->pch_heap_size_required = (size_t)pch_heap_size_required;
 
         if (lowered_count) {
             if (lowered_count > NVK_NVRTC_MAX_NAME_EXPRESSIONS)
@@ -1078,6 +1115,7 @@ nvk_nvrtc_backend_free_reply(struct nvk_nvrtc_reply *reply)
     free(reply->cubin);
     free(reply->ltoir);
     free(reply->nvvm);
+    free(reply->optixir);
     free(reply->log);
     free(reply->supported_arches);
     for (size_t i = 0; i < reply->lowered_name_count; i++)

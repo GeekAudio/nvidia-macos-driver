@@ -18,10 +18,10 @@ NVIDIA identifies CUDA 10.2 as the final CUDA Toolkit release for macOS. Current
 | Device linking / nvJitLink | A macOS client uses the CUDA 12.9 nvJitLink ABI to link separately compiled inputs. The original NVIDIA x86-64 linker performs device link-time optimization. Its output cubin is loadable through the CUDA Driver API. | Requires the NVIDIA 12.9.86 linker in the user cache. Other header-version ABIs and input formats need separate coverage. |
 | NVVM and Numba | The Mach-O NVVM API accepts eager and lazy IR modules, verifies them, and returns PTX and diagnostics through the public C ABI. Numba 0.59.1 uses this path to compile `@cuda.jit` device code on demand. | Select Darwin LLVM 21 with NVPTX or NVIDIA's original Linux x86-64 libNVVM 12.9.86 through the isolated ELF worker. Both compiled a Python kernel for the RTX 3080. Both accept external NVIDIA libdevice. Python source execution also requires external nvJitLink. CUDA C++ compilation uses the separate NVRTC library. Other Python frameworks require individual validation. |
 | cuBLAS-compatible library (`libcublas_nvk.dylib`) | `cublasSgemm_v2`, `cublasGemmEx`, `cublasSgemmStridedBatched`, and `cublasGemmStridedBatchedEx` use the shared GEMM kernels. `GemmEx` accepts FP32, FP16, or BF16 input storage with `CUBLAS_COMPUTE_32F`, host scalars, and the default algorithm; output storage combinations are limited. `cublasStrsmBatched` supports FP32 left/right, upper/lower, N/T/C, unit/non-unit solves with GPU-resident pointer arrays. | This is a small cuBLAS subset. Other routines, compute modes, algorithms, pointer modes, and general library compatibility are not implemented. |
-| cuBLASLt-compatible library (`libcublasLt_nvk.dylib`) | 16 exported cuBLASLt entry points for handles, matrix layouts, matmul descriptors/preferences, one heuristic candidate, and matrix multiplication. The GEMM path uses a dedicated `sm_86` image. | A/B must share FP32, FP16, or BF16 type; C/D must share a type that matches A/B or is FP32. It supports FP32 compute/scale, row/column-major 2D layouts, transpose, strided batches and documented broadcasting, default epilogue, host scalar mode, and one zero-workspace algorithm. Other compute/scale modes, types, epilogues, pointer modes, batch modes, preferences, and algorithms are unsupported. |
+| cuBLASLt-compatible library (`libcublasLt_nvk.dylib`) | 16 exported cuBLASLt entry points for handles, matrix layouts, matmul descriptors/preferences, one heuristic candidate, and matrix multiplication. The GEMM path uses a dedicated `sm_86` image. | A/B must share FP32, FP16, or BF16 type; C/D must share a type that matches A/B or is FP32. It supports FP32 compute/scale, row/column-major 2D layouts, transpose, strided batches and documented broadcasting, default, GELU and GELU_BIAS epilogues, host scalar mode, and one zero-workspace algorithm. Other compute/scale modes, types, epilogues, pointer modes, batch modes, preferences, and algorithms are unsupported. |
 | cuDNN-compatible library (`libcudnn_nvk.dylib`) | Legacy cuDNN 9 C subset for FP32/FP16/BF16 convolution forward, backward-data, backward-filter and backward-bias, with v7 algorithm queries and timed Find and FindEx; FP32 Softmax forward/backward; FP32 rank-4 activations, FP32/FP16/BF16 2D and 3D pooling forward/backward, and FP32 batch normalization inference, training and backward. A limited Backend C graph path supports convolution, matmul, pointwise ADD/MUL/ReLU, 2D and 3D resample pooling, batch normalization inference and training forward/backward, LayerNorm and RMSNorm forward and backward, and unified SDPA forward and backward. Convolution uses rank-4 or rank-5 data with positive nonoverlapping strides and packed OIHW/OHWI or OIDHW/ODHWI filters. Legacy descriptors use symmetric padding. Backend plans support distinct pre/post padding and infer groups from tensor shapes. Matmul supports FP32 ranks 2–4, row- or column-major final matrix axes with positive nonoverlapping strides and optional pitch, and broadcast leading batch axes. Pointwise ADD/MUL/ReLU supports rank-3 through rank-5 outputs with nonoverlapping strides, broadcast inputs and independent FP32, FP16 or BF16 storage. Heuristic A/INSTANT and engine index 0 produce plans with virtual intermediates, aligned workspace, and variant packs. | Backend C hardware checks covered a shuffled conv+bias+ReLU graph (90 outputs), standalone backward-data (32), backward-filter (54), rank-2 matmul (4), rank-3 broadcast/transposed/pitched matmul (8), rank-3 interleaved output batches (12), and rank-4 two-axis broadcast matmul+bias+ReLU (24). Mismatched shapes/types, nonzero matmul padding, undersized spans, aliasing, pointer-range errors, and colliding output batches were rejected. Legacy activation passed the RTX 3080 ReLU forward/backward tests for NCHW/NHWC strides, alpha/beta, NaN policies, signed zeros, zero-beta NaN targets, exact in-place aliases, and pre-write rejection; all CPU-reference values matched exactly. Sigmoid, tanh, clipped ReLU, ELU and Swish passed the forward and gradient cases below. Standalone IDENTITY, non-FP32 data, and layouts outside the positive-stride rank-4 subset are unsupported. The graph API remains FP32 for matmul and its documented layouts/zero-padding only; dynamic shapes, run-only intermediates, other engine indices, and the full cuDNN training ecosystem are not implemented or established. |
-| cuFFT-compatible library (`libcufft_nvk.dylib`) | FP32 `cufftPlan1d`, `cufftSetStream`, `cufftExecC2C`, `cufftExecR2C`, `cufftExecC2R`, and `cufftDestroy`. Supports contiguous batches, in-place and out-of-place transforms, radix-2 lengths, and direct DFT for non-power-of-two lengths through 512. | Tested lengths include 1, 7, 15, 16, 511, and 65,536. Radix-2 plan sizes are bounded by device allocation, grid, and 32-bit kernel indexing limits. One-dimensional single precision only. Double precision, multidimensional plans, other cuFFT APIs, and non-power-of-two lengths above 512 are unsupported. |
-| cuSOLVER-compatible library (`libcusolver_nvk.dylib`) | Real FP32/FP64 Cholesky and LU via typed, X, and deprecated generic calls. LU covers rectangular factorization with optional partial pivoting and square solves in N/T/C modes. Both support padded column-major arrays, multiple right-hand sides, and handle streams. | The version query identifies the cuSOLVER 11.7.5 reference ABI. The local kernels use zero external workspace and support a single dense matrix per call. Batched factorization, complex types, QR, SVD, and eigensolvers remain open. |
+| cuFFT-compatible library (`libcufft_nvk.dylib`) | FP32/FP64 `cufftPlan1d`, `cufftSetStream`, `cufftDestroy`, and the C2C/R2C/C2R and Z2Z/D2Z/Z2D execution APIs. Supports contiguous batches, in-place and out-of-place transforms, radix-2 lengths, and direct DFT for non-power-of-two lengths through 512. | Tested lengths include 1, 7, 15, 16, 511, and 65,536. Radix-2 plan sizes are bounded by device allocation, grid, and 32-bit kernel indexing limits. The FP64 RTX 3080 tests cover lengths 7, 8 and 16 and both in-place and out-of-place storage. Multidimensional plans, advanced layout APIs and non-power-of-two lengths above 512 remain open. [Hardware test](tests/fft_double.c) |
+| cuSOLVER-compatible library (`libcusolver_nvk.dylib`) | Real FP32/FP64 Cholesky and LU via typed, X, and deprecated generic calls. Typed FP32/FP64 QR via GEQRF and workspace queries. LU covers rectangular factorization with optional partial pivoting and square solves in N/T/C modes. Both support padded column-major arrays, multiple right-hand sides, and handle streams. | The version query identifies the cuSOLVER 11.7.5 reference ABI. The local kernels use zero external workspace and support a single dense matrix per call. Batched factorization, complex types, QR Q-generation, SVD, and eigensolvers remain open. |
 | cuSPARSE-compatible library (`libcusparse_nvk.dylib`) | Generic FP32 and FP64 CSR and CSC SpMV and SpMM. Each index array can use signed 32- or 64-bit storage. Supports zero- and one-based indices, host and device scalars, transpose (including real conjugate-transpose), and zero external workspace. SpMM accepts dense row- and column-major operands with optional padding, strided CSR and dense batches, and singleton input broadcast. | Native macOS clients built against NVIDIA cuSPARSE 12.5.10.65 and CUDA 12.9 headers. RTX 3080 tests cover numeric results, output guards, rejected short or overlapping outputs, and event-ordered device scalars. Scatter uses atomics and permits floating-point order variation. |
 
 ### CUDA application paths exercised on GA102
@@ -38,7 +38,7 @@ NVIDIA identifies CUDA 10.2 as the final CUDA Toolkit release for macOS. Current
 
 The 16 exported functions are `cublasLtCreate`, `cublasLtDestroy`, `cublasLtMatrixLayoutCreate`, `cublasLtMatrixLayoutDestroy`, `cublasLtMatrixLayoutSetAttribute`, `cublasLtMatrixLayoutGetAttribute`, `cublasLtMatmulDescCreate`, `cublasLtMatmulDescDestroy`, `cublasLtMatmulDescSetAttribute`, `cublasLtMatmulDescGetAttribute`, `cublasLtMatmulPreferenceCreate`, `cublasLtMatmulPreferenceDestroy`, `cublasLtMatmulPreferenceSetAttribute`, `cublasLtMatmulPreferenceGetAttribute`, `cublasLtMatmulAlgoGetHeuristic`, and `cublasLtMatmul`. They cover object lifecycle and metadata, one heuristic result, and one GEMM implementation; they do not imply the rest of the cuBLASLt API is present.
 
-The GEMM path accepts 2D row-major or column-major layouts with leading dimensions and strided batches. A and B must have the same FP32, FP16, or BF16 type. C and D must share an output type that is either the input type or FP32. Compute and scale are FP32; alpha and beta are host scalars. N/T/C transpose operations are supported for real data, with all four layouts required to use the same order when C (conjugate transpose) is requested. A or B can broadcast from a single batch or zero batch stride, and C may use zero batch stride. C and D dimensions, order, and batch count must match; an omitted C descriptor uses D's descriptor. Out-of-place C and D may have different leading dimensions; in-place C/D requires the same descriptor handle. Output batches must not overlap. The default epilogue, host pointer mode, and one heuristic-selected zero-workspace algorithm are supported. Complex arithmetic, mixed A/B input types, pointer-array/planar batches, other epilogues, device scalar pointers, unsupported preference modes, and other algorithms are rejected or unavailable.
+The GEMM path accepts 2D row-major or column-major layouts with leading dimensions and strided batches. A and B must have the same FP32, FP16, or BF16 type. C and D must share an output type that is either the input type or FP32. Compute and scale are FP32; alpha and beta are host scalars. N/T/C transpose operations are supported for real data, with all four layouts required to use the same order when C (conjugate transpose) is requested. A or B can broadcast from a single batch or zero batch stride, and C may use zero batch stride. C and D dimensions, order, and batch count must match; an omitted C descriptor uses D's descriptor. Out-of-place C and D may have different leading dimensions; in-place C/D requires the same descriptor handle. Output batches must not overlap. The default, GELU and GELU_BIAS epilogues use host alpha and beta and a heuristic-selected zero-workspace algorithm. GELU_BIAS accepts a vector of D rows, optional batch stride, and FP32, FP16 or BF16 bias storage. RTX 3080 tests cover FP32 GELU and mixed-storage GELU_BIAS, row- and column-major layouts, batch broadcasting, scaling and padding. [Hardware test](tests/cublaslt_matmul.c) Complex arithmetic, mixed A/B input types, pointer-array/planar batches, other epilogues, device scalar pointers, unsupported preference modes, and other algorithms are rejected or unavailable.
 
 The headers in `include/` declare the implemented source-compatible subsets; they do not represent full NVIDIA SDK headers. The cuDNN legacy and Backend C declarations use ABI values from official cuDNN 9.28.1 headers. The tested operation graph is a cuDNN descriptor DAG compiled into a cuDNN execution plan. CUDA Graph capture and replay can record library calls that use supported asynchronous operations. NVIDIA cuDNN Frontend v1.33.0 C++ clients exercised FP32 convolution+bias+ReLU and batched matmul+bias+ReLU through heuristic plans. The matmul client matched all 18 outputs (9 nonzero) with max absolute error 0 and used 512 bytes of workspace. Other Frontend graphs require separate validation.
 
@@ -243,6 +243,22 @@ NVIDIA's unmodified `jitLto.cpp` from CUDA Samples v12.9 compiles a SAXPY kernel
 
 A second client checked 257 integer results and input/output guards on an explicit stream for each of three paths. It linked two PTX modules from memory and a file, linked two NVRTC LTO IR modules to cubin, and requested linked PTX from those IR modules before passing it to another nvJitLink handle to produce cubin. The linked PTX size included its terminating NUL. Invalid options and a missing architecture returned the vendor errors with handles that allowed log retrieval and destruction. Empty logs reported zero bytes and their getters wrote one NUL. [Public linker test](tests/nvjitlink_public.c)
 
+### cuBLAS vector routines
+
+FP32 SAXPY, SSCAL and SGEMV run on the handle stream with host or device
+scalars. The RTX 3080 tests compare vector values, transpose modes and
+positive and negative increments against CPU expectations.
+[Hardware test](tests/cublas_vectors.c)
+
+### cuSPARSE COO
+
+COO descriptors carry zero- or one-based row and column indices with 32- or
+64-bit storage. SpMV and SpMM use FP32 or FP64 values with transpose support
+and accumulate duplicate coordinates on the GPU. SpMM accepts row- or
+column-major dense data and strided batches. The six RTX 3080 checks cover
+both precisions, transpose modes, duplicate and unsorted coordinates, and
+empty SpMV. [Hardware test](tests/cusparse_coo.c)
+
 ### cuSOLVER dense Cholesky hardware validation
 
 The typed `cusolverDn{S,D}potrf_bufferSize`, `potrf`, and `potrs` calls
@@ -331,6 +347,15 @@ were rejected. The unbatched CSR ALG3 case returned the same bytes on repeat.
 The NVIDIA CSR SpMM sample compiled and passed without source changes.
 [SpMM test](tests/cusparse_spmm.c) · [NVIDIA CSR sample](https://github.com/NVIDIA/CUDALibrarySamples/blob/6b378d54ad7dad3ce79b84339189b2c403582fd9/cuSPARSE/spmm_csr/spmm_csr_example.c)
 
+### cuSOLVER dense QR
+
+The typed `cusolverDnSgeqrf` and `cusolverDnDgeqrf` paths factor padded
+column-major matrices on the handle stream. They write R and the Householder
+reflectors to A and write the coefficients and status to device storage.
+The workspace queries return zero. RTX 3080 tests verified tall, wide and
+empty FP32 and FP64 matrices against CPU reconstruction and orthogonality.
+[Hardware test](tests/cusolver_qr.c)
+
 ### cuDNN LayerNorm and RMSNorm forward
 
 The cuDNN Backend normalization descriptor accepts LayerNorm and RMSNorm
@@ -407,8 +432,9 @@ maxima and sums of exponentials. The kernel uses online softmax with
 bindings are preserved during CUDA Graph capture and replay. This surface
 covers dense, padding-masked, causal, and sliding-window forward attention.
 Embedded diagonal band masks use by-value bounds and a by-value negative
-infinity fill. Arbitrary score subgraphs, paged or block-sparse attention,
-dropout, FP8, and composite forward attention remain outside this forward surface.
+infinity fill. Seeded Bernoulli dropout accepts device INT64 seed and offset and an optional
+FP32 RNG dump. Arbitrary score subgraphs, paged or block-sparse attention,
+FP8, and composite forward attention remain outside this forward surface.
 
 The RTX 3080 tests compare FP32 Backend and NVIDIA Frontend v1.33.0
 FP16/BF16 results with a double-precision CPU reference built from the
@@ -431,8 +457,8 @@ tensors can be external or virtual outputs of a forward node within the
 same training graph. A backward node that directly consumes a forward
 node's base-2 statistics is rejected. Grouped heads, paired sequence
 lengths and embedded causal or sliding-window masks use the forward
-geometry. Dropout is limited to zero. Three GPU kernels gather each
-gradient using a tiled probability recomputation and use no additional
+geometry. For dropout, the backward kernels regenerate the forward Philox
+mask from the same seed and offset. Three GPU kernels gather each gradient using a tiled probability recomputation and use no additional
 execution workspace beyond the graph's own virtual tensors.
 
 The RTX 3080 Backend test checks the three gradients against a
@@ -455,9 +481,20 @@ GPU-produced O and natural-log LSE from the official forward entry point.
 They compare dQ/dK/dV against the double-precision CPU reference, then check
 CUDA Graph replay. The BF16 deterministic case also compares the complete
 gradient buffers bit for bit between immediate and captured execution.
-Dropout, additive bias, ragged offsets and arbitrary score modifiers are
-outside this composite surface.
+The seeded dropout regressions validate the mask, forward result, gradients
+and CUDA Graph replay on the RTX 3080. The Backend tests exercise a device
+offset change and compare the mask with an independent Philox reference.
+Exact seed-to-mask correspondence with NVIDIA cuDNN is unverified.
+Additive bias, ragged offsets and arbitrary score modifiers are outside
+this composite surface.
 [SDPA test](tests/cudnn_sdpa.cpp) · [NVIDIA Backend graph API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.0/api/cudnn-graph-library.html#cudnn-backend-operation-sdpa-bwd-descriptor)
+
+### cuDNN legacy OpTensor
+
+The FP32 legacy OpTensor path runs ADD, MUL, MIN, MAX, SQRT and NOT on the
+handle stream, with strided rank-4 and rank-5 tensors and broadcast
+dimensions. RTX 3080 checks cover all six operations and alpha/beta scaling.
+[Hardware test](tests/cudnn_op_tensor.c)
 
 ### cuDNN API coverage
 
@@ -520,6 +557,52 @@ kernel launch. The complete graph regression runs with official CUDA 12.9
 headers in both default-stream modes. All 27 PTDS/PTSZ variants declared by
 those headers for already-exported Runtime entry points are present in the
 library's symbol table. [Driver test](tests/driver_proc_address.c) · [Runtime launch test](tests/runtime_launch_config.c) · [Pitched-copy test](tests/pitched_copy.c)
+
+### Driver graph dependencies
+
+The Driver supports querying incoming and outgoing dependencies, adding and
+removing edges, and inspecting CUDA 12.3 edge metadata through the v2
+entry points. Graph executables keep their own dependency snapshot. RTX 3080
+regressions cover graph replay after source edits, cycle and duplicate
+rejection, and exact removal of annotated edges. Edges that require early
+programmatic launch can be inspected and edited. Graph instantiation and
+executable updates reject those scheduling modes.
+[Hardware test](tests/cuda_graph.c)
+
+### Driver fatbin loading
+
+`cuModuleLoadData` and `cuModuleLoadDataEx` accept raw fatbins and v1
+wrappers with uncompressed or raw-LZ4 sm_86 cubins and compatible PTX.
+The loader prefers an sm_86 cubin and compiles PTX with the configured
+nvJitLink worker. Four nvFatbin-generated test images executed vector
+addition and passed result and guard checks on the RTX 3080. Runtime
+registration retains its uncompressed sm_86 cubin requirement.
+[Fixture test](tests/test_module_fatbin.py)
+
+### CUDA Runtime 3D memory
+
+`cudaMalloc3D`, `cudaMemcpy3D`, and `cudaMemcpy3DAsync` accept pitched
+linear memory, including inferred copy directions, 3D offsets, and the
+per-thread default-stream entry points. RTX 3080 regressions verify
+synchronous and asynchronous copies, bounds, and CUDA array rejection in
+both default-stream modes. [Hardware test](tests/pitched_copy3d.c)
+
+### cuRAND Philox
+
+The host generator `CURAND_RNG_PSEUDO_PHILOX4_32_10` supports seed, offset,
+stream, unsigned 32-bit data and float uniform `(0, 1]`. RTX 3080 results
+match an independent Philox known-answer reference and are reproducible
+across a reset seed and offset. Exact NVIDIA cuRAND stream ordering is
+unverified. [Hardware test](tests/curand_philox.c)
+
+### NVRTC OptiX IR and PCH queries
+
+The vendor compiler worker forwards `--optix-ir` and returns OptiX IR
+through `nvrtcGetOptiXIRSize` and `nvrtcGetOptiXIR`. It also transports
+per-program PCH creation status and the required heap size. The CUDA
+12.9.86 compiler test retrieves OptiX IR without a GPU launch. Global PCH
+heap controls and flow callbacks remain open.
+[Compile test](tests/nvrtc_extended_abi.c)
 
 ### CUDA event timing
 
@@ -600,8 +683,17 @@ mode verified 258 GPU results with guard words. A separate asynchronous
 graph test captured two C10 allocations and one free, used the surviving
 output in two replays with automatic free and verified 258 guarded GPU
 results. Graph reserved bytes returned to zero after C10 released the
-output. ATen CUDA operators and Python torch.cuda remain open.
+output. Python torch.cuda remains open.
 [PyTorch C10 validation](tests/pytorch-c10/README.md) · [NVIDIA stream priorities](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-driver-api/group__CUDA__CTX.html)
+
+### PyTorch ATen Hardshrink
+
+PyTorch 2.8.0's public C++ `at::hardshrink_out` ran on the RTX 3080 through
+the generated CUDA dispatcher, the upstream ATen implementation and its
+TensorIterator CUDA kernel. The test used preallocated CUDA tensors and
+verified 1,025 contiguous and 129 strided FP32 outputs, plus guards. The
+allocating operator, autograd and Python CUDA support remain open.
+[Build and GPU test](tests/pytorch-aten/README.md)
 
 ### Runtime launch and function-attribute boundary
 
@@ -609,7 +701,7 @@ output. ATen CUDA operators and Python torch.cuda remain open.
 
 ## Features outside this scope
 
-Open compatibility areas include native macOS `nvcc`, the rest of NVRTC, additional CUDA Graph node types and graph management APIs, compressed and PTX-only fatbins, additional CUDA Driver and Runtime APIs, and broader cuBLAS and cuDNN coverage. Further cuSPARSE SpMM formats and algorithms, SpGEMM and triangular solvers, additional cuSOLVER routines and a CUDA-enabled PyTorch backend also remain open. Framework evidence below identifies the tested backend, operations and model configuration.
+Open compatibility areas include native macOS `nvcc`, the rest of NVRTC, additional CUDA Graph node types and graph management APIs, Zstandard-compressed fatbins, additional CUDA Driver and Runtime APIs, and broader cuBLAS and cuDNN coverage. Further cuSPARSE SpMM formats and algorithms, SpGEMM and triangular solvers, additional cuSOLVER routines and a CUDA-enabled PyTorch backend also remain open. Framework evidence below identifies the tested backend, operations and model configuration.
 
 `VK_NVX_binary_import` is registered by Vulkan but marked **not ratified** by Khronos. NVIDIA's cubin compatibility guarantees are tied to NVIDIA-produced binaries. Treat results as specific to the tested NVK library, cubin, architecture, and workload. [Vulkan extension reference](https://docs.vulkan.org/refpages/latest/refpages/source/VK_NVX_binary_import.html) · [CUDA binary compatibility](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/cuda-platform.html#binary-compatibility)
 

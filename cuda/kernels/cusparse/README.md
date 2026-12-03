@@ -1,9 +1,10 @@
-# cuSPARSE CSR and CSC SpMV and SpMM
+# cuSPARSE COO, CSR and CSC SpMV and SpMM
 
-The native compatibility library accepts CSR and CSC descriptors with separate
-32- or 64-bit offset and index types. It supports zero- and one-based indices,
+The native compatibility library accepts COO, CSR and CSC descriptors. COO
+uses one 32- or 64-bit index type for both coordinate arrays; CSR and CSC accept
+separate offset and index types. All formats support zero- and one-based indices,
 real FP32 and FP64 data and computation, and host or device alpha/beta scalars.
-It implements non-transpose and transpose, with conjugate-transpose equivalent
+They implement non-transpose and transpose, with conjugate-transpose equivalent
 to transpose for real data.
 
 SpMM accepts independently row- or column-major dense B and C, including
@@ -13,15 +14,20 @@ spans must be disjoint. The default, CSR ALG1, and CSR ALG2 selectors use the
 same kernels. The deterministic CSR ALG3 selector is available for unbatched
 CSR with non-transposed A and non-conjugate B.
 
-Each thread reads a compressed segment for one output in SpMV or one dense
-column in SpMM. Dot products use compensated accumulation. The scatter path
-scales the output, then adds each contribution with GPU atomics. Both launches
-use the selected CUDA stream. Atomic addition order can vary between runs.
-The kernels require zero workspace. Preprocessing validates descriptor metadata.
+CSR/CSC kernels read a compressed segment for each output in SpMV or dense
+column in SpMM. COO kernels scale the output by beta, then scatter each
+coordinate contribution with GPU atomics; SpMM schedules one task per
+coordinate and dense output column. COO SpMV work scales with `nnz`; COO SpMM
+work scales with `nnz * dense_columns`. Atomic addition order can vary between
+runs. All launches use the selected CUDA stream and require zero workspace.
+Preprocessing validates descriptor metadata.
 
 The sm_86 SpMV and SpMM images each use one argument block, with 120 and 200
 bytes respectively. They use registers and global memory for computation.
-Rebuild each using Clang/LLVM 21 NVPTX and the SDK's pinned nvJitLink version.
+Rebuild the CSR/CSC images using Clang/LLVM 21 NVPTX and the SDK's pinned
+nvJitLink version. Rebuild the COO images with `rebuild-coo.sh` using the same
+toolchain; COO SpMV and SpMM are emitted as `spmv_coo.sm_86.cubin` and
+`spmm_coo.sm_86.cubin`.
 
 ```sh
 CLANG=clang LLC=llc PTXJIT=./cuda/build/ptxjit NVJITLINK=/path/to/libnvJitLink.so.12 \
@@ -31,6 +37,9 @@ CLANG=clang LLC=llc PTXJIT=./cuda/build/ptxjit NVJITLINK=/path/to/libnvJitLink.s
 ```
 
 `NVK_CUSPARSE_SPMV_CUBIN` and `NVK_CUSPARSE_SPMM_CUBIN` override the bundled
-images. The compatibility library uses the cuSPARSE 12.5.10 reference ABI from
-CUDA 12.9.1. See the SDK [compatibility matrix](../../COMPATIBILITY.md) for
-verified coverage. [NVIDIA SpMV API](https://docs.nvidia.com/cuda/archive/12.9.1/cusparse/index.html#cusparsespmv) · [NVIDIA SpMM API](https://docs.nvidia.com/cuda/archive/12.9.1/cusparse/index.html#cusparsespmm)
+CSR/CSC images. `NVK_CUSPARSE_SPMV_COO_CUBIN` and
+`NVK_CUSPARSE_SPMM_COO_CUBIN` override the COO images. The compatibility
+library uses the cuSPARSE 12.5.10 reference ABI from CUDA 12.9.1. See the SDK
+[compatibility matrix](../../COMPATIBILITY.md) for verified coverage.
+[NVIDIA SpMV API](https://docs.nvidia.com/cuda/archive/12.9.1/cusparse/index.html#cusparsespmv) ·
+[NVIDIA SpMM API](https://docs.nvidia.com/cuda/archive/12.9.1/cusparse/index.html#cusparsespmm)

@@ -71,4 +71,43 @@ nvk_gemm_fma(float a, float b, float accumulator)
     return result;
 }
 
+NVK_DEVICE_INLINE float
+nvk_gemm_exp(float value)
+{
+    float result;
+    const float log2e = 1.4426950408889634f;
+    asm volatile("ex2.approx.ftz.f32 %0, %1;"
+                 : "=f"(result) : "f"(value * log2e));
+    return result;
+}
+
+/* Abramowitz-Stegun 7.1.26. The maximum absolute erf error is about 1.5e-7. */
+NVK_DEVICE_INLINE float
+nvk_gemm_erf(float value)
+{
+    const float z = value < 0.0f ? -value : value;
+    const float t = 1.0f / (1.0f + 0.3275911f * z);
+    float polynomial = 1.061405429f;
+    polynomial = nvk_gemm_fma(polynomial, t, -1.453152027f);
+    polynomial = nvk_gemm_fma(polynomial, t, 1.421413741f);
+    polynomial = nvk_gemm_fma(polynomial, t, -0.284496736f);
+    polynomial = nvk_gemm_fma(polynomial, t, 0.254829592f) * t;
+    const float exponential = nvk_gemm_exp(-(z * z));
+    const float result = nvk_gemm_fma(-polynomial, exponential, 1.0f);
+    return value < 0.0f ? -result : result;
+}
+
+NVK_DEVICE_INLINE float
+nvk_gemm_gelu(float value)
+{
+    if (value != value)
+        return value;
+    if (value > 20.0f)
+        return value;
+    if (value < -20.0f)
+        return -0.0f;
+    return 0.5f * value *
+           (1.0f + nvk_gemm_erf(value * 0.7071067811865475f));
+}
+
 #endif

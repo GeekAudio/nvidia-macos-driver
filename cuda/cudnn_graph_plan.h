@@ -139,6 +139,9 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_tensor_view sdpa_dq, sdpa_dk, sdpa_dv, sdpa_dout;
     nvk_cudnn_tensor_view sdpa_composite_delta, sdpa_composite_dq_accum, sdpa_composite_one;
     nvk_cudnn_tensor_view sdpa_composite_padding_fill;
+    nvk_cudnn_tensor_view sdpa_dropout_seed, sdpa_dropout_offset, sdpa_dropout_dump;
+    nvk_cudnn_tensor_view sdpa_composite_dropout_scale;
+    float sdpa_dropout_probability;
 
     nvk_cudnn_convolution_view convolution;
     nvk_cudnn_matmul_view matmul;
@@ -184,6 +187,10 @@ enum {
     NVK_CUDNN_GRAPH_SDPA_COMPOSITE_DQ_ACCUM,
     NVK_CUDNN_GRAPH_SDPA_COMPOSITE_ONE,
     NVK_CUDNN_GRAPH_SDPA_COMPOSITE_PADDING_FILL,
+    NVK_CUDNN_GRAPH_SDPA_DROPOUT_SEED,
+    NVK_CUDNN_GRAPH_SDPA_DROPOUT_OFFSET,
+    NVK_CUDNN_GRAPH_SDPA_DROPOUT_DUMP,
+    NVK_CUDNN_GRAPH_SDPA_COMPOSITE_DROPOUT_SCALE,
     NVK_CUDNN_GRAPH_TENSOR_ROLES
 };
 
@@ -203,7 +210,9 @@ static inline nvk_cudnn_tensor_view *nvk_cudnn_graph_tensor_at(
         &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].seq_q, &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].seq_kv,
         &node->sdpa_dq, &node->sdpa_dk, &node->sdpa_dv, &node->sdpa_dout,
         &node->sdpa_composite_delta, &node->sdpa_composite_dq_accum, &node->sdpa_composite_one,
-        &node->sdpa_composite_padding_fill};
+        &node->sdpa_composite_padding_fill, &node->sdpa_dropout_seed,
+        &node->sdpa_dropout_offset, &node->sdpa_dropout_dump,
+        &node->sdpa_composite_dropout_scale};
     return roles[role];
 }
 

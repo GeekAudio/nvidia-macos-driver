@@ -46,11 +46,13 @@ DEVICE float probability(const nvk_cudnn_sdpa_forward_params &p, uint64_t batch,
 
 DEVICE float score_gradient(const nvk_cudnn_sdpa_backward_params &p, uint64_t batch,
                              unsigned head, unsigned key, uint64_t do_row,
-                             float prob, float delta, float scale) {
+                             float prob, float delta, float scale, float multiplier) {
   const auto &a = p.attention;
   const unsigned vh = head / (a.query_heads / a.value_heads);
   const uint64_t v_row = row_offset(a, NVK_SDPA_V, batch, vh, key);
-  return scale * prob * (output_dot(p, do_row, NVK_SDPA_V, v_row) - delta);
+  const float dprob = multiplier == 0.0f ? 0.0f :
+      output_dot(p, do_row, NVK_SDPA_V, v_row) * multiplier;
+  return scale * prob * (dprob - delta);
 }
 
 DEVICE void store_gradient(const nvk_cudnn_sdpa_backward_params &p, unsigned role,
@@ -84,6 +86,8 @@ nvk_cudnn_sdpa_backward_q(nvk_cudnn_sdpa_backward_params p) {
   const unsigned kh = head / (a.query_heads / a.key_heads);
   const KeyRange keys = key_range(a, batch, query);
   const float scale = attention_scale(a);
+  const DropoutRng rng = dropout_rng(a.dropout);
+  dump_dropout(a, rng, batch, head, query, row);
   const uint64_t do_row = gradient_offset(p, NVK_SDPA_DO, batch, head, query);
   float result = 0.0f;
   if (lane == 0 && (keys.first < keys.last ||
@@ -91,7 +95,8 @@ nvk_cudnn_sdpa_backward_q(nvk_cudnn_sdpa_backward_params p) {
     const uint64_t o_row = row_offset(a, NVK_SDPA_O, batch, head, query);
     delta = output_dot(p, do_row, NVK_SDPA_O, o_row);
     if (blockIdx.y == 0 && p.saved_addresses[NVK_SDPA_DELTA])
-      save_intermediate(p, NVK_SDPA_DELTA, batch, head, query, 0, delta);
+      save_intermediate(p, NVK_SDPA_DELTA, batch, head, query, 0,
+                        delta * (1.0f - (float)rng.threshold * 0x1p-32f));
   }
   if (keys.first < keys.last) {
     __syncthreads();
@@ -100,7 +105,9 @@ nvk_cudnn_sdpa_backward_q(nvk_cudnn_sdpa_backward_params p) {
       float weight = 0.0f;
       if (key < keys.last) {
         const float prob = probability(a, batch, head, query, (unsigned)key, scale);
-        weight = score_gradient(p, batch, head, (unsigned)key, do_row, prob, delta, scale);
+        const float multiplier = dropout_keep(rng, (uint64_t)row * a.kv_length + key)
+            ? rng.inverse_keep : 0.0f;
+        weight = score_gradient(p, batch, head, (unsigned)key, do_row, prob, delta, scale, multiplier);
       }
       weights[lane] = weight;
       __syncthreads();
@@ -134,6 +141,7 @@ DEVICE void backward_kv(const nvk_cudnn_sdpa_backward_params &p, float *weights)
   const unsigned group = a.query_heads / heads;
   const unsigned queries = padding_length(a, 0, batch, a.query_length);
   const float scale = attention_scale(a);
+  const DropoutRng rng = dropout_rng(a.dropout);
   float result = 0.0f;
 
   // A single block owns each gradient tile and gathers across its query
@@ -146,12 +154,17 @@ DEVICE void backward_kv(const nvk_cudnn_sdpa_backward_params &p, float *weights)
         if (query < queries) {
           const KeyRange keys = key_range(a, batch, (unsigned)query);
           if (key >= keys.first && key < keys.last) {
+            const uint64_t query_row = (batch * a.query_heads + h) * a.query_length + query;
+            const float multiplier = dropout_keep(rng, query_row * a.kv_length + key)
+                ? rng.inverse_keep : 0.0f;
             weight = probability(a, batch, h, (unsigned)query, key, scale);
-            if (!value_gradient) {
+            if (value_gradient) {
+              weight *= multiplier;
+            } else {
               const uint64_t do_row = gradient_offset(p, NVK_SDPA_DO, batch, h, (unsigned)query);
               const uint64_t o_row = row_offset(a, NVK_SDPA_O, batch, h, (unsigned)query);
               const float delta = output_dot(p, do_row, NVK_SDPA_O, o_row);
-              weight = score_gradient(p, batch, h, key, do_row, weight, delta, scale);
+              weight = score_gradient(p, batch, h, key, do_row, weight, delta, scale, multiplier);
             }
           }
         }

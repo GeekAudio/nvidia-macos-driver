@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 
 ENTRY = "nvk_cublaslt_gemm"
-PARAM_SIZE = 168
+PARAM_SIZE = 192
 
 
 def fail(message):

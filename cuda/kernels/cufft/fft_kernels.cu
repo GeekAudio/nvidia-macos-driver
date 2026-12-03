@@ -1,4 +1,5 @@
 #include "fft32_abi.h"
+#include "fft64_abi.h"
 
 #include <stdint.h>
 
@@ -198,6 +199,186 @@ extern "C" __global__ void nvk_cufft_extract_real(
                            (uint32_t)threadIdx.x;
     const uint32_t element_count = length * batch_count;
     if (index >= element_count)
+        return;
+    output[index] = input[index].x;
+}
+
+static __device__ nvk_cufft_double_complex double_complex_add(
+    nvk_cufft_double_complex left,
+    nvk_cufft_double_complex right)
+{
+    return {left.x + right.x, left.y + right.y};
+}
+
+static __device__ nvk_cufft_double_complex double_complex_subtract(
+    nvk_cufft_double_complex left,
+    nvk_cufft_double_complex right)
+{
+    return {left.x - right.x, left.y - right.y};
+}
+
+static __device__ nvk_cufft_double_complex double_complex_multiply(
+    nvk_cufft_double_complex left,
+    nvk_cufft_double_complex right)
+{
+    return {left.x * right.x - left.y * right.y,
+            left.x * right.y + left.y * right.x};
+}
+
+static __device__ nvk_cufft_double_complex double_conjugate(
+    nvk_cufft_double_complex value)
+{
+    return {value.x, -value.y};
+}
+
+extern "C" __global__ void nvk_cufft_bit_reverse_z(
+    const nvk_cufft_double_complex *input,
+    nvk_cufft_double_complex *output,
+    uint32_t length,
+    uint32_t batch_count)
+{
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    const uint32_t element_count = length * batch_count;
+    if (index >= element_count)
+        return;
+
+    uint32_t bit_count = 0;
+    for (uint32_t value = length; value > 1; value >>= 1)
+        ++bit_count;
+    const uint32_t batch = index / length;
+    const uint32_t element = index % length;
+    const uint32_t reversed = reverse_bits(element, bit_count);
+    output[batch * length + element] = input[batch * length + reversed];
+}
+
+extern "C" __global__ void nvk_cufft_radix2_stage_z(
+    const nvk_cufft_double_complex *input,
+    nvk_cufft_double_complex *output,
+    const nvk_cufft_double_complex *forward_roots,
+    uint32_t length,
+    uint32_t batch_count,
+    uint32_t stage,
+    uint32_t inverse)
+{
+    const uint32_t butterfly = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                               (uint32_t)threadIdx.x;
+    const uint32_t butterflies_per_batch = length / 2u;
+    const uint32_t butterfly_count = butterflies_per_batch * batch_count;
+    if (butterfly >= butterfly_count || stage == 0)
+        return;
+
+    const uint32_t half_span = 1u << (stage - 1u);
+    const uint32_t span = half_span << 1u;
+    const uint32_t batch = butterfly / butterflies_per_batch;
+    const uint32_t local = butterfly % butterflies_per_batch;
+    const uint32_t group = local / half_span;
+    const uint32_t offset = local % half_span;
+    const uint32_t lower = batch * length + group * span + offset;
+    const uint32_t upper = lower + half_span;
+    nvk_cufft_double_complex twiddle =
+        forward_roots[offset * (length / span)];
+    if (inverse)
+        twiddle = double_conjugate(twiddle);
+
+    const nvk_cufft_double_complex left = input[lower];
+    const nvk_cufft_double_complex right =
+        double_complex_multiply(input[upper], twiddle);
+    output[lower] = double_complex_add(left, right);
+    output[upper] = double_complex_subtract(left, right);
+}
+
+extern "C" __global__ void nvk_cufft_dft_fallback_z(
+    const nvk_cufft_double_complex *input,
+    nvk_cufft_double_complex *output,
+    const nvk_cufft_double_complex *forward_roots,
+    uint32_t length,
+    uint32_t batch_count,
+    uint32_t inverse)
+{
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    const uint32_t element_count = length * batch_count;
+    if (index >= element_count)
+        return;
+
+    const uint32_t batch = index / length;
+    const uint32_t output_index = index % length;
+    uint32_t twiddle_index = 0;
+    double sum_real = 0.0;
+    double sum_imaginary = 0.0;
+    const uint32_t input_base = batch * length;
+    for (uint32_t input_index = 0; input_index < length; ++input_index) {
+        const nvk_cufft_double_complex value = input[input_base + input_index];
+        const nvk_cufft_double_complex root = forward_roots[twiddle_index];
+        const double root_imaginary = inverse ? -root.y : root.y;
+        sum_real += value.x * root.x - value.y * root_imaginary;
+        sum_imaginary += value.x * root_imaginary + value.y * root.x;
+        twiddle_index += output_index;
+        if (twiddle_index >= length)
+            twiddle_index -= length;
+    }
+    output[index] = {sum_real, sum_imaginary};
+}
+
+extern "C" __global__ void nvk_cufft_expand_real_z(
+    const double *input,
+    nvk_cufft_double_complex *output,
+    uint32_t length,
+    uint32_t batch_count)
+{
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    if (index >= length * batch_count)
+        return;
+    output[index] = {input[index], 0.0};
+}
+
+extern "C" __global__ void nvk_cufft_pack_hermitian_z(
+    const nvk_cufft_double_complex *full,
+    nvk_cufft_double_complex *half,
+    uint32_t length,
+    uint32_t batch_count)
+{
+    const uint32_t half_length = length / 2u + 1u;
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    if (index >= half_length * batch_count)
+        return;
+    const uint32_t batch = index / half_length;
+    const uint32_t element = index % half_length;
+    half[index] = full[batch * length + element];
+}
+
+extern "C" __global__ void nvk_cufft_expand_hermitian_z(
+    const nvk_cufft_double_complex *half,
+    nvk_cufft_double_complex *full,
+    uint32_t length,
+    uint32_t batch_count)
+{
+    const uint32_t half_length = length / 2u + 1u;
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    if (index >= length * batch_count)
+        return;
+    const uint32_t batch = index / length;
+    const uint32_t element = index % length;
+    const uint32_t half_element =
+        element <= length / 2u ? element : length - element;
+    const nvk_cufft_double_complex value =
+        half[batch * half_length + half_element];
+    full[index] = element <= length / 2u ? value : double_conjugate(value);
+}
+
+extern "C" __global__ void nvk_cufft_extract_real_z(
+    const nvk_cufft_double_complex *input,
+    double *output,
+    uint32_t length,
+    uint32_t batch_count)
+{
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    if (index >= length * batch_count)
         return;
     output[index] = input[index].x;
 }

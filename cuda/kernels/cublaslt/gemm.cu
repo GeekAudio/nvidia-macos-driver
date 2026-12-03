@@ -44,6 +44,16 @@ nvk_cublaslt_gemm(nvk_cublaslt_gemm_params params)
         result = nvk_gemm_fma(params.beta, c, result);
     }
 
+    if (params.epilogue == NVK_CUBLASLT_EPILOGUE_GELU_BIAS) {
+        const float bias = nvk_gemm_load(
+            params.bias, batch * params.bias_batch_stride + row,
+            params.bias_type);
+        result += bias;
+    }
+    if (params.epilogue == NVK_CUBLASLT_EPILOGUE_GELU ||
+        params.epilogue == NVK_CUBLASLT_EPILOGUE_GELU_BIAS)
+        result = nvk_gemm_gelu(result);
+
     const uint64_t d_index = batch * params.d_batch_stride +
                              row * params.d_row_stride +
                              col * params.d_col_stride;

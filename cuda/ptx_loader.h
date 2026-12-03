@@ -44,10 +44,13 @@ int nvk_ptx_link_memory(const nvk_ptx_link_input *inputs,
                         char *error_log,
                         size_t error_log_capacity);
 
-/* Compile an in-memory PTX source with its verified caller-provided length.
+/* Compile a length-delimited PTX source without its final NUL. A fatbin entry
+ * can supply the version as major:minor in the high and low 16-bit halves when
+ * the source omits its .version directive. Pass zero for plain PTX sources.
  * The caller owns *image on success. */
 int nvk_ptx_compile_memory(const char *source,
                            size_t source_size,
+                           uint32_t embedded_version,
                            uint8_t **image,
                            size_t *image_size,
                            char *error,

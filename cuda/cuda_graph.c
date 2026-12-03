@@ -12,8 +12,6 @@ typedef struct GraphNode {
     CUgraphNode handle;
     CUgraphNodeType type;
     size_t references;
-    size_t *dependencies;
-    size_t dependency_count;
     union {
         CudaGraphKernel kernel;
         CudaGraphMemory memory;
@@ -27,6 +25,11 @@ typedef struct GraphNode {
     CudaGraphAllocation *allocation;
     void **arguments;
 } GraphNode;
+
+typedef struct {
+    size_t from, to;
+    CUgraphEdgeData data;
+} GraphEdge;
 
 struct CudaCaptureStream {
     CUstream stream;
@@ -49,6 +52,8 @@ struct CUgraph_st {
     CUcontext context;
     GraphNode **nodes;
     size_t count, capacity;
+    GraphEdge *edges;
+    size_t edge_count, edge_capacity;
     CudaCaptureStream *streams;
     CUstream origin;
     CUstreamCaptureMode mode;
@@ -63,6 +68,9 @@ struct CUgraphExec_st {
     CUcontext context;
     GraphNode **nodes;
     size_t count;
+    GraphEdge *edges;
+    size_t edge_count;
+    size_t *order;
     CUgraph source_graph;
     bool memory_nodes;
     bool auto_free;
@@ -91,6 +99,113 @@ static void *grow_array(void *current, size_t *capacity, size_t length, size_t w
     if (buffer)
         *capacity = next;
     return buffer;
+}
+
+static CUresult graph_topological_order(size_t node_count, const GraphEdge *edges,
+                                        size_t edge_count, size_t **out_order)
+{
+    if (!out_order || (edge_count && !edges))
+        return CUDA_ERROR_INVALID_VALUE;
+    *out_order = NULL;
+    if (!node_count)
+        return edge_count ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
+    if (node_count > SIZE_MAX / sizeof(size_t) ||
+        edge_count > SIZE_MAX / sizeof(size_t))
+        return CUDA_ERROR_OUT_OF_MEMORY;
+
+    size_t *indegree = calloc(node_count, sizeof(*indegree));
+    size_t *first = malloc(node_count * sizeof(*first));
+    size_t *next = edge_count ? malloc(edge_count * sizeof(*next)) : NULL;
+    size_t *order = malloc(node_count * sizeof(*order));
+    if (!indegree || !first || (edge_count && !next) || !order) {
+        free(indegree);
+        free(first);
+        free(next);
+        free(order);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    for (size_t i = 0; i < node_count; ++i)
+        first[i] = SIZE_MAX;
+    for (size_t i = 0; i < edge_count; ++i) {
+        if (edges[i].from >= node_count || edges[i].to >= node_count ||
+            indegree[edges[i].to] == SIZE_MAX) {
+            free(indegree);
+            free(first);
+            free(next);
+            free(order);
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        ++indegree[edges[i].to];
+        next[i] = first[edges[i].from];
+        first[edges[i].from] = i;
+    }
+
+    size_t head = 0, tail = 0;
+    for (size_t i = 0; i < node_count; ++i)
+        if (!indegree[i])
+            order[tail++] = i;
+    while (head < tail) {
+        const size_t node = order[head++];
+        for (size_t edge = first[node]; edge != SIZE_MAX; edge = next[edge]) {
+            const size_t dependent = edges[edge].to;
+            if (--indegree[dependent] == 0)
+                order[tail++] = dependent;
+        }
+    }
+    free(indegree);
+    free(first);
+    free(next);
+    if (tail != node_count) {
+        free(order);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    *out_order = order;
+    return CUDA_SUCCESS;
+}
+
+static bool same_edge_data(const CUgraphEdgeData *left, const CUgraphEdgeData *right)
+{
+    return memcmp(left, right, sizeof(*left)) == 0;
+}
+
+static bool has_annotated_edges(const GraphEdge *edges, size_t count)
+{
+    const CUgraphEdgeData zero = {0};
+    for (size_t i = 0; i < count; ++i)
+        if (!same_edge_data(&edges[i].data, &zero))
+            return true;
+    return false;
+}
+
+static size_t find_edge(const GraphEdge *edges, size_t count, size_t from, size_t to,
+                        const CUgraphEdgeData *data)
+{
+    for (size_t i = 0; i < count; ++i)
+        if (edges[i].from == from && edges[i].to == to &&
+            (!data || same_edge_data(&edges[i].data, data)))
+            return i;
+    return SIZE_MAX;
+}
+
+static bool valid_edge_data(CUgraph graph, size_t from, size_t to,
+                            const CUgraphEdgeData *data)
+{
+    /* Preserve supported annotations for graph queries and edits. Replay
+     * currently enforces only ordinary full-serialization dependencies. */
+    if (!data)
+        return true;
+    for (size_t i = 0; i < sizeof(data->reserved); ++i)
+        if (data->reserved[i])
+            return false;
+    if (data->to_port != CU_GRAPH_KERNEL_NODE_PORT_DEFAULT ||
+        data->type > CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC)
+        return false;
+    if (data->type == CU_GRAPH_DEPENDENCY_TYPE_DEFAULT)
+        return data->from_port == CU_GRAPH_KERNEL_NODE_PORT_DEFAULT;
+    return graph->nodes[from]->type == CU_GRAPH_NODE_TYPE_KERNEL &&
+           graph->nodes[to]->type == CU_GRAPH_NODE_TYPE_KERNEL &&
+           (data->from_port == CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC ||
+            data->from_port == CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER);
 }
 
 static CUresult graph_context(CUcontext *context)
@@ -215,7 +330,6 @@ static void free_node(GraphNode *node)
     if (node->allocation)
         nvk_graph_release_allocation(node->allocation, node->type == CU_GRAPH_NODE_TYPE_MEM_FREE);
     free(node->arguments);
-    free(node->dependencies);
     free(node);
 }
 
@@ -254,6 +368,7 @@ static void delete_graph(CUgraph graph)
     for (size_t i = 0; i < graph->count; ++i)
         free_node(graph->nodes[i]);
     free(graph->nodes);
+    free(graph->edges);
     free(graph);
 }
 
@@ -266,6 +381,8 @@ static void delete_exec(CUgraphExec exec)
     for (size_t i = 0; i < exec->count; ++i)
         free_node(exec->nodes[i]);
     free(exec->nodes);
+    free(exec->edges);
+    free(exec->order);
     free(exec);
 }
 
@@ -315,32 +432,59 @@ static CUresult append_node(CUgraph graph, GraphNode *node,
 {
     if (count > graph->count || (count && !dependencies))
         return CUDA_ERROR_INVALID_VALUE;
+    size_t *indices = NULL;
     if (count) {
-        node->dependencies = calloc(count, sizeof(*node->dependencies));
-        if (!node->dependencies)
+        if (count > SIZE_MAX / sizeof(*indices))
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        indices = malloc(count * sizeof(*indices));
+        if (!indices)
             return CUDA_ERROR_OUT_OF_MEMORY;
     }
     for (size_t i = 0; i < count; ++i) {
         size_t index = node_index(graph, dependencies[i]);
-        if (index == SIZE_MAX)
+        if (index == SIZE_MAX) {
+            free(indices);
             return CUDA_ERROR_INVALID_VALUE;
+        }
         for (size_t j = 0; j < i; ++j)
-            if (node->dependencies[j] == index)
+            if (indices[j] == index) {
+                free(indices);
                 return CUDA_ERROR_INVALID_VALUE;
-        node->dependencies[i] = index;
+            }
+        indices[i] = index;
     }
-    if (graph->count == SIZE_MAX)
+    if (graph->count == SIZE_MAX || count > SIZE_MAX - graph->edge_count) {
+        free(indices);
         return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     GraphNode **nodes = grow_array(graph->nodes, &graph->capacity,
                                    graph->count + 1, sizeof(*nodes));
-    if (!nodes)
+    if (!nodes) {
+        free(indices);
         return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     graph->nodes = nodes;
+    if (count) {
+        GraphEdge *edges = grow_array(graph->edges, &graph->edge_capacity,
+                                      graph->edge_count + count, sizeof(*edges));
+        if (!edges) {
+            free(indices);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        graph->edges = edges;
+    }
     node->handle = nvk_cuda_handle_token();
-    if (!node->handle)
+    if (!node->handle) {
+        free(indices);
         return CUDA_ERROR_OUT_OF_MEMORY;
-    node->dependency_count = count;
+    }
+    const size_t to = graph->count;
     graph->nodes[graph->count++] = node;
+    for (size_t i = 0; i < count; ++i)
+        graph->edges[graph->edge_count++] = (GraphEdge){
+            .from = indices[i], .to = to, .data = {0}
+        };
+    free(indices);
     if (node->allocation)
         graph->memory_nodes = true;
     return CUDA_SUCCESS;
@@ -742,15 +886,27 @@ static CUresult check_joined(CudaCaptureStream *origin)
     bool *reached = calloc(graph->count, sizeof(*reached));
     if (!reached)
         return CUDA_ERROR_OUT_OF_MEMORY;
-    for (size_t i = 0; i < origin->pending.count; ++i)
-        reached[node_index(graph, origin->pending.nodes[i])] = true;
-    for (size_t i = graph->count; i-- > 0;) {
-        const GraphNode *node = graph->nodes[i];
-        if (reached[i])
-            for (size_t j = 0; j < node->dependency_count; ++j)
-                reached[node->dependencies[j]] = true;
+    size_t *order = NULL;
+    CUresult result = graph_topological_order(graph->count, graph->edges,
+                                              graph->edge_count, &order);
+    if (result != CUDA_SUCCESS) {
+        free(reached);
+        return result;
     }
-    CUresult result = CUDA_SUCCESS;
+    for (size_t i = 0; i < origin->pending.count; ++i) {
+        const size_t index = node_index(graph, origin->pending.nodes[i]);
+        if (index != SIZE_MAX)
+            reached[index] = true;
+    }
+    for (size_t i = graph->count; i-- > 0;) {
+        const size_t dependent = order[i];
+        if (reached[dependent])
+            for (size_t j = 0; j < graph->edge_count; ++j)
+                if (graph->edges[j].to == dependent)
+                    reached[graph->edges[j].from] = true;
+    }
+    free(order);
+    result = CUDA_SUCCESS;
     for (CudaCaptureStream *s = graph->streams; s; s = s->next)
         for (size_t i = 0; i < s->pending.count; ++i)
             if (!reached[node_index(graph, s->pending.nodes[i])])
@@ -937,48 +1093,6 @@ CUresult cuGraphGetNodes(CUgraph handle, CUgraphNode *nodes, size_t *count)
     return CUDA_SUCCESS;
 }
 
-CUresult cuGraphGetEdges_v2(CUgraph handle, CUgraphNode *from, CUgraphNode *to,
-                            CUgraphEdgeData *edge_data, size_t *count)
-{
-    if (!count || (!from != !to) || (edge_data && !from))
-        return CUDA_ERROR_INVALID_VALUE;
-    CUcontext context;
-    CUresult result = graph_context(&context);
-    if (result != CUDA_SUCCESS)
-        return result;
-    CUgraph graph = find_graph(context, handle);
-    if (!graph)
-        return CUDA_ERROR_INVALID_VALUE;
-    size_t actual = 0;
-    for (size_t i = 0; i < graph->count; ++i) {
-        const GraphNode *node = graph->nodes[i];
-        for (size_t j = 0; j < node->dependency_count; ++j) {
-            if (from && actual == *count)
-                return CUDA_SUCCESS;
-            if (from) {
-                from[actual] = graph->nodes[node->dependencies[j]]->handle;
-                to[actual] = node->handle;
-                if (edge_data)
-                    memset(edge_data + actual, 0, sizeof(*edge_data));
-            }
-            ++actual;
-        }
-    }
-    if (from)
-        for (size_t i = actual; i < *count; ++i) {
-            from[i] = to[i] = NULL;
-            if (edge_data)
-                memset(edge_data + i, 0, sizeof(*edge_data));
-        }
-    *count = actual;
-    return CUDA_SUCCESS;
-}
-
-CUresult cuGraphGetEdges(CUgraph handle, CUgraphNode *from, CUgraphNode *to, size_t *count)
-{
-    return cuGraphGetEdges_v2(handle, from, to, NULL, count);
-}
-
 static GraphNode **find_node_slot(CUcontext context, CUgraphNode handle)
 {
     for (CUgraph graph = graphs; graph; graph = graph->next) {
@@ -991,7 +1105,8 @@ static GraphNode **find_node_slot(CUcontext context, CUgraphNode handle)
     return NULL;
 }
 
-static CUresult get_graph_node(CUgraphNode handle, GraphNode **out)
+static CUresult locate_graph_node(CUgraphNode handle, CUgraph *graph_out,
+                                  size_t *index_out, GraphNode **node_out)
 {
     if (!handle)
         return CUDA_ERROR_INVALID_VALUE;
@@ -999,11 +1114,301 @@ static CUresult get_graph_node(CUgraphNode handle, GraphNode **out)
     CUresult result = graph_context(&context);
     if (result != CUDA_SUCCESS)
         return result;
-    GraphNode **slot = find_node_slot(context, handle);
-    if (!slot)
+    for (CUgraph graph = graphs; graph; graph = graph->next) {
+        if (graph->context != context)
+            continue;
+        size_t index = node_index(graph, handle);
+        if (index == SIZE_MAX)
+            continue;
+        if (graph_out)
+            *graph_out = graph;
+        if (index_out)
+            *index_out = index;
+        if (node_out)
+            *node_out = graph->nodes[index];
+        return CUDA_SUCCESS;
+    }
+    return CUDA_ERROR_INVALID_VALUE;
+}
+
+static CUresult get_graph_node(CUgraphNode handle, GraphNode **out)
+{
+    return locate_graph_node(handle, NULL, NULL, out);
+}
+
+static CUresult query_node_edges(CUgraphNode handle, bool dependents,
+                                 CUgraphNode *nodes, CUgraphEdgeData *edge_data,
+                                 size_t *count, bool report_lossy)
+{
+    if (!count || (edge_data && !nodes))
         return CUDA_ERROR_INVALID_VALUE;
-    *out = *slot;
+    CUgraph graph;
+    size_t node_index_value;
+    CUresult result = locate_graph_node(handle, &graph, &node_index_value, NULL);
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    size_t actual = 0;
+    for (size_t i = 0; i < graph->edge_count; ++i) {
+        const GraphEdge *edge = &graph->edges[i];
+        if ((dependents ? edge->from : edge->to) == node_index_value)
+            ++actual;
+    }
+    if (!nodes) {
+        *count = actual;
+        return CUDA_SUCCESS;
+    }
+
+    const size_t capacity = *count;
+    const size_t returned = capacity < actual ? capacity : actual;
+    if (!edge_data && report_lossy) {
+        size_t seen = 0;
+        for (size_t i = 0; i < graph->edge_count && seen < returned; ++i) {
+            const GraphEdge *edge = &graph->edges[i];
+            if ((dependents ? edge->from : edge->to) != node_index_value)
+                continue;
+            if (!same_edge_data(&edge->data, &(CUgraphEdgeData){0}))
+                return CUDA_ERROR_LOSSY_QUERY;
+            ++seen;
+        }
+    }
+    size_t written = 0;
+    for (size_t i = 0; i < graph->edge_count; ++i) {
+        const GraphEdge *edge = &graph->edges[i];
+        if ((dependents ? edge->from : edge->to) != node_index_value)
+            continue;
+        if (written == returned)
+            break;
+        const size_t neighbor = dependents ? edge->to : edge->from;
+        nodes[written] = graph->nodes[neighbor]->handle;
+        if (edge_data)
+            edge_data[written] = edge->data;
+        ++written;
+    }
+    for (size_t i = returned; i < capacity; ++i) {
+        nodes[i] = NULL;
+        if (edge_data)
+            edge_data[i] = (CUgraphEdgeData){0};
+    }
+    *count = returned;
     return CUDA_SUCCESS;
+}
+
+CUresult cuGraphNodeGetDependencies(CUgraphNode handle, CUgraphNode *dependencies,
+                                    size_t *count)
+{
+    return query_node_edges(handle, false, dependencies, NULL, count, false);
+}
+
+CUresult cuGraphNodeGetDependencies_v2(CUgraphNode handle, CUgraphNode *dependencies,
+                                       CUgraphEdgeData *edge_data, size_t *count)
+{
+    return query_node_edges(handle, false, dependencies, edge_data, count, true);
+}
+
+CUresult cuGraphNodeGetDependentNodes(CUgraphNode handle, CUgraphNode *dependents,
+                                      size_t *count)
+{
+    return query_node_edges(handle, true, dependents, NULL, count, false);
+}
+
+CUresult cuGraphNodeGetDependentNodes_v2(CUgraphNode handle, CUgraphNode *dependents,
+                                         CUgraphEdgeData *edge_data, size_t *count)
+{
+    return query_node_edges(handle, true, dependents, edge_data, count, true);
+}
+
+static CUresult graph_get_edges(CUgraph handle, CUgraphNode *from, CUgraphNode *to,
+                                CUgraphEdgeData *edge_data, size_t *count,
+                                bool report_lossy)
+{
+    if (!count || (!from != !to) || (edge_data && !from))
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph graph = find_graph(context, handle);
+    if (!graph)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!from) {
+        *count = graph->edge_count;
+        return CUDA_SUCCESS;
+    }
+
+    const size_t capacity = *count;
+    const size_t returned = capacity < graph->edge_count ? capacity : graph->edge_count;
+    if (!edge_data && report_lossy)
+        for (size_t i = 0; i < returned; ++i)
+            if (!same_edge_data(&graph->edges[i].data, &(CUgraphEdgeData){0}))
+                return CUDA_ERROR_LOSSY_QUERY;
+    for (size_t i = 0; i < returned; ++i) {
+        from[i] = graph->nodes[graph->edges[i].from]->handle;
+        to[i] = graph->nodes[graph->edges[i].to]->handle;
+        if (edge_data)
+            edge_data[i] = graph->edges[i].data;
+    }
+    for (size_t i = returned; i < capacity; ++i) {
+        from[i] = to[i] = NULL;
+        if (edge_data)
+            edge_data[i] = (CUgraphEdgeData){0};
+    }
+    *count = returned;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphGetEdges_v2(CUgraph handle, CUgraphNode *from, CUgraphNode *to,
+                            CUgraphEdgeData *edge_data, size_t *count)
+{
+    return graph_get_edges(handle, from, to, edge_data, count, true);
+}
+
+CUresult cuGraphGetEdges(CUgraph handle, CUgraphNode *from, CUgraphNode *to, size_t *count)
+{
+    return graph_get_edges(handle, from, to, NULL, count, false);
+}
+
+static CUresult graph_add_dependencies(CUgraph handle, const CUgraphNode *from,
+                                       const CUgraphNode *to,
+                                       const CUgraphEdgeData *edge_data,
+                                       size_t count)
+{
+    if (count && (!from || !to))
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph graph = find_graph(context, handle);
+    if (!graph)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (graph->invalidated)
+        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    if (!count)
+        return CUDA_SUCCESS;
+    if (count > SIZE_MAX - graph->edge_count ||
+        graph->edge_count + count > SIZE_MAX / sizeof(GraphEdge))
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    const size_t total = graph->edge_count + count;
+    GraphEdge *candidate = malloc(total * sizeof(*candidate));
+    if (!candidate)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    if (graph->edge_count)
+        memcpy(candidate, graph->edges, graph->edge_count * sizeof(*candidate));
+    size_t added = graph->edge_count;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t source = node_index(graph, from[i]);
+        const size_t dependent = node_index(graph, to[i]);
+        if (source == SIZE_MAX || dependent == SIZE_MAX ||
+            find_edge(candidate, added, source, dependent, NULL) != SIZE_MAX) {
+            free(candidate);
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        if (!valid_edge_data(graph, source, dependent,
+                             edge_data ? &edge_data[i] : NULL)) {
+            free(candidate);
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        candidate[added++] = (GraphEdge){
+            .from = source,
+            .to = dependent,
+            .data = edge_data ? edge_data[i] : (CUgraphEdgeData){0}
+        };
+    }
+    size_t *order = NULL;
+    result = graph_topological_order(graph->count, candidate, total, &order);
+    free(order);
+    if (result != CUDA_SUCCESS) {
+        free(candidate);
+        return result;
+    }
+    free(graph->edges);
+    graph->edges = candidate;
+    graph->edge_count = graph->edge_capacity = total;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphAddDependencies(CUgraph handle, const CUgraphNode *from,
+                                const CUgraphNode *to, size_t count)
+{
+    return graph_add_dependencies(handle, from, to, NULL, count);
+}
+
+CUresult cuGraphAddDependencies_v2(CUgraph handle, const CUgraphNode *from,
+                                   const CUgraphNode *to,
+                                   const CUgraphEdgeData *edge_data, size_t count)
+{
+    return graph_add_dependencies(handle, from, to, edge_data, count);
+}
+
+static CUresult graph_remove_dependencies(CUgraph handle, const CUgraphNode *from,
+                                          const CUgraphNode *to,
+                                          const CUgraphEdgeData *edge_data,
+                                          size_t count)
+{
+    if (count && (!from || !to))
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph graph = find_graph(context, handle);
+    if (!graph)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (graph->invalidated)
+        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    if (!count)
+        return CUDA_SUCCESS;
+    if (graph->memory_nodes || graph->edge_count > SIZE_MAX / sizeof(GraphEdge))
+        return CUDA_ERROR_INVALID_VALUE;
+
+    bool *remove = calloc(graph->edge_count, sizeof(*remove));
+    GraphEdge *candidate = graph->edge_count
+        ? malloc(graph->edge_count * sizeof(*candidate)) : NULL;
+    if (graph->edge_count && (!remove || !candidate)) {
+        free(remove);
+        free(candidate);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    if (graph->edge_count)
+        memcpy(candidate, graph->edges, graph->edge_count * sizeof(*candidate));
+    for (size_t i = 0; i < count; ++i) {
+        const size_t source = node_index(graph, from[i]);
+        const size_t dependent = node_index(graph, to[i]);
+        const CUgraphEdgeData zero = {0};
+        const CUgraphEdgeData *data = edge_data ? &edge_data[i] : &zero;
+        const size_t edge = source == SIZE_MAX || dependent == SIZE_MAX
+            ? SIZE_MAX : find_edge(candidate, graph->edge_count, source, dependent, data);
+        if (edge == SIZE_MAX || remove[edge]) {
+            free(remove);
+            free(candidate);
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        remove[edge] = true;
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < graph->edge_count; ++i)
+        if (!remove[i])
+            candidate[kept++] = candidate[i];
+    free(remove);
+    free(graph->edges);
+    graph->edges = candidate;
+    graph->edge_count = kept;
+    graph->edge_capacity = graph->edge_count;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphRemoveDependencies(CUgraph handle, const CUgraphNode *from,
+                                   const CUgraphNode *to, size_t count)
+{
+    return graph_remove_dependencies(handle, from, to, NULL, count);
+}
+
+CUresult cuGraphRemoveDependencies_v2(CUgraph handle, const CUgraphNode *from,
+                                      const CUgraphNode *to,
+                                      const CUgraphEdgeData *edge_data, size_t count)
+{
+    return graph_remove_dependencies(handle, from, to, edge_data, count);
 }
 
 static CUresult add_event_node(CUgraphNode *out, CUgraph graph_handle,
@@ -1063,16 +1468,6 @@ static CUresult replace_node_event(GraphNode **slot, CUevent event)
     if (!copy)
         return CUDA_ERROR_OUT_OF_MEMORY;
     copy->handle = original->handle;
-    copy->dependency_count = original->dependency_count;
-    if (copy->dependency_count) {
-        const size_t bytes = copy->dependency_count * sizeof(*copy->dependencies);
-        copy->dependencies = malloc(bytes);
-        if (!copy->dependencies) {
-            free_node(copy);
-            return CUDA_ERROR_OUT_OF_MEMORY;
-        }
-        memcpy(copy->dependencies, original->dependencies, bytes);
-    }
     *slot = copy;
     free_node(original);
     return CUDA_SUCCESS;
@@ -1296,22 +1691,40 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec *out, CUgraph handle, unsigned 
         for (CUgraphExec exec = executables; exec; exec = exec->next)
             if (exec->source_graph == handle)
                 return CUDA_ERROR_NOT_SUPPORTED;
+    if (has_annotated_edges(graph->edges, graph->edge_count))
+        return CUDA_ERROR_NOT_SUPPORTED;
+    size_t *order = NULL;
+    result = graph_topological_order(graph->count, graph->edges,
+                                     graph->edge_count, &order);
+    if (result != CUDA_SUCCESS)
+        return result;
     CUgraphExec exec = calloc(1, sizeof(*exec));
-    if (!exec)
+    if (!exec) {
+        free(order);
         return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     exec->handle = nvk_cuda_handle_token();
     if (graph->count)
         exec->nodes = calloc(graph->count, sizeof(*exec->nodes));
-    if (!exec->handle || (graph->count && !exec->nodes)) {
+    if (graph->edge_count)
+        exec->edges = malloc(graph->edge_count * sizeof(*exec->edges));
+    if (!exec->handle || (graph->count && !exec->nodes) ||
+        (graph->edge_count && !exec->edges)) {
         free(exec->nodes);
+        free(exec->edges);
+        free(order);
         free(exec);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
+    if (graph->edge_count)
+        memcpy(exec->edges, graph->edges, graph->edge_count * sizeof(*exec->edges));
     for (size_t i = 0; i < graph->count; ++i) {
         exec->nodes[i] = graph->nodes[i];
         exec->nodes[i]->references++;
     }
+    exec->order = order;
     exec->count = graph->count;
+    exec->edge_count = graph->edge_count;
     exec->context = context;
     exec->source_graph = handle;
     exec->memory_nodes = graph->memory_nodes;
@@ -1388,7 +1801,7 @@ CUresult cuGraphLaunch(CUgraphExec handle, CUstream stream)
      * stream. Revalidate resources before any submission from this launch. */
     replay_phase = GRAPH_REPLAY_VALIDATE;
     for (size_t i = 0; result == CUDA_SUCCESS && i < exec->count; ++i)
-        result = replay_node(exec->nodes[i], stream, exec->auto_free);
+        result = replay_node(exec->nodes[exec->order[i]], stream, exec->auto_free);
     if (exec->memory_nodes)
         for (size_t i = 0; i < exec->count; ++i)
             if (exec->nodes[i]->allocation)
@@ -1396,7 +1809,7 @@ CUresult cuGraphLaunch(CUgraphExec handle, CUstream stream)
     if (result == CUDA_SUCCESS) {
         replay_phase = GRAPH_REPLAY_ENQUEUE;
         for (size_t i = 0; result == CUDA_SUCCESS && i < exec->count; ++i)
-            result = replay_node(exec->nodes[i], stream, exec->auto_free);
+            result = replay_node(exec->nodes[exec->order[i]], stream, exec->auto_free);
     }
     replay_phase = GRAPH_REPLAY_NONE;
     return result;
@@ -1429,11 +1842,29 @@ CUresult cuGraphExecUpdate_v2(CUgraphExec exec_handle, CUgraph graph_handle,
     CUgraph graph = find_graph(context, graph_handle);
     if (!exec || !graph || graph->streams)
         return CUDA_ERROR_INVALID_VALUE;
+    if (has_annotated_edges(exec->edges, exec->edge_count) ||
+        has_annotated_edges(graph->edges, graph->edge_count)) {
+        info->result = CU_GRAPH_EXEC_UPDATE_ERROR_NOT_SUPPORTED;
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
     if (exec->memory_nodes || graph->memory_nodes)
         return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
     if (exec->count != graph->count) {
         info->result = CU_GRAPH_EXEC_UPDATE_ERROR_TOPOLOGY_CHANGED;
         return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
+    }
+    if (exec->edge_count != graph->edge_count) {
+        info->result = CU_GRAPH_EXEC_UPDATE_ERROR_TOPOLOGY_CHANGED;
+        return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
+    }
+    for (size_t i = 0; i < graph->edge_count; ++i) {
+        const GraphEdge *edge = &graph->edges[i];
+        if (find_edge(exec->edges, exec->edge_count, edge->from, edge->to, NULL) == SIZE_MAX) {
+            info->result = CU_GRAPH_EXEC_UPDATE_ERROR_TOPOLOGY_CHANGED;
+            info->errorNode = graph->nodes[edge->to]->handle;
+            info->errorFromNode = graph->nodes[edge->from]->handle;
+            return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
+        }
     }
     for (size_t i = 0; i < graph->count; ++i) {
         const GraphNode *old = exec->nodes[i], *node = graph->nodes[i];
@@ -1441,19 +1872,6 @@ CUresult cuGraphExecUpdate_v2(CUgraphExec exec_handle, CUgraph graph_handle,
             info->result = CU_GRAPH_EXEC_UPDATE_ERROR_NODE_TYPE_CHANGED;
             info->errorNode = node->handle;
             return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
-        }
-        if (old->dependency_count != node->dependency_count) {
-            info->result = CU_GRAPH_EXEC_UPDATE_ERROR_TOPOLOGY_CHANGED;
-            info->errorNode = node->handle;
-            return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
-        }
-        for (size_t j = 0; j < node->dependency_count; ++j) {
-            if (old->dependencies[j] != node->dependencies[j]) {
-                info->result = CU_GRAPH_EXEC_UPDATE_ERROR_TOPOLOGY_CHANGED;
-                info->errorNode = node->handle;
-                info->errorFromNode = graph->nodes[node->dependencies[j]]->handle;
-                return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
-            }
         }
         if (node->type == CU_GRAPH_NODE_TYPE_MEMCPY &&
             old->command.memory.operation != node->command.memory.operation) {
@@ -1475,11 +1893,29 @@ CUresult cuGraphExecUpdate_v2(CUgraphExec exec_handle, CUgraph graph_handle,
             return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
         }
     }
+    size_t *new_order = NULL;
+    result = graph_topological_order(graph->count, graph->edges,
+                                     graph->edge_count, &new_order);
+    if (result != CUDA_SUCCESS)
+        return result;
+    GraphEdge *new_edges = graph->edge_count
+        ? malloc(graph->edge_count * sizeof(*new_edges)) : NULL;
+    if (graph->edge_count && !new_edges) {
+        free(new_order);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    if (graph->edge_count)
+        memcpy(new_edges, graph->edges, graph->edge_count * sizeof(*new_edges));
     for (size_t i = 0; i < graph->count; ++i) {
         free_node(exec->nodes[i]);
         exec->nodes[i] = graph->nodes[i];
         exec->nodes[i]->references++;
     }
+    free(exec->edges);
+    free(exec->order);
+    exec->edges = new_edges;
+    exec->edge_count = graph->edge_count;
+    exec->order = new_order;
     info->result = CU_GRAPH_EXEC_UPDATE_SUCCESS;
     return CUDA_SUCCESS;
 }

@@ -605,6 +605,20 @@ static cudnnStatus_t prepare_sdpa_arguments(const nvk_cudnn_graph_node_view *nod
   params->qk_depth = (uint32_t)node->x.dimensions[3];
   params->value_depth = (uint32_t)node->w.dimensions[3];
   params->stats_log2 = node->sdpa_stats_log2;
+  const float keep = 1.0f - node->sdpa_dropout_probability;
+  params->dropout.inverse_keep = keep > 0.0f ? 1.0f / keep : 0.0f;
+  if (keep > 0.0f)
+    params->dropout.threshold = (uint32_t)((1.0 - (double)keep) * 4294967296.0);
+  if (node->sdpa_dropout_seed.present) {
+    params->dropout.seed_address = (uintptr_t)resolve_tensor(bindings, count, &node->sdpa_dropout_seed);
+    params->dropout.offset_address = (uintptr_t)resolve_tensor(bindings, count, &node->sdpa_dropout_offset);
+  }
+  const nvk_cudnn_tensor_view *dump = &node->sdpa_dropout_dump;
+  if (dump->present) {
+    params->dropout.dump_address = (uintptr_t)resolve_tensor(bindings, count, dump);
+    for (size_t d = 0; d < 4; ++d)
+      params->dropout.dump_strides[d] = (uint64_t)dump->strides[d];
+  }
   for (size_t side = 0; side < NVK_SDPA_BAND_SIDES; ++side) {
     cudnnStatus_t status = prepare_sdpa_band(&node->sdpa_bands[side], bindings, count,
                                              &params->bands[side]);
@@ -630,8 +644,13 @@ static cudnnStatus_t prepare_sdpa_backward_arguments(
     for (size_t d = 0; d < 4; ++d)
       params->strides[role][d] = (uint64_t)tensor->strides[d];
   }
+  const float keep = 1.0f - node->sdpa_dropout_probability;
   if (node->sdpa_composite_one.present &&
-      resolve_host_scalar(bindings, count, &node->sdpa_composite_one) != 1.0f)
+      resolve_host_scalar(bindings, count, &node->sdpa_composite_one) != keep)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (node->sdpa_composite_dropout_scale.present &&
+      resolve_host_scalar(bindings, count, &node->sdpa_composite_dropout_scale) !=
+          params->attention.dropout.inverse_keep)
     return CUDNN_STATUS_NOT_SUPPORTED;
   if (node->sdpa_composite_padding_fill.present &&
       resolve_host_scalar(bindings, count, &node->sdpa_composite_padding_fill) != -INFINITY)

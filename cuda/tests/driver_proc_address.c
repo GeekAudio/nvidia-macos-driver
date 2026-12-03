@@ -165,6 +165,38 @@ static void check_graph_event_entrypoints(CUdevice device)
            pending == CUDA_ERROR_NOT_READY ? "pending before launch" : "already complete");
 }
 
+static void check_graph_dependency_entrypoints(void)
+{
+    BIND(add_legacy, cuGraphAddDependencies, "cuGraphAddDependencies", 10000, 0);
+    BIND(add_before_v2, cuGraphAddDependencies, "cuGraphAddDependencies", 12020, 0);
+    BIND(add_v2, cuGraphAddDependencies_v2, "cuGraphAddDependencies", 12030, 0);
+    BIND(remove_legacy, cuGraphRemoveDependencies, "cuGraphRemoveDependencies", 10000, 0);
+    BIND(remove_v2, cuGraphRemoveDependencies_v2, "cuGraphRemoveDependencies", 12030, 0);
+    BIND(dependencies_legacy, cuGraphNodeGetDependencies,
+         "cuGraphNodeGetDependencies", 10000, 0);
+    BIND(dependencies_v2, cuGraphNodeGetDependencies_v2,
+         "cuGraphNodeGetDependencies", 12030, 0);
+    BIND(dependents_legacy, cuGraphNodeGetDependentNodes,
+         "cuGraphNodeGetDependentNodes", 10000, 0);
+    BIND(dependents_v2, cuGraphNodeGetDependentNodes_v2,
+         "cuGraphNodeGetDependentNodes", 12030, 0);
+
+    check((void *)add_legacy == (void *)cuGraphAddDependencies &&
+          (void *)add_before_v2 == (void *)cuGraphAddDependencies,
+          "legacy graph dependency lookup versions");
+    check((void *)add_v2 == (void *)cuGraphAddDependencies_v2,
+          "CUDA 12.3 graph add dependency ABI");
+    check((void *)remove_legacy == (void *)cuGraphRemoveDependencies &&
+          (void *)remove_v2 == (void *)cuGraphRemoveDependencies_v2,
+          "versioned graph remove dependency ABI");
+    check((void *)dependencies_legacy == (void *)cuGraphNodeGetDependencies &&
+          (void *)dependencies_v2 == (void *)cuGraphNodeGetDependencies_v2,
+          "versioned graph dependency query ABI");
+    check((void *)dependents_legacy == (void *)cuGraphNodeGetDependentNodes &&
+          (void *)dependents_v2 == (void *)cuGraphNodeGetDependentNodes_v2,
+          "versioned graph dependent-node query ABI");
+}
+
 static void check_event_timing(CUevent disabled)
 {
     BIND(elapsed, cuEventElapsedTime, "cuEventElapsedTime", 12070, 0);
@@ -254,6 +286,7 @@ int main(int argc, char **argv)
           !address, "four-argument resolver missing symbol");
     OK(legacy("cuInit", &address, 11030, 0));
     check(address == (void *)cuInit, "four-argument resolver success");
+    check_graph_dependency_entrypoints();
     typedef CUresult (*ModernLookup)(const char *, void **, int, uint64_t,
                                      CUdriverProcAddressQueryResult *);
     ModernLookup modern = (ModernLookup)resolve("cuGetProcAddress", 12000, 0);

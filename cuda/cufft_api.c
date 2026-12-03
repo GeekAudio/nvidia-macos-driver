@@ -21,6 +21,7 @@ struct nvk_cufft_plan {
     int length;
     int batch;
     cufftType type;
+    bool double_precision;
     CUcontext context;
     unsigned long long context_id;
     cudaStream_t stream;
@@ -32,11 +33,20 @@ struct nvk_cufft_plan {
     CUfunction pack_hermitian;
     CUfunction expand_hermitian;
     CUfunction extract_real;
+    CUfunction bit_reverse_z;
+    CUfunction radix2_stage_z;
+    CUfunction dft_fallback_z;
+    CUfunction expand_real_z;
+    CUfunction pack_hermitian_z;
+    CUfunction expand_hermitian_z;
+    CUfunction extract_real_z;
     CUdeviceptr roots;
     CUdeviceptr scratch[2];
     CUdeviceptr real_scratch;
     size_t complex_bytes;
     size_t real_bytes;
+    size_t complex_element_bytes;
+    size_t real_element_bytes;
     struct nvk_cufft_plan *next;
 };
 
@@ -183,6 +193,7 @@ static bool valid_length(int length)
 }
 
 static cufftResult checked_transform_geometry(int length, int batch,
+                                               bool double_precision,
                                                uint32_t *elements_out,
                                                size_t *complex_bytes_out,
                                                size_t *real_bytes_out)
@@ -191,12 +202,17 @@ static cufftResult checked_transform_geometry(int length, int batch,
         return CUFFT_INVALID_SIZE;
     uint64_t elements = (uint64_t)(unsigned int)length *
                         (uint64_t)(unsigned int)batch;
-    if (elements > UINT32_MAX || elements > SIZE_MAX / sizeof(cufftComplex) ||
-        elements > SIZE_MAX / sizeof(cufftReal))
+    const size_t complex_element_bytes = double_precision
+        ? sizeof(cufftDoubleComplex) : sizeof(cufftComplex);
+    const size_t real_element_bytes = double_precision
+        ? sizeof(cufftDoubleReal) : sizeof(cufftReal);
+    if (elements > UINT32_MAX ||
+        elements > SIZE_MAX / complex_element_bytes ||
+        elements > SIZE_MAX / real_element_bytes)
         return CUFFT_INVALID_SIZE;
     *elements_out = (uint32_t)elements;
-    *complex_bytes_out = (size_t)elements * sizeof(cufftComplex);
-    *real_bytes_out = (size_t)elements * sizeof(cufftReal);
+    *complex_bytes_out = (size_t)elements * complex_element_bytes;
+    *real_bytes_out = (size_t)elements * real_element_bytes;
     return CUFFT_SUCCESS;
 }
 
@@ -302,6 +318,13 @@ static CUresult resolve_functions(struct nvk_cufft_plan *plan)
         {"nvk_cufft_pack_hermitian", &plan->pack_hermitian},
         {"nvk_cufft_expand_hermitian", &plan->expand_hermitian},
         {"nvk_cufft_extract_real", &plan->extract_real},
+        {"nvk_cufft_bit_reverse_z", &plan->bit_reverse_z},
+        {"nvk_cufft_radix2_stage_z", &plan->radix2_stage_z},
+        {"nvk_cufft_dft_fallback_z", &plan->dft_fallback_z},
+        {"nvk_cufft_expand_real_z", &plan->expand_real_z},
+        {"nvk_cufft_pack_hermitian_z", &plan->pack_hermitian_z},
+        {"nvk_cufft_expand_hermitian_z", &plan->expand_hermitian_z},
+        {"nvk_cufft_extract_real_z", &plan->extract_real_z},
     };
     for (size_t index = 0; index < sizeof(entries) / sizeof(entries[0]); ++index) {
         CUresult result = cuModuleGetFunction(entries[index].destination,
@@ -373,8 +396,9 @@ static cufftResult launch_bit_reverse(struct nvk_cufft_plan *plan,
     uint32_t length = (uint32_t)plan->length;
     uint32_t batch = (uint32_t)plan->batch;
     void *parameters[] = {&input_arg, &output_arg, &length, &batch};
-    return launch_kernel(plan, plan->bit_reverse,
-                         (uint32_t)(plan->real_bytes / sizeof(cufftReal)),
+    return launch_kernel(plan, plan->double_precision
+                                  ? plan->bit_reverse_z : plan->bit_reverse,
+                         (uint32_t)((uint64_t)length * batch),
                          parameters);
 }
 
@@ -389,10 +413,12 @@ static cufftResult launch_radix_stage(struct nvk_cufft_plan *plan,
     CUdeviceptr roots_arg = plan->roots;
     uint32_t length = (uint32_t)plan->length;
     uint32_t batch = (uint32_t)plan->batch;
+    CUfunction function = plan->double_precision
+        ? plan->radix2_stage_z : plan->radix2_stage;
     void *parameters[] = {&input_arg, &output_arg, &roots_arg, &length,
                           &batch, &stage, &inverse};
     uint32_t butterflies = (uint32_t)(((uint64_t)length * batch) / 2u);
-    return launch_kernel(plan, plan->radix2_stage, butterflies, parameters);
+    return launch_kernel(plan, function, butterflies, parameters);
 }
 
 static cufftResult launch_dft(struct nvk_cufft_plan *plan,
@@ -405,9 +431,11 @@ static cufftResult launch_dft(struct nvk_cufft_plan *plan,
     CUdeviceptr roots_arg = plan->roots;
     uint32_t length = (uint32_t)plan->length;
     uint32_t batch = (uint32_t)plan->batch;
+    CUfunction function = plan->double_precision
+        ? plan->dft_fallback_z : plan->dft_fallback;
     void *parameters[] = {&input_arg, &output_arg, &roots_arg, &length,
                           &batch, &inverse};
-    return launch_kernel(plan, plan->dft_fallback,
+    return launch_kernel(plan, function,
                          (uint32_t)((uint64_t)length * batch), parameters);
 }
 
@@ -420,7 +448,8 @@ static cufftResult launch_expand_real(struct nvk_cufft_plan *plan,
     uint32_t length = (uint32_t)plan->length;
     uint32_t batch = (uint32_t)plan->batch;
     void *parameters[] = {&input_arg, &output_arg, &length, &batch};
-    return launch_kernel(plan, plan->expand_real,
+    return launch_kernel(plan, plan->double_precision
+                                  ? plan->expand_real_z : plan->expand_real,
                          (uint32_t)((uint64_t)length * batch), parameters);
 }
 
@@ -434,7 +463,10 @@ static cufftResult launch_pack_hermitian(struct nvk_cufft_plan *plan,
     uint32_t batch = (uint32_t)plan->batch;
     void *parameters[] = {&input_arg, &output_arg, &length, &batch};
     uint32_t half_elements = (uint32_t)(((uint64_t)length / 2u + 1u) * batch);
-    return launch_kernel(plan, plan->pack_hermitian, half_elements, parameters);
+    return launch_kernel(plan, plan->double_precision
+                                  ? plan->pack_hermitian_z
+                                  : plan->pack_hermitian,
+                         half_elements, parameters);
 }
 
 static cufftResult launch_expand_hermitian(struct nvk_cufft_plan *plan,
@@ -446,7 +478,9 @@ static cufftResult launch_expand_hermitian(struct nvk_cufft_plan *plan,
     uint32_t length = (uint32_t)plan->length;
     uint32_t batch = (uint32_t)plan->batch;
     void *parameters[] = {&input_arg, &output_arg, &length, &batch};
-    return launch_kernel(plan, plan->expand_hermitian,
+    return launch_kernel(plan, plan->double_precision
+                                  ? plan->expand_hermitian_z
+                                  : plan->expand_hermitian,
                          (uint32_t)((uint64_t)length * batch), parameters);
 }
 
@@ -459,7 +493,8 @@ static cufftResult launch_extract_real(struct nvk_cufft_plan *plan,
     uint32_t length = (uint32_t)plan->length;
     uint32_t batch = (uint32_t)plan->batch;
     void *parameters[] = {&input_arg, &output_arg, &length, &batch};
-    return launch_kernel(plan, plan->extract_real,
+    return launch_kernel(plan, plan->double_precision
+                                  ? plan->extract_real_z : plan->extract_real,
                          (uint32_t)((uint64_t)length * batch), parameters);
 }
 
@@ -513,9 +548,9 @@ static cufftResult copy_in_place_real_batches(struct nvk_cufft_plan *plan,
                                              CUdeviceptr user_buffer,
                                              bool to_padded_layout)
 {
-    const size_t row_bytes = (size_t)plan->length * sizeof(cufftReal);
+    const size_t row_bytes = (size_t)plan->length * plan->real_element_bytes;
     const size_t padded_row_bytes =
-        ((size_t)plan->length / 2u + 1u) * 2u * sizeof(cufftReal);
+        ((size_t)plan->length / 2u + 1u) * 2u * plan->real_element_bytes;
     for (int batch = 0; batch < plan->batch; ++batch) {
         CUdeviceptr user_row = user_buffer + (CUdeviceptr)batch *
             (CUdeviceptr)padded_row_bytes;
@@ -538,13 +573,18 @@ cufftResult CUFFTAPI cufftPlan1d(cufftHandle *plan_out,
     if (!plan_out)
         return CUFFT_INVALID_VALUE;
     *plan_out = 0;
-    if (type != CUFFT_C2C && type != CUFFT_R2C && type != CUFFT_C2R)
-        return CUFFT_NOT_SUPPORTED;
+    const bool double_precision =
+        type == CUFFT_Z2Z || type == CUFFT_D2Z || type == CUFFT_Z2D;
+    if (type != CUFFT_C2C && type != CUFFT_R2C && type != CUFFT_C2R &&
+        !double_precision)
+        return CUFFT_INVALID_TYPE;
 
     uint32_t elements = 0;
     size_t complex_bytes = 0;
     size_t real_bytes = 0;
-    cufftResult status = checked_transform_geometry(nx, batch, &elements,
+    cufftResult status = checked_transform_geometry(nx, batch,
+                                                     double_precision,
+                                                     &elements,
                                                      &complex_bytes,
                                                      &real_bytes);
     if (status != CUFFT_SUCCESS)
@@ -561,17 +601,23 @@ cufftResult CUFFTAPI cufftPlan1d(cufftHandle *plan_out,
     plan->length = nx;
     plan->batch = batch;
     plan->type = type;
+    plan->double_precision = double_precision;
     plan->context = g_context;
     plan->context_id = g_context_id;
     plan->complex_bytes = complex_bytes;
     plan->real_bytes = real_bytes;
+    plan->complex_element_bytes = double_precision
+        ? sizeof(cufftDoubleComplex) : sizeof(cufftComplex);
+    plan->real_element_bytes = double_precision
+        ? sizeof(cufftDoubleReal) : sizeof(cufftReal);
 
     status = load_plan_module(plan);
     if (status != CUFFT_SUCCESS)
         goto fail;
 
     CUresult result = allocate_device(&plan->roots,
-                                      (size_t)nx * sizeof(cufftComplex));
+                                      (size_t)nx *
+                                          plan->complex_element_bytes);
     if (result != CUDA_SUCCESS) {
         status = map_driver_error(result);
         goto fail;
@@ -586,7 +632,8 @@ cufftResult CUFFTAPI cufftPlan1d(cufftHandle *plan_out,
         status = map_driver_error(result);
         goto fail;
     }
-    if (type == CUFFT_R2C || type == CUFFT_C2R) {
+    if (type == CUFFT_R2C || type == CUFFT_C2R ||
+        type == CUFFT_D2Z || type == CUFFT_Z2D) {
         result = allocate_device(&plan->real_scratch, real_bytes);
         if (result != CUDA_SUCCESS) {
             status = map_driver_error(result);
@@ -594,19 +641,29 @@ cufftResult CUFFTAPI cufftPlan1d(cufftHandle *plan_out,
         }
     }
 
-    cufftComplex *host_roots = malloc((size_t)nx * sizeof(*host_roots));
+    void *host_roots = malloc((size_t)nx * plan->complex_element_bytes);
     if (!host_roots) {
         status = CUFFT_ALLOC_FAILED;
         goto fail;
     }
     const double tau = 6.283185307179586476925286766559;
-    for (int index = 0; index < nx; ++index) {
-        double angle = -tau * (double)index / (double)nx;
-        host_roots[index].x = (float)cos(angle);
-        host_roots[index].y = (float)sin(angle);
+    if (double_precision) {
+        cufftDoubleComplex *roots = host_roots;
+        for (int index = 0; index < nx; ++index) {
+            double angle = -tau * (double)index / (double)nx;
+            roots[index].x = cos(angle);
+            roots[index].y = sin(angle);
+        }
+    } else {
+        cufftComplex *roots = host_roots;
+        for (int index = 0; index < nx; ++index) {
+            double angle = -tau * (double)index / (double)nx;
+            roots[index].x = (float)cos(angle);
+            roots[index].y = (float)sin(angle);
+        }
     }
     result = cuMemcpyHtoD_v2(plan->roots, host_roots,
-                             (size_t)nx * sizeof(*host_roots));
+                             (size_t)nx * plan->complex_element_bytes);
     free(host_roots);
     if (result != CUDA_SUCCESS) {
         status = map_driver_error(result);
@@ -645,16 +702,17 @@ cufftResult CUFFTAPI cufftSetStream(cufftHandle id, cudaStream_t stream)
     return CUFFT_SUCCESS;
 }
 
-cufftResult CUFFTAPI cufftExecC2C(cufftHandle id,
-                                 cufftComplex *input,
-                                 cufftComplex *output,
-                                 int direction)
+static cufftResult execute_complex(cufftHandle id,
+                                   void *input,
+                                   void *output,
+                                   int direction,
+                                   cufftType expected_type)
 {
     struct nvk_cufft_plan *plan = NULL;
     cufftResult status = validate_plan(id, &plan);
     if (status != CUFFT_SUCCESS)
         return status;
-    if (plan->type != CUFFT_C2C)
+    if (plan->type != expected_type)
         return CUFFT_INVALID_TYPE;
     if (direction != CUFFT_FORWARD && direction != CUFFT_INVERSE)
         return CUFFT_INVALID_VALUE;
@@ -710,24 +768,41 @@ cufftResult CUFFTAPI cufftExecC2C(cufftHandle id,
         : CUFFT_SUCCESS;
 }
 
-cufftResult CUFFTAPI cufftExecR2C(cufftHandle id,
-                                 cufftReal *input,
-                                 cufftComplex *output)
+cufftResult CUFFTAPI cufftExecC2C(cufftHandle id,
+                                 cufftComplex *input,
+                                 cufftComplex *output,
+                                 int direction)
+{
+    return execute_complex(id, input, output, direction, CUFFT_C2C);
+}
+
+cufftResult CUFFTAPI cufftExecZ2Z(cufftHandle id,
+                                 cufftDoubleComplex *input,
+                                 cufftDoubleComplex *output,
+                                 int direction)
+{
+    return execute_complex(id, input, output, direction, CUFFT_Z2Z);
+}
+
+static cufftResult execute_real_to_complex(cufftHandle id,
+                                           void *input,
+                                           void *output,
+                                           cufftType expected_type)
 {
     struct nvk_cufft_plan *plan = NULL;
     cufftResult status = validate_plan(id, &plan);
     if (status != CUFFT_SUCCESS)
         return status;
-    if (plan->type != CUFFT_R2C)
+    if (plan->type != expected_type)
         return CUFFT_INVALID_TYPE;
     if (!input || !output)
         return CUFFT_INVALID_VALUE;
 
     const size_t half = (size_t)plan->length / 2u + 1u;
     const size_t output_bytes = half * (size_t)plan->batch *
-                                sizeof(cufftComplex);
+                                plan->complex_element_bytes;
     const size_t padded_real_bytes = half * 2u * (size_t)plan->batch *
-                                     sizeof(cufftReal);
+                                     plan->real_element_bytes;
     const bool in_place = (const void *)input == (const void *)output;
     status = check_device_span(input, in_place ? padded_real_bytes
                                                : plan->real_bytes);
@@ -759,24 +834,39 @@ cufftResult CUFFTAPI cufftExecR2C(cufftHandle id,
                                  (CUdeviceptr)(uintptr_t)output);
 }
 
-cufftResult CUFFTAPI cufftExecC2R(cufftHandle id,
-                                 cufftComplex *input,
-                                 cufftReal *output)
+cufftResult CUFFTAPI cufftExecR2C(cufftHandle id,
+                                 cufftReal *input,
+                                 cufftComplex *output)
+{
+    return execute_real_to_complex(id, input, output, CUFFT_R2C);
+}
+
+cufftResult CUFFTAPI cufftExecD2Z(cufftHandle id,
+                                 cufftDoubleReal *input,
+                                 cufftDoubleComplex *output)
+{
+    return execute_real_to_complex(id, input, output, CUFFT_D2Z);
+}
+
+static cufftResult execute_complex_to_real(cufftHandle id,
+                                           void *input,
+                                           void *output,
+                                           cufftType expected_type)
 {
     struct nvk_cufft_plan *plan = NULL;
     cufftResult status = validate_plan(id, &plan);
     if (status != CUFFT_SUCCESS)
         return status;
-    if (plan->type != CUFFT_C2R)
+    if (plan->type != expected_type)
         return CUFFT_INVALID_TYPE;
     if (!input || !output)
         return CUFFT_INVALID_VALUE;
 
     const size_t half = (size_t)plan->length / 2u + 1u;
     const size_t input_bytes = half * (size_t)plan->batch *
-                               sizeof(cufftComplex);
+                               plan->complex_element_bytes;
     const size_t padded_real_bytes = half * 2u * (size_t)plan->batch *
-                                     sizeof(cufftReal);
+                                     plan->real_element_bytes;
     const bool in_place = (const void *)input == (const void *)output;
     status = check_device_span(input, input_bytes);
     if (status != CUFFT_SUCCESS)
@@ -807,6 +897,20 @@ cufftResult CUFFTAPI cufftExecC2R(cufftHandle id,
         ? copy_in_place_real_batches(plan,
                                      (CUdeviceptr)(uintptr_t)output, true)
         : CUFFT_SUCCESS;
+}
+
+cufftResult CUFFTAPI cufftExecC2R(cufftHandle id,
+                                 cufftComplex *input,
+                                 cufftReal *output)
+{
+    return execute_complex_to_real(id, input, output, CUFFT_C2R);
+}
+
+cufftResult CUFFTAPI cufftExecZ2D(cufftHandle id,
+                                 cufftDoubleComplex *input,
+                                 cufftDoubleReal *output)
+{
+    return execute_complex_to_real(id, input, output, CUFFT_Z2D);
 }
 
 cufftResult CUFFTAPI cufftDestroy(cufftHandle id)

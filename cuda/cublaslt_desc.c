@@ -34,6 +34,9 @@ struct LtMatmulDescState {
   cublasOperation_t transc;
   cublasFillMode_t fill_mode;
   cublasLtEpilogue_t epilogue;
+  const void *bias_pointer;
+  int64_t bias_batch_stride;
+  int32_t bias_data_type;
   struct LtMatmulDescState *next;
 };
 
@@ -668,6 +671,9 @@ cublasLtMatmulDescCreate(cublasLtMatmulDesc_t *desc_out,
   desc->transc = CUBLAS_OP_N;
   desc->fill_mode = CUBLAS_FILL_MODE_FULL;
   desc->epilogue = CUBLASLT_EPILOGUE_DEFAULT;
+  desc->bias_pointer = NULL;
+  desc->bias_batch_stride = 0;
+  desc->bias_data_type = -1;
   desc->next = g_matmul_descs;
   g_matmul_descs = desc;
   *desc_out = object;
@@ -778,9 +784,33 @@ cublasLtMatmulDescSetAttribute(cublasLtMatmulDesc_t candidate,
     cublasLtEpilogue_t value = (cublasLtEpilogue_t)raw;
     if (!known_epilogue(value))
       return CUBLAS_STATUS_INVALID_VALUE;
-    if (value != CUBLASLT_EPILOGUE_DEFAULT)
+    if (value != CUBLASLT_EPILOGUE_DEFAULT &&
+        value != CUBLASLT_EPILOGUE_GELU &&
+        value != CUBLASLT_EPILOGUE_GELU_BIAS)
       return CUBLAS_STATUS_NOT_SUPPORTED;
     desc->epilogue = value;
+    return CUBLAS_STATUS_SUCCESS;
+  }
+  case CUBLASLT_MATMUL_DESC_BIAS_POINTER: {
+    const void *value = NULL;
+    memcpy(&value, buf, sizeof(value));
+    desc->bias_pointer = value;
+    return CUBLAS_STATUS_SUCCESS;
+  }
+  case CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE: {
+    int64_t value = 0;
+    memcpy(&value, buf, sizeof(value));
+    if (value < 0)
+      return CUBLAS_STATUS_INVALID_VALUE;
+    desc->bias_batch_stride = value;
+    return CUBLAS_STATUS_SUCCESS;
+  }
+  case CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE: {
+    int32_t value = 0;
+    memcpy(&value, buf, sizeof(value));
+    if (!known_data_type((cudaDataType)value))
+      return CUBLAS_STATUS_NOT_SUPPORTED;
+    desc->bias_data_type = value;
     return CUBLAS_STATUS_SUCCESS;
   }
   default:
@@ -836,6 +866,16 @@ cublasLtMatmulDescGetAttribute(cublasLtMatmulDesc_t candidate,
     uint32_t value = (uint32_t)desc->epilogue;
     return get_output(&value, sizeof(value), buf, size_in_bytes, size_written);
   }
+  case CUBLASLT_MATMUL_DESC_BIAS_POINTER:
+    return get_output(&desc->bias_pointer, sizeof(desc->bias_pointer), buf,
+                      size_in_bytes, size_written);
+  case CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE:
+    return get_output(&desc->bias_batch_stride,
+                      sizeof(desc->bias_batch_stride), buf, size_in_bytes,
+                      size_written);
+  case CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE:
+    return get_output(&desc->bias_data_type, sizeof(desc->bias_data_type), buf,
+                      size_in_bytes, size_written);
   default:
     (void)expected_size;
     return CUBLAS_STATUS_NOT_SUPPORTED;
@@ -1088,6 +1128,9 @@ cublasStatus_t nvk_cublaslt_snapshot_matmul(
   local.transa = desc->transa;
   local.transb = desc->transb;
   local.epilogue = desc->epilogue;
+  local.bias_pointer = desc->bias_pointer;
+  local.bias_batch_stride = desc->bias_batch_stride;
+  local.bias_data_type = desc->bias_data_type;
   snapshot_layout(a, &local.a);
   snapshot_layout(b, &local.b);
   snapshot_layout(c, &local.c);

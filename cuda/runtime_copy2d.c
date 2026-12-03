@@ -434,3 +434,243 @@ cudaError_t CUDARTAPI cudaMemcpy2DAsync_ptsz(void *destination,
                              source_pitch, width, height, kind,
                              stream ? stream : cudaStreamPerThread);
 }
+
+typedef struct Runtime3DPlan {
+    uintptr_t destination;
+    uintptr_t source;
+    size_t destination_plane_stride;
+    size_t source_plane_stride;
+    bool runtime_initialized;
+    cudaMemcpyKind resolved_kind;
+} Runtime3DPlan;
+
+static bool add_size_checked(size_t left, size_t right, size_t *result)
+{
+    if (right > SIZE_MAX - left)
+        return false;
+    *result = left + right;
+    return true;
+}
+
+static cudaError_t validate_pitched_3d_region(
+    const struct cudaPitchedPtr *pitched, const struct cudaPos *position,
+    const struct cudaExtent *extent, uintptr_t *first_row,
+    size_t *plane_stride)
+{
+    if (!pitched || !position || !extent || !first_row || !plane_stride ||
+        !pitched->ptr)
+        return cudaErrorInvalidValue;
+    if (pitched->pitch < pitched->xsize)
+        return cudaErrorInvalidPitchValue;
+    if (position->x > pitched->xsize ||
+        extent->width > pitched->xsize - position->x ||
+        position->y > pitched->ysize ||
+        extent->height > pitched->ysize - position->y)
+        return cudaErrorInvalidValue;
+    if (pitched->pitch == 0 || pitched->ysize == 0 ||
+        pitched->pitch > SIZE_MAX / pitched->ysize)
+        return cudaErrorInvalidPitchValue;
+
+    size_t row_offset = position->y * pitched->pitch;
+    size_t first_offset = 0;
+    if (!add_size_checked(position->x, row_offset, &first_offset))
+        return cudaErrorInvalidValue;
+    size_t stride = pitched->pitch * pitched->ysize;
+    if (position->z > SIZE_MAX / stride)
+        return cudaErrorInvalidValue;
+    size_t first_slice_offset = position->z * stride;
+    if (!add_size_checked(first_offset, first_slice_offset, &first_offset))
+        return cudaErrorInvalidValue;
+
+    size_t last_z = 0;
+    if (!add_size_checked(position->z, extent->depth - 1, &last_z) ||
+        last_z > SIZE_MAX / stride)
+        return cudaErrorInvalidValue;
+    size_t last_slice_offset = last_z * stride;
+    size_t last_row_offset = 0;
+    if (extent->height - 1 > SIZE_MAX / pitched->pitch)
+        return cudaErrorInvalidValue;
+    last_row_offset = (extent->height - 1) * pitched->pitch;
+    size_t last_byte_offset = last_slice_offset;
+    if (!add_size_checked(last_byte_offset, row_offset, &last_byte_offset) ||
+        !add_size_checked(last_byte_offset, last_row_offset,
+                          &last_byte_offset) ||
+        !add_size_checked(last_byte_offset, position->x, &last_byte_offset) ||
+        !add_size_checked(last_byte_offset, extent->width, &last_byte_offset))
+        return cudaErrorInvalidValue;
+
+    uintptr_t base = (uintptr_t)pitched->ptr;
+    if (first_offset > UINTPTR_MAX - base ||
+        last_byte_offset > UINTPTR_MAX - base)
+        return cudaErrorInvalidValue;
+    *first_row = base + first_offset;
+    *plane_stride = stride;
+    return cudaSuccess;
+}
+
+static bool pitched_3d_regions_overlap(const Runtime3DPlan *plan,
+                                      const struct cudaMemcpy3DParms *p)
+{
+    size_t destination_z = 0;
+    size_t destination_y = 0;
+    size_t source_z = 0;
+    size_t source_y = 0;
+    size_t destination_row_offset = 0;
+    size_t source_row_offset = 0;
+
+    while (destination_z < p->extent.depth && source_z < p->extent.depth) {
+        uintptr_t destination_row = plan->destination +
+            destination_z * plan->destination_plane_stride +
+            destination_row_offset;
+        uintptr_t source_row = plan->source +
+            source_z * plan->source_plane_stride + source_row_offset;
+        uintptr_t destination_end = destination_row + p->extent.width;
+        uintptr_t source_end = source_row + p->extent.width;
+        if (destination_row < source_end && source_row < destination_end)
+            return true;
+
+        if (destination_end <= source_row) {
+            if (++destination_y == p->extent.height) {
+                destination_y = 0;
+                ++destination_z;
+                destination_row_offset = 0;
+            } else {
+                destination_row_offset += p->dstPtr.pitch;
+            }
+        } else {
+            if (++source_y == p->extent.height) {
+                source_y = 0;
+                ++source_z;
+                source_row_offset = 0;
+            } else {
+                source_row_offset += p->srcPtr.pitch;
+            }
+        }
+    }
+    return false;
+}
+
+static cudaError_t prepare_3d_plan(const struct cudaMemcpy3DParms *p,
+                                   bool async,
+                                   cudaStream_t stream,
+                                   Runtime3DPlan *plan)
+{
+    if (!p || !plan)
+        return cudaErrorInvalidValue;
+    if (p->kind < cudaMemcpyHostToHost || p->kind > cudaMemcpyDefault)
+        return cudaErrorInvalidMemcpyDirection;
+    if (p->extent.width == 0 || p->extent.height == 0 ||
+        p->extent.depth == 0)
+        return cudaSuccess;
+
+    bool source_is_array = p->srcArray != NULL;
+    bool source_is_pointer = p->srcPtr.ptr != NULL;
+    bool destination_is_array = p->dstArray != NULL;
+    bool destination_is_pointer = p->dstPtr.ptr != NULL;
+    if (source_is_array == source_is_pointer ||
+        destination_is_array == destination_is_pointer)
+        return cudaErrorInvalidValue;
+    /* Array endpoints are intentionally outside this linear-memory path. */
+    if (source_is_array || destination_is_array)
+        return cudaErrorNotSupported;
+
+    cudaError_t status = validate_pitched_3d_region(
+        &p->srcPtr, &p->srcPos, &p->extent,
+        &plan->source, &plan->source_plane_stride);
+    if (status != cudaSuccess)
+        return status;
+    status = validate_pitched_3d_region(
+        &p->dstPtr, &p->dstPos, &p->extent,
+        &plan->destination, &plan->destination_plane_stride);
+    if (status != cudaSuccess)
+        return status;
+
+    plan->runtime_initialized = async || p->kind != cudaMemcpyHostToHost ||
+        runtime_was_initialized_for_host_copy();
+
+    for (size_t z = 0; z < p->extent.depth; ++z) {
+        Runtime2DPlan slice = { .kind = p->kind };
+        uintptr_t destination = plan->destination +
+            z * plan->destination_plane_stride;
+        uintptr_t source = plan->source + z * plan->source_plane_stride;
+        status = prepare_plan(
+            &slice, (void *)destination, p->dstPtr.pitch,
+            (const void *)source, p->srcPtr.pitch,
+            p->extent.width, p->extent.height, p->kind, async, stream,
+            plan->runtime_initialized);
+        if (status != cudaSuccess)
+            return status;
+        if (z == 0)
+            plan->resolved_kind = slice.kind;
+        else if (plan->resolved_kind != slice.kind)
+            return cudaErrorInvalidValue;
+    }
+
+    if ((plan->resolved_kind == cudaMemcpyHostToHost ||
+         plan->resolved_kind == cudaMemcpyDeviceToDevice) &&
+        pitched_3d_regions_overlap(plan, p))
+        return cudaErrorInvalidValue;
+
+    return cudaSuccess;
+}
+
+static cudaError_t memcpy3d(const struct cudaMemcpy3DParms *p,
+                            bool async,
+                            cudaStream_t stream)
+{
+    Runtime3DPlan plan = { .destination = 0 };
+    cudaError_t status = prepare_3d_plan(p, async, stream, &plan);
+    if (status != cudaSuccess)
+        return return_error(status);
+    if (p->extent.width == 0 || p->extent.height == 0 ||
+        p->extent.depth == 0)
+        return cudaSuccess;
+
+    for (size_t z = 0; z < p->extent.depth; ++z) {
+        Runtime2DPlan slice = { .kind = p->kind };
+        uintptr_t destination = plan.destination +
+            z * plan.destination_plane_stride;
+        uintptr_t source = plan.source + z * plan.source_plane_stride;
+        status = prepare_plan(
+            &slice, (void *)destination, p->dstPtr.pitch,
+            (const void *)source, p->srcPtr.pitch,
+            p->extent.width, p->extent.height, p->kind, async, stream,
+            plan.runtime_initialized);
+        if (status != cudaSuccess)
+            return return_error(status);
+        status = execute_plan(&slice, async, stream);
+        if (status != cudaSuccess)
+            return return_error(status);
+    }
+    return cudaSuccess;
+}
+
+cudaError_t CUDARTAPI cudaMemcpy3D(const struct cudaMemcpy3DParms *p)
+{
+    if (!p)
+        return return_error(cudaErrorInvalidValue);
+    return memcpy3d(p, false, cudaStreamLegacy);
+}
+
+cudaError_t CUDARTAPI cudaMemcpy3D_ptds(const struct cudaMemcpy3DParms *p)
+{
+    if (!p)
+        return return_error(cudaErrorInvalidValue);
+    return memcpy3d(p, false, cudaStreamPerThread);
+}
+
+cudaError_t CUDARTAPI cudaMemcpy3DAsync(const struct cudaMemcpy3DParms *p,
+                                        cudaStream_t stream)
+{
+    if (!p)
+        return return_error(cudaErrorInvalidValue);
+    return memcpy3d(p, true, stream ? stream : cudaStreamLegacy);
+}
+
+cudaError_t CUDARTAPI cudaMemcpy3DAsync_ptsz(
+    const struct cudaMemcpy3DParms *p, cudaStream_t stream)
+{
+    if (!p)
+        return return_error(cudaErrorInvalidValue);
+    return memcpy3d(p, true, stream ? stream : cudaStreamPerThread);
+}

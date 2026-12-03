@@ -3,6 +3,7 @@
 #include "include/cusparse.h"
 #include "kernels/cusparse/spmv_abi.h"
 #include "kernels/cusparse/spmm_abi.h"
+#include "kernels/cusparse/coo_abi.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -15,7 +16,7 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { SPMV_KERNEL, SPMM_KERNEL, SPARSE_KERNEL_COUNT };
+enum { SPMV_KERNEL, SPMM_KERNEL, SPMV_COO_KERNEL, SPMM_COO_KERNEL, SPARSE_KERNEL_COUNT };
 enum { SPARSE_MAX_BATCHES = 65535 };
 
 typedef struct {
@@ -313,10 +314,14 @@ static cusparseStatus_t create_matrix(cusparseSpMatDescr_t *out,
         return CUSPARSE_STATUS_INVALID_VALUE;
     if (!scalar_size(type) || !index_size(offset_type) || !index_size(index_type))
         return CUSPARSE_STATUS_NOT_SUPPORTED;
-    uint64_t physical_columns = (uint64_t)(format == CUSPARSE_FORMAT_CSR ? columns : rows);
-    if ((offset_type == CUSPARSE_INDEX_32I && (uint64_t)nnz + base > INT32_MAX) ||
+    uint64_t physical_columns = format == CUSPARSE_FORMAT_CSR ? (uint64_t)columns :
+                                format == CUSPARSE_FORMAT_CSC ? (uint64_t)rows :
+                                (uint64_t)(rows > columns ? rows : columns);
+    if ((format != CUSPARSE_FORMAT_COO && offset_type == CUSPARSE_INDEX_32I &&
+         (uint64_t)nnz + base > INT32_MAX) ||
         (index_type == CUSPARSE_INDEX_32I && physical_columns > (uint64_t)INT32_MAX + 1 - base) ||
-        (offset_type == CUSPARSE_INDEX_64I && (uint64_t)nnz + base > INT64_MAX))
+        (format != CUSPARSE_FORMAT_COO && offset_type == CUSPARSE_INDEX_64I &&
+         (uint64_t)nnz + base > INT64_MAX))
         return CUSPARSE_STATUS_INVALID_VALUE;
     cusparseSpMatDescr_t matrix = calloc(1, sizeof(*matrix));
     if (!matrix)
@@ -349,6 +354,33 @@ DEFINE_MATRIX_CREATOR(cusparseCreateCsr, cusparseSpMatDescr_t, , CUSPARSE_FORMAT
 DEFINE_MATRIX_CREATOR(cusparseCreateCsc, cusparseSpMatDescr_t, , CUSPARSE_FORMAT_CSC, false)
 DEFINE_MATRIX_CREATOR(cusparseCreateConstCsr, cusparseConstSpMatDescr_t, const, CUSPARSE_FORMAT_CSR, true)
 DEFINE_MATRIX_CREATOR(cusparseCreateConstCsc, cusparseConstSpMatDescr_t, const, CUSPARSE_FORMAT_CSC, true)
+
+cusparseStatus_t CUSPARSEAPI cusparseCreateCoo(cusparseSpMatDescr_t *out,
+    int64_t rows, int64_t columns, int64_t nnz, void *row_indices,
+    void *column_indices, void *values, cusparseIndexType_t index_type,
+    cusparseIndexBase_t base, cudaDataType type)
+{
+    if (!out)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    *out = NULL;
+    return create_matrix(out, rows, columns, nnz, row_indices, column_indices, values,
+        index_type, index_type, base, type, CUSPARSE_FORMAT_COO, false);
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseCreateConstCoo(cusparseConstSpMatDescr_t *out,
+    int64_t rows, int64_t columns, int64_t nnz, const void *row_indices,
+    const void *column_indices, const void *values, cusparseIndexType_t index_type,
+    cusparseIndexBase_t base, cudaDataType type)
+{
+    if (!out)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    *out = NULL;
+    cusparseSpMatDescr_t matrix = NULL;
+    cusparseStatus_t status = create_matrix(&matrix, rows, columns, nnz, row_indices,
+        column_indices, values, index_type, index_type, base, type, CUSPARSE_FORMAT_COO, true);
+    *out = matrix;
+    return status;
+}
 
 cusparseStatus_t CUSPARSEAPI cusparseDestroySpMat(cusparseConstSpMatDescr_t matrix)
 {
@@ -466,6 +498,47 @@ DEFINE_COMPRESSED_GETTER(cusparseCscGet, cusparseSpMatDescr_t, , CUSPARSE_FORMAT
 DEFINE_COMPRESSED_GETTER(cusparseConstCsrGet, cusparseConstSpMatDescr_t, const, CUSPARSE_FORMAT_CSR, false)
 DEFINE_COMPRESSED_GETTER(cusparseConstCscGet, cusparseConstSpMatDescr_t, const, CUSPARSE_FORMAT_CSC, false)
 
+#define DEFINE_COO_GETTER(name, descriptor_type, qualifier, mutable) \
+cusparseStatus_t CUSPARSEAPI name(descriptor_type candidate, int64_t *rows, \
+    int64_t *columns, int64_t *nnz, qualifier void **row_indices, \
+    qualifier void **column_indices, qualifier void **values, \
+    cusparseIndexType_t *index_type, cusparseIndexBase_t *base, cudaDataType *type) \
+{ \
+    REQUIRE_OWNER(); \
+    cusparseSpMatDescr_t matrix = matrix_record(candidate); \
+    if (!matrix || (mutable && matrix->read_only) || matrix->format != CUSPARSE_FORMAT_COO || \
+        !rows || !columns || !nnz || !row_indices || !column_indices || !values || \
+        !index_type || !base || !type) \
+        return CUSPARSE_STATUS_INVALID_VALUE; \
+    *rows = matrix->rows; \
+    *columns = matrix->columns; \
+    *nnz = matrix->nnz; \
+    *row_indices = (qualifier void *)matrix->offsets; \
+    *column_indices = (qualifier void *)matrix->indices; \
+    *values = (qualifier void *)matrix->values; \
+    *index_type = matrix->index_type; \
+    *base = matrix->base; \
+    *type = matrix->type; \
+    return CUSPARSE_STATUS_SUCCESS; \
+}
+
+DEFINE_COO_GETTER(cusparseCooGet, cusparseSpMatDescr_t, , true)
+DEFINE_COO_GETTER(cusparseConstCooGet, cusparseConstSpMatDescr_t, const, false)
+
+cusparseStatus_t CUSPARSEAPI cusparseCooSetPointers(cusparseSpMatDescr_t candidate,
+    void *row_indices, void *column_indices, void *values)
+{
+    REQUIRE_OWNER();
+    cusparseSpMatDescr_t matrix = matrix_record(candidate);
+    if (!matrix || matrix->read_only || matrix->format != CUSPARSE_FORMAT_COO ||
+        (matrix->nnz && (!row_indices || !column_indices || !values)))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    matrix->offsets = row_indices;
+    matrix->indices = column_indices;
+    matrix->values = values;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
 static cusparseStatus_t create_vector(cusparseDnVecDescr_t *out, int64_t size,
     const void *values, cudaDataType type, bool read_only)
 {
@@ -579,6 +652,8 @@ typedef struct {
     cusparseDnVecDescr_t x, y;
     bool scatter;
     bool csc;
+    bool coo;
+    bool transpose;
 } SpMV;
 
 static cusparseStatus_t validate_spmv(cusparseHandle_t handle, cusparseOperation_t op,
@@ -596,14 +671,22 @@ static cusparseStatus_t validate_spmv(cusparseHandle_t handle, cusparseOperation
     if (!call->matrix || !call->x || !call->y || call->y->read_only)
         return CUSPARSE_STATUS_INVALID_VALUE;
     if (call->matrix->batch_count != 1 || !scalar_size(type) || call->matrix->type != type || call->x->type != type ||
-        call->y->type != type || (algorithm != CUSPARSE_SPMV_ALG_DEFAULT &&
-        algorithm != CUSPARSE_SPMV_CSR_ALG1 && algorithm != CUSPARSE_SPMV_CSR_ALG2))
+        call->y->type != type)
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+    call->coo = call->matrix->format == CUSPARSE_FORMAT_COO;
+    if (call->matrix->format != CUSPARSE_FORMAT_CSR &&
+        call->matrix->format != CUSPARSE_FORMAT_CSC && !call->coo)
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+    if (algorithm != CUSPARSE_SPMV_ALG_DEFAULT &&
+        (call->coo ? algorithm != CUSPARSE_SPMV_COO_ALG1 && algorithm != CUSPARSE_SPMV_COO_ALG2
+                   : algorithm != CUSPARSE_SPMV_CSR_ALG1 && algorithm != CUSPARSE_SPMV_CSR_ALG2))
         return CUSPARSE_STATUS_NOT_SUPPORTED;
     const bool transpose = op != CUSPARSE_OPERATION_NON_TRANSPOSE;
     if (call->x->size != (transpose ? matrix->rows : matrix->columns) ||
         call->y->size != (transpose ? matrix->columns : matrix->rows))
         return CUSPARSE_STATUS_INVALID_VALUE;
     call->csc = matrix->format == CUSPARSE_FORMAT_CSC;
+    call->transpose = transpose;
     call->scatter = transpose != call->csc;
     return CUSPARSE_STATUS_SUCCESS;
 }
@@ -689,7 +772,11 @@ static cusparseStatus_t prepare_kernel(cusparseHandle_t handle, int index)
         const char *environment, *fixture, *entry;
     } metadata[SPARSE_KERNEL_COUNT] = {
         [SPMV_KERNEL] = {"NVK_CUSPARSE_SPMV_CUBIN", "spmv.sm_86.cubin", "nvk_cusparse_spmv"},
-        [SPMM_KERNEL] = {"NVK_CUSPARSE_SPMM_CUBIN", "spmm.sm_86.cubin", "nvk_cusparse_spmm"}};
+        [SPMM_KERNEL] = {"NVK_CUSPARSE_SPMM_CUBIN", "spmm.sm_86.cubin", "nvk_cusparse_spmm"},
+        [SPMV_COO_KERNEL] = {"NVK_CUSPARSE_SPMV_COO_CUBIN", "spmv_coo.sm_86.cubin",
+                             "nvk_cusparse_spmv_coo"},
+        [SPMM_COO_KERNEL] = {"NVK_CUSPARSE_SPMM_COO_CUBIN", "spmm_coo.sm_86.cubin",
+                             "nvk_cusparse_spmm_coo"}};
     SparseKernel *kernel = &handle->kernels[index];
     if (kernel->function)
         return CUSPARSE_STATUS_SUCCESS;
@@ -769,8 +856,8 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMV(cusparseHandle_t handle,
     if (y->size == 0)
         return CUSPARSE_STATUS_SUCCESS;
 
-    uint64_t rows = (uint64_t)(call.csc ? matrix->columns : matrix->rows);
-    uint64_t columns = (uint64_t)(call.csc ? matrix->rows : matrix->columns);
+    uint64_t rows = (uint64_t)(call.coo || !call.csc ? matrix->rows : matrix->columns);
+    uint64_t columns = (uint64_t)(call.coo || !call.csc ? matrix->columns : matrix->rows);
     const size_t width = scalar_size(type);
     size_t y_span;
     if (!device_span(y->values, (uint64_t)y->size, width, &y_span))
@@ -789,7 +876,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMV(cusparseHandle_t handle,
             uint64_t count;
             size_t width;
         } inputs[] = {
-            {matrix->offsets, rows + 1, index_size(matrix->offset_type)},
+            {matrix->offsets, call.coo ? p.nonzeros : rows + 1, index_size(matrix->offset_type)},
             {matrix->indices, p.nonzeros, index_size(matrix->index_type)},
             {matrix->values, p.nonzeros, width}, {x->values, (uint64_t)x->size, width}};
         for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
@@ -809,9 +896,20 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMV(cusparseHandle_t handle,
     CUresult result = cuStreamGetFlags((CUstream)handle->stream, &flags);
     if (result != CUDA_SUCCESS)
         return from_driver(result);
-    status = prepare_kernel(handle, SPMV_KERNEL);
+    const int kernel = call.coo ? SPMV_COO_KERNEL : SPMV_KERNEL;
+    status = prepare_kernel(handle, kernel);
     if (status != CUSPARSE_STATUS_SUCCESS)
         return status;
+    if (call.coo) {
+        p.operation = call.transpose ? NVK_COO_SPMV_SCALE_OUTPUT_TRANSPOSE
+                                      : NVK_COO_SPMV_SCALE_OUTPUT;
+        status = launch_sparse_kernel(handle, kernel, &p, (uint64_t)y->size);
+        if (status != CUSPARSE_STATUS_SUCCESS || !p.nonzeros)
+            return status;
+        p.operation = call.transpose ? NVK_COO_SPMV_SCATTER_TRANSPOSE
+                                      : NVK_COO_SPMV_SCATTER;
+        return launch_sparse_kernel(handle, kernel, &p, p.nonzeros);
+    }
     if (call.scatter) {
         p.operation = NVK_SPMV_SCALE_OUTPUT;
         status = launch_sparse_kernel(handle, SPMV_KERNEL, &p, columns);
@@ -988,8 +1086,10 @@ cusparseStatus_t CUSPARSEAPI cusparseDnMatGetStridedBatch(cusparseConstDnMatDesc
 typedef struct {
     nvk_cusparse_spmm_params parameters;
     bool scatter;
+    bool coo;
+    bool transpose;
     uint64_t offset_extent, sparse_extent, b_extent, c_extent;
-    uint64_t output_tasks, compute_tasks;
+    uint64_t output_tasks, compute_tasks, coo_scatter_tasks;
 } SpMM;
 
 static bool add_scaled_size(uint64_t size, uint64_t stride, uint64_t index, uint64_t *total)
@@ -1044,12 +1144,18 @@ static cusparseStatus_t validate_spmm(cusparseHandle_t handle,
 
     const bool transpose_a = op_a != CUSPARSE_OPERATION_NON_TRANSPOSE;
     const bool transpose_b = op_b != CUSPARSE_OPERATION_NON_TRANSPOSE;
+    const bool coo = a->format == CUSPARSE_FORMAT_COO;
     const bool csc = a->format == CUSPARSE_FORMAT_CSC;
-    const bool scatter = transpose_a != csc;
-    if (algorithm != CUSPARSE_SPMM_ALG_DEFAULT && algorithm != CUSPARSE_SPMM_CSR_ALG1 &&
-        algorithm != CUSPARSE_SPMM_CSR_ALG2 &&
-        !(algorithm == CUSPARSE_SPMM_CSR_ALG3 && !transpose_a && !scatter &&
-          op_b != CUSPARSE_OPERATION_CONJUGATE_TRANSPOSE && c->batch_count == 1))
+    const bool scatter = coo || transpose_a != csc;
+    const bool supported_algorithm = algorithm == CUSPARSE_SPMM_ALG_DEFAULT ||
+        (coo ? algorithm == CUSPARSE_SPMM_COO_ALG1 || algorithm == CUSPARSE_SPMM_COO_ALG2 ||
+               algorithm == CUSPARSE_SPMM_COO_ALG3 || algorithm == CUSPARSE_SPMM_COO_ALG4
+             : algorithm == CUSPARSE_SPMM_CSR_ALG1 || algorithm == CUSPARSE_SPMM_CSR_ALG2 ||
+               (algorithm == CUSPARSE_SPMM_CSR_ALG3 && !transpose_a && !scatter &&
+                op_b != CUSPARSE_OPERATION_CONJUGATE_TRANSPOSE && c->batch_count == 1));
+    if (!supported_algorithm)
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+    if (a->format != CUSPARSE_FORMAT_CSR && a->format != CUSPARSE_FORMAT_CSC && !coo)
         return CUSPARSE_STATUS_NOT_SUPPORTED;
     if (c->rows != (transpose_a ? a->columns : a->rows) ||
         (transpose_a ? a->rows : a->columns) != (transpose_b ? b->columns : b->rows) ||
@@ -1058,18 +1164,20 @@ static cusparseStatus_t validate_spmm(cusparseHandle_t handle,
         (b->batch_count != 1 && b->batch_count != c->batch_count))
         return CUSPARSE_STATUS_INVALID_VALUE;
 
-    *plan = (SpMM){.scatter = scatter};
+    *plan = (SpMM){.scatter = scatter, .coo = coo, .transpose = transpose_a};
     nvk_cusparse_spmm_params *p = &plan->parameters;
-    const uint64_t rows = csc ? a->columns : a->rows;
-    const uint64_t columns = csc ? a->rows : a->columns;
+    const uint64_t rows = coo || !csc ? a->rows : a->columns;
+    const uint64_t columns = coo || !csc ? a->columns : a->rows;
     if (!dense_batch_extent(b, false, &plan->b_extent) ||
         !dense_batch_extent(c, true, &plan->c_extent) ||
         !task_count(c->rows, c->columns, c->batch_count, &plan->output_tasks) ||
-        (a->nnz && (!add_scaled_size(rows + 1, a->offset_batch_stride, a->batch_count - 1,
+        (a->nnz && (!add_scaled_size(coo ? (uint64_t)a->nnz : rows + 1,
+                                      a->offset_batch_stride, a->batch_count - 1,
                                       &plan->offset_extent) ||
                     !add_scaled_size(a->nnz, a->data_batch_stride, a->batch_count - 1,
                                       &plan->sparse_extent))) ||
-        !task_count(rows, c->columns, c->batch_count, &plan->compute_tasks))
+        (coo ? !task_count(a->nnz, c->columns, c->batch_count, &plan->coo_scatter_tasks)
+             : !task_count(rows, c->columns, c->batch_count, &plan->compute_tasks)))
         return CUSPARSE_STATUS_INVALID_VALUE;
 
     const bool b_row_major = b->order == CUSPARSE_ORDER_ROW;
@@ -1160,16 +1268,26 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMM(cusparseHandle_t handle,
     CUresult result = cuStreamGetFlags((CUstream)handle->stream, &flags);
     if (result != CUDA_SUCCESS)
         return from_driver(result);
-    status = prepare_kernel(handle, SPMM_KERNEL);
+    const int kernel = plan.coo ? SPMM_COO_KERNEL : SPMM_KERNEL;
+    status = prepare_kernel(handle, kernel);
     if (status != CUSPARSE_STATUS_SUCCESS)
         return status;
 
     if (plan.scatter) {
-        p->operation = NVK_SPMV_SCALE_OUTPUT;
+        p->operation = plan.coo
+            ? (plan.transpose ? NVK_COO_SPMM_SCALE_OUTPUT_TRANSPOSE
+                              : NVK_COO_SPMM_SCALE_OUTPUT)
+            : NVK_SPMV_SCALE_OUTPUT;
         p->task_count = plan.output_tasks;
-        status = launch_sparse_kernel(handle, SPMM_KERNEL, p, p->task_count);
+        status = launch_sparse_kernel(handle, kernel, p, p->task_count);
         if (status != CUSPARSE_STATUS_SUCCESS || !p->nonzeros)
             return status;
+    }
+    if (plan.coo) {
+        p->operation = plan.transpose ? NVK_COO_SPMM_SCATTER_TRANSPOSE
+                                      : NVK_COO_SPMM_SCATTER;
+        p->task_count = plan.coo_scatter_tasks;
+        return launch_sparse_kernel(handle, kernel, p, p->task_count);
     }
     p->operation = plan.scatter ? NVK_SPMV_SCATTER : NVK_SPMV_DOT;
     p->task_count = plan.compute_tasks;

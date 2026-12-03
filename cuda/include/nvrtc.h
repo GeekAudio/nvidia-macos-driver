@@ -59,6 +59,12 @@ nvrtcResult nvrtcGetNVVMSize(nvrtcProgram prog, size_t *nvvmSizeRet);
 nvrtcResult nvrtcGetNVVM(nvrtcProgram prog, char *nvvm);
 nvrtcResult nvrtcGetLTOIRSize(nvrtcProgram prog, size_t *LTOIRSizeRet);
 nvrtcResult nvrtcGetLTOIR(nvrtcProgram prog, char *LTOIR);
+nvrtcResult nvrtcGetOptiXIRSize(nvrtcProgram prog, size_t *optixirSizeRet);
+nvrtcResult nvrtcGetOptiXIR(nvrtcProgram prog, char *optixir);
+
+/* CUDA 12.9 PCH state queries tied to the preceding compilation. */
+nvrtcResult nvrtcGetPCHCreateStatus(nvrtcProgram prog);
+nvrtcResult nvrtcGetPCHHeapSizeRequired(nvrtcProgram prog, size_t *size);
 
 #ifdef __cplusplus
 }

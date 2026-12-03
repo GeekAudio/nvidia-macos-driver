@@ -21,11 +21,11 @@ typedef struct nvk_cudnn_sdpa_backward_params {
 } nvk_cudnn_sdpa_backward_params;
 
 #ifdef __cplusplus
-static_assert(sizeof(nvk_cudnn_sdpa_backward_params) == 768, "SDPA backward launch ABI");
-static_assert(offsetof(nvk_cudnn_sdpa_backward_params, addresses) == 512, "SDPA gradient addresses");
+static_assert(sizeof(nvk_cudnn_sdpa_backward_params) == 832, "SDPA backward launch ABI");
+static_assert(offsetof(nvk_cudnn_sdpa_backward_params, addresses) == 576, "SDPA gradient addresses");
 #else
-_Static_assert(sizeof(nvk_cudnn_sdpa_backward_params) == 768, "SDPA backward launch ABI");
-_Static_assert(offsetof(nvk_cudnn_sdpa_backward_params, addresses) == 512, "SDPA gradient addresses");
+_Static_assert(sizeof(nvk_cudnn_sdpa_backward_params) == 832, "SDPA backward launch ABI");
+_Static_assert(offsetof(nvk_cudnn_sdpa_backward_params, addresses) == 576, "SDPA gradient addresses");
 #endif
 
 #endif

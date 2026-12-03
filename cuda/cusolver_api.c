@@ -3,6 +3,7 @@
 #include "include/cuda_runtime_api.h"
 #include "include/cusolverDn.h"
 #include "kernels/cusolver/cholesky_abi.h"
+#include "kernels/cusolver/geqrf_abi.h"
 #include "kernels/cusolver/lu_abi.h"
 
 #include <dlfcn.h>
@@ -16,11 +17,12 @@
 #include <unistd.h>
 
 enum solver_kernel {
-    FACTOR_F32, FACTOR_F64, SOLVE_F32, SOLVE_F64, SOLVER_KERNEL_COUNT
+    FACTOR_F32, FACTOR_F64, SOLVE_F32, SOLVE_F64, QR_F32, QR_F64,
+    SOLVER_KERNEL_COUNT
 };
 
 enum solver_image {
-    CHOLESKY_IMAGE, LU_IMAGE, SOLVER_IMAGE_COUNT
+    CHOLESKY_IMAGE, LU_IMAGE, QR_IMAGE, SOLVER_IMAGE_COUNT
 };
 
 static const struct {
@@ -32,12 +34,16 @@ static const struct {
     [CHOLESKY_IMAGE] = {
         "NVK_CUSOLVER_CUBIN", "cholesky.sm_86.cubin", NVK_CUSOLVER_CHOLESKY_THREADS,
         {"nvk_cusolver_spotrf", "nvk_cusolver_dpotrf",
-         "nvk_cusolver_spotrs", "nvk_cusolver_dpotrs"}
+         "nvk_cusolver_spotrs", "nvk_cusolver_dpotrs", NULL, NULL}
     },
     [LU_IMAGE] = {
         "NVK_CUSOLVER_LU_CUBIN", "lu.sm_86.cubin", NVK_CUSOLVER_LU_THREADS,
         {"nvk_cusolver_sgetrf", "nvk_cusolver_dgetrf",
-         "nvk_cusolver_sgetrs", "nvk_cusolver_dgetrs"}
+         "nvk_cusolver_sgetrs", "nvk_cusolver_dgetrs", NULL, NULL}
+    },
+    [QR_IMAGE] = {
+        "NVK_CUSOLVER_GEQRF_CUBIN", "geqrf.sm_86.cubin", NVK_CUSOLVER_GEQRF_THREADS,
+        {NULL, NULL, NULL, NULL, "nvk_cusolver_sgeqrf", "nvk_cusolver_dgeqrf"}
     }
 };
 
@@ -295,8 +301,11 @@ static cusolverStatus_t prepare_kernels(struct solver_module *state, enum solver
     if (result != CUDA_SUCCESS)
         return from_driver(result);
     CUfunction functions[SOLVER_KERNEL_COUNT];
-    for (size_t i = 0; i < SOLVER_KERNEL_COUNT && result == CUDA_SUCCESS; ++i)
-        result = cuModuleGetFunction(&functions[i], module, solver_images[image].entries[i]);
+    for (size_t i = 0; i < SOLVER_KERNEL_COUNT && result == CUDA_SUCCESS; ++i) {
+        functions[i] = NULL;
+        if (solver_images[image].entries[i])
+            result = cuModuleGetFunction(&functions[i], module, solver_images[image].entries[i]);
+    }
     if (result != CUDA_SUCCESS) {
         (void)cuModuleUnload(module);
         return from_driver(result);
@@ -857,3 +866,96 @@ cusolverStatus_t CUSOLVERAPI cusolverDnGetrs(
     return cusolverDnXgetrs(handle, params, trans, n, nrhs, type_a, a, lda, pivots, type_b,
                            b, ldb, info);
 }
+
+static int geqrf_shape_error(int m, int n, int lda)
+{
+    if (m < 0)
+        return 2;
+    if (n < 0)
+        return 3;
+    if (lda < (m ? m : 1))
+        return 5;
+    return 0;
+}
+
+static cusolverStatus_t geqrf_buffer_size(cusolverDnHandle_t handle,
+                                          int m, int n, int lda)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (geqrf_shape_error(m, n, lda))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+static cusolverStatus_t geqrf(cusolverDnHandle_t handle, int m, int n,
+                              void *a, int lda, void *tau, cudaDataType type,
+                              void *workspace, int lwork, int *info)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    const int argument = geqrf_shape_error(m, n, lda);
+    if (argument)
+        return invalid_argument(handle, info, argument, a, tau, workspace);
+    if (lwork < 0)
+        return invalid_argument(handle, info, 8, a, tau, workspace);
+
+    const size_t width = scalar_width(type);
+    if (!width)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    if (!device_span(info, sizeof(*info), _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    const int steps = m < n ? m : n;
+    size_t matrix_bytes = 0;
+    size_t tau_bytes = 0;
+    const size_t workspace_bytes = (size_t)lwork * width;
+    if (m && n && !matrix_span(a, m, n, lda, width, &matrix_bytes))
+        return invalid_argument(handle, info, 4, a, tau, workspace);
+    if (steps) {
+        tau_bytes = (size_t)steps * width;
+        if (!device_span(tau, tau_bytes, width))
+            return invalid_argument(handle, info, 6, a, tau, workspace);
+    }
+    if (!device_span(workspace, workspace_bytes, width))
+        return invalid_argument(handle, info, 7, a, tau, workspace);
+    if (overlaps(a, matrix_bytes, tau, tau_bytes) ||
+        overlaps(info, sizeof(*info), a, matrix_bytes) ||
+        overlaps(info, sizeof(*info), tau, tau_bytes) ||
+        overlaps(info, sizeof(*info), workspace, workspace_bytes) ||
+        overlaps(workspace, workspace_bytes, a, matrix_bytes) ||
+        overlaps(workspace, workspace_bytes, tau, tau_bytes))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    nvk_cusolver_geqrf_params launch_params = {
+        .a = (uintptr_t)a, .tau = (uintptr_t)tau, .info = (uintptr_t)info,
+        .m = (uint32_t)m, .n = (uint32_t)n, .lda = (uint32_t)lda
+    };
+    return launch(handle, QR_IMAGE, type == CUDA_R_32F ? QR_F32 : QR_F64,
+                  1, &launch_params);
+}
+
+#define DEFINE_REAL_GEQRF(prefix, scalar, type) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##geqrf_bufferSize( \
+    cusolverDnHandle_t handle, int m, int n, scalar *a, int lda, int *lwork) \
+{ \
+    (void)a; \
+    if (!lwork) \
+        return CUSOLVER_STATUS_INVALID_VALUE; \
+    cusolverStatus_t status = geqrf_buffer_size(handle, m, n, lda); \
+    if (status == CUSOLVER_STATUS_SUCCESS) \
+        *lwork = 0; \
+    return status; \
+} \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##geqrf( \
+    cusolverDnHandle_t handle, int m, int n, scalar *a, int lda, scalar *tau, \
+    scalar *workspace, int lwork, int *info) \
+{ \
+    return geqrf(handle, m, n, a, lda, tau, type, workspace, lwork, info); \
+}
+
+DEFINE_REAL_GEQRF(S, float, CUDA_R_32F)
+DEFINE_REAL_GEQRF(D, double, CUDA_R_64F)
+#undef DEFINE_REAL_GEQRF

@@ -134,6 +134,15 @@ typedef enum {
 } cudnnNanPropagation_t;
 
 typedef enum {
+  CUDNN_OP_TENSOR_ADD = 0,
+  CUDNN_OP_TENSOR_MUL = 1,
+  CUDNN_OP_TENSOR_MIN = 2,
+  CUDNN_OP_TENSOR_MAX = 3,
+  CUDNN_OP_TENSOR_SQRT = 4,
+  CUDNN_OP_TENSOR_NOT = 5
+} cudnnOpTensorOp_t;
+
+typedef enum {
   CUDNN_BATCHNORM_PER_ACTIVATION = 0,
   CUDNN_BATCHNORM_SPATIAL = 1,
   CUDNN_BATCHNORM_SPATIAL_PERSISTENT = 2
@@ -196,6 +205,7 @@ typedef struct cudnnContext *cudnnHandle_t;
 typedef struct cudnnActivationStruct *cudnnActivationDescriptor_t;
 typedef struct cudnnPoolingStruct *cudnnPoolingDescriptor_t;
 typedef struct cudnnTensorStruct *cudnnTensorDescriptor_t;
+typedef struct cudnnOpTensorStruct *cudnnOpTensorDescriptor_t;
 typedef struct cudnnFilterStruct *cudnnFilterDescriptor_t;
 typedef struct cudnnConvolutionStruct *cudnnConvolutionDescriptor_t;
 
@@ -235,6 +245,22 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensorNdDescriptor(
     cudnnDataType_t *data_type, int *rank, int dimensions[], int strides[]);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensorSizeInBytes(
     const cudnnTensorDescriptor_t tensor_desc, size_t *size);
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreateOpTensorDescriptor(
+    cudnnOpTensorDescriptor_t *op_tensor_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroyOpTensorDescriptor(
+    cudnnOpTensorDescriptor_t op_tensor_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetOpTensorDescriptor(
+    cudnnOpTensorDescriptor_t op_tensor_desc, cudnnOpTensorOp_t op,
+    cudnnDataType_t compute_type, cudnnNanPropagation_t nan_propagation);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetOpTensorDescriptor(
+    const cudnnOpTensorDescriptor_t op_tensor_desc, cudnnOpTensorOp_t *op,
+    cudnnDataType_t *compute_type, cudnnNanPropagation_t *nan_propagation);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnOpTensor(
+    cudnnHandle_t handle, const cudnnOpTensorDescriptor_t op_tensor_desc,
+    const void *alpha1, const cudnnTensorDescriptor_t a_desc, const void *a,
+    const void *alpha2, const cudnnTensorDescriptor_t b_desc, const void *b,
+    const void *beta, const cudnnTensorDescriptor_t c_desc, void *c);
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDeriveBNTensorDescriptor(
     cudnnTensorDescriptor_t derived, const cudnnTensorDescriptor_t x_desc,

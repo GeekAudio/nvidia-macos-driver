@@ -170,6 +170,170 @@ static void check_update(cudaStream_t stream, uint32_t *device)
     puts("PASS graph update replaces captured values and preserves the executable after a mismatch");
 }
 
+static void check_driver_dependency_mutation(cudaStream_t stream, uint32_t *device)
+{
+    RT(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    RT(cudaMemsetAsync(device, 0x13, sizeof(*device), stream));
+    RT(cudaMemsetAsync(device, 0x35, sizeof(*device), stream));
+    cudaGraph_t captured;
+    RT(cudaStreamEndCapture(stream, &captured));
+    CUgraph graph = (CUgraph)captured;
+
+    CUgraphNode nodes[2];
+    size_t count = 0;
+    DR(cuGraphGetNodes(graph, NULL, &count));
+    ASSERT(count == 2);
+    count = 2;
+    DR(cuGraphGetNodes(graph, nodes, &count));
+    ASSERT(count == 2);
+
+    CUgraphNode dependencies[3] = {0};
+    CUgraphEdgeData data[3];
+    memset(data, 0xa5, sizeof(data));
+    count = 3;
+    DR(cuGraphNodeGetDependencies_v2(nodes[1], dependencies, data, &count));
+    ASSERT(count == 1 && dependencies[0] == nodes[0]);
+    ASSERT(memcmp(&data[0], &(CUgraphEdgeData){0}, sizeof(data[0])) == 0);
+    ASSERT(!dependencies[1] && !dependencies[2]);
+    ASSERT(memcmp(&data[1], &(CUgraphEdgeData){0}, sizeof(data[1])) == 0);
+    ASSERT(memcmp(&data[2], &(CUgraphEdgeData){0}, sizeof(data[2])) == 0);
+    CUgraphNode dependents[2] = {0};
+    count = 2;
+    DR(cuGraphNodeGetDependentNodes(nodes[0], dependents, &count));
+    ASSERT(count == 1 && dependents[0] == nodes[1] && !dependents[1]);
+
+    CUgraphNode from = nodes[0], to = nodes[1];
+    ASSERT(cuGraphAddDependencies(graph, &from, &to, 1) == CUDA_ERROR_INVALID_VALUE);
+    CUgraphNode reverse_from = nodes[1], reverse_to = nodes[0];
+    ASSERT(cuGraphAddDependencies(graph, &reverse_from, &reverse_to, 1) ==
+           CUDA_ERROR_INVALID_VALUE);
+    count = 0;
+    DR(cuGraphGetEdges(graph, NULL, NULL, &count));
+    ASSERT(count == 1);
+
+    CUgraphExec original_exec;
+    DR(cuGraphInstantiateWithFlags(&original_exec, graph, 0));
+    DR(cuGraphRemoveDependencies(graph, &from, &to, 1));
+    DR(cuGraphAddDependencies(graph, &reverse_from, &reverse_to, 1));
+    CUgraphExec reversed_exec;
+    DR(cuGraphInstantiateWithFlags(&reversed_exec, graph, 0));
+
+    DR(cuGraphLaunch(original_exec, (CUstream)stream));
+    DR(cuStreamSynchronize((CUstream)stream));
+    uint32_t actual = 0;
+    RT(cudaMemcpy(&actual, device, sizeof(actual), cudaMemcpyDeviceToHost));
+    ASSERT(actual == UINT32_C(0x35353535));
+    DR(cuGraphLaunch(reversed_exec, (CUstream)stream));
+    DR(cuStreamSynchronize((CUstream)stream));
+    RT(cudaMemcpy(&actual, device, sizeof(actual), cudaMemcpyDeviceToHost));
+    ASSERT(actual == UINT32_C(0x13131313));
+
+    DR(cuGraphExecDestroy(reversed_exec));
+    DR(cuGraphExecDestroy(original_exec));
+    DR(cuGraphDestroy(graph));
+    puts("PASS Driver graph dependency queries, cycle/duplicate rejection and immutable executable topology");
+}
+
+static void check_driver_edge_annotations(CUfunction kernel, cudaStream_t stream,
+                                          uint32_t *a, uint32_t *b, uint32_t *output)
+{
+    CUdeviceptr A = (CUdeviceptr)(uintptr_t)a;
+    CUdeviceptr B = (CUdeviceptr)(uintptr_t)b;
+    CUdeviceptr C = (CUdeviceptr)(uintptr_t)output;
+    unsigned length = Elements;
+    void *arguments[] = {&A, &B, &C, &length};
+    CUstream driver_stream = (CUstream)stream;
+    DR(cuStreamBeginCapture_v2(driver_stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
+    DR(cuLaunchKernel(kernel, (Elements + Threads - 1) / Threads, 1, 1,
+                      Threads, 1, 1, 0, driver_stream, arguments, NULL));
+    DR(cuLaunchKernel(kernel, (Elements + Threads - 1) / Threads, 1, 1,
+                      Threads, 1, 1, 0, driver_stream, arguments, NULL));
+    CUgraph graph;
+    DR(cuStreamEndCapture(driver_stream, &graph));
+
+    CUgraphNode nodes[2];
+    size_t count = 2;
+    DR(cuGraphGetNodes(graph, nodes, &count));
+    ASSERT(count == 2);
+    CUgraphNode from = nodes[0], to = nodes[1];
+    DR(cuGraphRemoveDependencies(graph, &from, &to, 1));
+    const CUgraphEdgeData annotated = {
+        .from_port = CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC,
+        .type = CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
+    };
+    DR(cuGraphAddDependencies_v2(graph, &from, &to, &annotated, 1));
+
+    /* v2 keeps the annotation available to query and exact-remove calls.
+     * Replay does not implement programmatic overlap, so execution/update
+     * must report unsupported instead of silently changing its semantics. */
+    CUgraphExec unsupported_exec = (CUgraphExec)(uintptr_t)1;
+    ASSERT(cuGraphInstantiateWithFlags(&unsupported_exec, graph, 0) ==
+           CUDA_ERROR_NOT_SUPPORTED);
+    ASSERT(!unsupported_exec);
+    CUgraph plain_graph;
+    DR(cuGraphCreate(&plain_graph, 0));
+    CUgraphNode plain_nodes[2];
+    DR(cuGraphAddEmptyNode(&plain_nodes[0], plain_graph, NULL, 0));
+    DR(cuGraphAddEmptyNode(&plain_nodes[1], plain_graph, NULL, 0));
+    DR(cuGraphAddDependencies(plain_graph, &plain_nodes[0], &plain_nodes[1], 1));
+    CUgraphExec plain_exec;
+    DR(cuGraphInstantiateWithFlags(&plain_exec, plain_graph, 0));
+    CUgraphExecUpdateResultInfo update_info;
+    ASSERT(cuGraphExecUpdate_v2(plain_exec, graph, &update_info) ==
+           CUDA_ERROR_NOT_SUPPORTED);
+    ASSERT(update_info.result == CU_GRAPH_EXEC_UPDATE_ERROR_NOT_SUPPORTED);
+    DR(cuGraphExecDestroy(plain_exec));
+    DR(cuGraphDestroy(plain_graph));
+
+    CUgraphNode observed[2] = {0};
+    CUgraphEdgeData observed_data[2];
+    memset(observed_data, 0xa5, sizeof(observed_data));
+    count = 2;
+    DR(cuGraphNodeGetDependencies_v2(to, observed, observed_data, &count));
+    ASSERT(count == 1 && observed[0] == from && !observed[1]);
+    ASSERT(memcmp(&observed_data[0], &annotated, sizeof(annotated)) == 0);
+    ASSERT(memcmp(&observed_data[1], &(CUgraphEdgeData){0}, sizeof(annotated)) == 0);
+    count = 1;
+    DR(cuGraphNodeGetDependencies(to, observed, &count));
+    ASSERT(count == 1 && observed[0] == from);
+    CUgraphNode outgoing[2] = {0};
+    memset(observed_data, 0xa5, sizeof(observed_data));
+    count = 2;
+    DR(cuGraphNodeGetDependentNodes_v2(from, outgoing, observed_data, &count));
+    ASSERT(count == 1 && outgoing[0] == to && !outgoing[1]);
+    ASSERT(memcmp(&observed_data[0], &annotated, sizeof(annotated)) == 0);
+    ASSERT(memcmp(&observed_data[1], &(CUgraphEdgeData){0}, sizeof(annotated)) == 0);
+    CUgraphNode edge_from[2] = {0}, edge_to[2] = {0};
+    CUgraphEdgeData edge_data[2];
+    memset(edge_data, 0xa5, sizeof(edge_data));
+    count = 2;
+    DR(cuGraphGetEdges_v2(graph, edge_from, edge_to, edge_data, &count));
+    ASSERT(count == 1 && edge_from[0] == nodes[0] && edge_to[0] == nodes[1]);
+    ASSERT(memcmp(&edge_data[0], &annotated, sizeof(annotated)) == 0);
+    ASSERT(!edge_from[1] && !edge_to[1]);
+    ASSERT(memcmp(&edge_data[1], &(CUgraphEdgeData){0}, sizeof(annotated)) == 0);
+    count = 1;
+    ASSERT(cuGraphNodeGetDependencies_v2(to, observed, NULL, &count) ==
+           CUDA_ERROR_LOSSY_QUERY);
+    count = 1;
+    ASSERT(cuGraphGetEdges_v2(graph, &from, &to, NULL, &count) ==
+           CUDA_ERROR_LOSSY_QUERY);
+    count = 1;
+    DR(cuGraphGetEdges(graph, &from, &to, &count));
+    ASSERT(count == 1 && from == nodes[0] && to == nodes[1]);
+    count = 1;
+    ASSERT(cuGraphRemoveDependencies_v2(graph, &from, &to,
+                                        &(CUgraphEdgeData){0}, count) ==
+           CUDA_ERROR_INVALID_VALUE);
+    count = 1;
+    DR(cuGraphRemoveDependencies_v2(graph, &from, &to, &annotated, count));
+    count = 0;
+    DR(cuGraphGetEdges(graph, NULL, NULL, &count));
+    ASSERT(count == 0);
+    DR(cuGraphDestroy(graph));
+    puts("PASS Driver graph v2 annotation preservation, exact removal and unsupported execution guard");
+}
+
 static void check_explicit_event_nodes(cudaStream_t stream)
 {
     cudaGraph_t graph;
@@ -538,6 +702,8 @@ int main(int argc, char **argv)
     check_stale_event_preflight(origin);
     check_driver_ptds(d_a);
     check_update(origin, d_a);
+    check_driver_dependency_mutation(origin, d_a);
+    check_driver_edge_annotations(kernel, origin, d_a, d_b, d_output + 1);
 
     RT(cudaEventDestroy(replay_done));
     RT(cudaStreamDestroy(branch));

@@ -116,6 +116,63 @@ typedef enum cudaMemcpyKind {
     cudaMemcpyDefault = 4
 } cudaMemcpyKind;
 
+/* CUDA Runtime 3D linear-memory copy parameter ABI. */
+typedef struct cudaArray *cudaArray_t;
+typedef const struct cudaArray *cudaArray_const_t;
+
+struct cudaPitchedPtr {
+    void *ptr;
+    size_t pitch;
+    size_t xsize;
+    size_t ysize;
+};
+
+struct cudaExtent {
+    size_t width;
+    size_t height;
+    size_t depth;
+};
+
+struct cudaPos {
+    size_t x;
+    size_t y;
+    size_t z;
+};
+
+struct cudaMemcpy3DParms {
+    cudaArray_t srcArray;
+    struct cudaPos srcPos;
+    struct cudaPitchedPtr srcPtr;
+    cudaArray_t dstArray;
+    struct cudaPos dstPos;
+    struct cudaPitchedPtr dstPtr;
+    struct cudaExtent extent;
+    cudaMemcpyKind kind;
+};
+
+static inline struct cudaPitchedPtr make_cudaPitchedPtr(void *pointer,
+                                                        size_t pitch,
+                                                        size_t xsize,
+                                                        size_t ysize)
+{
+    struct cudaPitchedPtr result = { pointer, pitch, xsize, ysize };
+    return result;
+}
+
+static inline struct cudaExtent make_cudaExtent(size_t width,
+                                                size_t height,
+                                                size_t depth)
+{
+    struct cudaExtent result = { width, height, depth };
+    return result;
+}
+
+static inline struct cudaPos make_cudaPos(size_t x, size_t y, size_t z)
+{
+    struct cudaPos result = { x, y, z };
+    return result;
+}
+
 #define cudaDeviceScheduleAuto         0x00
 #define cudaDeviceScheduleSpin         0x01
 #define cudaDeviceScheduleYield        0x02
@@ -667,6 +724,8 @@ cudaError_t CUDARTAPI cudaLaunchCooperativeKernel_ptsz(const void *function,
 
 cudaError_t CUDARTAPI cudaMallocPitch(void **device_pointer, size_t *pitch,
                                       size_t width, size_t height);
+cudaError_t CUDARTAPI cudaMalloc3D(struct cudaPitchedPtr *pitched_device_pointer,
+                                   struct cudaExtent extent);
 cudaError_t CUDARTAPI cudaMalloc(void **device_pointer, size_t bytes);
 cudaError_t CUDARTAPI cudaDeviceGetDefaultMemPool(cudaMemPool_t *pool, int device);
 cudaError_t CUDARTAPI cudaDeviceGetMemPool(cudaMemPool_t *pool, int device);
@@ -723,6 +782,16 @@ cudaError_t CUDARTAPI cudaMemcpy2DAsync_ptsz(void *destination, size_t destinati
                                             const void *source, size_t source_pitch,
                                             size_t width, size_t height, cudaMemcpyKind kind,
                                             cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+/* This Runtime subset supports cudaMemcpy3D pointer endpoints only. */
+cudaError_t CUDARTAPI cudaMemcpy3D(const struct cudaMemcpy3DParms *parameters);
+cudaError_t CUDARTAPI cudaMemcpy3D_ptds(
+    const struct cudaMemcpy3DParms *parameters);
+cudaError_t CUDARTAPI cudaMemcpy3DAsync(
+    const struct cudaMemcpy3DParms *parameters,
+    cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaMemcpy3DAsync_ptsz(
+    const struct cudaMemcpy3DParms *parameters,
+    cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
 cudaError_t CUDARTAPI cudaMemcpyAsync(void *destination,
                                       const void *source,
                                       size_t bytes,
@@ -922,6 +991,8 @@ cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion_ptsz(
 #define cudaMemcpyAsync cudaMemcpyAsync_ptsz
 #define cudaMemcpy2D cudaMemcpy2D_ptds
 #define cudaMemcpy2DAsync cudaMemcpy2DAsync_ptsz
+#define cudaMemcpy3D cudaMemcpy3D_ptds
+#define cudaMemcpy3DAsync cudaMemcpy3DAsync_ptsz
 #define cudaMemset cudaMemset_ptds
 #define cudaMemsetAsync cudaMemsetAsync_ptsz
 #define cudaStreamQuery cudaStreamQuery_ptsz

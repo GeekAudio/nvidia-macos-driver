@@ -16,83 +16,83 @@
 )
 {
 	.reg .pred 	%p<9>;
-	.reg .b32 	%r<65>;
+	.reg .b32 	%r<30>;
 	.reg .b64 	%rd<11>;
 
 // %bb.0:
-	ld.param.b32 	%r26, [nvk_cufft_bit_reverse_param_2];
+	ld.param.b32 	%r4, [nvk_cufft_bit_reverse_param_2];
 	ld.param.b64 	%rd3, [nvk_cufft_bit_reverse_param_0];
 	cvta.to.global.u64 	%rd1, %rd3;
 	ld.param.b64 	%rd4, [nvk_cufft_bit_reverse_param_1];
 	cvta.to.global.u64 	%rd2, %rd4;
-	ld.param.b32 	%r27, [nvk_cufft_bit_reverse_param_3];
-	mov.u32 	%r28, %ctaid.x;
-	mov.u32 	%r29, %ntid.x;
-	mov.u32 	%r30, %tid.x;
-	mad.lo.s32 	%r1, %r28, %r29, %r30;
-	mul.lo.s32 	%r31, %r27, %r26;
-	setp.ge.u32 	%p1, %r1, %r31;
+	ld.param.b32 	%r5, [nvk_cufft_bit_reverse_param_3];
+	mov.u32 	%r6, %ctaid.x;
+	mov.u32 	%r7, %ntid.x;
+	mov.u32 	%r8, %tid.x;
+	mad.lo.s32 	%r1, %r6, %r7, %r8;
+	mul.lo.s32 	%r9, %r5, %r4;
+	setp.ge.u32 	%p1, %r1, %r9;
 	@%p1 bra 	$L__BB0_11;
 // %bb.1:
-	setp.lt.u32 	%p2, %r26, 2;
-	mov.b32 	%r62, 0;
-	mov.b32 	%r63, %r62;
+	setp.lt.u32 	%p2, %r4, 2;
+	mov.b32 	%r27, 0;
+	mov.b32 	%r28, %r27;
 	@%p2 bra 	$L__BB0_4;
 // %bb.2:                               // %.preheader2
-	mov.b32 	%r63, 0;
-	mov.b32 	%r64, %r26;
+	mov.b32 	%r28, 0;
+	mov.b32 	%r29, %r4;
 $L__BB0_3:                              // =>This Inner Loop Header: Depth=1
-	add.s32 	%r63, %r63, 1;
-	shr.u32 	%r25, %r64, 1;
-	setp.gt.u32 	%p3, %r64, 3;
-	mov.b32 	%r64, %r25;
+	add.s32 	%r28, %r28, 1;
+	shr.u32 	%r3, %r29, 1;
+	setp.gt.u32 	%p3, %r29, 3;
+	mov.b32 	%r29, %r3;
 	@%p3 bra 	$L__BB0_3;
 $L__BB0_4:
-	rem.u32 	%r3, %r1, %r26;
-	setp.eq.b32 	%p4, %r63, 0;
+	rem.u32 	%r2, %r1, %r4;
+	setp.eq.b32 	%p4, %r28, 0;
 	@%p4 bra 	$L__BB0_10;
 // %bb.5:
-	and.b32 	%r59, %r63, 3;
-	setp.lt.u32 	%p5, %r63, 4;
-	mov.b32 	%r62, 0;
-	mov.b32 	%r58, %r3;
+	and.b32 	%r26, %r28, 3;
+	setp.lt.u32 	%p5, %r28, 4;
+	mov.b32 	%r27, 0;
+	mov.b32 	%r25, %r2;
 	@%p5 bra 	$L__BB0_8;
 // %bb.6:
-	and.b32 	%r53, %r63, -4;
-	mov.b32 	%r62, 0;
-	mov.b32 	%r58, %r3;
+	and.b32 	%r24, %r28, -4;
+	mov.b32 	%r27, 0;
+	mov.b32 	%r25, %r2;
 $L__BB0_7:                              // =>This Inner Loop Header: Depth=1
-	shl.b32 	%r38, %r62, 3;
-	shl.b32 	%r39, %r58, 2;
-	and.b32 	%r40, %r39, 4;
-	or.b32 	%r41, %r38, %r40;
-	and.b32 	%r42, %r58, 2;
-	or.b32 	%r43, %r42, %r41;
-	bfe.u32 	%r44, %r58, 2, 1;
-	or.b32 	%r45, %r44, %r43;
-	shl.b32 	%r46, %r45, 1;
-	bfe.u32 	%r47, %r58, 3, 1;
-	or.b32 	%r62, %r47, %r46;
-	shr.u32 	%r58, %r58, 4;
-	add.s32 	%r53, %r53, -4;
-	setp.ne.b32 	%p6, %r53, 0;
+	shl.b32 	%r10, %r27, 3;
+	shl.b32 	%r11, %r25, 2;
+	and.b32 	%r12, %r11, 4;
+	or.b32 	%r13, %r10, %r12;
+	and.b32 	%r14, %r25, 2;
+	or.b32 	%r15, %r14, %r13;
+	bfe.u32 	%r16, %r25, 2, 1;
+	or.b32 	%r17, %r16, %r15;
+	shl.b32 	%r18, %r17, 1;
+	bfe.u32 	%r19, %r25, 3, 1;
+	or.b32 	%r27, %r19, %r18;
+	shr.u32 	%r25, %r25, 4;
+	add.s32 	%r24, %r24, -4;
+	setp.ne.b32 	%p6, %r24, 0;
 	@%p6 bra 	$L__BB0_7;
 $L__BB0_8:
-	setp.eq.b32 	%p7, %r59, 0;
+	setp.eq.b32 	%p7, %r26, 0;
 	@%p7 bra 	$L__BB0_10;
 $L__BB0_9:                              // =>This Inner Loop Header: Depth=1
 	.pragma "nounroll";
-	shl.b32 	%r48, %r62, 1;
-	and.b32 	%r49, %r58, 1;
-	or.b32 	%r62, %r49, %r48;
-	shr.u32 	%r58, %r58, 1;
-	add.s32 	%r59, %r59, -1;
-	setp.ne.b32 	%p8, %r59, 0;
+	shl.b32 	%r20, %r27, 1;
+	and.b32 	%r21, %r25, 1;
+	or.b32 	%r27, %r21, %r20;
+	shr.u32 	%r25, %r25, 1;
+	add.s32 	%r26, %r26, -1;
+	setp.ne.b32 	%p8, %r26, 0;
 	@%p8 bra 	$L__BB0_9;
 $L__BB0_10:
-	sub.s32 	%r50, %r1, %r3;
-	add.s32 	%r51, %r50, %r62;
-	mul.wide.u32 	%rd5, %r51, 8;
+	sub.s32 	%r22, %r1, %r2;
+	add.s32 	%r23, %r22, %r27;
+	mul.wide.u32 	%rd5, %r23, 8;
 	add.s64 	%rd6, %rd1, %rd5;
 	mul.wide.u32 	%rd7, %r1, 8;
 	add.s64 	%rd8, %rd2, %rd7;
@@ -203,73 +203,73 @@ $L__BB1_2:
 )                                       // @nvk_cufft_dft_fallback
 {
 	.reg .pred 	%p<4>;
-	.reg .b32 	%r<30>;
-	.reg .b64 	%rd<31>;
+	.reg .b32 	%r<23>;
+	.reg .b64 	%rd<26>;
 
 // %bb.0:
-	ld.param.b32 	%r10, [nvk_cufft_dft_fallback_param_3];
-	ld.param.b64 	%rd8, [nvk_cufft_dft_fallback_param_0];
-	ld.param.b64 	%rd9, [nvk_cufft_dft_fallback_param_1];
-	cvta.to.global.u64 	%rd1, %rd9;
-	cvta.to.global.u64 	%rd2, %rd8;
-	ld.param.b64 	%rd10, [nvk_cufft_dft_fallback_param_2];
-	cvta.to.global.u64 	%rd3, %rd10;
-	ld.param.b32 	%r12, [nvk_cufft_dft_fallback_param_4];
-	mov.u32 	%r13, %ctaid.x;
-	mov.u32 	%r14, %ntid.x;
-	mov.u32 	%r15, %tid.x;
-	mad.lo.s32 	%r1, %r13, %r14, %r15;
-	mul.lo.s32 	%r16, %r12, %r10;
-	setp.ge.u32 	%p1, %r1, %r16;
+	ld.param.b32 	%r4, [nvk_cufft_dft_fallback_param_3];
+	ld.param.b64 	%rd4, [nvk_cufft_dft_fallback_param_0];
+	ld.param.b64 	%rd5, [nvk_cufft_dft_fallback_param_1];
+	cvta.to.global.u64 	%rd1, %rd5;
+	cvta.to.global.u64 	%rd2, %rd4;
+	ld.param.b64 	%rd6, [nvk_cufft_dft_fallback_param_2];
+	cvta.to.global.u64 	%rd3, %rd6;
+	ld.param.b32 	%r6, [nvk_cufft_dft_fallback_param_4];
+	mov.u32 	%r7, %ctaid.x;
+	mov.u32 	%r8, %ntid.x;
+	mov.u32 	%r9, %tid.x;
+	mad.lo.s32 	%r1, %r7, %r8, %r9;
+	mul.lo.s32 	%r10, %r6, %r4;
+	setp.ge.u32 	%p1, %r1, %r10;
 	@%p1 bra 	$L__BB2_4;
 // %bb.1:
-	ld.param.b32 	%r11, [nvk_cufft_dft_fallback_param_5];
-	rem.u32 	%r2, %r1, %r10;
+	ld.param.b32 	%r5, [nvk_cufft_dft_fallback_param_5];
+	rem.u32 	%r2, %r1, %r4;
 	sub.s32 	%r3, %r1, %r2;
-	mov.b64 	%rd29, 0d0000000000000000;
-	mov.b32 	%r28, 0;
-	setp.eq.b32 	%p2, %r11, 0;
-	mov.b32 	%r27, %r10;
-	mov.b64 	%rd30, %rd29;
-	mov.b32 	%r29, %r28;
+	mov.b64 	%rd24, 0d0000000000000000;
+	mov.b32 	%r21, 0;
+	setp.eq.b32 	%p2, %r5, 0;
+	mov.b32 	%r20, %r4;
+	mov.b64 	%rd25, %rd24;
+	mov.b32 	%r22, %r21;
 $L__BB2_2:                              // =>This Inner Loop Header: Depth=1
-	add.s32 	%r18, %r3, %r29;
-	mul.wide.u32 	%rd12, %r18, 8;
-	add.s64 	%rd13, %rd2, %rd12;
-	ld.global.b32 	%r19, [%rd13];
-	ld.global.b32 	%r20, [%rd13+4];
-	mul.wide.u32 	%rd14, %r28, 8;
-	add.s64 	%rd15, %rd3, %rd14;
-	ld.global.b32 	%r21, [%rd15];
-	ld.global.b32 	%r22, [%rd15+4];
-	cvt.f64.f32 	%rd16, %r21;
-	cvt.f64.f32 	%rd17, %r22;
+	add.s32 	%r11, %r3, %r22;
+	mul.wide.u32 	%rd7, %r11, 8;
+	add.s64 	%rd8, %rd2, %rd7;
+	ld.global.b32 	%r12, [%rd8];
+	ld.global.b32 	%r13, [%rd8+4];
+	mul.wide.u32 	%rd9, %r21, 8;
+	add.s64 	%rd10, %rd3, %rd9;
+	ld.global.b32 	%r14, [%rd10];
+	ld.global.b32 	%r15, [%rd10+4];
+	cvt.f64.f32 	%rd11, %r14;
+	cvt.f64.f32 	%rd12, %r15;
+	neg.f64 	%rd13, %rd12;
+	selp.f64 	%rd14, %rd12, %rd13, %p2;
+	cvt.f64.f32 	%rd15, %r12;
+	cvt.f64.f32 	%rd16, %r13;
+	mul.f64 	%rd17, %rd14, %rd16;
 	neg.f64 	%rd18, %rd17;
-	selp.f64 	%rd19, %rd17, %rd18, %p2;
-	cvt.f64.f32 	%rd20, %r19;
-	cvt.f64.f32 	%rd21, %r20;
-	mul.f64 	%rd22, %rd19, %rd21;
-	neg.f64 	%rd23, %rd22;
-	fma.rn.f64 	%rd24, %rd20, %rd16, %rd23;
-	add.f64 	%rd29, %rd29, %rd24;
-	mul.f64 	%rd25, %rd19, %rd20;
-	fma.rn.f64 	%rd26, %rd21, %rd16, %rd25;
-	add.f64 	%rd30, %rd30, %rd26;
-	add.s32 	%r23, %r28, %r2;
-	sub.s32 	%r24, %r23, %r10;
-	min.u32 	%r28, %r23, %r24;
-	add.s32 	%r29, %r29, 1;
-	add.s32 	%r27, %r27, -1;
-	setp.eq.b32 	%p3, %r27, 0;
+	fma.rn.f64 	%rd19, %rd15, %rd11, %rd18;
+	add.f64 	%rd24, %rd24, %rd19;
+	mul.f64 	%rd20, %rd14, %rd15;
+	fma.rn.f64 	%rd21, %rd16, %rd11, %rd20;
+	add.f64 	%rd25, %rd25, %rd21;
+	add.s32 	%r16, %r21, %r2;
+	sub.s32 	%r17, %r16, %r4;
+	min.u32 	%r21, %r16, %r17;
+	add.s32 	%r22, %r22, 1;
+	add.s32 	%r20, %r20, -1;
+	setp.eq.b32 	%p3, %r20, 0;
 	@%p3 bra 	$L__BB2_3;
 	bra.uni 	$L__BB2_2;
 $L__BB2_3:
-	cvt.rn.f32.f64 	%r25, %rd29;
-	cvt.rn.f32.f64 	%r26, %rd30;
-	mul.wide.u32 	%rd27, %r1, 8;
-	add.s64 	%rd28, %rd1, %rd27;
-	st.global.b32 	[%rd28], %r25;
-	st.global.b32 	[%rd28+4], %r26;
+	cvt.rn.f32.f64 	%r18, %rd24;
+	cvt.rn.f32.f64 	%r19, %rd25;
+	mul.wide.u32 	%rd22, %r1, 8;
+	add.s64 	%rd23, %rd1, %rd22;
+	st.global.b32 	[%rd23], %r18;
+	st.global.b32 	[%rd23+4], %r19;
 $L__BB2_4:
 	ret;
                                         // -- End function
@@ -441,6 +441,425 @@ $L__BB5_2:
 	ld.global.b32 	%r8, [%rd2];
 	st.global.b32 	[%rd1], %r8;
 $L__BB6_2:
+	ret;
+                                        // -- End function
+}
+	// .globl	nvk_cufft_bit_reverse_z // -- Begin function nvk_cufft_bit_reverse_z
+.visible .entry nvk_cufft_bit_reverse_z(
+	.param .u64 .ptr .align 1 nvk_cufft_bit_reverse_z_param_0,
+	.param .u64 .ptr .align 1 nvk_cufft_bit_reverse_z_param_1,
+	.param .u32 nvk_cufft_bit_reverse_z_param_2,
+	.param .u32 nvk_cufft_bit_reverse_z_param_3
+)                                       // @nvk_cufft_bit_reverse_z
+{
+	.reg .pred 	%p<9>;
+	.reg .b32 	%r<30>;
+	.reg .b64 	%rd<11>;
+
+// %bb.0:
+	ld.param.b32 	%r4, [nvk_cufft_bit_reverse_z_param_2];
+	ld.param.b64 	%rd3, [nvk_cufft_bit_reverse_z_param_0];
+	cvta.to.global.u64 	%rd1, %rd3;
+	ld.param.b64 	%rd4, [nvk_cufft_bit_reverse_z_param_1];
+	cvta.to.global.u64 	%rd2, %rd4;
+	ld.param.b32 	%r5, [nvk_cufft_bit_reverse_z_param_3];
+	mov.u32 	%r6, %ctaid.x;
+	mov.u32 	%r7, %ntid.x;
+	mov.u32 	%r8, %tid.x;
+	mad.lo.s32 	%r1, %r6, %r7, %r8;
+	mul.lo.s32 	%r9, %r5, %r4;
+	setp.ge.u32 	%p1, %r1, %r9;
+	@%p1 bra 	$L__BB7_11;
+// %bb.1:
+	setp.lt.u32 	%p2, %r4, 2;
+	mov.b32 	%r27, 0;
+	mov.b32 	%r28, %r27;
+	@%p2 bra 	$L__BB7_4;
+// %bb.2:                               // %.preheader2
+	mov.b32 	%r28, 0;
+	mov.b32 	%r29, %r4;
+$L__BB7_3:                              // =>This Inner Loop Header: Depth=1
+	add.s32 	%r28, %r28, 1;
+	shr.u32 	%r3, %r29, 1;
+	setp.gt.u32 	%p3, %r29, 3;
+	mov.b32 	%r29, %r3;
+	@%p3 bra 	$L__BB7_3;
+$L__BB7_4:
+	rem.u32 	%r2, %r1, %r4;
+	setp.eq.b32 	%p4, %r28, 0;
+	@%p4 bra 	$L__BB7_10;
+// %bb.5:
+	and.b32 	%r26, %r28, 3;
+	setp.lt.u32 	%p5, %r28, 4;
+	mov.b32 	%r27, 0;
+	mov.b32 	%r25, %r2;
+	@%p5 bra 	$L__BB7_8;
+// %bb.6:
+	and.b32 	%r24, %r28, -4;
+	mov.b32 	%r27, 0;
+	mov.b32 	%r25, %r2;
+$L__BB7_7:                              // =>This Inner Loop Header: Depth=1
+	shl.b32 	%r10, %r27, 3;
+	shl.b32 	%r11, %r25, 2;
+	and.b32 	%r12, %r11, 4;
+	or.b32 	%r13, %r10, %r12;
+	and.b32 	%r14, %r25, 2;
+	or.b32 	%r15, %r14, %r13;
+	bfe.u32 	%r16, %r25, 2, 1;
+	or.b32 	%r17, %r16, %r15;
+	shl.b32 	%r18, %r17, 1;
+	bfe.u32 	%r19, %r25, 3, 1;
+	or.b32 	%r27, %r19, %r18;
+	shr.u32 	%r25, %r25, 4;
+	add.s32 	%r24, %r24, -4;
+	setp.ne.b32 	%p6, %r24, 0;
+	@%p6 bra 	$L__BB7_7;
+$L__BB7_8:
+	setp.eq.b32 	%p7, %r26, 0;
+	@%p7 bra 	$L__BB7_10;
+$L__BB7_9:                              // =>This Inner Loop Header: Depth=1
+	.pragma "nounroll";
+	shl.b32 	%r20, %r27, 1;
+	and.b32 	%r21, %r25, 1;
+	or.b32 	%r27, %r21, %r20;
+	shr.u32 	%r25, %r25, 1;
+	add.s32 	%r26, %r26, -1;
+	setp.ne.b32 	%p8, %r26, 0;
+	@%p8 bra 	$L__BB7_9;
+$L__BB7_10:
+	sub.s32 	%r22, %r1, %r2;
+	add.s32 	%r23, %r22, %r27;
+	mul.wide.u32 	%rd5, %r23, 16;
+	add.s64 	%rd6, %rd1, %rd5;
+	mul.wide.u32 	%rd7, %r1, 16;
+	add.s64 	%rd8, %rd2, %rd7;
+	ld.global.b64 	%rd9, [%rd6+8];
+	st.global.b64 	[%rd8+8], %rd9;
+	ld.global.b64 	%rd10, [%rd6];
+	st.global.b64 	[%rd8], %rd10;
+$L__BB7_11:
+	ret;
+                                        // -- End function
+}
+	// .globl	nvk_cufft_radix2_stage_z // -- Begin function nvk_cufft_radix2_stage_z
+.visible .entry nvk_cufft_radix2_stage_z(
+	.param .u64 .ptr .align 1 nvk_cufft_radix2_stage_z_param_0,
+	.param .u64 .ptr .align 1 nvk_cufft_radix2_stage_z_param_1,
+	.param .u64 .ptr .align 1 nvk_cufft_radix2_stage_z_param_2,
+	.param .u32 nvk_cufft_radix2_stage_z_param_3,
+	.param .u32 nvk_cufft_radix2_stage_z_param_4,
+	.param .u32 nvk_cufft_radix2_stage_z_param_5,
+	.param .u32 nvk_cufft_radix2_stage_z_param_6
+)                                       // @nvk_cufft_radix2_stage_z
+{
+	.reg .pred 	%p<5>;
+	.reg .b32 	%r<27>;
+	.reg .b64 	%rd<32>;
+
+// %bb.0:
+	ld.param.b32 	%r4, [nvk_cufft_radix2_stage_z_param_5];
+	ld.param.b32 	%r3, [nvk_cufft_radix2_stage_z_param_3];
+	ld.param.b64 	%rd4, [nvk_cufft_radix2_stage_z_param_0];
+	ld.param.b64 	%rd5, [nvk_cufft_radix2_stage_z_param_2];
+	cvta.to.global.u64 	%rd1, %rd5;
+	ld.param.b64 	%rd6, [nvk_cufft_radix2_stage_z_param_1];
+	cvta.to.global.u64 	%rd2, %rd4;
+	cvta.to.global.u64 	%rd3, %rd6;
+	ld.param.b32 	%r6, [nvk_cufft_radix2_stage_z_param_4];
+	mov.u32 	%r7, %ctaid.x;
+	mov.u32 	%r8, %ntid.x;
+	mov.u32 	%r9, %tid.x;
+	mad.lo.s32 	%r1, %r7, %r8, %r9;
+	shr.u32 	%r2, %r3, 1;
+	mul.lo.s32 	%r10, %r2, %r6;
+	setp.ge.u32 	%p1, %r1, %r10;
+	setp.eq.b32 	%p2, %r4, 0;
+	or.pred 	%p3, %p1, %p2;
+	@%p3 bra 	$L__BB8_2;
+// %bb.1:
+	ld.param.b32 	%r5, [nvk_cufft_radix2_stage_z_param_6];
+	add.s32 	%r11, %r4, -1;
+	mov.b32 	%r12, 1;
+	shl.b32 	%r13, %r12, %r11;
+	mov.b32 	%r14, 2;
+	shl.b32 	%r15, %r14, %r11;
+	div.u32 	%r16, %r1, %r2;
+	mul.lo.s32 	%r17, %r16, %r2;
+	sub.s32 	%r18, %r1, %r17;
+	shr.u32 	%r19, %r18, %r11;
+	add.s32 	%r20, %r13, -1;
+	and.b32 	%r21, %r18, %r20;
+	mad.lo.s32 	%r22, %r16, %r3, %r21;
+	mad.lo.s32 	%r23, %r19, %r15, %r22;
+	add.s32 	%r24, %r23, %r13;
+	shr.u32 	%r25, %r3, %r4;
+	mul.lo.s32 	%r26, %r21, %r25;
+	mul.wide.u32 	%rd7, %r26, 16;
+	add.s64 	%rd8, %rd1, %rd7;
+	ld.global.v2.b64 	{%rd9, %rd10}, [%rd8];
+	setp.eq.b32 	%p4, %r5, 0;
+	neg.f64 	%rd11, %rd10;
+	selp.f64 	%rd12, %rd10, %rd11, %p4;
+	mul.wide.u32 	%rd13, %r23, 16;
+	add.s64 	%rd14, %rd2, %rd13;
+	ld.global.v2.b64 	{%rd15, %rd16}, [%rd14];
+	mul.wide.u32 	%rd17, %r24, 16;
+	add.s64 	%rd18, %rd2, %rd17;
+	ld.global.v2.b64 	{%rd19, %rd20}, [%rd18];
+	mul.f64 	%rd21, %rd12, %rd20;
+	neg.f64 	%rd22, %rd21;
+	fma.rn.f64 	%rd23, %rd9, %rd19, %rd22;
+	mul.f64 	%rd24, %rd9, %rd20;
+	fma.rn.f64 	%rd25, %rd12, %rd19, %rd24;
+	add.f64 	%rd26, %rd15, %rd23;
+	add.f64 	%rd27, %rd16, %rd25;
+	add.s64 	%rd28, %rd3, %rd13;
+	st.global.v2.b64 	[%rd28], {%rd26, %rd27};
+	sub.f64 	%rd29, %rd15, %rd23;
+	sub.f64 	%rd30, %rd16, %rd25;
+	add.s64 	%rd31, %rd3, %rd17;
+	st.global.v2.b64 	[%rd31], {%rd29, %rd30};
+$L__BB8_2:
+	ret;
+                                        // -- End function
+}
+	// .globl	nvk_cufft_dft_fallback_z // -- Begin function nvk_cufft_dft_fallback_z
+.visible .entry nvk_cufft_dft_fallback_z(
+	.param .u64 .ptr .align 1 nvk_cufft_dft_fallback_z_param_0,
+	.param .u64 .ptr .align 1 nvk_cufft_dft_fallback_z_param_1,
+	.param .u64 .ptr .align 1 nvk_cufft_dft_fallback_z_param_2,
+	.param .u32 nvk_cufft_dft_fallback_z_param_3,
+	.param .u32 nvk_cufft_dft_fallback_z_param_4,
+	.param .u32 nvk_cufft_dft_fallback_z_param_5
+)                                       // @nvk_cufft_dft_fallback_z
+{
+	.reg .pred 	%p<4>;
+	.reg .b32 	%r<17>;
+	.reg .b64 	%rd<26>;
+
+// %bb.0:
+	ld.param.b32 	%r4, [nvk_cufft_dft_fallback_z_param_3];
+	ld.param.b64 	%rd4, [nvk_cufft_dft_fallback_z_param_0];
+	ld.param.b64 	%rd5, [nvk_cufft_dft_fallback_z_param_1];
+	cvta.to.global.u64 	%rd1, %rd5;
+	cvta.to.global.u64 	%rd2, %rd4;
+	ld.param.b64 	%rd6, [nvk_cufft_dft_fallback_z_param_2];
+	cvta.to.global.u64 	%rd3, %rd6;
+	ld.param.b32 	%r6, [nvk_cufft_dft_fallback_z_param_4];
+	mov.u32 	%r7, %ctaid.x;
+	mov.u32 	%r8, %ntid.x;
+	mov.u32 	%r9, %tid.x;
+	mad.lo.s32 	%r1, %r7, %r8, %r9;
+	mul.lo.s32 	%r10, %r6, %r4;
+	setp.ge.u32 	%p1, %r1, %r10;
+	@%p1 bra 	$L__BB9_4;
+// %bb.1:
+	ld.param.b32 	%r5, [nvk_cufft_dft_fallback_z_param_5];
+	rem.u32 	%r2, %r1, %r4;
+	sub.s32 	%r3, %r1, %r2;
+	mov.b64 	%rd24, 0d0000000000000000;
+	mov.b32 	%r15, 0;
+	setp.eq.b32 	%p2, %r5, 0;
+	mov.b32 	%r14, %r4;
+	mov.b64 	%rd25, %rd24;
+	mov.b32 	%r16, %r15;
+$L__BB9_2:                              // =>This Inner Loop Header: Depth=1
+	add.s32 	%r11, %r3, %r16;
+	mul.wide.u32 	%rd7, %r11, 16;
+	add.s64 	%rd8, %rd2, %rd7;
+	ld.global.v2.b64 	{%rd9, %rd10}, [%rd8];
+	mul.wide.u32 	%rd11, %r15, 16;
+	add.s64 	%rd12, %rd3, %rd11;
+	ld.global.v2.b64 	{%rd13, %rd14}, [%rd12];
+	neg.f64 	%rd15, %rd14;
+	selp.f64 	%rd16, %rd14, %rd15, %p2;
+	mul.f64 	%rd17, %rd10, %rd16;
+	neg.f64 	%rd18, %rd17;
+	fma.rn.f64 	%rd19, %rd9, %rd13, %rd18;
+	add.f64 	%rd24, %rd24, %rd19;
+	mul.f64 	%rd20, %rd9, %rd16;
+	fma.rn.f64 	%rd21, %rd10, %rd13, %rd20;
+	add.f64 	%rd25, %rd25, %rd21;
+	add.s32 	%r12, %r15, %r2;
+	sub.s32 	%r13, %r12, %r4;
+	min.u32 	%r15, %r12, %r13;
+	add.s32 	%r16, %r16, 1;
+	add.s32 	%r14, %r14, -1;
+	setp.eq.b32 	%p3, %r14, 0;
+	@%p3 bra 	$L__BB9_3;
+	bra.uni 	$L__BB9_2;
+$L__BB9_3:
+	mul.wide.u32 	%rd22, %r1, 16;
+	add.s64 	%rd23, %rd1, %rd22;
+	st.global.v2.b64 	[%rd23], {%rd24, %rd25};
+$L__BB9_4:
+	ret;
+                                        // -- End function
+}
+	// .globl	nvk_cufft_expand_real_z // -- Begin function nvk_cufft_expand_real_z
+.visible .entry nvk_cufft_expand_real_z(
+	.param .u64 .ptr .align 1 nvk_cufft_expand_real_z_param_0,
+	.param .u64 .ptr .align 1 nvk_cufft_expand_real_z_param_1,
+	.param .u32 nvk_cufft_expand_real_z_param_2,
+	.param .u32 nvk_cufft_expand_real_z_param_3
+)                                       // @nvk_cufft_expand_real_z
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<8>;
+	.reg .b64 	%rd<10>;
+
+// %bb.0:
+	ld.param.b64 	%rd3, [nvk_cufft_expand_real_z_param_0];
+	ld.param.b64 	%rd4, [nvk_cufft_expand_real_z_param_1];
+	cvta.to.global.u64 	%rd5, %rd4;
+	cvta.to.global.u64 	%rd6, %rd3;
+	ld.param.b32 	%r1, [nvk_cufft_expand_real_z_param_2];
+	ld.param.b32 	%r2, [nvk_cufft_expand_real_z_param_3];
+	mov.u32 	%r3, %ctaid.x;
+	mov.u32 	%r4, %ntid.x;
+	mov.u32 	%r5, %tid.x;
+	mad.lo.s32 	%r6, %r3, %r4, %r5;
+	mul.lo.s32 	%r7, %r2, %r1;
+	setp.ge.u32 	%p1, %r6, %r7;
+	@%p1 bra 	$L__BB10_2;
+// %bb.1:
+	mul.wide.u32 	%rd7, %r6, 16;
+	add.s64 	%rd1, %rd5, %rd7;
+	mul.wide.u32 	%rd8, %r6, 8;
+	add.s64 	%rd2, %rd6, %rd8;
+	ld.global.b64 	%rd9, [%rd2];
+	st.global.v2.b64 	[%rd1], {%rd9, 0d0000000000000000};
+$L__BB10_2:
+	ret;
+                                        // -- End function
+}
+	// .globl	nvk_cufft_pack_hermitian_z // -- Begin function nvk_cufft_pack_hermitian_z
+.visible .entry nvk_cufft_pack_hermitian_z(
+	.param .u64 .ptr .align 1 nvk_cufft_pack_hermitian_z_param_0,
+	.param .u64 .ptr .align 1 nvk_cufft_pack_hermitian_z_param_1,
+	.param .u32 nvk_cufft_pack_hermitian_z_param_2,
+	.param .u32 nvk_cufft_pack_hermitian_z_param_3
+)                                       // @nvk_cufft_pack_hermitian_z
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<14>;
+	.reg .b64 	%rd<11>;
+
+// %bb.0:
+	ld.param.b32 	%r3, [nvk_cufft_pack_hermitian_z_param_2];
+	ld.param.b64 	%rd3, [nvk_cufft_pack_hermitian_z_param_0];
+	cvta.to.global.u64 	%rd1, %rd3;
+	ld.param.b64 	%rd4, [nvk_cufft_pack_hermitian_z_param_1];
+	cvta.to.global.u64 	%rd2, %rd4;
+	shr.u32 	%r4, %r3, 1;
+	ld.param.b32 	%r5, [nvk_cufft_pack_hermitian_z_param_3];
+	mov.u32 	%r6, %ctaid.x;
+	mov.u32 	%r7, %ntid.x;
+	mov.u32 	%r8, %tid.x;
+	mad.lo.s32 	%r2, %r6, %r7, %r8;
+	mad.lo.s32 	%r9, %r5, %r4, %r5;
+	setp.ge.u32 	%p1, %r2, %r9;
+	@%p1 bra 	$L__BB11_2;
+// %bb.1:
+	add.s32 	%r1, %r4, 1;
+	div.u32 	%r10, %r2, %r1;
+	mul.lo.s32 	%r11, %r10, %r1;
+	sub.s32 	%r12, %r2, %r11;
+	mad.lo.s32 	%r13, %r10, %r3, %r12;
+	mul.wide.u32 	%rd5, %r13, 16;
+	add.s64 	%rd6, %rd1, %rd5;
+	mul.wide.u32 	%rd7, %r2, 16;
+	add.s64 	%rd8, %rd2, %rd7;
+	ld.global.b64 	%rd9, [%rd6+8];
+	st.global.b64 	[%rd8+8], %rd9;
+	ld.global.b64 	%rd10, [%rd6];
+	st.global.b64 	[%rd8], %rd10;
+$L__BB11_2:
+	ret;
+                                        // -- End function
+}
+	// .globl	nvk_cufft_expand_hermitian_z // -- Begin function nvk_cufft_expand_hermitian_z
+.visible .entry nvk_cufft_expand_hermitian_z(
+	.param .u64 .ptr .align 1 nvk_cufft_expand_hermitian_z_param_0,
+	.param .u64 .ptr .align 1 nvk_cufft_expand_hermitian_z_param_1,
+	.param .u32 nvk_cufft_expand_hermitian_z_param_2,
+	.param .u32 nvk_cufft_expand_hermitian_z_param_3
+)                                       // @nvk_cufft_expand_hermitian_z
+{
+	.reg .pred 	%p<3>;
+	.reg .b32 	%r<16>;
+	.reg .b64 	%rd<13>;
+
+// %bb.0:
+	ld.param.b32 	%r2, [nvk_cufft_expand_hermitian_z_param_2];
+	ld.param.b64 	%rd3, [nvk_cufft_expand_hermitian_z_param_0];
+	cvta.to.global.u64 	%rd1, %rd3;
+	ld.param.b64 	%rd4, [nvk_cufft_expand_hermitian_z_param_1];
+	cvta.to.global.u64 	%rd2, %rd4;
+	ld.param.b32 	%r3, [nvk_cufft_expand_hermitian_z_param_3];
+	mov.u32 	%r4, %ctaid.x;
+	mov.u32 	%r5, %ntid.x;
+	mov.u32 	%r6, %tid.x;
+	mad.lo.s32 	%r1, %r4, %r5, %r6;
+	mul.lo.s32 	%r7, %r3, %r2;
+	setp.ge.u32 	%p1, %r1, %r7;
+	@%p1 bra 	$L__BB12_2;
+// %bb.1:
+	shr.u32 	%r8, %r2, 1;
+	div.u32 	%r9, %r1, %r2;
+	mul.lo.s32 	%r10, %r9, %r2;
+	sub.s32 	%r11, %r1, %r10;
+	setp.gt.u32 	%p2, %r11, %r8;
+	sub.s32 	%r12, %r2, %r11;
+	selp.b32 	%r13, %r12, %r11, %p2;
+	mad.lo.s32 	%r14, %r9, %r8, %r9;
+	add.s32 	%r15, %r13, %r14;
+	mul.wide.u32 	%rd5, %r15, 16;
+	add.s64 	%rd6, %rd1, %rd5;
+	ld.global.v2.b64 	{%rd7, %rd8}, [%rd6];
+	neg.f64 	%rd9, %rd8;
+	selp.f64 	%rd10, %rd9, %rd8, %p2;
+	mul.wide.u32 	%rd11, %r1, 16;
+	add.s64 	%rd12, %rd2, %rd11;
+	st.global.v2.b64 	[%rd12], {%rd7, %rd10};
+$L__BB12_2:
+	ret;
+                                        // -- End function
+}
+	// .globl	nvk_cufft_extract_real_z // -- Begin function nvk_cufft_extract_real_z
+.visible .entry nvk_cufft_extract_real_z(
+	.param .u64 .ptr .align 1 nvk_cufft_extract_real_z_param_0,
+	.param .u64 .ptr .align 1 nvk_cufft_extract_real_z_param_1,
+	.param .u32 nvk_cufft_extract_real_z_param_2,
+	.param .u32 nvk_cufft_extract_real_z_param_3
+)                                       // @nvk_cufft_extract_real_z
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<8>;
+	.reg .b64 	%rd<10>;
+
+// %bb.0:
+	ld.param.b64 	%rd3, [nvk_cufft_extract_real_z_param_0];
+	ld.param.b64 	%rd4, [nvk_cufft_extract_real_z_param_1];
+	cvta.to.global.u64 	%rd5, %rd4;
+	cvta.to.global.u64 	%rd6, %rd3;
+	ld.param.b32 	%r1, [nvk_cufft_extract_real_z_param_2];
+	ld.param.b32 	%r2, [nvk_cufft_extract_real_z_param_3];
+	mov.u32 	%r3, %ctaid.x;
+	mov.u32 	%r4, %ntid.x;
+	mov.u32 	%r5, %tid.x;
+	mad.lo.s32 	%r6, %r3, %r4, %r5;
+	mul.lo.s32 	%r7, %r2, %r1;
+	setp.ge.u32 	%p1, %r6, %r7;
+	@%p1 bra 	$L__BB13_2;
+// %bb.1:
+	mul.wide.u32 	%rd7, %r6, 8;
+	add.s64 	%rd1, %rd5, %rd7;
+	mul.wide.u32 	%rd8, %r6, 16;
+	add.s64 	%rd2, %rd6, %rd8;
+	ld.global.b64 	%rd9, [%rd2];
+	st.global.b64 	[%rd1], %rd9;
+$L__BB13_2:
 	ret;
                                         // -- End function
 }

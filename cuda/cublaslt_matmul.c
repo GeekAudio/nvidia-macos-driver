@@ -29,6 +29,7 @@ struct LtGemmPlan {
   uint32_t b_type;
   uint32_t c_type;
   uint32_t d_type;
+  uint32_t bias_type;
   uint64_t a_row_stride;
   uint64_t a_col_stride;
   uint64_t a_batch_stride;
@@ -41,6 +42,7 @@ struct LtGemmPlan {
   uint64_t d_row_stride;
   uint64_t d_col_stride;
   uint64_t d_batch_stride;
+  uint64_t bias_batch_stride;
   uint64_t a_matrix_span;
   uint64_t b_matrix_span;
   uint64_t c_matrix_span;
@@ -49,16 +51,19 @@ struct LtGemmPlan {
   size_t b_bytes;
   size_t c_bytes;
   size_t d_bytes;
+  size_t bias_bytes;
   size_t a_element_size;
   size_t b_element_size;
   size_t c_element_size;
   size_t d_element_size;
+  size_t bias_element_size;
   uint64_t output_elements;
   uint32_t grid_x;
   float alpha;
   float beta;
   bool read_inputs;
   bool read_c;
+  bool read_bias;
 };
 
 static bool
@@ -290,6 +295,7 @@ build_plan(const nvk_cublaslt_matmul_snapshot *snapshot,
   uint64_t b_n;
   uint64_t output_elements;
   uint64_t output_blocks;
+  uint64_t bias_elements = 0;
   uint32_t grid_x;
   int grid_limit = 0;
   CUdevice device = 0;
@@ -302,8 +308,12 @@ build_plan(const nvk_cublaslt_matmul_snapshot *snapshot,
 
   if (snapshot->compute_type != CUBLAS_COMPUTE_32F ||
       snapshot->scale_type != CUDA_R_32F ||
-      snapshot->pointer_mode != CUBLASLT_POINTER_MODE_HOST ||
-      snapshot->epilogue != CUBLASLT_EPILOGUE_DEFAULT)
+      snapshot->pointer_mode != CUBLASLT_POINTER_MODE_HOST)
+    return CUBLAS_STATUS_NOT_SUPPORTED;
+
+  if (snapshot->epilogue != CUBLASLT_EPILOGUE_DEFAULT &&
+      snapshot->epilogue != CUBLASLT_EPILOGUE_GELU &&
+      snapshot->epilogue != CUBLASLT_EPILOGUE_GELU_BIAS)
     return CUBLAS_STATUS_NOT_SUPPORTED;
 
   if ((snapshot->transa != CUBLAS_OP_N &&
@@ -363,6 +373,25 @@ build_plan(const nvk_cublaslt_matmul_snapshot *snapshot,
       !convert_dimension(a_k, &plan->k))
     return CUBLAS_STATUS_INVALID_VALUE;
   plan->batch_count = (uint32_t)snapshot->d.batch_count;
+  plan->read_bias = snapshot->epilogue == CUBLASLT_EPILOGUE_GELU_BIAS;
+  if (plan->read_bias) {
+    cudaDataType bias_data_type = snapshot->bias_data_type == -1
+                                      ? snapshot->d.type
+                                      : (cudaDataType)snapshot->bias_data_type;
+    uint64_t bias_batch_prefix;
+    if (!snapshot->bias_pointer)
+      return CUBLAS_STATUS_INVALID_VALUE;
+    if (!type_info(bias_data_type, &plan->bias_type,
+                   &plan->bias_element_size))
+      return CUBLAS_STATUS_NOT_SUPPORTED;
+    plan->bias_batch_stride = (uint64_t)snapshot->bias_batch_stride;
+    if (!checked_mul_u64((uint64_t)(plan->batch_count - 1u),
+                         plan->bias_batch_stride, &bias_batch_prefix) ||
+        !checked_add_u64(bias_batch_prefix, plan->m, &bias_elements) ||
+        !checked_bytes(bias_elements, plan->bias_element_size,
+                       &plan->bias_bytes))
+      return CUBLAS_STATUS_INVALID_VALUE;
+  }
 
   plan->read_inputs = plan->k != 0;
   plan->output_elements = (uint64_t)plan->m * plan->n;
@@ -503,12 +532,14 @@ validate_addresses(const struct LtGemmPlan *plan,
                    const void *a_pointer,
                    const void *b_pointer,
                    const void *c_pointer,
+                   const void *bias_pointer,
                    void *d_pointer,
                    bool in_place)
 {
   CUdeviceptr a = (CUdeviceptr)(uintptr_t)a_pointer;
   CUdeviceptr b = (CUdeviceptr)(uintptr_t)b_pointer;
   CUdeviceptr c = (CUdeviceptr)(uintptr_t)c_pointer;
+  CUdeviceptr bias = (CUdeviceptr)(uintptr_t)bias_pointer;
   CUdeviceptr d = (CUdeviceptr)(uintptr_t)d_pointer;
 
   if (!plan || !d_pointer ||
@@ -544,6 +575,13 @@ validate_addresses(const struct LtGemmPlan *plan,
     /* In-place layout identity remains required even when beta is zero. */
     return CUBLAS_STATUS_INVALID_VALUE;
   }
+
+  if (plan->read_bias &&
+      (!bias_pointer ||
+       !aligned_pointer(bias_pointer, plan->bias_element_size) ||
+       !device_range_contains(bias, plan->bias_bytes) ||
+       ranges_overlap(bias, plan->bias_bytes, d, plan->d_bytes)))
+    return CUBLAS_STATUS_INVALID_VALUE;
 
   return CUBLAS_STATUS_SUCCESS;
 }
@@ -805,7 +843,8 @@ cublasLtMatmul(cublasLtHandle_t lightHandle,
   if (c_pointer == d_pointer && effective_Cdesc != Ddesc)
     return CUBLAS_STATUS_INVALID_VALUE;
   bool in_place = c_pointer == d_pointer;
-  status = validate_addresses(&plan, A, B, C, D, in_place);
+  status = validate_addresses(&plan, A, B, C, snapshot.bias_pointer, D,
+                              in_place);
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
   status = validate_workspace(workspace, workspaceSizeInBytes);
@@ -843,6 +882,10 @@ cublasLtMatmul(cublasLtHandle_t lightHandle,
   parameters.d_batch_stride = plan.d_batch_stride;
   parameters.alpha = alpha_value;
   parameters.beta = beta_value;
+  parameters.bias = (uint64_t)(uintptr_t)snapshot.bias_pointer;
+  parameters.bias_batch_stride = plan.bias_batch_stride;
+  parameters.bias_type = plan.bias_type;
+  parameters.epilogue = (uint32_t)snapshot.epilogue;
   kernel_parameters[0] = &parameters;
 
   driver_result = cuLaunchKernel(function, plan.grid_x, 1, 1,

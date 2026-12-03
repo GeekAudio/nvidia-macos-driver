@@ -1226,7 +1226,9 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
             {CUDNN_ATTR_OPERATION_SDPA_FWD_STATSDESC, CUDNN_ATTR_OPERATION_SDPA_BWD_STATSDESC, NVK_CUDNN_GRAPH_SDPA_STATS},
             {CUDNN_ATTR_OPERATION_SDPA_FWD_SCALEDESC, CUDNN_ATTR_OPERATION_SDPA_BWD_SCALEDESC, NVK_CUDNN_GRAPH_SDPA_SCALE},
             {CUDNN_ATTR_OPERATION_SDPA_FWD_SEQ_LEN_QDESC, CUDNN_ATTR_OPERATION_SDPA_BWD_SEQ_LEN_QDESC, NVK_CUDNN_GRAPH_SDPA_SEQ_Q},
-            {CUDNN_ATTR_OPERATION_SDPA_FWD_SEQ_LEN_KVDESC, CUDNN_ATTR_OPERATION_SDPA_BWD_SEQ_LEN_KVDESC, NVK_CUDNN_GRAPH_SDPA_SEQ_KV}};
+            {CUDNN_ATTR_OPERATION_SDPA_FWD_SEQ_LEN_KVDESC, CUDNN_ATTR_OPERATION_SDPA_BWD_SEQ_LEN_KVDESC, NVK_CUDNN_GRAPH_SDPA_SEQ_KV},
+            {CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_SEED_DESC, CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_SEED_DESC, NVK_CUDNN_GRAPH_SDPA_DROPOUT_SEED},
+            {CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_OFFSET_DESC, CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_OFFSET_DESC, NVK_CUDNN_GRAPH_SDPA_DROPOUT_OFFSET}};
         for (size_t i = 0; i < sizeof(attributes) / sizeof(attributes[0]); ++i) {
             const size_t role = attributes[i].role;
             const cudnnBackendAttributeName_t name = backward ? attributes[i].backward : attributes[i].forward;
@@ -1237,6 +1239,11 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
             if (status != CUDNN_STATUS_SUCCESS)
                 return status;
         }
+        status = get_optional_float(descriptor, backward ? CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_PROBABILITY
+                                                       : CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_PROBABILITY,
+                                    0.0f, &node->view.sdpa_dropout_probability);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
         if (backward) {
             const cudnnBackendAttributeName_t gradients[] = {
                 CUDNN_ATTR_OPERATION_SDPA_BWD_DQDESC, CUDNN_ATTR_OPERATION_SDPA_BWD_DKDESC,
@@ -1248,6 +1255,10 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                     return status;
             }
         } else {
+            status = get_one_descriptor(descriptor, CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_RNG_DUMP_DESC,
+                                        &tensor_descriptors[NVK_CUDNN_GRAPH_SDPA_DROPOUT_DUMP]);
+            if (status != CUDNN_STATUS_SUCCESS && status != CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED)
+                return status;
             cudnnBackendDescriptor_t softmax = NULL;
             status = get_one_descriptor(descriptor, CUDNN_ATTR_OPERATION_SDPA_FWD_SOFTMAX_DESC, &softmax);
             if (status == CUDNN_STATUS_SUCCESS)
@@ -1475,6 +1486,8 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
         const bool sdpa_band = role >= NVK_CUDNN_GRAPH_SDPA_LEFT_FILL &&
                                role <= NVK_CUDNN_GRAPH_SDPA_RIGHT_SEQ_KV;
         bool integer_tensor = role == NVK_CUDNN_GRAPH_RESAMPLE_INDEX ||
+            role == NVK_CUDNN_GRAPH_SDPA_DROPOUT_SEED ||
+            role == NVK_CUDNN_GRAPH_SDPA_DROPOUT_OFFSET ||
             role == NVK_CUDNN_GRAPH_SDPA_SEQ_Q || role == NVK_CUDNN_GRAPH_SDPA_SEQ_KV ||
             role == NVK_CUDNN_GRAPH_SDPA_RIGHT_BOUND ||
             role == NVK_CUDNN_GRAPH_SDPA_LEFT_SEQ_Q || role == NVK_CUDNN_GRAPH_SDPA_LEFT_SEQ_KV ||
@@ -1859,7 +1872,9 @@ static cudnnStatus_t validate_sdpa_node(nvk_cudnn_graph_node_view *node)
             const nvk_cudnn_tensor_view *delta = &node->sdpa_composite_delta;
             const nvk_cudnn_tensor_view *accum = &node->sdpa_composite_dq_accum;
             const nvk_cudnn_tensor_view *fill = &node->sdpa_composite_padding_fill;
-            if (!one->is_by_value || one->data_type != CUDNN_DATA_FLOAT ||
+            const nvk_cudnn_tensor_view *dropout_scale = &node->sdpa_composite_dropout_scale;
+            if ((dropout_scale->present && (!dropout_scale->is_by_value ||
+                 dropout_scale->data_type != CUDNN_DATA_FLOAT)) || !one->is_by_value || one->data_type != CUDNN_DATA_FLOAT ||
                 (fill->present && (!fill->is_by_value || fill->data_type != CUDNN_DATA_FLOAT)) ||
                 !delta->present || delta->is_by_value || delta->data_type != CUDNN_DATA_FLOAT ||
                 !sdpa_shape(delta, batch, heads, queries, 1) ||
@@ -1884,6 +1899,18 @@ static cudnnStatus_t validate_sdpa_node(nvk_cudnn_graph_node_view *node)
     const nvk_cudnn_tensor_view *scale = &node->sdpa_scale;
     if (scale->present && (scale->data_type != CUDNN_DATA_FLOAT ||
         !(scale->is_by_value || sdpa_shape(scale, 1, 1, 1, 1))))
+        return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    const nvk_cudnn_tensor_view *dropout_state[] = {&node->sdpa_dropout_seed, &node->sdpa_dropout_offset};
+    for (size_t i = 0; i < sizeof(dropout_state) / sizeof(dropout_state[0]); ++i) {
+        const nvk_cudnn_tensor_view *tensor = dropout_state[i];
+        if (tensor->present && (tensor->data_type != CUDNN_DATA_INT64 || tensor->is_by_value ||
+            !sdpa_shape(tensor, 1, 1, 1, 1)))
+            return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    }
+    const nvk_cudnn_tensor_view *dump = &node->sdpa_dropout_dump;
+    if (dump->present && (dump->data_type != CUDNN_DATA_FLOAT ||
+        !sdpa_shape(dump, batch, heads, queries, keys) ||
+        !tensor_has_nonoverlapping_positive_strides(dump)))
         return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
     if (node->sdpa_seq_q.present != node->sdpa_seq_kv.present)
         return CUDNN_STATUS_BAD_PARAM;
@@ -2237,10 +2264,11 @@ typedef struct nvk_sdpa_composite_op {
     cudnnBackendDescriptor_t descriptor, x, b, t, y;
     cudnnBackendDescriptor_t m_length, n_length, k_length;
     int64_t axis;
+    float rng_keep_probability;
     bool used;
 } nvk_sdpa_composite_op;
 
-#define NVK_SDPA_COMPOSITE_MAX_OPS 32
+#define NVK_SDPA_COMPOSITE_MAX_OPS 40
 
 typedef struct nvk_sdpa_composite {
     nvk_sdpa_composite_op ops[NVK_SDPA_COMPOSITE_MAX_OPS];
@@ -2329,6 +2357,29 @@ static bool read_sdpa_composite_op(cudnnBackendDescriptor_t descriptor,
                 name != CUDNN_ATTR_OPERATION_POINTWISE_ALPHA2)
                 return false;
         }
+        break;
+    }
+    case CUDNN_BACKEND_OPERATION_RNG_DESCRIPTOR: {
+        if (get_one_descriptor(descriptor, CUDNN_ATTR_OPERATION_RNG_DESC,
+                               &parameters) != CUDNN_STATUS_SUCCESS ||
+            nvk_cudnn_backend_lookup(parameters, CUDNN_BACKEND_RNG_DESCRIPTOR,
+                                     true, &parameter_entry) != CUDNN_STATUS_SUCCESS ||
+            !composite_attr_is(parameters, CUDNN_ATTR_RNG_DISTRIBUTION,
+                               CUDNN_TYPE_RNG_DISTRIBUTION, CUDNN_RNG_DISTRIBUTION_BERNOULLI))
+            return false;
+        const void *probability = NULL;
+        int64_t count = 0;
+        if (get_required_attribute(parameters, CUDNN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY,
+                CUDNN_TYPE_DOUBLE, &probability, &count) != CUDNN_STATUS_SUCCESS || count != 1)
+            return false;
+        const double keep = *(const double *)probability;
+        op->rng_keep_probability = (float)keep;
+        if (!(keep > 0.0 && keep <= 1.0) ||
+            (double)op->rng_keep_probability != keep || 1.0f - op->rng_keep_probability == 1.0f)
+            return false;
+        x = CUDNN_ATTR_OPERATION_RNG_SEED;
+        b = CUDNN_ATTR_OPERATION_RNG_OFFSET_DESC;
+        y = CUDNN_ATTR_OPERATION_RNG_YDESC;
         break;
     }
     case CUDNN_BACKEND_OPERATION_REDUCTION_DESCRIPTOR:
@@ -2439,7 +2490,8 @@ static bool sdpa_virtual_tensor(cudnnBackendDescriptor_t tensor, cudnnDataType_t
            sdpa_shape(&view, dimensions[0], dimensions[1], dimensions[2], dimensions[3]);
 }
 
-static bool sdpa_composite_transpose(const nvk_sdpa_composite_op *op, cudnnDataType_t type)
+static bool sdpa_composite_transpose(const nvk_sdpa_composite_op *op, cudnnDataType_t type,
+                                     bool allow_padded_source)
 {
     nvk_cudnn_tensor_view x = {0}, y = {0};
     if (read_tensor(op->x, false, true, &x) != CUDNN_STATUS_SUCCESS ||
@@ -2447,8 +2499,15 @@ static bool sdpa_composite_transpose(const nvk_sdpa_composite_op *op, cudnnDataT
         x.rank != 4 || !y.is_virtual || y.data_type != type ||
         !sdpa_shape(&y, x.dimensions[0], x.dimensions[1], x.dimensions[3], x.dimensions[2]))
         return false;
-    return y.strides[0] == x.strides[0] && y.strides[1] == x.strides[1] &&
-           y.strides[2] == x.strides[3] && y.strides[3] == x.strides[2];
+    if (y.strides[0] == x.strides[0] && y.strides[1] == x.strides[1] &&
+        y.strides[2] == x.strides[3] && y.strides[3] == x.strides[2])
+        return true;
+
+    // Frontend compacts the padded virtual dropout probabilities when transposing them for dV.
+    return allow_padded_source && x.strides[3] == 1 && x.strides[2] >= x.dimensions[3] &&
+           y.strides[2] == 1 && y.strides[3] == y.dimensions[2] &&
+           y.strides[1] / y.strides[3] == y.dimensions[3] && y.strides[1] % y.strides[3] == 0 &&
+           y.strides[0] / y.strides[1] == y.dimensions[1] && y.strides[0] % y.strides[1] == 0;
 }
 
 static bool sdpa_composite_unique_uids(const nvk_sdpa_composite *graph)
@@ -2568,6 +2627,14 @@ static bool match_sdpa_composite(nvk_sdpa_composite *graph, nvk_cudnn_graph_node
     }
     const nvk_sdpa_composite_op *sub_stats = take_sdpa_composite(
         graph, pw, CUDNN_POINTWISE_SUB, NULL, NULL, shifted_score);
+    const nvk_sdpa_composite_op *rng = take_sdpa_composite(
+        graph, CUDNN_BACKEND_OPERATION_RNG_DESCRIPTOR, 0, NULL, NULL, NULL);
+    const nvk_sdpa_composite_op *masked_probability = rng ? take_sdpa_composite(
+        graph, pw, CUDNN_POINTWISE_MUL, exp->y, rng->y, NULL) : NULL;
+    const nvk_sdpa_composite_op *dropout_probability = masked_probability ? take_sdpa_composite(
+        graph, pw, CUDNN_POINTWISE_MUL, masked_probability->y, NULL, NULL) : NULL;
+    if (rng && !dropout_probability)
+        return false;
     const nvk_sdpa_composite_op *weighted_dp = take_sdpa_composite(
         graph, pw, CUDNN_POINTWISE_MUL, NULL, exp->y, NULL);
     if (!sub_stats || !weighted_dp)
@@ -2580,8 +2647,12 @@ static bool match_sdpa_composite(nvk_sdpa_composite *graph, nvk_cudnn_graph_node
         graph, pw, CUDNN_POINTWISE_SUB, NULL, NULL, weighted_dp->x);
     if (!qk || !sub_delta)
         return false;
+    const nvk_sdpa_composite_op *masked_dp = rng ? take_sdpa_composite(
+        graph, pw, CUDNN_POINTWISE_MUL, NULL, rng->y, sub_delta->x) : NULL;
+    if (rng && !masked_dp)
+        return false;
     const nvk_sdpa_composite_op *dov = take_sdpa_composite(
-        graph, mm, 0, NULL, NULL, sub_delta->x);
+        graph, mm, 0, NULL, NULL, masked_dp ? masked_dp->x : sub_delta->x);
     const nvk_sdpa_composite_op *delta_scale = take_sdpa_composite(
         graph, pw, CUDNN_POINTWISE_MUL, NULL, NULL, sub_delta->b);
     if (!dov || !delta_scale)
@@ -2590,12 +2661,17 @@ static bool match_sdpa_composite(nvk_sdpa_composite *graph, nvk_cudnn_graph_node
         graph, reduce, 0, NULL, NULL, delta_scale->x);
     const nvk_sdpa_composite_op *delta_product = delta_sum ? take_sdpa_composite(
         graph, pw, CUDNN_POINTWISE_MUL, dov->x, NULL, delta_sum->x) : NULL;
+    const nvk_sdpa_composite_op *dropout_ds = rng ? take_sdpa_composite(
+        graph, pw, CUDNN_POINTWISE_MUL, weighted_dp->y, dropout_probability->b, NULL) : weighted_dp;
+    if (!dropout_ds)
+        return false;
     const nvk_sdpa_composite_op *ds = score_scale ? take_sdpa_composite(
-        graph, pw, CUDNN_POINTWISE_MUL, weighted_dp->y, score_scale->b, NULL) : weighted_dp;
+        graph, pw, CUDNN_POINTWISE_MUL, dropout_ds->y, score_scale->b, NULL) : dropout_ds;
     if (!delta_product || !ds)
         return false;
 
-    const nvk_sdpa_composite_op *pt = take_sdpa_composite(graph, reshape, 0, exp->y, NULL, NULL);
+    const nvk_sdpa_composite_op *pt = take_sdpa_composite(
+        graph, reshape, 0, dropout_probability ? dropout_probability->y : exp->y, NULL, NULL);
     const nvk_sdpa_composite_op *dst = take_sdpa_composite(graph, reshape, 0, ds->y, NULL, NULL);
     const nvk_sdpa_composite_op *kt = take_sdpa_composite(graph, reshape, 0, qk->b, NULL, NULL);
     if (!pt || !dst || !kt)
@@ -2634,16 +2710,21 @@ static bool match_sdpa_composite(nvk_sdpa_composite *graph, nvk_cudnn_graph_node
         {delta_scale->y, &node->sdpa_composite_delta},
         {write_dq ? dq->y : NULL, &node->sdpa_composite_dq_accum},
         {padding.select ? padding.select->b : NULL, &node->sdpa_composite_padding_fill},
-        {seq_q, &node->sdpa_seq_q}, {seq_kv, &node->sdpa_seq_kv}};
+        {seq_q, &node->sdpa_seq_q}, {seq_kv, &node->sdpa_seq_kv},
+        {rng ? rng->x : NULL, &node->sdpa_dropout_seed},
+        {rng ? rng->b : NULL, &node->sdpa_dropout_offset},
+        {dropout_probability ? dropout_probability->b : NULL, &node->sdpa_composite_dropout_scale}};
     for (size_t i = 0; i < sizeof(bindings) / sizeof(bindings[0]); ++i) {
         if (!bindings[i].desc)
             continue;
         nvk_cudnn_tensor_view *tensor = bindings[i].tensor;
-        const bool length = tensor == &node->sdpa_seq_q || tensor == &node->sdpa_seq_kv;
-        if (read_tensor(bindings[i].desc, length, true, tensor) != CUDNN_STATUS_SUCCESS ||
+        const bool integer_tensor = tensor == &node->sdpa_seq_q || tensor == &node->sdpa_seq_kv ||
+            tensor == &node->sdpa_dropout_seed || tensor == &node->sdpa_dropout_offset;
+        if (read_tensor(bindings[i].desc, integer_tensor, true, tensor) != CUDNN_STATUS_SUCCESS ||
             tensor->is_virtual ||
             (tensor->is_by_value && tensor != &node->sdpa_scale && tensor != &node->sdpa_composite_one &&
-             tensor != &node->sdpa_composite_padding_fill))
+             tensor != &node->sdpa_composite_padding_fill &&
+             tensor != &node->sdpa_composite_dropout_scale))
             return false;
         const void *ragged = NULL;
         int64_t count = 0;
@@ -2668,10 +2749,22 @@ static bool match_sdpa_composite(nvk_sdpa_composite *graph, nvk_cudnn_graph_node
     const int64_t partial_dv[] = {batch, heads, skv, width};
     const cudnnBackendDescriptor_t scores[] = {
         qk->y, sub_stats->y, exp->y, dov->y, sub_delta->y, weighted_dp->y,
-        score_scale ? score_scale->y : NULL, ds->y};
+        score_scale ? score_scale->y : NULL, ds->y,
+        masked_probability ? masked_probability->y : NULL,
+        dropout_probability ? dropout_probability->y : NULL,
+        masked_dp ? masked_dp->y : NULL, dropout_ds->y};
     for (size_t i = 0; i < sizeof(scores) / sizeof(scores[0]); ++i)
         if (scores[i] && !sdpa_virtual_tensor(scores[i], CUDNN_DATA_FLOAT, score_dims))
             return false;
+    if (rng) {
+        nvk_cudnn_tensor_view dump = {0};
+        if (read_tensor(rng->y, false, false, &dump) != CUDNN_STATUS_SUCCESS ||
+            !sdpa_shape(&dump, batch, heads, sq, skv) || dump.is_by_value)
+            return false;
+        if (!dump.is_virtual)
+            node->sdpa_dropout_dump = dump;
+        node->sdpa_dropout_probability = 1.0f - rng->rng_keep_probability;
+    }
     for (size_t i = 0; i < NVK_SDPA_BAND_SIDES; ++i) {
         if (bands[i] &&
             (!sdpa_virtual_tensor(bands[i]->y, CUDNN_DATA_FLOAT, score_dims) ||
@@ -2690,8 +2783,9 @@ static bool match_sdpa_composite(nvk_sdpa_composite *graph, nvk_cudnn_graph_node
     }
     if (!sdpa_virtual_tensor(delta_product->y, CUDNN_DATA_FLOAT, output_dims) ||
         !sdpa_virtual_tensor(delta_sum->y, CUDNN_DATA_FLOAT, q_stats_dims) ||
-        !sdpa_composite_transpose(pt, storage) || !sdpa_composite_transpose(dst, storage) ||
-        !sdpa_composite_transpose(kt, CUDNN_DATA_FLOAT) ||
+        !sdpa_composite_transpose(pt, storage, rng != NULL) ||
+        !sdpa_composite_transpose(dst, storage, false) ||
+        !sdpa_composite_transpose(kt, CUDNN_DATA_FLOAT, false) ||
         (reduce_k != NULL) != (node->b.dimensions[1] != heads) ||
         (reduce_v != NULL) != (node->w.dimensions[1] != heads) ||
         (reduce_k && !sdpa_virtual_tensor(dk->y, storage, partial_dk)) ||
@@ -2849,7 +2943,7 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
     for (size_t node_index = 0; node_index < candidate.node_count;
          ++node_index) {
         nvk_graph_node *node = &candidate.nodes[node_index];
-        size_t output_roles[5];
+        size_t output_roles[6];
         size_t output_count = 0;
         if (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD) {
             output_roles[output_count++] = 3;
@@ -2881,11 +2975,15 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
                 output_roles[output_count++] = NVK_CUDNN_GRAPH_SDPA_COMPOSITE_DELTA;
             if (node->tensor_indices[NVK_CUDNN_GRAPH_SDPA_COMPOSITE_DQ_ACCUM] >= 0)
                 output_roles[output_count++] = NVK_CUDNN_GRAPH_SDPA_COMPOSITE_DQ_ACCUM;
+            if (node->tensor_indices[NVK_CUDNN_GRAPH_SDPA_DROPOUT_DUMP] >= 0)
+                output_roles[output_count++] = NVK_CUDNN_GRAPH_SDPA_DROPOUT_DUMP;
         } else if (node->view.op_kind == NVK_CUDNN_GRAPH_SDPA_FORWARD) {
             output_roles[output_count++] = 3;
             for (size_t role = NVK_CUDNN_GRAPH_SDPA_STATS; role <= NVK_CUDNN_GRAPH_SDPA_SUM_EXP; ++role)
                 if (node->tensor_indices[role] >= 0)
                     output_roles[output_count++] = role;
+            if (node->tensor_indices[NVK_CUDNN_GRAPH_SDPA_DROPOUT_DUMP] >= 0)
+                output_roles[output_count++] = NVK_CUDNN_GRAPH_SDPA_DROPOUT_DUMP;
         } else if (node->view.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_FORWARD) {
             output_roles[output_count++] = 3;
             if (node->tensor_indices[NVK_CUDNN_GRAPH_RESAMPLE_INDEX] >= 0)
@@ -2999,8 +3097,14 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
                 input_roles[input_count++] = NVK_CUDNN_GRAPH_SDPA_COMPOSITE_ONE;
             if (node->tensor_indices[NVK_CUDNN_GRAPH_SDPA_COMPOSITE_PADDING_FILL] >= 0)
                 input_roles[input_count++] = NVK_CUDNN_GRAPH_SDPA_COMPOSITE_PADDING_FILL;
+            if (node->tensor_indices[NVK_CUDNN_GRAPH_SDPA_COMPOSITE_DROPOUT_SCALE] >= 0)
+                input_roles[input_count++] = NVK_CUDNN_GRAPH_SDPA_COMPOSITE_DROPOUT_SCALE;
             /* fall through */
         case NVK_CUDNN_GRAPH_SDPA_FORWARD:
+            if (node->tensor_indices[NVK_CUDNN_GRAPH_SDPA_DROPOUT_SEED] >= 0) {
+                input_roles[input_count++] = NVK_CUDNN_GRAPH_SDPA_DROPOUT_SEED;
+                input_roles[input_count++] = NVK_CUDNN_GRAPH_SDPA_DROPOUT_OFFSET;
+            }
             input_roles[input_count++] = 0;
             input_roles[input_count++] = 1;
             input_roles[input_count++] = 2;

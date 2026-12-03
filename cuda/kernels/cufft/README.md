@@ -1,45 +1,39 @@
-# Single-precision FFT kernels
+# cuFFT kernel subset
 
-These NVIDIA CUDA ELF kernels provide the device portion of the experimental
-NVK-backed single-precision cuFFT subset. The sm_86 cubin exposes seven
-out-of-place kernels.
+These CUDA ELF kernels provide the device work for the NVK-backed one-dimensional
+cuFFT subset. The sm_86 cubin contains the following contiguous-batch kernels:
 
 | Entry point | Purpose |
 | --- | --- |
-| `nvk_cufft_bit_reverse` | Reorder batched complex input before a radix-2 FFT. |
-| `nvk_cufft_radix2_stage` | Run one batched radix-2 butterfly stage. Launch the stages in increasing order. |
-| `nvk_cufft_dft_fallback` | Compute a batched direct DFT for supported small lengths that are not powers of two. |
-| `nvk_cufft_expand_real` | Expand real input to complex values with a zero imaginary part. |
-| `nvk_cufft_pack_hermitian` | Store the first `N/2 + 1` complex bins of a real-input transform. |
-| `nvk_cufft_expand_hermitian` | Reconstruct the full complex spectrum from `N/2 + 1` bins, including odd lengths. |
-| `nvk_cufft_extract_real` | Write the real component after an inverse real transform. |
+| `nvk_cufft_bit_reverse` / `nvk_cufft_bit_reverse_z` | Reorder single- / double-precision complex input before a radix-2 FFT. |
+| `nvk_cufft_radix2_stage` / `nvk_cufft_radix2_stage_z` | Run one radix-2 butterfly stage, with stages launched in increasing order. |
+| `nvk_cufft_dft_fallback` / `nvk_cufft_dft_fallback_z` | Compute direct DFTs for supported small lengths that are not powers of two. |
+| `nvk_cufft_expand_real` / `nvk_cufft_expand_real_z` | Expand real input to complex values with zero imaginary parts. |
+| `nvk_cufft_pack_hermitian` / `nvk_cufft_pack_hermitian_z` | Store the first `N/2 + 1` complex bins after a real forward transform. |
+| `nvk_cufft_expand_hermitian` / `nvk_cufft_expand_hermitian_z` | Reconstruct a full spectrum from `N/2 + 1` bins, including odd lengths. |
+| `nvk_cufft_extract_real` / `nvk_cufft_extract_real_z` | Write the real component after an inverse real transform. |
 
-Each call uses ordinary scalar CUDA kernel parameters. The complex value ABI is
-two adjacent FP32 values in `fft32_abi.h`. All kernels use contiguous batches.
-The host generates the forward complex roots once per plan in an `N`-element
-table. The radix-2 path uses the first half. The direct fallback uses the full
-table and performs O(N²) arithmetic per batch. Each output advances through the
-root table with a modulo-`N` index instead of recursively multiplying roots;
-the fallback accumulates in FP64 before storing FP32 results. The public integer length can express powers
-of two up to `2^30`. Each plan must also fit the available memory, the device
-grid limit and 32-bit kernel indexing. Other lengths are limited to 512.
+The unsuffixed entries operate on adjacent FP32 real/imaginary values. The
+`_z` entries use the FP64 layout in `fft64_abi.h`. The host builds matching
+precision root tables per plan. Radix-2 plans use the bit-reversal and staged
+butterfly kernels; other supported lengths use the O(N²) direct DFT fallback.
+Forward and inverse transforms are unnormalized, matching cuFFT. Real transforms
+store `N/2 + 1` complex values for odd and even lengths. In-place real transforms
+use the padded row layout managed by the host API.
 
-Forward and inverse transforms are unnormalized, matching cuFFT. `cufftSetStream`
-selects the stream used to enqueue work. The kernels operate on distinct input
-and output buffers; the host API stages in-place requests through plan-owned
-workspace. Real output uses `N/2 + 1` complex values for both odd and even `N`.
-
-The RTX 3080 `sm_86` tests passed C2C lengths 1, 7, 16 and 511, batches, in-place C2C,
-odd and even R2C/C2R, in-place padded real layouts, and a 65,536-point shifted
-impulse against CPU and analytic references. These checks also verify stream
-selection and buffer guards. This is a single-precision API; multidimensional
-cuFFT is not supported.
+The existing RTX 3080 runtime regressions cover the single-precision subset,
+including batched and in-place complex transforms, odd and even real transforms,
+stream selection, buffer guards and a 65,536-point impulse. The new double-
+precision regression source covers `Z2Z`, `D2Z` and `Z2D`, batches, in-place
+layouts and unnormalized round trips; it was compiled but has not yet been run on
+the GPU. That runtime check is still required before claiming working FP64
+execution on the target backend. Multidimensional cuFFT remains unsupported.
 
 ## Rebuild
 
-The CUDA C source is compiled to PTX with the repository's Clang/LLVM NVPTX
-compiler script. NVIDIA nvJitLink 12.9.86 creates the little-endian ELF64 sm_86
-cubin used by the NVK binary-import path.
+The CUDA C source can be compiled to PTX with the repository's LLVM NVPTX
+toolchain, then linked to the little-endian ELF64 sm_86 cubin with NVIDIA
+nvJitLink 12.9.86:
 
 ```sh
 CLANG=/path/to/llvm/bin/clang LLC=/path/to/llvm/bin/llc \
@@ -48,11 +42,11 @@ CLANG=/path/to/llvm/bin/clang LLC=/path/to/llvm/bin/llc \
   ./cuda/build/ptxjit /path/to/libnvJitLink.so.12
 ```
 
-No GPU was used to generate the fixture. The cubin has the seven global kernel
-entries above and no text relocation or external device-math helper.
+The FFT build selects PTX 7.1 for sm_86. Cubin generation does not use the GPU.
 
 SHA-256:
 
-- CUDA C source: `63012057a4291000ec1bfcd48d9bf1fe2f3e179e3f86e413aa655a7c4f3ce3ef`
-- PTX: `4a8f7d3a1aca6aea34313a9971f9d83e68e625d243a60095e96dfc6a27826e2d`
-- sm_86 cubin: `35542b0494b8a64eb71912d033ddd3ea67e3b04ef95d179b7a744246d6b6bc4b`
+- CUDA source: `c0a8a752f6afeb99e970d36872598cc916ba4adb55f950cc45f4b7314a6d8f69`
+- double-complex ABI header: `4d5951092977a02dd3e81c82be8eb5217492f21ce083cb8e6415a6fe8594c1a2`
+- PTX: `227e4e79715a89764594427356003ba244c87ddbc60e2b1d4cdc87312e145d22`
+- sm_86 cubin: `504b95e830547fae3737c9f5c65c0ce50c0bba567ccbbec1bb247209bec24285`

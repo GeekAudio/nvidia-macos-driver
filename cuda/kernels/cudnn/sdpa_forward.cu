@@ -42,6 +42,8 @@ nvk_cudnn_sdpa_forward(nvk_cudnn_sdpa_forward_params p) {
   const KeyRange keys = key_range(p, batch, query);
   const uint64_t first = keys.first, last = keys.last;
   const float scale = attention_scale(p);
+  const DropoutRng rng = dropout_rng(p.dropout);
+  dump_dropout(p, rng, batch, head, query, row);
   const uint64_t q_offset = row_offset(p, NVK_SDPA_Q, batch, head, query);
   float row_max = -__builtin_inff();
   float row_sum = 0.0f;
@@ -67,13 +69,16 @@ nvk_cudnn_sdpa_forward(nvk_cudnn_sdpa_forward_params p) {
     const float new_max = max_value(row_max, reduce(score, scratch, true));
     const float previous_weight = row_sum == 0.0f ? 0.0f : exp_value(row_max - new_max);
     const float weight = token < last ? exp_value(score - new_max) : 0.0f;
-    probabilities[lane] = weight;
+    probabilities[lane] = token < last && dropout_keep(rng, (uint64_t)row * p.kv_length + token)
+        ? weight * rng.inverse_keep : 0.0f;
     row_sum = row_sum * previous_weight + reduce(weight, scratch, false);
     row_max = new_max;
 
     if (column < p.value_depth) {
       weighted_value *= previous_weight;
       for (unsigned i = 0; i < NVK_CUDNN_SDPA_THREADS && tile + i < last; ++i) {
+        if (p.dropout.seed_address && probabilities[i] == 0.0f)
+          continue;
         const uint64_t offset = row_offset(p, NVK_SDPA_V, batch, value_head,
                                            (unsigned)(tile + i));
         const float v = load_value(p.addresses[NVK_SDPA_V],

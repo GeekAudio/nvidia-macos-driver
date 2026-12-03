@@ -91,6 +91,16 @@ cufftResult CUFFTAPI cufftExecR2C(cufftHandle plan,
 cufftResult CUFFTAPI cufftExecC2R(cufftHandle plan,
                                   cufftComplex *input,
                                   cufftReal *output);
+cufftResult CUFFTAPI cufftExecZ2Z(cufftHandle plan,
+                                  cufftDoubleComplex *input,
+                                  cufftDoubleComplex *output,
+                                  int direction);
+cufftResult CUFFTAPI cufftExecD2Z(cufftHandle plan,
+                                  cufftDoubleReal *input,
+                                  cufftDoubleComplex *output);
+cufftResult CUFFTAPI cufftExecZ2D(cufftHandle plan,
+                                  cufftDoubleComplex *input,
+                                  cufftDoubleReal *output);
 
 #if defined(__cplusplus)
 static_assert(sizeof(cufftComplex) == 8, "cuFFT complex float ABI");
@@ -98,12 +108,14 @@ static_assert(alignof(cufftComplex) == 8, "cuFFT complex float alignment ABI");
 static_assert(offsetof(cufftComplex, y) == 4, "cuFFT complex float ABI");
 static_assert(sizeof(cufftDoubleComplex) == 16, "cuFFT complex double ABI");
 static_assert(alignof(cufftDoubleComplex) == 16, "cuFFT complex double alignment ABI");
+static_assert(offsetof(cufftDoubleComplex, y) == 8, "cuFFT complex double ABI");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(cufftComplex) == 8, "cuFFT complex float ABI");
 _Static_assert(_Alignof(cufftComplex) == 8, "cuFFT complex float alignment ABI");
 _Static_assert(offsetof(cufftComplex, y) == 4, "cuFFT complex float ABI");
 _Static_assert(sizeof(cufftDoubleComplex) == 16, "cuFFT complex double ABI");
 _Static_assert(_Alignof(cufftDoubleComplex) == 16, "cuFFT complex double alignment ABI");
+_Static_assert(offsetof(cufftDoubleComplex, y) == 8, "cuFFT complex double ABI");
 #endif
 
 #ifdef __cplusplus

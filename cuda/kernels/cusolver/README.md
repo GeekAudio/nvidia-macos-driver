@@ -61,3 +61,21 @@ Run `./cuda/kernels/cusolver/rebuild-lu.sh` with the toolchain above to
 rebuild and verify the LU fixture. As with Cholesky, this checks the
 generated images and parameter ABI. Run `make -C cuda test-cusolver-lu`
 with the NVK driver and RTX 3080 to validate the device results.
+
+## Real QR factorization
+
+`geqrf_abi.h` defines the by-value arguments for real `Sgeqrf` and `Dgeqrf`.
+The sm_86 kernels perform column-major Householder QR in one 128-thread CTA.
+They overwrite `A` with the upper trapezoidal `R` and the Householder vectors
+below its diagonal, write one `tau` value per `min(m,n)` reflector, and write
+zero to device `info`. The kernels preserve leading-dimension padding and do
+not use device workspace; typed `geqrf_bufferSize` queries therefore return
+`lwork == 0`. They support FP32 and FP64 real inputs. Complex QR and the newer
+generic X APIs are not implemented here.
+
+This first implementation favors a small, allocation-free kernel over large
+matrix throughput: it serializes the reflector steps and uses one CTA. Rebuild
+and statically verify the sm_86 image with
+`./cuda/kernels/cusolver/rebuild-geqrf.sh`. The host-side cubin/ABI check does
+not run the kernel; the numerical GPU test is `make -C cuda test-cusolver-qr`
+once its build target is integrated.

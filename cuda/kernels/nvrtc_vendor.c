@@ -64,6 +64,10 @@ struct nvk_nvrtc_api {
     nvrtc_get_buffer_fn get_ltoir;
     nvrtc_get_size_fn get_nvvm_size;
     nvrtc_get_buffer_fn get_nvvm;
+    nvrtc_get_size_fn get_optixir_size;
+    nvrtc_get_buffer_fn get_optixir;
+    nvrtcResult (*get_pch_create_status)(nvrtcProgram);
+    nvrtcResult (*get_pch_heap_size_required)(nvrtcProgram, size_t *);
 };
 
 struct nvk_nvrtc_vendor_impl {
@@ -110,6 +114,10 @@ static void initialize_reply(struct nvk_nvrtc_reply *reply)
     reply->ltoir_get_status = STATUS_NOT_CALLED;
     reply->nvvm_status = STATUS_NOT_CALLED;
     reply->nvvm_get_status = STATUS_NOT_CALLED;
+    reply->optixir_status = STATUS_NOT_CALLED;
+    reply->optixir_get_status = STATUS_NOT_CALLED;
+    reply->pch_create_status = STATUS_NOT_CALLED;
+    reply->pch_heap_size_required_status = STATUS_NOT_CALLED;
     reply->ptx_status = STATUS_NOT_CALLED;
     reply->ptx_get_status = STATUS_NOT_CALLED;
     reply->cubin_status = STATUS_NOT_CALLED;
@@ -257,6 +265,11 @@ nvk_nvrtc_vendor_open(struct nvk_nvrtc_vendor_context *context,
     LOAD_NVRTC_SYMBOL(get_ltoir, "nvrtcGetLTOIR");
     LOAD_NVRTC_SYMBOL(get_nvvm_size, "nvrtcGetNVVMSize");
     LOAD_NVRTC_SYMBOL(get_nvvm, "nvrtcGetNVVM");
+    LOAD_NVRTC_SYMBOL(get_optixir_size, "nvrtcGetOptiXIRSize");
+    LOAD_NVRTC_SYMBOL(get_optixir, "nvrtcGetOptiXIR");
+    LOAD_NVRTC_SYMBOL(get_pch_create_status, "nvrtcGetPCHCreateStatus");
+    LOAD_NVRTC_SYMBOL(get_pch_heap_size_required,
+                      "nvrtcGetPCHHeapSizeRequired");
 
     context->implementation = implementation;
     return NVK_NVRTC_TRANSPORT_SUCCESS;
@@ -507,6 +520,7 @@ static void free_partial_reply(struct nvk_nvrtc_reply *reply)
     free(reply->cubin);
     free(reply->ltoir);
     free(reply->nvvm);
+    free(reply->optixir);
     free(reply->log);
     if (reply->lowered_names) {
         for (size_t i = 0; i < reply->lowered_name_count; ++i)
@@ -777,6 +791,19 @@ static enum nvk_nvrtc_transport_status run_compile(
         &reply->nvvm_size, &reply->nvvm_data_size);
     if (transport != NVK_NVRTC_TRANSPORT_SUCCESS)
         goto cleanup;
+    transport = collect_opaque_blob(
+        prepared.program, implementation->api.get_optixir_size,
+        implementation->api.get_optixir, "OptiX IR",
+        NVK_NVRTC_MAX_OPTIXIR_BYTES, &reply->optixir_status,
+        &reply->optixir_get_status, &reply->optixir,
+        &reply->optixir_size, &reply->optixir_data_size);
+    if (transport != NVK_NVRTC_TRANSPORT_SUCCESS)
+        goto cleanup;
+    reply->pch_create_status = implementation->api.get_pch_create_status(
+        prepared.program);
+    reply->pch_heap_size_required_status =
+        implementation->api.get_pch_heap_size_required(
+            prepared.program, &reply->pch_heap_size_required);
     nvrtcResult names_result = add_and_collect_names(
         implementation, prepared.program, &name_request, reply, true);
     if (names_result == NVRTC_ERROR_OUT_OF_MEMORY) {

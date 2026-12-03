@@ -696,6 +696,327 @@ cleanup:
     return passed;
 }
 
+typedef struct {
+    const char *name;
+    int m, n, k, batches;
+    int order;
+    cudaDataType input_type;
+    cudaDataType output_type;
+    cudaDataType bias_type;
+    uint32_t epilogue;
+    int64_t bias_batch_stride;
+    int set_bias_type;
+    float alpha, beta;
+} EpilogueCase;
+
+static float epilogue_a_value(int batch, int row, int col)
+{
+    return (float)(((batch * 5 + row * 3 + col * 7) % 19) - 9) / 8.0f;
+}
+
+static float epilogue_b_value(int batch, int row, int col)
+{
+    return (float)(((batch * 7 + row * 5 + col * 2) % 17) - 8) / 8.0f;
+}
+
+static float epilogue_c_value(int batch, int row, int col)
+{
+    return (float)(((batch * 3 + row * 7 + col * 5) % 13) - 6) / 16.0f;
+}
+
+static float epilogue_bias_value(int batch, int row)
+{
+    return (float)(((batch * 11 + row * 3) % 17) - 8) / 8.0f;
+}
+
+static int run_epilogue_case(cublasLtHandle_t handle, cudaStream_t stream,
+                             const EpilogueCase *c)
+{
+    int passed = 0;
+    const int lda = c->order == CUBLASLT_ORDER_ROW ? c->k + 2 : c->m + 2;
+    const int ldb = c->order == CUBLASLT_ORDER_ROW ? c->n + 1 : c->k + 1;
+    const int ldc = c->order == CUBLASLT_ORDER_ROW ? c->n + 3 : c->m + 3;
+    const int ldd = c->order == CUBLASLT_ORDER_ROW ? c->n + 4 : c->m + 4;
+    const size_t a_span = matrix_span(c->order, c->m, c->k, lda);
+    const size_t b_span = matrix_span(c->order, c->k, c->n, ldb);
+    const size_t c_span = matrix_span(c->order, c->m, c->n, ldc);
+    const size_t d_span = matrix_span(c->order, c->m, c->n, ldd);
+    const size_t a_stride = a_span + 5u;
+    const size_t b_stride = b_span + 7u;
+    const size_t c_stride = c_span + 9u;
+    const size_t d_stride = d_span + 11u;
+    const size_t a_count = 2u * GUARD_ELEMENTS +
+                           (size_t)(c->batches - 1) * a_stride + a_span;
+    const size_t b_count = 2u * GUARD_ELEMENTS +
+                           (size_t)(c->batches - 1) * b_stride + b_span;
+    const size_t c_count = 2u * GUARD_ELEMENTS +
+                           (size_t)(c->batches - 1) * c_stride + c_span;
+    const size_t d_count = 2u * GUARD_ELEMENTS +
+                           (size_t)(c->batches - 1) * d_stride + d_span;
+    const size_t bias_stride = c->bias_batch_stride > 0
+                                   ? (size_t)c->bias_batch_stride
+                                   : 0u;
+    const size_t bias_count = 2u * GUARD_ELEMENTS +
+                              (size_t)(c->batches - 1) * bias_stride +
+                              (size_t)c->m;
+    const size_t a_bytes = a_count * element_size(c->input_type);
+    const size_t b_bytes = b_count * element_size(c->input_type);
+    const size_t c_bytes = c_count * element_size(c->output_type);
+    const size_t d_bytes = d_count * element_size(c->output_type);
+    const size_t bias_bytes = bias_count * element_size(c->bias_type);
+    void *host_a = malloc(a_bytes), *host_b = malloc(b_bytes);
+    void *host_c = malloc(c_bytes), *host_d = malloc(d_bytes);
+    void *host_bias = malloc(bias_bytes);
+    void *check_a = malloc(a_bytes), *check_b = malloc(b_bytes);
+    void *check_c = malloc(c_bytes), *check_bias = malloc(bias_bytes);
+    void *device_a = NULL, *device_b = NULL, *device_c = NULL, *device_d = NULL;
+    void *device_bias = NULL;
+    cublasLtMatrixLayout_t a_layout = NULL, b_layout = NULL;
+    cublasLtMatrixLayout_t c_layout = NULL, d_layout = NULL;
+    cublasLtMatmulDesc_t op = NULL;
+    cublasLtMatmulPreference_t preference = NULL;
+    cublasLtMatmulHeuristicResult_t result;
+    int result_count = 0;
+    const size_t element_c = element_size(c->output_type);
+    const float alpha = c->alpha, beta = c->beta;
+    const size_t bias_offset = GUARD_ELEMENTS * element_size(c->bias_type);
+    const int is_biased = c->epilogue == CUBLASLT_EPILOGUE_GELU_BIAS;
+
+    if (!host_a || !host_b || !host_c || !host_d || !host_bias ||
+        !check_a || !check_b || !check_c || !check_bias) {
+        fprintf(stderr, "%s: host allocation failed\n", c->name);
+        goto cleanup;
+    }
+    for (size_t i = 0; i < a_count; i++)
+        store_value(host_a, c->input_type, i, SENTINEL);
+    for (size_t i = 0; i < b_count; i++)
+        store_value(host_b, c->input_type, i, SENTINEL);
+    for (size_t i = 0; i < c_count; i++)
+        store_value(host_c, c->output_type, i, SENTINEL);
+    for (size_t i = 0; i < d_count; i++)
+        store_value(host_d, c->output_type, i, SENTINEL);
+    for (size_t i = 0; i < bias_count; i++)
+        store_value(host_bias, c->bias_type, i, SENTINEL);
+
+    for (int batch = 0; batch < c->batches; batch++) {
+        for (int row = 0; row < c->m; row++) {
+            for (int k = 0; k < c->k; k++) {
+                const size_t index = GUARD_ELEMENTS +
+                    (size_t)batch * a_stride + matrix_index(c->order, lda, row, k);
+                store_value(host_a, c->input_type, index,
+                            epilogue_a_value(batch, row, k));
+            }
+        }
+        for (int k = 0; k < c->k; k++) {
+            for (int col = 0; col < c->n; col++) {
+                const size_t index = GUARD_ELEMENTS +
+                    (size_t)batch * b_stride + matrix_index(c->order, ldb, k, col);
+                store_value(host_b, c->input_type, index,
+                            epilogue_b_value(batch, k, col));
+            }
+        }
+        for (int row = 0; row < c->m; row++) {
+            for (int col = 0; col < c->n; col++) {
+                const size_t index = GUARD_ELEMENTS +
+                    (size_t)batch * c_stride + matrix_index(c->order, ldc, row, col);
+                store_value(host_c, c->output_type, index,
+                            epilogue_c_value(batch, row, col));
+            }
+        }
+    }
+    for (int batch = 0; batch < (bias_stride ? c->batches : 1); batch++) {
+        for (int row = 0; row < c->m; row++) {
+            const size_t index = GUARD_ELEMENTS + (size_t)batch * bias_stride +
+                                 (size_t)row;
+            store_value(host_bias, c->bias_type, index,
+                        epilogue_bias_value(batch, row));
+        }
+    }
+    memcpy(check_a, host_a, a_bytes);
+    memcpy(check_b, host_b, b_bytes);
+    memcpy(check_c, host_c, c_bytes);
+    memcpy(check_bias, host_bias, bias_bytes);
+
+    if (!check_cuda(cudaMalloc(&device_a, a_bytes), "allocate epilogue A") ||
+        !check_cuda(cudaMalloc(&device_b, b_bytes), "allocate epilogue B") ||
+        !check_cuda(cudaMalloc(&device_c, c_bytes), "allocate epilogue C") ||
+        !check_cuda(cudaMalloc(&device_d, d_bytes), "allocate epilogue D") ||
+        !check_cuda(cudaMalloc(&device_bias, bias_bytes), "allocate epilogue bias") ||
+        !check_cuda(cudaMemcpy(device_a, host_a, a_bytes, cudaMemcpyHostToDevice), "upload epilogue A") ||
+        !check_cuda(cudaMemcpy(device_b, host_b, b_bytes, cudaMemcpyHostToDevice), "upload epilogue B") ||
+        !check_cuda(cudaMemcpy(device_c, host_c, c_bytes, cudaMemcpyHostToDevice), "upload epilogue C") ||
+        !check_cuda(cudaMemcpy(device_d, host_d, d_bytes, cudaMemcpyHostToDevice), "upload epilogue D") ||
+        !check_cuda(cudaMemcpy(device_bias, host_bias, bias_bytes, cudaMemcpyHostToDevice), "upload epilogue bias"))
+        goto cleanup;
+
+    a_layout = create_layout("epilogue A", c->input_type, c->m, c->k,
+                             c->order, lda, c->batches, (int64_t)a_stride);
+    b_layout = create_layout("epilogue B", c->input_type, c->k, c->n,
+                             c->order, ldb, c->batches, (int64_t)b_stride);
+    c_layout = create_layout("epilogue C", c->output_type, c->m, c->n,
+                             c->order, ldc, c->batches, (int64_t)c_stride);
+    d_layout = create_layout("epilogue D", c->output_type, c->m, c->n,
+                             c->order, ldd, c->batches, (int64_t)d_stride);
+    if (!a_layout || !b_layout || !c_layout || !d_layout ||
+        !check_blas(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F,
+                                             CUDA_R_32F), "epilogue descriptor create"))
+        goto cleanup;
+
+    if (!check_blas(cublasLtMatmulPreferenceCreate(&preference), "epilogue preference create"))
+        goto cleanup;
+    uint64_t max_workspace = 0;
+    if (!check_blas(cublasLtMatmulPreferenceSetAttribute(
+                        preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                        &max_workspace, sizeof(max_workspace)),
+                    "epilogue workspace preference"))
+        goto cleanup;
+    uint32_t epilogue = c->epilogue;
+    if (!check_blas(cublasLtMatmulDescSetAttribute(
+                        op, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue,
+                        sizeof(epilogue)), "set GELU epilogue"))
+        goto cleanup;
+    if (is_biased) {
+        cublasStatus_t missing_bias = cublasLtMatmulAlgoGetHeuristic(
+            handle, op, a_layout, b_layout, c_layout, d_layout, preference,
+            1, &result, &result_count);
+        if (missing_bias != CUBLAS_STATUS_INVALID_VALUE || result_count != 0) {
+            fprintf(stderr, "%s: missing bias returned %s count=%d\n",
+                    c->name, blas_status_name(missing_bias), result_count);
+            goto cleanup;
+        }
+        void *bias_pointer = (char *)device_bias + bias_offset;
+        if (!check_blas(cublasLtMatmulDescSetAttribute(
+                           op, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                           &bias_pointer, sizeof(bias_pointer)), "set bias pointer"))
+            goto cleanup;
+        if (c->bias_batch_stride > 0 &&
+            !check_blas(cublasLtMatmulDescSetAttribute(
+                            op, CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE,
+                            &c->bias_batch_stride,
+                            sizeof(c->bias_batch_stride)), "set bias batch stride"))
+            goto cleanup;
+        if (c->set_bias_type) {
+            int32_t bias_type = (int32_t)c->bias_type;
+            if (!check_blas(cublasLtMatmulDescSetAttribute(
+                                op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                                &bias_type, sizeof(bias_type)), "set bias data type"))
+                goto cleanup;
+        }
+    }
+
+    if (!check_blas(cublasLtMatmulAlgoGetHeuristic(
+                        handle, op, a_layout, b_layout, c_layout, d_layout,
+                        preference, 1, &result, &result_count),
+                    "GELU heuristic") ||
+        result_count != 1 || result.state != CUBLAS_STATUS_SUCCESS ||
+        result.workspaceSize != 0) {
+        fprintf(stderr, "%s: expected one zero-workspace algorithm, got count=%d state=%s workspace=%zu\n",
+                c->name, result_count,
+                result_count ? blas_status_name(result.state) : "none",
+                result_count ? result.workspaceSize : 0);
+        goto cleanup;
+    }
+    if (!check_blas(cublasLtMatmul(
+                       handle, op, &alpha,
+                       (char *)device_a + GUARD_ELEMENTS * element_size(c->input_type), a_layout,
+                       (char *)device_b + GUARD_ELEMENTS * element_size(c->input_type), b_layout,
+                       &beta,
+                       (char *)device_c + GUARD_ELEMENTS * element_c, c_layout,
+                       (char *)device_d + GUARD_ELEMENTS * element_c, d_layout,
+                       &result.algo, NULL, 0, stream), "GELU matmul") ||
+        !check_cuda(cudaStreamSynchronize(stream), "GELU stream sync") ||
+        !check_cuda(cudaMemcpy(host_d, device_d, d_bytes, cudaMemcpyDeviceToHost), "download GELU D") ||
+        !check_cuda(cudaMemcpy(check_a, device_a, a_bytes, cudaMemcpyDeviceToHost), "download GELU A") ||
+        !check_cuda(cudaMemcpy(check_b, device_b, b_bytes, cudaMemcpyDeviceToHost), "download GELU B") ||
+        !check_cuda(cudaMemcpy(check_c, device_c, c_bytes, cudaMemcpyDeviceToHost), "download GELU C") ||
+        !check_cuda(cudaMemcpy(check_bias, device_bias, bias_bytes, cudaMemcpyDeviceToHost), "download GELU bias"))
+        goto cleanup;
+    if (memcmp(host_a, check_a, a_bytes) != 0 ||
+        memcmp(host_b, check_b, b_bytes) != 0 ||
+        memcmp(host_c, check_c, c_bytes) != 0 ||
+        memcmp(host_bias, check_bias, bias_bytes) != 0) {
+        fprintf(stderr, "%s: epilogue modified an input buffer\n", c->name);
+        goto cleanup;
+    }
+
+    for (int batch = 0; batch < c->batches; batch++) {
+        for (int row = 0; row < c->m; row++) {
+            float bias_value = 0.0f;
+            if (is_biased) {
+                const size_t bi = GUARD_ELEMENTS +
+                    (size_t)batch * bias_stride + (size_t)row;
+                bias_value = load_value(host_bias, c->bias_type, bi);
+            }
+            for (int col = 0; col < c->n; col++) {
+                float sum = 0.0f;
+                for (int k = 0; k < c->k; k++) {
+                    const size_t ai = GUARD_ELEMENTS + (size_t)batch * a_stride +
+                                      matrix_index(c->order, lda, row, k);
+                    const size_t bi = GUARD_ELEMENTS + (size_t)batch * b_stride +
+                                      matrix_index(c->order, ldb, k, col);
+                    sum += load_value(host_a, c->input_type, ai) *
+                           load_value(host_b, c->input_type, bi);
+                }
+                const size_t ci = GUARD_ELEMENTS + (size_t)batch * c_stride +
+                                  matrix_index(c->order, ldc, row, col);
+                const size_t di = GUARD_ELEMENTS + (size_t)batch * d_stride +
+                                  matrix_index(c->order, ldd, row, col);
+                float value = c->alpha * sum +
+                    c->beta * load_value(host_c, c->output_type, ci) + bias_value;
+                if (c->epilogue == CUBLASLT_EPILOGUE_GELU || is_biased)
+                    value = 0.5f * value * (1.0f + erff(value * 0.7071067811865475f));
+                const float actual = load_value(host_d, c->output_type, di);
+                const float tolerance = c->output_type == CUDA_R_32F ? 6.0e-5f :
+                    (c->output_type == CUDA_R_16F ? 2.5e-3f : 1.5e-2f);
+                if (!isfinite(actual) || fabsf(actual - value) > tolerance) {
+                    fprintf(stderr, "%s: mismatch b=%d (%d,%d): expected %.8g got %.8g\n",
+                            c->name, batch, row, col, value, actual);
+                    goto cleanup;
+                }
+            }
+        }
+    }
+    for (size_t index = 0; index < d_count; index++) {
+        int active = 0;
+        for (int batch = 0; batch < c->batches && !active; batch++) {
+            for (int row = 0; row < c->m && !active; row++) {
+                for (int col = 0; col < c->n; col++) {
+                    const size_t di = GUARD_ELEMENTS + (size_t)batch * d_stride +
+                                      matrix_index(c->order, ldd, row, col);
+                    if (di == index) {
+                        active = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!active && load_value(host_d, c->output_type, index) != SENTINEL) {
+            fprintf(stderr, "%s: D padding/guard changed at element %zu\n",
+                    c->name, index);
+            goto cleanup;
+        }
+    }
+    puts(is_biased ? "PASS cuBLASLt GELU_BIAS alpha/beta/type/layout/batch" :
+                     "PASS cuBLASLt GELU alpha/beta/type/layout");
+    passed = 1;
+
+cleanup:
+    if (preference) cublasLtMatmulPreferenceDestroy(preference);
+    if (op) cublasLtMatmulDescDestroy(op);
+    if (d_layout) cublasLtMatrixLayoutDestroy(d_layout);
+    if (c_layout) cublasLtMatrixLayoutDestroy(c_layout);
+    if (b_layout) cublasLtMatrixLayoutDestroy(b_layout);
+    if (a_layout) cublasLtMatrixLayoutDestroy(a_layout);
+    if (device_bias) check_cuda(cudaFree(device_bias), "free epilogue bias");
+    if (device_d) check_cuda(cudaFree(device_d), "free epilogue D");
+    if (device_c) check_cuda(cudaFree(device_c), "free epilogue C");
+    if (device_b) check_cuda(cudaFree(device_b), "free epilogue B");
+    if (device_a) check_cuda(cudaFree(device_a), "free epilogue A");
+    free(check_bias); free(check_c); free(check_b); free(check_a);
+    free(host_bias); free(host_d); free(host_c); free(host_b); free(host_a);
+    return passed;
+}
+
 
 int main(void)
 {
@@ -750,6 +1071,35 @@ int main(void)
             .alpha = 0.91f, .beta = 0.42f,
         },
     };
+    EpilogueCase epilogue_cases[] = {
+        {
+            .name = "gelu-f32-column-major",
+            .m = 7, .n = 5, .k = 4, .batches = 1,
+            .order = CUBLASLT_ORDER_COL,
+            .input_type = CUDA_R_32F, .output_type = CUDA_R_32F,
+            .bias_type = CUDA_R_32F, .epilogue = CUBLASLT_EPILOGUE_GELU,
+            .alpha = 0.73f, .beta = -0.31f,
+        },
+        {
+            .name = "gelu-bias-f16-row-major-batched-f32-bias",
+            .m = 7, .n = 5, .k = 4, .batches = 2,
+            .order = CUBLASLT_ORDER_ROW,
+            .input_type = CUDA_R_16F, .output_type = CUDA_R_16F,
+            .bias_type = CUDA_R_32F,
+            .epilogue = CUBLASLT_EPILOGUE_GELU_BIAS,
+            .bias_batch_stride = 10, .set_bias_type = 1,
+            .alpha = -0.67f, .beta = 0.42f,
+        },
+        {
+            .name = "gelu-bias-bf16-column-major-broadcast-bias",
+            .m = 7, .n = 5, .k = 4, .batches = 2,
+            .order = CUBLASLT_ORDER_COL,
+            .input_type = CUDA_R_16BF, .output_type = CUDA_R_16BF,
+            .bias_type = CUDA_R_16BF,
+            .epilogue = CUBLASLT_EPILOGUE_GELU_BIAS,
+            .alpha = 0.91f, .beta = -0.23f,
+        },
+    };
 
     CUresult init_status = cuInit(0);
     if (init_status != CUDA_SUCCESS) {
@@ -767,6 +1117,14 @@ int main(void)
         if (!run_case(handle, stream, workspace, workspace_bytes, &cases[i])) {
             ok = 0;
             break;
+        }
+    }
+    if (ok) {
+        for (size_t i = 0; i < sizeof(epilogue_cases) / sizeof(epilogue_cases[0]); i++) {
+            if (!run_epilogue_case(handle, stream, &epilogue_cases[i])) {
+                ok = 0;
+                break;
+            }
         }
     }
 cleanup:

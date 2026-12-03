@@ -8,11 +8,13 @@ and C/D[M,N] row/column strides. A zero input stride broadcasts that axis,
 including `C` row/column or batch stride zero. The host must reject output
 overlap and validate address/grid bounds.
 
-The launch is one by-value `nvk_cublaslt_gemm_params` argument (168 bytes,
+The launch is one by-value `nvk_cublaslt_gemm_params` argument (192 bytes,
 8-byte aligned), 128 threads per block, and
 `ceil(batch_count * m * n / 128)` blocks. `beta == 0` skips reading C;
 `alpha == 0` or `k == 0` skips reading A and B. `d_type` determines the
-rounded output storage type independently of input and C types.
+rounded output storage type independently of input and C types. GELU and
+GELU_BIAS apply in FP32 before rounding. The optional bias uses the rows
+of D and may have a separate per-batch stride and storage type.
 
 ## Rebuild
 

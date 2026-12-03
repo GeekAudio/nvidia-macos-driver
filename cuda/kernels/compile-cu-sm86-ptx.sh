@@ -57,7 +57,7 @@ echo "Lowering LLVM IR to NVPTX sm_86: $output"
 "$LLC" \
   -march=nvptx64 \
   -mcpu=sm_86 \
-  -mattr=+ptx70 \
+  -mattr="+ptx${NVPTX_ISA:-70}" \
   -O=2 \
   -o "$output" \
   "$work_dir/device.ll"

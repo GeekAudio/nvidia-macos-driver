@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-/* Private nvrtc_compile request/response protocol v2. Integers are little-endian;
+/* Private nvrtc_compile request/response protocol v3. Integers are little-endian;
  * no native structs, pointers, or enum storage is written to the files.
  *
  * Request: magic[8], u32 version, u32 operation, u64 total_size. Version and
@@ -24,23 +24,25 @@
  * status mirrors GetNumSupportedArchs; the list status is independent. An
  * add-expression response has no payload. A compile response appends ten i32
  * per-artifact size/get nvrtcResults (PTX, CUBIN, log, LTO IR, deprecated
- * NVVM IR), u32 lowered_name_count, u32 reserved, and ten u64 values (size and
- * data-size for those five artifacts), then output bytes in the same order.
- * PTX and log sizes include NUL; cubin/LTO/NVVM payloads are opaque bytes.
+ * NVVM IR, OptiX IR), i32 PCH create status, i32 PCH required-size status,
+ * u32 lowered_name_count, u32 reserved, and thirteen u64 values (size and
+ * data-size for those six artifacts plus the required PCH heap size), then
+ * output bytes in the same order. PTX and log sizes include NUL;
+ * cubin/LTO/NVVM/OptiX IR payloads are opaque bytes.
  * Each lowered-name record is i32 AddNameExpression result, i32 GetLoweredName
  * result, u32 size, and name bytes (including NUL on success). The signed
  * status -1 means the vendor call was not reached. The record count equals
  * the requested expression count, preserving order.
  */
-#define NVK_NVRTC_WIRE_VERSION 2u
-#define NVK_NVRTC_WIRE_REQUEST_MAGIC "NVRTCRQ2"
-#define NVK_NVRTC_WIRE_RESPONSE_MAGIC "NVRTCRS2"
+#define NVK_NVRTC_WIRE_VERSION 3u
+#define NVK_NVRTC_WIRE_REQUEST_MAGIC "NVRTCRQ3"
+#define NVK_NVRTC_WIRE_RESPONSE_MAGIC "NVRTCRS3"
 #define NVK_NVRTC_WIRE_MAGIC_SIZE 8u
 #define NVK_NVRTC_WIRE_REQUEST_HEADER_SIZE 24u
 #define NVK_NVRTC_WIRE_RESPONSE_HEADER_SIZE 28u
 #define NVK_NVRTC_WIRE_COMPILE_REQUEST_FIXED_SIZE 32u
 #define NVK_NVRTC_WIRE_QUERY_ARCHS_RESPONSE_FIXED_SIZE 16u
-#define NVK_NVRTC_WIRE_COMPILE_RESPONSE_FIXED_SIZE 128u
+#define NVK_NVRTC_WIRE_COMPILE_RESPONSE_FIXED_SIZE 168u
 
 enum nvk_nvrtc_wire_operation {
     NVK_NVRTC_WIRE_QUERY_VERSION = 0,

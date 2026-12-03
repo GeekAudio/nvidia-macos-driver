@@ -5,6 +5,10 @@
 #include <stdint.h>
 #include "gemm_type_codes.h"
 
+#define NVK_CUBLASLT_EPILOGUE_DEFAULT 1u
+#define NVK_CUBLASLT_EPILOGUE_GELU 32u
+#define NVK_CUBLASLT_EPILOGUE_GELU_BIAS 36u
+
 /*
  * One by-value launch argument for nvk_cublaslt_gemm.
  *
@@ -12,6 +16,8 @@
  * C[M,N], and D[M,N]. The host resolves transpose and row/column order into
  * these strides. Any input stride may be zero for broadcast; C row/column
  * stride zero broadcasts that axis. Output aliases/overlap are host-validated.
+ * The optional bias vector has D.rows elements and broadcasts across columns;
+ * its batch stride is in elements. Bias is added before the selected GELU.
  */
 typedef struct nvk_cublaslt_gemm_params {
     uint64_t a;
@@ -44,10 +50,14 @@ typedef struct nvk_cublaslt_gemm_params {
 
     float alpha;
     float beta;
+    uint64_t bias;
+    uint64_t bias_batch_stride;
+    uint32_t bias_type;
+    uint32_t epilogue;
 } nvk_cublaslt_gemm_params;
 
 #if defined(__cplusplus)
-static_assert(sizeof(nvk_cublaslt_gemm_params) == 168,
+static_assert(sizeof(nvk_cublaslt_gemm_params) == 192,
               "cuBLASLt GEMM ABI size");
 static_assert(alignof(nvk_cublaslt_gemm_params) == 8,
               "cuBLASLt GEMM ABI alignment");
@@ -55,7 +65,7 @@ static_assert(alignof(nvk_cublaslt_gemm_params) == 8,
     static_assert(offsetof(nvk_cublaslt_gemm_params, field) == value, \
                   "cuBLASLt GEMM ABI offset: " #field)
 #else
-_Static_assert(sizeof(nvk_cublaslt_gemm_params) == 168,
+_Static_assert(sizeof(nvk_cublaslt_gemm_params) == 192,
                "cuBLASLt GEMM ABI size");
 _Static_assert(_Alignof(nvk_cublaslt_gemm_params) == 8,
                "cuBLASLt GEMM ABI alignment");
@@ -90,6 +100,10 @@ NVK_CUBLASLT_ASSERT_OFFSET(d_col_stride, 144);
 NVK_CUBLASLT_ASSERT_OFFSET(d_batch_stride, 152);
 NVK_CUBLASLT_ASSERT_OFFSET(alpha, 160);
 NVK_CUBLASLT_ASSERT_OFFSET(beta, 164);
+NVK_CUBLASLT_ASSERT_OFFSET(bias, 168);
+NVK_CUBLASLT_ASSERT_OFFSET(bias_batch_stride, 176);
+NVK_CUBLASLT_ASSERT_OFFSET(bias_type, 184);
+NVK_CUBLASLT_ASSERT_OFFSET(epilogue, 188);
 
 #undef NVK_CUBLASLT_ASSERT_OFFSET
 

@@ -159,6 +159,30 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemm_v2(cublasHandle_t handle,
                                                      const float *beta,
                                                      float *c,
                                                      int ldc);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSaxpy_v2(cublasHandle_t handle,
+                                                     int n,
+                                                     const float *alpha,
+                                                     const float *x,
+                                                     int incx,
+                                                     float *y,
+                                                     int incy);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSscal_v2(cublasHandle_t handle,
+                                                     int n,
+                                                     const float *alpha,
+                                                     float *x,
+                                                     int incx);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemv_v2(cublasHandle_t handle,
+                                                     cublasOperation_t trans,
+                                                     int m,
+                                                     int n,
+                                                     const float *alpha,
+                                                     const float *a,
+                                                     int lda,
+                                                     const float *x,
+                                                     int incx,
+                                                     const float *beta,
+                                                     float *y,
+                                                     int incy);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemmBatched(
     cublasHandle_t handle,
     cublasOperation_t transa,
@@ -282,6 +306,9 @@ CUBLASAPI const char *CUBLASWINAPI cublasGetStatusString(cublasStatus_t status);
 #define cublasCreate cublasCreate_v2
 #define cublasDestroy cublasDestroy_v2
 #define cublasSgemm cublasSgemm_v2
+#define cublasSaxpy cublasSaxpy_v2
+#define cublasSscal cublasSscal_v2
+#define cublasSgemv cublasSgemv_v2
 #define cublasSetPointerMode cublasSetPointerMode_v2
 #define cublasGetPointerMode cublasGetPointerMode_v2
 #define cublasSetStream cublasSetStream_v2

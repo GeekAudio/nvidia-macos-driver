@@ -19,7 +19,13 @@
 #define PATH_MAX 4096
 #endif
 
-#define NVK_NVRTC_MAX_WIRE_FILE_BYTES ((uint64_t)640u * 1024u * 1024u)
+#define NVK_NVRTC_MAX_WIRE_FILE_BYTES ((uint64_t)768u * 1024u * 1024u)
+
+static bool valid_result(int32_t value)
+{
+    return value >= (int32_t)NVRTC_SUCCESS &&
+           value <= (int32_t)NVRTC_ERROR_CANCELLED;
+}
 
 struct worker_request {
     uint32_t operation;
@@ -454,6 +460,17 @@ static bool response_size(const struct worker_request *request,
          reply->nvvm_data_size != reply->nvvm_size) ||
         (reply->nvvm_get_status != NVRTC_SUCCESS &&
          reply->nvvm_data_size != 0) ||
+        (reply->optixir_get_status == NVRTC_SUCCESS &&
+         reply->optixir_data_size != reply->optixir_size) ||
+        (reply->optixir_get_status != NVRTC_SUCCESS &&
+         reply->optixir_data_size != 0) ||
+        (reply->pch_create_status != NVK_NVRTC_STATUS_NOT_CALLED &&
+         !valid_result((int32_t)reply->pch_create_status)) ||
+        (reply->pch_heap_size_required_status !=
+             NVK_NVRTC_STATUS_NOT_CALLED &&
+         !valid_result((int32_t)reply->pch_heap_size_required_status)) ||
+        (reply->pch_heap_size_required_status != NVRTC_SUCCESS &&
+         reply->pch_heap_size_required != 0) ||
         (reply->log_get_status == NVRTC_SUCCESS &&
          reply->log_data_size != reply->log_size) ||
         (reply->log_get_status != NVRTC_SUCCESS && reply->log_data_size != 0) ||
@@ -466,6 +483,9 @@ static bool response_size(const struct worker_request *request,
                       false) ||
         !valid_output(reply->nvvm, reply->nvvm_size,
                       reply->nvvm_data_size, NVK_NVRTC_MAX_NVVM_BYTES, false) ||
+        !valid_output(reply->optixir, reply->optixir_size,
+                      reply->optixir_data_size,
+                      NVK_NVRTC_MAX_OPTIXIR_BYTES, false) ||
         !valid_output(reply->log, reply->log_size, reply->log_data_size,
                       NVK_NVRTC_MAX_LOG_BYTES, true) ||
         !add_response_size(&total,
@@ -474,7 +494,8 @@ static bool response_size(const struct worker_request *request,
         !add_response_size(&total, reply->cubin_data_size) ||
         !add_response_size(&total, reply->log_data_size) ||
         !add_response_size(&total, reply->ltoir_data_size) ||
-        !add_response_size(&total, reply->nvvm_data_size))
+        !add_response_size(&total, reply->nvvm_data_size) ||
+        !add_response_size(&total, reply->optixir_data_size))
         return false;
 
     for (size_t index = 0; index < reply->lowered_name_count; ++index) {
@@ -544,6 +565,11 @@ static bool write_response(FILE *output, const struct worker_request *request,
             !nvk_nvrtc_wire_write_i32(output, (int32_t)reply->ltoir_get_status) ||
             !nvk_nvrtc_wire_write_i32(output, (int32_t)reply->nvvm_status) ||
             !nvk_nvrtc_wire_write_i32(output, (int32_t)reply->nvvm_get_status) ||
+            !nvk_nvrtc_wire_write_i32(output, (int32_t)reply->optixir_status) ||
+            !nvk_nvrtc_wire_write_i32(output, (int32_t)reply->optixir_get_status) ||
+            !nvk_nvrtc_wire_write_i32(output, (int32_t)reply->pch_create_status) ||
+            !nvk_nvrtc_wire_write_i32(
+                output, (int32_t)reply->pch_heap_size_required_status) ||
             !nvk_nvrtc_wire_write_u32(output, lowered_count) ||
             !nvk_nvrtc_wire_write_u32(output, 0) ||
             !nvk_nvrtc_wire_write_u64(output, reply->ptx_size) ||
@@ -556,6 +582,10 @@ static bool write_response(FILE *output, const struct worker_request *request,
             !nvk_nvrtc_wire_write_u64(output, reply->ltoir_data_size) ||
             !nvk_nvrtc_wire_write_u64(output, reply->nvvm_size) ||
             !nvk_nvrtc_wire_write_u64(output, reply->nvvm_data_size) ||
+            !nvk_nvrtc_wire_write_u64(output, reply->optixir_size) ||
+            !nvk_nvrtc_wire_write_u64(output, reply->optixir_data_size) ||
+            !nvk_nvrtc_wire_write_u64(output,
+                                      reply->pch_heap_size_required) ||
             !nvk_nvrtc_wire_write_bytes(output, reply->ptx,
                                         reply->ptx_data_size) ||
             !nvk_nvrtc_wire_write_bytes(output, reply->cubin,
@@ -565,7 +595,9 @@ static bool write_response(FILE *output, const struct worker_request *request,
             !nvk_nvrtc_wire_write_bytes(output, reply->ltoir,
                                         reply->ltoir_data_size) ||
             !nvk_nvrtc_wire_write_bytes(output, reply->nvvm,
-                                        reply->nvvm_data_size))
+                                        reply->nvvm_data_size) ||
+            !nvk_nvrtc_wire_write_bytes(output, reply->optixir,
+                                        reply->optixir_data_size))
             return false;
         for (size_t index = 0; index < reply->lowered_name_count; ++index) {
             const struct nvk_nvrtc_lowered_name *name =
@@ -589,6 +621,7 @@ static void free_reply(struct nvk_nvrtc_reply *reply)
     free(reply->cubin);
     free(reply->ltoir);
     free(reply->nvvm);
+    free(reply->optixir);
     free(reply->log);
     free(reply->supported_arches);
     for (size_t index = 0; index < reply->lowered_name_count; ++index)

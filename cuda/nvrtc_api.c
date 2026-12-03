@@ -48,6 +48,10 @@ struct _nvrtcProgram {
     struct nvk_nvrtc_blob log;
     struct nvk_nvrtc_blob nvvm;
     struct nvk_nvrtc_blob ltoir;
+    struct nvk_nvrtc_blob optixir;
+    nvrtcResult pch_create_status;
+    nvrtcResult pch_heap_size_required_status;
+    size_t pch_heap_size_required;
 };
 
 static const char *const kErrorStrings[] = {
@@ -112,6 +116,10 @@ initialize_reply(struct nvk_nvrtc_reply *reply)
     reply->ltoir_get_status = NVK_NVRTC_STATUS_NOT_CALLED;
     reply->nvvm_status = NVK_NVRTC_STATUS_NOT_CALLED;
     reply->nvvm_get_status = NVK_NVRTC_STATUS_NOT_CALLED;
+    reply->optixir_status = NVK_NVRTC_STATUS_NOT_CALLED;
+    reply->optixir_get_status = NVK_NVRTC_STATUS_NOT_CALLED;
+    reply->pch_create_status = NVRTC_ERROR_NO_PCH_CREATE_ATTEMPTED;
+    reply->pch_heap_size_required_status = NVK_NVRTC_STATUS_NOT_CALLED;
     reply->log_status = NVK_NVRTC_STATUS_NOT_CALLED;
     reply->log_get_status = NVK_NVRTC_STATUS_NOT_CALLED;
 }
@@ -177,7 +185,11 @@ free_compilation_state(nvrtcProgram program)
     free_blob(&program->cubin);
     free_blob(&program->ltoir);
     free_blob(&program->nvvm);
+    free_blob(&program->optixir);
     free_blob(&program->log);
+    program->pch_create_status = NVRTC_ERROR_NO_PCH_CREATE_ATTEMPTED;
+    program->pch_heap_size_required_status = NVRTC_ERROR_INVALID_INPUT;
+    program->pch_heap_size_required = 0;
     for (size_t index = 0; index < program->expression_count; ++index) {
         program->expressions[index].lowered = NULL;
         program->expressions[index].lowered_size = 0;
@@ -189,11 +201,14 @@ free_compilation_state(nvrtcProgram program)
 static bool
 initialize_precompile_state(nvrtcProgram program)
 {
+    program->pch_create_status = NVRTC_ERROR_NO_PCH_CREATE_ATTEMPTED;
+    program->pch_heap_size_required_status = NVRTC_ERROR_INVALID_INPUT;
     return initialize_empty_blob(&program->ptx, true) &&
            initialize_empty_blob(&program->cubin, false) &&
            initialize_empty_blob(&program->log, true) &&
            initialize_empty_blob(&program->nvvm, false) &&
-           initialize_empty_blob(&program->ltoir, false);
+           initialize_empty_blob(&program->ltoir, false) &&
+           initialize_empty_blob(&program->optixir, false);
 }
 
 static void
@@ -220,6 +235,7 @@ destroy_program_storage(nvrtcProgram program)
     free_blob(&program->log);
     free_blob(&program->nvvm);
     free_blob(&program->ltoir);
+    free_blob(&program->optixir);
     program->magic = 0;
     (void)pthread_mutex_destroy(&program->mutex);
     free(program);
@@ -365,6 +381,10 @@ store_compile_reply(nvrtcProgram program,
         set_blob_error(&program->cubin, compile_status);
         set_blob_error(&program->ltoir, compile_status);
         set_blob_error(&program->nvvm, compile_status);
+        set_blob_error(&program->optixir, compile_status);
+        program->pch_create_status = compile_status;
+        program->pch_heap_size_required_status = compile_status;
+        program->pch_heap_size_required = 0;
         if (reply->log && reply->log_data_size) {
             move_reply_blob(&program->log, &reply->log,
                             &reply->log_size, &reply->log_data_size,
@@ -393,6 +413,16 @@ store_compile_reply(nvrtcProgram program,
                     &reply->nvvm_size, &reply->nvvm_data_size,
                     reply->nvvm_status, reply->nvvm_get_status,
                     compile_status);
+    move_reply_blob(&program->optixir, &reply->optixir,
+                    &reply->optixir_size, &reply->optixir_data_size,
+                    reply->optixir_status, reply->optixir_get_status,
+                    compile_status);
+    program->pch_create_status = valid_result(reply->pch_create_status)
+        ? reply->pch_create_status : compile_status;
+    program->pch_heap_size_required_status =
+        valid_result(reply->pch_heap_size_required_status)
+        ? reply->pch_heap_size_required_status : compile_status;
+    program->pch_heap_size_required = reply->pch_heap_size_required;
     move_reply_blob(&program->log, &reply->log,
                     &reply->log_size, &reply->log_data_size,
                     reply->log_status, reply->log_get_status,
@@ -994,6 +1024,59 @@ nvrtcGetLTOIR(nvrtcProgram program, char *ltoir)
     if (locked != NVRTC_SUCCESS)
         return locked;
     nvrtcResult result = blob_data(&program->ltoir, ltoir);
+    unlock_program(program);
+    return result;
+}
+
+nvrtcResult
+nvrtcGetOptiXIRSize(nvrtcProgram program, size_t *size_out)
+{
+    nvrtcResult locked = lock_program(program);
+    if (locked != NVRTC_SUCCESS)
+        return locked;
+    nvrtcResult result = blob_size(&program->optixir, size_out);
+    unlock_program(program);
+    return result;
+}
+
+nvrtcResult
+nvrtcGetOptiXIR(nvrtcProgram program, char *optixir)
+{
+    nvrtcResult locked = lock_program(program);
+    if (locked != NVRTC_SUCCESS)
+        return locked;
+    nvrtcResult result = blob_data(&program->optixir, optixir);
+    unlock_program(program);
+    return result;
+}
+
+nvrtcResult
+nvrtcGetPCHCreateStatus(nvrtcProgram program)
+{
+    nvrtcResult locked = lock_program(program);
+    if (locked != NVRTC_SUCCESS)
+        return locked;
+    nvrtcResult result = program->pch_create_status;
+    unlock_program(program);
+    return result;
+}
+
+nvrtcResult
+nvrtcGetPCHHeapSizeRequired(nvrtcProgram program, size_t *size_out)
+{
+    nvrtcResult locked = lock_program(program);
+    if (locked != NVRTC_SUCCESS)
+        return locked;
+    nvrtcResult result;
+    if (!size_out) {
+        result = NVRTC_ERROR_INVALID_INPUT;
+    } else if (!valid_result(program->pch_heap_size_required_status)) {
+        result = NVRTC_ERROR_INTERNAL_ERROR;
+    } else {
+        result = program->pch_heap_size_required_status;
+        if (result == NVRTC_SUCCESS)
+            *size_out = program->pch_heap_size_required;
+    }
     unlock_program(program);
     return result;
 }

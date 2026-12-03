@@ -2,6 +2,7 @@
 #define NVK_CUDNN_SDPA_DEVICE_H
 
 #include "sdpa_forward_abi.h"
+#include "../philox4x32.h"
 
 #define DEVICE static __attribute__((device, always_inline)) inline
 
@@ -97,6 +98,47 @@ DEVICE float attention_scale(const nvk_cudnn_sdpa_forward_params &p) {
   if (p.device_scale)
     asm volatile("ld.global.f32 %0, [%1];" : "=f"(scale) : "l"(p.device_scale));
   return scale;
+}
+
+struct DropoutRng {
+  uint64_t seed, offset;
+  uint32_t threshold;
+  float inverse_keep;
+};
+
+DEVICE DropoutRng dropout_rng(const nvk_cudnn_sdpa_dropout &p) {
+  if (!p.seed_address)
+    return {0, 0, 0, 1.0f};
+  return {*(const uint64_t *)p.seed_address, *(const uint64_t *)p.offset_address,
+          p.threshold, p.inverse_keep};
+}
+
+DEVICE bool dropout_keep(const DropoutRng &rng, uint64_t index) {
+  if (rng.inverse_keep == 0.0f)
+    return false;
+  if (!rng.threshold)
+    return true;
+  const uint64_t draw = rng.offset + index;
+  const nvk_philox_words words = nvk_philox4x32(draw >> 2, 0, rng.seed);
+  uint32_t word;
+  switch (draw & 3) {
+  case 0: word = words.x; break;
+  case 1: word = words.y; break;
+  case 2: word = words.z; break;
+  default: word = words.w; break;
+  }
+  return word >= rng.threshold;
+}
+
+DEVICE void dump_dropout(const nvk_cudnn_sdpa_forward_params &p, const DropoutRng &rng,
+                          uint64_t batch, unsigned head, unsigned query, uint64_t row) {
+  if (blockIdx.y != 0 || !p.dropout.dump_address)
+    return;
+  const auto &stride = p.dropout.dump_strides;
+  const uint64_t base = batch * stride[0] + head * stride[1] + query * stride[2];
+  float *dump = (float *)p.dropout.dump_address;
+  for (uint64_t key = threadIdx.x; key < p.kv_length; key += NVK_CUDNN_SDPA_THREADS)
+    dump[base + key * stride[3]] = dropout_keep(rng, row * p.kv_length + key) ? 1.0f : 0.0f;
 }
 
 #endif

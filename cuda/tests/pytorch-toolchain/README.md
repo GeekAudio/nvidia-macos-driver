@@ -41,7 +41,7 @@ export CURAND_INCLUDE=/path/to/official/curand/include
 export CUDA_LIBDEVICE=/path/to/libdevice.10.bc
 export NVJITLINK=/path/to/libnvJitLink.so.12
 export NVFATBIN=/path/to/libnvfatbin.so.12
-bash cuda/tests/pytorch-toolchain/run-probe.sh
+bash ./tests/pytorch-toolchain/run-probe.sh
 ```
 
 `CMAKE_BIN` may be omitted when CMake 4.5.1 is on `PATH`. The script writes

@@ -8,6 +8,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
@@ -17,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -27,6 +30,23 @@ extern char **environ;
 #define NVK_NVRTC_WORKER_NAME "nvrtc_compile"
 #define NVK_NVRTC_MAX_REQUEST_BYTES ((uint64_t)256u * 1024u * 1024u)
 #define NVK_NVRTC_MAX_RESPONSE_BYTES ((uint64_t)768u * 1024u * 1024u)
+#define NVK_NVRTC_SESSION_START_TIMEOUT_MS 30000
+#define NVK_NVRTC_SESSION_STOP_TIMEOUT_MS 2000
+
+struct nvk_nvrtc_pch_worker {
+    pid_t pid;
+    int socket_fd;
+    bool active;
+    char directory[PATH_MAX];
+};
+
+static struct nvk_nvrtc_pch_worker g_pch_worker = {
+    .pid = -1,
+    .socket_fd = -1,
+};
+static pthread_mutex_t g_pch_worker_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_pch_worker_once = PTHREAD_ONCE_INIT;
+static int g_pch_worker_atfork_result;
 
 static int g_nvrtc_transport_anchor;
 
@@ -436,6 +456,370 @@ remove_private_directory(const char *path)
     close(parent_fd);
 }
 
+static bool
+fd_read_full(int descriptor, void *buffer, size_t size)
+{
+    unsigned char *bytes = buffer;
+    while (size) {
+        ssize_t amount = read(descriptor, bytes, size);
+        if (amount < 0 && errno == EINTR)
+            continue;
+        if (amount <= 0)
+            return false;
+        bytes += (size_t)amount;
+        size -= (size_t)amount;
+    }
+    return true;
+}
+
+static bool
+fd_write_full(int descriptor, const void *buffer, size_t size)
+{
+    const unsigned char *bytes = buffer;
+    while (size) {
+        ssize_t amount = write(descriptor, bytes, size);
+        if (amount < 0 && errno == EINTR)
+            continue;
+        if (amount <= 0)
+            return false;
+        bytes += (size_t)amount;
+        size -= (size_t)amount;
+    }
+    return true;
+}
+
+static void
+control_encode_u32(unsigned char output[4], uint32_t value)
+{
+    output[0] = (unsigned char)value;
+    output[1] = (unsigned char)(value >> 8);
+    output[2] = (unsigned char)(value >> 16);
+    output[3] = (unsigned char)(value >> 24);
+}
+
+static uint32_t
+control_decode_u32(const unsigned char input[4])
+{
+    return (uint32_t)input[0] | ((uint32_t)input[1] << 8) |
+           ((uint32_t)input[2] << 16) | ((uint32_t)input[3] << 24);
+}
+
+static bool
+send_control_request(int descriptor, uint32_t command)
+{
+    unsigned char message[NVK_NVRTC_CONTROL_MESSAGE_SIZE];
+    memcpy(message, NVK_NVRTC_CONTROL_REQUEST_MAGIC, 8u);
+    control_encode_u32(message + 8u, NVK_NVRTC_CONTROL_VERSION);
+    control_encode_u32(message + 12u, command);
+    return fd_write_full(descriptor, message, sizeof(message));
+}
+
+static bool
+receive_control_response(int descriptor, int timeout_ms, uint32_t *status)
+{
+    struct pollfd poll_descriptor = {
+        .fd = descriptor,
+        .events = POLLIN,
+        .revents = 0,
+    };
+    int poll_status;
+    do {
+        poll_status = poll(&poll_descriptor, 1, timeout_ms);
+    } while (poll_status < 0 && errno == EINTR);
+    if (poll_status <= 0 || !(poll_descriptor.revents & POLLIN))
+        return false;
+
+    unsigned char message[NVK_NVRTC_CONTROL_MESSAGE_SIZE];
+    if (!fd_read_full(descriptor, message, sizeof(message)) ||
+        memcmp(message, NVK_NVRTC_CONTROL_RESPONSE_MAGIC, 8u) != 0 ||
+        control_decode_u32(message + 8u) != NVK_NVRTC_CONTROL_VERSION)
+        return false;
+    *status = control_decode_u32(message + 12u);
+    return true;
+}
+
+static void
+reap_pch_worker(pid_t child, int timeout_ms)
+{
+    if (child <= 0)
+        return;
+    int wait_status = 0;
+    int elapsed = 0;
+    const struct timespec pause = {.tv_sec = 0, .tv_nsec = 10000000};
+    while (elapsed < timeout_ms) {
+        pid_t waited = waitpid(child, &wait_status, WNOHANG);
+        if (waited == child || (waited < 0 && errno == ECHILD))
+            return;
+        if (waited < 0 && errno != EINTR)
+            break;
+        (void)nanosleep(&pause, NULL);
+        elapsed += 10;
+    }
+    (void)kill(-child, SIGKILL);
+    while (waitpid(child, &wait_status, 0) < 0 && errno == EINTR) {
+    }
+}
+
+static void
+terminate_pch_worker(bool graceful)
+{
+    if (g_pch_worker.socket_fd >= 0 && graceful) {
+        uint32_t status = UINT32_MAX;
+        if (send_control_request(g_pch_worker.socket_fd,
+                                 NVK_NVRTC_CONTROL_STOP))
+            (void)receive_control_response(
+                g_pch_worker.socket_fd, NVK_NVRTC_SESSION_STOP_TIMEOUT_MS,
+                &status);
+    }
+    if (g_pch_worker.socket_fd >= 0) {
+        close(g_pch_worker.socket_fd);
+        g_pch_worker.socket_fd = -1;
+    }
+    reap_pch_worker(g_pch_worker.pid,
+                    graceful ? NVK_NVRTC_SESSION_STOP_TIMEOUT_MS : 100);
+    g_pch_worker.pid = -1;
+    g_pch_worker.active = false;
+    remove_private_directory(g_pch_worker.directory);
+    g_pch_worker.directory[0] = '\0';
+}
+
+static void
+pch_worker_atfork_prepare(void)
+{
+    (void)pthread_mutex_lock(&g_pch_worker_mutex);
+}
+
+static void
+pch_worker_atfork_parent(void)
+{
+    (void)pthread_mutex_unlock(&g_pch_worker_mutex);
+}
+
+static void
+pch_worker_atfork_child(void)
+{
+    if (g_pch_worker.socket_fd >= 0)
+        close(g_pch_worker.socket_fd);
+    g_pch_worker.pid = -1;
+    g_pch_worker.socket_fd = -1;
+    g_pch_worker.active = false;
+    g_pch_worker.directory[0] = '\0';
+    (void)pthread_mutex_unlock(&g_pch_worker_mutex);
+}
+
+static void
+pch_worker_exit_cleanup(void)
+{
+    (void)pthread_mutex_lock(&g_pch_worker_mutex);
+    terminate_pch_worker(true);
+    (void)pthread_mutex_unlock(&g_pch_worker_mutex);
+}
+
+static void
+register_pch_worker_handlers(void)
+{
+    g_pch_worker_atfork_result = pthread_atfork(
+        pch_worker_atfork_prepare, pch_worker_atfork_parent,
+        pch_worker_atfork_child);
+    if (g_pch_worker_atfork_result == 0)
+        (void)atexit(pch_worker_exit_cleanup);
+}
+
+static bool
+ensure_pch_worker_handlers(struct nvk_nvrtc_reply *reply)
+{
+    int error = pthread_once(&g_pch_worker_once,
+                             register_pch_worker_handlers);
+    if (error != 0 || g_pch_worker_atfork_result != 0) {
+        (void)transport_error(reply,
+                              "cannot register NVRTC worker lifecycle handlers");
+        return false;
+    }
+    return true;
+}
+
+static bool
+start_pch_worker(const char *worker, struct nvk_nvrtc_reply *reply)
+{
+    char request_path[PATH_MAX] = {0};
+    char response_path[PATH_MAX] = {0};
+    char diagnostic_path[PATH_MAX] = {0};
+    int sockets[2] = {-1, -1};
+    int parent_socket = -1;
+    int child_socket = -1;
+    int error = 0;
+    int descriptor_flag = 1;
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attributes;
+    bool actions_initialized = false;
+    bool attributes_initialized = false;
+    bool spawned = false;
+    char **child_environment = NULL;
+    size_t environment_count = 0;
+    pid_t child = -1;
+
+    if (!make_private_directory(g_pch_worker.directory,
+                                sizeof(g_pch_worker.directory))) {
+        (void)transport_error(reply,
+                              "unable to create private NVRTC worker directory");
+        return false;
+    }
+    int request_length = snprintf(request_path, sizeof(request_path),
+                                  "%s/request.bin", g_pch_worker.directory);
+    int response_length = snprintf(response_path, sizeof(response_path),
+                                   "%s/response.bin", g_pch_worker.directory);
+    int diagnostic_length = snprintf(diagnostic_path, sizeof(diagnostic_path),
+                                    "%s/worker.stderr", g_pch_worker.directory);
+    if (request_length < 0 || (size_t)request_length >= sizeof(request_path) ||
+        response_length < 0 || (size_t)response_length >= sizeof(response_path) ||
+        diagnostic_length < 0 ||
+        (size_t)diagnostic_length >= sizeof(diagnostic_path)) {
+        (void)transport_error(reply, "NVRTC worker path is too long");
+        goto failed;
+    }
+    int diagnostic_fd = open(diagnostic_path,
+                             O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
+                                 O_CLOEXEC,
+                             S_IRUSR | S_IWUSR);
+    if (diagnostic_fd < 0) {
+        (void)transport_error(reply,
+                              "unable to create NVRTC worker diagnostics: %s",
+                              strerror(errno));
+        goto failed;
+    }
+    close(diagnostic_fd);
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
+        (void)transport_error(reply, "cannot create NVRTC worker socket: %s",
+                              strerror(errno));
+        goto failed;
+    }
+    parent_socket = fcntl(sockets[0], F_DUPFD_CLOEXEC, 10);
+    child_socket = fcntl(sockets[1], F_DUPFD_CLOEXEC, 10);
+    if (parent_socket < 0 || child_socket < 0) {
+        (void)transport_error(reply,
+                              "cannot reserve NVRTC worker socket descriptors: %s",
+                              strerror(errno));
+        goto failed;
+    }
+    close(sockets[0]);
+    close(sockets[1]);
+    sockets[0] = sockets[1] = -1;
+    if (setsockopt(parent_socket, SOL_SOCKET, SO_NOSIGPIPE,
+                   &descriptor_flag, sizeof(descriptor_flag)) != 0) {
+        (void)transport_error(reply,
+                              "cannot protect NVRTC worker socket: %s",
+                              strerror(errno));
+        goto failed;
+    }
+
+    child_environment = make_child_environment(g_pch_worker.directory,
+                                                &environment_count);
+    if (!child_environment) {
+        (void)transport_oom(reply);
+        goto failed;
+    }
+    error = posix_spawn_file_actions_init(&actions);
+    if (error != 0)
+        goto spawn_failed;
+    actions_initialized = true;
+    error = posix_spawn_file_actions_adddup2(&actions, child_socket,
+                                              STDIN_FILENO);
+    if (error == 0)
+        error = posix_spawn_file_actions_adddup2(&actions, child_socket, 3);
+    if (error == 0)
+        error = posix_spawn_file_actions_addclose(&actions, parent_socket);
+    if (error == 0)
+        error = posix_spawn_file_actions_addclose(&actions, child_socket);
+    if (error == 0)
+        error = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO,
+                                                 "/dev/null", O_WRONLY, 0);
+    if (error == 0)
+        error = posix_spawn_file_actions_addopen(
+            &actions, STDERR_FILENO, diagnostic_path,
+            O_WRONLY | O_TRUNC | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+    if (error != 0)
+        goto spawn_failed;
+    error = posix_spawnattr_init(&attributes);
+    if (error != 0)
+        goto spawn_failed;
+    attributes_initialized = true;
+    error = posix_spawnattr_setpgroup(&attributes, 0);
+    if (error == 0)
+        error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
+    if (error != 0)
+        goto spawn_failed;
+    char *const arguments[] = {(char *)worker, "--server", NULL};
+    error = posix_spawn(&child, worker, &actions, &attributes,
+                        arguments, child_environment);
+    if (error != 0)
+        goto spawn_failed;
+    spawned = true;
+    g_pch_worker.pid = child;
+    g_pch_worker.socket_fd = parent_socket;
+    g_pch_worker.active = true;
+    parent_socket = -1;
+    close(child_socket);
+    child_socket = -1;
+    if (actions_initialized)
+        (void)posix_spawn_file_actions_destroy(&actions);
+    actions_initialized = false;
+    if (attributes_initialized)
+        (void)posix_spawnattr_destroy(&attributes);
+    attributes_initialized = false;
+    free_child_environment(child_environment, environment_count);
+    child_environment = NULL;
+
+    uint32_t status = UINT32_MAX;
+    if (!receive_control_response(g_pch_worker.socket_fd,
+                                  NVK_NVRTC_SESSION_START_TIMEOUT_MS,
+                                  &status) ||
+        status != NVK_NVRTC_TRANSPORT_SUCCESS) {
+        char diagnostic[2048];
+        size_t diagnostic_size = read_worker_diagnostic(
+            diagnostic_path, diagnostic, sizeof(diagnostic));
+        if (diagnostic_size)
+            (void)transport_error(reply,
+                                  "NVRTC worker failed to initialize: %.*s",
+                                  (int)diagnostic_size, diagnostic);
+        else
+            (void)transport_error(reply,
+                                  "NVRTC worker failed to initialize");
+        terminate_pch_worker(false);
+        return false;
+    }
+    (void)unlink(diagnostic_path);
+    return true;
+
+spawn_failed:
+    (void)transport_error(reply, "unable to start NVRTC worker: %s",
+                          strerror(error));
+failed:
+    if (attributes_initialized)
+        (void)posix_spawnattr_destroy(&attributes);
+    if (actions_initialized)
+        (void)posix_spawn_file_actions_destroy(&actions);
+    if (child_environment)
+        free_child_environment(child_environment, environment_count);
+    if (parent_socket >= 0)
+        close(parent_socket);
+    if (child_socket >= 0)
+        close(child_socket);
+    if (sockets[0] >= 0)
+        close(sockets[0]);
+    if (sockets[1] >= 0)
+        close(sockets[1]);
+    if (spawned) {
+        g_pch_worker.pid = child;
+        g_pch_worker.socket_fd = -1;
+        terminate_pch_worker(false);
+    } else {
+        remove_private_directory(g_pch_worker.directory);
+        g_pch_worker.directory[0] = '\0';
+    }
+    return false;
+}
+
 static enum nvk_nvrtc_transport_status
 spawn_worker(const char *worker,
              const char *private_directory,
@@ -601,6 +985,89 @@ done:
         (void)posix_spawn_file_actions_destroy(&actions);
     free_child_environment(child_environment, environment_count);
     return result;
+}
+
+static bool
+option_requests_pch(const char *option, size_t size)
+{
+    static const char *const switches[] = {
+        "--pch", "-pch", "--create-pch", "-create-pch",
+        "--use-pch", "-use-pch",
+    };
+    for (size_t index = 0; index < sizeof(switches) / sizeof(switches[0]);
+         ++index) {
+        size_t switch_size = strlen(switches[index]);
+        if (size == switch_size &&
+            memcmp(option, switches[index], switch_size) == 0)
+            return true;
+        if (size > switch_size && option[switch_size] == '=' &&
+            memcmp(option, switches[index], switch_size) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool
+compile_requests_pch_session(const struct nvk_nvrtc_compile_request *request)
+{
+    if (!request)
+        return false;
+    for (size_t index = 0; index < request->option_count; ++index) {
+        if (option_requests_pch(request->options[index],
+                                request->option_sizes[index]))
+            return true;
+    }
+    return false;
+}
+
+static bool
+run_pch_worker_request(struct nvk_nvrtc_reply *reply)
+{
+    uint32_t status = UINT32_MAX;
+    if (!send_control_request(g_pch_worker.socket_fd,
+                              NVK_NVRTC_CONTROL_REQUEST) ||
+        !receive_control_response(
+            g_pch_worker.socket_fd, NVK_NVRTC_WORKER_TIMEOUT_SECONDS * 1000,
+            &status)) {
+        char diagnostic_path[PATH_MAX];
+        char diagnostic[2048];
+        int length = snprintf(diagnostic_path, sizeof(diagnostic_path),
+                              "%s/worker.stderr", g_pch_worker.directory);
+        size_t diagnostic_size = length >= 0 &&
+                                 (size_t)length < sizeof(diagnostic_path)
+            ? read_worker_diagnostic(diagnostic_path, diagnostic,
+                                     sizeof(diagnostic))
+            : 0;
+        if (diagnostic_size)
+            (void)transport_error(reply, "NVRTC worker session failed: %.*s",
+                                  (int)diagnostic_size, diagnostic);
+        else
+            (void)transport_error(reply, "NVRTC worker session failed");
+        terminate_pch_worker(false);
+        return false;
+    }
+    if (status != NVK_NVRTC_TRANSPORT_SUCCESS) {
+        char diagnostic_path[PATH_MAX];
+        char diagnostic[2048];
+        int length = snprintf(diagnostic_path, sizeof(diagnostic_path),
+                              "%s/worker.stderr", g_pch_worker.directory);
+        size_t diagnostic_size = length >= 0 &&
+                                 (size_t)length < sizeof(diagnostic_path)
+            ? read_worker_diagnostic(diagnostic_path, diagnostic,
+                                     sizeof(diagnostic))
+            : 0;
+        if (diagnostic_size)
+            (void)transport_error(reply,
+                                  "NVRTC worker rejected the request: %.*s",
+                                  (int)diagnostic_size, diagnostic);
+        else
+            (void)transport_error(reply,
+                                  "NVRTC worker rejected the request (%u)",
+                                  status);
+        terminate_pch_worker(false);
+        return false;
+    }
+    return true;
 }
 
 static bool
@@ -946,17 +1413,20 @@ invoke_worker(enum nvk_nvrtc_operation operation,
 {
     char worker[PATH_MAX];
     char private_directory[PATH_MAX];
-    char request_path[PATH_MAX];
-    char response_path[PATH_MAX];
-    char diagnostic_path[PATH_MAX];
+    char request_path[PATH_MAX] = {0};
+    char response_path[PATH_MAX] = {0};
+    char diagnostic_path[PATH_MAX] = {0};
     uint64_t request_size = NVK_NVRTC_WIRE_REQUEST_HEADER_SIZE;
     int request_fd = -1;
     int response_fd = -1;
     FILE *request_file = NULL;
     FILE *response_file = NULL;
-    enum nvk_nvrtc_transport_status result;
+    enum nvk_nvrtc_transport_status result = NVK_NVRTC_TRANSPORT_ERROR;
     struct stat response_stat;
     size_t expected_expression_count = 0;
+    bool use_pch_session = false;
+    bool pch_session_lock_held = false;
+    bool private_directory_created = false;
 
     if (!reply)
         return NVK_NVRTC_TRANSPORT_ERROR;
@@ -989,8 +1459,51 @@ invoke_worker(enum nvk_nvrtc_operation operation,
     if (!worker_path(worker, sizeof(worker)))
         return transport_error(reply,
                                "NVRTC worker is missing beside libnvrtc_nvk");
-    if (!make_private_directory(private_directory, sizeof(private_directory)))
-        return transport_error(reply, "unable to create private NVRTC directory");
+
+    bool compile_pch = operation == NVK_NVRTC_OPERATION_COMPILE &&
+                       compile_requests_pch_session(request);
+    bool pch_heap_operation =
+        operation == NVK_NVRTC_OPERATION_QUERY_PCH_HEAP_SIZE ||
+        operation == NVK_NVRTC_OPERATION_SET_PCH_HEAP_SIZE;
+    if (compile_pch || pch_heap_operation) {
+        if (!ensure_pch_worker_handlers(reply))
+            return NVK_NVRTC_TRANSPORT_ERROR;
+        int lock_error = pthread_mutex_lock(&g_pch_worker_mutex);
+        if (lock_error != 0)
+            return transport_error(reply,
+                                   "cannot lock NVRTC worker session: %s",
+                                   strerror(lock_error));
+        pch_session_lock_held = true;
+        if (compile_pch) {
+            if (!g_pch_worker.active && !start_pch_worker(worker, reply)) {
+                pthread_mutex_unlock(&g_pch_worker_mutex);
+                return NVK_NVRTC_TRANSPORT_ERROR;
+            }
+            use_pch_session = true;
+        } else if (g_pch_worker.active) {
+            use_pch_session = true;
+        } else {
+            pthread_mutex_unlock(&g_pch_worker_mutex);
+            pch_session_lock_held = false;
+        }
+    }
+
+    if (use_pch_session) {
+        size_t directory_size = strlen(g_pch_worker.directory);
+        if (directory_size >= sizeof(private_directory)) {
+            result = transport_error(reply, "NVRTC worker directory is too long");
+            goto cleanup;
+        }
+        memcpy(private_directory, g_pch_worker.directory, directory_size + 1u);
+    } else {
+        if (!make_private_directory(private_directory,
+                                    sizeof(private_directory))) {
+            result = transport_error(reply,
+                                     "unable to create private NVRTC directory");
+            goto cleanup;
+        }
+        private_directory_created = true;
+    }
 
     {
         int request_path_length = snprintf(request_path, sizeof(request_path),
@@ -1059,10 +1572,18 @@ invoke_worker(enum nvk_nvrtc_operation operation,
         }
         close(diagnostic_fd);
     }
-    result = spawn_worker(worker, private_directory, request_path,
-                          response_path, diagnostic_path, reply);
-    if (result != NVK_NVRTC_TRANSPORT_SUCCESS)
-        goto cleanup;
+    if (use_pch_session) {
+        if (!run_pch_worker_request(reply)) {
+            result = NVK_NVRTC_TRANSPORT_ERROR;
+            goto cleanup;
+        }
+        result = NVK_NVRTC_TRANSPORT_SUCCESS;
+    } else {
+        result = spawn_worker(worker, private_directory, request_path,
+                              response_path, diagnostic_path, reply);
+        if (result != NVK_NVRTC_TRANSPORT_SUCCESS)
+            goto cleanup;
+    }
 
     response_fd = open(response_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (response_fd < 0 || fstat(response_fd, &response_stat) != 0 ||
@@ -1102,7 +1623,20 @@ cleanup:
         fclose(response_file);
     else if (response_fd >= 0)
         close(response_fd);
-    remove_private_directory(private_directory);
+    if (use_pch_session) {
+        if (request_path[0])
+            (void)unlink(request_path);
+        if (response_path[0])
+            (void)unlink(response_path);
+        if (diagnostic_path[0])
+            (void)unlink(diagnostic_path);
+        if (result != NVK_NVRTC_TRANSPORT_SUCCESS)
+            terminate_pch_worker(false);
+    } else if (private_directory_created) {
+        remove_private_directory(private_directory);
+    }
+    if (pch_session_lock_held)
+        (void)pthread_mutex_unlock(&g_pch_worker_mutex);
     return result;
 }
 

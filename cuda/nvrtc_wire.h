@@ -47,6 +47,17 @@
 #define NVK_NVRTC_WIRE_QUERY_ARCHS_RESPONSE_FIXED_SIZE 16u
 #define NVK_NVRTC_WIRE_COMPILE_RESPONSE_FIXED_SIZE 168u
 
+/* Private control channel used only by the PCH-capable long-lived worker. */
+#define NVK_NVRTC_CONTROL_REQUEST_MAGIC "NVRTCCT1"
+#define NVK_NVRTC_CONTROL_RESPONSE_MAGIC "NVRTCCR1"
+#define NVK_NVRTC_CONTROL_VERSION 1u
+#define NVK_NVRTC_CONTROL_MESSAGE_SIZE 16u
+
+enum nvk_nvrtc_control_command {
+    NVK_NVRTC_CONTROL_REQUEST = 1,
+    NVK_NVRTC_CONTROL_STOP = 2
+};
+
 enum nvk_nvrtc_wire_operation {
     NVK_NVRTC_WIRE_QUERY_VERSION = 0,
     NVK_NVRTC_WIRE_COMPILE = 1,

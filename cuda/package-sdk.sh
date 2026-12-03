@@ -348,6 +348,7 @@ required_build_files=(
     runtime_graph_dependencies
     nvrtc_compile_run
     nvrtc_extended_abi
+    nvrtc_pch_artifact
     nvrtc_lto
     nvjitlink_public
     vector_add
@@ -567,6 +568,7 @@ copy_source cuda/tests/runtime_graph_dependencies.c tests/runtime_graph_dependen
 copy_source cuda/tests/device_reset.c tests/device_reset.c
 copy_source cuda/tests/nvrtc_compile_run.c tests/nvrtc_compile_run.c
 copy_source cuda/tests/nvrtc_extended_abi.c tests/nvrtc_extended_abi.c
+copy_source cuda/tests/nvrtc_pch_artifact.c tests/nvrtc_pch_artifact.c
 copy_source cuda/tests/numba_nvrtc.py tests/numba_nvrtc.py
 copy_source cuda/tests/nvrtc_lto.c tests/nvrtc_lto.c
 copy_source cuda/tests/nvjitlink_public.c tests/nvjitlink_public.c
@@ -590,6 +592,10 @@ done
 for script in build-kernel.sh build-host-slice.sh build-jiterator.sh; do
     copy_source "cuda/tests/pytorch-aten/$script" "tests/pytorch-aten/$script" 755
 done
+for file in README.md CMakeLists.txt link_probe.cpp vector_add.cu; do
+    copy_source "cuda/tests/pytorch-toolchain/$file" "tests/pytorch-toolchain/$file"
+done
+copy_source cuda/tests/pytorch-toolchain/run-probe.sh tests/pytorch-toolchain/run-probe.sh 755
 copy_source cuda/cuda_graph.c cuda/cuda_graph.c
 copy_source cuda/cuda_graph_internal.h cuda/cuda_graph_internal.h
 copy_source cuda/tests/library_streams.c tests/library_streams.c
@@ -1622,6 +1628,7 @@ From this extracted directory, run:
   NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/nvrtc_compile_run
   ./bin/nvrtc_extended_abi
   ./bin/nvrtc_extended_abi --compile-optix
+  ./bin/nvrtc_pch_artifact
   ./bin/occupancy
   ./bin/default_stream_handles
   ./bin/blas_handle
@@ -2181,6 +2188,7 @@ for relative_file in \
     bin/nvjitlink_worker \
     bin/nvrtc_compile_run \
     bin/nvrtc_extended_abi \
+    bin/nvrtc_pch_artifact \
     bin/nvrtc_lto \
     bin/nvjitlink_public \
     bin/cache-nvrtc \
@@ -2401,6 +2409,7 @@ for relative_file in \
     cuda/kernels/nvvm_locale.h \
     tests/nvrtc_compile_run.c \
     tests/nvrtc_extended_abi.c \
+    tests/nvrtc_pch_artifact.c \
     tests/cudnn_graph.c \
     tests/cudnn_norm.c \
     tests/cudnn_norm_backward.c \
@@ -2473,6 +2482,11 @@ for relative_file in \
     tests/pytorch-aten/build-host-slice.sh \
     tests/pytorch-aten/build-jiterator.sh \
     tests/pytorch-aten/jiterator_smoke.cpp \
+    tests/pytorch-toolchain/README.md \
+    tests/pytorch-toolchain/CMakeLists.txt \
+    tests/pytorch-toolchain/run-probe.sh \
+    tests/pytorch-toolchain/link_probe.cpp \
+    tests/pytorch-toolchain/vector_add.cu \
     tests/pytorch-aten/lazy-nvrtc-darwin.patch \
     tests/pytorch-aten/verify-jiterator.py \
     tests/cudnn_frontend.cpp \

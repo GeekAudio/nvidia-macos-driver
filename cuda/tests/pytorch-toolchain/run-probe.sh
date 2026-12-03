@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"
+source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 cmake_bin="${CMAKE_BIN:-cmake}"
-build_out="${BUILD_OUT:-$repo_root/cuda/build/pytorch-darwin-toolchain}"
 
 for name in CUDA_SDK CLANG LLC MACOS_SYSROOT CUDA_RUNTIME_INCLUDE \
     CUDA_CRT_INCLUDE CCCL_INCLUDE CURAND_INCLUDE CUDA_LIBDEVICE NVJITLINK NVFATBIN; do
@@ -46,8 +45,13 @@ common=(
     "-DNVFATBIN=$NVFATBIN"
 )
 
+build_out="${BUILD_OUT:-}"
+if [[ -z "$build_out" ]]; then
+    build_out=$(mktemp -d "${TMPDIR:-/tmp}/nvk-cuda-cmake.XXXXXXXX")
+fi
 mkdir -p "$build_out"
-if "$cmake_bin" -S "$repo_root/cuda/tests/pytorch-toolchain" \
+printf 'CMake build and logs: %s\n' "$build_out"
+if "$cmake_bin" -S "$source_dir" \
     -B "$build_out/native-cuda" \
     -DTRY_NATIVE_CMAKE_CUDA=ON \
     "-DCMAKE_CUDA_COMPILER=$CLANG" \
@@ -67,7 +71,7 @@ else
     grep -F 'Could not find nvcc executable' "$build_out/native-cmake.log"
 fi
 
-"$cmake_bin" -S "$repo_root/cuda/tests/pytorch-toolchain" \
+"$cmake_bin" -S "$source_dir" \
     -B "$build_out/clang-link" "${common[@]}"
 "$cmake_bin" --build "$build_out/clang-link" --clean-first --verbose \
     > "$build_out/clang-link-build.log" 2>&1

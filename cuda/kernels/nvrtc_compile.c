@@ -1,4 +1,4 @@
-/* One isolated official-NVRTC request per process. */
+/* Isolated official-NVRTC workers; PCH-enabled sessions keep one ELF loader alive. */
 #define _DARWIN_C_SOURCE 1
 
 #include "nvrtc_vendor.h"
@@ -7,11 +7,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -747,75 +749,164 @@ static int open_output_file(const char *path, const struct stat *input_info)
     return descriptor;
 }
 
-int main(int argc, char **argv)
+static bool read_full(int descriptor, void *buffer, size_t size)
 {
-    if (argc != 3) {
-        fprintf(stderr, "usage: nvrtc_compile request-file response-file\n");
-        return 64;
+    unsigned char *bytes = buffer;
+    while (size) {
+        ssize_t amount = read(descriptor, bytes, size);
+        if (amount < 0 && errno == EINTR)
+            continue;
+        if (amount <= 0)
+            return false;
+        bytes += (size_t)amount;
+        size -= (size_t)amount;
     }
+    return true;
+}
 
+static bool write_full(int descriptor, const void *buffer, size_t size)
+{
+    const unsigned char *bytes = buffer;
+    while (size) {
+        ssize_t amount = write(descriptor, bytes, size);
+        if (amount < 0 && errno == EINTR)
+            continue;
+        if (amount <= 0)
+            return false;
+        bytes += (size_t)amount;
+        size -= (size_t)amount;
+    }
+    return true;
+}
+
+static void encode_u32(unsigned char output[4], uint32_t value)
+{
+    output[0] = (unsigned char)value;
+    output[1] = (unsigned char)(value >> 8);
+    output[2] = (unsigned char)(value >> 16);
+    output[3] = (unsigned char)(value >> 24);
+}
+
+static uint32_t decode_u32(const unsigned char input[4])
+{
+    return (uint32_t)input[0] | ((uint32_t)input[1] << 8) |
+           ((uint32_t)input[2] << 16) | ((uint32_t)input[3] << 24);
+}
+
+static bool read_control_request(uint32_t *command)
+{
+    unsigned char message[NVK_NVRTC_CONTROL_MESSAGE_SIZE];
+    if (!command ||
+        !read_full(STDIN_FILENO, message, sizeof(message)) ||
+        memcmp(message, NVK_NVRTC_CONTROL_REQUEST_MAGIC, 8u) != 0 ||
+        decode_u32(message + 8u) != NVK_NVRTC_CONTROL_VERSION)
+        return false;
+    *command = decode_u32(message + 12u);
+    return true;
+}
+
+static bool write_control_response(uint32_t status)
+{
+    unsigned char message[NVK_NVRTC_CONTROL_MESSAGE_SIZE];
+    memcpy(message, NVK_NVRTC_CONTROL_RESPONSE_MAGIC, 8u);
+    encode_u32(message + 8u, NVK_NVRTC_CONTROL_VERSION);
+    encode_u32(message + 12u, status);
+    return write_full(3, message, sizeof(message));
+}
+
+static bool worker_paths(char request_path[PATH_MAX],
+                         char response_path[PATH_MAX],
+                         char diagnostic_path[PATH_MAX])
+{
+    const char *temporary_directory = getenv("TMPDIR");
+    char canonical[PATH_MAX];
+    struct stat info;
+    if (!temporary_directory || temporary_directory[0] != '/' ||
+        !realpath(temporary_directory, canonical) ||
+        lstat(temporary_directory, &info) != 0 || !S_ISDIR(info.st_mode) ||
+        info.st_uid != geteuid() || (info.st_mode & 077u) != 0)
+        return false;
+    int request_length = snprintf(request_path, PATH_MAX, "%s/request.bin",
+                                  canonical);
+    int response_length = snprintf(response_path, PATH_MAX,
+                                   "%s/response.bin", canonical);
+    int diagnostic_length = snprintf(diagnostic_path, PATH_MAX,
+                                     "%s/worker.stderr", canonical);
+    return request_length >= 0 && request_length < PATH_MAX &&
+           response_length >= 0 && response_length < PATH_MAX &&
+           diagnostic_length >= 0 && diagnostic_length < PATH_MAX;
+}
+
+static bool redirect_diagnostics(const char *path)
+{
+    int descriptor = open(path, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+    if (descriptor < 0)
+        return false;
+    struct stat info;
+    bool valid = fstat(descriptor, &info) == 0 && S_ISREG(info.st_mode) &&
+                 info.st_uid == geteuid() && info.st_nlink == 1;
+    bool redirected = valid && dup2(descriptor, STDERR_FILENO) >= 0;
+    close(descriptor);
+    return redirected;
+}
+
+static enum nvk_nvrtc_transport_status process_file_request(
+    struct nvk_nvrtc_vendor_context *vendor,
+    const char *request_path,
+    const char *response_path)
+{
     struct worker_request request = {0};
     char error[1024] = {0};
     struct stat input_info;
-    if (!read_request_file(argv[1], &request, &input_info,
+    if (!read_request_file(request_path, &request, &input_info,
                            error, sizeof(error))) {
         fprintf(stderr, "nvrtc_compile: %s\n", error[0] ? error : "invalid request");
         free_worker_request(&request);
-        return 2;
-    }
-
-    char nvrtc_path[PATH_MAX];
-    char builtins_path[PATH_MAX];
-    if (!resolve_nvrtc_library_pair(nvrtc_path, builtins_path,
-                                    error, sizeof(error))) {
-        fprintf(stderr, "nvrtc_compile: %s\n", error);
-        free_worker_request(&request);
-        return 3;
-    }
-
-    struct nvk_nvrtc_vendor_context vendor = {0};
-    enum nvk_nvrtc_transport_status transport = nvk_nvrtc_vendor_open(
-        &vendor, nvrtc_path, builtins_path, error, sizeof(error));
-    if (transport != NVK_NVRTC_TRANSPORT_SUCCESS) {
-        fprintf(stderr, "nvrtc_compile: cannot open official NVRTC: %s\n",
-                error[0] ? error : "vendor loader failed");
-        nvk_nvrtc_vendor_close(&vendor);
-        free_worker_request(&request);
-        return 3;
+        return NVK_NVRTC_TRANSPORT_ERROR;
     }
 
     struct nvk_nvrtc_reply reply = {0};
     if (request.operation == NVK_NVRTC_WIRE_QUERY_VERSION) {
-        transport = nvk_nvrtc_vendor_query_version(&vendor, &reply);
+        enum nvk_nvrtc_transport_status transport =
+            nvk_nvrtc_vendor_query_version(vendor, &reply);
+        if (transport != NVK_NVRTC_TRANSPORT_SUCCESS)
+            goto vendor_error;
     } else if (request.operation == NVK_NVRTC_WIRE_QUERY_SUPPORTED_ARCHS) {
-        transport = nvk_nvrtc_vendor_query_supported_archs(&vendor, &reply);
+        enum nvk_nvrtc_transport_status transport =
+            nvk_nvrtc_vendor_query_supported_archs(vendor, &reply);
+        if (transport != NVK_NVRTC_TRANSPORT_SUCCESS)
+            goto vendor_error;
     } else if (request.operation == NVK_NVRTC_WIRE_QUERY_PCH_HEAP_SIZE) {
-        transport = nvk_nvrtc_vendor_query_pch_heap_size(&vendor, &reply);
+        enum nvk_nvrtc_transport_status transport =
+            nvk_nvrtc_vendor_query_pch_heap_size(vendor, &reply);
+        if (transport != NVK_NVRTC_TRANSPORT_SUCCESS)
+            goto vendor_error;
     } else if (request.operation == NVK_NVRTC_WIRE_SET_PCH_HEAP_SIZE) {
-        transport = nvk_nvrtc_vendor_set_pch_heap_size(
-            &vendor, request.compile.pch_heap_size, &reply);
+        enum nvk_nvrtc_transport_status transport =
+            nvk_nvrtc_vendor_set_pch_heap_size(
+                vendor, request.compile.pch_heap_size, &reply);
+        if (transport != NVK_NVRTC_TRANSPORT_SUCCESS)
+            goto vendor_error;
     } else if (request.operation == NVK_NVRTC_WIRE_ADD_NAME_EXPRESSION) {
-        transport = nvk_nvrtc_vendor_add_name_expression(
-            &vendor, &request.compile, &reply);
+        enum nvk_nvrtc_transport_status transport =
+            nvk_nvrtc_vendor_add_name_expression(
+                vendor, &request.compile, &reply);
+        if (transport != NVK_NVRTC_TRANSPORT_SUCCESS)
+            goto vendor_error;
     } else {
-        transport = nvk_nvrtc_vendor_compile(&vendor, &request.compile, &reply);
-    }
-    nvk_nvrtc_vendor_close(&vendor);
-    if (transport != NVK_NVRTC_TRANSPORT_SUCCESS) {
-        fprintf(stderr, "nvrtc_compile: official NVRTC worker call failed (%d)\n",
-                (int)transport);
-        free_reply(&reply);
-        free_worker_request(&request);
-        return 4;
+        enum nvk_nvrtc_transport_status transport =
+            nvk_nvrtc_vendor_compile(vendor, &request.compile, &reply);
+        if (transport != NVK_NVRTC_TRANSPORT_SUCCESS)
+            goto vendor_error;
     }
 
-    int output_descriptor = open_output_file(argv[2], &input_info);
+    int output_descriptor = open_output_file(response_path, &input_info);
     if (output_descriptor < 0) {
         fprintf(stderr, "nvrtc_compile: cannot prepare response file: %s\n",
                 strerror(errno));
         free_reply(&reply);
         free_worker_request(&request);
-        return 5;
+        return NVK_NVRTC_TRANSPORT_ERROR;
     }
     FILE *output = fdopen(output_descriptor, "wb");
     if (!output) {
@@ -825,7 +916,7 @@ int main(int argc, char **argv)
                 strerror(saved_errno));
         free_reply(&reply);
         free_worker_request(&request);
-        return 5;
+        return NVK_NVRTC_TRANSPORT_ERROR;
     }
     bool wrote = write_response(output, &request, &reply);
     if (fclose(output) != 0)
@@ -834,7 +925,115 @@ int main(int argc, char **argv)
     free_worker_request(&request);
     if (!wrote) {
         fprintf(stderr, "nvrtc_compile: could not write complete response file\n");
-        return 5;
+        return NVK_NVRTC_TRANSPORT_ERROR;
     }
+    return NVK_NVRTC_TRANSPORT_SUCCESS;
+
+vendor_error:
+    fprintf(stderr, "nvrtc_compile: official NVRTC worker call failed\n");
+    free_reply(&reply);
+    free_worker_request(&request);
+    return NVK_NVRTC_TRANSPORT_ERROR;
+}
+
+static int run_one_shot(const char *request_path, const char *response_path)
+{
+    char nvrtc_path[PATH_MAX];
+    char builtins_path[PATH_MAX];
+    char error[1024] = {0};
+    if (!resolve_nvrtc_library_pair(nvrtc_path, builtins_path,
+                                    error, sizeof(error))) {
+        fprintf(stderr, "nvrtc_compile: %s\n", error);
+        return 3;
+    }
+
+    struct nvk_nvrtc_vendor_context vendor = {0};
+    enum nvk_nvrtc_transport_status status = nvk_nvrtc_vendor_open(
+        &vendor, nvrtc_path, builtins_path, error, sizeof(error));
+    if (status != NVK_NVRTC_TRANSPORT_SUCCESS) {
+        fprintf(stderr, "nvrtc_compile: cannot open official NVRTC: %s\n",
+                error[0] ? error : "vendor loader failed");
+        nvk_nvrtc_vendor_close(&vendor);
+        return 3;
+    }
+    status = process_file_request(&vendor, request_path, response_path);
+    nvk_nvrtc_vendor_close(&vendor);
+    return status == NVK_NVRTC_TRANSPORT_SUCCESS ? 0 : 4;
+}
+
+static int run_server(void)
+{
+    char nvrtc_path[PATH_MAX];
+    char builtins_path[PATH_MAX];
+    char request_path[PATH_MAX];
+    char response_path[PATH_MAX];
+    char diagnostic_path[PATH_MAX];
+    char error[1024] = {0};
+    int no_sigpipe = 1;
+    (void)signal(SIGPIPE, SIG_IGN);
+    (void)setsockopt(STDIN_FILENO, SOL_SOCKET, SO_NOSIGPIPE,
+                     &no_sigpipe, sizeof(no_sigpipe));
+    (void)setsockopt(3, SOL_SOCKET, SO_NOSIGPIPE,
+                     &no_sigpipe, sizeof(no_sigpipe));
+
+    if (!worker_paths(request_path, response_path, diagnostic_path) ||
+        !resolve_nvrtc_library_pair(nvrtc_path, builtins_path,
+                                    error, sizeof(error))) {
+        fprintf(stderr, "nvrtc_compile: %s\n",
+                error[0] ? error : "invalid private worker directory");
+        (void)write_control_response(NVK_NVRTC_TRANSPORT_ERROR);
+        return 3;
+    }
+
+    struct nvk_nvrtc_vendor_context vendor = {0};
+    enum nvk_nvrtc_transport_status status = nvk_nvrtc_vendor_open(
+        &vendor, nvrtc_path, builtins_path, error, sizeof(error));
+    if (status != NVK_NVRTC_TRANSPORT_SUCCESS) {
+        fprintf(stderr, "nvrtc_compile: cannot open official NVRTC: %s\n",
+                error[0] ? error : "vendor loader failed");
+        (void)write_control_response(status);
+        nvk_nvrtc_vendor_close(&vendor);
+        return 3;
+    }
+    if (!write_control_response(NVK_NVRTC_TRANSPORT_SUCCESS)) {
+        nvk_nvrtc_vendor_close(&vendor);
+        return 4;
+    }
+
+    for (;;) {
+        uint32_t command = 0;
+        if (!read_control_request(&command))
+            break;
+        if (command == NVK_NVRTC_CONTROL_STOP) {
+            (void)write_control_response(NVK_NVRTC_TRANSPORT_SUCCESS);
+            break;
+        }
+        if (command != NVK_NVRTC_CONTROL_REQUEST)
+            break;
+
+        if (!redirect_diagnostics(diagnostic_path)) {
+            (void)write_control_response(NVK_NVRTC_TRANSPORT_ERROR);
+            break;
+        }
+        status = process_file_request(&vendor, request_path, response_path);
+        (void)fflush(stderr);
+        if (!write_control_response(status) ||
+            status != NVK_NVRTC_TRANSPORT_SUCCESS)
+            break;
+    }
+
+    nvk_nvrtc_vendor_close(&vendor);
     return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "--server") == 0)
+        return run_server();
+    if (argc != 3) {
+        fprintf(stderr,
+                "usage: nvrtc_compile request-file response-file | --server\n");
+        return 64;
+    }
+    return run_one_shot(argv[1], argv[2]);
 }

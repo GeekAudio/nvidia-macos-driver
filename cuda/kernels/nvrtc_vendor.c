@@ -779,8 +779,20 @@ static enum nvk_nvrtc_transport_status run_compile(
         return NVK_NVRTC_TRANSPORT_ERROR;
     }
     struct nvk_nvrtc_vendor_impl *implementation = context->implementation;
-    reply->status = implementation->api.set_pch_heap_size(
-        request->pch_heap_size);
+    size_t current_pch_heap_size = 0;
+    reply->status = implementation->api.get_pch_heap_size(
+        &current_pch_heap_size);
+    if (reply->status != NVRTC_SUCCESS)
+        return NVK_NVRTC_TRANSPORT_SUCCESS;
+    /*
+     * NVRTC PCH files retain the address of the process-global PCH heap.
+     * Calling SetPCHHeapSize again, even with the same value, frees and
+     * reallocates that heap and makes an existing PCH unusable. Keep the
+     * official process-global heap alive across requests in the PCH worker.
+     */
+    if (current_pch_heap_size != request->pch_heap_size)
+        reply->status = implementation->api.set_pch_heap_size(
+            request->pch_heap_size);
     if (reply->status != NVRTC_SUCCESS)
         return NVK_NVRTC_TRANSPORT_SUCCESS;
     enum nvk_nvrtc_transport_status transport = NVK_NVRTC_TRANSPORT_SUCCESS;

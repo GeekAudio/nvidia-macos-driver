@@ -1048,6 +1048,12 @@ cudaError_t CUDARTAPI cudaGraphEventWaitNodeSetEvent(
 cudaError_t CUDARTAPI cudaGraphExecEventWaitNodeSetEvent(
     cudaGraphExec_t exec, cudaGraphNode_t node, cudaEvent_t event);
 cudaError_t CUDARTAPI cudaGraphNodeGetType(cudaGraphNode_t node, enum cudaGraphNodeType *type);
+cudaError_t CUDARTAPI cudaGraphNodeSetEnabled(cudaGraphExec_t exec,
+                                              cudaGraphNode_t node,
+                                              unsigned int isEnabled);
+cudaError_t CUDARTAPI cudaGraphNodeGetEnabled(cudaGraphExec_t exec,
+                                              cudaGraphNode_t node,
+                                              unsigned int *isEnabled);
 cudaError_t CUDARTAPI cudaGraphNodeSetParams(cudaGraphNode_t node, struct cudaGraphNodeParams *params);
 cudaError_t CUDARTAPI cudaGraphKernelNodeGetAttribute(cudaGraphNode_t node, cudaKernelNodeAttrID attribute,
                                                       cudaKernelNodeAttrValue *value);

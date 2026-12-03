@@ -27,6 +27,8 @@ class Problem:
     blocks: Sequence[Sequence[Sequence[Scalar]]]
     rhs: Matrix
     alpha: Scalar
+    ldb: int | None = None
+    ldx: int | None = None
 
 
 def assemble(problem: Problem) -> tuple[Matrix, list[bool]]:
@@ -162,22 +164,63 @@ def check_case(problem: Problem, expected_pivot: int | None = None) -> None:
                 assert abs(result[row][column] - dense[row][column]) < 1e-10, (
                     problem, result, dense
                 )
-    # Exercise the exact N/T dense pointer formulas used by the kernel.
+    # Exercise exact N/T pointer formulas with independent, padded input and
+    # output leading dimensions, including preservation of padding canaries.
     rows = problem.mb * problem.block_dim
-    leading = rows if problem.op_x == "N" else problem.n
-    packed = [0.0] * (leading * (problem.n if problem.op_x == "N" else rows))
+    minimum = rows if problem.op_x == "N" else problem.n
+    ldb = problem.ldb if problem.ldb is not None else minimum
+    ldx = problem.ldx if problem.ldx is not None else minimum
+    assert ldb >= minimum and ldx >= minimum
+    rhs_length = ((problem.n - 1) * ldb + rows if problem.op_x == "N"
+                  else (rows - 1) * ldb + problem.n)
+    solution_length = ((problem.n - 1) * ldx + rows if problem.op_x == "N"
+                       else (rows - 1) * ldx + problem.n)
+    canary = complex(9876, -4321) if any(
+        isinstance(v, complex) for row in problem.rhs for v in row) else 9876.0
+    packed = [canary] * rhs_length
     for row in range(rows):
         for column in range(problem.n):
-            offset = column * leading + row if problem.op_x == "N" \
-                else row * leading + column
+            offset = column * ldb + row if problem.op_x == "N" \
+                else row * ldb + column
             packed[offset] = problem.rhs[row][column]
     unpacked = [[0.0 for _ in range(problem.n)] for _ in range(rows)]
     for row in range(rows):
         for column in range(problem.n):
-            offset = column * leading + row if problem.op_x == "N" \
-                else row * leading + column
+            offset = column * ldb + row if problem.op_x == "N" \
+                else row * ldb + column
             unpacked[row][column] = packed[offset]
     assert unpacked == problem.rhs
+
+    solved, _, _ = solve(problem)
+    output = [canary] * solution_length
+    for row in range(rows):
+        for column in range(problem.n):
+            offset = column * ldx + row if problem.op_x == "N" \
+                else row * ldx + column
+            output[offset] = solved[row][column]
+    roundtrip = [[0.0 for _ in range(problem.n)] for _ in range(rows)]
+    for row in range(rows):
+        for column in range(problem.n):
+            offset = column * ldx + row if problem.op_x == "N" \
+                else row * ldx + column
+            roundtrip[row][column] = output[offset]
+    assert roundtrip == solved
+    touched = {column * ldx + row if problem.op_x == "N"
+               else row * ldx + column
+               for row in range(rows) for column in range(problem.n)}
+    assert all(value == canary for i, value in enumerate(output)
+               if i not in touched)
+
+
+def align_up(value: int, alignment: int) -> int:
+    return (value + alignment - 1) & -alignment
+
+
+def expected_buffer_bytes(mb: int, block_dim: int, scalar_width: int) -> int:
+    """Mirror public fixture expectations for shared analysis/solve storage."""
+    workspace_offset = align_up(128 + mb * 4, 128)
+    return align_up(workspace_offset +
+                    (block_dim * block_dim + block_dim) * scalar_width, 128)
 
 
 def flat_block(matrix: Matrix, direction: str) -> list[Scalar]:
@@ -202,10 +245,22 @@ def main() -> None:
                    real_rhs, 2.0)
     check_case(base)
 
-    upper = Problem(2, bd, 3, 0, "R", "U", "N", "N", "N",
-                    [0, 2, 3], [0, 1, 1], real_blocks,
-                    real_rhs, 2.0)
+    upper = Problem(2, bd, 3, 1, "R", "U", "N", "N", "N",
+                    [1, 3, 4], [1, 2, 2], real_blocks,
+                    real_rhs, 2.0, ldb=6, ldx=7)
     check_case(upper)
+    upper_reference = [
+        [0.454545454545455, -8.545454545454545, 3.545454545454546],
+        [1.363636363636364, 0.363636363636364, -3.363636363636364],
+        [2.909090909090909, -1.090909090909091, 5.090909090909091],
+        [-1.818181818181818, 2.181818181818182, -0.181818181818182],
+    ]
+    upper_result, upper_pivot, _ = solve(upper)
+    assert upper_pivot is None
+    for row in range(4):
+        for column in range(3):
+            assert abs(upper_result[row][column] -
+                       upper_reference[row][column]) < 1e-12
 
     column_major_blocks = [flat_block(
         [[complex(v) for v in row] for row in block], "C")
@@ -220,6 +275,7 @@ def main() -> None:
         [[1 + 1j, 2 - 1j], [3 + 2j, 4 + 3j],
          [-1 + 2j, 0.5 - 1j], [2 + 0j, -3 + 1j]],
         0.5 + 0.25j,
+        ldb=4, ldx=5,
     )
     check_case(transposed_complex)
 
@@ -243,14 +299,21 @@ def main() -> None:
         assert result[row][0] == unit_missing_diagonal.rhs[row][0]
 
     singular_block = Problem(
-        1, 2, 2, 0, "R", "L", "N", "N", "N", [0, 1], [0],
+        1, 2, 2, 1, "R", "L", "N", "N", "N", [1, 2], [1],
         [flat_block([[1.0, 2.0], [2.0, 4.0]], "R")],
         [[1.0, 2.0], [3.0, 4.0]], 1.0,
     )
     result, pivot, _ = solve(singular_block)
-    assert pivot == 1
+    assert pivot == 2
     assert result[0] == [0.0, 0.0] and result[1] == [0.0, 0.0]
-    print("BSRSM2 CPU oracle: block, multi-RHS, upper/lower, transpose-layout, pivot cases passed")
+
+    # The buffer is aligned and sized for both analysis and solve. RHS count
+    # and solve leading dimensions are separate from this shared requirement.
+    assert expected_buffer_bytes(2, 2, 4) == 384
+    assert expected_buffer_bytes(2, 2, 8) == 384
+    assert expected_buffer_bytes(2, 2, 16) == 384
+    print("BSRSM2 CPU oracle: upper/base-one padded ldb!=ldx, transpose-layout, "
+          "structural/numerical pivots, and workspace alignment passed")
 
 
 if __name__ == "__main__":

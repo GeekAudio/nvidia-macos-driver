@@ -696,6 +696,10 @@ CUresult cuGraphEventWaitNodeSetEvent(
 CUresult cuGraphExecEventWaitNodeSetEvent(
     CUgraphExec exec, CUgraphNode node, CUevent event);
 CUresult cuGraphNodeGetType(CUgraphNode node, CUgraphNodeType *type);
+CUresult cuGraphNodeSetEnabled(CUgraphExec exec, CUgraphNode node,
+                               unsigned int isEnabled);
+CUresult cuGraphNodeGetEnabled(CUgraphExec exec, CUgraphNode node,
+                               unsigned int *isEnabled);
 CUresult cuGraphNodeSetParams(CUgraphNode node, CUgraphNodeParams *params);
 CUresult cuGraphKernelNodeGetAttribute(CUgraphNode node, CUkernelNodeAttrID attribute,
                                        CUkernelNodeAttrValue *value);

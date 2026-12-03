@@ -473,6 +473,7 @@ required_build_files=(
     cuda_graph_node_set_params
     cuda_graph_exec_kernel_params
     cuda_graph_exec_event_setters
+    cuda_graph_node_enabled
     graph_dot
     library_streams
     async_memory
@@ -516,6 +517,7 @@ required_build_files=(
     cusolver_eigen_oracle_test
     cusolver_syevj_gpu
     cusolver_gesvda_gpu
+    cusolver_sytrs_gpu
     cusolver_gesvda_oracle_test
     cusolver_orgqr
     cusolver_ormqr
@@ -882,6 +884,7 @@ copy_source cuda/tests/cuda_graph_mutation.c tests/cuda_graph_mutation.c
 copy_source cuda/tests/cuda_graph_node_set_params.c tests/cuda_graph_node_set_params.c
 copy_source cuda/tests/cuda_graph_exec_kernel_params.c tests/cuda_graph_exec_kernel_params.c
 copy_source cuda/tests/cuda_graph_exec_event_setters.c tests/cuda_graph_exec_event_setters.c
+copy_source cuda/tests/cuda_graph_node_enabled.c tests/cuda_graph_node_enabled.c
 copy_source cuda/tests/cuda_graph_exec_kernel_params_abi.c tests/cuda_graph_exec_kernel_params_abi.c
 copy_source cuda/tests/cuda_graph_exec_event_setters_abi.c tests/cuda_graph_exec_event_setters_abi.c
 copy_source cuda/tests/cuda_graph_node_params_abi.c tests/cuda_graph_node_params_abi.c
@@ -1010,6 +1013,10 @@ for file in cusolver_gesvda_gpu.c cusolver_gesvda_official_abi.c \
 done
 copy_source cuda/tests/run_cusolver_gesvda_static_fixtures.sh \
     tests/run_cusolver_gesvda_static_fixtures.sh 755
+copy_source cuda/tests/cusolver_sytrs_gpu.c tests/cusolver_sytrs_gpu.c
+copy_source cuda/tests/cusolver_sytrf_cpu_test.c tests/cusolver_sytrf_cpu_test.c
+copy_source cuda/tests/cusolver_sytrf_kernel_oracle.cpp tests/cusolver_sytrf_kernel_oracle.cpp
+copy_source cuda/tests/cusolver_sytrf_abi_fixture.c tests/cusolver_sytrf_abi_fixture.c
 copy_source cuda/tests/cusolver_qr.c tests/cusolver_qr.c
 for file in cusolver_xgeqrf_generic_gpu.c cusolver_xgeqrf_generic_official_abi.c \
     cusolver_xgeqrf_generic_oracle.c cusolver_xgeqrf_generic_oracle.h \
@@ -1456,6 +1463,18 @@ for component in gesvda_abi.h gesvda.cu gesvda.ptx gesvda.sm_86.cubin; do
 done
 copy_source cuda/kernels/cusolver/rebuild-gesvda.sh \
     cuda/kernels/cusolver/rebuild-gesvda.sh 755
+copy_source cuda/kernels/cusolver/sytrf_abi.h cuda/kernels/cusolver/sytrf_abi.h
+copy_source cuda/kernels/cusolver/sytrf.cu cuda/kernels/cusolver/sytrf.cu
+copy_source cuda/kernels/cusolver/sytrf.ptx cuda/kernels/cusolver/sytrf.ptx
+copy_source cuda/kernels/cusolver/sytrf.sm_86.cubin cuda/kernels/cusolver/sytrf.sm_86.cubin
+copy_source cuda/kernels/cusolver/sytrs_abi.h cuda/kernels/cusolver/sytrs_abi.h
+copy_source cuda/kernels/cusolver/sytrs.cu cuda/kernels/cusolver/sytrs.cu
+copy_source cuda/kernels/cusolver/sytrs.ptx cuda/kernels/cusolver/sytrs.ptx
+copy_source cuda/kernels/cusolver/sytrs.sm_86.cubin cuda/kernels/cusolver/sytrs.sm_86.cubin
+copy_source cuda/kernels/cusolver/sytrf_host.c cuda/kernels/cusolver/sytrf_host.c
+copy_source cuda/kernels/cusolver/sytrf_host.h cuda/kernels/cusolver/sytrf_host.h
+copy_source cuda/kernels/cusolver/rebuild-sytrf.sh cuda/kernels/cusolver/rebuild-sytrf.sh 755
+copy_source cuda/kernels/cusolver/rebuild-sytrs.sh cuda/kernels/cusolver/rebuild-sytrs.sh 755
 for file in complex_geqrf.cu complex_geqrf.ptx complex_geqrf.sm_86.cubin; do
     copy_source "cuda/kernels/cusolver/$file" "cuda/kernels/cusolver/$file"
 done
@@ -1778,7 +1797,7 @@ for entry in nvk_cusolver_ssyevd nvk_cusolver_dsyevd \
         fail "cuSOLVER eigen PTX/cubin ABI verification failed: $entry"
 done
 
-verify_solver_svd_image() {
+verify_cusolver_image() {
     local fixture="$REPO_ROOT/cuda/kernels/cusolver/$1"
     local parameter_size=$2
     verify_sha256 "$fixture.ptx" "$3"
@@ -1790,23 +1809,31 @@ verify_solver_svd_image() {
         python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
             --entry "$entry" --parameter-size "$parameter_size" \
             --ptx "$fixture.ptx" --cubin "$fixture.sm_86.cubin" ||
-            fail "cuSOLVER SVD PTX/cubin ABI verification failed: $entry"
+            fail "cuSOLVER PTX/cubin ABI verification failed: $entry"
     done
 }
 
-verify_solver_svd_image gesvd 88 \
+verify_cusolver_image gesvd 88 \
     7a1afd376b3cd3d6f7c7b87db088ac19b3d7ad05151b904552c9321f725dd86a \
     ebe326fab4cd8e6d432418fccc397bc96f438643e2dd4a59c9c83c05ee90b5af \
     nvk_cusolver_sgesvd nvk_cusolver_dgesvd
-verify_solver_svd_image complex_gesvd 88 \
+verify_cusolver_image complex_gesvd 88 \
     e48aed6759c0c0efe1c7320ed065c82fa6d275a73094d146d3dca35bb4a78453 \
     71ee17c1d4063a67b0f4e8ba84ccaa08f3ea8dc8dfaa3689571107062f60b968 \
     nvk_cusolver_cgesvd nvk_cusolver_zgesvd
-verify_solver_svd_image gesvda 136 \
+verify_cusolver_image gesvda 136 \
     8c92c5e4a2164b4cbd2ba0a4e451734410a5eadfb7b451b2de49470e24e1c478 \
     80debe6f37361677821cc4fdad5394c114c2d186613c9a8cbde4e4eb6b480e08 \
     nvk_cusolver_sgesvda_f32 nvk_cusolver_sgesvda_f64 \
     nvk_cusolver_sgesvda_c32 nvk_cusolver_sgesvda_c64
+verify_cusolver_image sytrf 40 \
+    3f7174f66367701cba6f96abce3e822f82b60a572e647dcc1f369e849afd224e \
+    09588bcb62a434ddc015c8ee4c9681fad5b5c2f26e57135f3fc9c2e6e52244c5 \
+    nvk_cusolver_ssytrf nvk_cusolver_dsytrf nvk_cusolver_csytrf nvk_cusolver_zsytrf
+verify_cusolver_image sytrs 56 \
+    ceb0ecbbd0a9cba377cdcf45cc22f3f4705328b03611e58b00a19e1cd69790c2 \
+    40edd51fbc881dc6dd4930417dd88430a621128f1407076da0f6975afddd7185 \
+    nvk_cusolver_ssytrs nvk_cusolver_dsytrs nvk_cusolver_csytrs nvk_cusolver_zsytrs
 
 verify_sha256 "$REPO_ROOT/cuda/kernels/vector_add.clang.ptx" \
     4c2b8926166d29acd648e3cc6ea9bff06a26d94edc2c400baec8db0fb80474e6
@@ -2916,6 +2943,7 @@ From this extracted directory, run:
   ./bin/cuda_graph_exec_kernel_params ./cuda/kernels/vector_add.sm_86.cubin \
     ./cuda/kernels/legacy_argument_sizes.sm_86.cubin
   ./bin/cuda_graph_exec_event_setters
+  ./bin/cuda_graph_node_enabled ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/graph_dot ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/library_streams
   ./bin/async_memory
@@ -2952,6 +2980,7 @@ From this extracted directory, run:
   ./bin/cusolver_complex_ungqr_gpu
   ./bin/cusolver_complex_unmqr_gpu
   ./bin/cusolver_complex_gesvd_gpu
+  ./bin/cusolver_sytrs_gpu
   ./bin/cusolver_orgqr
   ./bin/cusolver_ormqr
   ./bin/curand_philox
@@ -3546,6 +3575,7 @@ for relative_file in \
     bin/cuda_graph_node_set_params \
     bin/cuda_graph_exec_kernel_params \
     bin/cuda_graph_exec_event_setters \
+    bin/cuda_graph_node_enabled \
     bin/graph_dot \
     bin/memory_pools \
     tests/memory_pools.c \
@@ -3788,6 +3818,7 @@ for relative_file in \
     bin/cusolver_complex_unmqr_gpu \
     bin/cusolver_complex_gesvd_gpu \
     bin/cusolver_gesvda_gpu \
+    bin/cusolver_sytrs_gpu \
     bin/cusolver_gesvda_oracle_test \
     bin/cusolver_orgqr \
     bin/cusolver_ormqr \
@@ -3837,6 +3868,10 @@ for relative_file in \
     tests/cusolver_complex_geqrf_oracle.h \
     tests/cusolver_complex_geqrf_oracle_test.c \
     tests/cusolver_gesvda_gpu.c \
+    tests/cusolver_sytrs_gpu.c \
+    tests/cusolver_sytrf_cpu_test.c \
+    tests/cusolver_sytrf_kernel_oracle.cpp \
+    tests/cusolver_sytrf_abi_fixture.c \
     tests/cusolver_gesvda_official_abi.c \
     tests/cusolver_gesvda_oracle.c \
     tests/cusolver_gesvda_oracle.h \
@@ -3901,6 +3936,18 @@ for relative_file in \
     cuda/kernels/cusolver/gesvda.ptx \
     cuda/kernels/cusolver/gesvda.sm_86.cubin \
     cuda/kernels/cusolver/rebuild-gesvda.sh \
+    cuda/kernels/cusolver/sytrf_abi.h \
+    cuda/kernels/cusolver/sytrf.cu \
+    cuda/kernels/cusolver/sytrf.ptx \
+    cuda/kernels/cusolver/sytrf.sm_86.cubin \
+    cuda/kernels/cusolver/sytrs_abi.h \
+    cuda/kernels/cusolver/sytrs.cu \
+    cuda/kernels/cusolver/sytrs.ptx \
+    cuda/kernels/cusolver/sytrs.sm_86.cubin \
+    cuda/kernels/cusolver/sytrf_host.c \
+    cuda/kernels/cusolver/sytrf_host.h \
+    cuda/kernels/cusolver/rebuild-sytrf.sh \
+    cuda/kernels/cusolver/rebuild-sytrs.sh \
     cuda/kernels/cusolver/rebuild-complex-geqrf.sh \
     cuda/kernels/cusolver/orgqr_abi.h \
     cuda/kernels/cusolver/orgqr.cu \
@@ -4031,6 +4078,7 @@ for relative_file in \
     tests/cuda_graph_node_set_params.c \
     tests/cuda_graph_exec_kernel_params.c \
     tests/cuda_graph_exec_event_setters.c \
+    tests/cuda_graph_node_enabled.c \
     tests/cuda_graph_exec_kernel_params_abi.c \
     tests/cuda_graph_exec_event_setters_abi.c \
     tests/cuda_graph_node_params_abi.c \

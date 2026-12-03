@@ -13,6 +13,8 @@
 #include "kernels/cusolver/orgqr_abi.h"
 #include "kernels/cusolver/ormqr_abi.h"
 #include "kernels/cusolver/potri_abi.h"
+#include "kernels/cusolver/sytrf_abi.h"
+#include "kernels/cusolver/sytrs_abi.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -41,6 +43,8 @@ enum solver_kernel {
     EIGEN_JACOBI_C32, EIGEN_JACOBI_C64,
     GESVD_F32, GESVD_F64, GESVD_C32, GESVD_C64,
     GESVDA_S32, GESVDA_S64, GESVDA_C32, GESVDA_C64,
+    SYTRS_S32, SYTRS_S64, SYTRS_C32, SYTRS_C64,
+    SYTRF_S32, SYTRF_S64, SYTRF_C32, SYTRF_C64,
     SOLVER_KERNEL_COUNT
 };
 
@@ -51,6 +55,8 @@ enum solver_image {
     EIGEN_IMAGE,
     GESVD_IMAGE, COMPLEX_GESVD_IMAGE,
     GESVDA_IMAGE,
+    SYTRS_IMAGE,
+    SYTRF_IMAGE,
     SOLVER_IMAGE_COUNT
 };
 
@@ -184,6 +190,26 @@ static const struct {
             [GESVDA_S64] = "nvk_cusolver_sgesvda_f64",
             [GESVDA_C32] = "nvk_cusolver_sgesvda_c32",
             [GESVDA_C64] = "nvk_cusolver_sgesvda_c64"
+        }
+    },
+    [SYTRS_IMAGE] = {
+        "NVK_CUSOLVER_SYTRS_CUBIN", "sytrs.sm_86.cubin",
+        NVK_CUSOLVER_SYTRS_THREADS,
+        .entries = {
+            [SYTRS_S32] = "nvk_cusolver_ssytrs",
+            [SYTRS_S64] = "nvk_cusolver_dsytrs",
+            [SYTRS_C32] = "nvk_cusolver_csytrs",
+            [SYTRS_C64] = "nvk_cusolver_zsytrs"
+        }
+    },
+    [SYTRF_IMAGE] = {
+        "NVK_CUSOLVER_SYTRF_CUBIN", "sytrf.sm_86.cubin",
+        NVK_CUSOLVER_SYTRF_THREADS,
+        .entries = {
+            [SYTRF_S32] = "nvk_cusolver_ssytrf",
+            [SYTRF_S64] = "nvk_cusolver_dsytrf",
+            [SYTRF_C32] = "nvk_cusolver_csytrf",
+            [SYTRF_C64] = "nvk_cusolver_zsytrf"
         }
     }
 };
@@ -1013,6 +1039,278 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potri( \
 DEFINE_REAL_POTRI(S, float, CUDA_R_32F)
 DEFINE_REAL_POTRI(D, double, CUDA_R_64F)
 #undef DEFINE_REAL_POTRI
+
+static size_t sytrf_scalar_width(cudaDataType type)
+{
+    switch (type) {
+    case CUDA_R_32F: return sizeof(float);
+    case CUDA_R_64F: return sizeof(double);
+    case CUDA_C_32F: return sizeof(cuComplex);
+    case CUDA_C_64F: return sizeof(cuDoubleComplex);
+    default: return 0;
+    }
+}
+
+static cusolverStatus_t sytrf_write_info(cusolverDnHandle_t handle, int *info, int code)
+{
+    CUresult result = cuStreamSynchronize(handle->stream);
+    if (result != CUDA_SUCCESS)
+        return from_driver(result);
+    return from_driver(cuMemcpyHtoD_v2((CUdeviceptr)(uintptr_t)info, &code, sizeof(code)));
+}
+
+static cusolverStatus_t sytrf_invalid_argument(cusolverDnHandle_t handle, int *info,
+                                                int position, const void *a,
+                                                const void *b, const void *workspace)
+{
+    if (separate_info(info, a, b, workspace))
+        (void)sytrf_write_info(handle, info, -position);
+    return CUSOLVER_STATUS_INVALID_VALUE;
+}
+
+static bool separate_info_from_extra(int *info, const void *extra)
+{
+    if (!extra)
+        return true;
+    CUdeviceptr base;
+    size_t size;
+    return device_span(info, sizeof(*info), _Alignof(int)) &&
+           cuMemGetAddressRange_v2(&base, &size, (uintptr_t)info) == CUDA_SUCCESS &&
+           !overlaps((void *)(uintptr_t)base, size, extra, 1);
+}
+
+static cusolverStatus_t xsytrs_invalid_argument(cusolverDnHandle_t handle, int *info,
+                                                 int position, const void *a,
+                                                 const void *pivots, const void *b,
+                                                 const void *workspace)
+{
+    if (separate_info(info, a, pivots, b) &&
+        separate_info_from_extra(info, workspace))
+        (void)sytrf_write_info(handle, info, -position);
+    return CUSOLVER_STATUS_INVALID_VALUE;
+}
+
+static cusolverStatus_t sytrf_buffer_size(cusolverDnHandle_t handle, int n,
+                                          int lda, int *lwork, cudaDataType type)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (!lwork || n < 0 || lda < (n ? n : 1))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    if (!sytrf_scalar_width(type))
+        return CUSOLVER_STATUS_MATRIX_TYPE_NOT_SUPPORTED;
+    *lwork = n ? n : 1;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+static cusolverStatus_t sytrf_factor(cusolverDnHandle_t handle, cublasFillMode_t uplo,
+                                     int n, void *a, int lda, int *dev_ipiv, void *work,
+                                     int lwork, int *dev_info, cudaDataType type)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    const int argument = factor_shape_error(uplo, n, lda, false);
+    if (argument)
+        return sytrf_invalid_argument(handle, dev_info, argument, a, dev_ipiv, work);
+    const size_t width = sytrf_scalar_width(type);
+    if (!width)
+        return CUSOLVER_STATUS_MATRIX_TYPE_NOT_SUPPORTED;
+    if (!device_span(dev_info, sizeof(*dev_info), _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    if (lwork < 0)
+        return sytrf_invalid_argument(handle, dev_info, 7, a, dev_ipiv, work);
+    if (!n)
+        return sytrf_write_info(handle, dev_info, 0);
+
+    const int required_lwork = n ? n : 1;
+    if (lwork < required_lwork)
+        return sytrf_invalid_argument(handle, dev_info, 7, a, dev_ipiv, work);
+    if ((size_t)lwork > SIZE_MAX / width)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    const size_t work_bytes = (size_t)lwork * width;
+    size_t a_bytes;
+    if (!matrix_span(a, n, n, lda, width, &a_bytes))
+        return sytrf_invalid_argument(handle, dev_info, 3, a, dev_ipiv, work);
+    if (!device_span(work, work_bytes, width))
+        return sytrf_invalid_argument(handle, dev_info, 6, a, dev_ipiv, work);
+    size_t pivot_bytes = 0;
+    if (dev_ipiv) {
+        if ((size_t)n > SIZE_MAX / sizeof(*dev_ipiv))
+            return CUSOLVER_STATUS_NOT_SUPPORTED;
+        pivot_bytes = (size_t)n * sizeof(*dev_ipiv);
+        if (!device_span(dev_ipiv, pivot_bytes, _Alignof(int)))
+            return sytrf_invalid_argument(handle, dev_info, 5, a, dev_ipiv, work);
+    }
+    if (overlaps(a, a_bytes, work, work_bytes) ||
+        overlaps(a, a_bytes, dev_ipiv, pivot_bytes) ||
+        overlaps(work, work_bytes, dev_ipiv, pivot_bytes) ||
+        overlaps(dev_info, sizeof(*dev_info), a, a_bytes) ||
+        overlaps(dev_info, sizeof(*dev_info), work, work_bytes) ||
+        overlaps(dev_info, sizeof(*dev_info), dev_ipiv, pivot_bytes))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    enum solver_kernel kernel;
+    switch (type) {
+    case CUDA_R_32F: kernel = SYTRF_S32; break;
+    case CUDA_R_64F: kernel = SYTRF_S64; break;
+    case CUDA_C_32F: kernel = SYTRF_C32; break;
+    case CUDA_C_64F: kernel = SYTRF_C64; break;
+    default: return CUSOLVER_STATUS_MATRIX_TYPE_NOT_SUPPORTED;
+    }
+    nvk_cusolver_sytrf_params launch_params = {
+        .a = (uintptr_t)a,
+        .ipiv = (uintptr_t)dev_ipiv,
+        .info = (uintptr_t)dev_info,
+        .n = (uint32_t)n,
+        .lda = (uint32_t)lda,
+        .upper = uplo == CUBLAS_FILL_MODE_UPPER,
+        .pivoted = dev_ipiv != NULL
+    };
+    return launch(handle, SYTRF_IMAGE, kernel, 1, &launch_params);
+}
+
+#define DEFINE_SYTRF(prefix, scalar, type) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##sytrf_bufferSize( \
+    cusolverDnHandle_t handle, int n, scalar *a, int lda, int *lwork) \
+{ \
+    (void)a; \
+    return sytrf_buffer_size(handle, n, lda, lwork, type); \
+} \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##sytrf( \
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, scalar *a, int lda, \
+    int *dev_ipiv, scalar *work, int lwork, int *dev_info) \
+{ \
+    return sytrf_factor(handle, uplo, n, a, lda, dev_ipiv, work, lwork, dev_info, type); \
+}
+
+DEFINE_SYTRF(S, float, CUDA_R_32F)
+DEFINE_SYTRF(D, double, CUDA_R_64F)
+DEFINE_SYTRF(C, cuComplex, CUDA_C_32F)
+DEFINE_SYTRF(Z, cuDoubleComplex, CUDA_C_64F)
+#undef DEFINE_SYTRF
+
+static int xsytrs_shape_error(cublasFillMode_t uplo, int64_t n, int64_t nrhs,
+                              int64_t lda, int64_t ldb)
+{
+    if (!valid_uplo(uplo)) return 1;
+    if (n < 0) return 2;
+    if (nrhs < 0) return 3;
+    if (lda < (n ? n : 1)) return 6;
+    if (ldb < (n ? n : 1)) return 10;
+    return 0;
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXsytrs_bufferSize(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int64_t n, int64_t nrhs,
+    cudaDataType data_type_a, const void *a, int64_t lda, const int64_t *dev_ipiv,
+    cudaDataType data_type_b, void *b, int64_t ldb,
+    size_t *device_workspace_bytes, size_t *host_workspace_bytes)
+{
+    (void)a; (void)dev_ipiv; (void)b;
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (!device_workspace_bytes || !host_workspace_bytes)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    const int argument = xsytrs_shape_error(uplo, n, nrhs, lda, ldb);
+    if (argument)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    if (data_type_a != data_type_b || !sytrf_scalar_width(data_type_a))
+        return CUSOLVER_STATUS_MATRIX_TYPE_NOT_SUPPORTED;
+    if (n > INT_MAX || nrhs > INT_MAX || lda > INT_MAX || ldb > INT_MAX)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    *device_workspace_bytes = 0;
+    *host_workspace_bytes = 0;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXsytrs(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int64_t n, int64_t nrhs,
+    cudaDataType data_type_a, const void *a, int64_t lda, const int64_t *dev_ipiv,
+    cudaDataType data_type_b, void *b, int64_t ldb,
+    void *device_workspace, size_t device_workspace_bytes,
+    void *host_workspace, size_t host_workspace_bytes, int *dev_info)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    const int argument = xsytrs_shape_error(uplo, n, nrhs, lda, ldb);
+    if (argument)
+        return xsytrs_invalid_argument(handle, dev_info, argument, a, dev_ipiv, b,
+                                       device_workspace);
+    if (data_type_a != data_type_b || !sytrf_scalar_width(data_type_a))
+        return CUSOLVER_STATUS_MATRIX_TYPE_NOT_SUPPORTED;
+    if (n > INT_MAX || nrhs > INT_MAX || lda > INT_MAX || ldb > INT_MAX)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    if (device_workspace_bytes && !device_workspace)
+        return xsytrs_invalid_argument(handle, dev_info, 11, a, dev_ipiv, b,
+                                       device_workspace);
+    if (host_workspace_bytes && !host_workspace)
+        return xsytrs_invalid_argument(handle, dev_info, 13, a, dev_ipiv, b,
+                                       device_workspace);
+    if (!device_span(dev_info, sizeof(*dev_info), _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    if (!n || !nrhs)
+        return sytrf_write_info(handle, dev_info, 0);
+
+    const size_t width = sytrf_scalar_width(data_type_a);
+    size_t a_bytes, b_bytes;
+    if (!matrix_span(a, n, n, lda, width, &a_bytes))
+        return xsytrs_invalid_argument(handle, dev_info, 5, a, dev_ipiv, b,
+                                       device_workspace);
+    if (!matrix_span(b, n, nrhs, ldb, width, &b_bytes))
+        return xsytrs_invalid_argument(handle, dev_info, 9, a, dev_ipiv, b,
+                                       device_workspace);
+    size_t pivot_bytes = 0;
+    if (dev_ipiv) {
+        if ((size_t)n > SIZE_MAX / sizeof(*dev_ipiv))
+            return CUSOLVER_STATUS_NOT_SUPPORTED;
+        pivot_bytes = (size_t)n * sizeof(*dev_ipiv);
+        if (!device_span(dev_ipiv, pivot_bytes, _Alignof(int64_t)))
+            return xsytrs_invalid_argument(handle, dev_info, 7, a, dev_ipiv, b,
+                                           device_workspace);
+    }
+    if (device_workspace_bytes &&
+        !device_span(device_workspace, device_workspace_bytes, 1))
+        return xsytrs_invalid_argument(handle, dev_info, 11, a, dev_ipiv, b,
+                                       device_workspace);
+    if (overlaps(a, a_bytes, b, b_bytes) ||
+        overlaps(a, a_bytes, dev_ipiv, pivot_bytes) ||
+        overlaps(b, b_bytes, dev_ipiv, pivot_bytes) ||
+        overlaps(a, a_bytes, device_workspace, device_workspace_bytes) ||
+        overlaps(b, b_bytes, device_workspace, device_workspace_bytes) ||
+        overlaps(dev_ipiv, pivot_bytes, device_workspace, device_workspace_bytes) ||
+        overlaps(dev_info, sizeof(*dev_info), a, a_bytes) ||
+        overlaps(dev_info, sizeof(*dev_info), b, b_bytes) ||
+        overlaps(dev_info, sizeof(*dev_info), dev_ipiv, pivot_bytes) ||
+        overlaps(dev_info, sizeof(*dev_info), device_workspace, device_workspace_bytes))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    enum solver_kernel kernel;
+    switch (data_type_a) {
+    case CUDA_R_32F: kernel = SYTRS_S32; break;
+    case CUDA_R_64F: kernel = SYTRS_S64; break;
+    case CUDA_C_32F: kernel = SYTRS_C32; break;
+    case CUDA_C_64F: kernel = SYTRS_C64; break;
+    default: return CUSOLVER_STATUS_MATRIX_TYPE_NOT_SUPPORTED;
+    }
+    nvk_cusolver_sytrs_params launch_params = {
+        .a = (uintptr_t)a,
+        .b = (uintptr_t)b,
+        .ipiv = (uintptr_t)dev_ipiv,
+        .info = (uintptr_t)dev_info,
+        .n = (uint32_t)n,
+        .nrhs = (uint32_t)nrhs,
+        .lda = (uint32_t)lda,
+        .ldb = (uint32_t)ldb,
+        .upper = uplo == CUBLAS_FILL_MODE_UPPER
+    };
+    const unsigned int blocks = ((uint32_t)nrhs - 1) /
+        NVK_CUSOLVER_SYTRS_THREADS + 1;
+    return launch(handle, SYTRS_IMAGE, kernel, blocks, &launch_params);
+}
 
 static bool eigen_workspace_elements(int64_t n, cusolverEigMode_t jobz,
                                      size_t *elements)

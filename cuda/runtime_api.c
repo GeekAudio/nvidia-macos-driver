@@ -1522,6 +1522,22 @@ cudaError_t CUDARTAPI cudaGraphNodeGetType(cudaGraphNode_t node, enum cudaGraphN
     return remember_error(error);
 }
 
+cudaError_t CUDARTAPI cudaGraphNodeSetEnabled(cudaGraphExec_t exec,
+                                              cudaGraphNode_t node,
+                                              unsigned int isEnabled)
+{
+    DRIVER_GRAPH_CALL(cuGraphNodeSetEnabled(exec, node, isEnabled));
+}
+
+cudaError_t CUDARTAPI cudaGraphNodeGetEnabled(cudaGraphExec_t exec,
+                                              cudaGraphNode_t node,
+                                              unsigned int *isEnabled)
+{
+    if (!isEnabled)
+        return remember_error(cudaErrorInvalidValue);
+    DRIVER_GRAPH_CALL(cuGraphNodeGetEnabled(exec, node, isEnabled));
+}
+
 cudaError_t CUDARTAPI cudaGraphNodeSetParams(cudaGraphNode_t node,
                                               struct cudaGraphNodeParams *params)
 {

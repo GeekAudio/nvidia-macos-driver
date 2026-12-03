@@ -108,6 +108,40 @@ cusolverStatus_t CUSOLVERAPI cusolverDnDpotri(
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
     double *a, int lda, double *workspace, int lwork, int *info);
 
+/* CUDA 12.9 symmetric-indefinite Bunch-Kaufman factorization. */
+cusolverStatus_t CUSOLVERAPI cusolverDnSsytrf_bufferSize(
+    cusolverDnHandle_t handle, int n, float *a, int lda, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnDsytrf_bufferSize(
+    cusolverDnHandle_t handle, int n, double *a, int lda, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnCsytrf_bufferSize(
+    cusolverDnHandle_t handle, int n, cuComplex *a, int lda, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnZsytrf_bufferSize(
+    cusolverDnHandle_t handle, int n, cuDoubleComplex *a, int lda, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnSsytrf(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, float *a, int lda,
+    int *devIpiv, float *work, int lwork, int *devInfo);
+cusolverStatus_t CUSOLVERAPI cusolverDnDsytrf(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, double *a, int lda,
+    int *devIpiv, double *work, int lwork, int *devInfo);
+cusolverStatus_t CUSOLVERAPI cusolverDnCsytrf(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, cuComplex *a, int lda,
+    int *devIpiv, cuComplex *work, int lwork, int *devInfo);
+cusolverStatus_t CUSOLVERAPI cusolverDnZsytrf(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, cuDoubleComplex *a,
+    int lda, int *devIpiv, cuDoubleComplex *work, int lwork, int *devInfo);
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXsytrs_bufferSize(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int64_t n, int64_t nrhs,
+    cudaDataType dataTypeA, const void *a, int64_t lda, const int64_t *devIpiv,
+    cudaDataType dataTypeB, void *b, int64_t ldb,
+    size_t *workspaceInBytesOnDevice, size_t *workspaceInBytesOnHost);
+cusolverStatus_t CUSOLVERAPI cusolverDnXsytrs(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int64_t n, int64_t nrhs,
+    cudaDataType dataTypeA, const void *a, int64_t lda, const int64_t *devIpiv,
+    cudaDataType dataTypeB, void *b, int64_t ldb,
+    void *bufferOnDevice, size_t workspaceInBytesOnDevice,
+    void *bufferOnHost, size_t workspaceInBytesOnHost, int *devInfo);
+
 cusolverStatus_t CUSOLVERAPI cusolverDnSsyevd_bufferSize(
     cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo,
     int n, const float *a, int lda, const float *w, int *lwork);

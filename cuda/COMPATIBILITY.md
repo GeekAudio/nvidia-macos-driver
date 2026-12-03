@@ -167,6 +167,18 @@ node retains its event and the queued cross-stream dependency survives removal
 of the original event.
 [Executable event setter regression](tests/cuda_graph_exec_event_setters.c)
 
+Driver and Runtime graph executables support enabling or disabling kernel,
+memset and memcpy nodes. Disabled nodes are skipped while their dependencies
+remain in the execution order; each executable keeps independent flags,
+instantiation starts enabled, and a compatible whole-graph update preserves
+the current flags. This subset accepts node handles from the graph used for
+instantiation and rejects removed nodes and unsupported node types. The
+focused fixture also checks that clones start enabled and the Driver and
+Runtime declarations match their public ABI.
+[Executable node enable regression](tests/cuda_graph_node_enabled.c) ·
+[CUDA 12.9 Runtime Graph APIs](https://docs.nvidia.com/cuda/archive/12.9.2/cuda-runtime-api/group__CUDART__GRAPH.html)
+The focused fixture passed on RTX 3080.
+
 Instantiation with flags zero
 retains captured kernel arguments independently of the graph handle. Replay
 validates copy and fill ranges and kernel handles before submitting the graph
@@ -490,13 +502,11 @@ The sparse operand is non-transposed. The dense right-hand sides and
 solution accept both layouts selected by `transX`. Analysis and solve
 use the handle's stream and a caller-provided 128-byte-aligned workspace.
 
-The RTX 3080 fixture covers lower-triangular systems in all four
-precisions, real and complex dense layouts, zero- and one-based indices,
-host and device alpha, and full diagonal blocks with a row interchange.
-It checks all results with element-aligned input and output addresses
-that do not satisfy matrix-size alignment. The CPU oracle additionally
-covers upper-triangular solves and zero pivots. Upper-triangular and
-zero-pivot outputs await hardware verification in this BSRSM2 fixture.
+The RTX 3080 fixture covers four precisions, lower and upper triangles,
+zero- and one-based indices, host and device alpha, and full diagonal
+blocks with a row interchange. It verifies padding in both dense layouts,
+separate leading dimensions, element-aligned input and output addresses,
+and one-based structural and numerical zero pivot reporting.
 
 [RTX 3080 fixture](tests/cusparse_bsrsm2_gpu.c) · [Official-header ABI check](tests/cusparse_bsrsm2_official_abi.c) · [CPU reference](tests/cusparse_bsrsm2_oracle.py)
 
@@ -677,6 +687,21 @@ object currently returns an error. Larger batches still need hardware
 coverage.
 
 [Jacobi hardware fixture](tests/cusolver_syevj_gpu.c)
+
+### cuSOLVER symmetric indefinite factorization and solve
+
+The S/D/C/Z typed SYTRF entry points factor upper and lower triangles
+on the device. Xsytrs solves in place from the factor and signed
+64-bit pivots. Matrix dimensions and leading dimensions must fit the
+device kernel's 32-bit indices. Complex matrices use symmetric transpose.
+The RTX 3080 fixture validates all four precisions for both triangles.
+It compares typed factors and signed 2×2 pivots with Accelerate, widens
+typed 32-bit pivots to 64 bits for Xsytrs, and checks the residual and
+padding. The CPU kernel oracle also covers 1×1 pivots and unpivoted
+factorization. The generic Xsytrf pipeline and unpivoted device solve
+still need hardware coverage.
+
+[GPU factor and solve fixture](tests/cusolver_sytrs_gpu.c) · [CPU factor oracle](tests/cusolver_sytrf_kernel_oracle.cpp) · [CUDA 12.9 cuSOLVER](https://docs.nvidia.com/cuda/archive/12.9.0/cusolver/index.html)
 
 ### cuSOLVER legacy SVD
 
@@ -1369,10 +1394,10 @@ PyTorch CUDA objects and the Darwin linker for executables, dylibs and
 bundles. The ABI probe matches five `TensorBase::const_data_ptr` references
 against an Apple Clang C++ object. The patched PyTorch discovery probe loads
 the CUDA Runtime and cuDNN and verifies a 513-element GPU vector result.
-The link comparison over 348 fixed CUDA objects now has 31 unresolved
-cuSOLVER symbols. BSRSM2 resolved the last 15 cuSPARSE references in
-that comparison. PyTorch's default `gesvdj` path, the remaining
-symmetric-indefinite solves, and the full `libtorch_cuda` link remain pending.
+The link comparison over 348 fixed CUDA objects now has 21 unresolved
+cuSOLVER symbols, all in the `gesvdj` family. Typed SYTRF, Xsytrs and
+their workspace queries resolved 10 references. The full
+`libtorch_cuda` link and Python `torch.cuda` remain pending.
 [Build and test](tests/pytorch-toolchain/README.md)
 
 ### PyTorch ATen Hardshrink

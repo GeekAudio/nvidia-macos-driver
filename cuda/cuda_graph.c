@@ -79,6 +79,9 @@ struct CUgraphExec_st {
     CUgraphExec handle;
     CUcontext context;
     GraphNode **nodes;
+    CUgraphNode *source_nodes;
+    bool *source_node_present;
+    bool *node_enabled;
     size_t count;
     GraphEdge *edges;
     size_t edge_count;
@@ -425,6 +428,9 @@ static void delete_exec_object(CUgraphExec exec)
     free(exec->children);
     free(exec->retired_children);
     free(exec->nodes);
+    free(exec->source_nodes);
+    free(exec->source_node_present);
+    free(exec->node_enabled);
     free(exec->edges);
     free(exec->order);
     free(exec);
@@ -1155,6 +1161,15 @@ CUresult cuGraphDestroyNode(CUgraphNode handle)
         if (graph->nodes[i]->type == CU_GRAPH_NODE_TYPE_MEM_ALLOC ||
             graph->nodes[i]->type == CU_GRAPH_NODE_TYPE_MEM_FREE)
             return CUDA_ERROR_INVALID_VALUE;
+
+    for (CUgraphExec exec = executables; exec; exec = exec->next) {
+        if (exec->source_graph != graph->handle || !exec->source_nodes ||
+            !exec->source_node_present)
+            continue;
+        for (size_t i = 0; i < exec->count; ++i)
+            if (exec->source_nodes[i] == handle)
+                exec->source_node_present[i] = false;
+    }
 
     size_t kept_edges = 0;
     for (size_t i = 0; i < graph->edge_count; ++i) {
@@ -2435,16 +2450,25 @@ static CUresult build_exec_snapshot(CUgraph graph, unsigned long long flags,
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     exec->handle = register_exec ? nvk_cuda_handle_token() : NULL;
-    if (graph->count)
+    if (graph->count) {
         exec->nodes = calloc(graph->count, sizeof(*exec->nodes));
-    if (graph->count)
         exec->children = calloc(graph->count, sizeof(*exec->children));
+        exec->source_nodes = calloc(graph->count, sizeof(*exec->source_nodes));
+        exec->source_node_present = calloc(graph->count,
+                                           sizeof(*exec->source_node_present));
+        exec->node_enabled = calloc(graph->count, sizeof(*exec->node_enabled));
+    }
     if (graph->edge_count)
         exec->edges = malloc(graph->edge_count * sizeof(*exec->edges));
-    if ((register_exec && !exec->handle) || (graph->count && (!exec->nodes || !exec->children)) ||
+    if ((register_exec && !exec->handle) ||
+        (graph->count && (!exec->nodes || !exec->children || !exec->source_nodes ||
+                          !exec->source_node_present || !exec->node_enabled)) ||
         (graph->edge_count && !exec->edges)) {
         free(exec->nodes);
         free(exec->children);
+        free(exec->source_nodes);
+        free(exec->source_node_present);
+        free(exec->node_enabled);
         free(exec->edges);
         free(order);
         free(exec);
@@ -2455,6 +2479,9 @@ static CUresult build_exec_snapshot(CUgraph graph, unsigned long long flags,
     for (size_t i = 0; i < graph->count; ++i) {
         exec->nodes[i] = graph->nodes[i];
         exec->nodes[i]->references++;
+        exec->source_nodes[i] = graph->nodes[i]->handle;
+        exec->source_node_present[i] = true;
+        exec->node_enabled[i] = true;
     }
     exec->order = order;
     exec->count = graph->count;
@@ -2503,6 +2530,59 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec *out, CUgraph handle, unsigned 
     if (result != CUDA_SUCCESS)
         return result;
     *out = exec->handle;
+    return CUDA_SUCCESS;
+}
+
+static size_t exec_source_node_index(CUgraphExec exec, CUgraphNode handle)
+{
+    if (!exec || !handle || !exec->source_nodes || !exec->source_node_present)
+        return SIZE_MAX;
+    for (size_t i = 0; i < exec->count; ++i)
+        if (exec->source_nodes[i] == handle && exec->source_node_present[i])
+            return i;
+    return SIZE_MAX;
+}
+
+static bool graph_node_enable_supported(CUgraphNodeType type)
+{
+    return type == CU_GRAPH_NODE_TYPE_KERNEL ||
+           type == CU_GRAPH_NODE_TYPE_MEMSET ||
+           type == CU_GRAPH_NODE_TYPE_MEMCPY;
+}
+
+CUresult cuGraphNodeSetEnabled(CUgraphExec exec_handle, CUgraphNode node_handle,
+                               unsigned int is_enabled)
+{
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraphExec exec = find_exec(context, exec_handle);
+    if (!exec || exec->context != context)
+        return CUDA_ERROR_INVALID_VALUE;
+    const size_t index = exec_source_node_index(exec, node_handle);
+    if (index == SIZE_MAX || !graph_node_enable_supported(exec->nodes[index]->type))
+        return CUDA_ERROR_INVALID_VALUE;
+    exec->node_enabled[index] = is_enabled != 0;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphNodeGetEnabled(CUgraphExec exec_handle, CUgraphNode node_handle,
+                               unsigned int *is_enabled)
+{
+    if (!is_enabled)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraphExec exec = find_exec(context, exec_handle);
+    if (!exec || exec->context != context)
+        return CUDA_ERROR_INVALID_VALUE;
+    const size_t index = exec_source_node_index(exec, node_handle);
+    if (index == SIZE_MAX || !graph_node_enable_supported(exec->nodes[index]->type))
+        return CUDA_ERROR_INVALID_VALUE;
+    *is_enabled = exec->node_enabled[index] ? 1u : 0u;
     return CUDA_SUCCESS;
 }
 
@@ -2561,6 +2641,8 @@ static CUresult replay_exec_snapshot(CUgraphExec exec, CUstream stream)
         return CUDA_ERROR_INVALID_VALUE;
     for (size_t i = 0; i < exec->count; ++i) {
         const size_t index = exec->order[i];
+        if (exec->node_enabled && !exec->node_enabled[index])
+            continue;
         CUresult result;
         if (exec->children && exec->children[index])
             result = replay_exec_snapshot(exec->children[index], stream);
@@ -2761,12 +2843,7 @@ static CUresult graph_exec_kernel_node_set_params(
         source->nodes[source_index]->type != CU_GRAPH_NODE_TYPE_KERNEL)
         return CUDA_ERROR_INVALID_VALUE;
 
-    size_t exec_index = SIZE_MAX;
-    for (size_t i = 0; i < exec->count; ++i)
-        if (exec->nodes[i]->handle == node_handle) {
-            exec_index = i;
-            break;
-        }
+    const size_t exec_index = exec_source_node_index(exec, node_handle);
     if (exec_index == SIZE_MAX ||
         exec->nodes[exec_index]->type != CU_GRAPH_NODE_TYPE_KERNEL)
         return CUDA_ERROR_INVALID_VALUE;

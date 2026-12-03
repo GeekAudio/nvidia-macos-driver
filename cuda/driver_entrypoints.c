@@ -302,6 +302,8 @@ static const Entry entries[] = {
     VERSIONED(cuGraphInstantiate, cuGraphInstantiateWithFlags, 11040),
     STREAM(cuGraphLaunch, cuGraphLaunch, 10000, cuGraphLaunch_ptsz),
     API(cuGraphNodeGetType, 10000),
+    API(cuGraphNodeSetEnabled, 11060),
+    API(cuGraphNodeGetEnabled, 11060),
     API(cuGraphNodeSetParams, 12030),
     API(cuGraphKernelNodeGetAttribute, 11000),
     API(cuInit, 2000),

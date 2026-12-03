@@ -555,9 +555,11 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 117 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. ADV, GNN and subquadratic component functions are unimplemented in this snapshot. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 126 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. ADV, GNN and subquadratic component functions are unimplemented in this snapshot. [Export audit](tests/audit-cudnn-exports.py)
 
 The legacy tensor transform supports rank-4 FP32, FP16 and BF16 with independent strides and alpha/beta scaling. Cross-channel LRN runs FP32 rank-4 forward and backward with independently padded layouts and odd or even windows. FP32 ReduceTensor supports rank-4/5 ADD, MUL, MIN, MAX, AMAX, AVG, NORM1 and NORM2 without index output or workspace. FP32 rank-4 fused convolution uses `IMPLICIT_GEMM` and ReLU with either a separate residual or a residual that aliases the output. NVIDIA cuDNN Frontend tests also exercise Backend TANH, SIGMOID, ELU and SWISH with mixed storage. [Tensor transform](tests/cudnn_transform_tensor.c) · [LRN](tests/cudnn_lrn_reference.c) · [Reduction](tests/cudnn_reduce.c) · [Fused convolution](tests/cudnn_convolution_bias_activation.c) · [Frontend](tests/cudnn_frontend.cpp)
+
+Legacy Dropout supports FP32 rank-4/5 tensors with independent strides, forward mask generation, backward mask reuse and restoring the SDK's RNG state. Saved state and reserve-space buffers use an SDK-specific format. The RTX 3080 regression verifies 756 elements with padded strides, stream switching, state restoration, zero probability and buffer guards. The legacy path rejects CUDA Graph capture before submitting work. [Dropout test](tests/cudnn_dropout.c)
 
 `cudnnGetTensorSizeInBytes` returns the address span of a configured FP32 tensor, including gaps between rows or channels. `cudnnSetTensor4dDescriptorEx` checks the dimensions and strides before changing the descriptor. Softmax forward and backward passed with tight and padded NHWC layouts.
 

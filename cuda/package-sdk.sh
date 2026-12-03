@@ -390,6 +390,7 @@ required_build_files=(
     cudnn_transform_tensor
     cudnn_lrn_reference
     cudnn_reduce
+    cudnn_dropout
     cudnn_convolution_bias_activation
     cudnn_pooling
     cudnn_batchnorm
@@ -551,6 +552,7 @@ copy_source cuda/tests/cudnn_transform_tensor.c tests/cudnn_transform_tensor.c
 copy_source cuda/tests/cudnn_lrn_reference.c tests/cudnn_lrn_reference.c
 copy_source cuda/tests/cudnn_lrn_abi.c tests/cudnn_lrn_abi.c
 copy_source cuda/tests/cudnn_reduce.c tests/cudnn_reduce.c
+copy_source cuda/tests/cudnn_dropout.c tests/cudnn_dropout.c
 copy_source cuda/tests/cudnn_convolution_bias_activation.c tests/cudnn_convolution_bias_activation.c
 copy_source cuda/runtime_host_register.c cuda/runtime_host_register.c
 copy_source cuda/runtime_memory_pool.c cuda/runtime_memory_pool.c
@@ -563,6 +565,7 @@ copy_source cuda/tests/host_register.c tests/host_register.c
 copy_source cuda/cudnn_api.c cuda/cudnn_api.c
 copy_source cuda/cudnn_lrn.c cuda/cudnn_lrn.c
 copy_source cuda/cudnn_reduce.c cuda/cudnn_reduce.c
+copy_source cuda/cudnn_dropout.c cuda/cudnn_dropout.c
 copy_source cuda/tests/cudnn_frontend.cpp tests/cudnn_frontend.cpp
 copy_source cuda/tests/cudnn_norm_frontend.cpp tests/cudnn_norm_frontend.cpp
 copy_source cuda/tests/cudnn_norm_backward_frontend.cpp tests/cudnn_norm_backward_frontend.cpp
@@ -773,12 +776,12 @@ done
 for transform_script in build_transform_tensor_ptx.sh build_transform_tensor_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$transform_script" "cuda/kernels/cudnn/$transform_script" 755
 done
-for kernel in lrn_f32 reduce_f32; do
+for kernel in lrn_f32 reduce_f32 dropout_f32; do
     for suffix in .cu .ptx .sm_86.cubin _abi.h; do
         copy_source "cuda/kernels/cudnn/$kernel$suffix" "cuda/kernels/cudnn/$kernel$suffix"
     done
 done
-for script in build_lrn_ptx.sh build_lrn_cubin.sh rebuild-reduce-f32.sh; do
+for script in build_lrn_ptx.sh build_lrn_cubin.sh rebuild-reduce-f32.sh build_dropout_ptx.sh build_dropout_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$script" "cuda/kernels/cudnn/$script" 755
 done
 copy_source cuda/cudnn_pooling.c cuda/cudnn_pooling.c
@@ -1462,6 +1465,16 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --ptx "$reduce_fixture.ptx" --cubin "$reduce_fixture.sm_86.cubin" ||
     fail 'cuDNN reduce PTX/cubin ABI verification failed'
 
+dropout_fixture="$REPO_ROOT/cuda/kernels/cudnn/dropout_f32"
+verify_sha256 "$dropout_fixture.ptx" 3b75d8639f8b79ebe0842e1eb677a9be650aec9df066c9a9e62cfe6faa22ed44
+verify_sha256 "$dropout_fixture.sm_86.cubin" 2dc9b676786d59818195973070b679ceb57a090ba1a518fcbdcf73cc2e1432c4
+for phase in forward backward; do
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "nvk_cudnn_dropout_${phase}_f32_v1" --parameter-size 136 \
+        --ptx "$dropout_fixture.ptx" --cubin "$dropout_fixture.sm_86.cubin" ||
+        fail "cuDNN dropout $phase PTX/cubin ABI verification failed"
+done
+
 pointwise_fixture="$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32"
 verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_f32
 verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_strided_v3
@@ -1794,6 +1807,7 @@ From this extracted directory, run:
   ./bin/cudnn_transform_tensor
   ./bin/cudnn_lrn_reference
   ./bin/cudnn_reduce
+  ./bin/cudnn_dropout
   ./bin/cudnn_convolution_bias_activation
   ./bin/host_register ./cuda/kernels/vector_add.sm_86.cubin
 
@@ -2511,6 +2525,7 @@ for relative_file in \
     bin/cudnn_transform_tensor \
     bin/cudnn_lrn_reference \
     bin/cudnn_reduce \
+    bin/cudnn_dropout \
     bin/cudnn_convolution_bias_activation \
     include/cudnn_graph.h \
     include/cudnn_backend.h \
@@ -2568,10 +2583,12 @@ for relative_file in \
     tests/cudnn_transform_tensor.c \
     tests/cudnn_lrn_reference.c \
     tests/cudnn_reduce.c \
+    tests/cudnn_dropout.c \
     tests/cudnn_convolution_bias_activation.c \
     cuda/kernels/cudnn/transform_tensor_f32.sm_86.cubin \
     cuda/kernels/cudnn/lrn_f32.sm_86.cubin \
     cuda/kernels/cudnn/reduce_f32.sm_86.cubin \
+    cuda/kernels/cudnn/dropout_f32.sm_86.cubin \
     cuda/cudnn_pooling.c \
     cuda/cudnn_pooling_internal.h \
     tests/cudnn_batchnorm.c \

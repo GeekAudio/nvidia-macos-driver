@@ -234,6 +234,7 @@ typedef struct cudnnConvolutionFwdAlgoPerfStruct {
 
 typedef struct cudnnContext *cudnnHandle_t;
 typedef struct cudnnActivationStruct *cudnnActivationDescriptor_t;
+typedef struct cudnnDropoutStruct *cudnnDropoutDescriptor_t;
 typedef struct cudnnPoolingStruct *cudnnPoolingDescriptor_t;
 typedef struct cudnnReduceTensorStruct *cudnnReduceTensorDescriptor_t;
 typedef struct cudnnTensorStruct *cudnnTensorDescriptor_t;
@@ -373,6 +374,43 @@ cudnnSetActivationDescriptorSwishBeta(cudnnActivationDescriptor_t activation_des
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnGetActivationDescriptorSwishBeta(cudnnActivationDescriptor_t activation_desc,
                                       double *swish_beta);
+/* Legacy dropout supports FP32 rank-4/5 tensors with independent strides. */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnCreateDropoutDescriptor(cudnnDropoutDescriptor_t *dropout_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnDestroyDropoutDescriptor(cudnnDropoutDescriptor_t dropout_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnSetDropoutDescriptor(cudnnDropoutDescriptor_t dropout_desc,
+                          cudnnHandle_t handle, float dropout, void *states,
+                          size_t state_size_in_bytes,
+                          unsigned long long seed);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetDropoutDescriptor(cudnnDropoutDescriptor_t dropout_desc,
+                          cudnnHandle_t handle, float *dropout, void **states,
+                          unsigned long long *seed);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnRestoreDropoutDescriptor(cudnnDropoutDescriptor_t dropout_desc,
+                              cudnnHandle_t handle, float dropout,
+                              void *states, size_t state_size_in_bytes,
+                              unsigned long long seed);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnDropoutGetStatesSize(cudnnHandle_t handle, size_t *size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnDropoutGetReserveSpaceSize(cudnnTensorDescriptor_t x_desc,
+                                size_t *size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnDropoutForward(cudnnHandle_t handle,
+                    const cudnnDropoutDescriptor_t dropout_desc,
+                    const cudnnTensorDescriptor_t x_desc, const void *x,
+                    const cudnnTensorDescriptor_t y_desc, void *y,
+                    void *reserve_space, size_t reserve_space_size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnDropoutBackward(cudnnHandle_t handle,
+                     const cudnnDropoutDescriptor_t dropout_desc,
+                     const cudnnTensorDescriptor_t dy_desc, const void *dy,
+                     const cudnnTensorDescriptor_t dx_desc, void *dx,
+                     void *reserve_space,
+                     size_t reserve_space_size_in_bytes);
 /* The NVK legacy activation path accepts FP32, FP16 and BF16 rank-4 tensors.
  * It computes and blends alpha/beta in FP32, then rounds to the tensor type. */
 CUDNNAPI cudnnStatus_t CUDNNWINAPI

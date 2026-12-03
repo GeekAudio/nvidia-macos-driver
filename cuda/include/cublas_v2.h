@@ -250,6 +250,30 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasDgemv_v2(cublasHandle_t handle,
                                                      const double *beta,
                                                      double *y,
                                                      int incy);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasCgemv_v2(cublasHandle_t handle,
+                                                     cublasOperation_t trans,
+                                                     int m,
+                                                     int n,
+                                                     const cuComplex *alpha,
+                                                     const cuComplex *a,
+                                                     int lda,
+                                                     const cuComplex *x,
+                                                     int incx,
+                                                     const cuComplex *beta,
+                                                     cuComplex *y,
+                                                     int incy);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasZgemv_v2(cublasHandle_t handle,
+                                                     cublasOperation_t trans,
+                                                     int m,
+                                                     int n,
+                                                     const cuDoubleComplex *alpha,
+                                                     const cuDoubleComplex *a,
+                                                     int lda,
+                                                     const cuDoubleComplex *x,
+                                                     int incx,
+                                                     const cuDoubleComplex *beta,
+                                                     cuDoubleComplex *y,
+                                                     int incy);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSdot_v2(cublasHandle_t handle,
                                                     int n,
                                                     const float *x,
@@ -510,6 +534,8 @@ CUBLASAPI const char *CUBLASWINAPI cublasGetStatusString(cublasStatus_t status);
 #define cublasDaxpy cublasDaxpy_v2
 #define cublasDscal cublasDscal_v2
 #define cublasDgemv cublasDgemv_v2
+#define cublasCgemv cublasCgemv_v2
+#define cublasZgemv cublasZgemv_v2
 #define cublasSdot cublasSdot_v2
 #define cublasSnrm2 cublasSnrm2_v2
 #define cublasSasum cublasSasum_v2

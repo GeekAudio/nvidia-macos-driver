@@ -13,6 +13,7 @@
 #include "kernels/cublaslt/gemm_batched_ptrarray_abi.h"
 #include "kernels/cublas/gemm_double_abi.h"
 #include "kernels/cublas/gemm_complex_abi.h"
+#include "kernels/cublas/gemv_complex_abi.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -57,6 +58,9 @@
 #define CUBLAS_VECTOR_F64_DEVICE_KERNEL_NAME "nvk_cublas_vector_f64_device"
 #define CUBLAS_GEMV_F64_HOST_KERNEL_NAME "nvk_cublas_gemv_f64_host"
 #define CUBLAS_GEMV_F64_DEVICE_KERNEL_NAME "nvk_cublas_gemv_f64_device"
+#define CUBLAS_GEMV_COMPLEX_CUBIN_ENV "NVK_CUBLAS_GEMV_COMPLEX_CUBIN"
+#define CUBLAS_GEMV_C32_KERNEL_NAME "nvk_cublas_gemv_c32"
+#define CUBLAS_GEMV_C64_KERNEL_NAME "nvk_cublas_gemv_c64"
 
 struct cublasContext {
     uint64_t magic;
@@ -82,6 +86,9 @@ struct cublasContext {
     CUfunction vector_f64_device;
     CUfunction gemv_f64_host;
     CUfunction gemv_f64_device;
+    CUmodule gemv_complex_module;
+    CUfunction gemv_c32;
+    CUfunction gemv_c64;
     CUmodule reductions_module;
     CUfunction reduce_f32_partial;
     CUfunction reduce_f32_final;
@@ -609,6 +616,47 @@ find_reductions_double_cubin(char *path, size_t capacity)
 }
 
 static bool
+find_gemv_complex_cubin(char *path, size_t capacity)
+{
+    static const char *const relatives[] = {
+        "../cuda/kernels/cublas/gemv_complex.sm_86.cubin",
+        "../kernels/cublas/gemv_complex.sm_86.cubin",
+        "kernels/cublas/gemv_complex.sm_86.cubin",
+        "../share/nvk-cuda/kernels/cublas/gemv_complex.sm_86.cubin"
+    };
+    const char *override = getenv(CUBLAS_GEMV_COMPLEX_CUBIN_ENV);
+    Dl_info library_info;
+    char library_path[PATH_MAX];
+    char *slash;
+
+    if (override && override[0] != '\0') {
+        if (strlen(override) >= capacity)
+            return false;
+        memcpy(path, override, strlen(override) + 1);
+        return access(path, R_OK) == 0;
+    }
+
+    if (dladdr((const void *)(uintptr_t)cublasCreate_v2, &library_info) == 0 ||
+        !library_info.dli_fname || strlen(library_info.dli_fname) >= sizeof(library_path))
+        return false;
+    memcpy(library_path, library_info.dli_fname, strlen(library_info.dli_fname) + 1);
+    slash = strrchr(library_path, '/');
+    if (!slash)
+        return false;
+    *slash = '\0';
+
+    for (size_t index = 0; index < sizeof(relatives) / sizeof(relatives[0]); ++index) {
+        int length = snprintf(path, capacity, "%s/%s", library_path,
+                              relatives[index]);
+        if (length < 0 || (size_t)length >= capacity)
+            continue;
+        if (access(path, R_OK) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool
 find_reductions_complex_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
@@ -774,6 +822,37 @@ ensure_gemm_complex_kernels(cublasHandle_t handle)
     handle->gemm_complex_module = module;
     handle->gemm_c32 = c32;
     handle->gemm_c64 = c64;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t
+ensure_gemv_complex_kernels(cublasHandle_t handle)
+{
+    char cubin_path[PATH_MAX];
+    CUmodule module = NULL;
+    CUfunction c32 = NULL;
+    CUfunction c64 = NULL;
+    CUresult result;
+
+    if (handle->gemv_c32 && handle->gemv_c64)
+        return CUBLAS_STATUS_SUCCESS;
+    if (!find_gemv_complex_cubin(cubin_path, sizeof(cubin_path)))
+        return CUBLAS_STATUS_NOT_INITIALIZED;
+
+    result = cuModuleLoad(&module, cubin_path);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&c32, module, CUBLAS_GEMV_C32_KERNEL_NAME);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&c64, module, CUBLAS_GEMV_C64_KERNEL_NAME);
+    if (result != CUDA_SUCCESS) {
+        if (module)
+            (void)cuModuleUnload(module);
+        return map_driver_error(result);
+    }
+
+    handle->gemv_complex_module = module;
+    handle->gemv_c32 = c32;
+    handle->gemv_c64 = c64;
     return CUBLAS_STATUS_SUCCESS;
 }
 
@@ -1144,6 +1223,15 @@ cublasDestroy_v2(cublasHandle_t candidate)
         handle->vector_f32_device = NULL;
         handle->gemv_f32_host = NULL;
         handle->gemv_f32_device = NULL;
+    }
+
+    if (handle->gemv_complex_module) {
+        CUresult result = cuModuleUnload(handle->gemv_complex_module);
+        if (result != CUDA_SUCCESS)
+            return map_driver_error(result);
+        handle->gemv_complex_module = NULL;
+        handle->gemv_c32 = NULL;
+        handle->gemv_c64 = NULL;
     }
 
     if (handle->vectors_double_module) {
@@ -3312,6 +3400,207 @@ cublasDgemv_v2(cublasHandle_t candidate,
                                    (CUstream)handle->stream,
                                    kernel_parameters, NULL);
     return map_driver_error(driver_result);
+}
+
+static cublasStatus_t
+complex_gemv_impl(cublasHandle_t candidate,
+                  cublasOperation_t trans,
+                  int m,
+                  int n,
+                  const void *alpha,
+                  const void *a,
+                  int lda,
+                  const void *x,
+                  int incx,
+                  const void *beta,
+                  void *y,
+                  int incy,
+                  bool is_double)
+{
+    cublasHandle_t handle = NULL;
+    cublasStatus_t status = validate_handle(candidate, &handle);
+    const size_t element_size = is_double ? sizeof(cuDoubleComplex) : sizeof(cuComplex);
+    const size_t scalar_alignment = element_size;
+    CUdeviceptr device_alpha = (CUdeviceptr)(uintptr_t)alpha;
+    CUdeviceptr device_beta = (CUdeviceptr)(uintptr_t)beta;
+    CUdeviceptr device_a = (CUdeviceptr)(uintptr_t)a;
+    CUdeviceptr device_x = (CUdeviceptr)(uintptr_t)x;
+    CUdeviceptr device_y = (CUdeviceptr)(uintptr_t)y;
+    double alpha_real = 0.0;
+    double alpha_imag = 0.0;
+    double beta_real = 0.0;
+    double beta_imag = 0.0;
+    int output_count;
+    int inner_count;
+    size_t x_bytes = 0;
+    size_t a_bytes = 0;
+    size_t grid_blocks;
+    bool use_inputs;
+    void *kernel_parameters[1];
+    CUresult driver_result;
+
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    if ((trans != CUBLAS_OP_N && trans != CUBLAS_OP_T && trans != CUBLAS_OP_C) ||
+        m < 0 || n < 0 || lda < (m > 1 ? m : 1) ||
+        incx == 0 || incy == 0 || !alpha || !beta)
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    output_count = trans == CUBLAS_OP_N ? m : n;
+    inner_count = trans == CUBLAS_OP_N ? n : m;
+    if (output_count == 0)
+        return CUBLAS_STATUS_SUCCESS;
+
+    if (handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE) {
+        if ((device_alpha & (scalar_alignment - 1u)) != 0 ||
+            (device_beta & (scalar_alignment - 1u)) != 0 ||
+            !device_range_contains(device_alpha, element_size) ||
+            !device_range_contains(device_beta, element_size))
+            return CUBLAS_STATUS_INVALID_VALUE;
+    } else if (handle->pointer_mode == CUBLAS_POINTER_MODE_HOST) {
+        if (is_double) {
+            cuDoubleComplex alpha_value;
+            cuDoubleComplex beta_value;
+            memcpy(&alpha_value, alpha, sizeof(alpha_value));
+            memcpy(&beta_value, beta, sizeof(beta_value));
+            alpha_real = alpha_value.x;
+            alpha_imag = alpha_value.y;
+            beta_real = beta_value.x;
+            beta_imag = beta_value.y;
+        } else {
+            cuComplex alpha_value;
+            cuComplex beta_value;
+            memcpy(&alpha_value, alpha, sizeof(alpha_value));
+            memcpy(&beta_value, beta, sizeof(beta_value));
+            alpha_real = alpha_value.x;
+            alpha_imag = alpha_value.y;
+            beta_real = beta_value.x;
+            beta_imag = beta_value.y;
+        }
+    } else {
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+
+    use_inputs = inner_count > 0 &&
+        (handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE ||
+         alpha_real != 0.0 || alpha_imag != 0.0);
+    if (handle->pointer_mode == CUBLAS_POINTER_MODE_HOST &&
+        alpha_real == 0.0 && alpha_imag == 0.0 &&
+        beta_real == 1.0 && beta_imag == 0.0)
+        return CUBLAS_STATUS_SUCCESS;
+
+    status = validate_complex_vector(device_y, output_count, incy, element_size);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    if (use_inputs) {
+        if (!complex_vector_span_bytes(inner_count, incx, element_size, &x_bytes) ||
+            !matrix_span(m, n, lda, element_size, &a_bytes) ||
+            (device_x & (element_size - 1u)) != 0 ||
+            (device_a & (element_size - 1u)) != 0 ||
+            !device_range_contains(device_x, x_bytes) ||
+            !device_range_contains(device_a, a_bytes))
+            return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    status = ensure_gemv_complex_kernels(handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+
+    if (is_double) {
+        nvk_cublas_gemv_c64_params parameters;
+        memset(&parameters, 0, sizeof(parameters));
+        parameters.a = (uint64_t)device_a;
+        parameters.x = (uint64_t)device_x;
+        parameters.y = (uint64_t)device_y;
+        parameters.alpha_pointer = handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE
+            ? (uint64_t)device_alpha : 0;
+        parameters.beta_pointer = handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE
+            ? (uint64_t)device_beta : 0;
+        parameters.m = (uint32_t)m;
+        parameters.n = (uint32_t)n;
+        parameters.lda = (uint32_t)lda;
+        parameters.incx = incx;
+        parameters.incy = incy;
+        parameters.trans = (uint32_t)trans;
+        parameters.pointer_mode = handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE ? 1u : 0u;
+        parameters.use_inputs = use_inputs ? 1u : 0u;
+        parameters.alpha_real = alpha_real;
+        parameters.alpha_imag = alpha_imag;
+        parameters.beta_real = beta_real;
+        parameters.beta_imag = beta_imag;
+        kernel_parameters[0] = &parameters;
+        grid_blocks = ((size_t)output_count + 127u) / 128u;
+        driver_result = cuLaunchKernel(handle->gemv_c64,
+                                       (unsigned int)grid_blocks, 1, 1,
+                                       128, 1, 1, 0,
+                                       (CUstream)handle->stream,
+                                       kernel_parameters, NULL);
+    } else {
+        nvk_cublas_gemv_c32_params parameters;
+        memset(&parameters, 0, sizeof(parameters));
+        parameters.a = (uint64_t)device_a;
+        parameters.x = (uint64_t)device_x;
+        parameters.y = (uint64_t)device_y;
+        parameters.alpha_pointer = handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE
+            ? (uint64_t)device_alpha : 0;
+        parameters.beta_pointer = handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE
+            ? (uint64_t)device_beta : 0;
+        parameters.m = (uint32_t)m;
+        parameters.n = (uint32_t)n;
+        parameters.lda = (uint32_t)lda;
+        parameters.incx = incx;
+        parameters.incy = incy;
+        parameters.trans = (uint32_t)trans;
+        parameters.pointer_mode = handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE ? 1u : 0u;
+        parameters.use_inputs = use_inputs ? 1u : 0u;
+        parameters.alpha_real = (float)alpha_real;
+        parameters.alpha_imag = (float)alpha_imag;
+        parameters.beta_real = (float)beta_real;
+        parameters.beta_imag = (float)beta_imag;
+        kernel_parameters[0] = &parameters;
+        grid_blocks = ((size_t)output_count + 127u) / 128u;
+        driver_result = cuLaunchKernel(handle->gemv_c32,
+                                       (unsigned int)grid_blocks, 1, 1,
+                                       128, 1, 1, 0,
+                                       (CUstream)handle->stream,
+                                       kernel_parameters, NULL);
+    }
+    return map_driver_error(driver_result);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasCgemv_v2(cublasHandle_t handle,
+               cublasOperation_t trans,
+               int m,
+               int n,
+               const cuComplex *alpha,
+               const cuComplex *a,
+               int lda,
+               const cuComplex *x,
+               int incx,
+               const cuComplex *beta,
+               cuComplex *y,
+               int incy)
+{
+    return complex_gemv_impl(handle, trans, m, n, alpha, a, lda, x, incx,
+                             beta, y, incy, false);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasZgemv_v2(cublasHandle_t handle,
+               cublasOperation_t trans,
+               int m,
+               int n,
+               const cuDoubleComplex *alpha,
+               const cuDoubleComplex *a,
+               int lda,
+               const cuDoubleComplex *x,
+               int incx,
+               const cuDoubleComplex *beta,
+               cuDoubleComplex *y,
+               int incy)
+{
+    return complex_gemv_impl(handle, trans, m, n, alpha, a, lda, x, incx,
+                             beta, y, incy, true);
 }
 
 static cublasStatus_t

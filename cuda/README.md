@@ -6,7 +6,7 @@ See [COMPATIBILITY.md](COMPATIBILITY.md) for the implemented API ranges, hardwar
 
 The current fixtures cover CUDA Graph node removal and executable child
 replacement, real and complex Cholesky, and PyTorch CUDA compiler and cuDNN
-discovery. The cuDNN export audit covers 213 of 239 public C entry points
+discovery. The cuDNN export audit covers 214 of 239 public C entry points
 in the 9.28.1 component headers. Full PyTorch CUDA linking is still in progress.
 
 ## Requirements

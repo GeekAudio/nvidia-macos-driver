@@ -68,6 +68,7 @@ struct cudnnTensorStruct {
   cudnnDataType_t data_type;
   cudnnTensorFormat_t format;
   bool configured;
+  bool empty_weight;
   struct cudnnTensorStruct *next;
 };
 
@@ -1486,6 +1487,21 @@ static cudnnStatus_t set_tensor_nd(cudnnTensorDescriptor_t desc,
   desc->data_type = data_type;
   desc->format = format;
   desc->configured = true;
+  desc->empty_weight = false;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+cudnnStatus_t nvk_cudnn_set_empty_weight_tensor(cudnnTensorDescriptor_t candidate) {
+  cudnnStatus_t status = require_owner();
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  cudnnTensorDescriptor_t desc = find_tensor(candidate);
+  if (!desc)
+    return CUDNN_STATUS_BAD_PARAM;
+  /* Weight queries expose the zero shape to metadata readers only. */
+  *desc = (struct cudnnTensorStruct){
+      .rank = 3, .data_type = CUDNN_DATA_FLOAT, .format = CUDNN_TENSOR_NCHW,
+      .empty_weight = true, .next = desc->next};
   return CUDNN_STATUS_SUCCESS;
 }
 
@@ -1553,7 +1569,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensorNdDescriptor(
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   cudnnTensorDescriptor_t desc = find_tensor(candidate);
-  if (!desc || !desc->configured || capacity <= 0 || !rank || !data_type ||
+  if (!desc || (!desc->configured && !desc->empty_weight) ||
+      capacity <= 0 || !rank || !data_type ||
       !dimensions || !strides)
     return CUDNN_STATUS_BAD_PARAM;
   int dims[5], steps[5];
@@ -1605,8 +1622,12 @@ cudnnGetTensorSizeInBytes(const cudnnTensorDescriptor_t candidate,
     return status;
   cudnnTensorDescriptor_t desc =
       find_tensor((cudnnTensorDescriptor_t)candidate);
-  if (!desc || !desc->configured || !size)
+  if (!desc || (!desc->configured && !desc->empty_weight) || !size)
     return CUDNN_STATUS_BAD_PARAM;
+  if (desc->empty_weight) {
+    *size = 0;
+    return CUDNN_STATUS_SUCCESS;
+  }
 
   int dimensions[5], strides[5];
   tensor_shape(desc, dimensions, strides);

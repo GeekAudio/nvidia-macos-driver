@@ -345,6 +345,11 @@ covers conjugation of the first vector in `dotc`, positive and negative
 increments, host and device result modes, empty vectors and guard values.
 [Complex dot test](tests/cublas_complex_dot_gpu.c)
 
+Complex C/Z GEMV supports N, T, and conjugate-transpose operations with
+host or device scalars and signed vector increments. RTX 3080 tests check
+both precisions against a CPU reference and include zero-scalar cases.
+[Complex GEMV test](tests/cublas_complex_gemv_gpu.c)
+
 ### cuSPARSE COO
 
 COO descriptors carry zero- or one-based row and column indices with 32- or
@@ -691,7 +696,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 213 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. GAT and GATv2 backward, broader RNN configurations and more subquadratic operations remain open. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 214 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. GATv2 backward, broader RNN configurations and more subquadratic operations remain open. [Export audit](tests/audit-cudnn-exports.py)
 
 `cudnnBackendPopulateCudaGraph` records a finalized plan into an empty CUDA
 graph. `cudnnBackendUpdateCudaGraph` replaces captured pointers for the same
@@ -739,6 +744,14 @@ concatenated or averaged heads. The RTX 3080 fixture compares output and
 scores to a CPU implementation for both index widths and seven activations.
 [GAT forward test](tests/cudnn_gnn_mha_gat_cuda.c)
 
+`cudnnGnnMhaGatBackward` computes FP32 node, edge and attention-weight
+gradients. The RTX 3080 test covers mapped edges, dropout, the upstream
+attention gradient, concatenated and averaged heads, and both atomic and
+deterministic workspace paths. The SDK stores logit and probability
+gradients in the two halves of `gradSmScores`. Those scratch values have
+yet to be compared with NVIDIA's implementation.
+[GAT backward test](tests/cudnn_gnn_mha_gat_backward_cuda.c)
+
 `cudnnGnnMhaGatV2Forward` supports FP32 with the same index widths, optional
 edge features and dropout, and concatenated or averaged heads. The RTX 3080
 test checks output, saved activation vectors, logits and softmax against a CPU
@@ -753,7 +766,8 @@ destruction, along with inference buffer and weight queries. The RTX 3080
 test covers projections and biases, a no-projection configuration, residuals,
 non-default sequence axes, variable lengths, clipped attention windows and
 single-query execution. Inference buffer queries omit the training reserve
-size output. Weight queries cover configured projections and biases.
+size output. Weight queries cover projections and biases, with a null
+address and zero tensor metadata for disabled weights.
 Training forward and backward remain open.
 [Legacy MHA test](tests/cudnn_attn_f32_gpu_regression.c) · [NVIDIA cuDNN Advanced API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.1/api/cudnn-adv-library.html)
 

@@ -56,6 +56,7 @@ BLAS_VECTORS_KERNEL = kernels/cublas/vectors.sm_86.cubin
 BLAS_STRSM_BATCHED_KERNEL = kernels/cublas/strsm_batched.sm_86.cubin
 BLAS_GEMM_DOUBLE_KERNEL = kernels/cublas/gemm_double.sm_86.cubin
 BLAS_GEMM_COMPLEX_KERNEL = kernels/cublas/gemm_complex.sm_86.cubin
+BLAS_GEMV_COMPLEX_KERNEL = kernels/cublas/gemv_complex.sm_86.cubin
 DNN_KERNEL = kernels/cudnn/conv2d_f32.sm_86.cubin
 DNN_BACKWARD_KERNEL = kernels/cudnn/conv2d_backward_f32.sm_86.cubin
 DNN_CONV3D_KERNEL = kernels/cudnn/conv3d.sm_86.cubin
@@ -72,6 +73,7 @@ DNN_IM2COL_KERNEL = kernels/cudnn/im2col_f32.sm_86.cubin
 DNN_SPATIAL_KERNEL = kernels/cudnn/spatial_transformer_f32.sm_86.cubin
 DNN_GNN_AGG_KERNEL = kernels/cudnn/gnn_agg_simple_f32.sm_86.cubin
 DNN_GNN_GAT_KERNEL = kernels/cudnn/gnn_mha_gat_f32.sm_86.cubin
+DNN_GNN_GAT_BACKWARD_KERNEL = kernels/cudnn/gnn_mha_gat_backward_f32.sm_86.cubin
 DNN_GNN_GAT_V2_KERNEL = kernels/cudnn/gnn_mha_gat_v2_f32.sm_86.cubin
 DNN_ATTN_KERNEL = kernels/cudnn/multihead_attn_f32.sm_86.cubin
 DNN_B2B_CAUSAL_KERNEL = kernels/cudnn/b2b_causal_conv1d_f32.sm_86.cubin
@@ -96,6 +98,7 @@ DNN_SOURCES += cudnn_lrn.c cudnn_reduce.c cudnn_dropout.c
 DNN_SOURCES += cudnn_seq_data.c cudnn_transform_ex.c cudnn_im2col.c cudnn_normalization.c cudnn_rnn_descriptor.c
 DNN_SOURCES += cudnn_spatial_transformer.c
 DNN_SOURCES += cudnn_gnn_ops.c cudnn_gnn_mha_gat.c cudnn_gnn_mha_gat_v2.c cudnn_ctc.c
+DNN_SOURCES += cudnn_gnn_mha_gat_backward.c
 DNN_SOURCES += cudnn_attn.c
 DNN_SOURCES += cudnn_rnn_execute.c cudnn_rnn_backward_execute.c
 DNN_SOURCES += cudnn_subquadratic_ops.c cudnn_b2b_causal_conv1d_fwd.c
@@ -105,6 +108,7 @@ DNN_HEADERS += kernels/cudnn/dropout_f32_abi.h kernels/cudnn/im2col_f32_abi.h
 DNN_HEADERS += kernels/cudnn/spatial_transformer_f32_abi.h
 DNN_HEADERS += include/cudnn_gnn_ops.h kernels/cudnn/gnn_agg_simple_abi.h
 DNN_HEADERS += include/cudnn_gnn_mha_gat.h kernels/cudnn/gnn_mha_gat_f32_abi.h
+DNN_HEADERS += include/cudnn_gnn_mha_gat_backward.h kernels/cudnn/gnn_mha_gat_backward_f32_abi.h
 DNN_HEADERS += include/cudnn_gnn_mha_gat_v2.h kernels/cudnn/gnn_mha_gat_v2_f32_abi.h
 DNN_HEADERS += include/cudnn_attn.h kernels/cudnn/multihead_attn_f32_abi.h
 DNN_HEADERS += include/cudnn_subquadratic_ops.h kernels/cudnn/b2b_causal_conv1d_f32_abi.h
@@ -142,6 +146,7 @@ all: $(OUT)/cusolver_cholesky_batched_gpu $(OUT)/cusolver_complex_cholesky_gpu $
 all: $(OUT)/cudnn_gnn_mha_gat_v2_cuda $(OUT)/cudnn_attn_f32_gpu_regression $(OUT)/cublas_complex_dot_gpu
 all: $(OUT)/cusparse_spsm_gpu $(OUT)/cusparse_legacy_csr_sort_gpu $(OUT)/cusolver_xgeqrf_generic_gpu
 all: $(OUT)/cudnn_b2b_causal_conv1d_gpu $(OUT)/cudnn_rnn_tanh_f32_cuda $(OUT)/cuda_graph_node_set_params
+all: $(OUT)/cublas_complex_gemv_gpu $(OUT)/cudnn_gnn_mha_gat_backward_cuda
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
 all: $(OUT)/graph_memory $(OUT)/memory_pools $(OUT)/device_max_allocation_size $(OUT)/cusparse_spmv $(OUT)/cusparse_spmm $(OUT)/cusolver_cholesky $(OUT)/cusolver_lu $(OUT)/device_reset $(OUT)/cuda_graph
@@ -537,16 +542,18 @@ $(OUT)/cublaslt_matmul: tests/cublaslt_matmul.c include/cublasLt.h include/cubla
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
 	    $(LOCAL_LINK) -lcublasLt -lcudart -lcuda $(LDFLAGS) -o "$@"
 
-$(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/blas_handle $(OUT)/cublas_dgemm_double_gpu $(OUT)/cublas_complex_gemm_gpu $(OUT)/cublas_complex_dot_gpu: $(OUT)/%: tests/%.c include/cublas_v2.h include/cuComplex.h include/library_types.h include/cuda_runtime_api.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib
+$(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/blas_handle $(OUT)/cublas_dgemm_double_gpu $(OUT)/cublas_complex_gemm_gpu $(OUT)/cublas_complex_dot_gpu $(OUT)/cublas_complex_gemv_gpu: $(OUT)/%: tests/%.c include/cublas_v2.h include/cuComplex.h include/library_types.h include/cuda_runtime_api.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcublas $(LDFLAGS) -o "$@"
 
 $(BLAS): kernels/cublas/gemm_double_abi.h $(BLAS_GEMM_DOUBLE_KERNEL)
 $(BLAS): include/cuComplex.h kernels/cublas/gemm_complex_abi.h $(BLAS_GEMM_COMPLEX_KERNEL)
 $(BLAS): kernels/cublas/reductions_complex_abi.h $(BLAS_REDUCTIONS_COMPLEX_KERNEL)
+$(BLAS): kernels/cublas/gemv_complex_abi.h $(BLAS_GEMV_COMPLEX_KERNEL)
 $(OUT)/cublas_dgemm_double_gpu: $(BLAS_GEMM_DOUBLE_KERNEL)
 $(OUT)/cublas_complex_gemm_gpu: $(BLAS_GEMM_COMPLEX_KERNEL)
 $(OUT)/cublas_complex_dot_gpu: $(BLAS_REDUCTIONS_COMPLEX_KERNEL)
+$(OUT)/cublas_complex_gemv_gpu: $(BLAS_GEMV_COMPLEX_KERNEL)
 
 $(OUT)/cublas_gemm_batched_ex: tests/cublas_gemm_batched_ex.c include/cublas_v2.h include/library_types.h include/cuda_runtime_api.h include/cuda.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
@@ -577,6 +584,10 @@ $(OUT)/cudnn_rnn_lstm_training_f32_cuda: tests/cudnn_rnn_lstm_training_f32_cuda.
 
 $(OUT)/cudnn_gnn_mha_gat_cuda: tests/cudnn_gnn_mha_gat_cuda.c tests/cudnn_gnn_mha_gat_oracle.c tests/cudnn_gnn_mha_gat_oracle.h $(DNN_HEADERS) $(OUT)/libcudnn.dylib $(OUT)/libcudart.dylib $(DNN_GNN_GAT_KERNEL)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" tests/cudnn_gnn_mha_gat_oracle.c \
+	    $(LOCAL_LINK) -lcudart -lcudnn $(LDFLAGS) -o "$@"
+
+$(OUT)/cudnn_gnn_mha_gat_backward_cuda: tests/cudnn_gnn_mha_gat_backward_cuda.c tests/cudnn_gnn_mha_gat_backward_oracle.c tests/cudnn_gnn_mha_gat_backward_oracle.h tests/cudnn_gnn_mha_gat_oracle.c tests/cudnn_gnn_mha_gat_oracle.h $(DNN_HEADERS) $(OUT)/libcudnn.dylib $(OUT)/libcudart.dylib $(DNN_GNN_GAT_KERNEL) $(DNN_GNN_GAT_BACKWARD_KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" tests/cudnn_gnn_mha_gat_backward_oracle.c tests/cudnn_gnn_mha_gat_oracle.c \
 	    $(LOCAL_LINK) -lcudart -lcudnn $(LDFLAGS) -o "$@"
 
 $(OUT)/cudnn_gnn_mha_gat_v2_cuda: tests/cudnn_gnn_mha_gat_v2_cuda.c tests/cudnn_gnn_mha_gat_v2_oracle.c tests/cudnn_gnn_mha_gat_v2_oracle.h $(DNN_HEADERS) $(OUT)/libcudnn.dylib $(OUT)/libcudart.dylib $(DNN_GNN_GAT_V2_KERNEL)
@@ -756,6 +767,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUBLAS_REDUCTIONS_CUBIN="$(abspath $(BLAS_REDUCTIONS_KERNEL))" "$(OUT)/cublas_reductions"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUBLAS_REDUCTIONS_DOUBLE_CUBIN="$(abspath $(BLAS_REDUCTIONS_DOUBLE_KERNEL))" "$(OUT)/cublas_reductions_double"
 	"$(OUT)/cublas_complex_dot_gpu"
+	"$(OUT)/cublas_complex_gemv_gpu"
 	NVK_CUBLASLT_GEMM_CUBIN="$(abspath $(BLASLT_KERNEL))" "$(OUT)/cublaslt_matmul"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" "$(OUT)/cudnn_forward"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_SOFTMAX_CUBIN="$(abspath $(DNN_SOFTMAX_KERNEL))" "$(OUT)/cudnn_softmax"
@@ -781,6 +793,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUDNN_GNN_AGG_SIMPLE_CUBIN="$(abspath $(DNN_GNN_AGG_KERNEL))" "$(OUT)/cudnn_gnn_agg_simple_cuda"
 	NVK_CUDNN_GNN_AGG_SIMPLE_CUBIN="$(abspath $(DNN_GNN_AGG_KERNEL))" "$(OUT)/cudnn_gnn_agg_maxmin_cuda"
 	NVK_CUDNN_GNN_MHA_GAT_CUBIN="$(abspath $(DNN_GNN_GAT_KERNEL))" "$(OUT)/cudnn_gnn_mha_gat_cuda"
+	"$(OUT)/cudnn_gnn_mha_gat_backward_cuda"
 	NVK_CUDNN_GNN_MHA_GAT_V2_CUBIN="$(abspath $(DNN_GNN_GAT_V2_KERNEL))" "$(OUT)/cudnn_gnn_mha_gat_v2_cuda"
 	NVK_CUDNN_ATTN_F32_CUBIN="$(abspath $(DNN_ATTN_KERNEL))" "$(OUT)/cudnn_attn_f32_gpu_regression"
 	NVK_CUDNN_B2B_CAUSAL_CONV1D_CUBIN="$(abspath $(DNN_B2B_CAUSAL_KERNEL))" "$(OUT)/cudnn_b2b_causal_conv1d_gpu"

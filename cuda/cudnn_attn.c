@@ -15,6 +15,8 @@
 #include <string.h>
 #include <unistd.h>
 
+cudnnStatus_t nvk_cudnn_set_empty_weight_tensor(cudnnTensorDescriptor_t descriptor);
+
 #define NVK_CUDNN_ATTN_KERNEL_ENV "NVK_CUDNN_ATTN_F32_CUBIN"
 #define NVK_CUDNN_ATTN_MAX_ELEMENTS UINT64_C(0x80000000)
 #define NVK_CUDNN_ATTN_MAX_TASKS UINT64_C(0x80000000)
@@ -364,10 +366,14 @@ cudnnGetMultiHeadAttnWeights(cudnnHandle_t handle,
   status = get_weight_layout(&snapshot, offsets, sizes, &total_size);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  if (weight_size_in_bytes < total_size || !weights)
+  if (weight_size_in_bytes < total_size || (total_size && !weights))
     return CUDNN_STATUS_BAD_PARAM;
-  if (sizes[weight_kind] == 0)
-    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (!sizes[weight_kind]) {
+    status = nvk_cudnn_set_empty_weight_tensor(weight_desc);
+    if (status == CUDNN_STATUS_SUCCESS)
+      *weight_address = NULL;
+    return status;
+  }
 
   const bool is_bias = weight_kind >= CUDNN_MH_ATTN_Q_BIASES;
   const int projected_size = is_bias

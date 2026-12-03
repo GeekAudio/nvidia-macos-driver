@@ -270,6 +270,31 @@ static void run_no_projection_case(cudnnHandle_t handle,
   if (weight_bytes != 0 || workspace_bytes != 0)
     fail("no-projection buffer query", "expected zero weights/workspace");
 
+  cudnnTensorDescriptor_t weight_desc = NULL;
+  CUDNN(cudnnCreateTensorDescriptor(&weight_desc));
+  const cudnnMultiHeadAttnWeightKind_t kinds[] = {
+      CUDNN_MH_ATTN_Q_WEIGHTS, CUDNN_MH_ATTN_O_BIASES};
+  const int nonempty_dims[] = {1, 2, 2}, nonempty_strides[] = {4, 2, 1};
+  for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+    CUDNN(cudnnSetTensorNdDescriptor(weight_desc, CUDNN_DATA_FLOAT, 3,
+                                    nonempty_dims, nonempty_strides));
+    size_t size = SIZE_MAX;
+    CUDNN(cudnnGetTensorSizeInBytes(weight_desc, &size));
+    if (size != 4 * sizeof(float))
+      fail("weight metadata", "descriptor reuse did not restore its size");
+    void *address = device_q;
+    CUDNN(cudnnGetMultiHeadAttnWeights(handle, attn, kinds[i], 0, NULL,
+                                      weight_desc, &address));
+    cudnnDataType_t type;
+    int rank = -1, dims[] = {-1, -1, -1}, strides[] = {-1, -1, -1};
+    CUDNN(cudnnGetTensorNdDescriptor(weight_desc, 3, &type, &rank, dims, strides));
+    CUDNN(cudnnGetTensorSizeInBytes(weight_desc, &size));
+    if (address || rank != 3 || size || dims[0] || dims[1] || dims[2] ||
+        strides[0] || strides[1] || strides[2])
+      fail("absent weight query", "expected a null address and zero tensor metadata");
+  }
+  CUDNN(cudnnDestroyTensorDescriptor(weight_desc));
+
   float host_output[BATCH * Q_TIME * OUTPUTS];
   float expected[BATCH * Q_TIME * OUTPUTS];
   for (int i = 0; i < BATCH * Q_TIME * OUTPUTS; ++i)

@@ -77,6 +77,11 @@ cudnnSetTensorNdDescriptor(cudnnTensorDescriptor_t candidate,
   return CUDNN_STATUS_SUCCESS;
 }
 
+cudnnStatus_t nvk_cudnn_set_empty_weight_tensor(cudnnTensorDescriptor_t descriptor) {
+  const int zeros[3] = {0};
+  return cudnnSetTensorNdDescriptor(descriptor, CUDNN_DATA_FLOAT, 3, zeros, zeros);
+}
+
 CUresult cuCtxGetCurrent(CUcontext *context) {
   if (!context)
     return CUDA_ERROR_INVALID_VALUE;

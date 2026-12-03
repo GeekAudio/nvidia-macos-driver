@@ -157,8 +157,9 @@ The unified SDPA forward operation uses FP32 accumulation with FP32, FP16,
 or BF16 tensor storage. It supports dense and grouped-query attention,
 optional device sequence lengths for padding, top-left and bottom-right
 causal or sliding-window masks, a host or device attention scale, and FP32
-softmax statistics. The operation runs on the handle
-stream and supports CUDA Graph capture.
+softmax statistics. The Backend backward descriptor consumes the saved O and
+natural-log LSE to produce dQ, dK and dV. Inputs and gradients use the
+handle stream and support CUDA Graph capture.
 
 Use `make -C cuda test-cudnn-sdpa` or the SDK's `bin/cudnn_sdpa` for the
 Backend test. Use `make -C cuda test-cudnn-sdpa-frontend` with the official

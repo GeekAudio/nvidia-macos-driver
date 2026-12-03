@@ -658,6 +658,11 @@ for sdpa_file in sdpa_forward.cu sdpa_forward.ptx sdpa_forward.sm_86.cubin sdpa_
 done
 copy_source cuda/kernels/cudnn/rebuild-sdpa-forward.sh \
     cuda/kernels/cudnn/rebuild-sdpa-forward.sh 755
+for sdpa_file in sdpa_device.h sdpa_backward.cu sdpa_backward.ptx sdpa_backward.sm_86.cubin sdpa_backward_abi.h; do
+    copy_source "cuda/kernels/cudnn/$sdpa_file" "cuda/kernels/cudnn/$sdpa_file"
+done
+copy_source cuda/kernels/cudnn/rebuild-sdpa-backward.sh \
+    cuda/kernels/cudnn/rebuild-sdpa-backward.sh 755
 for pointwise_file in pointwise_f32.cu pointwise_f32.ptx pointwise_f32.sm_86.cubin pointwise_abi.h; do
     copy_source "cuda/kernels/cudnn/$pointwise_file" "cuda/kernels/cudnn/$pointwise_file"
 done
@@ -1180,7 +1185,7 @@ verify_nvptx_fixture "$sdpa_fixture.ptx" nvk_cudnn_sdpa_forward
 grep -Fqx '.version 7.1' "$sdpa_fixture.ptx" ||
     fail 'cuDNN SDPA PTX fixture version changed'
 verify_sha256 "${sdpa_fixture}.cu" \
-    17382a79afe95aff401d6947291cefd04e244b5663ad574b05be27e699872c5e
+    ac9bd463f887451d0b7841ffa6864e529568bda0d6bb376db91789387278c457
 verify_sha256 "${sdpa_fixture}.ptx" \
     009c4d3da6a0ae60374736bb511c381e92ba6286e27c4caa479567bf002324fc
 verify_sha256 "${sdpa_fixture}.sm_86.cubin" \
@@ -1194,6 +1199,30 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --ptx "$sdpa_fixture.ptx" --cubin "$sdpa_fixture.sm_86.cubin" ||
     fail 'cuDNN SDPA PTX/cubin ABI verification failed'
 
+
+sdpa_backward_fixture="$REPO_ROOT/cuda/kernels/cudnn/sdpa_backward"
+grep -Fqx '.version 7.1' "$sdpa_backward_fixture.ptx" ||
+    fail 'cuDNN SDPA backward PTX fixture version changed'
+verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/sdpa_device.h" \
+    7c2241a771627c7ba75837f1009c821cca35065afa9043fadbfef8cc1c9c897c
+verify_sha256 "${sdpa_backward_fixture}.cu" \
+    72dbef0fbcd546f3ff98f1706e276afb13a891d81e97aeb2ad56ff77959b3ea4
+verify_sha256 "${sdpa_backward_fixture}.ptx" \
+    056d1bc0f84e6b534a663929b73e4be2ac00f2615b4fb0531f3363048db093ce
+verify_sha256 "${sdpa_backward_fixture}.sm_86.cubin" \
+    507fa4423802e086d3ae0dbfcd6c173a350fa82c3b136d252cdb3f84359d97a9
+verify_sha256 "${sdpa_backward_fixture}_abi.h" \
+    2a5d2db9303ed10b5ea0530f02349e38f325fdf3050f8273c19d84f616d808d9
+verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/rebuild-sdpa-backward.sh" \
+    28e631c151aa942f2adaf5bc4236efd6b5cc1f4ce06663843650668a7a26accb
+for gradient in q k v; do
+    entry="nvk_cudnn_sdpa_backward_$gradient"
+    verify_nvptx_fixture "$sdpa_backward_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 688 \
+        --ptx "$sdpa_backward_fixture.ptx" --cubin "$sdpa_backward_fixture.sm_86.cubin" ||
+        fail "cuDNN SDPA backward PTX/cubin ABI verification failed: $entry"
+done
 
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
     nvk_cudnn_activation_f32_v2 7
@@ -1575,7 +1604,7 @@ The official Frontend backward normalization example is included as
 `tests/cudnn_norm_backward_frontend.cpp`; build it with the same official
 include flags using `make -C cuda test-cudnn-norm-backward-frontend`.
 
-Run `bin/cudnn_sdpa` for the Backend SDPA regression. The same source
+Run `bin/cudnn_sdpa` for the Backend SDPA forward and backward regression. The same source
 exercises NVIDIA Frontend with `-DNVK_TEST_FRONTEND` and the official
 headers, or through `make -C cuda test-cudnn-sdpa-frontend`.
 
@@ -2080,6 +2109,12 @@ for relative_file in \
     cuda/kernels/cudnn/sdpa_forward.sm_86.cubin \
     cuda/kernels/cudnn/sdpa_forward_abi.h \
     cuda/kernels/cudnn/rebuild-sdpa-forward.sh \
+    cuda/kernels/cudnn/sdpa_device.h \
+    cuda/kernels/cudnn/sdpa_backward.cu \
+    cuda/kernels/cudnn/sdpa_backward.ptx \
+    cuda/kernels/cudnn/sdpa_backward.sm_86.cubin \
+    cuda/kernels/cudnn/sdpa_backward_abi.h \
+    cuda/kernels/cudnn/rebuild-sdpa-backward.sh \
     cuda/kernels/cudnn/rebuild-norm-backward.sh \
     tests/cudnn_pooling.c \
     cuda/cudnn_api.c \

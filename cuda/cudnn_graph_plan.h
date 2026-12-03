@@ -26,7 +26,8 @@ typedef enum nvk_cudnn_graph_op_kind {
     NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD = 10,
     NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD = 11,
     NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD = 12,
-    NVK_CUDNN_GRAPH_SDPA_FORWARD = 13
+    NVK_CUDNN_GRAPH_SDPA_FORWARD = 13,
+    NVK_CUDNN_GRAPH_SDPA_BACKWARD = 14
 } nvk_cudnn_graph_op_kind;
 
 typedef struct nvk_cudnn_tensor_view {
@@ -135,6 +136,7 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_tensor_view sdpa_seq_kv;
     nvk_cudnn_sdpa_band_view sdpa_bands[NVK_SDPA_BAND_SIDES];
     bool sdpa_stats_log2;
+    nvk_cudnn_tensor_view sdpa_dq, sdpa_dk, sdpa_dv, sdpa_dout;
 
     nvk_cudnn_convolution_view convolution;
     nvk_cudnn_matmul_view matmul;
@@ -172,6 +174,10 @@ enum {
     NVK_CUDNN_GRAPH_SDPA_RIGHT_BOUND,
     NVK_CUDNN_GRAPH_SDPA_RIGHT_SEQ_Q,
     NVK_CUDNN_GRAPH_SDPA_RIGHT_SEQ_KV,
+    NVK_CUDNN_GRAPH_SDPA_DQ,
+    NVK_CUDNN_GRAPH_SDPA_DK,
+    NVK_CUDNN_GRAPH_SDPA_DV,
+    NVK_CUDNN_GRAPH_SDPA_DOUT,
     NVK_CUDNN_GRAPH_TENSOR_ROLES
 };
 
@@ -188,7 +194,8 @@ static inline nvk_cudnn_tensor_view *nvk_cudnn_graph_tensor_at(
         &node->sdpa_bands[NVK_SDPA_BAND_LEFT].fill, &node->sdpa_bands[NVK_SDPA_BAND_LEFT].bound,
         &node->sdpa_bands[NVK_SDPA_BAND_LEFT].seq_q, &node->sdpa_bands[NVK_SDPA_BAND_LEFT].seq_kv,
         &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].fill, &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].bound,
-        &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].seq_q, &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].seq_kv};
+        &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].seq_q, &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].seq_kv,
+        &node->sdpa_dq, &node->sdpa_dk, &node->sdpa_dv, &node->sdpa_dout};
     return roles[role];
 }
 

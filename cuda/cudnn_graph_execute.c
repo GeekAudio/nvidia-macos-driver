@@ -70,7 +70,10 @@ typedef struct prepared_graph_node {
   cudnnConvolutionDescriptor_t convolution;
   pointwise_arguments pointwise;
   matmul_arguments matmul;
-  nvk_cudnn_sdpa_forward_params sdpa_forward;
+  union {
+    nvk_cudnn_sdpa_forward_params sdpa_forward;
+    nvk_cudnn_sdpa_backward_params sdpa_backward;
+  };
   nvk_cudnn_norm_forward_params norm_forward;
   nvk_cudnn_norm_backward_params norm_backward;
   double epsilon, momentum;
@@ -607,6 +610,25 @@ static cudnnStatus_t prepare_sdpa_arguments(const nvk_cudnn_graph_node_view *nod
                                              &params->bands[side]);
     if (status != CUDNN_STATUS_SUCCESS)
       return status;
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t prepare_sdpa_backward_arguments(
+    const nvk_cudnn_graph_node_view *node, const graph_tensor_binding *bindings,
+    size_t count, nvk_cudnn_sdpa_backward_params *params)
+{
+  cudnnStatus_t status = prepare_sdpa_arguments(node, bindings, count, &params->attention);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  const nvk_cudnn_tensor_view *tensors[] = {
+      &node->sdpa_dq, &node->sdpa_dk, &node->sdpa_dv, &node->sdpa_dout};
+  for (size_t role = 0; role < NVK_SDPA_GRADIENT_COUNT; ++role) {
+    const nvk_cudnn_tensor_view *tensor = tensors[role];
+    params->addresses[role] = (uintptr_t)resolve_tensor(bindings, count, tensor);
+    params->types[role] = (uint32_t)tensor->data_type;
+    for (size_t d = 0; d < 4; ++d)
+      params->strides[role][d] = (uint64_t)tensor->strides[d];
   }
   return CUDNN_STATUS_SUCCESS;
 }
@@ -1445,6 +1467,7 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
   case NVK_CUDNN_GRAPH_BATCHNORM_TRAINING:
   case NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD:
   case NVK_CUDNN_GRAPH_SDPA_FORWARD:
+  case NVK_CUDNN_GRAPH_SDPA_BACKWARD:
     return CUDNN_STATUS_SUCCESS; // All tensor geometry was checked at plan creation.
   case NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD:
     return node->workspace_size == 0 ? CUDNN_STATUS_SUCCESS
@@ -1497,6 +1520,11 @@ static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
     if (node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING ||
         node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD) {
       status = nvk_cudnn_batchnorm_training_prepare(handle);
+      if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    }
+    if (node.op_kind == NVK_CUDNN_GRAPH_SDPA_BACKWARD) {
+      status = nvk_cudnn_graph_sdpa_backward_prepare(handle);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
@@ -1714,6 +1742,9 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
   case NVK_CUDNN_GRAPH_BATCHNORM_TRAINING:
   case NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD:
     return execute_batchnorm_training(handle, node, prepared, bindings, binding_count);
+  case NVK_CUDNN_GRAPH_SDPA_BACKWARD:
+    return nvk_cudnn_graph_sdpa_backward_launch(handle, &prepared->sdpa_backward,
+                                                (uint32_t)node->x.dimensions[0]);
   case NVK_CUDNN_GRAPH_SDPA_FORWARD: {
     const uint32_t rows = (uint32_t)(node->x.dimensions[0] * node->x.dimensions[1] *
                                      node->x.dimensions[2]);
@@ -1869,6 +1900,12 @@ static cudnnStatus_t nvk_cudnn_backend_execute_impl(
       }
       prepared[index].epsilon = epsilon;
       prepared[index].momentum = momentum;
+    }
+    if (node.op_kind == NVK_CUDNN_GRAPH_SDPA_BACKWARD) {
+      status = prepare_sdpa_backward_arguments(&node, bindings, binding_count,
+                                                &prepared[index].sdpa_backward);
+      if (status != CUDNN_STATUS_SUCCESS)
+        goto cleanup;
     }
     if (node.op_kind == NVK_CUDNN_GRAPH_SDPA_FORWARD) {
       status = prepare_sdpa_arguments(&node, bindings, binding_count, &prepared[index].sdpa_forward);

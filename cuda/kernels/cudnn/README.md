@@ -263,3 +263,17 @@ Run `./cuda/kernels/cudnn/rebuild-sdpa-forward.sh` with LLVM NVPTX, the
 parameter ABI, and reproducible PTX/cubin bytes. The SDK packager verifies
 the fixture hashes and ABI. `NVK_CUDNN_SDPA_FORWARD_CUBIN` can override the
 bundled cubin for local tests.
+
+
+## Unified SDPA backward
+
+The `nvk_cudnn_sdpa_backward_q`, `_k`, and `_v` entries take one 688-byte
+parameter block defined in `sdpa_backward_abi.h`. Each gradient tile has
+a single owning block. The kernels recompute the probabilities from Q, K
+and saved natural-log LSE. They use saved O and dO for the row-wise
+softmax derivative and reuse the forward padding and band geometry.
+
+Run `./cuda/kernels/cudnn/rebuild-sdpa-backward.sh` to reproduce the
+PTX 7.1 and sm_86 images with LLVM NVPTX and nvJitLink. The SDK verifies
+all three entry ABIs. `NVK_CUDNN_SDPA_BACKWARD_CUBIN` overrides the
+bundled image for local testing.

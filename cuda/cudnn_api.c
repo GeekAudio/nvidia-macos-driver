@@ -14,6 +14,7 @@
 #include "kernels/cublaslt/gemm_type_codes.h"
 #include "kernels/cudnn/norm_forward_abi.h"
 #include "kernels/cudnn/sdpa_forward_abi.h"
+#include "kernels/cudnn/sdpa_backward_abi.h"
 #include "kernels/cudnn/norm_backward_abi.h"
 #include "kernels/cudnn/softmax_f32_abi.h"
 
@@ -112,6 +113,8 @@ struct cudnnContext {
   CUfunction bn_graph_function;
   CUmodule sdpa_forward_module;
   CUfunction sdpa_forward_function;
+  CUmodule sdpa_backward_module;
+  CUfunction sdpa_backward_functions[NVK_SDPA_DO];
   CUmodule norm_forward_module;
   CUfunction norm_forward_function;
   CUmodule norm_backward_module;
@@ -898,6 +901,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
                                   : CUDA_SUCCESS;
   CUresult graph_bn_cleanup = handle->bn_graph_module
       ? cuModuleUnload(handle->bn_graph_module) : CUDA_SUCCESS;
+  CUresult sdpa_backward_cleanup = handle->sdpa_backward_module
+      ? cuModuleUnload(handle->sdpa_backward_module) : CUDA_SUCCESS;
   CUresult sdpa_forward_cleanup = handle->sdpa_forward_module
       ? cuModuleUnload(handle->sdpa_forward_module) : CUDA_SUCCESS;
   CUresult norm_forward_cleanup = handle->norm_forward_module
@@ -934,6 +939,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
     return map_driver_error(training_cleanup);
   if (graph_bn_cleanup != CUDA_SUCCESS)
     return map_driver_error(graph_bn_cleanup);
+  if (sdpa_backward_cleanup != CUDA_SUCCESS)
+    return map_driver_error(sdpa_backward_cleanup);
   if (sdpa_forward_cleanup != CUDA_SUCCESS)
     return map_driver_error(sdpa_forward_cleanup);
   if (norm_forward_cleanup != CUDA_SUCCESS)
@@ -2116,6 +2123,64 @@ cudnnStatus_t nvk_cudnn_graph_batchnorm_launch(
   void *args[] = {(void *)params};
   return map_driver_error(cuLaunchKernel(handle->bn_graph_function, blocks,
       1, 1, threads, 1, 1, 0, (CUstream)handle->stream, args, NULL));
+}
+
+cudnnStatus_t nvk_cudnn_graph_sdpa_backward_prepare(cudnnHandle_t candidate) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS || handle->sdpa_backward_module)
+    return status;
+  static const char *const candidates[] = {
+      "../kernels/cudnn/sdpa_backward.sm_86.cubin",
+      "../cuda/kernels/cudnn/sdpa_backward.sm_86.cubin",
+      "kernels/cudnn/sdpa_backward.sm_86.cubin",
+      "../share/nvk-cuda/kernels/cudnn/sdpa_backward.sm_86.cubin"};
+  char path[PATH_MAX];
+  if (!find_library_kernel_path(path, sizeof(path), "NVK_CUDNN_SDPA_BACKWARD_CUBIN",
+                                candidates, sizeof(candidates) / sizeof(candidates[0]), true))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  CUmodule module = NULL;
+  CUresult result = cuModuleLoad(&module, path);
+  if (result != CUDA_SUCCESS)
+    return map_driver_error(result);
+  static const char *const entries[] = {
+      "nvk_cudnn_sdpa_backward_q", "nvk_cudnn_sdpa_backward_k", "nvk_cudnn_sdpa_backward_v"};
+  CUfunction functions[NVK_SDPA_DO];
+  for (size_t i = 0; i < NVK_SDPA_DO; ++i) {
+    result = load_single_parameter_kernel(module, entries[i],
+                                           sizeof(nvk_cudnn_sdpa_backward_params), &functions[i]);
+    if (result != CUDA_SUCCESS) {
+      (void)cuModuleUnload(module);
+      return map_driver_error(result);
+    }
+  }
+  memcpy(handle->sdpa_backward_functions, functions, sizeof(functions));
+  handle->sdpa_backward_module = module;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+cudnnStatus_t nvk_cudnn_graph_sdpa_backward_launch(
+    cudnnHandle_t candidate, const nvk_cudnn_sdpa_backward_params *params, uint32_t batches) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!handle->sdpa_backward_module)
+    return CUDNN_STATUS_NOT_INITIALIZED;
+  const nvk_cudnn_sdpa_forward_params *a = &params->attention;
+  const uint32_t rows[] = {batches * a->query_heads * a->query_length,
+                           batches * a->key_heads * a->kv_length,
+                           batches * a->value_heads * a->kv_length};
+  const uint32_t width[] = {a->qk_depth, a->qk_depth, a->value_depth};
+  void *args[] = {(void *)params};
+  for (size_t i = 0; i < NVK_SDPA_DO; ++i) {
+    const unsigned columns = 1 + (width[i] - 1) / NVK_CUDNN_SDPA_THREADS;
+    CUresult result = cuLaunchKernel(handle->sdpa_backward_functions[i], rows[i], columns, 1,
+        NVK_CUDNN_SDPA_THREADS, 1, 1, 0, (CUstream)handle->stream, args, NULL);
+    if (result != CUDA_SUCCESS)
+      return map_driver_error(result);
+  }
+  return CUDNN_STATUS_SUCCESS;
 }
 
 cudnnStatus_t nvk_cudnn_graph_sdpa_forward_prepare(cudnnHandle_t candidate) {

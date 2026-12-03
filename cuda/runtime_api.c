@@ -509,13 +509,17 @@ cudaError_t CUDARTAPI cudaGetDeviceProperties_v2(struct cudaDeviceProp *prop,
 
 cudaError_t CUDARTAPI cudaMalloc(void **device_pointer, size_t bytes)
 {
-    if (!device_pointer || bytes == 0)
+    if (!device_pointer)
         return remember_error(cudaErrorInvalidValue);
 
     cudaError_t error = cuda_runtime_ensure_context();
     if (error != cudaSuccess)
         return error;
 
+    if (!bytes) {
+        *device_pointer = NULL;
+        return cudaSuccess;
+    }
     CUdeviceptr address = 0;
     CUresult result = cuMemAlloc_v2(&address, bytes);
     if (result != CUDA_SUCCESS)

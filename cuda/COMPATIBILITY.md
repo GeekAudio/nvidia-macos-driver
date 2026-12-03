@@ -21,6 +21,7 @@ NVIDIA identifies CUDA 10.2 as the final CUDA Toolkit release for macOS. Current
 | cuBLASLt-compatible library (`libcublasLt_nvk.dylib`) | 16 exported cuBLASLt entry points for handles, matrix layouts, matmul descriptors/preferences, one heuristic candidate, and matrix multiplication. The GEMM path uses a dedicated `sm_86` image. | A/B must share FP32, FP16, or BF16 type; C/D must share a type that matches A/B or is FP32. It supports FP32 compute/scale, row/column-major 2D layouts, transpose, strided batches and documented broadcasting, default epilogue, host scalar mode, and one zero-workspace algorithm. Other compute/scale modes, types, epilogues, pointer modes, batch modes, preferences, and algorithms are unsupported. |
 | cuDNN-compatible library (`libcudnn_nvk.dylib`) | Legacy cuDNN 9 C subset for FP32 convolution forward, backward-data, and backward-filter; FP32 Softmax forward/backward; FP32 rank-4 activations and 2D pooling forward/backward, and FP32 batch normalization inference, training and backward. A limited Backend C graph path supports convolution, matmul, pointwise ADD/MUL/ReLU, and batch normalization inference and training forward/backward. Convolution uses contiguous rank-4 NCHW/OIHW with symmetric 2D padding and inferred groups. Matmul supports FP32 ranks 2–4, row- or column-major final matrix axes with positive nonoverlapping strides and optional pitch, and broadcast leading batch axes. Pointwise supports contiguous rank-3/4 output and broadcast inputs. Heuristic A/INSTANT and engine index 0 produce plans with virtual intermediates, aligned workspace, and variant packs. | Backend C hardware checks covered a shuffled conv+bias+ReLU graph (90 outputs), standalone backward-data (32), backward-filter (54), rank-2 matmul (4), rank-3 broadcast/transposed/pitched matmul (8), rank-3 interleaved output batches (12), and rank-4 two-axis broadcast matmul+bias+ReLU (24). Mismatched shapes/types, nonzero matmul padding, undersized spans, aliasing, pointer-range errors, and colliding output batches were rejected. Legacy activation passed the RTX 3080 ReLU forward/backward tests for NCHW/NHWC strides, alpha/beta, NaN policies, signed zeros, zero-beta NaN targets, exact in-place aliases, and pre-write rejection; all CPU-reference values matched exactly. Sigmoid, tanh, clipped ReLU, ELU and Swish passed the forward and gradient cases below. Standalone IDENTITY, non-FP32 data, and layouts outside the positive-stride rank-4 subset are unsupported. The graph API remains FP32 for matmul and its documented layouts/zero-padding only; dynamic shapes, run-only intermediates, other engine indices, and the full cuDNN training ecosystem are not implemented or established. |
 | cuFFT-compatible library (`libcufft_nvk.dylib`) | FP32 `cufftPlan1d`, `cufftSetStream`, `cufftExecC2C`, `cufftExecR2C`, `cufftExecC2R`, and `cufftDestroy`. Supports contiguous batches, in-place and out-of-place transforms, radix-2 lengths, and direct DFT for non-power-of-two lengths through 512. | Tested lengths include 1, 7, 15, 16, 511, and 65,536. Radix-2 plan sizes are bounded by device allocation, grid, and 32-bit kernel indexing limits. One-dimensional single precision only. Double precision, multidimensional plans, other cuFFT APIs, and non-power-of-two lengths above 512 are unsupported. |
+| cuSPARSE-compatible library (`libcusparse_nvk.dylib`) | Generic FP32 and FP64 CSR and CSC SpMV. Each index array can use signed 32- or 64-bit storage. Supports zero and one-based indices, host and device scalars, and non-transpose and transpose (including real conjugate-transpose). The call uses zero external workspace. | Native macOS C client built against the official cuSPARSE 12.5.10.65 and CUDA 12.9 headers. RTX 3080 checks include unsorted indices, empty and long compressed segments, dense guards, insufficient output storage, pointer overlap, and pinned transfers ordered by cross-stream events. The scatter path uses atomics and permits floating-point order variation. Other sparse operations, types and layouts require separate support. |
 
 ### CUDA application paths exercised on GA102
 
@@ -54,6 +55,21 @@ NVIDIA's unmodified `jitLto.cpp` from CUDA Samples v12.9 compiles a SAXPY kernel
 
 A second client checked 257 integer results and input/output guards on an explicit stream for each of three paths. It linked two PTX modules from memory and a file, linked two NVRTC LTO IR modules to cubin, and requested linked PTX from those IR modules before passing it to another nvJitLink handle to produce cubin. The linked PTX size included its terminating NUL. Invalid options and a missing architecture returned the vendor errors with handles that allowed log retrieval and destruction. Empty logs reported zero bytes and their getters wrote one NUL. [Public linker test](tests/nvjitlink_public.c)
 
+### cuSPARSE SpMV hardware validation
+
+The test exercises seven CSR and CSC configurations with 1,543 outputs in
+total. FP32 maximum absolute error was below 1.53e−7 and FP64 below 5.56e−15
+against double-precision CPU accumulation. The test covers 32/64-bit arrays
+with independent widths, zero and one-based indices, long and empty compressed
+segments, transposed multiplication and nonzero beta. Device scalars were
+uploaded on one nonblocking stream, consumed on another, and followed by
+event-ordered readback. An undersized destination, overlapping input and
+output, and an unreadable scalar were rejected before enqueue. The pinned
+NVIDIA CSR sample also built and ran without source changes. It allocates the
+reported workspace unconditionally, so the Runtime returns success and a
+null pointer for zero-byte `cudaMalloc`.
+[SpMV test](tests/cusparse_spmv.c) · [NVIDIA CSR sample](https://github.com/NVIDIA/CUDALibrarySamples/blob/6b378d54ad7dad3ce79b84339189b2c403582fd9/cuSPARSE/spmv_csr/spmv_csr_example.c)
+
 ### cuDNN API coverage
 
 The x86_64 library exports 59 distinct names from the 239 public C functions in the six audited cuDNN 9.28.1 component headers. This count measures symbol availability. For example, the same Backend descriptor API accepts the tested convolution, matmul and pointwise graphs while other operation types remain unsupported. The ADV, GNN and subquadratic component functions remain outside this subset.
@@ -84,7 +100,7 @@ The two Driver entry-point ABIs and the Runtime query share 82 versioned entries
 
 ## Features outside this scope
 
-Open compatibility areas include native macOS `nvcc`, the rest of NVRTC, CUDA Graph capture/replay, GPU event timing, compressed and PTX-only fatbins, additional CUDA Driver and Runtime APIs, and broader cuBLAS and cuDNN coverage. cuSPARSE, cuSOLVER and a CUDA-enabled PyTorch backend also remain open. Framework evidence below identifies the tested backend, operations and model configuration.
+Open compatibility areas include native macOS `nvcc`, the rest of NVRTC, CUDA Graph capture/replay, GPU event timing, compressed and PTX-only fatbins, additional CUDA Driver and Runtime APIs, and broader cuBLAS and cuDNN coverage. cuSPARSE SpMM, SpGEMM and triangular solvers, cuSOLVER and a CUDA-enabled PyTorch backend also remain open. Framework evidence below identifies the tested backend, operations and model configuration.
 
 `VK_NVX_binary_import` is registered by Vulkan but marked **not ratified** by Khronos. NVIDIA's cubin compatibility guarantees are tied to NVIDIA-produced binaries. Treat results as specific to the tested NVK library, cubin, architecture, and workload. [Vulkan extension reference](https://docs.vulkan.org/refpages/latest/refpages/source/VK_NVX_binary_import.html) · [CUDA binary compatibility](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/cuda-platform.html#binary-compatibility)
 

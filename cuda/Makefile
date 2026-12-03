@@ -11,6 +11,7 @@ BLAS = $(OUT)/libcublas_nvk.dylib
 BLASLT = $(OUT)/libcublasLt_nvk.dylib
 DNN = $(OUT)/libcudnn_nvk.dylib
 FFT = $(OUT)/libcufft_nvk.dylib
+SPARSE = $(OUT)/libcusparse_nvk.dylib
 NVVM = $(OUT)/libnvvm_nvk.dylib
 NVVM_HEADERS = nvvm_compile_internal.h nvvm_wire.h include/nvvm.h
 NVRTC = $(OUT)/libnvrtc_nvk.dylib
@@ -41,19 +42,19 @@ DNN_BATCHNORM_GRAPH_KERNEL = kernels/cudnn/batchnorm_graph_f32.sm_86.cubin
 DNN_BATCHNORM_TRAINING_KERNEL = kernels/cudnn/batchnorm_training_f32.sm_86.cubin
 DNN_POOLING_KERNEL = kernels/cudnn/pooling_f32.sm_86.cubin
 DNN_SOURCES = cudnn_api.c cudnn_error.c cudnn_backend.c cudnn_graph_plan.c cudnn_graph_execute.c cudnn_pointwise.c cudnn_pooling.c
-DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/batchnorm_inference_f32_abi.h kernels/cudnn/batchnorm_training_f32_abi.h kernels/cudnn/batchnorm_graph_f32_abi.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
+DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h include/library_types.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/batchnorm_inference_f32_abi.h kernels/cudnn/batchnorm_training_f32_abi.h kernels/cudnn/batchnorm_graph_f32_abi.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
 WARNINGS = -Wall -Wextra -Werror
 LOCAL_LINK = -L"$(OUT)" -Wl,-rpath,@loader_path
 DRIVER_SOURCES = backend.c va_guard.c cuda_subset.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c driver_entrypoints.c
 RUNTIME_SOURCES = runtime_api.c runtime_entrypoints.c runtime_launch.c runtime_pci.c runtime_pitched_alloc.c runtime_copy2d.c runtime_capabilities.c runtime_host_register.c runtime_occupancy.c fatbin_image.c
 ELF_HOST = ../dlss/elfhost.c ../dlss/lnxlibc.c
 ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
-ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libnvvm.dylib $(OUT)/libnvrtc.dylib $(OUT)/libnvJitLink.dylib
+ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libcusparse.dylib $(OUT)/libnvvm.dylib $(OUT)/libnvrtc.dylib $(OUT)/libnvJitLink.dylib
 
 .PHONY: all test test-driver-proc-address test-cudnn-pooling test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
-all: $(OUT)/device_max_allocation_size
+all: $(OUT)/device_max_allocation_size $(OUT)/cusparse_spmv
 all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublas_gemm_batched_ex $(OUT)/cublas_strsm_batched $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_activation $(OUT)/cudnn_batchnorm $(OUT)/cudnn_graph $(OUT)/cudnn_pooling $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/legacy_argument_sizes $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin $(OUT)/host_register $(OUT)/driver_proc_address $(OUT)/nvrtc_compile_run $(NVRTC_WORKER) $(NVJITLINK_WORKER) $(OUT)/nvrtc_lto $(OUT)/nvjitlink_public
 
 $(OUT):
@@ -76,12 +77,12 @@ $(RUNTIME): Makefile $(RUNTIME_SOURCES) runtime_internal.h cubin_elf.h fatbin_im
 	    '-Wl,-exported_symbol,_cuda[A-Z]*' '-Wl,-exported_symbol,___cuda*' \
 	    $(RUNTIME_SOURCES) $(LOCAL_LINK) -lcuda_nvk $(LDFLAGS) -o "$@"
 
-$(BLAS): Makefile cublas_api.c include/cublas_v2.h include/cuda_runtime_api.h cuda_subset.h kernels/cublas/strsm_batched_abi.h kernels/cublaslt/gemm_batched_ptrarray_abi.h kernels/cublaslt/gemm_type_codes.h $(BLAS_BATCHED_KERNEL) $(BLAS_STRSM_BATCHED_KERNEL) $(RUNTIME) $(LIB)
+$(BLAS): Makefile cublas_api.c include/cublas_v2.h include/library_types.h include/cuda_runtime_api.h cuda_subset.h kernels/cublas/strsm_batched_abi.h kernels/cublaslt/gemm_batched_ptrarray_abi.h kernels/cublaslt/gemm_type_codes.h $(BLAS_BATCHED_KERNEL) $(BLAS_STRSM_BATCHED_KERNEL) $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcublas_nvk.dylib '-Wl,-exported_symbol,_cublas*' \
 	    cublas_api.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
-$(BLASLT): Makefile cublaslt_desc.c cublaslt_matmul.c cublaslt_internal.h cublaslt_overlap.h kernels/cublaslt/gemm_abi.h include/cublasLt.h include/cublas_v2.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
+$(BLASLT): Makefile cublaslt_desc.c cublaslt_matmul.c cublaslt_internal.h cublaslt_overlap.h kernels/cublaslt/gemm_abi.h include/cublasLt.h include/cublas_v2.h include/library_types.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcublasLt_nvk.dylib '-Wl,-exported_symbol,_cublasLt*' \
 	    cublaslt_desc.c cublaslt_matmul.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
@@ -101,6 +102,18 @@ $(FFT): Makefile cufft_api.c kernels/cufft/fft32_abi.h include/cufft.h include/c
 
 $(OUT)/libcufft.dylib: $(FFT)
 	ln -sfn libcufft_nvk.dylib "$@"
+
+$(SPARSE): Makefile cusparse_api.c kernels/cusparse/spmv_abi.h include/cusparse.h include/library_types.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
+	    -Wl,-install_name,@rpath/libcusparse_nvk.dylib '-Wl,-exported_symbol,_cusparse*' \
+	    cusparse_api.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
+
+$(OUT)/libcusparse.dylib: $(SPARSE)
+	ln -sfn libcusparse_nvk.dylib "$@"
+
+$(OUT)/cusparse_spmv: tests/cusparse_spmv.c include/cusparse.h include/library_types.h $(OUT)/libcusparse.dylib $(OUT)/libcudart.dylib kernels/cusparse/spmv.sm_86.cubin
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
+	    $(LOCAL_LINK) -lcusparse -lcudart $(LDFLAGS) -o "$@"
 
 $(NVVM): Makefile nvvm_api.c nvvm_transport.c $(NVVM_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -dynamiclib \
@@ -276,19 +289,19 @@ $(OUT)/ggml_scale_driver: tests/llama-scale/scale_driver.c include/cuda.h cuda_s
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
 	    $(LOCAL_LINK) -lcuda $(LDFLAGS) -o "$@"
 
-$(OUT)/cublaslt_matmul: tests/cublaslt_matmul.c include/cublasLt.h include/cublas_v2.h include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(OUT)/libcublasLt.dylib $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib
+$(OUT)/cublaslt_matmul: tests/cublaslt_matmul.c include/cublasLt.h include/cublas_v2.h include/library_types.h include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(OUT)/libcublasLt.dylib $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
 	    $(LOCAL_LINK) -lcublasLt -lcudart -lcuda $(LDFLAGS) -o "$@"
 
-$(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/blas_handle: $(OUT)/%: tests/%.c include/cublas_v2.h include/cuda_runtime_api.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib
+$(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/blas_handle: $(OUT)/%: tests/%.c include/cublas_v2.h include/library_types.h include/cuda_runtime_api.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcublas $(LDFLAGS) -o "$@"
 
-$(OUT)/cublas_gemm_batched_ex: tests/cublas_gemm_batched_ex.c include/cublas_v2.h include/cuda_runtime_api.h include/cuda.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib
+$(OUT)/cublas_gemm_batched_ex: tests/cublas_gemm_batched_ex.c include/cublas_v2.h include/library_types.h include/cuda_runtime_api.h include/cuda.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcublas $(LDFLAGS) -o "$@"
 
-$(OUT)/cublas_strsm_batched: tests/cublas_strsm_batched.c include/cublas_v2.h include/cuda_runtime_api.h include/cuda.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib
+$(OUT)/cublas_strsm_batched: tests/cublas_strsm_batched.c include/cublas_v2.h include/library_types.h include/cuda_runtime_api.h include/cuda.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcublas $(LDFLAGS) -o "$@"
 
@@ -352,7 +365,7 @@ $(CLANG_HOST_TEST): $(CLANG_HOST_STUB) $(RUNTIME) $(LIB)
 $(OUT)/stream_events $(OUT)/async_memory: $(OUT)/%: $(OUT)/%.o $(RUNTIME) $(LIB)
 	$(CXX) "$<" $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
-$(OUT)/library_streams: tests/library_streams.c include/cublas_v2.h include/cudnn.h include/cuda_runtime_api.h $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcudnn.dylib
+$(OUT)/library_streams: tests/library_streams.c include/cublas_v2.h include/library_types.h include/cudnn.h include/cuda_runtime_api.h $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcudnn.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcublas -lcudnn $(LDFLAGS) -o "$@"
 
@@ -407,6 +420,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	"$(OUT)/ggml_scale_driver" tests/llama-scale/scale.sm_86.cubin
 	"$(OUT)/stream_events"
 	"$(OUT)/async_memory"
+	NVK_CUSPARSE_SPMV_CUBIN="$(abspath kernels/cusparse/spmv.sm_86.cubin)" "$(OUT)/cusparse_spmv"
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/fft"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" "$(OUT)/library_streams"
 

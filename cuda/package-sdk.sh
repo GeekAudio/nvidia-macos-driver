@@ -328,6 +328,7 @@ required_build_files=(
     libcublasLt_nvk.dylib
     libcudnn_nvk.dylib
     libcufft_nvk.dylib
+    libcusparse_nvk.dylib
     libnvvm_nvk.dylib
     libnvrtc_nvk.dylib
     libnvJitLink_nvk.dylib
@@ -377,6 +378,7 @@ required_build_files=(
     library_streams
     async_memory
     fft
+    cusparse_spmv
     make_nvfatbin
     host_register
 )
@@ -429,7 +431,7 @@ for name in "${required_build_files[@]}"; do
     copy_built "$name"
 done
 
-for link in libcuda libcudart libcublas libcublasLt libcudnn libcufft libnvvm libnvrtc libnvJitLink; do
+for link in libcuda libcudart libcublas libcublasLt libcudnn libcufft libcusparse libnvvm libnvrtc libnvJitLink; do
     ln -s "${link}_nvk.dylib" "$package_root/bin/$link.dylib"
     [[ $(readlink "$package_root/bin/$link.dylib") == "${link}_nvk.dylib" &&
         -e $package_root/bin/$link.dylib ]] || fail "invalid compatibility symlink: $link.dylib"
@@ -440,6 +442,8 @@ copy_source cuda/cuda_subset.h include/cuda.h
 copy_source cuda/include/cuda_runtime.h include/cuda_runtime.h
 copy_source cuda/include/cuda_runtime_api.h include/cuda_runtime_api.h
 copy_source cuda/include/cublas_v2.h include/cublas_v2.h
+copy_source cuda/include/library_types.h include/library_types.h
+copy_source cuda/include/cusparse.h include/cusparse.h
 copy_source cuda/include/cublasLt.h include/cublasLt.h
 copy_source cuda/include/cudnn.h include/cudnn.h
 copy_source cuda/include/cudnn_graph.h include/cudnn_graph.h
@@ -520,6 +524,8 @@ copy_source cuda/tests/stream_events.cu tests/stream_events.cu
 copy_source cuda/tests/library_streams.c tests/library_streams.c
 copy_source cuda/tests/async_memory.cu tests/async_memory.cu
 copy_source cuda/tests/fft.c tests/fft.c
+copy_source cuda/tests/cusparse_spmv.c tests/cusparse_spmv.c
+copy_source cuda/cusparse_api.c cuda/cusparse_api.c
 copy_source cuda/tests/clang_host_compat.h tests/clang_host_compat.h
 copy_source cuda/tests/make_nvfatbin.c tests/make_nvfatbin.c
 
@@ -624,6 +630,10 @@ done
 for fft_script in build_cubin.sh build_ptx.sh; do
     copy_source "cuda/kernels/cufft/$fft_script" "cuda/kernels/cufft/$fft_script" 755
 done
+for file in spmv.cu spmv_abi.h spmv.ptx spmv.sm_86.cubin README.md; do
+    copy_source "cuda/kernels/cusparse/$file" "cuda/kernels/cusparse/$file"
+done
+copy_source cuda/kernels/cusparse/rebuild-spmv.sh cuda/kernels/cusparse/rebuild-spmv.sh 755
 copy_source dlss/elfhost.c dlss/elfhost.c
 copy_source dlss/elfhost.h dlss/elfhost.h
 copy_source dlss/lnxlibc.c dlss/lnxlibc.c
@@ -1018,6 +1028,14 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32.ptx" nvk_cudnn_pointwise_f32
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32.sm_86.cubin" \
     4773b3579c13348ff10f35015cdd70b22ad06a890408459d362f91641933b542
+spmv_fixture="$REPO_ROOT/cuda/kernels/cusparse/spmv"
+verify_nvptx_fixture "$spmv_fixture.ptx" nvk_cusparse_spmv
+verify_sha256 "$spmv_fixture.ptx" de2661d8b6b078a6854529679b9cae05c1f823789532dd7dedb86cb8b8189021
+verify_sha256 "$spmv_fixture.sm_86.cubin" 47be970a72b5508146c7953fa1363ede7b54502249bc030548f78a23d5ef937a
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cusparse_spmv --parameter-size 120 \
+    --ptx "$spmv_fixture.ptx" --cubin "$spmv_fixture.sm_86.cubin" ||
+    fail 'cuSPARSE SpMV PTX/cubin ABI verification failed'
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cufft/fft_kernels.ptx" nvk_cufft_radix2_stage
 verify_sha256 "$REPO_ROOT/cuda/kernels/cufft/fft_kernels.sm_86.cubin" \
     35542b0494b8a64eb71912d033ddd3ea67e3b04ef95d179b7a744246d6b6bc4b
@@ -1034,6 +1052,7 @@ source_commit=$git_commit
 sdk_inputs=$tree_state
 architecture=x86_64
 target_gpu=RTX 3080 sm_86
+cusparse_abi=12.5.10.65
 EOF
 if [[ -n $RENDERER_ARCHIVE ]]; then
     cat >> "$package_root/VERSION" <<EOF
@@ -1060,8 +1079,8 @@ cat > "$package_root/README.txt" <<'EOF'
 NVK CUDA Compatibility SDK for Intel macOS
 
 This experimental SDK provides limited CUDA Driver and Runtime APIs, cuBLAS,
-descriptor-based cuBLASLt matrix multiplication, cuFFT single-precision 1D
-transforms, a limited NVRTC-compatible compiler API, and cuDNN-compatible FP32
+descriptor-based cuBLASLt matrix multiplication, cuSPARSE real CSR/CSC SpMV,
+cuFFT single-precision 1D transforms, a limited NVRTC-compatible compiler API, and cuDNN-compatible FP32
 convolution, pooling, softmax and operation graphs. A limited nvJitLink API
 adapter supports PTX linking and device-LTO linking through an isolated worker.
 It is for native x86_64 macOS host programs that load compatible NVIDIA sm_86 cubins. Its GPU
@@ -1132,11 +1151,13 @@ From this extracted directory, run:
   ./bin/library_streams
   ./bin/async_memory
   ./bin/fft
+  ./bin/cusparse_spmv
   ./bin/host_register ./cuda/kernels/vector_add.sm_86.cubin
 
 Each executable has an @loader_path runpath to the libraries in ./bin.
-The cuBLAS, cuDNN and cuFFT libraries locate their default fixtures relative
-to the installed libraries. NVK_CUFFT_CUBIN overrides the cuFFT image path.
+The cuBLAS, cuDNN, cuFFT and cuSPARSE libraries find their default fixtures
+relative to the installed libraries. NVK_CUFFT_CUBIN and
+NVK_CUSPARSE_SPMV_CUBIN override their respective image paths.
 The driver library opens the NVK ICD directly. Selection priority is an
 explicit ICD path passed to context creation, CUDA_VK_ICD_LIBRARY, the SDK's
 ../renderer/libvulkan_nouveau.dylib when bundled, then
@@ -1640,6 +1661,18 @@ for relative_file in \
     tests/cublas_gemm_batched_ex.c \
     tests/cublas_strsm_batched.c \
     include/cublasLt.h \
+    bin/libcusparse_nvk.dylib \
+    bin/cusparse_spmv \
+    include/cusparse.h \
+    include/library_types.h \
+    tests/cusparse_spmv.c \
+    cuda/cusparse_api.c \
+    cuda/kernels/cusparse/spmv.cu \
+    cuda/kernels/cusparse/spmv_abi.h \
+    cuda/kernels/cusparse/spmv.ptx \
+    cuda/kernels/cusparse/spmv.sm_86.cubin \
+    cuda/kernels/cusparse/README.md \
+    cuda/kernels/cusparse/rebuild-spmv.sh \
     include/cublas_v2.h \
     cuda/kernels/cublaslt/README.md \
     cuda/kernels/cublaslt/gemm.cu \

@@ -217,6 +217,62 @@ static bool check_shared_primary(void)
            cudaFree(shared.device) == cudaSuccess;
 }
 
+struct context_destruction {
+    CUcontext explicit_context;
+    CUcontext primary_context;
+    atomic_uint phase;
+    bool bound;
+};
+
+static void *observe_destroyed_context(void *opaque)
+{
+    struct context_destruction *test = opaque;
+    test->bound = cudaSetDevice(0) == cudaSuccess &&
+                  cuCtxPushCurrent(test->explicit_context) == CUDA_SUCCESS &&
+                  check_current_gpu_context();
+    atomic_store_explicit(&test->phase, 1, memory_order_release);
+    if (!test->bound || !wait_until(&test->phase, 2))
+        return opaque;
+
+    CUcontext current = NULL;
+    CUcontext popped = NULL;
+    CUdevice device = -1;
+    void *memory = NULL;
+    if (cuCtxGetCurrent(&current) != CUDA_SUCCESS || current != test->explicit_context ||
+        cuCtxGetDevice(&device) != CUDA_ERROR_CONTEXT_IS_DESTROYED ||
+        cudaMalloc(&memory, 1) != cudaErrorContextIsDestroyed ||
+        cudaGetLastError() != cudaErrorContextIsDestroyed ||
+        cuCtxPopCurrent(&popped) != CUDA_SUCCESS || popped != test->explicit_context ||
+        cuCtxGetCurrent(&current) != CUDA_SUCCESS || current != test->primary_context ||
+        !check_current_gpu_context())
+        return opaque;
+    return NULL;
+}
+
+static bool check_explicit_context_destruction(void)
+{
+    struct context_destruction test = {0};
+    if (cuCtxGetCurrent(&test.primary_context) != CUDA_SUCCESS || !test.primary_context ||
+        cuCtxCreate(&test.explicit_context, 0, 0) != CUDA_SUCCESS)
+        return false;
+
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, observe_destroyed_context, &test) != 0) {
+        (void)cuCtxDestroy(test.explicit_context);
+        return false;
+    }
+    bool passed = wait_until(&test.phase, 1) && test.bound &&
+                  cuCtxDestroy(test.explicit_context) == CUDA_SUCCESS;
+    atomic_store_explicit(&test.phase, 2, memory_order_release);
+    void *worker_result = NULL;
+    if (pthread_join(thread, &worker_result) != 0 || worker_result || !passed)
+        return false;
+
+    CUcontext current = NULL;
+    return cuCtxGetCurrent(&current) == CUDA_SUCCESS &&
+           current == test.primary_context && check_current_gpu_context();
+}
+
 int main(void)
 {
     pthread_t initializer;
@@ -263,5 +319,10 @@ int main(void)
         return 1;
     }
     puts("PASS CUDA worker threads share the primary context and verify 257 stream-ordered bytes");
+    if (!check_explicit_context_destruction()) {
+        fputs("Peer did not retain and recover from an explicitly destroyed CUDA context\n", stderr);
+        return 1;
+    }
+    puts("PASS CUDA peer observes error 709 after explicit context destruction and recovers GPU access");
     return 0;
 }

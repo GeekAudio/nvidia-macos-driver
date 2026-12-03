@@ -171,7 +171,10 @@ The Darwin CUDA link rules use `-Wl,-no_fixup_chains` to rebase
 Clang's fatbin wrapper pointers. For the complete `torch_cuda` link,
 also use Xcode's `-Wl,-ld_classic`. A native Python 3.12 extension
 verified CUDA initialization, vector arithmetic, cross-stream events,
-graph replay, SVD, elementwise autograd and FP32 cuDNN convolution training on the RTX 3080. The smoke test also runs concurrent cuDNN and cuSOLVER calls from two host threads.
+graph replay, SVD, elementwise autograd and FP32 cuDNN convolution training on
+the RTX 3080. The smoke test runs concurrent cuDNN, cuSOLVER and classic cuBLAS
+calls from two host threads. It checks FP32 matrix products and gradients, and
+real and complex LU solves and gradients for single matrices and batches.
 [Framework coverage](../../COMPATIBILITY.md#pytorch-cuda-toolchain-on-intel-macos)
 
 Run the Python GPU fixture against an existing local PyTorch install by

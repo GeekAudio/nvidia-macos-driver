@@ -21,15 +21,21 @@ int cuda_thread_context_stack_replace_top(uintptr_t token,
                                           uintptr_t *previous,
                                           bool *had_previous);
 int cuda_thread_context_stack_pop(uintptr_t *token);
+/* Pop one matching top entry without disturbing older duplicate bindings. */
+int cuda_thread_context_stack_pop_if_top(uintptr_t token, bool *popped);
 int cuda_thread_context_stack_remove(uintptr_t token);
 
 /* Count a token by scanning the registered host-thread stacks. Lock failures
  * return UNKNOWN without writing references. */
 int cuda_thread_context_stack_references(uintptr_t token, size_t *references);
 
-/* Reset/destroy invalidation removes the token from every registered thread
+/* Primary reset invalidation removes the token from every registered thread
  * stack and all per-thread submission slots for that context. */
 int cuda_thread_context_invalidate(uintptr_t token);
+
+/* Explicit context destruction keeps other threads' opaque current-context
+ * tokens intact, but discards that context's per-thread submission slots. */
+int cuda_thread_context_ptds_invalidate(uintptr_t token);
 
 /* Per-thread, per-context stream state used by the CUDA per-thread default
  * stream. Missing slots read as serial zero. */

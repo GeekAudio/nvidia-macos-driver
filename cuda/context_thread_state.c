@@ -231,6 +231,22 @@ cuda_thread_context_stack_pop(uintptr_t *token)
 }
 
 int
+cuda_thread_context_stack_pop_if_top(uintptr_t token, bool *popped)
+{
+    if (token == 0 || !popped)
+        return CUDA_THREAD_STATE_UNKNOWN;
+    struct CudaThreadState *state = NULL;
+    int status = lock_thread_state(false, &state);
+    if (status != CUDA_THREAD_STATE_SUCCESS)
+        return status;
+    *popped = state && state->stack_size != 0 &&
+              state->stack[state->stack_size - 1] == token;
+    if (*popped)
+        state->stack_size--;
+    return unlock_thread_state(CUDA_THREAD_STATE_SUCCESS);
+}
+
+int
 cuda_thread_context_stack_remove(uintptr_t token)
 {
     if (token == 0)
@@ -295,6 +311,25 @@ cuda_thread_context_invalidate(uintptr_t token)
         }
         state->stack_size = write;
 
+        struct CudaThreadPtds **link = find_ptds_link_locked(state, token);
+        if (*link) {
+            struct CudaThreadPtds *removed = *link;
+            *link = removed->next;
+            free(removed);
+        }
+    }
+    return pthread_mutex_unlock(&g_thread_state_mutex) == 0
+               ? CUDA_THREAD_STATE_SUCCESS
+               : CUDA_THREAD_STATE_UNKNOWN;
+}
+
+int
+cuda_thread_context_ptds_invalidate(uintptr_t token)
+{
+    if (token == 0 || pthread_mutex_lock(&g_thread_state_mutex) != 0)
+        return CUDA_THREAD_STATE_UNKNOWN;
+    for (struct CudaThreadState *state = g_thread_states;
+         state; state = state->next) {
         struct CudaThreadPtds **link = find_ptds_link_locked(state, token);
         if (*link) {
             struct CudaThreadPtds *removed = *link;

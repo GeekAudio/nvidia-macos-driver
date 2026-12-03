@@ -22,6 +22,8 @@ static cudaError_t pitched_alloc_from_driver(CUresult result)
         return cudaErrorInvalidKernelImage;
     case CUDA_ERROR_INVALID_CONTEXT:
         return cudaErrorDeviceUninitialized;
+    case CUDA_ERROR_CONTEXT_IS_DESTROYED:
+        return cudaErrorContextIsDestroyed;
     case CUDA_ERROR_INVALID_HANDLE:
         return cudaErrorInvalidResourceHandle;
     case CUDA_ERROR_NOT_READY:

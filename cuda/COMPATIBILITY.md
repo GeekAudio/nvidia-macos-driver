@@ -136,15 +136,18 @@ on an explicit stream was handed to another thread.
 
 ### Companion libraries on multiple host threads
 
-cuDNN, cuFFT, cuSOLVER, cuSPARSE and cuBLASLt support separate handles
+cuDNN, cuFFT, cuSOLVER, cuSPARSE, cuBLAS and cuBLASLt support separate handles
 or plans on threads sharing the primary context. A cuDNN-populated CUDA Graph keeps
 its retained execution plan through a Driver graph clone on another host
 thread, including after release of the plan's client handle. Two cuSPARSE
 host threads ran 14 CSR and CSC SpMV cases with CPU reference checks.
 Two cuBLASLt workers completed the CUDA GEMM and descriptor regression.
-The classic cuBLAS registry remains restricted to its host thread.
+Classic cuBLAS also accepts a shared handle when the handle's CUDA context
+is current on each thread. The RTX 3080 test used a common explicit stream
+and matched eight guarded SGEMM values across two host threads. Applications
+that share a handle coordinate changes to its stream, workspace and math mode.
 
-[cuDNN graph regression](tests/cudnn_graph_cuda.c) · [cuSPARSE SpMV regression](tests/cusparse_spmv.c)
+[cuDNN graph regression](tests/cudnn_graph_cuda.c) · [cuSPARSE SpMV regression](tests/cusparse_spmv.c) · [Shared cuBLAS regression](tests/library_streams.c) · [NVIDIA cuBLAS thread safety](https://docs.nvidia.com/cuda/archive/12.9.2/cublas/index.html#thread-safety)
 
 ### Runtime primary context selection
 
@@ -163,6 +166,14 @@ The Driver exports both `cuDevicePrimaryCtxReset` and
 primary reset waits for queued device work and retires the old primary
 context ID and its resources. Retain references remain releasable, and
 explicit Driver contexts keep their resources.
+
+Destroying an explicit context pops the caller's current entry when it
+matches and preserves the opaque context handle on other threads. Operations
+that use that destroyed current context report Driver or Runtime error 709.
+A peer can pop the handle and resume GPU work through the previous context.
+The hardware test checks both public error paths and memory readback before
+and after recovery using NVIDIA's CUDA 12.9 headers.
+[Context lifetime test](tests/cuda_device_discovery_threads.c) · [NVIDIA context API](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-driver-api/group__CUDA__CTX.html)
 
 `cudaDeviceReset` and its deprecated alias `cudaThreadExit` reinitialize
 the Runtime on the next operation that needs a device context. The primary context's regular
@@ -1542,7 +1553,10 @@ released. Native PyTorch elementwise autograd matched 17 CUDA gradients
 from its device worker. FP32 cuDNN convolution training matched 504
 outputs, 378 input gradients and 108 weight gradients. Two Python
 cuDNN workers matched 1,008 convolution results and two cuSOLVER
-workers matched six real and complex-case singular values.
+workers matched six real and complex-case singular values. Two PyTorch host
+threads ran FP32 matrix products and both gradients through classic cuBLAS.
+The LU solve test compares the solution, status and both gradients against
+CPU for single matrices and batches in FP32, FP64, complex64 and complex128.
 [Build and test](tests/pytorch-toolchain/README.md)
 
 ### PyTorch ATen Hardshrink

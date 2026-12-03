@@ -157,8 +157,6 @@ struct CudaHostAllocation {
 static atomic_bool g_initialized = ATOMIC_VAR_INIT(false);
 static CudaInitCoordinator g_init_coordinator =
     CUDA_INIT_COORDINATOR_INITIALIZER;
-static pthread_once_t g_owner_once = PTHREAD_ONCE_INIT;
-static _Thread_local bool g_is_context_owner;
 /* Device attributes describe the selected physical GPU. Publish them once,
  * independently of the Vulkan context that is recreated on CUDA reset. */
 static struct {
@@ -416,17 +414,10 @@ static CUresult wait_for_gpu(CUcontext context, uint64_t serial, int wait_mode)
     return CUDA_SUCCESS;
 }
 
-static void establish_owner_thread(void)
-{
-    g_is_context_owner = true;
-}
-
 static CUresult require_initialized(void)
 {
     if (!atomic_load_explicit(&g_initialized, memory_order_acquire))
         return CUDA_ERROR_NOT_INITIALIZED;
-    if (pthread_once(&g_owner_once, establish_owner_thread) != 0)
-        return CUDA_ERROR_UNKNOWN;
     return CUDA_SUCCESS;
 }
 
@@ -520,12 +511,41 @@ static CUcontext context_stack_top(void)
     return find_context_by_handle((CUcontext)token);
 }
 
+/* Current-context handles are opaque tokens. A nonzero token that no longer
+ * resolves through the live-context registry is a destroyed context still
+ * bound on this host thread; never dereference the token itself. */
+static CUresult context_stack_binding(CUcontext *context, bool *has_binding)
+{
+    if (!context || !has_binding)
+        return CUDA_ERROR_INVALID_VALUE;
+    uintptr_t token = 0;
+    CUresult result = context_thread_state_result(
+        cuda_thread_context_stack_top(&token));
+    if (result != CUDA_SUCCESS)
+        return result;
+    *context = NULL;
+    *has_binding = false;
+    if (token == 0)
+        return CUDA_SUCCESS;
+
+    CUcontext active = find_context_by_handle((CUcontext)token);
+    if (!context_is_live(active))
+        return CUDA_ERROR_CONTEXT_IS_DESTROYED;
+    *context = active;
+    *has_binding = true;
+    return CUDA_SUCCESS;
+}
+
 static CUresult current_context(CUcontext *context)
 {
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
-    CUcontext active = context_stack_top();
-    if (!context_is_live(active))
+    CUcontext active = NULL;
+    bool has_binding = false;
+    CUresult result = context_stack_binding(&active, &has_binding);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!has_binding)
         return CUDA_ERROR_INVALID_CONTEXT;
     cuda_vk_context_set_wait_mode(active->vk, context_wait_mode(active));
     if (context)
@@ -550,9 +570,28 @@ static void invalidate_context_in_thread_states(CUcontext context)
     if (context &&
         cuda_thread_context_invalidate((uintptr_t)context->handle) !=
             CUDA_THREAD_STATE_SUCCESS) {
-        /* Stacks contain only monotonic opaque tokens, so a failed cleanup is
-         * safe and cuCtxGetCurrent lazily removes stale tokens. */
+        /* Stacks contain only opaque tokens, so failed cleanup cannot leave a
+         * dangling CUcontext object pointer. */
         fprintf(stderr, "cuda_subset: could not invalidate context TLS token\n");
+    }
+}
+
+static void retire_destroyed_explicit_context_from_thread_states(
+    CUcontext context)
+{
+    if (!context)
+        return;
+    const uintptr_t token = (uintptr_t)context->handle;
+    if (cuda_thread_context_ptds_invalidate(token) !=
+        CUDA_THREAD_STATE_SUCCESS) {
+        fprintf(stderr,
+                "cuda_subset: could not invalidate destroyed-context PTDS state\n");
+    }
+    bool popped = false;
+    if (cuda_thread_context_stack_pop_if_top(token, &popped) !=
+        CUDA_THREAD_STATE_SUCCESS) {
+        fprintf(stderr,
+                "cuda_subset: could not pop destroyed current context token\n");
     }
 }
 
@@ -1970,15 +2009,10 @@ CUresult cuInit(unsigned int flags)
         &g_init_coordinator, initialize_cuda_driver, NULL, CUDA_ERROR_UNKNOWN);
 }
 
-/* Companion libraries use this guard before touching their registries. */
+/* Older SDK companion binaries use this entry point to initialize the Driver. */
 CUresult nvkCuRequireContextThread(void)
 {
-    CUresult result = cuInit(0);
-    if (result == CUDA_SUCCESS)
-        result = require_initialized();
-    if (result != CUDA_SUCCESS)
-        return result;
-    return g_is_context_owner ? CUDA_SUCCESS : CUDA_ERROR_NOT_SUPPORTED;
+    return cuInit(0);
 }
 
 CUresult cuDeviceGetCount(int *count)
@@ -2186,10 +2220,12 @@ CUresult nvkCuRuntimeReset(CUdevice device, CUcontext *reset_context,
     if (!valid_device(device))
         return CUDA_ERROR_INVALID_DEVICE;
 
-    CUcontext current = context_stack_top();
-    if (current && !context_is_live(current))
-        return CUDA_ERROR_INVALID_CONTEXT;
-    if (current && !current->primary) {
+    CUcontext current = NULL;
+    bool has_current = false;
+    result = context_stack_binding(&current, &has_current);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (has_current && !current->primary) {
         *reset_context = current->handle;
         return CUDA_SUCCESS;
     }
@@ -2466,16 +2502,8 @@ CUresult cuCtxGetCurrent(CUcontext *context)
         cuda_thread_context_stack_top(&token));
     if (result != CUDA_SUCCESS)
         return result;
-    while (token != 0 && !context_is_live(find_context_by_handle((CUcontext)token))) {
-        result = context_thread_state_result(
-            cuda_thread_context_stack_remove(token));
-        if (result != CUDA_SUCCESS)
-            return result;
-        result = context_thread_state_result(
-            cuda_thread_context_stack_top(&token));
-        if (result != CUDA_SUCCESS)
-            return result;
-    }
+    /* CUDA keeps a context bound on other threads after cuCtxDestroy. Return
+     * that opaque handle here; an operation that uses it reports error 709. */
     *context = (CUcontext)token;
     return CUDA_SUCCESS;
 }
@@ -2553,8 +2581,12 @@ CUresult nvkCuRuntimeSetDeviceFlags(unsigned int flags)
         return CUDA_ERROR_NOT_INITIALIZED;
 
     flags |= CU_CTX_MAP_HOST;
-    CUcontext context = context_stack_top();
-    if (context_is_live(context)) {
+    CUcontext context = NULL;
+    bool has_current = false;
+    result = context_stack_binding(&context, &has_current);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (has_current) {
         context->flags = flags;
         if (context->primary)
             g_primary_context_flags = flags;
@@ -2575,7 +2607,12 @@ CUresult nvkCuRuntimeEnsureMapHost(void)
         return result;
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
-    if (context_is_live(context_stack_top()))
+    CUcontext context = NULL;
+    bool has_current = false;
+    result = context_stack_binding(&context, &has_current);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (has_current)
         return CUDA_SUCCESS;
     g_primary_context_flags |= CU_CTX_MAP_HOST;
     if (g_primary_context && g_primary_context->live)
@@ -2609,8 +2646,15 @@ CUresult cuCtxGetId(CUcontext context, unsigned long long *id)
         return CUDA_ERROR_NOT_INITIALIZED;
     if (!id)
         return CUDA_ERROR_INVALID_VALUE;
-    CUcontext state = context ? find_context_by_handle(context)
-                              : context_stack_top();
+    CUcontext state = context ? find_context_by_handle(context) : NULL;
+    if (!context) {
+        bool has_current = false;
+        result = context_stack_binding(&state, &has_current);
+        if (result != CUDA_SUCCESS)
+            return result;
+        if (!has_current)
+            return CUDA_ERROR_INVALID_CONTEXT;
+    }
     if (!context_is_live(state))
         return CUDA_ERROR_INVALID_CONTEXT;
     *id = (unsigned long long)(uintptr_t)state->handle;
@@ -2716,18 +2760,13 @@ CUresult cuCtxPopCurrent_v2(CUcontext *handle)
         cuda_thread_context_stack_pop(&popped_token));
     if (result != CUDA_SUCCESS)
         return result;
-    CUcontext popped = find_context_by_handle((CUcontext)popped_token);
-    if (!context_is_live(popped))
-        return CUDA_ERROR_INVALID_CONTEXT;
-    CUcontext popped_handle = popped->handle;
-
     result = release_inactive_primary_context();
     if (result != CUDA_SUCCESS) {
         (void)cuda_thread_context_stack_push(popped_token);
         return result;
     }
 
-    *handle = popped_handle;
+    *handle = (CUcontext)popped_token;
     return CUDA_SUCCESS;
 }
 
@@ -6055,9 +6094,17 @@ static CUresult destroy_context_resources(CUcontext context,
     nvk_graph_destroy_context(context->handle);
     nvk_driver_link_context_destroy(context->handle);
 
-    /* Remove this token from every host-thread stack and PTDS slot before
-     * releasing the context object. TLS contains tokens, never object pointers. */
-    invalidate_context_in_thread_states(context);
+    if (context->primary) {
+        /* Primary reset/release keeps its existing all-thread invalidation
+         * behavior. */
+        invalidate_context_in_thread_states(context);
+    } else {
+        /* A destroyed explicit context remains bound on other host threads.
+         * Their TLS stores only the opaque handle token, so later use can
+         * return CUDA_ERROR_CONTEXT_IS_DESTROYED without dereferencing freed
+         * memory. Destroying a current context pops exactly one caller entry. */
+        retire_destroyed_explicit_context_from_thread_states(context);
+    }
 
     CUstream *stream_link = &g_streams;
     while (*stream_link) {
@@ -6185,6 +6232,7 @@ static const char *error_name(CUresult error)
     case CUDA_ERROR_FILE_NOT_FOUND: return "CUDA_ERROR_FILE_NOT_FOUND";
     case CUDA_ERROR_OPERATING_SYSTEM: return "CUDA_ERROR_OPERATING_SYSTEM";
     case CUDA_ERROR_INVALID_CONTEXT: return "CUDA_ERROR_INVALID_CONTEXT";
+    case CUDA_ERROR_CONTEXT_IS_DESTROYED: return "CUDA_ERROR_CONTEXT_IS_DESTROYED";
     case CUDA_ERROR_INVALID_HANDLE: return "CUDA_ERROR_INVALID_HANDLE";
     case CUDA_ERROR_NOT_FOUND: return "CUDA_ERROR_NOT_FOUND";
     case CUDA_ERROR_NOT_READY: return "CUDA_ERROR_NOT_READY";
@@ -6223,6 +6271,7 @@ static const char *error_description(CUresult error)
     case CUDA_ERROR_FILE_NOT_FOUND: return "the cubin file does not exist";
     case CUDA_ERROR_OPERATING_SYSTEM: return "an operating system call failed";
     case CUDA_ERROR_INVALID_CONTEXT: return "there is no current CUDA context or the context is invalid";
+    case CUDA_ERROR_CONTEXT_IS_DESTROYED: return "the current CUDA context was destroyed using cuCtxDestroy";
     case CUDA_ERROR_INVALID_HANDLE: return "the module or function handle is invalid";
     case CUDA_ERROR_NOT_FOUND: return "the requested kernel function was not found";
     case CUDA_ERROR_NOT_READY: return "the requested stream or event work has not completed";

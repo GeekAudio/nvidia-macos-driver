@@ -5,12 +5,10 @@
 #include <stdint.h>
 
 /* Experimental subset of the CUDA Driver API backed by the packaged NVK ICD.
- * This is not the complete NVIDIA Driver API. The thread that first calls
- * cuInit owns stateful calls; calls from other threads return
- * CUDA_ERROR_NOT_SUPPORTED. It permits one owner-thread current-context
- * stack, one live explicit context, and one primary context, plus synchronous
- * device memory operations and queued async copies/fill, including pinned
- * host allocations.
+ * Each host thread has its own current-context stack. Threads can share the
+ * primary context and one live explicit context. The implementation supports
+ * synchronous device memory operations and queued async copies and fills,
+ * including pinned host allocations.
  * Streams are ordered on one shared Vulkan queue, with API-level serial
  * tracking. Events use completion serials on that queue. Modules
  * accept compatible ELF64 CUDA cubins (EM_CUDA 190) and uncompressed
@@ -543,6 +541,7 @@ enum {
     CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED = 712,
     CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED = 713,
     CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE = 708,
+    CUDA_ERROR_CONTEXT_IS_DESTROYED = 709,
     CUDA_ERROR_NOT_SUPPORTED = 801,
     CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED = 900,
     CUDA_ERROR_STREAM_CAPTURE_INVALIDATED = 901,
@@ -556,6 +555,14 @@ enum {
     CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE = 910,
     CUDA_ERROR_UNKNOWN = 999
 };
+
+#if defined(__cplusplus)
+static_assert(CUDA_ERROR_CONTEXT_IS_DESTROYED == 709,
+              "CUDA Driver context-destroyed error ABI");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(CUDA_ERROR_CONTEXT_IS_DESTROYED == 709,
+               "CUDA Driver context-destroyed error ABI");
+#endif
 
 enum {
     CU_STREAM_DEFAULT = 0x0,

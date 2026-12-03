@@ -2,9 +2,12 @@
 #include <cudnn.h>
 
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 #define REQUIRE(condition, message)                                            \
   do {                                                                         \
@@ -42,6 +45,47 @@
       goto cleanup;                                                            \
     }                                                                          \
   } while (0)
+
+struct SharedGemm {
+  cublasHandle_t handle;
+  cudaStream_t stream;
+  const float *left;
+  const float *right;
+  float *output;
+  float alpha;
+  atomic_uint *ready;
+  int passed;
+};
+
+static void *run_shared_gemm(void *opaque)
+{
+  struct SharedGemm *gemm = opaque;
+  cudaError_t bind = cudaSetDevice(0);
+  atomic_fetch_add_explicit(gemm->ready, 1, memory_order_release);
+  CUDA_REQUIRE(bind);
+  const struct timespec delay = {.tv_nsec = 1000000};
+  for (unsigned int attempt = 0; attempt < 5000; ++attempt) {
+    if (atomic_load_explicit(gemm->ready, memory_order_acquire) == 2)
+      break;
+    nanosleep(&delay, NULL);
+  }
+  REQUIRE(atomic_load_explicit(gemm->ready, memory_order_acquire) == 2,
+          "shared cuBLAS workers reached submission");
+
+  cudaStream_t observed = NULL;
+  CUBLAS_REQUIRE(cublasGetStream_v2(gemm->handle, &observed));
+  REQUIRE(observed == gemm->stream, "shared cuBLAS stream");
+  const float beta = 0.0f;
+  for (unsigned int iteration = 0; iteration < 8; ++iteration) {
+    const float alpha = gemm->alpha * (float)(iteration + 1) / 8.0f;
+    CUBLAS_REQUIRE(cublasSgemm_v2(gemm->handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                                 2, 2, 2, &alpha, gemm->left, 2, gemm->right, 2,
+                                 &beta, gemm->output, 2));
+  }
+  gemm->passed = 1;
+cleanup:
+  return NULL;
+}
 
 int main(void)
 {
@@ -183,6 +227,28 @@ int main(void)
   for (size_t i = 0; i < 4; ++i)
     REQUIRE(output[i + 1] == expected[i] * 0.5f, "CUDA Graph GEMM and activation result");
   puts("PASS CUDA Graph replay: cuBLAS GEMM -> cuDNN ReLU on four guarded values");
+
+  atomic_uint ready = 0;
+  struct SharedGemm worker = {blas, stream_gemm, device_left, device_right,
+                              device_gemm, -2.0f, &ready, 0};
+  struct SharedGemm main_gemm = {blas, stream_gemm, device_left, device_right,
+                                 device_output, 3.0f, &ready, 0};
+  pthread_t thread;
+  REQUIRE(pthread_create(&thread, NULL, run_shared_gemm, &worker) == 0,
+          "create shared cuBLAS worker");
+  (void)run_shared_gemm(&main_gemm);
+  REQUIRE(pthread_join(thread, NULL) == 0, "join shared cuBLAS worker");
+  REQUIRE(worker.passed && main_gemm.passed, "shared cuBLAS calls");
+  CUDA_REQUIRE(cudaStreamSynchronize(stream_gemm));
+  const struct SharedGemm *cases[] = {&worker, &main_gemm};
+  for (size_t case_index = 0; case_index < sizeof(cases) / sizeof(cases[0]); ++case_index) {
+    const struct SharedGemm *gemm = cases[case_index];
+    CUDA_REQUIRE(cudaMemcpy(output, gemm->output - 1, sizeof(output), cudaMemcpyDeviceToHost));
+    REQUIRE(output[0] == guard && output[5] == guard, "shared cuBLAS output guards");
+    for (size_t i = 0; i < 4; ++i)
+      REQUIRE(output[i + 1] == gemm->alpha * expected[i] * 0.5f, "shared cuBLAS GPU result");
+  }
+  puts("PASS shared classic cuBLAS handle on two host threads, eight guarded GPU values");
   success = 1;
 
 cleanup:

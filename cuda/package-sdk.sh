@@ -832,6 +832,7 @@ copy_source cuda/tests/cudnn_lrn_abi.c tests/cudnn_lrn_abi.c
 copy_source cuda/tests/cudnn_reduce.c tests/cudnn_reduce.c
 copy_source cuda/tests/cudnn_dropout.c tests/cudnn_dropout.c
 copy_source cuda/tests/cudnn_convolution_bias_activation.c tests/cudnn_convolution_bias_activation.c
+copy_source cuda/runtime_api.c cuda/runtime_api.c
 copy_source cuda/runtime_host_register.c cuda/runtime_host_register.c
 copy_source cuda/runtime_memory_pool.c cuda/runtime_memory_pool.c
 copy_source cuda/runtime_internal.h cuda/runtime_internal.h
@@ -947,6 +948,7 @@ copy_source cuda/tests/cuda_multihost_graph.c tests/cuda_multihost_graph.c
 copy_source cuda/tests/init_coordinator_host.c tests/init_coordinator_host.c
 copy_source cuda/tests/run_init_coordinator_host.sh tests/run_init_coordinator_host.sh 755
 copy_source cuda/tests/context_thread_state_host.c tests/context_thread_state_host.c
+copy_source cuda/tests/runtime_context_destroyed_error_host.c tests/runtime_context_destroyed_error_host.c
 copy_source cuda/tests/run_context_thread_state_host.sh tests/run_context_thread_state_host.sh 755
 copy_source cuda/tests/library_streams.c tests/library_streams.c
 copy_source cuda/tests/async_memory.cu tests/async_memory.cu
@@ -4197,6 +4199,7 @@ for relative_file in \
     tests/init_coordinator_host.c \
     tests/run_init_coordinator_host.sh \
     tests/context_thread_state_host.c \
+    tests/runtime_context_destroyed_error_host.c \
     tests/run_context_thread_state_host.sh \
     cuda/nvrtc_api.c \
     cuda/nvrtc_transport.c \
@@ -4573,6 +4576,7 @@ for relative_file in \
     tests/occupancy_kernel.cu \
     cuda/runtime_occupancy.c \
     tests/host_register.c \
+    cuda/runtime_api.c \
     cuda/runtime_host_register.c \
     cuda/runtime_memory_pool.c \
     cuda/runtime_internal.h \

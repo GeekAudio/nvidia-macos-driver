@@ -142,7 +142,10 @@ struct cublasContext {
     CUfunction reduce_c32_final;
     CUfunction reduce_c64_partial;
     CUfunction reduce_c64_final;
-    pthread_t owner;
+    /* Serializes mutable settings, lazy modules, and scratch for this handle. */
+    pthread_mutex_t call_mutex;
+    size_t active_calls;
+    bool destroying;
     cublasPointerMode_t pointer_mode;
     cublasMath_t math_mode;
     cudaStream_t stream;
@@ -153,6 +156,51 @@ struct cublasContext {
 };
 
 static cublasHandle_t g_handles;
+/* The registry lock protects list membership and the short-lived call leases.
+ * It is always released before taking a handle mutex or entering CUDA APIs. */
+static pthread_mutex_t g_handles_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_handles_idle = PTHREAD_COND_INITIALIZER;
+
+typedef struct cublas_handle_scope {
+    cublasHandle_t handle;
+    bool locked;
+} cublas_handle_scope;
+
+static int
+handles_lock(void)
+{
+    return pthread_mutex_lock(&g_handles_mutex);
+}
+
+static void
+handles_unlock(void)
+{
+    (void)pthread_mutex_unlock(&g_handles_mutex);
+}
+
+static void
+release_handle_reference(cublasHandle_t handle)
+{
+    if (!handle || handles_lock() != 0)
+        return;
+    if (handle->active_calls > 0) {
+        --handle->active_calls;
+        if (handle->active_calls == 0)
+            (void)pthread_cond_broadcast(&g_handles_idle);
+    }
+    handles_unlock();
+}
+
+static void
+release_handle_scope(cublas_handle_scope *scope)
+{
+    if (!scope || !scope->locked || !scope->handle)
+        return;
+    (void)pthread_mutex_unlock(&scope->handle->call_mutex);
+    release_handle_reference(scope->handle);
+    scope->handle = NULL;
+    scope->locked = false;
+}
 
 static cublasHandle_t
 find_handle(cublasHandle_t candidate)
@@ -164,22 +212,46 @@ find_handle(cublasHandle_t candidate)
 }
 
 static cublasStatus_t
-validate_handle(cublasHandle_t candidate, cublasHandle_t *handle_out)
+validate_handle(cublasHandle_t candidate, cublasHandle_t *handle_out,
+                cublas_handle_scope *scope)
 {
-    cublasHandle_t handle;
+    cublasHandle_t handle = NULL;
     CUcontext current = NULL;
-    CUresult result = nvkCuRequireContextThread();
+    CUresult result;
+    if (handle_out)
+        *handle_out = NULL;
+    if (!scope)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    scope->handle = NULL;
+    scope->locked = false;
+
+    result = cuInit(0);
     if (result == CUDA_ERROR_NOT_SUPPORTED)
         return CUBLAS_STATUS_NOT_SUPPORTED;
-    if (result != CUDA_SUCCESS || cuCtxGetCurrent(&current) != CUDA_SUCCESS)
+    if (result != CUDA_SUCCESS || cuCtxGetCurrent(&current) != CUDA_SUCCESS ||
+        !current)
         return CUBLAS_STATUS_NOT_INITIALIZED;
+
+    if (handles_lock() != 0)
+        return CUBLAS_STATUS_INTERNAL_ERROR;
     handle = find_handle(candidate);
-    if (!handle)
+    if (!handle || handle->destroying || current != handle->context) {
+        handles_unlock();
         return CUBLAS_STATUS_NOT_INITIALIZED;
-    if (!pthread_equal(handle->owner, pthread_self()))
-        return CUBLAS_STATUS_NOT_SUPPORTED;
-    if (current != handle->context)
-        return CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    if (handle->active_calls == SIZE_MAX) {
+        handles_unlock();
+        return CUBLAS_STATUS_INTERNAL_ERROR;
+    }
+    ++handle->active_calls;
+    handles_unlock();
+
+    if (pthread_mutex_lock(&handle->call_mutex) != 0) {
+        release_handle_reference(handle);
+        return CUBLAS_STATUS_INTERNAL_ERROR;
+    }
+    scope->handle = handle;
+    scope->locked = true;
 
     if (handle_out)
         *handle_out = handle;
@@ -1487,13 +1559,19 @@ cublasCreate_v2(cublasHandle_t *handle_out)
     handle = calloc(1, sizeof(*handle));
     if (!handle)
         return CUBLAS_STATUS_ALLOC_FAILED;
+    if (pthread_mutex_init(&handle->call_mutex, NULL) != 0) {
+        free(handle);
+        return CUBLAS_STATUS_ALLOC_FAILED;
+    }
 
     driver_result = cuCtxGetCurrent(&handle->context);
     if (driver_result != CUDA_SUCCESS || !handle->context) {
+        pthread_mutex_destroy(&handle->call_mutex);
         free(handle);
         return CUBLAS_STATUS_NOT_INITIALIZED;
     }
     if (!find_gemm_cubin(cubin_path, sizeof(cubin_path))) {
+        pthread_mutex_destroy(&handle->call_mutex);
         free(handle);
         return CUBLAS_STATUS_NOT_INITIALIZED;
     }
@@ -1505,16 +1583,23 @@ cublasCreate_v2(cublasHandle_t *handle_out)
     if (driver_result != CUDA_SUCCESS) {
         if (handle->module)
             (void)cuModuleUnload(handle->module);
+        pthread_mutex_destroy(&handle->call_mutex);
         free(handle);
         return map_driver_error(driver_result);
     }
 
     handle->magic = CUBLAS_MAGIC;
-    handle->owner = pthread_self();
     handle->pointer_mode = CUBLAS_POINTER_MODE_HOST;
     handle->math_mode = CUBLAS_DEFAULT_MATH;
+    if (handles_lock() != 0) {
+        (void)cuModuleUnload(handle->module);
+        pthread_mutex_destroy(&handle->call_mutex);
+        free(handle);
+        return CUBLAS_STATUS_INTERNAL_ERROR;
+    }
     handle->next = g_handles;
     g_handles = handle;
+    handles_unlock();
     *handle_out = handle;
     return CUBLAS_STATUS_SUCCESS;
 }
@@ -1522,27 +1607,54 @@ cublasCreate_v2(cublasHandle_t *handle_out)
 cublasStatus_t
 cublasDestroy_v2(cublasHandle_t candidate)
 {
-    cublasHandle_t handle;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublasHandle_t handle = NULL;
     cublasHandle_t *link;
+    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+    CUcontext current = NULL;
+    CUresult init_result = cuInit(0);
+    if (init_result == CUDA_ERROR_NOT_SUPPORTED)
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (init_result != CUDA_SUCCESS ||
+        cuCtxGetCurrent(&current) != CUDA_SUCCESS || !current)
+        return CUBLAS_STATUS_NOT_INITIALIZED;
+    if (handles_lock() != 0)
+        return CUBLAS_STATUS_INTERNAL_ERROR;
+    handle = find_handle(candidate);
+    if (!handle || handle->destroying || current != handle->context) {
+        handles_unlock();
+        return CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    handle->destroying = true;
+    while (handle->active_calls != 0) {
+        if (pthread_cond_wait(&g_handles_idle, &g_handles_mutex) != 0) {
+            handle->destroying = false;
+            handles_unlock();
+            return CUBLAS_STATUS_INTERNAL_ERROR;
+        }
+    }
+    handles_unlock();
 
-    if (status != CUBLAS_STATUS_SUCCESS)
-        return status;
-    if (cuCtxSynchronize() != CUDA_SUCCESS)
-        return CUBLAS_STATUS_EXECUTION_FAILED;
+    if (cuCtxSynchronize() != CUDA_SUCCESS) {
+        status = CUBLAS_STATUS_EXECUTION_FAILED;
+        goto restore_handle;
+    }
 
     if (handle->gemm_double_module) {
         CUresult result = cuModuleUnload(handle->gemm_double_module);
-        if (result != CUDA_SUCCESS)
-            return map_driver_error(result);
+        if (result != CUDA_SUCCESS) {
+            status = map_driver_error(result);
+            goto restore_handle;
+        }
         handle->gemm_double_module = NULL;
         handle->gemm_double = NULL;
     }
 
     if (handle->gemm_complex_module) {
         CUresult result = cuModuleUnload(handle->gemm_complex_module);
-        if (result != CUDA_SUCCESS)
-            return map_driver_error(result);
+        if (result != CUDA_SUCCESS) {
+            status = map_driver_error(result);
+            goto restore_handle;
+        }
         handle->gemm_complex_module = NULL;
         handle->gemm_c32 = NULL;
         handle->gemm_c64 = NULL;
@@ -1550,24 +1662,30 @@ cublasDestroy_v2(cublasHandle_t candidate)
 
     if (handle->batched_module) {
         CUresult result = cuModuleUnload(handle->batched_module);
-        if (result != CUDA_SUCCESS)
-            return map_driver_error(result);
+        if (result != CUDA_SUCCESS) {
+            status = map_driver_error(result);
+            goto restore_handle;
+        }
         handle->batched_module = NULL;
         handle->batched_gemm = NULL;
     }
 
     if (handle->strsm_module) {
         CUresult result = cuModuleUnload(handle->strsm_module);
-        if (result != CUDA_SUCCESS)
-            return map_driver_error(result);
+        if (result != CUDA_SUCCESS) {
+            status = map_driver_error(result);
+            goto restore_handle;
+        }
         handle->strsm_module = NULL;
         handle->strsm_batched = NULL;
     }
 
     if (handle->lu_batched_module) {
         CUresult result = cuModuleUnload(handle->lu_batched_module);
-        if (result != CUDA_SUCCESS)
-            return map_driver_error(result);
+        if (result != CUDA_SUCCESS) {
+            status = map_driver_error(result);
+            goto restore_handle;
+        }
         handle->lu_batched_module = NULL;
         handle->sgetrf_batched = NULL;
         handle->dgetrf_batched = NULL;
@@ -1581,24 +1699,30 @@ cublasDestroy_v2(cublasHandle_t candidate)
 
     if (handle->geqrf_batched_module) {
         CUresult result = cuModuleUnload(handle->geqrf_batched_module);
-        if (result != CUDA_SUCCESS)
-            return map_driver_error(result);
+        if (result != CUDA_SUCCESS) {
+            status = map_driver_error(result);
+            goto restore_handle;
+        }
         handle->geqrf_batched_module = NULL;
         memset(handle->geqrf_batched, 0, sizeof(handle->geqrf_batched));
     }
 
     if (handle->gels_batched_module) {
         CUresult result = cuModuleUnload(handle->gels_batched_module);
-        if (result != CUDA_SUCCESS)
-            return map_driver_error(result);
+        if (result != CUDA_SUCCESS) {
+            status = map_driver_error(result);
+            goto restore_handle;
+        }
         handle->gels_batched_module = NULL;
         memset(handle->gels_batched, 0, sizeof(handle->gels_batched));
     }
 
     if (handle->trsm_typed_module) {
         CUresult result = cuModuleUnload(handle->trsm_typed_module);
-        if (result != CUDA_SUCCESS)
-            return map_driver_error(result);
+        if (result != CUDA_SUCCESS) {
+            status = map_driver_error(result);
+            goto restore_handle;
+        }
         handle->trsm_typed_module = NULL;
         handle->trsm_s32 = NULL;
         handle->trsm_d64 = NULL;
@@ -1608,8 +1732,10 @@ cublasDestroy_v2(cublasHandle_t candidate)
 
     if (handle->vectors_module) {
         CUresult result = cuModuleUnload(handle->vectors_module);
-        if (result != CUDA_SUCCESS)
-            return map_driver_error(result);
+        if (result != CUDA_SUCCESS) {
+            status = map_driver_error(result);
+            goto restore_handle;
+        }
         handle->vectors_module = NULL;
         handle->vector_f32_host = NULL;
         handle->vector_f32_device = NULL;
@@ -1619,8 +1745,10 @@ cublasDestroy_v2(cublasHandle_t candidate)
 
     if (handle->gemv_complex_module) {
         CUresult result = cuModuleUnload(handle->gemv_complex_module);
-        if (result != CUDA_SUCCESS)
-            return map_driver_error(result);
+        if (result != CUDA_SUCCESS) {
+            status = map_driver_error(result);
+            goto restore_handle;
+        }
         handle->gemv_complex_module = NULL;
         handle->gemv_c32 = NULL;
         handle->gemv_c64 = NULL;
@@ -1628,8 +1756,10 @@ cublasDestroy_v2(cublasHandle_t candidate)
 
     if (handle->vectors_double_module) {
         CUresult result = cuModuleUnload(handle->vectors_double_module);
-        if (result != CUDA_SUCCESS)
-            return map_driver_error(result);
+        if (result != CUDA_SUCCESS) {
+            status = map_driver_error(result);
+            goto restore_handle;
+        }
         handle->vectors_double_module = NULL;
         handle->vector_f64_host = NULL;
         handle->vector_f64_device = NULL;
@@ -1639,24 +1769,30 @@ cublasDestroy_v2(cublasHandle_t candidate)
 
     if (handle->reductions_scratch) {
         cudaError_t runtime_result = cudaFree(handle->reductions_scratch);
-        if (runtime_result != cudaSuccess)
-            return map_runtime_error(runtime_result);
+        if (runtime_result != cudaSuccess) {
+            status = map_runtime_error(runtime_result);
+            goto restore_handle;
+        }
         handle->reductions_scratch = NULL;
         handle->reductions_pending = false;
     }
 
     if (handle->reductions_double_scratch) {
         cudaError_t runtime_result = cudaFree(handle->reductions_double_scratch);
-        if (runtime_result != cudaSuccess)
-            return map_runtime_error(runtime_result);
+        if (runtime_result != cudaSuccess) {
+            status = map_runtime_error(runtime_result);
+            goto restore_handle;
+        }
         handle->reductions_double_scratch = NULL;
         handle->reductions_double_pending = false;
     }
 
     if (handle->reductions_module) {
         CUresult module_result = cuModuleUnload(handle->reductions_module);
-        if (module_result != CUDA_SUCCESS)
-            return map_driver_error(module_result);
+        if (module_result != CUDA_SUCCESS) {
+            status = map_driver_error(module_result);
+            goto restore_handle;
+        }
         handle->reductions_module = NULL;
         handle->reduce_f32_partial = NULL;
         handle->reduce_f32_final = NULL;
@@ -1664,8 +1800,10 @@ cublasDestroy_v2(cublasHandle_t candidate)
 
     if (handle->reductions_double_module) {
         CUresult module_result = cuModuleUnload(handle->reductions_double_module);
-        if (module_result != CUDA_SUCCESS)
-            return map_driver_error(module_result);
+        if (module_result != CUDA_SUCCESS) {
+            status = map_driver_error(module_result);
+            goto restore_handle;
+        }
         handle->reductions_double_module = NULL;
         handle->reduce_f64_partial = NULL;
         handle->reduce_f64_final = NULL;
@@ -1673,8 +1811,10 @@ cublasDestroy_v2(cublasHandle_t candidate)
 
     if (handle->reductions_complex_module) {
         CUresult module_result = cuModuleUnload(handle->reductions_complex_module);
-        if (module_result != CUDA_SUCCESS)
-            return map_driver_error(module_result);
+        if (module_result != CUDA_SUCCESS) {
+            status = map_driver_error(module_result);
+            goto restore_handle;
+        }
         handle->reductions_complex_module = NULL;
         handle->reduce_c32_partial = NULL;
         handle->reduce_c32_final = NULL;
@@ -1683,25 +1823,44 @@ cublasDestroy_v2(cublasHandle_t candidate)
     }
 
     CUresult result = cuModuleUnload(handle->module);
-    if (result != CUDA_SUCCESS)
-        return map_driver_error(result);
+    if (result != CUDA_SUCCESS) {
+        status = map_driver_error(result);
+        goto restore_handle;
+    }
 
+    if (handles_lock() != 0) {
+        status = CUBLAS_STATUS_INTERNAL_ERROR;
+        goto restore_handle;
+    }
     link = &g_handles;
     while (*link && *link != handle)
         link = &(*link)->next;
-    if (!*link)
-        return CUBLAS_STATUS_NOT_INITIALIZED;
+    if (!*link) {
+        handles_unlock();
+        status = CUBLAS_STATUS_NOT_INITIALIZED;
+        goto restore_handle;
+    }
     *link = handle->next;
     handle->magic = 0;
+    handles_unlock();
+    pthread_mutex_destroy(&handle->call_mutex);
     free(handle);
     return CUBLAS_STATUS_SUCCESS;
+
+restore_handle:
+    if (handles_lock() == 0) {
+        handle->destroying = false;
+        handles_unlock();
+    }
+    return status;
 }
 
 cublasStatus_t
 cublasSetPointerMode_v2(cublasHandle_t candidate, cublasPointerMode_t mode)
 {
     cublasHandle_t handle;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
     if (mode != CUBLAS_POINTER_MODE_HOST && mode != CUBLAS_POINTER_MODE_DEVICE)
@@ -1714,7 +1873,8 @@ cublasStatus_t
 cublasGetPointerMode_v2(cublasHandle_t candidate, cublasPointerMode_t *mode)
 {
     cublasHandle_t handle;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
     if (!mode)
@@ -1727,7 +1887,8 @@ cublasStatus_t
 cublasSetStream_v2(cublasHandle_t candidate, cudaStream_t stream)
 {
     cublasHandle_t handle;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
     if (stream) {
@@ -1758,7 +1919,8 @@ cublasStatus_t
 cublasGetStream_v2(cublasHandle_t candidate, cudaStream_t *stream)
 {
     cublasHandle_t handle;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
     if (!stream)
@@ -1773,7 +1935,8 @@ cublasSetWorkspace_v2(cublasHandle_t candidate,
                       size_t workspace_size_in_bytes)
 {
     cublasHandle_t handle;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
 
@@ -1798,7 +1961,8 @@ cublasStatus_t
 cublasSetMathMode(cublasHandle_t candidate, cublasMath_t mode)
 {
     cublasHandle_t handle;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
 
@@ -1821,7 +1985,8 @@ cublasStatus_t
 cublasGetMathMode(cublasHandle_t candidate, cublasMath_t *mode)
 {
     cublasHandle_t handle;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
     if (!mode)
@@ -1861,13 +2026,14 @@ prepare_gemm(cublasHandle_t candidate,
              int ldc,
              cublasComputeType_t compute_type,
              cublasGemmAlgo_t algorithm,
-             struct gemm_plan *plan)
+             struct gemm_plan *plan,
+             cublas_handle_scope *scope)
 {
     cublasStatus_t status;
     cublasHandle_t handle;
     int a_rows, a_columns, b_rows, b_columns;
 
-    status = validate_handle(candidate, &handle);
+    status = validate_handle(candidate, &handle, scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
     if (!known_cuda_data_type(a_type) || !known_cuda_data_type(b_type) ||
@@ -2106,13 +2272,14 @@ gemm_ex(cublasHandle_t candidate,
         cublasGemmAlgo_t algorithm)
 {
     struct gemm_plan plan;
+    cublas_handle_scope scope __attribute__((cleanup(release_handle_scope))) = {0};
     CUdeviceptr device_a = (CUdeviceptr)(uintptr_t)a;
     CUdeviceptr device_b = (CUdeviceptr)(uintptr_t)b;
     CUdeviceptr device_c = (CUdeviceptr)(uintptr_t)c;
     cublasStatus_t status = prepare_gemm(candidate, transa, transb, m, n, k,
                                          alpha, a_type, lda, b_type, ldb,
                                          beta, c_type, ldc,
-                                         compute_type, algorithm, &plan);
+                                         compute_type, algorithm, &plan, &scope);
     if (status != CUBLAS_STATUS_SUCCESS || plan.no_op)
         return status;
     status = validate_gemm_addresses(&plan, device_a, device_b, device_c);
@@ -2147,6 +2314,7 @@ gemm_strided_batched_ex(cublasHandle_t candidate,
                         cublasGemmAlgo_t algorithm)
 {
     struct gemm_plan plan;
+    cublas_handle_scope scope __attribute__((cleanup(release_handle_scope))) = {0};
     CUdeviceptr base_a = (CUdeviceptr)(uintptr_t)a;
     CUdeviceptr base_b = (CUdeviceptr)(uintptr_t)b;
     CUdeviceptr base_c = (CUdeviceptr)(uintptr_t)c;
@@ -2154,7 +2322,8 @@ gemm_strided_batched_ex(cublasHandle_t candidate,
 
     status = prepare_gemm(candidate, transa, transb, m, n, k,
                           alpha, a_type, lda, b_type, ldb,
-                          beta, c_type, ldc, compute_type, algorithm, &plan);
+                          beta, c_type, ldc, compute_type, algorithm, &plan,
+                          &scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
     if (batch_count < 0 || stride_a == 0 || stride_b == 0 || stride_c == 0)
@@ -2402,10 +2571,11 @@ prepare_dgemm(cublasHandle_t candidate,
               long long stride_c,
               int batch_count,
               bool strided,
-              struct dgemm_plan *plan)
+              struct dgemm_plan *plan,
+              cublas_handle_scope *scope)
 {
     cublasHandle_t handle;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublasStatus_t status = validate_handle(candidate, &handle, scope);
     int a_rows, a_columns, b_rows, b_columns;
 
     if (status != CUBLAS_STATUS_SUCCESS)
@@ -2618,10 +2788,12 @@ dgemm_impl(cublasHandle_t handle,
            bool strided)
 {
     struct dgemm_plan plan;
+    cublas_handle_scope scope __attribute__((cleanup(release_handle_scope))) = {0};
     cublasStatus_t status = prepare_dgemm(handle, transa, transb, m, n, k,
                                           alpha, lda, stride_a,
                                           ldb, stride_b, beta, ldc,
-                                          stride_c, batch_count, strided, &plan);
+                                          stride_c, batch_count, strided, &plan,
+                                          &scope);
     if (status != CUBLAS_STATUS_SUCCESS || plan.no_op)
         return status;
     status = validate_dgemm_addresses(&plan, alpha, a, b, beta, c);
@@ -2755,10 +2927,11 @@ prepare_complex_gemm(cublasHandle_t candidate,
                      int batch_count,
                      bool is_double,
                      bool strided,
-                     struct complex_gemm_plan *plan)
+                     struct complex_gemm_plan *plan,
+                     cublas_handle_scope *scope)
 {
     cublasHandle_t handle;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublasStatus_t status = validate_handle(candidate, &handle, scope);
     int a_rows, a_columns, b_rows, b_columns;
 
     if (status != CUBLAS_STATUS_SUCCESS)
@@ -3025,10 +3198,11 @@ complex_gemm_impl(cublasHandle_t handle,
                   bool strided)
 {
     struct complex_gemm_plan plan;
+    cublas_handle_scope scope __attribute__((cleanup(release_handle_scope))) = {0};
     cublasStatus_t status = prepare_complex_gemm(
         handle, transa, transb, m, n, k, alpha, lda, stride_a,
         ldb, stride_b, beta, ldc, stride_c, batch_count,
-        is_double, strided, &plan);
+        is_double, strided, &plan, &scope);
     if (status != CUBLAS_STATUS_SUCCESS || plan.no_op)
         return status;
     status = validate_complex_gemm_addresses(&plan, alpha, a, b, beta, c);
@@ -3279,7 +3453,8 @@ cublasSaxpy_v2(cublasHandle_t candidate,
                int incy)
 {
     cublasHandle_t handle = NULL;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     nvk_cublas_vector_f32_host_params host_parameters;
     nvk_cublas_vector_f32_device_params device_parameters;
     CUfunction function;
@@ -3354,7 +3529,8 @@ cublasSscal_v2(cublasHandle_t candidate,
                int incx)
 {
     cublasHandle_t handle = NULL;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     nvk_cublas_vector_f32_host_params host_parameters;
     nvk_cublas_vector_f32_device_params device_parameters;
     CUfunction function;
@@ -3428,7 +3604,8 @@ cublasSgemv_v2(cublasHandle_t candidate,
                int incy)
 {
     cublasHandle_t handle = NULL;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     nvk_cublas_gemv_f32_host_params host_parameters;
     nvk_cublas_gemv_f32_device_params device_parameters;
     CUfunction function;
@@ -3539,7 +3716,8 @@ cublasDaxpy_v2(cublasHandle_t candidate,
                int incy)
 {
     cublasHandle_t handle = NULL;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     nvk_cublas_vector_f64_host_params host_parameters;
     nvk_cublas_vector_f64_device_params device_parameters;
     CUfunction function;
@@ -3615,7 +3793,8 @@ cublasDscal_v2(cublasHandle_t candidate,
                int incx)
 {
     cublasHandle_t handle = NULL;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     nvk_cublas_vector_f64_host_params host_parameters;
     nvk_cublas_vector_f64_device_params device_parameters;
     CUfunction function;
@@ -3690,7 +3869,8 @@ cublasDgemv_v2(cublasHandle_t candidate,
                int incy)
 {
     cublasHandle_t handle = NULL;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     nvk_cublas_gemv_f64_host_params host_parameters;
     nvk_cublas_gemv_f64_device_params device_parameters;
     CUfunction function;
@@ -3810,7 +3990,8 @@ complex_gemv_impl(cublasHandle_t candidate,
                   bool is_double)
 {
     cublasHandle_t handle = NULL;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     const size_t element_size = is_double ? sizeof(cuDoubleComplex) : sizeof(cuComplex);
     const size_t scalar_alignment = element_size;
     CUdeviceptr device_alpha = (CUdeviceptr)(uintptr_t)alpha;
@@ -4006,7 +4187,8 @@ cublas_reduce_f32(cublasHandle_t candidate,
                   uint32_t mode)
 {
     cublasHandle_t handle = NULL;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     CUdeviceptr device_x = (CUdeviceptr)(uintptr_t)x;
     CUdeviceptr device_y = (CUdeviceptr)(uintptr_t)y;
     CUdeviceptr result_pointer = (CUdeviceptr)(uintptr_t)result;
@@ -4132,7 +4314,8 @@ cublas_reduce_complex(cublasHandle_t candidate,
                       bool conjugate_x)
 {
     cublasHandle_t handle = NULL;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     const size_t element_size = is_double ? sizeof(cuDoubleComplex) : sizeof(cuComplex);
     const CUdeviceptr device_x = (CUdeviceptr)(uintptr_t)x;
     const CUdeviceptr device_y = (CUdeviceptr)(uintptr_t)y;
@@ -4340,7 +4523,8 @@ cublas_reduce_f64(cublasHandle_t candidate,
                   uint32_t mode)
 {
     cublasHandle_t handle = NULL;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     CUdeviceptr device_x = (CUdeviceptr)(uintptr_t)x;
     CUdeviceptr device_y = (CUdeviceptr)(uintptr_t)y;
     CUdeviceptr result_pointer = (CUdeviceptr)(uintptr_t)result;
@@ -4469,6 +4653,8 @@ cublasDotEx(cublasHandle_t handle, int n,
              const void *y, cudaDataType y_type, int incy,
              void *result, cudaDataType result_type, cudaDataType execution_type)
 {
+    /* The typed entrypoint owns the call lease. If Destroy wins before it
+     * validates the handle, the typed call safely returns NOT_INITIALIZED. */
     if (x_type == y_type && x_type == result_type && x_type == execution_type) {
         if (x_type == CUDA_R_32F)
             return cublasSdot_v2(handle, n, x, incx, y, incy, result);
@@ -4477,7 +4663,8 @@ cublasDotEx(cublasHandle_t handle, int n,
     }
 
     cublasHandle_t live;
-    cublasStatus_t status = validate_handle(handle, &live);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(handle, &live, &handle_scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
     if (!known_cuda_data_type(x_type) || !known_cuda_data_type(y_type) ||
@@ -4569,10 +4756,12 @@ cublasGemmBatchedEx(cublasHandle_t candidate,
     CUdeviceptr c_array_address = (CUdeviceptr)(uintptr_t)c_array;
     nvk_cublas_gemm_batched_ptrarray_params parameters;
     void *kernel_parameters[1];
+    cublas_handle_scope scope __attribute__((cleanup(release_handle_scope))) = {0};
 
     status = prepare_gemm(candidate, transa, transb, m, n, k,
                           alpha, a_type, lda, b_type, ldb,
-                          beta, c_type, ldc, compute_type, algorithm, &plan);
+                          beta, c_type, ldc, compute_type, algorithm, &plan,
+                          &scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
     if (batch_count < 0)
@@ -4663,7 +4852,8 @@ cublasStrsmBatched(cublasHandle_t candidate,
                    int batch_count)
 {
     cublasHandle_t handle = NULL;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     size_t pointer_array_bytes;
     size_t vector_count;
     size_t grid_blocks;
@@ -4782,7 +4972,8 @@ cublas_geqrf_batched_impl(cublasHandle_t candidate,
     if (!info)
         return CUBLAS_STATUS_INVALID_VALUE;
     *info = 0;
-    status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    status = validate_handle(candidate, &handle, &handle_scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
 
@@ -4952,7 +5143,8 @@ cublas_gels_batched_impl(cublasHandle_t candidate,
     if (!info)
         return CUBLAS_STATUS_INVALID_VALUE;
     *info = 0;
-    status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    status = validate_handle(candidate, &handle, &handle_scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
 
@@ -5129,7 +5321,8 @@ cublas_trsm_typed_impl(cublasHandle_t candidate,
                        bool is_complex)
 {
     cublasHandle_t handle = NULL;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     const size_t element_size = (is_double ? sizeof(double) : sizeof(float)) *
                                 (is_complex ? 2u : 1u);
     const CUdeviceptr alpha_address = (CUdeviceptr)(uintptr_t)alpha;
@@ -5347,7 +5540,8 @@ cublas_getrf_batched_common(cublasHandle_t candidate, int n, const void *a_array
                             bool complex_data)
 {
     cublasHandle_t handle;
-    cublasStatus_t status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
     const size_t element_size = complex_data
         ? (double_precision ? sizeof(cuDoubleComplex) : sizeof(cuComplex))
         : (double_precision ? sizeof(double) : sizeof(float));
@@ -5444,7 +5638,8 @@ cublas_getrs_batched_common(cublasHandle_t candidate, cublasOperation_t trans,
         *info = 0;
     if (!info)
         return CUBLAS_STATUS_INVALID_VALUE;
-    status = validate_handle(candidate, &handle);
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    status = validate_handle(candidate, &handle, &handle_scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
     if (trans != CUBLAS_OP_N && trans != CUBLAS_OP_T && trans != CUBLAS_OP_C) {

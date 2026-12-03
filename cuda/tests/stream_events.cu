@@ -128,12 +128,17 @@ static bool test_context_stack(CUcontext primary, CUdevice device)
                                 "current after noncurrent context destruction"))
         goto cleanup;
 
-    /* Two primary entries remain. SetCurrent(NULL) removes exactly the top
-     * entry, and PopCurrent returns the remaining one and reaches empty. */
+    /* Destroying a noncurrent context leaves the stack intact, including
+     * its buried handle. SetCurrent(NULL) exposes it by popping the top. */
     if (!check_driver(cuCtxSetCurrent(nullptr),
-                      "SetCurrent(NULL) pops one duplicate primary") ||
-        !expect_current_context(primary,
-                                "primary remains after one SetCurrent(NULL) pop"))
+                      "SetCurrent(NULL) pops the current primary") ||
+        !expect_current_context(stale_explicit, "destroyed context exposed after pop") ||
+        !expect_driver_status(cuCtxGetDevice(&current_device),
+                              CUDA_ERROR_CONTEXT_IS_DESTROYED,
+                              "query device through destroyed current context") ||
+        !check_driver(cuCtxPopCurrent_v2(&popped), "pop destroyed context handle") ||
+        popped != stale_explicit ||
+        !expect_current_context(primary, "primary restored after removing destroyed entry"))
         goto cleanup;
     popped = nullptr;
     if (!check_driver(cuCtxPopCurrent_v2(&popped), "pop final primary entry") ||
@@ -156,8 +161,8 @@ static bool test_context_stack(CUcontext primary, CUdevice device)
         !expect_current_context(nullptr, "empty stack after SetCurrent(NULL)"))
         goto cleanup;
 
-    /* A second explicit context has two adjacent stack references. Destroying
-     * it while current must remove both and restore the primary underneath. */
+    /* Destroying the current context acts as one pop. Its duplicate
+     * stays on the stack until removed and reports error 709 if used. */
     if (!check_driver(cuCtxSetCurrent(primary), "restore primary on empty stack") ||
         !check_driver(cuCtxCreate_v2(&explicit_context, 0, device),
                       "create explicit context for current destruction") ||
@@ -169,8 +174,13 @@ static bool test_context_stack(CUcontext primary, CUdevice device)
                       "destroy duplicated current explicit context"))
         goto cleanup;
     explicit_context = nullptr;
-    if (!expect_current_context(primary,
-                                "primary restored after current context destruction") ||
+    if (!expect_current_context(stale_explicit, "destroy removes one current entry") ||
+        !expect_driver_status(cuCtxGetDevice(&current_device),
+                              CUDA_ERROR_CONTEXT_IS_DESTROYED,
+                              "query device through destroyed duplicate") ||
+        !check_driver(cuCtxPopCurrent_v2(&popped), "pop destroyed duplicate") ||
+        popped != stale_explicit ||
+        !expect_current_context(primary, "primary restored after popping the duplicate") ||
         !expect_driver_status(cuCtxPushCurrent_v2(stale_explicit),
                               CUDA_ERROR_INVALID_CONTEXT,
                               "push destroyed context handle") ||

@@ -20,6 +20,8 @@ runtime_error_from_driver(CUresult result)
         return cudaErrorInitializationError;
     case CUDA_ERROR_NOT_SUPPORTED:
         return cudaErrorNotSupported;
+    case CUDA_ERROR_CONTEXT_IS_DESTROYED:
+        return cudaErrorContextIsDestroyed;
     default:
         return cudaErrorUnknown;
     }

@@ -861,6 +861,15 @@ $(OUT)/cublaslt_registry_host: tests/cublaslt_registry_host.c cublaslt_desc.c cu
 test-cublaslt-registry-host: $(OUT)/cublaslt_registry_host
 	"$(OUT)/cublaslt_registry_host"
 
+$(OUT)/cublas_threading_host: tests/cublas_threading_host.c cublas_api.c include/cublas_v2.h include/library_types.h include/cuComplex.h include/cuda_runtime_api.h include/cuda.h cuda_subset.h | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) \
+	    -ffunction-sections -fdata-sections tests/cublas_threading_host.c \
+	    cublas_api.c -Wl,-dead_strip -pthread $(LDFLAGS) -o "$@"
+
+.PHONY: test-cublas-threading-host
+test-cublas-threading-host: $(OUT)/cublas_threading_host
+	"$(OUT)/cublas_threading_host"
+
 $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/blas_handle $(OUT)/cublas_dgemm_double_gpu $(OUT)/cublas_complex_gemm_gpu $(OUT)/cublas_complex_dot_gpu $(OUT)/cublas_complex_gemv_gpu $(OUT)/cublas_trsm_typed_gpu: $(OUT)/%: tests/%.c include/cublas_v2.h include/cuComplex.h include/library_types.h include/cuda_runtime_api.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcublas $(LDFLAGS) -o "$@"
@@ -1247,7 +1256,7 @@ test-backend-fence-wait-host:
 	CC="$(CC)" VULKAN_HEADERS="$(VULKAN_HEADERS)" sh tests/run_backend_fence_wait_host.sh
 
 test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap test-init-coordinator-host test-context-thread-state-host test-backend-fence-wait-host test-cufft-thread-safety-host
-test: test-cusolver-host-registry-threads test-cusparse-host-threads test-cublaslt-registry-host
+test: test-cusolver-host-registry-threads test-cusparse-host-threads test-cublaslt-registry-host test-cublas-threading-host
 	"$(OUT)/device_reset" "$(KERNEL)"
 	"$(OUT)/driver_proc_address" "$(KERNEL)"
 	"$(OUT)/cuda_profiler_control"

@@ -64,6 +64,8 @@ static cudaError_t from_driver(CUresult result)
         return cudaErrorOperatingSystem;
     case CUDA_ERROR_INVALID_CONTEXT:
         return cudaErrorDeviceUninitialized;
+    case CUDA_ERROR_CONTEXT_IS_DESTROYED:
+        return cudaErrorContextIsDestroyed;
     case CUDA_ERROR_INVALID_HANDLE:
         return cudaErrorInvalidResourceHandle;
     case CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED:
@@ -428,7 +430,15 @@ cudaError_t cuda_runtime_ensure_context(void)
     CUresult result = cuCtxGetCurrent(&current);
     if (result != CUDA_SUCCESS)
         return remember_error(from_driver(result));
-    return current ? cudaSuccess : bind_primary_context(g_current_device);
+    if (!current)
+        return bind_primary_context(g_current_device);
+
+    /* GetCurrent deliberately preserves a destroyed explicit context's
+     * opaque handle. Ask an operation that uses that context to distinguish
+     * it from a valid current context without binding the Runtime primary. */
+    CUdevice current_device = 0;
+    result = cuCtxGetDevice(&current_device);
+    return remember_error(from_driver(result));
 }
 
 cudaError_t CUDARTAPI cudaGetDeviceCount(int *count)
@@ -1974,6 +1984,7 @@ const char *CUDARTAPI cudaGetErrorName(cudaError_t error)
     case cudaErrorHostMemoryNotRegistered: return "cudaErrorHostMemoryNotRegistered";
     case cudaErrorNotReady: return "cudaErrorNotReady";
     case cudaErrorDeviceUninitialized: return "cudaErrorDeviceUninitialized";
+    case cudaErrorContextIsDestroyed: return "cudaErrorContextIsDestroyed";
     case cudaErrorInvalidKernelImage: return "cudaErrorInvalidKernelImage";
     case cudaErrorOperatingSystem: return "cudaErrorOperatingSystem";
     case cudaErrorInvalidResourceHandle: return "cudaErrorInvalidResourceHandle";
@@ -2016,6 +2027,7 @@ const char *CUDARTAPI cudaGetErrorString(cudaError_t error)
     case cudaErrorHostMemoryNotRegistered: return "host memory is not registered";
     case cudaErrorNotReady: return "the requested stream or event has unfinished GPU work";
     case cudaErrorDeviceUninitialized: return "there is no valid current CUDA context";
+    case cudaErrorContextIsDestroyed: return "the current CUDA context has been destroyed";
     case cudaErrorInvalidKernelImage: return "the kernel image is not a supported cubin";
     case cudaErrorOperatingSystem: return "an operating system call failed";
     case cudaErrorInvalidResourceHandle: return "a CUDA resource handle is invalid";

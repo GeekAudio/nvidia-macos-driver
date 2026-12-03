@@ -192,6 +192,73 @@ def check_svd_workers():
     print("PASS two Python cuSOLVER workers, 6 CUDA singular values")
 
 
+def check_solve():
+    generator = torch.Generator().manual_seed(21)
+
+    def solve(a, b, dy):
+        a.requires_grad_()
+        b.requires_grad_()
+        result, info = torch.linalg.solve_ex(a, b, check_errors=True)
+        return result.detach(), info, *torch.autograd.grad(result, (a, b), dy)
+
+    for shape in ((7, 7), (3, 7, 7)):
+        for dtype in (torch.float32, torch.float64, torch.complex64, torch.complex128):
+            a = torch.randn(shape, dtype=dtype, generator=generator) + 5 * torch.eye(7, dtype=dtype)
+            rhs_shape = shape[:-1] + (4,)
+            b = torch.randn(rhs_shape, dtype=dtype, generator=generator)
+            dy = torch.randn(rhs_shape, dtype=dtype, generator=generator)
+            expected = solve(a.clone(), b.clone(), dy)
+            actual = solve(a.cuda(), b.cuda(), dy.cuda())
+            tol = 3e-5 if dtype in (torch.float32, torch.complex64) else 1e-10
+            for got, want in zip(actual, expected):
+                if not got.is_cuda:
+                    raise RuntimeError("Expected CUDA solve results, status and gradients")
+                torch.testing.assert_close(got.cpu(), want, rtol=tol, atol=tol)
+            print(f"PASS Python CUDA LU solve and gradients, {dtype}, shape {shape}")
+
+
+def check_classic_blas_workers():
+    generator = torch.Generator().manual_seed(37)
+    inputs = tuple(tuple(torch.rand(shape, generator=generator) - 0.5
+                         for shape in ((17, 13), (13, 11), (17, 11)))
+                   for _ in range(2))
+
+    def matmul(a, b, dy):
+        a.requires_grad_()
+        b.requires_grad_()
+        output = a @ b
+        return output.detach(), *torch.autograd.grad(output, (a, b), dy)
+
+    expected = tuple(matmul(a.clone(), b.clone(), dy) for a, b, dy in inputs)
+    workers = Barrier(len(inputs), timeout=10.0)
+
+    def run(item):
+        stream = torch.cuda.Stream()
+        workers.wait()
+        with torch.cuda.stream(stream):
+            output = matmul(*(value.cuda() for value in item))
+        if not all(value.is_cuda for value in output):
+            raise RuntimeError("Expected CUDA matrix product and both worker gradients")
+        stream.synchronize()
+        return tuple(value.cpu() for value in output)
+
+    previous_blas = torch.backends.cuda.preferred_blas_library()
+    previous_tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.preferred_blas_library("cublas")
+        torch.backends.cuda.matmul.allow_tf32 = False
+        with ThreadPoolExecutor(max_workers=len(inputs)) as pool:
+            actual = tuple(pool.map(run, inputs))
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous_tf32
+        torch.backends.cuda.preferred_blas_library(previous_blas)
+
+    for results, references in zip(actual, expected):
+        for got, want in zip(results, references):
+            torch.testing.assert_close(got, want, atol=3e-5, rtol=3e-5)
+    print("PASS two Python classic cuBLAS workers, CUDA matrix products and both gradients")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("torch_prefix", type=pathlib.Path)
@@ -202,16 +269,19 @@ def main():
         "streams": check_streams_and_graph,
         "svd": check_svd,
         "svd-workers": check_svd_workers,
+        "solve": check_solve,
         "cudnn-forward": check_cudnn_forward,
         "cudnn-convolution": check_cudnn,
         "cudnn-workers": check_cudnn_workers,
+        "classic-blas-workers": check_classic_blas_workers,
     }
     parser.add_argument("--case", choices=checks, action="append",
                         help="Select a case. Repeat to run several cases.")
     args = parser.parse_args()
     check_runtime(args.torch_prefix, args.cudnn_version)
     default_cases = ("vectors", "streams", "svd", "svd-workers", "cudnn-forward",
-                     "autograd", "cudnn-convolution", "cudnn-workers")
+                     "autograd", "cudnn-convolution", "cudnn-workers", "classic-blas-workers",
+                     "solve")
     for name in args.case or default_cases:
         checks[name]()
 

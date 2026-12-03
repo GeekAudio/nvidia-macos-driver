@@ -190,6 +190,8 @@ static cudaError_t map_driver_error(CUresult result)
     case CUDA_ERROR_INVALID_CONTEXT:
     case CUDA_ERROR_NOT_INITIALIZED:
         return cudaErrorDeviceUninitialized;
+    case CUDA_ERROR_CONTEXT_IS_DESTROYED:
+        return cudaErrorContextIsDestroyed;
     case CUDA_ERROR_INVALID_HANDLE:
         return cudaErrorInvalidResourceHandle;
     case CUDA_ERROR_NOT_READY:

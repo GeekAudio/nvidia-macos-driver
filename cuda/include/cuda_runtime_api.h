@@ -65,6 +65,7 @@ typedef enum cudaError {
     cudaErrorLossyQuery = 402,
     cudaErrorPeerAccessAlreadyEnabled = 704,
     cudaErrorPeerAccessNotEnabled = 705,
+    cudaErrorContextIsDestroyed = 709,
     cudaErrorDeviceUninitialized = 201,
     cudaErrorInvalidKernelImage = 200,
     cudaErrorOperatingSystem = 304,
@@ -106,6 +107,8 @@ static_assert(cudaErrorInvalidSymbol == 13,
 static_assert(cudaErrorPeerAccessAlreadyEnabled == 704 &&
               cudaErrorPeerAccessNotEnabled == 705,
               "CUDA Runtime peer access error ABI");
+static_assert(cudaErrorContextIsDestroyed == 709,
+              "CUDA Runtime context-destroyed error ABI");
 static_assert(cudaErrorLossyQuery == 402,
               "CUDA Runtime cudaErrorLossyQuery ABI");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -117,6 +120,8 @@ _Static_assert(cudaErrorInvalidSymbol == 13,
 _Static_assert(cudaErrorPeerAccessAlreadyEnabled == 704 &&
                cudaErrorPeerAccessNotEnabled == 705,
                "CUDA Runtime peer access error ABI");
+_Static_assert(cudaErrorContextIsDestroyed == 709,
+               "CUDA Runtime context-destroyed error ABI");
 _Static_assert(cudaErrorLossyQuery == 402,
                "CUDA Runtime cudaErrorLossyQuery ABI");
 #endif

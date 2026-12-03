@@ -552,3 +552,121 @@ done:
   nvk_cudnn_error_record(status, "cudnnTransformTensorEx", NULL);
   return status;
 }
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformFilter(
+    cudnnHandle_t handle,
+    const cudnnTensorTransformDescriptor_t transform_desc,
+    const void *alpha, const cudnnFilterDescriptor_t src_filter_desc,
+    const void *src_data, const void *beta,
+    const cudnnFilterDescriptor_t dest_filter_desc, void *dest_data) {
+  cudnnTensorDescriptor_t src_tensor_desc = NULL;
+  cudnnTensorDescriptor_t dest_tensor_desc = NULL;
+  cudnnStatus_t status = nvk_cudnn_pooling_internal_validate_handle(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  if (!transform_desc || !alpha || !src_filter_desc || !src_data || !beta ||
+      !dest_filter_desc || !dest_data) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+
+  cudnnTensorFormat_t transform_dest_format = CUDNN_TENSOR_NCHW;
+  int32_t pad_before[4] = {0};
+  int32_t pad_after[4] = {0};
+  uint32_t fold[2] = {0};
+  cudnnFoldingDirection_t direction = CUDNN_TRANSFORM_FOLD;
+  status = cudnnGetTensorTransformDescriptor(
+      (cudnnTensorTransformDescriptor_t)transform_desc, 4,
+      &transform_dest_format, pad_before, pad_after, fold, &direction);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  for (int axis = 0; axis < 4; ++axis) {
+    if (pad_before[axis] != 0 || pad_after[axis] != 0) {
+      status = CUDNN_STATUS_NOT_SUPPORTED;
+      goto done;
+    }
+  }
+  if (fold[0] > 1u || fold[1] > 1u) {
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+
+  int src_dimensions[8] = {0};
+  int dest_dimensions[8] = {0};
+  int src_rank = 0;
+  int dest_rank = 0;
+  cudnnDataType_t src_type = CUDNN_DATA_FLOAT;
+  cudnnDataType_t dest_type = CUDNN_DATA_FLOAT;
+  cudnnTensorFormat_t src_format = CUDNN_TENSOR_NCHW;
+  cudnnTensorFormat_t dest_format = CUDNN_TENSOR_NCHW;
+  status = cudnnGetFilterNdDescriptor(src_filter_desc, 8, &src_type,
+                                      &src_format, &src_rank, src_dimensions);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = cudnnGetFilterNdDescriptor(dest_filter_desc, 8, &dest_type,
+                                      &dest_format, &dest_rank,
+                                      dest_dimensions);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  if (src_rank != 4 || dest_rank != 4) {
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+  if (src_type != CUDNN_DATA_FLOAT || dest_type != CUDNN_DATA_FLOAT) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+    goto done;
+  }
+  if ((src_format != CUDNN_TENSOR_NCHW &&
+       src_format != CUDNN_TENSOR_NHWC) ||
+      (dest_format != CUDNN_TENSOR_NCHW &&
+       dest_format != CUDNN_TENSOR_NHWC)) {
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+  if (transform_dest_format != dest_format) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  for (int axis = 0; axis < 4; ++axis) {
+    if (src_dimensions[axis] != dest_dimensions[axis]) {
+      status = CUDNN_STATUS_BAD_PARAM;
+      goto done;
+    }
+  }
+
+  status = cudnnCreateTensorDescriptor(&src_tensor_desc);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto cleanup;
+  status = cudnnCreateTensorDescriptor(&dest_tensor_desc);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto cleanup;
+  status = cudnnSetTensorNdDescriptorEx(
+      src_tensor_desc, src_format, CUDNN_DATA_FLOAT, 4, src_dimensions);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto cleanup;
+  status = cudnnSetTensorNdDescriptorEx(
+      dest_tensor_desc, dest_format, CUDNN_DATA_FLOAT, 4, dest_dimensions);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto cleanup;
+
+  status = cudnnTransformTensorEx(handle, transform_desc, alpha,
+                                  src_tensor_desc, src_data, beta,
+                                  dest_tensor_desc, dest_data);
+
+cleanup: {
+  cudnnStatus_t destroy_dest_status = CUDNN_STATUS_SUCCESS;
+  cudnnStatus_t destroy_src_status = CUDNN_STATUS_SUCCESS;
+  if (dest_tensor_desc)
+    destroy_dest_status = cudnnDestroyTensorDescriptor(dest_tensor_desc);
+  if (src_tensor_desc)
+    destroy_src_status = cudnnDestroyTensorDescriptor(src_tensor_desc);
+  if (status == CUDNN_STATUS_SUCCESS)
+    status = destroy_dest_status != CUDNN_STATUS_SUCCESS
+                 ? destroy_dest_status
+                 : destroy_src_status;
+}
+
+done:
+  nvk_cudnn_error_record(status, "cudnnTransformFilter", NULL);
+  return status;
+}

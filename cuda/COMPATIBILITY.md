@@ -34,6 +34,23 @@ NVIDIA identifies CUDA 10.2 as the final CUDA Toolkit release for macOS. Current
 | Kernel resources and occupancy | On the RTX 3080, a loaded ggml convolution kernel using 164 registers per thread reported a 384-thread CTA limit. Occupancy tests compared 93 combinations against the CUDA 12.9 header calculator with the queried function resources. This verifies calculated residency limits. |
 | CUDA C++ compilation | The SDK compiler wrapper uses the Darwin front end for host and device declarations, LLVM's NVPTX backend for PTX, and NVIDIA nvJitLink and nvFatbin for the sm_86 image. Every registered host kernel name is checked against the PTX entries and linked cubin before the Mach-O object is written. Tests distinguish `long` and `long long` overloads. Separate device linking across translation units remains unsupported by this wrapper. |
 
+### cuFFT Xt and caller-allocated work areas
+
+Single-device `cufftXtMakePlanMany` and `cufftXtExec` use the existing
+FP32/FP64 complex and real FFT kernels. `cufftSetAutoAllocation(plan, 0)`
+before planning lets the caller allocate the required work area reported
+by planning or `cufftGetSize`. `cufftSetWorkArea` validates alignment and
+the available device range and binds the buffer without synchronizing the
+stream. Keep the plan and every buffer used by captured transforms alive
+through graph execution. When replacing SDK-owned scratch, the plan retains
+the old allocation until destruction so already captured kernels keep their
+addresses. FP16/BF16 Xt execution and multiple GPUs remain open.
+
+RTX 3080 checks compiled with CUDA 12.9 headers cover caller allocation,
+FP32 complex and real transforms, FP64 complex transforms, rebinding during
+graph capture, and invalid work areas. A packed 3×5 rank-2 Xt case verifies
+both batches against a CPU DFT. [Work-area regression](tests/fft_xt_workarea.c) · [PlanMany regression](tests/fft_plan_many.c)
+
 ### cuBLASLt exported calls and GEMM limits
 
 The 16 exported functions are `cublasLtCreate`, `cublasLtDestroy`, `cublasLtMatrixLayoutCreate`, `cublasLtMatrixLayoutDestroy`, `cublasLtMatrixLayoutSetAttribute`, `cublasLtMatrixLayoutGetAttribute`, `cublasLtMatmulDescCreate`, `cublasLtMatmulDescDestroy`, `cublasLtMatmulDescSetAttribute`, `cublasLtMatmulDescGetAttribute`, `cublasLtMatmulPreferenceCreate`, `cublasLtMatmulPreferenceDestroy`, `cublasLtMatmulPreferenceSetAttribute`, `cublasLtMatmulPreferenceGetAttribute`, `cublasLtMatmulAlgoGetHeuristic`, and `cublasLtMatmul`. They cover object lifecycle and metadata, one heuristic result, and one GEMM implementation; they do not imply the rest of the cuBLASLt API is present.
@@ -563,7 +580,14 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 150 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. The ADV exports manage sequence layout metadata. RNN, GNN and subquadratic execution remain outside this snapshot. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 152 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. The ADV exports manage sequence layout metadata. RNN, GNN and subquadratic execution remain outside this snapshot. [Export audit](tests/audit-cudnn-exports.py)
+
+`cudnnDeriveNormTensorDescriptor` derives one-group parameter shapes for
+rank-4/5 tensors and promotes FP16 parameters to FP32. `cudnnTransformFilter`
+reuses the strided tensor transform for rank-4 FP32 KCRS and KRSC filters
+with zero padding and no folding. The RTX 3080 regression checks layout,
+alpha/beta scaling and rejection of overlapping filter buffers.
+[Descriptor and filter regression](tests/cudnn_derive_filter_regression.c)
 
 The legacy tensor transform supports rank-4 FP32, FP16 and BF16 with independent strides and alpha/beta scaling. Cross-channel LRN runs FP32 rank-4 forward and backward with independently padded layouts and odd or even windows. FP32 rank-4 fused convolution uses `IMPLICIT_GEMM` and ReLU with either a separate residual or a residual that aliases the output. NVIDIA cuDNN Frontend tests also exercise Backend TANH, SIGMOID, ELU and SWISH with mixed storage. [Tensor transform](tests/cudnn_transform_tensor.c) · [LRN](tests/cudnn_lrn_reference.c) · [Fused convolution](tests/cudnn_convolution_bias_activation.c) · [Frontend](tests/cudnn_frontend.cpp)
 

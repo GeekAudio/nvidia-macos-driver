@@ -79,7 +79,7 @@ DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h incl
 DNN_HEADERS += kernels/cudnn/transform_tensor_abi.h kernels/cudnn/lrn_f32_abi.h kernels/cudnn/reduce_f32_abi.h
 DNN_HEADERS += kernels/cudnn/dropout_f32_abi.h kernels/cudnn/im2col_f32_abi.h
 DNN_LEGACY_TESTS = $(addprefix $(OUT)/,cudnn_metadata cudnn_transform_tensor cudnn_transform_tensor_ex cudnn_lrn_reference cudnn_reduce cudnn_convolution_bias_activation cudnn_dropout cudnn_batchnorm_ex cudnn_seq_data cudnn_error_callback)
-DNN_LEGACY_TESTS += $(OUT)/cudnn_im2col $(OUT)/cudnn_normalization
+DNN_LEGACY_TESTS += $(OUT)/cudnn_im2col $(OUT)/cudnn_normalization $(OUT)/cudnn_derive_filter_regression
 WARNINGS = -Wall -Wextra -Werror
 LOCAL_LINK = -L"$(OUT)" -Wl,-rpath,@loader_path
 DRIVER_SOURCES = backend.c va_guard.c cuda_subset.c cuda_graph.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c driver_entrypoints.c driver_copy3d.c
@@ -91,7 +91,7 @@ ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(O
 .PHONY: all test test-device-reset test-driver-proc-address test-cudnn-pooling test-cudnn-norm test-cudnn-norm-frontend test-cudnn-norm-backward test-cudnn-norm-backward-frontend test-cudnn-sdpa test-cudnn-sdpa-frontend test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-cusolver-lu test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 .PHONY: test-cusolver-qr test-nvrtc-extended test-nvrtc-pch-artifact
 all: $(OUT)/driver_copy2d $(OUT)/driver_copy2d_ptds $(OUT)/cusolver_potri $(OUT)/cublas_reductions_double $(OUT)/nvrtc_pch_artifact $(OUT)/cusolver_ormqr $(OUT)/driver_copy3d $(OUT)/driver_copy3d_ptds $(OUT)/cublas_vectors_double $(OUT)/cusparse_spsv $(OUT)/cusparse_spgemm $(OUT)/fft_plan_many $(OUT)/cudnn_tensor_utilities $(OUT)/cublas_reductions $(OUT)/cusolver_orgqr $(OUT)/cublas_vectors $(OUT)/cusparse_coo $(OUT)/fft_double $(OUT)/cudnn_op_tensor $(OUT)/cusolver_qr $(OUT)/nvrtc_extended_abi $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds $(OUT)/curand_philox
-all: $(OUT)/driver_vmm $(OUT)/runtime_graph_dependencies $(OUT)/graph_dot
+all: $(OUT)/driver_vmm $(OUT)/runtime_graph_dependencies $(OUT)/graph_dot $(OUT)/fft_xt_workarea
 all: $(DNN_LEGACY_TESTS)
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
@@ -138,7 +138,7 @@ $(DNN): Makefile $(DNN_SOURCES) $(DNN_HEADERS) include/cuda_runtime_api.h kernel
 	    -Wl,-install_name,@rpath/libcudnn_nvk.dylib '-Wl,-exported_symbol,_cudnn*' \
 	    $(DNN_SOURCES) $(LOCAL_LINK) -lcublas_nvk -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
-$(FFT): Makefile cufft_api.c kernels/cufft/fft32_abi.h kernels/cufft/fft64_abi.h include/cufft.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
+$(FFT): Makefile cufft_api.c kernels/cufft/fft32_abi.h kernels/cufft/fft64_abi.h include/cufft.h include/cufftXt.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcufft_nvk.dylib '-Wl,-exported_symbol,_cufft*' \
 	    cufft_api.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
@@ -367,7 +367,7 @@ $(OUT)/fft_double: tests/fft_double.c include/cufft.h include/cuda_runtime_api.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcufft -lcuda $(LDFLAGS) -o "$@"
 
-$(OUT)/fft_plan_many: tests/fft_plan_many.c include/cufft.h include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(OUT)/libcufft.dylib $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib
+$(OUT)/fft_plan_many $(OUT)/fft_xt_workarea: $(OUT)/%: tests/%.c include/cufft.h include/cufftXt.h include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(OUT)/libcufft.dylib $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcufft -lcuda $(LDFLAGS) -o "$@"
 
@@ -492,6 +492,7 @@ test-cudnn-pooling: $(OUT)/cudnn_pooling
 $(OUT)/cudnn_activation: $(DNN_ACTIVATION_KERNEL)
 $(OUT)/cudnn_transform_tensor: tests/cudnn_test_float16.h $(DNN_TRANSFORM_TENSOR_KERNEL)
 $(OUT)/cudnn_transform_tensor_ex: $(DNN_TRANSFORM_TENSOR_KERNEL)
+$(OUT)/cudnn_derive_filter_regression: $(DNN_TRANSFORM_TENSOR_KERNEL)
 $(OUT)/cudnn_im2col: $(DNN_IM2COL_KERNEL)
 $(OUT)/cudnn_normalization: $(DNN_BATCHNORM_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL)
 $(OUT)/cudnn_lrn_reference: CUDNN_TEST_CPPFLAGS = -DNVK_CUDNN_LRN_GPU_TEST -ffp-contract=off
@@ -644,6 +645,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	"$(OUT)/cudnn_error_callback"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_TRANSFORM_TENSOR_CUBIN="$(abspath $(DNN_TRANSFORM_TENSOR_KERNEL))" "$(OUT)/cudnn_transform_tensor"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_TRANSFORM_TENSOR_CUBIN="$(abspath $(DNN_TRANSFORM_TENSOR_KERNEL))" "$(OUT)/cudnn_transform_tensor_ex"
+	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_TRANSFORM_TENSOR_CUBIN="$(abspath $(DNN_TRANSFORM_TENSOR_KERNEL))" "$(OUT)/cudnn_derive_filter_regression"
 	NVK_CUDNN_IM2COL_CUBIN="$(abspath $(DNN_IM2COL_KERNEL))" "$(OUT)/cudnn_im2col"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BATCHNORM_CUBIN="$(abspath $(DNN_BATCHNORM_KERNEL))" NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" "$(OUT)/cudnn_normalization"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_LRN_CUBIN="$(abspath $(DNN_LRN_KERNEL))" "$(OUT)/cudnn_lrn_reference"
@@ -679,6 +681,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/fft"
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/fft_double"
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/fft_plan_many"
+	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/fft_xt_workarea"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_ACTIVATION_CUBIN="$(abspath $(DNN_ACTIVATION_KERNEL))" "$(OUT)/library_streams"
 
 test-cublas-batched: $(OUT)/cublas_gemm_batched_ex

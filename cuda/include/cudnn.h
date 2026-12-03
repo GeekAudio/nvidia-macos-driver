@@ -357,6 +357,12 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensor(
     cudnnHandle_t handle, const void *alpha,
     const cudnnTensorDescriptor_t xDesc, const void *x, const void *beta,
     const cudnnTensorDescriptor_t yDesc, void *y);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformFilter(
+    cudnnHandle_t handle,
+    const cudnnTensorTransformDescriptor_t transform_desc,
+    const void *alpha, const cudnnFilterDescriptor_t src_desc,
+    const void *src_data, const void *beta,
+    const cudnnFilterDescriptor_t dest_desc, void *dest_data);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreateTensorTransformDescriptor(
     cudnnTensorTransformDescriptor_t *transform_desc);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensorTransformDescriptor(
@@ -416,6 +422,14 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnOpTensor(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDeriveBNTensorDescriptor(
     cudnnTensorDescriptor_t derived, const cudnnTensorDescriptor_t x_desc,
     cudnnBatchNormMode_t mode);
+/* Legacy normalization descriptor derivation supports rank 4/5 with group
+ * count 1. Per-activation retains spatial dimensions; per-channel collapses
+ * them to singleton dimensions. HALF parameters are promoted to FLOAT. */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDeriveNormTensorDescriptor(
+    cudnnTensorDescriptor_t derived_scale_bias_desc,
+    cudnnTensorDescriptor_t derived_mean_var_desc,
+    const cudnnTensorDescriptor_t x_desc, cudnnNormMode_t mode,
+    int group_count);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardInference(
     cudnnHandle_t handle, cudnnBatchNormMode_t mode, const void *alpha,
     const void *beta, const cudnnTensorDescriptor_t x_desc, const void *x,

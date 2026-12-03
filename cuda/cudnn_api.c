@@ -3941,6 +3941,63 @@ done:
   return status;
 }
 
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDeriveNormTensorDescriptor(
+    cudnnTensorDescriptor_t derived_scale_bias_desc,
+    cudnnTensorDescriptor_t derived_mean_var_desc,
+    const cudnnTensorDescriptor_t x_desc, cudnnNormMode_t mode,
+    int group_count) {
+  cudnnStatus_t status = require_owner();
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+
+  cudnnTensorDescriptor_t x = find_tensor(x_desc);
+  cudnnTensorDescriptor_t scale_bias = find_tensor(derived_scale_bias_desc);
+  cudnnTensorDescriptor_t mean_var = find_tensor(derived_mean_var_desc);
+  if (!x || !x->configured || !scale_bias || !mean_var || group_count != 1 ||
+      (mode != CUDNN_NORM_PER_ACTIVATION && mode != CUDNN_NORM_PER_CHANNEL)) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  if (x->rank != 4 && x->rank != 5) {
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+  if (!nvk_cudnn_float_storage_bytes(x->data_type)) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+    goto done;
+  }
+
+  int dimensions[5] = {1, x->c, x->h, x->w, 1};
+  if (x->rank == 5) {
+    dimensions[2] = x->d;
+    dimensions[3] = x->h;
+    dimensions[4] = x->w;
+  }
+  if (mode == CUDNN_NORM_PER_CHANNEL) {
+    for (int axis = 2; axis < x->rank; ++axis)
+      dimensions[axis] = 1;
+  }
+
+  /* Explicit-stride descriptors do not carry a separate layout tag. Preserve
+   * channel-last packing when its channel stride identifies that layout. */
+  cudnnTensorFormat_t format = x->format;
+  if (x->c_stride == 1 && x->w_stride >= x->c)
+    format = CUDNN_TENSOR_NHWC;
+  const cudnnDataType_t parameter_type =
+      x->data_type == CUDNN_DATA_HALF ? CUDNN_DATA_FLOAT : x->data_type;
+
+  status = cudnnSetTensorNdDescriptorEx(derived_scale_bias_desc, format,
+                                        parameter_type, x->rank, dimensions);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = cudnnSetTensorNdDescriptorEx(derived_mean_var_desc, format,
+                                        parameter_type, x->rank, dimensions);
+
+done:
+  nvk_cudnn_error_record(status, "cudnnDeriveNormTensorDescriptor", NULL);
+  return status;
+}
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardInference(
     cudnnHandle_t candidate, cudnnBatchNormMode_t mode, const void *alpha,
     const void *beta, const cudnnTensorDescriptor_t x_desc, const void *x,

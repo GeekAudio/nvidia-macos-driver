@@ -9,8 +9,8 @@ Experimental CUDA and cuDNN compatibility SDK for Intel macOS with NVIDIA `sm_86
 | 组件 | 已验证范围 |
 | --- | --- |
 | CUDA Driver／Runtime | 显存、流、事件、CUDA Graph 捕获／回放与 DOT 导出、`sm_86` 内核加载、跨模块设备函数调用，以及 `__device__`／`__constant__` 符号查询和拷贝。符号回归覆盖传统默认流与每线程默认流。 |
-| cuDNN 9.28.1 | 公开 C API 导出 **150 / 239**，剩余 89 个。已实测部分卷积、FP32 Im2Col、Legacy Normalization、注意力前向和反向及图回放。导出计数按六个官方组件头文件统计，各函数支持的数据类型、布局和算法以兼容性矩阵为准。 |
-| CUDA 数学库与编译接口 | cuBLAS、cuBLASLt、cuFFT、cuRAND、cuSPARSE、cuSOLVER、NVRTC、NVVM 和 nvJitLink 的部分接口。 |
+| cuDNN 9.28.1 | 公开 C API 导出 **152 / 239**，剩余 87 个。已实测部分卷积、FP32 Im2Col、Legacy Normalization、滤波器布局转换、注意力前向和反向及图回放。导出计数按六个官方组件头文件统计，各函数支持的数据类型、布局和算法以兼容性矩阵为准。 |
+| CUDA 数学库与编译接口 | cuBLAS、cuBLASLt、cuFFT、cuRAND、cuSPARSE、cuSOLVER、NVRTC、NVVM 和 nvJitLink 的部分接口。cuFFT Xt 支持单设备 FP32／FP64 变换和调用方工作区。 |
 | llama.cpp | Qwen3-8B Q4_K_M 的 **37 / 37 层**在 RTX 3080 上运行。中文和英文测试分别完成 81 和 69 次 CUDA Graph 启动，生成文本与各自关闭 CUDA Graph 的对照一致。 |
 | PyTorch 2.8 | 已用原生 CUDA 编译单元验证部分 ATen 前向和反向运算。完整 Python 包仍在验证。 |
 

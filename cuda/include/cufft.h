@@ -2,6 +2,7 @@
 #define _CUFFT_H_
 
 #include "cuda_runtime_api.h"
+#include "library_types.h"
 #include <stddef.h>
 
 #ifndef CUFFTAPI
@@ -98,6 +99,9 @@ cufftResult CUFFTAPI cufftMakePlanMany(cufftHandle plan,
                                        cufftType type,
                                        int batch,
                                        size_t *workSize);
+cufftResult CUFFTAPI cufftSetAutoAllocation(cufftHandle plan, int autoAllocate);
+cufftResult CUFFTAPI cufftGetSize(cufftHandle plan, size_t *workSize);
+cufftResult CUFFTAPI cufftSetWorkArea(cufftHandle plan, void *workArea);
 cufftResult CUFFTAPI cufftSetStream(cufftHandle plan,
                                     cudaStream_t stream);
 cufftResult CUFFTAPI cufftDestroy(cufftHandle plan);

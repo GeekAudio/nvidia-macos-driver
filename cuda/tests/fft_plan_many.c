@@ -1,4 +1,5 @@
 #include <cufft.h>
+#include <cufftXt.h>
 #include <cuda_runtime_api.h>
 
 #include <math.h>
@@ -105,8 +106,11 @@ run_strided_complex(cudaStream_t stream)
                                        in_stride, in_distance, onembed,
                                        out_stride, out_distance, CUFFT_C2C,
                                        batches, &work_size),
-                     "cufftMakePlanMany strided complex") || work_size != 0) {
-        fprintf(stderr, "expected zero cuFFT workspace, received %zu\n", work_size);
+                     "cufftMakePlanMany strided complex") ||
+        work_size != 2u * (size_t)length * (size_t)batches *
+                         sizeof(cufftComplex)) {
+        fprintf(stderr, "unexpected strided C2C workspace, received %zu\n",
+                work_size);
         goto cleanup;
     }
     if (cufftMakePlanMany(plan, 1, n, inembed, in_stride, in_distance,
@@ -437,6 +441,7 @@ static int
 run_rank2_c2c(int nx, int ny, int batches, int creator, cudaStream_t stream)
 {
     enum { guard = 4 };
+    const bool use_xt = creator == 3;
     const size_t matrix_size = (size_t)nx * (size_t)ny;
     const size_t count = matrix_size * (size_t)batches;
     const size_t total = count + 2u * guard;
@@ -446,6 +451,7 @@ run_rank2_c2c(int nx, int ny, int batches, int creator, cudaStream_t stream)
     cufftComplex *original = malloc(count * sizeof(*original));
     cufftComplex *device_input = NULL;
     cufftComplex *device_output = NULL;
+    void *work_area = NULL;
     cufftHandle plan = 0;
     int passed = 0;
     if (!host_input || !host_output || !expected || !original)
@@ -509,19 +515,37 @@ run_rank2_c2c(int nx, int ny, int batches, int creator, cudaStream_t stream)
             !check_cufft(cufftMakePlanMany(plan, 2, dimensions, NULL, 1, 0,
                                            NULL, 1, 0, CUFFT_C2C, batches,
                                            &work_size),
-                         "cufftMakePlanMany rank-2 C2C") || work_size != 0) {
-            fputs("rank-2 C2C MakePlanMany did not use zero workspace\n",
+                         "cufftMakePlanMany rank-2 C2C") ||
+            work_size != 3u * (size_t)nx * (size_t)ny * (size_t)batches *
+                             sizeof(cufftComplex)) {
+            fputs("rank-2 C2C MakePlanMany returned an unexpected workspace\n",
                   stderr);
             goto cleanup;
         }
+    } else if (use_xt) {
+        long long int shape[] = {nx, ny};
+        long long int embed[] = {nx, ny};
+        size_t bytes = 0;
+        if (!check_cufft(cufftCreate(&plan), "cufftCreate rank-2 C2C Xt") ||
+            !check_cufft(cufftSetAutoAllocation(plan, 0), "disable auto workspace") ||
+            !check_cufft(cufftXtMakePlanMany(plan, 2, shape, embed, 1, nx * ny,
+                                             CUDA_C_32F, embed, 1, nx * ny,
+                                             CUDA_C_32F, batches, &bytes, CUDA_C_32F),
+                         "cufftXtMakePlanMany rank-2 C2C") ||
+            !check_cuda(cudaMalloc(&work_area, bytes), "rank-2 Xt work area") ||
+            !check_cufft(cufftSetWorkArea(plan, work_area), "bind rank-2 Xt work area"))
+            goto cleanup;
     } else {
         if (!check_cufft(cufftPlan2d(&plan, nx, ny, CUFFT_C2C),
                          "cufftPlan2d C2C"))
             goto cleanup;
     }
-    if (!check_cufft(cufftSetStream(plan, stream), "cufftSetStream rank-2") ||
-        cufftExecC2C(plan, device_input + guard, device_output + guard,
-                     CUFFT_FORWARD) != CUFFT_SUCCESS ||
+    if (!check_cufft(cufftSetStream(plan, stream), "cufftSetStream rank-2"))
+        goto cleanup;
+    cufftResult execution = use_xt
+        ? cufftXtExec(plan, device_input + guard, device_output + guard, CUFFT_FORWARD)
+        : cufftExecC2C(plan, device_input + guard, device_output + guard, CUFFT_FORWARD);
+    if (execution != CUFFT_SUCCESS ||
         !check_cuda(cudaStreamSynchronize(stream), "synchronize rank-2 C2C") ||
         !check_cuda(cudaMemcpy(host_output, device_output,
                                total * sizeof(*device_output),
@@ -555,8 +579,10 @@ run_rank2_c2c(int nx, int ny, int batches, int creator, cudaStream_t stream)
 
     /* A second pass verifies CUFFT_INVERSE is unnormalized and tests both
      * out-of-place and in-place execution. */
-    if (cufftExecC2C(plan, device_output + guard, device_input + guard,
-                     CUFFT_INVERSE) != CUFFT_SUCCESS ||
+    execution = use_xt
+        ? cufftXtExec(plan, device_output + guard, device_input + guard, CUFFT_INVERSE)
+        : cufftExecC2C(plan, device_output + guard, device_input + guard, CUFFT_INVERSE);
+    if (execution != CUFFT_SUCCESS ||
         !check_cuda(cudaStreamSynchronize(stream),
                     "synchronize rank-2 C2C inverse") ||
         !check_cuda(cudaMemcpy(host_input, device_input,
@@ -588,12 +614,15 @@ run_rank2_c2c(int nx, int ny, int batches, int creator, cudaStream_t stream)
         }
     }
     printf("PASS rank-2 C2C %dx%d batch=%d creator=%d%s\n", nx, ny,
-           batches, creator, creator == 2 ? " in-place" : "");
+           batches, creator, use_xt ? " Xt caller workspace" :
+                         (creator == 2 ? " in-place" : ""));
     passed = 1;
 
 cleanup:
     if (plan)
         (void)cufftDestroy(plan);
+    if (work_area)
+        (void)cudaFree(work_area);
     if (device_input)
         (void)cudaFree(device_input);
     if (device_output && device_output != device_input)
@@ -802,14 +831,28 @@ create_rank2_real_plan(cufftHandle *plan,
             return 0;
     } else {
         size_t work_size = SIZE_MAX;
+        const size_t complex_element_bytes =
+            (type == CUFFT_D2Z || type == CUFFT_Z2D)
+                ? sizeof(cufftDoubleComplex)
+                : sizeof(cufftComplex);
+        const size_t real_element_bytes =
+            (type == CUFFT_D2Z || type == CUFFT_Z2D)
+                ? sizeof(cufftDoubleReal)
+                : sizeof(cufftReal);
+        const size_t element_count =
+            (size_t)nx * (size_t)ny * (size_t)batches;
+        const size_t expected_work_size =
+            3u * element_count * complex_element_bytes +
+            element_count * real_element_bytes;
         if (!check_cufft(cufftCreate(plan), "cufftCreate rank-2 real") ||
             !check_cufft(cufftSetStream(*plan, stream),
                          "cufftSetStream before real make") ||
             !check_cufft(cufftMakePlanMany(*plan, 2, dimensions, inembed, 1,
                                            idist, onembed, 1, odist, type,
                                            batches, &work_size),
-                         "cufftMakePlanMany rank-2 real") || work_size != 0) {
-            fputs("rank-2 real MakePlanMany did not use zero workspace\n",
+                         "cufftMakePlanMany rank-2 real") ||
+            work_size != expected_work_size) {
+            fputs("rank-2 real MakePlanMany returned unexpected workspace\n",
                   stderr);
             return 0;
         }
@@ -1447,6 +1490,8 @@ main(void)
         passed = run_rank2_c2c(2, 5, 2, 1, stream);
     if (passed)
         passed = run_rank2_c2c(4, 3, 1, 2, stream);
+    if (passed)
+        passed = run_rank2_c2c(3, 5, 2, 3, stream);
     if (passed)
         passed = run_rank2_z2z(3, 4, 2, stream);
     if (passed)

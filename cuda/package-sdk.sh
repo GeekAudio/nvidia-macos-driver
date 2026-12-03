@@ -411,6 +411,7 @@ required_build_files=(
     cudnn_error_callback
     cudnn_transform_tensor
     cudnn_transform_tensor_ex
+    cudnn_derive_filter_regression
     cudnn_im2col
     cudnn_normalization
     cudnn_lrn_reference
@@ -436,6 +437,7 @@ required_build_files=(
     fft
     fft_double
     fft_plan_many
+    fft_xt_workarea
     cudnn_op_tensor
     cudnn_tensor_utilities
     curand_philox
@@ -524,6 +526,7 @@ copy_source cuda/include/cudnn.h include/cudnn.h
 copy_source cuda/include/cudnn_graph.h include/cudnn_graph.h
 copy_source cuda/include/cudnn_backend.h include/cudnn_backend.h
 copy_source cuda/include/cufft.h include/cufft.h
+copy_source cuda/include/cufftXt.h include/cufftXt.h
 copy_source cuda/include/curand.h include/curand.h
 copy_source cuda/include/nvvm.h include/nvvm.h
 copy_source cuda/include/nvrtc.h include/nvrtc.h
@@ -580,6 +583,7 @@ copy_source cuda/tests/cudnn_seq_data.c tests/cudnn_seq_data.c
 copy_source cuda/tests/cudnn_error_callback.c tests/cudnn_error_callback.c
 copy_source cuda/tests/cudnn_transform_tensor.c tests/cudnn_transform_tensor.c
 copy_source cuda/tests/cudnn_transform_tensor_ex.c tests/cudnn_transform_tensor_ex.c
+copy_source cuda/tests/cudnn_derive_filter_regression.c tests/cudnn_derive_filter_regression.c
 copy_source cuda/tests/cudnn_im2col.c tests/cudnn_im2col.c
 copy_source cuda/tests/cudnn_normalization.c tests/cudnn_normalization.c
 copy_source cuda/tests/cudnn_lrn_reference.c tests/cudnn_lrn_reference.c
@@ -668,6 +672,7 @@ copy_source cuda/tests/graph_memory.c tests/graph_memory.c
 copy_source cuda/tests/fft.c tests/fft.c
 copy_source cuda/tests/fft_double.c tests/fft_double.c
 copy_source cuda/tests/fft_plan_many.c tests/fft_plan_many.c
+copy_source cuda/tests/fft_xt_workarea.c tests/fft_xt_workarea.c
 copy_source cuda/tests/cudnn_op_tensor.c tests/cudnn_op_tensor.c
 copy_source cuda/tests/cudnn_tensor_utilities.c tests/cudnn_tensor_utilities.c
 copy_source cuda/tests/cusparse_spmv.c tests/cusparse_spmv.c
@@ -1856,6 +1861,7 @@ From this extracted directory, run:
   ./bin/cublas_reductions_double
   ./bin/fft_double
   ./bin/fft_plan_many
+  ./bin/fft_xt_workarea
   ./bin/cudnn_op_tensor
   ./bin/cudnn_tensor_utilities
   ./bin/cudnn_metadata
@@ -1863,6 +1869,7 @@ From this extracted directory, run:
   ./bin/cudnn_error_callback
   ./bin/cudnn_transform_tensor
   ./bin/cudnn_transform_tensor_ex
+  ./bin/cudnn_derive_filter_regression
   ./bin/cudnn_im2col
   ./bin/cudnn_normalization
   ./bin/cudnn_lrn_reference
@@ -2588,6 +2595,7 @@ for relative_file in \
     bin/cudnn_error_callback \
     bin/cudnn_transform_tensor \
     bin/cudnn_transform_tensor_ex \
+    bin/cudnn_derive_filter_regression \
     bin/cudnn_im2col \
     bin/cudnn_normalization \
     bin/cudnn_lrn_reference \
@@ -2654,6 +2662,7 @@ for relative_file in \
     tests/cudnn_error_callback.c \
     tests/cudnn_transform_tensor.c \
     tests/cudnn_transform_tensor_ex.c \
+    tests/cudnn_derive_filter_regression.c \
     tests/cudnn_im2col.c \
     tests/cudnn_normalization.c \
     tests/cudnn_lrn_reference.c \
@@ -2693,8 +2702,11 @@ for relative_file in \
     cuda/kernels/cudnn/norm_backward_abi.h \
     bin/fft_double \
     bin/fft_plan_many \
+    bin/fft_xt_workarea \
     tests/fft_double.c \
     tests/fft_plan_many.c \
+    tests/fft_xt_workarea.c \
+    include/cufftXt.h \
     cuda/kernels/cufft/fft64_abi.h \
     bin/cudnn_op_tensor \
     bin/cudnn_tensor_utilities \

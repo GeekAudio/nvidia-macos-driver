@@ -14,9 +14,8 @@ extern "C" {
  * and concat/mean head outputs are supported. actScores stores the activated
  * source + destination + optional edge vector for every mapped edge row, in
  * FP32, so a later backward can consume the specified saved activation.
- * smScores stores logits then pre-dropout normalized coefficients. GATv2
- * backward, FP16/BF16, and NVIDIA-comparison of NaN/Inf behavior are outside
- * this lane.
+ * smScores stores logits then pre-dropout normalized coefficients.
+ * The supported compute type is FP32. NaN/Inf behavior still needs NVIDIA comparison.
  */
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGnnMhaGatV2Forward(
     cudaStream_t stream, const cudnnGnnCscGraph_t *graph,

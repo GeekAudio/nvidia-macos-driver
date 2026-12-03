@@ -422,6 +422,7 @@ required_build_files=(
     cudnn_gnn_mha_gat_cuda
     cudnn_gnn_mha_gat_backward_cuda
     cudnn_gnn_mha_gat_v2_cuda
+    cudnn_gnn_mha_gat_v2_backward_cuda
     cudnn_attn_f32_gpu_regression
     cudnn_b2b_causal_conv1d_gpu
     cudnn_rnn_tanh_f32_cuda
@@ -565,6 +566,7 @@ copy_source cuda/include/cudnn_gnn_ops.h include/cudnn_gnn_ops.h
 copy_source cuda/include/cudnn_gnn_mha_gat.h include/cudnn_gnn_mha_gat.h
 copy_source cuda/include/cudnn_gnn_mha_gat_backward.h include/cudnn_gnn_mha_gat_backward.h
 copy_source cuda/include/cudnn_gnn_mha_gat_v2.h include/cudnn_gnn_mha_gat_v2.h
+copy_source cuda/include/cudnn_gnn_mha_gat_v2_backward.h include/cudnn_gnn_mha_gat_v2_backward.h
 copy_source cuda/include/cudnn_attn.h include/cudnn_attn.h
 copy_source cuda/include/cudnn_subquadratic_ops.h include/cudnn_subquadratic_ops.h
 copy_source cuda/include/cufft.h include/cufft.h
@@ -672,6 +674,12 @@ copy_source cuda/cudnn_gnn_mha_gat_v2.c cuda/cudnn_gnn_mha_gat_v2.c
 for file in cudnn_gnn_mha_gat_v2_cuda.c cudnn_gnn_mha_gat_v2_local_abi.c \
     cudnn_gnn_mha_gat_v2_official_abi.c cudnn_gnn_mha_gat_v2_oracle.c \
     cudnn_gnn_mha_gat_v2_oracle.h cudnn_gnn_mha_gat_v2_oracle_test.c; do
+    copy_source "cuda/tests/$file" "tests/$file"
+done
+copy_source cuda/cudnn_gnn_mha_gat_v2_backward.c cuda/cudnn_gnn_mha_gat_v2_backward.c
+for file in cudnn_gnn_mha_gat_v2_backward_cuda.c cudnn_gnn_mha_gat_v2_backward_local_abi.c \
+    cudnn_gnn_mha_gat_v2_backward_official_abi.c cudnn_gnn_mha_gat_v2_backward_oracle.c \
+    cudnn_gnn_mha_gat_v2_backward_oracle.h cudnn_gnn_mha_gat_v2_backward_oracle_test.c; do
     copy_source "cuda/tests/$file" "tests/$file"
 done
 copy_source cuda/cudnn_attn.c cuda/cudnn_attn.c
@@ -983,6 +991,13 @@ for gnn_script in build_gnn_agg_simple_f32_ptx.sh build_gnn_agg_simple_f32_cubin
     build_gnn_mha_gat_f32_ptx.sh build_gnn_mha_gat_f32_cubin.sh \
     build_gnn_mha_gat_v2_f32_ptx.sh build_gnn_mha_gat_v2_f32_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$gnn_script" "cuda/kernels/cudnn/$gnn_script" 755
+done
+for file in gnn_mha_gat_v2_backward_f32.cu gnn_mha_gat_v2_backward_f32_abi.h \
+    gnn_mha_gat_v2_backward_f32.ptx gnn_mha_gat_v2_backward_f32.sm_86.cubin; do
+    copy_source "cuda/kernels/cudnn/$file" "cuda/kernels/cudnn/$file"
+done
+for file in build_gnn_mha_gat_v2_backward_f32_ptx.sh build_gnn_mha_gat_v2_backward_f32_cubin.sh; do
+    copy_source "cuda/kernels/cudnn/$file" "cuda/kernels/cudnn/$file" 755
 done
 for file in gnn_mha_gat_backward_f32.cu gnn_mha_gat_backward_f32_abi.h \
     gnn_mha_gat_backward_f32.ptx gnn_mha_gat_backward_f32.sm_86.cubin; do
@@ -1910,13 +1925,26 @@ for spec in init:56 gate:88 recurrent:64 input:56 finish:72 wgrad:88; do
 done
 
 b2b_fixture="$REPO_ROOT/cuda/kernels/cudnn/b2b_causal_conv1d_f32"
-verify_sha256 "$b2b_fixture.ptx" 47343ab576622cbe4888be38a06a8ec9db97321f306365a901fdb72e331c8a1a
-verify_sha256 "$b2b_fixture.sm_86.cubin" 02e46ade26f01faf6530294e4698b669dca09ef8a2a3635facc8bcddc19a12b8
-verify_nvptx_fixture "$b2b_fixture.ptx" nvk_cudnn_b2b_causal_conv1d_forward_f32_v1
-python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
-    --entry nvk_cudnn_b2b_causal_conv1d_forward_f32_v1 --parameter-size 72 \
-    --ptx "$b2b_fixture.ptx" --cubin "$b2b_fixture.sm_86.cubin" ||
-    fail 'cuDNN B2B causal Conv1d PTX/cubin ABI verification failed'
+verify_sha256 "$b2b_fixture.ptx" 029b38dd55366dcd04dc7968f6aecd2ae059a86cdf48ae6cfd99920457275576
+verify_sha256 "$b2b_fixture.sm_86.cubin" d7272e8584174030442ee7d811453a3f4cba435af632ea1e3d6dc92b6476f47f
+for precision in f32 f64 16bit; do
+    entry="nvk_cudnn_b2b_causal_conv1d_forward_${precision}_v1"
+    verify_nvptx_fixture "$b2b_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 72 \
+        --ptx "$b2b_fixture.ptx" --cubin "$b2b_fixture.sm_86.cubin" ||
+        fail "cuDNN B2B causal Conv1d ABI verification failed: $entry"
+done
+for precision in f32 f64; do
+    for pass in prepare_gradients propagate_mixer input_gradient parameter_gradients; do
+        entry="nvk_cudnn_b2b_${pass}_${precision}"
+        verify_nvptx_fixture "$b2b_fixture.ptx" "$entry"
+        python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+            --entry "$entry" --parameter-size 120 \
+            --ptx "$b2b_fixture.ptx" --cubin "$b2b_fixture.sm_86.cubin" ||
+            fail "cuDNN B2B causal Conv1d ABI verification failed: $entry"
+    done
+done
 
 tanh_fixture="$REPO_ROOT/cuda/kernels/cudnn/rnn_tanh_f32"
 verify_sha256 "$tanh_fixture.ptx" 04b86d2762071b54c4910f73a7739aabc66503270aa61df00e645c40598071a7
@@ -1964,6 +1992,18 @@ for pass in scores output; do
         --entry "$entry" --parameter-size 144 \
         --ptx "$gat_v2_fixture.ptx" --cubin "$gat_v2_fixture.sm_86.cubin" ||
         fail "cuDNN GNN GATv2 PTX/cubin ABI verification failed: $entry"
+done
+
+gat_v2_backward_fixture="$REPO_ROOT/cuda/kernels/cudnn/gnn_mha_gat_v2_backward_f32"
+verify_sha256 "$gat_v2_backward_fixture.ptx" 2eea68873ee6bc80d5047483e21ab8467528689f5e1dea8640db0009511f394d
+verify_sha256 "$gat_v2_backward_fixture.sm_86.cubin" 5d05fd5126825a5df8a730cb4a6b5311d8c78c22e7532765923024a6ada73267
+for pass in zero scores features reduce_source reduce_weights; do
+    entry="nvk_cudnn_gnn_mha_gat_v2_backward_${pass}_f32_v1"
+    verify_nvptx_fixture "$gat_v2_backward_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 248 \
+        --ptx "$gat_v2_backward_fixture.ptx" --cubin "$gat_v2_backward_fixture.sm_86.cubin" ||
+        fail "cuDNN GNN GATv2 backward ABI verification failed: $entry"
 done
 
 attn_fixture="$REPO_ROOT/cuda/kernels/cudnn/multihead_attn_f32"
@@ -2424,6 +2464,7 @@ From this extracted directory, run:
   ./bin/cudnn_gnn_mha_gat_cuda
   ./bin/cudnn_gnn_mha_gat_backward_cuda
   ./bin/cudnn_gnn_mha_gat_v2_cuda
+  ./bin/cudnn_gnn_mha_gat_v2_backward_cuda
   ./bin/cudnn_attn_f32_gpu_regression
   ./bin/cudnn_b2b_causal_conv1d_gpu
   ./bin/cudnn_rnn_tanh_f32_cuda
@@ -3244,6 +3285,7 @@ for relative_file in \
     bin/cudnn_gnn_mha_gat_cuda \
     bin/cudnn_gnn_mha_gat_backward_cuda \
     bin/cudnn_gnn_mha_gat_v2_cuda \
+    bin/cudnn_gnn_mha_gat_v2_backward_cuda \
     bin/cudnn_attn_f32_gpu_regression \
     bin/cudnn_b2b_causal_conv1d_gpu \
     bin/cudnn_rnn_tanh_f32_cuda \
@@ -3361,6 +3403,20 @@ for relative_file in \
     cuda/kernels/cudnn/gnn_mha_gat_v2_f32_abi.h \
     cuda/kernels/cudnn/build_gnn_mha_gat_v2_f32_ptx.sh \
     cuda/kernels/cudnn/build_gnn_mha_gat_v2_f32_cubin.sh \
+    tests/cudnn_gnn_mha_gat_v2_backward_cuda.c \
+    tests/cudnn_gnn_mha_gat_v2_backward_local_abi.c \
+    tests/cudnn_gnn_mha_gat_v2_backward_official_abi.c \
+    tests/cudnn_gnn_mha_gat_v2_backward_oracle.c \
+    tests/cudnn_gnn_mha_gat_v2_backward_oracle.h \
+    tests/cudnn_gnn_mha_gat_v2_backward_oracle_test.c \
+    include/cudnn_gnn_mha_gat_v2_backward.h \
+    cuda/cudnn_gnn_mha_gat_v2_backward.c \
+    cuda/kernels/cudnn/gnn_mha_gat_v2_backward_f32.cu \
+    cuda/kernels/cudnn/gnn_mha_gat_v2_backward_f32.ptx \
+    cuda/kernels/cudnn/gnn_mha_gat_v2_backward_f32.sm_86.cubin \
+    cuda/kernels/cudnn/gnn_mha_gat_v2_backward_f32_abi.h \
+    cuda/kernels/cudnn/build_gnn_mha_gat_v2_backward_f32_ptx.sh \
+    cuda/kernels/cudnn/build_gnn_mha_gat_v2_backward_f32_cubin.sh \
     include/cudnn_attn.h \
     cuda/cudnn_attn.c \
     tests/cudnn_attn_f32_gpu_regression.c \

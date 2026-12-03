@@ -52,12 +52,20 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCausalConv1dNwhBackward(
     int seqLen, int kernelSize, cudnnDataType_t dataType,
     cudnnDataType_t dwDataType, cudnnCausalConv1dActivation_t activation);
 
-/* FP32 fused projection, gating, and causal mixing. */
+/* Fused projection, gating, and causal mixing. */
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnB2BCausalConv1dForward(
     cudaStream_t stream, const void *x, const void *weightsProj,
     const void *weightsMixer, const void *skipBias, void *y, void *yGated,
     int batch, int dim, int seqLen, int kernelSizeProj, int kernelSizeMixer,
     cudnnDataType_t dataType);
+
+/* Gradients for the fused operation. Accumulates the three parameter gradients. */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnB2BCausalConv1dBackward(
+    cudaStream_t stream, const void *x, const void *weightsProj,
+    const void *weightsMixer, const void *skipBias, const void *y,
+    const void *dy, void *dx, void *dweightsProj, void *dweightsMixer,
+    void *dskipBias, int batch, int dim, int seqLen, int kernelSizeProj,
+    int kernelSizeMixer, cudnnDataType_t dataType, cudnnDataType_t dwDataType);
 
 #if defined(__cplusplus)
 }

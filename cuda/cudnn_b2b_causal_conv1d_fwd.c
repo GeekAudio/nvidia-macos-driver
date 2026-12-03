@@ -18,11 +18,35 @@
 #define NVK_B2B_CAUSAL_MAX_ELEMENTS UINT64_C(0x80000000)
 #define NVK_B2B_CAUSAL_VERSION ((size_t)92801)
 
+enum b2b_kernel {
+  B2B_FORWARD,
+  B2B_FORWARD_16BIT,
+  B2B_PREPARE_GRADIENTS,
+  B2B_PROPAGATE_MIXER,
+  B2B_INPUT_GRADIENT,
+  B2B_PARAMETER_GRADIENTS,
+  B2B_KERNEL_COUNT
+};
+
+static const char *const b2b_kernel_names[B2B_KERNEL_COUNT][2] = {
+    [B2B_FORWARD] = {"nvk_cudnn_b2b_causal_conv1d_forward_f32_v1",
+                     "nvk_cudnn_b2b_causal_conv1d_forward_f64_v1"},
+    [B2B_FORWARD_16BIT] = {"nvk_cudnn_b2b_causal_conv1d_forward_16bit_v1", NULL},
+    [B2B_PREPARE_GRADIENTS] = {"nvk_cudnn_b2b_prepare_gradients_f32",
+                               "nvk_cudnn_b2b_prepare_gradients_f64"},
+    [B2B_PROPAGATE_MIXER] = {"nvk_cudnn_b2b_propagate_mixer_f32",
+                             "nvk_cudnn_b2b_propagate_mixer_f64"},
+    [B2B_INPUT_GRADIENT] = {"nvk_cudnn_b2b_input_gradient_f32",
+                            "nvk_cudnn_b2b_input_gradient_f64"},
+    [B2B_PARAMETER_GRADIENTS] = {"nvk_cudnn_b2b_parameter_gradients_f32",
+                                 "nvk_cudnn_b2b_parameter_gradients_f64"}
+};
+
 struct b2b_causal_module_cache {
   CUcontext context;
   unsigned long long context_id;
   CUmodule module;
-  CUfunction forward;
+  CUfunction kernels[B2B_KERNEL_COUNT][2];
   uint32_t max_grid_x;
   struct b2b_causal_module_cache *next;
 };
@@ -61,7 +85,7 @@ static bool b2b_causal_checked_product(uint64_t a, uint64_t b,
     return false;
   *product = a * b;
   return *product <= NVK_B2B_CAUSAL_MAX_ELEMENTS &&
-         *product <= SIZE_MAX / sizeof(float);
+         *product <= SIZE_MAX / sizeof(double);
 }
 
 static bool b2b_causal_find_kernel_path(char *path, size_t capacity) {
@@ -112,7 +136,8 @@ static void b2b_causal_discard_destroyed_contexts(void) {
   }
 }
 
-static cudnnStatus_t b2b_causal_validate_kernel_abi(CUfunction function) {
+static cudnnStatus_t b2b_causal_validate_kernel_abi(CUfunction function,
+                                                    size_t argument_bytes) {
   uint32_t count = 0;
   size_t offset = 0, size = 0;
   CUresult result = nvkCuFunctionGetParameterCount(function, &count);
@@ -120,8 +145,7 @@ static cudnnStatus_t b2b_causal_validate_kernel_abi(CUfunction function) {
     result = cuFuncGetParamInfo(function, 0, &offset, &size);
   if (result != CUDA_SUCCESS)
     return b2b_causal_map_driver_error(result);
-  if (count != 1 || offset != 0 ||
-      size != sizeof(nvk_cudnn_b2b_causal_conv1d_params))
+  if (count != 1 || offset != 0 || size != argument_bytes)
     return CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH;
   return CUDNN_STATUS_SUCCESS;
 }
@@ -185,20 +209,6 @@ static cudnnStatus_t b2b_causal_get_module(
   result = cuModuleLoad(&entry->module, path);
   if (result != CUDA_SUCCESS)
     goto load_failed;
-  result = cuModuleGetFunction(
-      &entry->forward, entry->module,
-      "nvk_cudnn_b2b_causal_conv1d_forward_f32_v1");
-  if (result != CUDA_SUCCESS)
-    goto load_failed_with_module;
-  {
-    const cudnnStatus_t status = b2b_causal_validate_kernel_abi(entry->forward);
-    if (status != CUDNN_STATUS_SUCCESS) {
-      (void)cuModuleUnload(entry->module);
-      free(entry);
-      pthread_mutex_unlock(&g_b2b_causal_modules_lock);
-      return status;
-    }
-  }
   entry->context = context;
   entry->context_id = context_id;
   entry->max_grid_x = (uint32_t)max_grid_x;
@@ -208,8 +218,6 @@ static cudnnStatus_t b2b_causal_get_module(
   pthread_mutex_unlock(&g_b2b_causal_modules_lock);
   return CUDNN_STATUS_SUCCESS;
 
-load_failed_with_module:
-  (void)cuModuleUnload(entry->module);
 load_failed: {
   const cudnnStatus_t status = b2b_causal_map_driver_error(result);
   free(entry);
@@ -218,19 +226,171 @@ load_failed: {
 }
 }
 
-static cudnnStatus_t b2b_causal_validate_pointer(const void *pointer,
-                                                size_t bytes) {
-  if (!pointer)
-    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
-  if (((uintptr_t)pointer & (sizeof(float) - 1u)) != 0)
-    return CUDNN_STATUS_BAD_PARAM_MISALIGNED_POINTER;
-  return nvk_cudnn_pooling_internal_validate_device_span(pointer, bytes);
+static cudnnStatus_t b2b_causal_get_kernel(struct b2b_causal_module_cache *cache,
+                                              enum b2b_kernel kernel,
+                                              bool fp64, CUfunction *out) {
+  const char *name = b2b_kernel_names[kernel][fp64];
+  CUfunction *entry = &cache->kernels[kernel][fp64];
+  pthread_mutex_lock(&g_b2b_causal_modules_lock);
+  cudnnStatus_t status = CUDNN_STATUS_SUCCESS;
+  if (!*entry) {
+    CUfunction function = NULL;
+    CUresult result = cuModuleGetFunction(&function, cache->module, name);
+    if (result == CUDA_ERROR_NOT_FOUND)
+      status = CUDNN_STATUS_NOT_SUPPORTED;
+    else if (result != CUDA_SUCCESS)
+      status = b2b_causal_map_driver_error(result);
+    else
+      status = b2b_causal_validate_kernel_abi(function,
+          kernel == B2B_FORWARD || kernel == B2B_FORWARD_16BIT
+              ? sizeof(nvk_cudnn_b2b_causal_conv1d_params)
+              : sizeof(nvk_cudnn_b2b_causal_backward_params));
+    if (status == CUDNN_STATUS_SUCCESS)
+      *entry = function;
+  }
+  *out = *entry;
+  pthread_mutex_unlock(&g_b2b_causal_modules_lock);
+  return status;
 }
 
-static bool b2b_causal_ranges_overlap(const void *left, size_t left_bytes,
-                                     const void *right, size_t right_bytes) {
-  return nvk_cudnn_pooling_internal_ranges_overlap(left, left_bytes, right,
-                                                   right_bytes);
+struct b2b_shape {
+  uint64_t x, y, proj, mixer, bias;
+  size_t element_width;
+  uint32_t type;
+};
+
+static cudnnStatus_t b2b_causal_shape(int batch, int dim, int length,
+    int proj, int mixer, cudnnDataType_t type, struct b2b_shape *shape) {
+  if (cudnnGetVersion() != NVK_B2B_CAUSAL_VERSION)
+    return CUDNN_STATUS_SUBLIBRARY_VERSION_MISMATCH;
+  switch (type) {
+  case CUDNN_DATA_FLOAT:
+    shape->type = NVK_B2B_FLOAT;
+    shape->element_width = sizeof(float);
+    break;
+  case CUDNN_DATA_DOUBLE:
+    shape->type = NVK_B2B_DOUBLE;
+    shape->element_width = sizeof(double);
+    break;
+  case CUDNN_DATA_HALF:
+    shape->type = NVK_B2B_HALF;
+    shape->element_width = sizeof(uint16_t);
+    break;
+  case CUDNN_DATA_BFLOAT16:
+    shape->type = NVK_B2B_BFLOAT16;
+    shape->element_width = sizeof(uint16_t);
+    break;
+  default:
+    return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+  }
+  if (batch <= 0 || dim <= 0 || length <= 0 || proj < 2 || proj > 32 ||
+      mixer < 2 || mixer > 256)
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+
+  uint64_t batch_dim, three_dim;
+  if (!b2b_causal_checked_product(batch, dim, &batch_dim) ||
+      !b2b_causal_checked_product(batch_dim, length, &shape->y) ||
+      !b2b_causal_checked_product(shape->y, 3, &shape->x) ||
+      !b2b_causal_checked_product(dim, 3, &three_dim) ||
+      !b2b_causal_checked_product(three_dim, proj, &shape->proj) ||
+      !b2b_causal_checked_product(dim, mixer, &shape->mixer))
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  shape->bias = (uint64_t)dim;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+struct b2b_buffer {
+  const void *pointer;
+  size_t bytes;
+  size_t alignment;
+};
+
+static cudnnStatus_t b2b_validate_buffers(const struct b2b_buffer *inputs,
+    size_t input_count, const struct b2b_buffer *outputs, size_t output_count) {
+  for (size_t i = 0; i < input_count + output_count; ++i) {
+    const struct b2b_buffer *buffer =
+        i < input_count ? &inputs[i] : &outputs[i - input_count];
+    if (!buffer->pointer)
+      return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+    if ((uintptr_t)buffer->pointer % buffer->alignment)
+      return CUDNN_STATUS_BAD_PARAM_MISALIGNED_POINTER;
+    cudnnStatus_t status = nvk_cudnn_pooling_internal_validate_device_span(
+        buffer->pointer, buffer->bytes);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+  }
+  for (size_t i = 0; i < output_count; ++i) {
+    const struct b2b_buffer *output = &outputs[i];
+    for (size_t j = 0; j < input_count + i; ++j) {
+      const struct b2b_buffer *other =
+          j < input_count ? &inputs[j] : &outputs[j - input_count];
+      if (nvk_cudnn_pooling_internal_ranges_overlap(
+              output->pointer, output->bytes, other->pointer, other->bytes))
+        return CUDNN_STATUS_BAD_PARAM;
+    }
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t b2b_launch(const struct b2b_causal_module_cache *cache,
+    CUfunction kernel, uint64_t count, CUstream stream, void *params) {
+  const unsigned int threads = NVK_CUDNN_B2B_CAUSAL_CONV1D_BLOCK_SIZE;
+  uint64_t blocks = (count + threads - 1) / threads;
+  if (blocks > cache->max_grid_x)
+    blocks = cache->max_grid_x;
+  void *arguments[] = {params};
+  return b2b_causal_map_driver_error(cuLaunchKernel(
+      kernel, (unsigned int)blocks, 1, 1, threads, 1, 1, 0, stream,
+      arguments, NULL));
+}
+
+static cudnnStatus_t b2b_causal_forward(cudaStream_t stream,
+    const void *x, const void *weights_proj, const void *weights_mixer,
+    const void *skip_bias, void *y, void *y_gated, int batch, int dim,
+    int seq_len, int kernel_size_proj, int kernel_size_mixer,
+    cudnnDataType_t data_type) {
+  if (!x || !weights_proj || !weights_mixer || !skip_bias || !y || !y_gated)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  struct b2b_shape shape;
+  cudnnStatus_t status = b2b_causal_shape(batch, dim, seq_len,
+      kernel_size_proj, kernel_size_mixer, data_type, &shape);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  const size_t width = shape.element_width;
+  const struct b2b_buffer inputs[] = {
+      {x, shape.x * width, width},
+      {weights_proj, shape.proj * width, width},
+      {weights_mixer, shape.mixer * width, width},
+      {skip_bias, shape.bias * width, width}
+  };
+  const struct b2b_buffer outputs[] = {
+      {y, shape.y * width, width}, {y_gated, shape.y * width, width}
+  };
+  status = b2b_validate_buffers(inputs, 4, outputs, 2);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  struct b2b_causal_module_cache *cache = NULL;
+  status = b2b_causal_get_module(&cache);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  CUfunction kernel = NULL;
+  enum b2b_kernel kind =
+      width == sizeof(uint16_t) ? B2B_FORWARD_16BIT : B2B_FORWARD;
+  status = b2b_causal_get_kernel(cache, kind,
+                                data_type == CUDNN_DATA_DOUBLE, &kernel);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  nvk_cudnn_b2b_causal_conv1d_params params = {
+      .x = (uintptr_t)x, .weights_proj = (uintptr_t)weights_proj,
+      .weights_mixer = (uintptr_t)weights_mixer,
+      .skip_bias = (uintptr_t)skip_bias, .y = (uintptr_t)y,
+      .y_gated = (uintptr_t)y_gated, .batch = (uint32_t)batch,
+      .dim = (uint32_t)dim, .seq_len = (uint32_t)seq_len,
+      .kernel_size_proj = (uint32_t)kernel_size_proj,
+      .kernel_size_mixer = (uint32_t)kernel_size_mixer, .type = shape.type
+  };
+  return b2b_launch(cache, kernel, shape.y, (CUstream)stream, &params);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnB2BCausalConv1dForward(
@@ -238,124 +398,108 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnB2BCausalConv1dForward(
     const void *weights_mixer, const void *skip_bias, void *y, void *y_gated,
     int batch, int dim, int seq_len, int kernel_size_proj,
     int kernel_size_mixer, cudnnDataType_t data_type) {
-  cudnnStatus_t status = CUDNN_STATUS_SUCCESS;
-  if (cudnnGetVersion() != NVK_B2B_CAUSAL_VERSION) {
-    status = CUDNN_STATUS_SUBLIBRARY_VERSION_MISMATCH;
-    goto done;
-  }
-  if (!x || !weights_proj || !weights_mixer || !skip_bias || !y || !y_gated) {
-    status = CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
-    goto done;
-  }
-  if (data_type != CUDNN_DATA_FLOAT) {
-    status = CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
-    goto done;
-  }
-  if (batch <= 0 || dim <= 0 || seq_len <= 0 || kernel_size_proj < 2 ||
-      kernel_size_proj > 32 || kernel_size_mixer < 2 ||
-      kernel_size_mixer > 256) {
-    status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-    goto done;
-  }
+  cudnnStatus_t status = b2b_causal_forward(stream, x, weights_proj,
+      weights_mixer, skip_bias, y, y_gated, batch, dim, seq_len,
+      kernel_size_proj, kernel_size_mixer, data_type);
+  nvk_cudnn_error_record(status, "cudnnB2BCausalConv1dForward", NULL);
+  return status;
+}
 
-  uint64_t batch_dim = 0, output_count = 0, input_count = 0;
-  uint64_t three_batch_dim = 0, three_dim = 0;
-  uint64_t proj_weight_count = 0, mixer_weight_count = 0;
-  if (!b2b_causal_checked_product((uint64_t)batch, (uint64_t)dim,
-                                  &batch_dim) ||
-      !b2b_causal_checked_product(batch_dim, (uint64_t)seq_len,
-                                  &output_count) ||
-      !b2b_causal_checked_product(batch_dim, 3, &three_batch_dim) ||
-      !b2b_causal_checked_product(three_batch_dim, (uint64_t)seq_len,
-                                  &input_count) ||
-      !b2b_causal_checked_product((uint64_t)dim, 3, &three_dim) ||
-      !b2b_causal_checked_product(three_dim, (uint64_t)kernel_size_proj,
-                                  &proj_weight_count) ||
-      !b2b_causal_checked_product((uint64_t)dim,
-                                  (uint64_t)kernel_size_mixer,
-                                  &mixer_weight_count)) {
-    status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-    goto done;
-  }
-  const size_t input_bytes = (size_t)input_count * sizeof(float);
-  const size_t output_bytes = (size_t)output_count * sizeof(float);
-  const size_t proj_weight_bytes =
-      (size_t)proj_weight_count * sizeof(float);
-  const size_t mixer_weight_bytes =
-      (size_t)mixer_weight_count * sizeof(float);
-  const size_t skip_bias_bytes = (size_t)dim * sizeof(float);
-
-  status = b2b_causal_validate_pointer(x, input_bytes);
+static cudnnStatus_t b2b_causal_backward(cudaStream_t stream,
+    const void *x, const void *weights_proj, const void *weights_mixer,
+    const void *skip_bias, const void *y, const void *dy, void *dx,
+    void *dweights_proj, void *dweights_mixer, void *dskip_bias,
+    int batch, int dim, int seq_len, int kernel_size_proj,
+    int kernel_size_mixer, cudnnDataType_t data_type,
+    cudnnDataType_t gradient_type) {
+  struct b2b_shape shape;
+  cudnnStatus_t status = b2b_causal_shape(batch, dim, seq_len,
+      kernel_size_proj, kernel_size_mixer, data_type, &shape);
   if (status != CUDNN_STATUS_SUCCESS)
-    goto done;
-  status = b2b_causal_validate_pointer(weights_proj, proj_weight_bytes);
+    return status;
+  const bool fp64 = data_type == CUDNN_DATA_DOUBLE;
+  if (gradient_type != (fp64 ? CUDNN_DATA_DOUBLE : CUDNN_DATA_FLOAT))
+    return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+  const size_t width = shape.element_width;
+  const size_t gradient_width = fp64 ? sizeof(double) : sizeof(float);
+  const struct b2b_buffer inputs[] = {
+      {x, shape.x * width, width},
+      {weights_proj, shape.proj * width, width},
+      {weights_mixer, shape.mixer * width, width},
+      {skip_bias, shape.bias * width, width},
+      {y, shape.y * width, width}, {dy, shape.y * width, width}
+  };
+  const struct b2b_buffer outputs[] = {
+      {dx, shape.x * width, width},
+      {dweights_proj, shape.proj * gradient_width, gradient_width},
+      {dweights_mixer, shape.mixer * gradient_width, gradient_width},
+      {dskip_bias, shape.bias * gradient_width, gradient_width}
+  };
+  status = b2b_validate_buffers(inputs, 6, outputs, 4);
   if (status != CUDNN_STATUS_SUCCESS)
-    goto done;
-  status = b2b_causal_validate_pointer(weights_mixer, mixer_weight_bytes);
-  if (status != CUDNN_STATUS_SUCCESS)
-    goto done;
-  status = b2b_causal_validate_pointer(skip_bias, skip_bias_bytes);
-  if (status != CUDNN_STATUS_SUCCESS)
-    goto done;
-  status = b2b_causal_validate_pointer(y, output_bytes);
-  if (status != CUDNN_STATUS_SUCCESS)
-    goto done;
-  status = b2b_causal_validate_pointer(y_gated, output_bytes);
-  if (status != CUDNN_STATUS_SUCCESS)
-    goto done;
-
-  if (b2b_causal_ranges_overlap(y, output_bytes, y_gated, output_bytes) ||
-      b2b_causal_ranges_overlap(y, output_bytes, x, input_bytes) ||
-      b2b_causal_ranges_overlap(y, output_bytes, weights_proj,
-                                proj_weight_bytes) ||
-      b2b_causal_ranges_overlap(y, output_bytes, weights_mixer,
-                                mixer_weight_bytes) ||
-      b2b_causal_ranges_overlap(y, output_bytes, skip_bias,
-                                skip_bias_bytes) ||
-      b2b_causal_ranges_overlap(y_gated, output_bytes, x, input_bytes) ||
-      b2b_causal_ranges_overlap(y_gated, output_bytes, weights_proj,
-                                proj_weight_bytes) ||
-      b2b_causal_ranges_overlap(y_gated, output_bytes, weights_mixer,
-                                mixer_weight_bytes) ||
-      b2b_causal_ranges_overlap(y_gated, output_bytes, skip_bias,
-                                skip_bias_bytes)) {
-    status = CUDNN_STATUS_BAD_PARAM;
-    goto done;
-  }
+    return status;
 
   struct b2b_causal_module_cache *cache = NULL;
   status = b2b_causal_get_module(&cache);
   if (status != CUDNN_STATUS_SUCCESS)
-    goto done;
-  nvk_cudnn_b2b_causal_conv1d_params params = {0};
-  params.x = (uint64_t)(uintptr_t)x;
-  params.weights_proj = (uint64_t)(uintptr_t)weights_proj;
-  params.weights_mixer = (uint64_t)(uintptr_t)weights_mixer;
-  params.skip_bias = (uint64_t)(uintptr_t)skip_bias;
-  params.y = (uint64_t)(uintptr_t)y;
-  params.y_gated = (uint64_t)(uintptr_t)y_gated;
-  params.batch = (uint32_t)batch;
-  params.dim = (uint32_t)dim;
-  params.seq_len = (uint32_t)seq_len;
-  params.kernel_size_proj = (uint32_t)kernel_size_proj;
-  params.kernel_size_mixer = (uint32_t)kernel_size_mixer;
-
-  uint64_t blocks =
-      (output_count + NVK_CUDNN_B2B_CAUSAL_CONV1D_BLOCK_SIZE - 1u) /
-      NVK_CUDNN_B2B_CAUSAL_CONV1D_BLOCK_SIZE;
-  if (blocks > cache->max_grid_x)
-    blocks = cache->max_grid_x;
-  if (blocks == 0) {
-    status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-    goto done;
+    return status;
+  struct {
+    enum b2b_kernel kind;
+    uint64_t count;
+    CUfunction function;
+  } stages[] = {
+      {B2B_PREPARE_GRADIENTS, shape.y, NULL},
+      {B2B_PROPAGATE_MIXER, shape.y, NULL},
+      {B2B_INPUT_GRADIENT, shape.x, NULL},
+      {B2B_PARAMETER_GRADIENTS, shape.proj + shape.mixer + shape.bias, NULL}
+  };
+  const size_t stage_count = sizeof(stages) / sizeof(stages[0]);
+  for (size_t i = 0; i < stage_count; ++i) {
+    status = b2b_causal_get_kernel(cache, stages[i].kind, fp64,
+                                  &stages[i].function);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
   }
-  void *arguments[] = {(void *)&params};
-  status = b2b_causal_map_driver_error(cuLaunchKernel(
-      cache->forward, (unsigned int)blocks, 1, 1,
-      NVK_CUDNN_B2B_CAUSAL_CONV1D_BLOCK_SIZE, 1, 1, 0, (CUstream)stream,
-      arguments, NULL));
+  CUdeviceptr scratch = 0;
+  CUresult result = cuMemAllocAsync(&scratch, 5 * shape.y * gradient_width,
+                                    (CUstream)stream);
+  if (result != CUDA_SUCCESS)
+    return b2b_causal_map_driver_error(result);
 
-done:
-  nvk_cudnn_error_record(status, "cudnnB2BCausalConv1dForward", NULL);
+  nvk_cudnn_b2b_causal_backward_params params = {
+      .forward = {
+          .x = (uintptr_t)x, .weights_proj = (uintptr_t)weights_proj,
+          .weights_mixer = (uintptr_t)weights_mixer,
+          .skip_bias = (uintptr_t)skip_bias, .y = (uintptr_t)y,
+          .batch = (uint32_t)batch, .dim = (uint32_t)dim,
+          .seq_len = (uint32_t)seq_len,
+          .kernel_size_proj = (uint32_t)kernel_size_proj,
+          .kernel_size_mixer = (uint32_t)kernel_size_mixer, .type = shape.type
+      },
+      .dy = (uintptr_t)dy, .dx = (uintptr_t)dx,
+      .dweights_proj = (uintptr_t)dweights_proj,
+      .dweights_mixer = (uintptr_t)dweights_mixer,
+      .dskip_bias = (uintptr_t)dskip_bias, .scratch = scratch
+  };
+  for (size_t i = 0; i < stage_count && status == CUDNN_STATUS_SUCCESS; ++i)
+    status = b2b_launch(cache, stages[i].function, stages[i].count,
+                        (CUstream)stream, &params);
+  const cudnnStatus_t free_status =
+      b2b_causal_map_driver_error(cuMemFreeAsync(scratch, (CUstream)stream));
+  return status == CUDNN_STATUS_SUCCESS ? free_status : status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnB2BCausalConv1dBackward(
+    cudaStream_t stream, const void *x, const void *weights_proj,
+    const void *weights_mixer, const void *skip_bias, const void *y,
+    const void *dy, void *dx, void *dweights_proj, void *dweights_mixer,
+    void *dskip_bias, int batch, int dim, int seq_len, int kernel_size_proj,
+    int kernel_size_mixer, cudnnDataType_t data_type,
+    cudnnDataType_t gradient_type) {
+  cudnnStatus_t status = b2b_causal_backward(stream, x, weights_proj,
+      weights_mixer, skip_bias, y, dy, dx, dweights_proj, dweights_mixer,
+      dskip_bias, batch, dim, seq_len, kernel_size_proj, kernel_size_mixer,
+      data_type, gradient_type);
+  nvk_cudnn_error_record(status, "cudnnB2BCausalConv1dBackward", NULL);
   return status;
 }

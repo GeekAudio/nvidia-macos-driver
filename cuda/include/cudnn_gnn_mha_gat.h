@@ -46,4 +46,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGnnMhaGatForward(
 }
 #endif
 
+#include "cudnn_gnn_mha_gat_v2.h"
+#include "cudnn_gnn_mha_gat_v2_backward.h"
+
 #endif

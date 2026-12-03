@@ -698,7 +698,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 214 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. GATv2 backward, broader RNN configurations and more subquadratic operations remain open. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 216 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. Legacy attention training, broader RNN configurations and FFT causal Conv1d remain open. [Export audit](tests/audit-cudnn-exports.py)
 
 `cudnnBackendPopulateCudaGraph` records a finalized plan into an empty CUDA
 graph. `cudnnBackendUpdateCudaGraph` replaces captured pointers for the same
@@ -758,9 +758,15 @@ yet to be compared with NVIDIA's implementation.
 edge features and dropout, and concatenated or averaged heads. The RTX 3080
 test checks output, saved activation vectors, logits and softmax against a CPU
 oracle, including mapped edge order and individual destinations with zero
-degree. A nonempty destination set requires at least one edge. Backward and
-vendor comparison for non-finite inputs remain open.
-[GATv2 forward test](tests/cudnn_gnn_mha_gat_v2_cuda.c) · [NVIDIA GAT and GATv2](https://docs.nvidia.com/cudnn/latest/operations/gnn/mha_gat/)
+degree. A nonempty destination set requires at least one edge.
+FP32 backward uses the saved activations and scores. RTX 3080 tests compare
+node, edge and attention-weight gradients with the CPU reference, covering
+atomic and deterministic reductions and CUDA Graph replay. Initialize the
+kernel outside capture before capturing a call. The SDK uses the two halves
+of `gradSmScores` for the logit and pre-dropout probability gradients.
+NVIDIA-level comparison of these scratch values and of non-finite inputs
+remains pending.
+[GATv2 forward test](tests/cudnn_gnn_mha_gat_v2_cuda.c) · [GATv2 backward test](tests/cudnn_gnn_mha_gat_v2_backward_cuda.c) · [NVIDIA GAT and GATv2](https://docs.nvidia.com/cudnn/latest/operations/gnn/mha_gat/)
 
 Legacy `cudnnMultiHeadAttnForward` runs FP32 inference without dropout.
 It includes attention descriptor creation, configuration, queries and
@@ -781,10 +787,15 @@ forward results and input, weight and bias gradients to a CPU reference.
 It uses two explicit streams and checks guard values and rejected calls.
 [NHW regression](tests/cudnn_causal_conv1d_gpu_regression.c) · [NWH regression](tests/cudnn_causal_conv1d_nwh_gpu_regression.c)
 
-B2B FP32 causal convolution writes the mixer-plus-skip intermediate and
-the final gated output. The RTX 3080 fixture compares both with an
-independent CPU reference on two streams. Backward remains open.
-[B2B forward regression](tests/cudnn_b2b_causal_conv1d_gpu.c) · [NVIDIA causal Conv1d](https://docs.nvidia.com/cudnn/operations/CausalConv1d/)
+B2B causal convolution supports FP32, FP64, FP16 and BF16, with projection
+widths 2–32 and mixer widths 2–256. Forward writes the mixer-plus-skip
+intermediate and the gated output. Backward writes the input gradient and
+accumulates both weight gradients and the skip-bias gradient. Parameter
+gradients use FP64 for FP64 inputs and FP32 for the other input types.
+The RTX 3080 fixture checks both outputs and all four gradient buffers against
+a CPU reference, including a two-stream event dependency and two CUDA Graph
+replays.
+[B2B forward and backward regression](tests/cudnn_b2b_causal_conv1d_gpu.c) · [NVIDIA causal Conv1d](https://docs.nvidia.com/cudnn/operations/CausalConv1d/)
 
 Legacy RNN descriptor creation, configuration, clip settings and queries
 support host-side metadata for FP16, FP32 and FP64 data descriptors.

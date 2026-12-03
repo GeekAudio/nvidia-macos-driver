@@ -9,7 +9,7 @@ Experimental CUDA and cuDNN compatibility SDK for Intel macOS with NVIDIA `sm_86
 | 组件 | 已验证范围 |
 | --- | --- |
 | CUDA Driver／Runtime | 显存、流、事件、CUDA Graph 捕获／回放、图节点删除、源图与可执行图的子图参数更新、子图嵌套、克隆与 DOT 导出、`sm_86` 内核加载、跨模块设备函数调用，以及 `__device__`／`__constant__` 符号查询和拷贝。符号回归覆盖传统默认流与每线程默认流。 |
-| cuDNN 9.28.1 | 公开 C API 导出 **214 / 239**，剩余 25 个。RTX 3080 已验证传统 MHA 与单层单向 TANH RNN FP32 推理、FP32 LSTM 推理与训练、GNN AggSimple、FP32 GAT 前向和反向、GATv2 前向、NHW／NWH 因果一维卷积前后向、B2B 因果一维卷积前向、FP32 CTC 损失和梯度，以及二维 Spatial Transformer 前后向。具体范围见兼容性矩阵。 |
+| cuDNN 9.28.1 | 公开 C API 导出 **216 / 239**，剩余 23 个。RTX 3080 已验证传统 MHA 与单层单向 TANH RNN FP32 推理、FP32 LSTM 推理与训练、GNN AggSimple、FP32 GAT／GATv2 前后向、NHW／NWH 因果一维卷积前后向、FP32／FP64／FP16／BF16 B2B 因果一维卷积前后向、FP32 CTC 损失和梯度，以及二维 Spatial Transformer 前后向。具体范围见兼容性矩阵。 |
 | CUDA 数学库与编译接口 | 已验证 cuBLAS FP64 与 C32／C64 GEMM、跨步批处理、复数点积和复数 GEMV，cuSOLVER 实数和复数 QR（含通用接口）及 Cholesky（含批量接口），cuFFT Xt 单设备 FP32／FP64 变换，以及 cuSPARSE SDDMM、SpSM 多右端项求解、CSR／COO 稳定排序和 COO 转 CSR 行偏移。另有 cuBLASLt、cuRAND、NVRTC、NVVM 和 nvJitLink 的部分接口。 |
 | llama.cpp | Qwen3-8B Q4_K_M 的 **37 / 37 层**在 RTX 3080 上运行。中文和英文测试分别完成 81 和 69 次 CUDA Graph 启动，生成文本与各自关闭 CUDA Graph 的对照一致。 |
 | PyTorch 2.8 | Apple Clang 与 CUDA 宿主对象的 `TensorBase` ABI 已比对通过。CMake 可构建 Mach-O CUDA 可执行文件、动态库和 bundle，cuDNN 探针在 RTX 3080 上通过。已验证部分 ATen 前向和反向运算。完整 `libtorch_cuda` 链接和 Python `torch.cuda` 仍在推进。 |

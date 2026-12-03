@@ -32,9 +32,9 @@ static size_t output_index(int n, int d, int t) {
   return ((size_t)n * DIM + (size_t)d) * SEQ_LEN + (size_t)t;
 }
 
-static float projection(const float *x, const float *weights, int n, int d,
+static double projection(const double *x, const double *weights, int n, int d,
                         int r, int t) {
-  float sum = 0.0f;
+  double sum = 0.0;
   for (int tap = 0; tap < KERNEL_PROJ; ++tap) {
     const int lag = KERNEL_PROJ - 1 - tap;
     if (t >= lag)
@@ -44,18 +44,18 @@ static float projection(const float *x, const float *weights, int n, int d,
   return sum;
 }
 
-static void forward(const float *x, const float *weights_proj,
-                    const float *weights_mixer, const float *skip_bias,
-                    float *y, float *y_gated) {
-  float gate[OUTPUT_COUNT];
-  float proj0[OUTPUT_COUNT];
+static void forward(const double *x, const double *weights_proj,
+                    const double *weights_mixer, const double *skip_bias,
+                    double *y, double *y_gated) {
+  double gate[OUTPUT_COUNT];
+  double proj0[OUTPUT_COUNT];
   for (int n = 0; n < BATCH; ++n)
     for (int d = 0; d < DIM; ++d)
       for (int t = 0; t < SEQ_LEN; ++t) {
         const size_t oi = output_index(n, d, t);
-        const float p0 = projection(x, weights_proj, n, d, 0, t);
-        const float p1 = projection(x, weights_proj, n, d, 1, t);
-        const float p2 = projection(x, weights_proj, n, d, 2, t);
+        const double p0 = projection(x, weights_proj, n, d, 0, t);
+        const double p1 = projection(x, weights_proj, n, d, 1, t);
+        const double p2 = projection(x, weights_proj, n, d, 2, t);
         proj0[oi] = p0;
         gate[oi] = p1 * p2;
       }
@@ -63,7 +63,7 @@ static void forward(const float *x, const float *weights_proj,
   for (int n = 0; n < BATCH; ++n)
     for (int d = 0; d < DIM; ++d)
       for (int t = 0; t < SEQ_LEN; ++t) {
-        float mixer = 0.0f;
+        double mixer = 0.0;
         for (int tap = 0; tap < KERNEL_MIXER; ++tap) {
           const int lag = KERNEL_MIXER - 1 - tap;
           if (t >= lag)
@@ -76,20 +76,20 @@ static void forward(const float *x, const float *weights_proj,
       }
 }
 
-static void backward_math(const float *x, const float *weights_proj,
-                          const float *weights_mixer, const float *skip_bias,
-                          const float *y, const float *dy, float *dx,
-                          float *dweights_proj, float *dweights_mixer,
-                          float *dskip_bias) {
-  float proj[ BATCH * DIM * PROJECTIONS * SEQ_LEN ];
-  float gate[OUTPUT_COUNT];
-  float grad_y[OUTPUT_COUNT];
-  float grad_gate[OUTPUT_COUNT];
-  float grad_proj[BATCH * DIM * PROJECTIONS * SEQ_LEN];
-  memset(dx, 0, X_COUNT * sizeof(float));
-  memset(dweights_proj, 0, PROJ_WEIGHT_COUNT * sizeof(float));
-  memset(dweights_mixer, 0, MIXER_WEIGHT_COUNT * sizeof(float));
-  memset(dskip_bias, 0, DIM * sizeof(float));
+static void backward_math(const double *x, const double *weights_proj,
+                          const double *weights_mixer, const double *skip_bias,
+                          const double *y, const double *dy, double *dx,
+                          double *dweights_proj, double *dweights_mixer,
+                          double *dskip_bias) {
+  double proj[ BATCH * DIM * PROJECTIONS * SEQ_LEN ];
+  double gate[OUTPUT_COUNT];
+  double grad_y[OUTPUT_COUNT];
+  double grad_gate[OUTPUT_COUNT];
+  double grad_proj[BATCH * DIM * PROJECTIONS * SEQ_LEN];
+  memset(dx, 0, X_COUNT * sizeof(double));
+  memset(dweights_proj, 0, PROJ_WEIGHT_COUNT * sizeof(double));
+  memset(dweights_mixer, 0, MIXER_WEIGHT_COUNT * sizeof(double));
+  memset(dskip_bias, 0, DIM * sizeof(double));
 
   for (int n = 0; n < BATCH; ++n)
     for (int d = 0; d < DIM; ++d)
@@ -102,9 +102,9 @@ static void backward_math(const float *x, const float *weights_proj,
     for (int d = 0; d < DIM; ++d)
       for (int t = 0; t < SEQ_LEN; ++t) {
         const size_t oi = output_index(n, d, t);
-        const float p0 = proj[x_index(n, d, 0, t)];
-        const float p1 = proj[x_index(n, d, 1, t)];
-        const float p2 = proj[x_index(n, d, 2, t)];
+        const double p0 = proj[x_index(n, d, 0, t)];
+        const double p1 = proj[x_index(n, d, 1, t)];
+        const double p2 = proj[x_index(n, d, 2, t)];
         gate[oi] = p1 * p2;
         grad_y[oi] = dy[oi] * p0;
         grad_proj[x_index(n, d, 0, t)] = dy[oi] * y[oi];
@@ -114,13 +114,13 @@ static void backward_math(const float *x, const float *weights_proj,
   for (int n = 0; n < BATCH; ++n)
     for (int d = 0; d < DIM; ++d)
       for (int t = 0; t < SEQ_LEN; ++t) {
-        float sum = 0.0f;
+        double sum = 0.0;
         const int last_output =
             t + KERNEL_MIXER - 1 < SEQ_LEN ? t + KERNEL_MIXER - 1
                                             : SEQ_LEN - 1;
         for (int output_t = t; output_t <= last_output; ++output_t) {
           const int lag = output_t - t;
-          const float weight =
+          const double weight =
               weights_mixer[(size_t)d * KERNEL_MIXER +
                             (KERNEL_MIXER - 1 - lag)];
           sum += grad_y[output_index(n, d, output_t)] * weight;
@@ -131,7 +131,7 @@ static void backward_math(const float *x, const float *weights_proj,
   for (int d = 0; d < DIM; ++d) {
     for (int tap = 0; tap < KERNEL_MIXER; ++tap) {
       const int lag = KERNEL_MIXER - 1 - tap;
-      float sum = 0.0f;
+      double sum = 0.0;
       for (int n = 0; n < BATCH; ++n)
         for (int t = lag; t < SEQ_LEN; ++t)
           sum += grad_y[output_index(n, d, t)] *
@@ -153,7 +153,7 @@ static void backward_math(const float *x, const float *weights_proj,
     for (int d = 0; d < DIM; ++d)
       for (int r = 0; r < PROJECTIONS; ++r)
         for (int t = 0; t < SEQ_LEN; ++t) {
-          float sum = 0.0f;
+          double sum = 0.0;
           const int last_output =
               t + KERNEL_PROJ - 1 < SEQ_LEN ? t + KERNEL_PROJ - 1
                                              : SEQ_LEN - 1;
@@ -170,7 +170,7 @@ static void backward_math(const float *x, const float *weights_proj,
     for (int r = 0; r < PROJECTIONS; ++r)
       for (int tap = 0; tap < KERNEL_PROJ; ++tap) {
         const int lag = KERNEL_PROJ - 1 - tap;
-        float sum = 0.0f;
+        double sum = 0.0;
         for (int n = 0; n < BATCH; ++n)
           for (int t = lag; t < SEQ_LEN; ++t)
             sum += grad_proj[x_index(n, d, r, t)] *
@@ -179,21 +179,21 @@ static void backward_math(const float *x, const float *weights_proj,
       }
 }
 
-static float objective(const float *x, const float *weights_proj,
-                       const float *weights_mixer, const float *skip_bias,
-                       const float *dy) {
-  float y[OUTPUT_COUNT], y_gated[OUTPUT_COUNT];
+static double objective(const double *x, const double *weights_proj,
+                       const double *weights_mixer, const double *skip_bias,
+                       const double *dy) {
+  double y[OUTPUT_COUNT], y_gated[OUTPUT_COUNT];
   forward(x, weights_proj, weights_mixer, skip_bias, y, y_gated);
   double loss = 0.0;
   for (int i = 0; i < OUTPUT_COUNT; ++i)
     loss += (double)y_gated[i] * dy[i];
-  return (float)loss;
+  return loss;
 }
 
-static void check_close(const char *name, int index, float actual,
-                        float expected) {
-  const float tolerance = 3.0e-3f * (1.0f + fabsf(expected));
-  if (!isfinite(actual) || fabsf(actual - expected) > tolerance) {
+static void check_close(const char *name, int index, double actual,
+                        double expected) {
+  const double tolerance = 1.0e-9 * (1.0 + fabs(expected));
+  if (!isfinite(actual) || fabs(actual - expected) > tolerance) {
     fprintf(stderr, "%s[%d]: got %.9g, expected %.9g, tol %.3g\n", name,
             index, actual, expected, tolerance);
     exit(EXIT_FAILURE);
@@ -201,59 +201,59 @@ static void check_close(const char *name, int index, float actual,
 }
 
 static void verify_gradients(void) {
-  float x[X_COUNT], wp[PROJ_WEIGHT_COUNT], wm[MIXER_WEIGHT_COUNT];
-  float skip[DIM], dy[OUTPUT_COUNT], y[OUTPUT_COUNT], y_gated[OUTPUT_COUNT];
-  float dx[X_COUNT], dwp[PROJ_WEIGHT_COUNT], dwm[MIXER_WEIGHT_COUNT];
-  float dskip[DIM], px[X_COUNT], pwp[PROJ_WEIGHT_COUNT];
-  float pwm[MIXER_WEIGHT_COUNT], pskip[DIM];
+  double x[X_COUNT], wp[PROJ_WEIGHT_COUNT], wm[MIXER_WEIGHT_COUNT];
+  double skip[DIM], dy[OUTPUT_COUNT], y[OUTPUT_COUNT], y_gated[OUTPUT_COUNT];
+  double dx[X_COUNT], dwp[PROJ_WEIGHT_COUNT], dwm[MIXER_WEIGHT_COUNT];
+  double dskip[DIM], px[X_COUNT], pwp[PROJ_WEIGHT_COUNT];
+  double pwm[MIXER_WEIGHT_COUNT], pskip[DIM];
   for (int i = 0; i < X_COUNT; ++i)
-    x[i] = ((i * 7) % 17 - 8) * 0.063f;
+    x[i] = ((i * 7) % 17 - 8) * 0.063;
   for (int i = 0; i < PROJ_WEIGHT_COUNT; ++i)
-    wp[i] = ((i * 5) % 11 - 5) * 0.081f;
+    wp[i] = ((i * 5) % 11 - 5) * 0.081;
   for (int i = 0; i < MIXER_WEIGHT_COUNT; ++i)
-    wm[i] = ((i * 3) % 9 - 4) * 0.073f;
+    wm[i] = ((i * 3) % 9 - 4) * 0.073;
   for (int i = 0; i < DIM; ++i)
-    skip[i] = (i - 1) * 0.17f;
+    skip[i] = (i - 1) * 0.17;
   for (int i = 0; i < OUTPUT_COUNT; ++i)
-    dy[i] = ((i * 11) % 13 - 6) * 0.059f;
+    dy[i] = ((i * 11) % 13 - 6) * 0.059;
 
   forward(x, wp, wm, skip, y, y_gated);
   backward_math(x, wp, wm, skip, y, dy, dx, dwp, dwm, dskip);
-  const float epsilon = 1.0e-3f;
+  const double epsilon = 1.0e-5;
   for (int i = 0; i < X_COUNT; ++i) {
     memcpy(px, x, sizeof(x));
     px[i] += epsilon;
-    const float plus = objective(px, wp, wm, skip, dy);
-    px[i] -= 2.0f * epsilon;
-    const float minus = objective(px, wp, wm, skip, dy);
-    check_close("dx", i, dx[i], (plus - minus) / (2.0f * epsilon));
+    const double plus = objective(px, wp, wm, skip, dy);
+    px[i] -= 2.0 * epsilon;
+    const double minus = objective(px, wp, wm, skip, dy);
+    check_close("dx", i, dx[i], (plus - minus) / (2.0 * epsilon));
   }
   for (int i = 0; i < PROJ_WEIGHT_COUNT; ++i) {
     memcpy(pwp, wp, sizeof(wp));
     pwp[i] += epsilon;
-    const float plus = objective(x, pwp, wm, skip, dy);
-    pwp[i] -= 2.0f * epsilon;
-    const float minus = objective(x, pwp, wm, skip, dy);
+    const double plus = objective(x, pwp, wm, skip, dy);
+    pwp[i] -= 2.0 * epsilon;
+    const double minus = objective(x, pwp, wm, skip, dy);
     check_close("dweights_proj", i, dwp[i],
-                (plus - minus) / (2.0f * epsilon));
+                (plus - minus) / (2.0 * epsilon));
   }
   for (int i = 0; i < MIXER_WEIGHT_COUNT; ++i) {
     memcpy(pwm, wm, sizeof(wm));
     pwm[i] += epsilon;
-    const float plus = objective(x, wp, pwm, skip, dy);
-    pwm[i] -= 2.0f * epsilon;
-    const float minus = objective(x, wp, pwm, skip, dy);
+    const double plus = objective(x, wp, pwm, skip, dy);
+    pwm[i] -= 2.0 * epsilon;
+    const double minus = objective(x, wp, pwm, skip, dy);
     check_close("dweights_mixer", i, dwm[i],
-                (plus - minus) / (2.0f * epsilon));
+                (plus - minus) / (2.0 * epsilon));
   }
   for (int i = 0; i < DIM; ++i) {
     memcpy(pskip, skip, sizeof(skip));
     pskip[i] += epsilon;
-    const float plus = objective(x, wp, wm, pskip, dy);
-    pskip[i] -= 2.0f * epsilon;
-    const float minus = objective(x, wp, wm, pskip, dy);
+    const double plus = objective(x, wp, wm, pskip, dy);
+    pskip[i] -= 2.0 * epsilon;
+    const double minus = objective(x, wp, wm, pskip, dy);
     check_close("dskip_bias", i, dskip[i],
-                (plus - minus) / (2.0f * epsilon));
+                (plus - minus) / (2.0 * epsilon));
   }
 }
 

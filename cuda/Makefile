@@ -46,11 +46,12 @@ DNN_BATCHNORM_KERNEL = kernels/cudnn/batchnorm_inference_f32.sm_86.cubin
 DNN_BATCHNORM_GRAPH_KERNEL = kernels/cudnn/batchnorm_graph_f32.sm_86.cubin
 DNN_BATCHNORM_TRAINING_KERNEL = kernels/cudnn/batchnorm_training_f32.sm_86.cubin
 DNN_NORM_KERNEL = kernels/cudnn/norm_forward.sm_86.cubin
+DNN_NORM_BACKWARD_KERNEL = kernels/cudnn/norm_backward.sm_86.cubin
 DNN_POOLING_KERNEL = kernels/cudnn/pooling_f32.sm_86.cubin
 DNN_RESAMPLE_KERNEL = kernels/cudnn/resample_f32.sm_86.cubin
 DNN_RESAMPLE3D_KERNEL = kernels/cudnn/resample3d_f32.sm_86.cubin
 DNN_SOURCES = cudnn_api.c cudnn_error.c cudnn_backend.c cudnn_graph_plan.c cudnn_graph_execute.c cudnn_pointwise.c cudnn_pooling.c
-DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h include/library_types.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/pointwise_abi.h kernels/cudnn/batchnorm_inference_f32_abi.h kernels/cudnn/batchnorm_training_f32_abi.h kernels/cudnn/batchnorm_graph_f32_abi.h kernels/cudnn/norm_forward_abi.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
+DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h include/library_types.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/pointwise_abi.h kernels/cudnn/batchnorm_inference_f32_abi.h kernels/cudnn/batchnorm_training_f32_abi.h kernels/cudnn/batchnorm_graph_f32_abi.h kernels/cudnn/norm_forward_abi.h kernels/cudnn/norm_backward_abi.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
 WARNINGS = -Wall -Wextra -Werror
 LOCAL_LINK = -L"$(OUT)" -Wl,-rpath,@loader_path
 DRIVER_SOURCES = backend.c va_guard.c cuda_subset.c cuda_graph.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c driver_entrypoints.c
@@ -59,11 +60,11 @@ ELF_HOST = ../dlss/elfhost.c ../dlss/lnxlibc.c
 ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
 ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libcusparse.dylib $(OUT)/libcusolver.dylib $(OUT)/libnvvm.dylib $(OUT)/libnvrtc.dylib $(OUT)/libnvJitLink.dylib
 
-.PHONY: all test test-device-reset test-driver-proc-address test-cudnn-pooling test-cudnn-norm test-cudnn-norm-frontend test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-cusolver-lu test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
+.PHONY: all test test-device-reset test-driver-proc-address test-cudnn-pooling test-cudnn-norm test-cudnn-norm-frontend test-cudnn-norm-backward test-cudnn-norm-backward-frontend test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-cusolver-lu test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
 all: $(OUT)/graph_memory $(OUT)/memory_pools $(OUT)/device_max_allocation_size $(OUT)/cusparse_spmv $(OUT)/cusparse_spmm $(OUT)/cusolver_cholesky $(OUT)/cusolver_lu $(OUT)/device_reset $(OUT)/cuda_graph
-all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublas_gemm_batched_ex $(OUT)/cublas_strsm_batched $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_activation $(OUT)/cudnn_batchnorm $(OUT)/cudnn_graph $(OUT)/cudnn_pooling $(OUT)/cudnn_norm $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/legacy_argument_sizes $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin $(OUT)/host_register $(OUT)/driver_proc_address $(OUT)/nvrtc_compile_run $(NVRTC_WORKER) $(NVJITLINK_WORKER) $(OUT)/nvrtc_lto $(OUT)/nvjitlink_public
+all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublas_gemm_batched_ex $(OUT)/cublas_strsm_batched $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_activation $(OUT)/cudnn_batchnorm $(OUT)/cudnn_graph $(OUT)/cudnn_pooling $(OUT)/cudnn_norm $(OUT)/cudnn_norm_backward $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/legacy_argument_sizes $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin $(OUT)/host_register $(OUT)/driver_proc_address $(OUT)/nvrtc_compile_run $(NVRTC_WORKER) $(NVJITLINK_WORKER) $(OUT)/nvrtc_lto $(OUT)/nvjitlink_public
 
 $(OUT):
 	mkdir -p "$@"
@@ -342,7 +343,7 @@ $(OUT)/cublas_strsm_batched: tests/cublas_strsm_batched.c include/cublas_v2.h in
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcublas $(LDFLAGS) -o "$@"
 
-$(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_activation $(OUT)/cudnn_batchnorm $(OUT)/cudnn_graph $(OUT)/cudnn_norm: $(OUT)/%: tests/%.c $(DNN_HEADERS) include/cuda_runtime_api.h $(OUT)/libcudnn.dylib $(OUT)/libcudart.dylib
+$(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_activation $(OUT)/cudnn_batchnorm $(OUT)/cudnn_graph $(OUT)/cudnn_norm $(OUT)/cudnn_norm_backward: $(OUT)/%: tests/%.c $(DNN_HEADERS) include/cuda_runtime_api.h $(OUT)/libcudnn.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcudnn $(LDFLAGS) -o "$@"
 
@@ -364,6 +365,7 @@ $(OUT)/cudnn_activation: $(DNN_ACTIVATION_KERNEL)
 $(OUT)/cudnn_graph: tests/cudnn_test_float16.h $(DNN_KERNEL) $(DNN_BACKWARD_KERNEL) $(DNN_CONV3D_KERNEL) $(DNN_BIAS_KERNEL) $(DNN_POINTWISE_KERNEL) $(DNN_BATCHNORM_GRAPH_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL) $(DNN_RESAMPLE_KERNEL) $(DNN_RESAMPLE3D_KERNEL)
 $(OUT)/cudnn_batchnorm: $(DNN_BATCHNORM_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL)
 $(OUT)/cudnn_norm: $(DNN_NORM_KERNEL) $(DNN_POINTWISE_KERNEL)
+$(OUT)/cudnn_norm_backward: $(DNN_NORM_BACKWARD_KERNEL)
 
 $(OUT)/runtime_vector_add: runtime_vector_add.cpp $(OUT)/libcudart.dylib
 	$(CXX) $(CPPFLAGS) $(CFLAGS) -std=c++17 $(WARNINGS) -Iinclude "$<" \
@@ -464,6 +466,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" "$(OUT)/cudnn_backward"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_CONV3D_CUBIN="$(abspath $(DNN_CONV3D_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" NVK_CUDNN_BATCHNORM_GRAPH_CUBIN="$(abspath $(DNN_BATCHNORM_GRAPH_KERNEL))" NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" NVK_CUDNN_RESAMPLE_CUBIN="$(abspath $(DNN_RESAMPLE_KERNEL))" NVK_CUDNN_RESAMPLE3D_CUBIN="$(abspath $(DNN_RESAMPLE3D_KERNEL))" NVK_CUDNN_CONV_BIAS_CUBIN="$(abspath $(DNN_BIAS_KERNEL))" "$(OUT)/cudnn_graph"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_NORM_FORWARD_CUBIN="$(abspath $(DNN_NORM_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" "$(OUT)/cudnn_norm"
+	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_NORM_BACKWARD_CUBIN="$(abspath $(DNN_NORM_BACKWARD_KERNEL))" "$(OUT)/cudnn_norm_backward"
 	"$(CLANG_HOST_TEST)"
 	"$(OUT)/runtime_launch_config" "$(KERNEL)"
 	"$(OUT)/legacy_argument_sizes"
@@ -504,8 +507,17 @@ test-cudnn-norm-frontend: $(DNN) $(RUNTIME) $(DNN_NORM_KERNEL) tests/cudnn_norm_
 	    $(LOCAL_LINK) -lcudnn_nvk -lcudart_nvk $(LDFLAGS) -o "$(OUT)/cudnn_norm_frontend"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_NORM_FORWARD_CUBIN="$(abspath $(DNN_NORM_KERNEL))" "$(OUT)/cudnn_norm_frontend"
 
+# Requires the official NVIDIA cuDNN Frontend, cuDNN and CUDA headers via CUDNN_FRONTEND_CPPFLAGS.
+test-cudnn-norm-backward-frontend: $(DNN) $(RUNTIME) $(DNN_NORM_KERNEL) $(DNN_NORM_BACKWARD_KERNEL) tests/cudnn_norm_backward_frontend.cpp tests/cudnn_test_float16.h $(DNN_HEADERS)
+	$(CXX) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -std=c++17 $(CUDNN_FRONTEND_CPPFLAGS) tests/cudnn_norm_backward_frontend.cpp \
+	    $(LOCAL_LINK) -lcudnn_nvk -lcudart_nvk $(LDFLAGS) -o "$(OUT)/cudnn_norm_backward_frontend"
+	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_NORM_FORWARD_CUBIN="$(abspath $(DNN_NORM_KERNEL))" NVK_CUDNN_NORM_BACKWARD_CUBIN="$(abspath $(DNN_NORM_BACKWARD_KERNEL))" "$(OUT)/cudnn_norm_backward_frontend"
+
 test-cudnn-norm: $(OUT)/cudnn_norm
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_NORM_FORWARD_CUBIN="$(abspath $(DNN_NORM_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" "$(OUT)/cudnn_norm"
+
+test-cudnn-norm-backward: $(OUT)/cudnn_norm_backward
+	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_NORM_BACKWARD_CUBIN="$(abspath $(DNN_NORM_BACKWARD_KERNEL))" "$(OUT)/cudnn_norm_backward"
 
 # Requires the caller to supply NVK_CUDA_NVJITLINK.
 test-ptx: $(VECTOR) $(OUT)/ptxjit

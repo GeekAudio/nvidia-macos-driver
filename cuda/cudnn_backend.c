@@ -1090,17 +1090,28 @@ static cudnnStatus_t validate_required_attributes(
   }
   case CUDNN_BACKEND_OPERATION_NORM_BACKWARD_DESCRIPTOR: {
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_BWD_MODE);
-    if (*(const cudnnBackendNormMode_t *)find_attribute(
-            entry, CUDNN_ATTR_OPERATION_NORM_BWD_MODE)->values != CUDNN_BATCH_NORM)
+    const cudnnBackendNormMode_t mode = *(const cudnnBackendNormMode_t *)
+        find_attribute(entry, CUDNN_ATTR_OPERATION_NORM_BWD_MODE)->values;
+    if (mode != CUDNN_BATCH_NORM && mode != CUDNN_LAYER_NORM && mode != CUDNN_RMS_NORM)
       return CUDNN_STATUS_NOT_SUPPORTED;
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_BWD_XDESC);
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_BWD_DYDESC);
-    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_BWD_SCALE_DESC);
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_BWD_DXDESC);
-    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_BWD_DSCALE_DESC);
-    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_BWD_DBIAS_DESC);
     const bool mean = find_attribute(entry, CUDNN_ATTR_OPERATION_NORM_BWD_MEAN_DESC) != NULL;
     const bool inverse = find_attribute(entry, CUDNN_ATTR_OPERATION_NORM_BWD_INV_VARIANCE_DESC) != NULL;
+    if (mode == CUDNN_LAYER_NORM || mode == CUDNN_RMS_NORM) {
+      const bool scale = find_attribute(entry, CUDNN_ATTR_OPERATION_NORM_BWD_SCALE_DESC) != NULL;
+      const bool dscale = find_attribute(entry, CUDNN_ATTR_OPERATION_NORM_BWD_DSCALE_DESC) != NULL;
+      const bool dbias = find_attribute(entry, CUDNN_ATTR_OPERATION_NORM_BWD_DBIAS_DESC) != NULL;
+      if (find_attribute(entry, CUDNN_ATTR_OPERATION_NORM_BWD_EPSILON_DESC))
+        return CUDNN_STATUS_NOT_SUPPORTED;
+      if (!inverse || mean != (mode == CUDNN_LAYER_NORM) || (!scale && (dscale || dbias)))
+        return CUDNN_STATUS_BAD_PARAM;
+      break;
+    }
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_BWD_SCALE_DESC);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_BWD_DSCALE_DESC);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_BWD_DBIAS_DESC);
     if (mean != inverse)
       return CUDNN_STATUS_BAD_PARAM;
     if (!mean)

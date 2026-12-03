@@ -3,6 +3,7 @@
 
 #include "include/cudnn_backend.h"
 #include "cuda_subset.h"
+#include "kernels/cudnn/norm_backward_abi.h"
 #include "kernels/cudnn/norm_forward_abi.h"
 
 #include <pthread.h>
@@ -72,5 +73,8 @@ cudnnStatus_t nvk_cudnn_graph_destroy_descriptor(
 cudnnStatus_t nvk_cudnn_graph_norm_forward_prepare(cudnnHandle_t candidate);
 cudnnStatus_t nvk_cudnn_graph_norm_forward_launch(
     cudnnHandle_t handle, const nvk_cudnn_norm_forward_params *params);
+cudnnStatus_t nvk_cudnn_graph_norm_backward_prepare(cudnnHandle_t candidate);
+cudnnStatus_t nvk_cudnn_graph_norm_backward_launch(
+    cudnnHandle_t handle, const nvk_cudnn_norm_backward_params *params);
 
 #endif

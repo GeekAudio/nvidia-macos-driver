@@ -71,6 +71,7 @@ typedef struct prepared_graph_node {
   pointwise_arguments pointwise;
   matmul_arguments matmul;
   nvk_cudnn_norm_forward_params norm_forward;
+  nvk_cudnn_norm_backward_params norm_backward;
   double epsilon, momentum;
 } prepared_graph_node;
 
@@ -597,6 +598,177 @@ static cudnnStatus_t prepare_norm_forward_arguments(
         resolve_tensor(bindings, binding_count, tensor);
     if (!params->addresses[statistic_roles[index]])
       return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static bool norm_backward_parameter_strides(
+    const nvk_cudnn_tensor_view *tensor,
+    const nvk_cudnn_tensor_view *input, uint32_t axes,
+    uint64_t strides[5])
+{
+  if (!tensor->present || tensor->is_by_value || tensor->rank <= 0 ||
+      tensor->rank > input->rank)
+    return false;
+  const int leading_axes = input->rank - tensor->rank;
+  for (int axis = 0; axis < input->rank; ++axis) {
+    const int tensor_axis = axis - leading_axes;
+    const int64_t dimension = tensor_axis < 0
+                                  ? 1 : tensor->dimensions[tensor_axis];
+    const int64_t stride = tensor_axis < 0
+                               ? 0 : tensor->strides[tensor_axis];
+    const bool normalized = (axes & (UINT32_C(1) << axis)) != 0;
+    if (stride < 0 || (normalized
+                           ? (dimension != 1 &&
+                              dimension != input->dimensions[axis])
+                           : dimension != 1))
+      return false;
+    strides[axis] = dimension == 1 && input->dimensions[axis] != 1
+                        ? 0u : (uint64_t)stride;
+  }
+  return true;
+}
+
+static cudnnStatus_t prepare_norm_backward_arguments(
+    const nvk_cudnn_graph_node_view *node,
+    const graph_tensor_binding *bindings, size_t binding_count,
+    nvk_cudnn_norm_backward_params *params)
+{
+  const nvk_cudnn_tensor_view *x = &node->x;
+  const nvk_cudnn_tensor_view *dy = &node->normalization_dy;
+  const nvk_cudnn_tensor_view *dx = &node->y;
+  const uint32_t rank = (uint32_t)x->rank;
+  if (!x->present || !dy->present || !dx->present || !node->dw.present ||
+      x->is_by_value || dy->is_by_value || dx->is_by_value ||
+      node->dw.is_by_value || x->rank < 2 || x->rank > 5 ||
+      dy->rank != x->rank || dx->rank != x->rank ||
+      !norm_storage_type(x->data_type) ||
+      !norm_storage_type(dy->data_type) ||
+      !norm_storage_type(dx->data_type) ||
+      node->dw.data_type != CUDNN_DATA_FLOAT || node->workspace_size != 0)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if ((node->normalization.is_rms && node->dx.present) ||
+      (!node->normalization.is_rms && !node->dx.present) ||
+      (node->dx.present && node->dx.is_by_value) ||
+      ((node->normalization_dscale.present ||
+        node->normalization_dbias.present) && !node->b.present))
+    return CUDNN_STATUS_BAD_PARAM;
+
+  const uint32_t axes = node->normalization.axes;
+  const uint32_t valid_axes = (UINT32_C(1) << rank) - 1u;
+  if (axes == 0 || (axes & ~valid_axes) != 0 ||
+      node->normalization.rows == 0 || node->normalization.elements == 0)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  size_t expected_rows = 1;
+  size_t expected_elements = 1;
+  for (uint32_t axis = 0; axis < rank; ++axis) {
+    const int64_t dim = x->dimensions[axis];
+    if (dim <= 0 || (uint64_t)dim > UINT32_MAX ||
+        dy->dimensions[axis] != dim || dx->dimensions[axis] != dim ||
+        x->strides[axis] < 0 || dy->strides[axis] < 0 ||
+        dx->strides[axis] < 0)
+      return CUDNN_STATUS_BAD_PARAM;
+    size_t *product = (axes & (UINT32_C(1) << axis))
+                          ? &expected_elements : &expected_rows;
+    if (!multiply_size(*product, (size_t)dim, product) ||
+        *product > UINT32_MAX)
+      return CUDNN_STATUS_NOT_SUPPORTED;
+  }
+  if (expected_rows != node->normalization.rows ||
+      expected_elements != node->normalization.elements)
+    return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+
+  memset(params, 0, sizeof(*params));
+  params->addresses[NVK_CUDNN_NORM_BACKWARD_X] =
+      (uint64_t)(uintptr_t)resolve_tensor(bindings, binding_count, x);
+  params->addresses[NVK_CUDNN_NORM_BACKWARD_DY] =
+      (uint64_t)(uintptr_t)resolve_tensor(bindings, binding_count, dy);
+  params->addresses[NVK_CUDNN_NORM_BACKWARD_SCALE] =
+      (uint64_t)(uintptr_t)resolve_tensor(bindings, binding_count, &node->b);
+  params->addresses[NVK_CUDNN_NORM_BACKWARD_MEAN] =
+      (uint64_t)(uintptr_t)resolve_tensor(bindings, binding_count, &node->dx);
+  params->addresses[NVK_CUDNN_NORM_BACKWARD_INV_STDDEV] =
+      (uint64_t)(uintptr_t)resolve_tensor(bindings, binding_count, &node->dw);
+  params->addresses[NVK_CUDNN_NORM_BACKWARD_DX] =
+      (uint64_t)(uintptr_t)resolve_tensor(bindings, binding_count, dx);
+  params->addresses[NVK_CUDNN_NORM_BACKWARD_DSCALE] =
+      (uint64_t)(uintptr_t)resolve_tensor(
+          bindings, binding_count, &node->normalization_dscale);
+  params->addresses[NVK_CUDNN_NORM_BACKWARD_DBIAS] =
+      (uint64_t)(uintptr_t)resolve_tensor(
+          bindings, binding_count, &node->normalization_dbias);
+  if (!params->addresses[NVK_CUDNN_NORM_BACKWARD_X] ||
+      !params->addresses[NVK_CUDNN_NORM_BACKWARD_DY] ||
+      !params->addresses[NVK_CUDNN_NORM_BACKWARD_INV_STDDEV] ||
+      !params->addresses[NVK_CUDNN_NORM_BACKWARD_DX] ||
+      (node->b.present &&
+       !params->addresses[NVK_CUDNN_NORM_BACKWARD_SCALE]) ||
+      (node->dx.present &&
+       !params->addresses[NVK_CUDNN_NORM_BACKWARD_MEAN]) ||
+      (node->normalization_dscale.present &&
+       !params->addresses[NVK_CUDNN_NORM_BACKWARD_DSCALE]) ||
+      (node->normalization_dbias.present &&
+       !params->addresses[NVK_CUDNN_NORM_BACKWARD_DBIAS]))
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+
+  params->rank = rank;
+  params->axes = axes;
+  params->rows = node->normalization.rows;
+  params->elements = node->normalization.elements;
+  params->is_rms = node->normalization.is_rms ? 1u : 0u;
+  params->types[NVK_CUDNN_NORM_BACKWARD_X] = (uint32_t)x->data_type;
+  params->types[NVK_CUDNN_NORM_BACKWARD_DY] = (uint32_t)dy->data_type;
+  params->types[NVK_CUDNN_NORM_BACKWARD_SCALE] = node->b.present
+      ? (uint32_t)node->b.data_type : (uint32_t)x->data_type;
+  params->types[NVK_CUDNN_NORM_BACKWARD_MEAN] = CUDNN_DATA_FLOAT;
+  params->types[NVK_CUDNN_NORM_BACKWARD_INV_STDDEV] = CUDNN_DATA_FLOAT;
+  params->types[NVK_CUDNN_NORM_BACKWARD_DX] = (uint32_t)dx->data_type;
+  params->types[NVK_CUDNN_NORM_BACKWARD_DSCALE] =
+      node->normalization_dscale.present
+          ? (uint32_t)node->normalization_dscale.data_type
+          : (uint32_t)x->data_type;
+  params->types[NVK_CUDNN_NORM_BACKWARD_DBIAS] =
+      node->normalization_dbias.present
+          ? (uint32_t)node->normalization_dbias.data_type
+          : (uint32_t)x->data_type;
+  for (uint32_t axis = 0; axis < rank; ++axis) {
+    params->dims[axis] = (uint32_t)x->dimensions[axis];
+    params->strides[NVK_CUDNN_NORM_BACKWARD_X][axis] =
+        (uint64_t)x->strides[axis];
+    params->strides[NVK_CUDNN_NORM_BACKWARD_DY][axis] =
+        (uint64_t)dy->strides[axis];
+    params->strides[NVK_CUDNN_NORM_BACKWARD_DX][axis] =
+        (uint64_t)dx->strides[axis];
+  }
+
+  if (node->b.present) {
+    if (!norm_storage_type(node->b.data_type) ||
+        !norm_backward_parameter_strides(
+            &node->b, x, axes,
+            params->strides[NVK_CUDNN_NORM_BACKWARD_SCALE]))
+      return CUDNN_STATUS_NOT_SUPPORTED;
+  }
+  if (node->dx.present &&
+      !statistic_axis_strides(&node->dx, x, axes,
+          params->strides[NVK_CUDNN_NORM_BACKWARD_MEAN]))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (!statistic_axis_strides(&node->dw, x, axes,
+          params->strides[NVK_CUDNN_NORM_BACKWARD_INV_STDDEV]))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (node->normalization_dscale.present) {
+    if (!norm_storage_type(node->normalization_dscale.data_type) ||
+        !norm_backward_parameter_strides(
+            &node->normalization_dscale, x, axes,
+            params->strides[NVK_CUDNN_NORM_BACKWARD_DSCALE]))
+      return CUDNN_STATUS_NOT_SUPPORTED;
+  }
+  if (node->normalization_dbias.present) {
+    if (!norm_storage_type(node->normalization_dbias.data_type) ||
+        !norm_backward_parameter_strides(
+            &node->normalization_dbias, x, axes,
+            params->strides[NVK_CUDNN_NORM_BACKWARD_DBIAS]))
+      return CUDNN_STATUS_NOT_SUPPORTED;
   }
   return CUDNN_STATUS_SUCCESS;
 }
@@ -1166,6 +1338,9 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
   case NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD:
     return node->workspace_size == 0 ? CUDNN_STATUS_SUCCESS
                                      : CUDNN_STATUS_NOT_SUPPORTED;
+  case NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD:
+    return node->workspace_size == 0 ? CUDNN_STATUS_SUCCESS
+                                     : CUDNN_STATUS_NOT_SUPPORTED;
   case NVK_CUDNN_GRAPH_MATMUL:
     return make_matmul_arguments(node, &prepared->matmul);
   default:
@@ -1216,6 +1391,11 @@ static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
     }
     if (node.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD) {
       status = nvk_cudnn_graph_norm_forward_prepare(handle);
+      if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    }
+    if (node.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD) {
+      status = nvk_cudnn_graph_norm_backward_prepare(handle);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
@@ -1421,6 +1601,9 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
   case NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD:
     return nvk_cudnn_graph_norm_forward_launch(handle,
                                                &prepared->norm_forward);
+  case NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD:
+    return nvk_cudnn_graph_norm_backward_launch(handle,
+                                                &prepared->norm_backward);
   case NVK_CUDNN_GRAPH_MATMUL:
     return execute_matmul(blas, node, &prepared->matmul, bindings,
                           binding_count);
@@ -1573,6 +1756,12 @@ static cudnnStatus_t nvk_cudnn_backend_execute_impl(
         goto cleanup;
       prepared[index].norm_forward.epsilon =
           (float)prepared[index].epsilon;
+    }
+    if (node.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD) {
+      status = prepare_norm_backward_arguments(
+          &node, bindings, binding_count, &prepared[index].norm_backward);
+      if (status != CUDNN_STATUS_SUCCESS)
+        goto cleanup;
     }
   }
 

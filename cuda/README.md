@@ -139,11 +139,16 @@ The Backend C subset compiles operation descriptors into a UID-linked dependency
 The Backend C graph API supports LayerNorm and RMSNorm forward in inference
 and training. The kernels use FP32 arithmetic and accept FP32, FP16, and
 BF16 data. Training can return FP32 statistics. Each operation runs on the
-cuDNN handle stream and can be captured into a CUDA Graph.
+cuDNN handle stream and can be captured into a CUDA Graph. Backward uses
+the saved statistics to compute input gradients and optional affine
+gradients. The forward and backward nodes can share virtual statistics
+within one operation graph.
 
 Use `make -C cuda test-cudnn-norm` or the SDK's `bin/cudnn_norm` to run the
 Backend checks. The SDK loads the bundled norm cubin by default.
-`NVK_CUDNN_NORM_FORWARD_CUBIN` overrides that image path.
+`NVK_CUDNN_NORM_FORWARD_CUBIN` overrides that image path. Use
+`make -C cuda test-cudnn-norm-backward` or `bin/cudnn_norm_backward` for the
+gradient checks. Its image override is `NVK_CUDNN_NORM_BACKWARD_CUBIN`.
 [Normalization graph support](COMPATIBILITY.md#cudnn-layernorm-and-rmsnorm-forward)
 
 ### Using the NVIDIA cuDNN C++ Frontend

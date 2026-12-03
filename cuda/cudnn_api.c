@@ -13,6 +13,7 @@
 #include "kernels/cudnn/conv_bias_abi.h"
 #include "kernels/cublaslt/gemm_type_codes.h"
 #include "kernels/cudnn/norm_forward_abi.h"
+#include "kernels/cudnn/norm_backward_abi.h"
 #include "kernels/cudnn/softmax_f32_abi.h"
 
 #include <dlfcn.h>
@@ -110,6 +111,9 @@ struct cudnnContext {
   CUfunction bn_graph_function;
   CUmodule norm_forward_module;
   CUfunction norm_forward_function;
+  CUmodule norm_backward_module;
+  CUfunction norm_backward_data_function;
+  CUfunction norm_backward_affine_function;
   cublasHandle_t matmul_handle;
   cudaStream_t stream;
   struct cudnnContext *next;
@@ -893,6 +897,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
       ? cuModuleUnload(handle->bn_graph_module) : CUDA_SUCCESS;
   CUresult norm_forward_cleanup = handle->norm_forward_module
       ? cuModuleUnload(handle->norm_forward_module) : CUDA_SUCCESS;
+  CUresult norm_backward_cleanup = handle->norm_backward_module
+      ? cuModuleUnload(handle->norm_backward_module) : CUDA_SUCCESS;
   CUresult resample_cleanup = CUDA_SUCCESS;
   for (size_t i = 0; i < sizeof(handle->resample_modules) / sizeof(handle->resample_modules[0]); ++i) {
     if (handle->resample_modules[i]) {
@@ -925,6 +931,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
     return map_driver_error(graph_bn_cleanup);
   if (norm_forward_cleanup != CUDA_SUCCESS)
     return map_driver_error(norm_forward_cleanup);
+  if (norm_backward_cleanup != CUDA_SUCCESS)
+    return map_driver_error(norm_backward_cleanup);
   if (resample_cleanup != CUDA_SUCCESS)
     return map_driver_error(resample_cleanup);
   return map_driver_error(module_result);
@@ -2140,6 +2148,97 @@ cudnnStatus_t nvk_cudnn_graph_norm_forward_launch(
       handle->norm_forward_function, params->rows, 1, 1,
       NVK_CUDNN_NORM_FORWARD_THREADS, 1, 1, 0,
       (CUstream)handle->stream, args, NULL));
+}
+
+cudnnStatus_t nvk_cudnn_graph_norm_backward_prepare(cudnnHandle_t candidate) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (handle->norm_backward_data_function &&
+      handle->norm_backward_affine_function)
+    return CUDNN_STATUS_SUCCESS;
+
+  static const char *const candidates[] = {
+      "../kernels/cudnn/norm_backward.sm_86.cubin",
+      "../cuda/kernels/cudnn/norm_backward.sm_86.cubin",
+      "kernels/cudnn/norm_backward.sm_86.cubin",
+      "../share/nvk-cuda/kernels/cudnn/norm_backward.sm_86.cubin"};
+  char path[PATH_MAX];
+  CUmodule newly_loaded = NULL;
+  CUmodule module = handle->norm_backward_module;
+  if (!module) {
+    if (!find_library_kernel_path(
+            path, sizeof(path), "NVK_CUDNN_NORM_BACKWARD_CUBIN", candidates,
+            sizeof(candidates) / sizeof(candidates[0]), true))
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    CUresult result = cuModuleLoad(&newly_loaded, path);
+    if (result != CUDA_SUCCESS)
+      return map_driver_error(result);
+    module = newly_loaded;
+  }
+
+  CUfunction data_function = handle->norm_backward_data_function;
+  CUfunction affine_function = handle->norm_backward_affine_function;
+  CUresult result = CUDA_SUCCESS;
+  if (!data_function)
+    result = load_single_parameter_kernel(
+        module, "nvk_cudnn_norm_backward_data",
+        sizeof(nvk_cudnn_norm_backward_params), &data_function);
+  if (result == CUDA_SUCCESS && !affine_function)
+    result = load_single_parameter_kernel(
+        module, "nvk_cudnn_norm_backward_affine",
+        sizeof(nvk_cudnn_norm_backward_params), &affine_function);
+  if (result != CUDA_SUCCESS) {
+    if (newly_loaded)
+      (void)cuModuleUnload(newly_loaded);
+    return map_driver_error(result);
+  }
+
+  if (newly_loaded)
+    handle->norm_backward_module = newly_loaded;
+  handle->norm_backward_data_function = data_function;
+  handle->norm_backward_affine_function = affine_function;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+cudnnStatus_t nvk_cudnn_graph_norm_backward_launch(
+    cudnnHandle_t candidate, const nvk_cudnn_norm_backward_params *params) {
+  if (!params)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!params->addresses[NVK_CUDNN_NORM_BACKWARD_X] ||
+      !params->addresses[NVK_CUDNN_NORM_BACKWARD_DY] ||
+      !params->addresses[NVK_CUDNN_NORM_BACKWARD_INV_STDDEV] ||
+      !params->addresses[NVK_CUDNN_NORM_BACKWARD_DX] ||
+      params->rank < 2 || params->rank > 5 || params->axes == 0 ||
+      params->rows == 0 || params->elements == 0 ||
+      params->rows > INT32_MAX || params->elements > INT32_MAX)
+    return CUDNN_STATUS_BAD_PARAM;
+  const bool affine =
+      params->addresses[NVK_CUDNN_NORM_BACKWARD_DSCALE] ||
+      params->addresses[NVK_CUDNN_NORM_BACKWARD_DBIAS];
+  if (!handle->norm_backward_data_function ||
+      (affine && !handle->norm_backward_affine_function))
+    return CUDNN_STATUS_NOT_INITIALIZED;
+
+  void *args[] = {(void *)params};
+  CUresult result = cuLaunchKernel(
+      handle->norm_backward_data_function, params->rows, 1, 1,
+      NVK_CUDNN_NORM_BACKWARD_THREADS, 1, 1, 0,
+      (CUstream)handle->stream, args, NULL);
+  if (result != CUDA_SUCCESS)
+    return map_driver_error(result);
+  if (!affine)
+    return CUDNN_STATUS_SUCCESS;
+  result = cuLaunchKernel(
+      handle->norm_backward_affine_function, params->elements, 1, 1,
+      NVK_CUDNN_NORM_BACKWARD_THREADS, 1, 1, 0,
+      (CUstream)handle->stream, args, NULL);
+  return map_driver_error(result);
 }
 
 static cudnnStatus_t unload_softmax_state(cudnnHandle_t handle) {

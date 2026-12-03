@@ -23,7 +23,8 @@ typedef enum nvk_cudnn_graph_op_kind {
     NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD = 8,
     NVK_CUDNN_GRAPH_RESAMPLE_FORWARD = 9,
     NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD = 10,
-    NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD = 11
+    NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD = 11,
+    NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD = 12
 } nvk_cudnn_graph_op_kind;
 
 typedef struct nvk_cudnn_tensor_view {
@@ -96,7 +97,10 @@ typedef struct nvk_cudnn_graph_node_view {
      * Feature normalization uses x, optional scale (b), optional bias (w),
      * and epsilon -> y, with optional training statistics in dx and dw.
      * Batchnorm backward uses y for dx and the normalization_* views for
-     * dy, dscale, and dbias. Resample uses x -> y and optional indices.
+     * dy, dscale, and dbias. Feature normalization backward uses x, optional
+     * scale (b), saved mean (dx) and inverse standard deviation (dw), plus
+     * DY in normalization_dy; y is DX and the remaining normalization_* views
+     * are optional affine gradients. Resample uses x -> y and optional indices.
      * Resample backward uses b for dy, dx for the input gradient and may
      * consume indices or the original x and y. */
     nvk_cudnn_tensor_view x;

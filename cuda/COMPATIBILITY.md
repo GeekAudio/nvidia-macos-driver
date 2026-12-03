@@ -108,6 +108,16 @@ GPU readback after each reset.
 [Hardware test](tests/cuda_device_discovery_threads.c) ·
 [NVIDIA context API](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-driver-api/group__CUDA__CTX.html)
 
+### Runtime primary context selection
+
+`cudaInitDevice` initializes the device primary context and preserves the calling
+thread's current context. It applies device flags when `cudaInitDeviceFlagsAreValid`
+is set. `cudaSetDevice` binds the primary context with `cuCtxSetCurrent`, including
+when an explicit Driver context was current. Other Runtime operations continue
+to use a current explicit context under the same interop rules.
+
+[Runtime flags and GPU readback test](tests/device_flags.c) · [NVIDIA Driver and Runtime interop](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-runtime-api/group__CUDART__DRIVER.html)
+
 ### Device reset and context lifetimes
 
 The Driver exports both `cuDevicePrimaryCtxReset` and

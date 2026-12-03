@@ -395,36 +395,38 @@ cudaError_t CUDARTAPI cudaDriverGetVersion(int *version)
     return cudaSuccess;
 }
 
-cudaError_t cuda_runtime_ensure_context(void)
+static cudaError_t retain_primary_context(int ordinal, CUcontext *primary)
 {
-    CUcontext current = NULL;
     CUdevice device = 0;
-    CUresult result = cuInit(0);
+    CUresult result = cuDeviceGet(&device, ordinal);
     if (result != CUDA_SUCCESS)
         return remember_error(from_driver(result));
+    return remember_error(from_driver(nvkCuRuntimeRetainPrimary(primary, device)));
+}
 
-    result = cuCtxGetCurrent(&current);
-    if (result != CUDA_SUCCESS)
-        return remember_error(from_driver(result));
-    if (current)
-        return cudaSuccess;
-
-    result = cuDeviceGet(&device, g_current_device);
-    if (result != CUDA_SUCCESS)
-        return remember_error(from_driver(result));
-
-    result = nvkCuRuntimeEnsureMapHost();
-    if (result != CUDA_SUCCESS)
-        return remember_error(from_driver(result));
-
-    CUcontext primary;
-    result = nvkCuRuntimeRetainPrimary(&primary, device);
-    if (result != CUDA_SUCCESS)
-        return remember_error(from_driver(result));
+static cudaError_t bind_primary_context(int ordinal)
+{
+    CUcontext primary = NULL;
+    cudaError_t error = retain_primary_context(ordinal, &primary);
+    if (error != cudaSuccess)
+        return error;
 
     /* The Driver keeps the Runtime's retain if setting the current context
      * fails, so a caller can retry binding without acquiring another ref. */
     return remember_error(from_driver(cuCtxSetCurrent(primary)));
+}
+
+cudaError_t cuda_runtime_ensure_context(void)
+{
+    cudaError_t error = initialize_runtime();
+    if (error != cudaSuccess)
+        return remember_error(error);
+
+    CUcontext current = NULL;
+    CUresult result = cuCtxGetCurrent(&current);
+    if (result != CUDA_SUCCESS)
+        return remember_error(from_driver(result));
+    return current ? cudaSuccess : bind_primary_context(g_current_device);
 }
 
 cudaError_t CUDARTAPI cudaGetDeviceCount(int *count)
@@ -475,8 +477,35 @@ cudaError_t CUDARTAPI cudaSetDevice(int device)
     if (device != 0)
         return remember_error(cudaErrorInvalidDevice);
 
-    g_current_device = device;
-    return cuda_runtime_ensure_context();
+    cudaError_t error = initialize_runtime();
+    if (error != cudaSuccess)
+        return remember_error(error);
+    error = bind_primary_context(device);
+    if (error == cudaSuccess)
+        g_current_device = device;
+    return error;
+}
+
+cudaError_t CUDARTAPI cudaInitDevice(int device, unsigned int device_flags,
+                                       unsigned int flags)
+{
+    if (device != 0)
+        return remember_error(cudaErrorInvalidDevice);
+    if ((flags & ~cudaInitDeviceFlagsAreValid) ||
+        ((flags & cudaInitDeviceFlagsAreValid) &&
+         !runtime_device_flags_valid(device_flags)))
+        return remember_error(cudaErrorInvalidValue);
+
+    cudaError_t error = initialize_runtime();
+    if (error != cudaSuccess)
+        return remember_error(error);
+    CUcontext primary = NULL;
+    error = retain_primary_context(device, &primary);
+    if (error != cudaSuccess || !(flags & cudaInitDeviceFlagsAreValid))
+        return error;
+
+    return remember_error(from_driver(cuDevicePrimaryCtxSetFlags_v2(
+        device, device_flags | cudaDeviceMapHost)));
 }
 
 cudaError_t CUDARTAPI cudaSetDeviceFlags(unsigned int flags)

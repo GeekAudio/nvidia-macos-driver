@@ -28,6 +28,17 @@ def check_vectors():
     print("PASS 513 upstream PyTorch CUDA vector results")
 
 
+def check_autograd():
+    inputs = torch.arange(17, dtype=torch.float32, device="cuda").requires_grad_()
+    loss = inputs.square().sum()
+    torch.testing.assert_close(loss.item(), 1496.0)
+    loss.backward()
+    if inputs.grad is None or not inputs.grad.is_cuda:
+        raise RuntimeError("Expected a CUDA gradient from the autograd worker")
+    torch.testing.assert_close(inputs.grad.cpu(), torch.arange(17, dtype=torch.float32) * 2)
+    print("PASS upstream PyTorch CUDA autograd worker, 17 gradients")
+
+
 def check_streams_and_graph():
     x_cpu = torch.arange(513, dtype=torch.float32)
     x = x_cpu.to("cuda")
@@ -136,6 +147,7 @@ def main():
     parser.add_argument("--cudnn-version", type=int, default=92801)
     checks = {
         "vectors": check_vectors,
+        "autograd": check_autograd,
         "streams": check_streams_and_graph,
         "svd": check_svd,
         "cudnn-forward": check_cudnn_forward,

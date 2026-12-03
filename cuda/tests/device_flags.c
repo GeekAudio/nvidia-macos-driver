@@ -43,9 +43,16 @@ int main(void)
                        "reject combined scheduling flags"))
         return 1;
     CUcontext current_context = NULL;
+    if (!check_runtime(cudaInitDevice(1, 0, 0), cudaErrorInvalidDevice,
+                       "reject invalid device initialization") ||
+        !check_runtime(cudaInitDevice(0, 0, 0x02), cudaErrorInvalidValue,
+                       "reject unknown initialization flag") ||
+        !check_runtime(cudaInitDevice(0, 0x03, cudaInitDeviceFlagsAreValid),
+                       cudaErrorInvalidValue, "reject invalid initialization scheduling flags"))
+        return 1;
     if (!check_driver(cuCtxGetCurrent(&current_context),
                       CUDA_ERROR_NOT_INITIALIZED,
-                      "invalid flags do not initialize the Driver"))
+                      "invalid initialization does not start the Driver"))
         return 1;
 
     if (!check_driver(cuInit(0), CUDA_SUCCESS, "cuInit"))
@@ -73,7 +80,15 @@ int main(void)
         return 1;
     }
 
-    if (!check_runtime(cudaGetDeviceFlags(&flags), cudaSuccess,
+    if (!check_runtime(cudaInitDevice(device, 0x03, 0), cudaSuccess,
+                       "initialize primary context without applying ignored flags") ||
+        !check_driver(cuCtxGetCurrent(&current_context), CUDA_SUCCESS,
+                      "read current context after initialization") ||
+        current_context != NULL ||
+        !check_driver(cuDevicePrimaryCtxGetState(device, &primary_flags, &active),
+                      CUDA_SUCCESS, "primary state after initialization") ||
+        active != 1 ||
+        !check_runtime(cudaGetDeviceFlags(&flags), cudaSuccess,
                        "Runtime initializes primary flags") ||
         !check_flags(flags, CU_CTX_SCHED_YIELD | cudaDeviceMapHost,
                      "runtime primary flags") ||
@@ -123,8 +138,11 @@ int main(void)
             return 1;
     }
 
+    CUcontext primary_context = NULL;
     CUcontext explicit_context = NULL;
-    if (!check_driver(cuCtxCreate_v2(&explicit_context, CU_CTX_SCHED_YIELD,
+    if (!check_driver(cuCtxGetCurrent(&primary_context), CUDA_SUCCESS,
+                      "save primary context handle") || !primary_context ||
+        !check_driver(cuCtxCreate_v2(&explicit_context, CU_CTX_SCHED_YIELD,
                                     device),
                       CUDA_SUCCESS, "create explicit context") ||
         !check_driver(cuCtxGetFlags(&primary_flags), CUDA_SUCCESS,
@@ -143,11 +161,51 @@ int main(void)
                       "read explicit context flags") ||
         !check_flags(primary_flags,
                      CU_CTX_SCHED_BLOCKING_SYNC | CU_CTX_MAP_HOST,
-                     "updated explicit context flags") ||
+                     "updated explicit context flags"))
+        return 1;
+
+    if (!check_runtime(cudaInitDevice(device, cudaDeviceScheduleYield,
+                                      cudaInitDeviceFlagsAreValid),
+                       cudaSuccess, "set flags on the requested primary context") ||
+        !check_driver(cuCtxGetCurrent(&current_context), CUDA_SUCCESS,
+                      "read context after primary initialization") ||
+        current_context != explicit_context ||
+        !check_runtime(cudaGetDeviceFlags(&flags), cudaSuccess,
+                       "read unchanged explicit context flags") ||
+        !check_flags(flags, CU_CTX_SCHED_BLOCKING_SYNC | CU_CTX_MAP_HOST,
+                     "explicit context flags after primary initialization") ||
+        !check_runtime(cudaSetDevice(device), cudaSuccess,
+                       "replace explicit context with primary context") ||
+        !check_driver(cuCtxGetCurrent(&current_context), CUDA_SUCCESS,
+                      "read context after cudaSetDevice") ||
+        current_context != primary_context ||
+        !check_runtime(cudaGetDeviceFlags(&flags), cudaSuccess,
+                       "read primary flags after cudaSetDevice") ||
+        !check_flags(flags, cudaDeviceScheduleYield | cudaDeviceMapHost,
+                     "rebound primary context flags") ||
         !check_driver(cuCtxDestroy_v2(explicit_context), CUDA_SUCCESS,
                       "destroy explicit context"))
         return 1;
 
+    unsigned char host_bytes[17] = {0};
+    void *device_bytes = NULL;
+    if (!check_runtime(cudaMalloc(&device_bytes, sizeof(host_bytes)), cudaSuccess,
+                       "allocate from the selected primary context") ||
+        !check_runtime(cudaMemset(device_bytes, 0x6d, sizeof(host_bytes)), cudaSuccess,
+                       "fill memory in the selected primary context") ||
+        !check_runtime(cudaMemcpy(host_bytes, device_bytes, sizeof(host_bytes),
+                                  cudaMemcpyDeviceToHost),
+                       cudaSuccess, "read memory from the selected primary context") ||
+        !check_runtime(cudaFree(device_bytes), cudaSuccess, "release device allocation"))
+        return 1;
+    for (size_t index = 0; index < sizeof(host_bytes); ++index) {
+        if (host_bytes[index] != 0x6d) {
+            fprintf(stderr, "selected primary context readback mismatch at %zu\n", index);
+            return 1;
+        }
+    }
+
+    puts("PASS CUDA Runtime primary initialization and selection on GPU");
     puts("PASS Runtime and Driver device flag state");
     return 0;
 }

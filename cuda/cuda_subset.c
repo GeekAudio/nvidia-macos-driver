@@ -2142,6 +2142,8 @@ CUresult nvkCuRuntimeRetainPrimary(CUcontext *context, CUdevice device)
     result = cuDevicePrimaryCtxRetain(context, device);
     if (result == CUDA_SUCCESS) {
         g_runtime_primary_retained = true;
+        g_primary_context_flags |= CU_CTX_MAP_HOST;
+        g_primary_context->flags |= CU_CTX_MAP_HOST;
     }
     return result;
 }

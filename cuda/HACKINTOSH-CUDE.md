@@ -16,7 +16,7 @@ Hackintosh-cuda is an experimental CUDA and cuDNN compatibility SDK for Intel x8
 | llama.cpp | Qwen3-8B Q4_K_M offloads all 37 layers to the RTX 3080 through the CUDA backend. With CUDA Graphs enabled, the test runs produced the same generated text as their graph-disabled controls in English and Chinese. |
 | PyTorch 2.8 | Python `torch.cuda` initializes the RTX 3080 and runs vector arithmetic, cross-stream events, CUDA Graph replay, selected SVD operations and FP32 cuDNN forward convolution. |
 
-Applications can initialize CUDA and query GPU properties from multiple host threads. Context and resource operations use a single owner thread.
+Applications can initialize CUDA and query GPU properties from multiple host threads. Context and resource operations use a single owner thread. `cudaInitDevice` initializes the primary context without binding it. `cudaSetDevice` makes it current.
 
 [Compatibility matrix and hardware evidence](cuda/COMPATIBILITY.md) · [llama.cpp build and GPU test](cuda/tests/ggml-graph/README.md)
 
@@ -58,7 +58,7 @@ Hackintosh-cuda 是面向 Intel x86-64 macOS 的实验性 CUDA 和 cuDNN 兼容 
 | llama.cpp | Qwen3-8B Q4_K_M 通过 CUDA 后端将全部 37 层卸载到 RTX 3080。中文和英文用例开启 CUDA Graph 后，生成文本与各自关闭 CUDA Graph 时一致。 |
 | PyTorch 2.8 | Python `torch.cuda` 可在 RTX 3080 上初始化并执行向量运算、跨流事件、CUDA Graph 回放、部分 SVD 运算和 FP32 cuDNN 卷积前向。 |
 
-应用可在多个宿主线程上初始化 CUDA 和查询显卡属性。上下文与资源操作由单一宿主线程负责。
+应用可在多个宿主线程上初始化 CUDA 和查询显卡属性。上下文与资源操作由单一宿主线程负责。`cudaInitDevice` 初始化主上下文，`cudaSetDevice` 将其绑定为当前上下文。
 
 [兼容性矩阵与真机证据](cuda/COMPATIBILITY.md) · [llama.cpp 构建与显卡验证](cuda/tests/ggml-graph/README.md)
 

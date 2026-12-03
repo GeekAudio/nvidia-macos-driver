@@ -195,6 +195,7 @@ static inline struct cudaPos make_cudaPos(size_t x, size_t y, size_t z)
 #define cudaDeviceLmemResizeToMax      0x10
 #define cudaDeviceSyncMemops           0x80
 #define cudaDeviceMask                 0xff
+#define cudaInitDeviceFlagsAreValid    0x01
 #define cudaHostRegisterDefault        0x00
 #define cudaHostRegisterPortable       0x01
 #define cudaHostRegisterMapped         0x02
@@ -762,6 +763,8 @@ cudaError_t CUDARTAPI cudaGetDevice(int *device);
 cudaError_t CUDARTAPI cudaSetDeviceFlags(unsigned int flags);
 cudaError_t CUDARTAPI cudaGetDeviceFlags(unsigned int *flags);
 cudaError_t CUDARTAPI cudaSetDevice(int device);
+cudaError_t CUDARTAPI cudaInitDevice(int device, unsigned int device_flags,
+                                       unsigned int flags);
 cudaError_t CUDARTAPI cudaDeviceGetPCIBusId(char *pci_bus_id, int length, int device);
 cudaError_t CUDARTAPI cudaDeviceGetByPCIBusId(int *device, const char *pci_bus_id);
 cudaError_t CUDARTAPI cudaDeviceCanAccessPeer(int *can_access_peer,

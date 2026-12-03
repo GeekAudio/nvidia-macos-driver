@@ -49,7 +49,42 @@ extern "C" __global__ void nvk_cudnn_rnn_lstm_init_f32_v1(
     ((float *)(uintptr_t)p.cy)[cy_index] = c;
 }
 
-extern "C" __global__ void nvk_cudnn_rnn_lstm_step_f32_v1(
+extern "C" __global__ void nvk_cudnn_rnn_lstm_init_reserve_f32_v1(
+    const nvk_cudnn_rnn_lstm_init_reserve_f32_params p) {
+  if (threadIdx.x == 0)
+    *(nvk_cudnn_rnn_lstm_training_reserve_v1 *)(uintptr_t)p.reserve_space =
+        p.layout;
+}
+
+NVK_DEVICE_INLINE void save_training_state(uint64_t reserve_address,
+                                          uint64_t time_batch,
+                                          uint32_t hidden_size, uint32_t hidden,
+                                          float input, float forget,
+                                          float candidate, float output,
+                                          float cell) {
+  if (!reserve_address)
+    return;
+  const nvk_cudnn_rnn_lstm_training_reserve_v1 *reserve =
+      (const nvk_cudnn_rnn_lstm_training_reserve_v1 *)(uintptr_t)reserve_address;
+  float *gates =
+      (float *)(uintptr_t)(reserve_address + reserve->gate_values_offset);
+  float *cells =
+      (float *)(uintptr_t)(reserve_address + reserve->cell_values_offset);
+  float *deltas =
+      (float *)(uintptr_t)(reserve_address + reserve->gate_deltas_offset);
+  const uint64_t gate = time_batch * 4u * hidden_size + hidden;
+  gates[gate] = input;
+  gates[gate + hidden_size] = forget;
+  gates[gate + 2u * hidden_size] = candidate;
+  gates[gate + 3u * hidden_size] = output;
+  cells[time_batch * hidden_size + hidden] = cell;
+  deltas[gate] = 0.0f;
+  deltas[gate + hidden_size] = 0.0f;
+  deltas[gate + 2u * hidden_size] = 0.0f;
+  deltas[gate + 3u * hidden_size] = 0.0f;
+}
+
+extern "C" __global__ void nvk_cudnn_rnn_lstm_step_f32_v2(
     const nvk_cudnn_rnn_lstm_step_f32_params p) {
   const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
                          (uint32_t)threadIdx.x;
@@ -75,22 +110,25 @@ extern "C" __global__ void nvk_cudnn_rnn_lstm_step_f32_v1(
           ? ((uint64_t)p.time * p.batch_size + batch) * p.hidden_size
           : ((uint64_t)batch * p.max_sequence_length + p.time) * p.hidden_size;
   float *output = (float *)(uintptr_t)p.y;
+  float *cell_state = (float *)(uintptr_t)p.cell_state;
+  const uint64_t time_batch = (uint64_t)p.time * p.batch_size + batch;
+  const float c_prev = cell_state[index];
 
   if ((int32_t)p.time >= length) {
     output[output_index + hidden] = p.padding_fill;
+    save_training_state(p.training_reserve, time_batch, p.hidden_size, hidden,
+                        0.0f, 0.0f, 0.0f, 0.0f, c_prev);
     return;
   }
 
   const float *input = (const float *)(uintptr_t)p.x;
   const float *weight_space = (const float *)(uintptr_t)p.weight_space;
   const float *h_initial = (const float *)(uintptr_t)p.hx;
-  const float *cell_state = (const float *)(uintptr_t)p.cell_state;
   const uint64_t previous_output_index =
       p.layout == 0
           ? ((uint64_t)(p.time - 1u) * p.batch_size + batch) * p.hidden_size
           : ((uint64_t)batch * p.max_sequence_length + p.time - 1u) *
                 p.hidden_size;
-  const float c_prev = cell_state[index];
   const uint64_t input_matrix_elements =
       (uint64_t)4u * p.hidden_size * p.input_size;
   const uint64_t recurrent_matrix_elements =
@@ -130,8 +168,10 @@ extern "C" __global__ void nvk_cudnn_rnn_lstm_step_f32_v1(
   const float output_gate = rnn_sigmoid_f32(gates[3]);
   const float cell = forget_gate * c_prev + input_gate * candidate;
   const float hidden_value = output_gate * rnn_tanh_f32(cell);
-  ((float *)(uintptr_t)p.cell_state)[index] = cell;
+  cell_state[index] = cell;
   output[output_index + hidden] = hidden_value;
+  save_training_state(p.training_reserve, time_batch, p.hidden_size, hidden,
+                      input_gate, forget_gate, candidate, output_gate, cell);
 
   if ((int32_t)p.time + 1 == length) {
     if (p.hy) {

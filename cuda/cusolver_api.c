@@ -24,6 +24,7 @@ enum solver_kernel {
     QR_COPY_F32, QR_COPY_F64, QR_ORGQR_F32, QR_ORGQR_F64,
     QR_ORMQR_F32, QR_ORMQR_F64,
     POTRI_F32, POTRI_F64,
+    FACTOR_BATCH_F32, FACTOR_BATCH_F64, SOLVE_BATCH_F32, SOLVE_BATCH_F64,
     SOLVER_KERNEL_COUNT
 };
 
@@ -40,8 +41,16 @@ static const struct {
 } solver_images[SOLVER_IMAGE_COUNT] = {
     [CHOLESKY_IMAGE] = {
         "NVK_CUSOLVER_CUBIN", "cholesky.sm_86.cubin", NVK_CUSOLVER_CHOLESKY_THREADS,
-        {"nvk_cusolver_spotrf", "nvk_cusolver_dpotrf",
-         "nvk_cusolver_spotrs", "nvk_cusolver_dpotrs", NULL, NULL}
+        .entries = {
+            [FACTOR_F32] = "nvk_cusolver_spotrf",
+            [FACTOR_F64] = "nvk_cusolver_dpotrf",
+            [SOLVE_F32] = "nvk_cusolver_spotrs",
+            [SOLVE_F64] = "nvk_cusolver_dpotrs",
+            [FACTOR_BATCH_F32] = "nvk_cusolver_spotrf_batched",
+            [FACTOR_BATCH_F64] = "nvk_cusolver_dpotrf_batched",
+            [SOLVE_BATCH_F32] = "nvk_cusolver_spotrs_batched",
+            [SOLVE_BATCH_F64] = "nvk_cusolver_dpotrs_batched"
+        }
     },
     [LU_IMAGE] = {
         "NVK_CUSOLVER_LU_CUBIN", "lu.sm_86.cubin", NVK_CUSOLVER_LU_THREADS,
@@ -533,6 +542,171 @@ static cusolverStatus_t solve(cusolverDnHandle_t handle, cublasFillMode_t uplo, 
                   blocks, &params);
 }
 
+static bool batch_storage_bytes(int batch_size, size_t element_size, size_t *bytes)
+{
+    if (batch_size < 0 || !element_size ||
+        (size_t)batch_size > SIZE_MAX / element_size)
+        return false;
+    *bytes = (size_t)batch_size * element_size;
+    return true;
+}
+
+static bool device_pointer_array(const void *array, size_t bytes)
+{
+    return device_span(array, bytes, _Alignof(void *));
+}
+
+static bool safe_batched_info_write(cusolverDnHandle_t handle, int *info,
+                                    int code, const void *a_array,
+                                    size_t a_array_bytes, const void *b_array,
+                                    size_t b_array_bytes)
+{
+    if (!device_span(info, sizeof(*info), _Alignof(int)) ||
+        overlaps(info, sizeof(*info), a_array, a_array_bytes) ||
+        overlaps(info, sizeof(*info), b_array, b_array_bytes))
+        return false;
+    return write_info(handle, info, code) == CUSOLVER_STATUS_SUCCESS;
+}
+
+static cusolverStatus_t batched_invalid_argument(
+    cusolverDnHandle_t handle, int *info, int position, const void *a_array,
+    size_t a_array_bytes, const void *b_array, size_t b_array_bytes)
+{
+    (void)safe_batched_info_write(handle, info, -position, a_array,
+                                  a_array_bytes, b_array, b_array_bytes);
+    return CUSOLVER_STATUS_INVALID_VALUE;
+}
+
+static cusolverStatus_t factor_batched(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
+    const void *a_array, int lda, int *info_array, int batch_size,
+    cudaDataType type)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+
+    size_t a_array_bytes = 0;
+    if (!batch_storage_bytes(batch_size > 0 ? batch_size : 0,
+                             sizeof(void *), &a_array_bytes))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    if (!valid_uplo(uplo))
+        return batched_invalid_argument(handle, info_array, 1, a_array,
+                                        a_array_bytes, NULL, 0);
+    if (n < 0)
+        return batched_invalid_argument(handle, info_array, 2, a_array,
+                                        a_array_bytes, NULL, 0);
+    if (!a_array)
+        return batched_invalid_argument(handle, info_array, 3, NULL, 0,
+                                        NULL, 0);
+    if (lda < (n ? n : 1))
+        return batched_invalid_argument(handle, info_array, 4, a_array,
+                                        a_array_bytes, NULL, 0);
+    if (!info_array)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    if (batch_size < 1)
+        return batched_invalid_argument(handle, info_array, 6, a_array,
+                                        a_array_bytes, NULL, 0);
+
+    size_t info_bytes;
+    if (!batch_storage_bytes(batch_size, sizeof(*info_array), &info_bytes))
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    if (!device_pointer_array(a_array, a_array_bytes))
+        return batched_invalid_argument(handle, info_array, 3, a_array,
+                                        a_array_bytes, NULL, 0);
+    if (!device_span(info_array, info_bytes, _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    if (overlaps(a_array, a_array_bytes, info_array, info_bytes))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    const size_t width = scalar_width(type);
+    if (!width)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    nvk_cusolver_potrf_batched_params params = {
+        .a_array = (uintptr_t)a_array,
+        .info_array = (uintptr_t)info_array,
+        .n = (uint32_t)n,
+        .lda = (uint32_t)lda,
+        .batch_size = (uint32_t)batch_size,
+        .upper = uplo == CUBLAS_FILL_MODE_UPPER
+    };
+    return launch(handle, CHOLESKY_IMAGE,
+                  type == CUDA_R_32F ? FACTOR_BATCH_F32 : FACTOR_BATCH_F64,
+                  (unsigned int)batch_size, &params);
+}
+
+static cusolverStatus_t solve_batched(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, int nrhs,
+    const void *a_array, int lda, const void *b_array, int ldb, int *info,
+    int batch_size, cudaDataType type)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+
+    size_t a_array_bytes = 0, b_array_bytes = 0;
+    if (!batch_storage_bytes(batch_size > 0 ? batch_size : 0,
+                             sizeof(void *), &a_array_bytes) ||
+        !batch_storage_bytes(batch_size > 0 ? batch_size : 0,
+                             sizeof(void *), &b_array_bytes))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    if (!valid_uplo(uplo))
+        return batched_invalid_argument(handle, info, 1, a_array,
+                                        a_array_bytes, b_array, b_array_bytes);
+    if (n < 0)
+        return batched_invalid_argument(handle, info, 2, a_array,
+                                        a_array_bytes, b_array, b_array_bytes);
+    if (nrhs != 1)
+        return batched_invalid_argument(handle, info, 3, a_array,
+                                        a_array_bytes, b_array, b_array_bytes);
+    if (batch_size > 0 && !a_array)
+        return batched_invalid_argument(handle, info, 4, NULL, 0,
+                                        b_array, b_array_bytes);
+    if (lda < (n ? n : 1))
+        return batched_invalid_argument(handle, info, 5, a_array,
+                                        a_array_bytes, b_array, b_array_bytes);
+    if (batch_size > 0 && !b_array)
+        return batched_invalid_argument(handle, info, 6, a_array,
+                                        a_array_bytes, NULL, 0);
+    if (ldb < (n ? n : 1))
+        return batched_invalid_argument(handle, info, 7, a_array,
+                                        a_array_bytes, b_array, b_array_bytes);
+    if (!device_span(info, sizeof(*info), _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    if (batch_size < 0)
+        return batched_invalid_argument(handle, info, 9, a_array,
+                                        a_array_bytes, b_array, b_array_bytes);
+    if (batch_size > 0 && !device_pointer_array(a_array, a_array_bytes))
+        return batched_invalid_argument(handle, info, 4, a_array,
+                                        a_array_bytes, b_array, b_array_bytes);
+    if (batch_size > 0 && !device_pointer_array(b_array, b_array_bytes))
+        return batched_invalid_argument(handle, info, 6, a_array,
+                                        a_array_bytes, b_array, b_array_bytes);
+    if (overlaps(info, sizeof(*info), a_array, a_array_bytes) ||
+        overlaps(info, sizeof(*info), b_array, b_array_bytes))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    if (batch_size == 0 || n == 0)
+        return write_info(handle, info, 0);
+
+    const size_t width = scalar_width(type);
+    if (!width)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    nvk_cusolver_potrs_batched_params params = {
+        .a_array = (uintptr_t)a_array,
+        .b_array = (uintptr_t)b_array,
+        .info = (uintptr_t)info,
+        .n = (uint32_t)n,
+        .lda = (uint32_t)lda,
+        .ldb = (uint32_t)ldb,
+        .nrhs = (uint32_t)nrhs,
+        .batch_size = (uint32_t)batch_size,
+        .upper = uplo == CUBLAS_FILL_MODE_UPPER
+    };
+    return launch(handle, CHOLESKY_IMAGE,
+                  type == CUDA_R_32F ? SOLVE_BATCH_F32 : SOLVE_BATCH_F64,
+                  (unsigned int)batch_size, &params);
+}
+
 #define DEFINE_REAL_CHOLESKY(prefix, scalar, type) \
 cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potrf_bufferSize( \
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, scalar *a, int lda, int *lwork) \
@@ -569,6 +743,27 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potrs( \
 DEFINE_REAL_CHOLESKY(S, float, CUDA_R_32F)
 DEFINE_REAL_CHOLESKY(D, double, CUDA_R_64F)
 #undef DEFINE_REAL_CHOLESKY
+
+#define DEFINE_REAL_CHOLESKY_BATCHED(prefix, scalar, type) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potrfBatched( \
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, \
+    scalar *a_array[], int lda, int *info_array, int batch_size) \
+{ \
+    return factor_batched(handle, uplo, n, (const void *)a_array, lda, \
+                          info_array, batch_size, type); \
+} \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potrsBatched( \
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, int nrhs, \
+    scalar *a_array[], int lda, scalar *b_array[], int ldb, int *info, \
+    int batch_size) \
+{ \
+    return solve_batched(handle, uplo, n, nrhs, (const void *)a_array, lda, \
+                         (const void *)b_array, ldb, info, batch_size, type); \
+}
+
+DEFINE_REAL_CHOLESKY_BATCHED(S, float, CUDA_R_32F)
+DEFINE_REAL_CHOLESKY_BATCHED(D, double, CUDA_R_64F)
+#undef DEFINE_REAL_CHOLESKY_BATCHED
 
 static bool potri_workspace_elements(int n, size_t *elements)
 {

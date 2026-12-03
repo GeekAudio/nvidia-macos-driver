@@ -44,6 +44,20 @@ cusolverStatus_t CUSOLVERAPI cusolverDnSpotrs(
 cusolverStatus_t CUSOLVERAPI cusolverDnDpotrs(
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, int nrhs,
     const double *a, int lda, double *b, int ldb, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnSpotrfBatched(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
+    float *a_array[], int lda, int *info_array, int batch_size);
+cusolverStatus_t CUSOLVERAPI cusolverDnDpotrfBatched(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
+    double *a_array[], int lda, int *info_array, int batch_size);
+cusolverStatus_t CUSOLVERAPI cusolverDnSpotrsBatched(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, int nrhs,
+    float *a_array[], int lda, float *b_array[], int ldb, int *info,
+    int batch_size);
+cusolverStatus_t CUSOLVERAPI cusolverDnDpotrsBatched(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, int nrhs,
+    double *a_array[], int lda, double *b_array[], int ldb, int *info,
+    int batch_size);
 cusolverStatus_t CUSOLVERAPI cusolverDnSpotri_bufferSize(
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
     float *a, int lda, int *lwork);

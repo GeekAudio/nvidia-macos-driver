@@ -23,6 +23,7 @@ struct rnn_module_cache {
   CUmodule module;
   CUfunction init;
   CUfunction step;
+  CUfunction init_reserve;
   uint32_t max_grid_x;
   uint32_t max_threads_per_block;
   struct rnn_module_cache *next;
@@ -212,6 +213,9 @@ static cudnnStatus_t rnn_ensure_kernels(struct rnn_module_cache **cache_out) {
   if (result == CUDA_SUCCESS)
     result = cuModuleGetFunction(&entry->step, entry->module,
                                  NVK_CUDNN_RNN_LSTM_F32_KERNEL_STEP);
+  if (result == CUDA_SUCCESS)
+    result = cuModuleGetFunction(&entry->init_reserve, entry->module,
+                                 NVK_CUDNN_RNN_LSTM_F32_KERNEL_RESERVE);
   if (result != CUDA_SUCCESS) {
     if (entry->module)
       (void)cuModuleUnload(entry->module);
@@ -224,6 +228,9 @@ static cudnnStatus_t rnn_ensure_kernels(struct rnn_module_cache **cache_out) {
   if (status == CUDNN_STATUS_SUCCESS)
     status = rnn_validate_kernel_abi(
         entry->step, sizeof(nvk_cudnn_rnn_lstm_step_f32_params));
+  if (status == CUDNN_STATUS_SUCCESS)
+    status = rnn_validate_kernel_abi(
+        entry->init_reserve, sizeof(nvk_cudnn_rnn_lstm_init_reserve_f32_params));
   if (status != CUDNN_STATUS_SUCCESS) {
     (void)cuModuleUnload(entry->module);
     free(entry);
@@ -395,6 +402,27 @@ static cudnnStatus_t rnn_workspace_size(
       state_elements > SIZE_MAX / sizeof(float))
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
   *size_out = (size_t)state_elements * sizeof(float);
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t rnn_forward_storage(
+    const struct rnn_descriptor_info *rnn, const struct rnn_data_info *x,
+    cudnnForwardMode_t mode, size_t *workspace,
+    nvk_cudnn_rnn_lstm_training_reserve_v1 *reserve) {
+  cudnnStatus_t status = rnn_workspace_size(rnn, x, workspace);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  memset(reserve, 0, sizeof(*reserve));
+  if (mode == CUDNN_FWD_MODE_INFERENCE)
+    return CUDNN_STATUS_SUCCESS;
+  if (mode != CUDNN_FWD_MODE_TRAINING)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (nvk_cudnn_rnn_lstm_training_workspace_size(
+          (uint32_t)x->batch_size, (uint32_t)rnn->hidden_size, workspace) != 0 ||
+      nvk_cudnn_rnn_lstm_training_reserve_layout(
+          (uint32_t)x->max_sequence_length, (uint32_t)x->batch_size,
+          (uint32_t)rnn->input_size, (uint32_t)rnn->hidden_size, reserve) != 0)
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
   return CUDNN_STATUS_SUCCESS;
 }
 
@@ -597,13 +625,11 @@ cudnnGetRNNTempSpaceSizes(cudnnHandle_t handle,
   struct rnn_descriptor_info rnn;
   struct rnn_data_info x;
   size_t workspace = 0;
+  nvk_cudnn_rnn_lstm_training_reserve_v1 reserve;
   cudaStream_t stream = NULL;
-  if (!work_space_size) {
+  if (!work_space_size ||
+      (forward_mode == CUDNN_FWD_MODE_TRAINING && !reserve_space_size)) {
     status = CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
-    goto done;
-  }
-  if (forward_mode != CUDNN_FWD_MODE_INFERENCE) {
-    status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
   status = rnn_get_stream(handle, &stream);
@@ -615,12 +641,12 @@ cudnnGetRNNTempSpaceSizes(cudnnHandle_t handle,
   status = rnn_data_descriptor_info(x_desc, false, &x);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = rnn_workspace_size(&rnn, &x, &workspace);
+  status = rnn_forward_storage(&rnn, &x, forward_mode, &workspace, &reserve);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   *work_space_size = workspace;
   if (reserve_space_size)
-    *reserve_space_size = 0;
+    *reserve_space_size = (size_t)reserve.total_bytes;
 done:
   return rnn_record(status, "cudnnGetRNNTempSpaceSizes");
 }
@@ -643,6 +669,7 @@ cudnnRNNForward(cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
   struct rnn_data_info y_info;
   struct rnn_state_info h_state;
   struct rnn_state_info c_state;
+  nvk_cudnn_rnn_lstm_training_reserve_v1 reserve_layout;
   struct rnn_module_cache *cache = NULL;
   size_t required_weight_size = 0;
   size_t required_workspace_size = 0;
@@ -657,7 +684,8 @@ cudnnRNNForward(cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
   memset(&x_info, 0, sizeof(x_info));
   memset(&y_info, 0, sizeof(y_info));
 
-  if (forward_mode != CUDNN_FWD_MODE_INFERENCE) {
+  if (forward_mode != CUDNN_FWD_MODE_INFERENCE &&
+      forward_mode != CUDNN_FWD_MODE_TRAINING) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
@@ -708,7 +736,8 @@ cudnnRNNForward(cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
   status = rnn_weight_space_size(&rnn, &required_weight_size);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = rnn_workspace_size(&rnn, &x_info, &required_workspace_size);
+  status = rnn_forward_storage(&rnn, &x_info, forward_mode,
+                               &required_workspace_size, &reserve_layout);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   if (weight_space_size < required_weight_size ||
@@ -716,12 +745,14 @@ cudnnRNNForward(cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
     status = CUDNN_STATUS_BAD_PARAM_SIZE_INSUFFICIENT;
     goto done;
   }
-  if (reserve_space_size != 0 || reserve_space != NULL) {
-    /* Inference has no reserve-space contract in this implementation. */
-    if (reserve_space_size != 0) {
-      status = CUDNN_STATUS_NOT_SUPPORTED;
-      goto done;
-    }
+  const size_t required_reserve_size = (size_t)reserve_layout.total_bytes;
+  if (required_reserve_size > reserve_space_size) {
+    status = CUDNN_STATUS_BAD_PARAM_SIZE_INSUFFICIENT;
+    goto done;
+  }
+  if (!required_reserve_size && reserve_space_size != 0) {
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+    goto done;
   }
   if (!x_pointer || !y_pointer || !weight_space || !work_space) {
     status = CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
@@ -862,9 +893,44 @@ cudnnRNNForward(cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
+  if (required_reserve_size) {
+    if ((uintptr_t)reserve_space % _Alignof(nvk_cudnn_rnn_lstm_training_reserve_v1)) {
+      status = CUDNN_STATUS_BAD_PARAM_MISALIGNED_POINTER;
+      goto done;
+    }
+    status = rnn_validate_device_pointer(reserve_space, required_reserve_size);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+    const struct { const void *pointer; size_t bytes; } other_buffers[] = {
+        {x_pointer, input_bytes}, {y_pointer, output_bytes},
+        {hx_pointer, h_state.span_bytes}, {hy_pointer, h_state.span_bytes},
+        {cx_pointer, c_state.span_bytes}, {cy_pointer, c_state.span_bytes},
+        {weight_space, required_weight_size}, {work_space, required_workspace_size},
+        {device_sequence_lengths, (size_t)x_info.batch_size * sizeof(int32_t)}};
+    for (size_t index = 0; index < sizeof(other_buffers) / sizeof(other_buffers[0]);
+         ++index) {
+      if (rnn_ranges_overlap(reserve_space, required_reserve_size,
+                             other_buffers[index].pointer,
+                             other_buffers[index].bytes)) {
+        status = CUDNN_STATUS_BAD_PARAM;
+        goto done;
+      }
+    }
+  }
   status = rnn_ensure_kernels(&cache);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
+
+  if (required_reserve_size) {
+    const nvk_cudnn_rnn_lstm_init_reserve_f32_params init_reserve = {
+        .reserve_space = (uint64_t)(uintptr_t)reserve_space,
+        .layout = reserve_layout,
+    };
+    status = rnn_launch(cache, cache->init_reserve, &init_reserve, 1,
+                        (CUstream)stream);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+  }
 
   nvk_cudnn_rnn_lstm_init_f32_params init = {0};
   init.hx = (uint64_t)(uintptr_t)hx_pointer;
@@ -912,6 +978,8 @@ cudnnRNNForward(cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
     step.cy_batch_stride = c_state.batch_stride;
     step.cy_hidden_stride = c_state.hidden_stride;
     step.padding_fill = y_info.padding_fill;
+    step.training_reserve =
+        required_reserve_size ? (uint64_t)(uintptr_t)reserve_space : 0;
     status = rnn_launch(cache, cache->step, &step, state_elements,
                         (CUstream)stream);
     if (status != CUDNN_STATUS_SUCCESS)

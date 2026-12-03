@@ -40,7 +40,11 @@ python3 "$CUDA_DIR/kernels/cublaslt/verify_cubin.py" \
     --ptx "$CUDA_DIR/kernels/cudnn/rnn_lstm_f32.ptx" \
     --cubin "$CUDA_DIR/kernels/cudnn/rnn_lstm_f32.sm_86.cubin"
 python3 "$CUDA_DIR/kernels/cublaslt/verify_cubin.py" \
-    --entry nvk_cudnn_rnn_lstm_step_f32_v1 --parameter-size 120 \
+    --entry nvk_cudnn_rnn_lstm_step_f32_v2 --parameter-size 128 \
+    --ptx "$CUDA_DIR/kernels/cudnn/rnn_lstm_f32.ptx" \
+    --cubin "$CUDA_DIR/kernels/cudnn/rnn_lstm_f32.sm_86.cubin"
+python3 "$CUDA_DIR/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_rnn_lstm_init_reserve_f32_v1 --parameter-size 72 \
     --ptx "$CUDA_DIR/kernels/cudnn/rnn_lstm_f32.ptx" \
     --cubin "$CUDA_DIR/kernels/cudnn/rnn_lstm_f32.sm_86.cubin"
 

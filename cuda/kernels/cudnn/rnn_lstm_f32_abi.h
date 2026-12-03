@@ -4,13 +4,22 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "rnn_lstm_training_f32_abi.h"
+
 #define NVK_CUDNN_RNN_LSTM_F32_BLOCK_SIZE 128u
 #define NVK_CUDNN_RNN_LSTM_F32_KERNEL_INIT \
   "nvk_cudnn_rnn_lstm_init_f32_v1"
 #define NVK_CUDNN_RNN_LSTM_F32_KERNEL_STEP \
-  "nvk_cudnn_rnn_lstm_step_f32_v1"
+  "nvk_cudnn_rnn_lstm_step_f32_v2"
+#define NVK_CUDNN_RNN_LSTM_F32_KERNEL_RESERVE \
+  "nvk_cudnn_rnn_lstm_init_reserve_f32_v1"
 
-/* Single-layer LSTM inference scratch setup. The scratch buffer contains one
+typedef struct nvk_cudnn_rnn_lstm_init_reserve_f32_params {
+  uint64_t reserve_space;
+  nvk_cudnn_rnn_lstm_training_reserve_v1 layout;
+} nvk_cudnn_rnn_lstm_init_reserve_f32_params;
+
+/* Single-layer LSTM scratch setup. The scratch buffer starts with one
  * contiguous FP32 cell-state vector of batch_size * hidden_size elements. */
 typedef struct nvk_cudnn_rnn_lstm_init_f32_params {
   uint64_t hx;
@@ -55,25 +64,30 @@ typedef struct nvk_cudnn_rnn_lstm_step_f32_params {
   uint32_t cy_batch_stride;
   uint32_t cy_hidden_stride;
   float padding_fill;
+  uint64_t training_reserve;
 } nvk_cudnn_rnn_lstm_step_f32_params;
 
 #ifdef __cplusplus
+static_assert(sizeof(nvk_cudnn_rnn_lstm_init_reserve_f32_params) == 72,
+              "cuDNN RNN reserve init parameter ABI size");
 static_assert(sizeof(nvk_cudnn_rnn_lstm_init_f32_params) == 80,
               "cuDNN RNN init parameter ABI size");
 static_assert(offsetof(nvk_cudnn_rnn_lstm_init_f32_params, batch_size) == 40,
               "cuDNN RNN init parameter ABI offset");
-static_assert(sizeof(nvk_cudnn_rnn_lstm_step_f32_params) == 120,
+static_assert(sizeof(nvk_cudnn_rnn_lstm_step_f32_params) == 128,
               "cuDNN RNN step parameter ABI size");
 static_assert(offsetof(nvk_cudnn_rnn_lstm_step_f32_params, time) == 64,
               "cuDNN RNN step parameter ABI offset");
 static_assert(offsetof(nvk_cudnn_rnn_lstm_step_f32_params, padding_fill) == 112,
               "cuDNN RNN step padding ABI offset");
 #else
+_Static_assert(sizeof(nvk_cudnn_rnn_lstm_init_reserve_f32_params) == 72,
+               "cuDNN RNN reserve init parameter ABI size");
 _Static_assert(sizeof(nvk_cudnn_rnn_lstm_init_f32_params) == 80,
                "cuDNN RNN init parameter ABI size");
 _Static_assert(offsetof(nvk_cudnn_rnn_lstm_init_f32_params, batch_size) == 40,
                "cuDNN RNN init parameter ABI offset");
-_Static_assert(sizeof(nvk_cudnn_rnn_lstm_step_f32_params) == 120,
+_Static_assert(sizeof(nvk_cudnn_rnn_lstm_step_f32_params) == 128,
                "cuDNN RNN step parameter ABI size");
 _Static_assert(offsetof(nvk_cudnn_rnn_lstm_step_f32_params, time) == 64,
                "cuDNN RNN step parameter ABI offset");

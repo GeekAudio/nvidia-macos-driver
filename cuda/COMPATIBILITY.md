@@ -21,7 +21,7 @@ NVIDIA identifies CUDA 10.2 as the final CUDA Toolkit release for macOS. Current
 | cuBLASLt-compatible library (`libcublasLt_nvk.dylib`) | 16 exported cuBLASLt entry points for handles, matrix layouts, matmul descriptors/preferences, one heuristic candidate, and matrix multiplication. The GEMM path uses a dedicated `sm_86` image. | A/B must share FP32, FP16, or BF16 type; C/D must share a type that matches A/B or is FP32. It supports FP32 compute/scale, row/column-major 2D layouts, transpose, strided batches and documented broadcasting, default, bias, ReLU, GELU and their bias epilogues, host scalar mode, and one zero-workspace algorithm. Other compute/scale modes, types, epilogues, pointer modes, batch modes, preferences, and algorithms are unsupported. |
 | cuDNN-compatible library (`libcudnn_nvk.dylib`) | Legacy cuDNN 9 C subset for FP32/FP16/BF16 convolution forward, backward-data, backward-filter and backward-bias, with v7 algorithm queries and timed Find and FindEx; FP32/FP16/BF16 Softmax forward/backward; FP32/FP16/BF16 rank-4 activations, FP32/FP16/BF16 2D and 3D pooling forward/backward, and FP32 batch normalization inference, training and backward. A limited Backend C graph path supports convolution, matmul, pointwise ADD, SUB, MUL, DIV, EXP, LOG, ABS, NEG, IDENTITY, SQRT, RSQRT, RECIPROCAL, MIN, MAX and ReLU, 2D and 3D resample pooling, batch normalization inference and training forward/backward, LayerNorm and RMSNorm forward and backward, and unified SDPA forward and backward. Convolution uses rank-4 or rank-5 data with positive nonoverlapping strides and packed OIHW/OHWI or OIDHW/ODHWI filters. Legacy descriptors use symmetric padding. Backend plans support distinct pre/post padding and infer groups from tensor shapes. Matmul supports FP32 ranks 2–4, row- or column-major final matrix axes with positive nonoverlapping strides and optional pitch, and broadcast leading batch axes. Pointwise supports rank-3 through rank-5 outputs with nonoverlapping strides, broadcast inputs and independent FP32, FP16 or BF16 storage. Heuristic A/INSTANT and engine index 0 produce plans with virtual intermediates, aligned workspace, and variant packs. | Backend C hardware checks covered a shuffled conv+bias+ReLU graph (90 outputs), standalone backward-data (32), backward-filter (54), rank-2 matmul (4), rank-3 broadcast/transposed/pitched matmul (8), rank-3 interleaved output batches (12), and rank-4 two-axis broadcast matmul+bias+ReLU (24). Mismatched shapes/types, nonzero matmul padding, undersized spans, aliasing, pointer-range errors, and colliding output batches were rejected. Legacy activation passed the RTX 3080 ReLU forward/backward tests for NCHW/NHWC strides, alpha/beta, NaN policies, signed zeros, zero-beta NaN targets, exact in-place aliases, and pre-write rejection; all CPU-reference values matched exactly. Sigmoid, tanh, clipped ReLU, ELU and Swish passed the forward and gradient cases below. Legacy activation IDENTITY and layouts outside the positive-stride rank-4 subset remain open. The graph API remains FP32 for matmul and its documented layouts/zero-padding only; dynamic shapes, run-only intermediates, other engine indices, and the full cuDNN training ecosystem are not implemented or established. |
 | cuFFT-compatible library (`libcufft_nvk.dylib`) | FP32/FP64 `cufftPlan1d`, `cufftPlan2d`, `cufftSetStream`, `cufftDestroy`, and the C2C/R2C/C2R and Z2Z/D2Z/Z2D execution APIs. Supports contiguous batches, in-place and out-of-place transforms, radix-2 lengths, and direct DFT for non-power-of-two lengths through 512. | Tested lengths include 1, 7, 15, 16, 511, and 65,536. Radix-2 plan sizes are bounded by device allocation, grid, and 32-bit kernel indexing limits. The FP64 RTX 3080 tests cover lengths 7, 8 and 16 and both in-place and out-of-place storage. Rank-1 PlanMany and MakePlanMany also use out-of-place strided batched layouts. Rank-2 complex and real transforms accept packed batches in PlanMany, MakePlanMany and Plan2d. The RTX 3080 tests cover odd and even axes, both precisions, and in-place FP32 real transforms with padded rows. Rank-2 strided layouts, rank-3 plans and non-power-of-two axes above 512 remain open. [FP64 test](tests/fft_double.c) · [PlanMany test](tests/fft_plan_many.c) |
-| cuSOLVER-compatible library (`libcusolver_nvk.dylib`) | Real FP32/FP64 Cholesky and LU via typed, X, and deprecated generic calls. Typed FP32/FP64 QR via GEQRF and workspace queries. LU covers rectangular factorization with optional partial pivoting and square solves in N/T/C modes. Both support padded column-major arrays, multiple right-hand sides, and handle streams. | The version query identifies the cuSOLVER 11.7.5 reference ABI. The local kernels support one dense matrix per call. Typed S/D POTRI inverts a Cholesky factor using a caller-provided workspace. Typed S/D ORGQR forms the explicit Q; S/D ORMQR applies the reflectors from either side. Batched factorization, complex types, SVD and eigensolvers remain open. |
+| cuSOLVER-compatible library (`libcusolver_nvk.dylib`) | Real FP32/FP64 Cholesky and LU via typed, X, and deprecated generic calls. Typed S/D Cholesky also supports device-pointer batches. Typed FP32/FP64 QR via GEQRF and workspace queries. LU covers rectangular factorization with optional partial pivoting and square solves in N/T/C modes. | The version query identifies the cuSOLVER 11.7.5 reference ABI. Batched Cholesky solve handles one right-hand side per matrix. Typed S/D POTRI inverts a Cholesky factor using a caller-provided workspace. Typed S/D ORGQR forms the explicit Q and S/D ORMQR applies the reflectors from either side. Complex types, SVD and eigensolvers remain open. |
 | cuSPARSE-compatible library (`libcusparse_nvk.dylib`) | Generic FP32 and FP64 CSR and CSC SpMV and SpMM. Each index array can use signed 32- or 64-bit storage. Supports zero- and one-based indices, host and device scalars, transpose (including real conjugate-transpose), and zero external workspace. SpMM accepts dense row- and column-major operands with optional padding, strided CSR and dense batches, and singleton input broadcast. Staged SpGEMM multiplies real FP32/FP64 CSR inputs into CSR output with caller-provided workspaces. | Native macOS clients built against NVIDIA cuSPARSE 12.5.10.65 and CUDA 12.9 headers. RTX 3080 tests cover numeric results, output guards, rejected short or overlapping outputs, and event-ordered device scalars. Scatter uses atomics and permits floating-point order variation. |
 
 ### CUDA application paths exercised on GA102
@@ -407,6 +407,13 @@ The solver handle and its loaded module must stay live through graph
 replay.
 [Hardware test](tests/cusolver_cholesky.c) · [NVIDIA cuSOLVER 12.9.2](https://docs.nvidia.com/cuda/archive/12.9.2/cusolver/index.html)
 
+The real S/D `potrfBatched` and `potrsBatched` entry points read device
+pointer arrays. Factorization reports a separate pivot status per matrix.
+Solve accepts one right-hand side and reports a single device status.
+The RTX 3080 fixture covers upper and lower factors in both precisions,
+singular input, padded strides, and the one-right-hand-side limit.
+[Batched Cholesky test](tests/cusolver_cholesky_batched_gpu.c)
+
 ### cuSOLVER dense LU
 
 The typed `cusolverDn{S,D}getrf_bufferSize`, `getrf`, and `getrs` calls
@@ -640,7 +647,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 200 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. RNN training, GNN graph attention and the remaining subquadratic entry points remain open. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 203 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. GAT backward, broader RNN configurations and more subquadratic operations remain open. [Export audit](tests/audit-cudnn-exports.py)
 
 `cudnnBackendPopulateCudaGraph` records a finalized plan into an empty CUDA
 graph. `cudnnBackendUpdateCudaGraph` replaces captured pointers for the same
@@ -682,6 +689,13 @@ the first NaN and uses position −1 for empty neighborhoods. These position
 and edge-case policies have no vendor-library comparison.
 [SUM/MEAN regression](tests/cudnn_gnn_agg_simple_cuda.c) · [MAX/MIN regression](tests/cudnn_gnn_agg_maxmin_cuda.c)
 
+`cudnnGnnMhaGatForward` runs FP32 multi-head graph attention on CSC inputs
+with 32-bit or 64-bit indices, optional edge features and masks, and
+concatenated or averaged heads. The RTX 3080 fixture compares output and
+scores to a CPU implementation for both index widths and seven activations.
+GATv2, backward and NVIDIA comparison for non-finite inputs remain open.
+[GAT forward test](tests/cudnn_gnn_mha_gat_cuda.c)
+
 The subquadratic library supports contiguous FP32 depthwise causal Conv1d
 forward and backward in NHW and NWH order, with bias and identity or SiLU activation.
 Supported kernel sizes are 2–8, 16, 32, 64, 128 and 256. Backward accumulates
@@ -696,12 +710,15 @@ Rank-three tensor descriptors round-trip dimensions and strides, including
 the time-major shape used by ATen CTC.
 [RNN descriptor regression](tests/cudnn_rnn_descriptor.c) · [Tensor metadata regression](tests/cudnn_metadata.c)
 
-LSTM inference supports FP32, one layer, one direction, double bias, no
-projection, and sequence-major unpacked data. Weight-space and temporary
-workspace queries expose the SDK's packed gate matrices and bias ranges.
-The RTX 3080 test made with the official headers compares the output and
-final hidden/cell states against a CPU oracle with varied sequence lengths.
-[LSTM regression](tests/cudnn_rnn_lstm_f32_cuda.c)
+LSTM inference and training support FP32, one layer, one direction, double
+bias, no projection, and sequence-major unpacked data. For variable lengths,
+pass the device sequence-length array. The SDK stores activations in its
+training reserve and computes gradients via `cudnnRNNBackwardData_v8` followed
+by `cudnnRNNBackwardWeights_v8`. The RTX 3080 tests built with the official
+headers check sequence outputs, final states, input and state gradients,
+and weight gradients. Gradients are checked for ADD and for the SDK's
+SET mode.
+[Inference test](tests/cudnn_rnn_lstm_f32_cuda.c) · [Training test](tests/cudnn_rnn_lstm_training_f32_cuda.c)
 
 `cudnnReorderFilterAndBias` supports the `CUDNN_NO_REORDER` filter-only
 case for rank-4 INT8x32 NCHW_VECT_C descriptors. The RTX 3080 test checks

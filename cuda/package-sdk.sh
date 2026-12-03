@@ -411,11 +411,13 @@ required_build_files=(
     cudnn_metadata
     cudnn_rnn_descriptor
     cudnn_rnn_lstm_f32_cuda
+    cudnn_rnn_lstm_training_f32_cuda
     cudnn_reorder_filter_gpu
     cudnn_graph_cuda
     cudnn_spatial_transformer_gpu
     cudnn_runtime_error
     cudnn_gnn_agg_simple_cuda
+    cudnn_gnn_mha_gat_cuda
     cudnn_gnn_agg_maxmin_cuda
     cudnn_ctc_gpu_regression
     cudnn_causal_conv1d_gpu_regression
@@ -465,6 +467,7 @@ required_build_files=(
     cusparse_sddmm_gpu
     cusparse_spgemm
     cusolver_cholesky
+    cusolver_cholesky_batched_gpu
     cusolver_potri
     cusolver_lu
     cusolver_qr
@@ -545,6 +548,7 @@ copy_source cuda/include/cudnn.h include/cudnn.h
 copy_source cuda/include/cudnn_graph.h include/cudnn_graph.h
 copy_source cuda/include/cudnn_backend.h include/cudnn_backend.h
 copy_source cuda/include/cudnn_gnn_ops.h include/cudnn_gnn_ops.h
+copy_source cuda/include/cudnn_gnn_mha_gat.h include/cudnn_gnn_mha_gat.h
 copy_source cuda/include/cudnn_subquadratic_ops.h include/cudnn_subquadratic_ops.h
 copy_source cuda/include/cufft.h include/cufft.h
 copy_source cuda/include/cufftXt.h include/cufftXt.h
@@ -608,13 +612,17 @@ copy_source cuda/tests/cudnn_rnn_descriptor.c tests/cudnn_rnn_descriptor.c
 copy_source cuda/tests/cudnn_graph_cuda.c tests/cudnn_graph_cuda.c
 copy_source cuda/cudnn_rnn_descriptor.c cuda/cudnn_rnn_descriptor.c
 copy_source cuda/cudnn_rnn_execute.c cuda/cudnn_rnn_execute.c
+copy_source cuda/cudnn_rnn_backward_execute.c cuda/cudnn_rnn_backward_execute.c
 copy_source cuda/cudnn_reorder_internal.h cuda/cudnn_reorder_internal.h
 copy_source cuda/tests/cudnn_reorder_filter_gpu.c tests/cudnn_reorder_filter_gpu.c
 copy_source cuda/tests/cudnn_reorder_filter_abi.c tests/cudnn_reorder_filter_abi.c
 copy_source cuda/tests/cudnn_reorder_filter_no_reorder_oracle.c tests/cudnn_reorder_filter_no_reorder_oracle.c
 for file in cudnn_rnn_lstm_f32_cuda.c cudnn_rnn_lstm_f32_official_abi.c \
     cudnn_rnn_lstm_f32_oracle.c cudnn_rnn_lstm_f32_oracle.h \
-    cudnn_rnn_lstm_f32_oracle_test.c cudnn_rnn_lstm_f32_test_data.h; do
+    cudnn_rnn_lstm_f32_oracle_test.c cudnn_rnn_lstm_f32_test_data.h \
+    cudnn_rnn_lstm_training_f32_cuda.c cudnn_rnn_lstm_backward_f32_official_abi.c \
+    cudnn_rnn_lstm_backward_f32_oracle.c cudnn_rnn_lstm_backward_f32_oracle.h \
+    cudnn_rnn_lstm_backward_f32_oracle_test.c; do
     copy_source "cuda/tests/$file" "tests/$file"
 done
 copy_source cuda/tests/cudnn_spatial_transformer_gpu.c tests/cudnn_spatial_transformer_gpu.c
@@ -626,6 +634,13 @@ copy_source cuda/cudnn_gnn_ops.c cuda/cudnn_gnn_ops.c
 copy_source cuda/tests/cudnn_gnn_agg_simple_cuda.c tests/cudnn_gnn_agg_simple_cuda.c
 copy_source cuda/tests/cudnn_gnn_agg_simple_cpu_oracle.c tests/cudnn_gnn_agg_simple_cpu_oracle.c
 copy_source cuda/tests/cudnn_gnn_agg_simple_official_abi.c tests/cudnn_gnn_agg_simple_official_abi.c
+copy_source cuda/cudnn_gnn_mha_gat.c cuda/cudnn_gnn_mha_gat.c
+for file in cudnn_gnn_mha_gat_cuda.c cudnn_gnn_mha_gat_local_abi.c \
+    cudnn_gnn_mha_gat_official_abi.c cudnn_gnn_mha_gat_oracle.c \
+    cudnn_gnn_mha_gat_oracle.h cudnn_gnn_mha_gat_oracle_test.c; do
+    copy_source "cuda/tests/$file" "tests/$file"
+done
+copy_source cuda/tests/run_cudnn_gnn_mha_gat_cuda.sh tests/run_cudnn_gnn_mha_gat_cuda.sh 755
 copy_source cuda/tests/cudnn_gnn_agg_maxmin_cuda.c tests/cudnn_gnn_agg_maxmin_cuda.c
 copy_source cuda/tests/cudnn_gnn_agg_maxmin_oracle.c tests/cudnn_gnn_agg_maxmin_oracle.c
 copy_source cuda/tests/cudnn_gnn_agg_maxmin_official_abi.c tests/cudnn_gnn_agg_maxmin_official_abi.c
@@ -761,6 +776,11 @@ copy_source cuda/tests/cusparse_sddmm_oracle.h tests/cusparse_sddmm_oracle.h
 copy_source cuda/tests/cusparse_sddmm_oracle_test.c tests/cusparse_sddmm_oracle_test.c
 copy_source cuda/tests/cusparse_sddmm_official_abi.c tests/cusparse_sddmm_official_abi.c
 copy_source cuda/tests/cusolver_cholesky.c tests/cusolver_cholesky.c
+for file in cusolver_cholesky_batched_gpu.c cusolver_cholesky_batched_official_abi.c \
+    cusolver_cholesky_batched_oracle.c cusolver_cholesky_batched_oracle.h \
+    cusolver_cholesky_batched_oracle_test.c; do
+    copy_source "cuda/tests/$file" "tests/$file"
+done
 copy_source cuda/tests/cusolver_potri.c tests/cusolver_potri.c
 copy_source cuda/tests/cusolver_lu.c tests/cusolver_lu.c
 copy_source cuda/tests/cusolver_qr.c tests/cusolver_qr.c
@@ -852,19 +872,24 @@ done
 for spatial_file in spatial_transformer_f32.cu spatial_transformer_f32.ptx spatial_transformer_f32.sm_86.cubin spatial_transformer_f32_abi.h; do
     copy_source "cuda/kernels/cudnn/$spatial_file" "cuda/kernels/cudnn/$spatial_file"
 done
-for file in rnn_lstm_f32.cu rnn_lstm_f32.ptx rnn_lstm_f32.sm_86.cubin rnn_lstm_f32_abi.h; do
+for file in rnn_lstm_f32.cu rnn_lstm_f32.ptx rnn_lstm_f32.sm_86.cubin rnn_lstm_f32_abi.h \
+    rnn_lstm_training_f32_abi.h rnn_lstm_backward_f32.cu rnn_lstm_backward_f32.ptx \
+    rnn_lstm_backward_f32.sm_86.cubin rnn_lstm_backward_f32_abi.h; do
     copy_source "cuda/kernels/cudnn/$file" "cuda/kernels/cudnn/$file"
 done
-for script in build_rnn_lstm_f32_ptx.sh build_rnn_lstm_f32_cubin.sh; do
+for script in build_rnn_lstm_f32_ptx.sh build_rnn_lstm_f32_cubin.sh \
+    build_rnn_lstm_backward_f32_ptx.sh build_rnn_lstm_backward_f32_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$script" "cuda/kernels/cudnn/$script" 755
 done
 for spatial_script in build_spatial_transformer_f32_ptx.sh build_spatial_transformer_f32_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$spatial_script" "cuda/kernels/cudnn/$spatial_script" 755
 done
-for gnn_file in gnn_agg_simple_f32.cu gnn_agg_simple_f32.ptx gnn_agg_simple_f32.sm_86.cubin gnn_agg_simple_abi.h; do
+for gnn_file in gnn_agg_simple_f32.cu gnn_agg_simple_f32.ptx gnn_agg_simple_f32.sm_86.cubin gnn_agg_simple_abi.h \
+    gnn_mha_gat_f32.cu gnn_mha_gat_f32.ptx gnn_mha_gat_f32.sm_86.cubin gnn_mha_gat_f32_abi.h; do
     copy_source "cuda/kernels/cudnn/$gnn_file" "cuda/kernels/cudnn/$gnn_file"
 done
-for gnn_script in build_gnn_agg_simple_f32_ptx.sh build_gnn_agg_simple_f32_cubin.sh; do
+for gnn_script in build_gnn_agg_simple_f32_ptx.sh build_gnn_agg_simple_f32_cubin.sh \
+    build_gnn_mha_gat_f32_ptx.sh build_gnn_mha_gat_f32_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$gnn_script" "cuda/kernels/cudnn/$gnn_script" 755
 done
 for ctc_file in ctc_f32.cu ctc_f32.ptx ctc_f32.sm_86.cubin ctc_f32_abi.h; do
@@ -1709,18 +1734,43 @@ python3 "$REPO_ROOT/cuda/kernels/cudnn/verify_causal_conv1d_nwh_no_stack.py" \
     fail 'cuDNN causal NWH convolution PTX/cubin verification failed'
 
 rnn_fixture="$REPO_ROOT/cuda/kernels/cudnn/rnn_lstm_f32"
-verify_sha256 "$rnn_fixture.ptx" cc124ef9930f13deb5062db1d5b94870b7092162ffe13bd749dbdab1451be18c
-verify_sha256 "$rnn_fixture.sm_86.cubin" 824716a43024a69f57d48395986c6a1138163c8c6d0796d68cbded4dcde08176
-if grep -Eq '(^|[[:space:]])\.local([[:space:]]|$)|%SP([^[:alnum:]_]|$)' "$rnn_fixture.ptx"; then
+rnn_backward_fixture="$REPO_ROOT/cuda/kernels/cudnn/rnn_lstm_backward_f32"
+verify_sha256 "$rnn_fixture.ptx" deab2b1124472f03af6866fb2192f4989c3dc99a5202bb68bd28efba59896da7
+verify_sha256 "$rnn_fixture.sm_86.cubin" 2263e86ffbd21ad1a69ec5aec46944f2b24daa3b1b39e8d6295dcd37965d1061
+verify_sha256 "$rnn_backward_fixture.ptx" 30b6fb831c87cd3720b5f43297c3a4f00035e44303d5f87111ade33c1b43c284
+verify_sha256 "$rnn_backward_fixture.sm_86.cubin" dea47163ced3202abc8ec1e387c7d16aab5591a82baad3fd0371c560d6f9e863
+if grep -Eq '(^|[[:space:]])\.local([[:space:]]|$)|%SP([^[:alnum:]_]|$)' \
+        "$rnn_fixture.ptx" "$rnn_backward_fixture.ptx"; then
     fail 'cuDNN RNN LSTM PTX has unsupported local stack storage'
 fi
-for spec in init:80 step:120; do
-    entry="nvk_cudnn_rnn_lstm_${spec%%:*}_f32_v1"
+for spec in init_f32_v1:80 step_f32_v2:128 init_reserve_f32_v1:72; do
+    entry="nvk_cudnn_rnn_lstm_${spec%%:*}"
     verify_nvptx_fixture "$rnn_fixture.ptx" "$entry"
     python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
         --entry "$entry" --parameter-size "${spec##*:}" \
         --ptx "$rnn_fixture.ptx" --cubin "$rnn_fixture.sm_86.cubin" ||
         fail "cuDNN RNN LSTM PTX/cubin ABI verification failed: $entry"
+done
+
+for spec in init:56 gate:88 recurrent:64 input:56 finish:72 wgrad:88; do
+    entry="nvk_cudnn_rnn_lstm_backward_${spec%%:*}_f32_v1"
+    verify_nvptx_fixture "$rnn_backward_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size "${spec##*:}" \
+        --ptx "$rnn_backward_fixture.ptx" --cubin "$rnn_backward_fixture.sm_86.cubin" ||
+        fail "cuDNN RNN LSTM backward PTX/cubin ABI verification failed: $entry"
+done
+
+gat_fixture="$REPO_ROOT/cuda/kernels/cudnn/gnn_mha_gat_f32"
+verify_sha256 "$gat_fixture.ptx" d2869cc136df21e8387c948695c2c213040b706c194f010b8224a1473fbb49a3
+verify_sha256 "$gat_fixture.sm_86.cubin" 12c66493705256a11affec2ce8f30c40117c36bb2d0f5ce65c4c0151d4ac8d98
+for pass in scores output; do
+    entry="nvk_cudnn_gnn_mha_gat_${pass}_f32_v1"
+    verify_nvptx_fixture "$gat_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 136 \
+        --ptx "$gat_fixture.ptx" --cubin "$gat_fixture.sm_86.cubin" ||
+        fail "cuDNN GNN GAT PTX/cubin ABI verification failed: $entry"
 done
 
 lrn_fixture="$REPO_ROOT/cuda/kernels/cudnn/lrn_f32"
@@ -1837,8 +1887,8 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --ptx "$spgemm_fixture.ptx" --cubin "$spgemm_fixture.sm_86.cubin" ||
     fail 'cuSPARSE SpGEMM PTX/cubin ABI verification failed'
 cusolver_fixture="$REPO_ROOT/cuda/kernels/cusolver/cholesky"
-verify_sha256 "$cusolver_fixture.ptx" 449892547c2ec557aa76dcffcf611b0cf06fc34ee2df2d09fa5430853cbd03ef
-verify_sha256 "$cusolver_fixture.sm_86.cubin" 2803bfe5225bbb7a920e338e1ccefbef66e38f473705cedd014d01e59bf155ef
+verify_sha256 "$cusolver_fixture.ptx" d5c7fcd8018b9f369da5843fd820e3411c200d8ec84d1fec5d165a0ddb71b8c3
+verify_sha256 "$cusolver_fixture.sm_86.cubin" ed8153694f095105b8ca23a70bf4f2d762b12f5fb0770a9f45c18dc13ae0ffc4
 for precision in s d; do
     verify_nvptx_fixture "$cusolver_fixture.ptx" "nvk_cusolver_${precision}potrf" 8
     verify_nvptx_fixture "$cusolver_fixture.ptx" "nvk_cusolver_${precision}potrs" 8
@@ -1850,6 +1900,14 @@ for precision in s d; do
         --entry "nvk_cusolver_${precision}potrs" --parameter-size 48 \
         --ptx "$cusolver_fixture.ptx" --cubin "$cusolver_fixture.sm_86.cubin" ||
         fail "cuSOLVER ${precision}potrs PTX/cubin ABI verification failed"
+done
+for spec in spotrf:32 dpotrf:32 spotrs:48 dpotrs:48; do
+    entry="nvk_cusolver_${spec%%:*}_batched"
+    verify_nvptx_fixture "$cusolver_fixture.ptx" "$entry" 8
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size "${spec##*:}" \
+        --ptx "$cusolver_fixture.ptx" --cubin "$cusolver_fixture.sm_86.cubin" ||
+        fail "cuSOLVER batched Cholesky PTX/cubin ABI verification failed: $entry"
 done
 lu_fixture="$REPO_ROOT/cuda/kernels/cusolver/lu"
 verify_sha256 "$lu_fixture.ptx" 80d25b9565b90605243894371a9eac5a640340fd80fbc17664719600531eb578
@@ -2099,6 +2157,7 @@ From this extracted directory, run:
   ./bin/cusparse_sddmm_gpu
   ./bin/cusparse_spgemm
   ./bin/cusolver_cholesky
+  ./bin/cusolver_cholesky_batched_gpu
   ./bin/cusolver_potri
   ./bin/cusolver_lu
   ./bin/cusolver_qr
@@ -2119,11 +2178,13 @@ From this extracted directory, run:
   ./bin/cudnn_metadata
   ./bin/cudnn_rnn_descriptor
   ./bin/cudnn_rnn_lstm_f32_cuda
+  ./bin/cudnn_rnn_lstm_training_f32_cuda
   ./bin/cudnn_reorder_filter_gpu
   ./bin/cudnn_graph_cuda
   ./bin/cudnn_spatial_transformer_gpu
   ./bin/cudnn_runtime_error
   ./bin/cudnn_gnn_agg_simple_cuda
+  ./bin/cudnn_gnn_mha_gat_cuda
   ./bin/cudnn_gnn_agg_maxmin_cuda
   ./bin/cudnn_ctc_gpu_regression
   ./bin/cudnn_causal_conv1d_gpu_regression
@@ -2796,6 +2857,7 @@ for relative_file in \
     bin/libcusolver_nvk.dylib \
     bin/libcusolver.dylib \
     bin/cusolver_cholesky \
+    bin/cusolver_cholesky_batched_gpu \
     bin/cusolver_potri \
     bin/cusolver_lu \
     bin/cusolver_qr \
@@ -2804,6 +2866,7 @@ for relative_file in \
     include/cusolver_common.h \
     include/cusolverDn.h \
     tests/cusolver_cholesky.c \
+    tests/cusolver_cholesky_batched_gpu.c \
     tests/cusolver_potri.c \
     tests/cusolver_lu.c \
     tests/cusolver_qr.c \
@@ -2873,11 +2936,13 @@ for relative_file in \
     bin/cudnn_metadata \
     bin/cudnn_rnn_descriptor \
     bin/cudnn_rnn_lstm_f32_cuda \
+    bin/cudnn_rnn_lstm_training_f32_cuda \
     bin/cudnn_reorder_filter_gpu \
     bin/cudnn_graph_cuda \
     bin/cudnn_spatial_transformer_gpu \
     bin/cudnn_runtime_error \
     bin/cudnn_gnn_agg_simple_cuda \
+    bin/cudnn_gnn_mha_gat_cuda \
     bin/cudnn_gnn_agg_maxmin_cuda \
     bin/cudnn_ctc_gpu_regression \
     bin/cudnn_causal_conv1d_gpu_regression \
@@ -2952,15 +3017,19 @@ for relative_file in \
     tests/cudnn_metadata.c \
     tests/cudnn_rnn_descriptor.c \
     tests/cudnn_rnn_lstm_f32_cuda.c \
+    tests/cudnn_rnn_lstm_training_f32_cuda.c \
     tests/cudnn_reorder_filter_gpu.c \
     cuda/kernels/cudnn/rnn_lstm_f32.sm_86.cubin \
+    cuda/kernels/cudnn/rnn_lstm_backward_f32.sm_86.cubin \
     tests/cudnn_graph_cuda.c \
     tests/cudnn_spatial_transformer_gpu.c \
     tests/cudnn_runtime_error.c \
     tests/cudnn_gnn_agg_simple_cuda.c \
+    tests/cudnn_gnn_mha_gat_cuda.c \
     tests/cudnn_gnn_agg_maxmin_cuda.c \
     include/cudnn_gnn_ops.h \
     cuda/kernels/cudnn/gnn_agg_simple_f32.sm_86.cubin \
+    cuda/kernels/cudnn/gnn_mha_gat_f32.sm_86.cubin \
     tests/cudnn_ctc_gpu_regression.c \
     tests/cudnn_causal_conv1d_gpu_regression.c \
     tests/cudnn_causal_conv1d_nwh_gpu_regression.c \

@@ -9,8 +9,8 @@ Experimental CUDA and cuDNN compatibility SDK for Intel macOS with NVIDIA `sm_86
 | 组件 | 已验证范围 |
 | --- | --- |
 | CUDA Driver／Runtime | 显存、流、事件、CUDA Graph 捕获／回放、子图嵌套、克隆与 DOT 导出、`sm_86` 内核加载、跨模块设备函数调用，以及 `__device__`／`__constant__` 符号查询和拷贝。符号回归覆盖传统默认流与每线程默认流。 |
-| cuDNN 9.28.1 | 公开 C API 导出 **200 / 239**，剩余 39 个。RTX 3080 已验证 NHW／NWH 布局的 FP32 因果一维卷积前后向、GNN AggSimple 的 SUM／MEAN／MAX／MIN、单层单向 FP32 LSTM 推理、FP32 CTC 损失和梯度、CTC v8 图回放，以及二维 Spatial Transformer 前后向。具体范围见兼容性矩阵。 |
-| CUDA 数学库与编译接口 | 已验证 cuBLAS FP64 与 C32／C64 GEMM 及跨步批处理、`SgemmEx` 和 `DotEx`、cuFFT Xt 单设备 FP32／FP64 变换、cuSPARSE FP32／FP64 SDDMM、COO 稳定排序与 COO 转 CSR 行偏移。另有 cuBLASLt、cuRAND、cuSOLVER、NVRTC、NVVM 和 nvJitLink 的部分接口。 |
+| cuDNN 9.28.1 | 公开 C API 导出 **203 / 239**，剩余 36 个。RTX 3080 已验证单层单向 FP32 LSTM 推理、训练前向与反向、GNN AggSimple 和 FP32 GAT 前向、NHW／NWH 因果一维卷积前后向、FP32 CTC 损失和梯度，以及二维 Spatial Transformer 前后向。具体范围见兼容性矩阵。 |
+| CUDA 数学库与编译接口 | 已验证 cuBLAS FP64 与 C32／C64 GEMM 及跨步批处理、cuSOLVER FP32／FP64 批量 Cholesky 分解和求解、cuFFT Xt 单设备 FP32／FP64 变换，以及 cuSPARSE SDDMM、COO 稳定排序和 COO 转 CSR 行偏移。另有 cuBLASLt、cuRAND、NVRTC、NVVM 和 nvJitLink 的部分接口。 |
 | llama.cpp | Qwen3-8B Q4_K_M 的 **37 / 37 层**在 RTX 3080 上运行。中文和英文测试分别完成 81 和 69 次 CUDA Graph 启动，生成文本与各自关闭 CUDA Graph 的对照一致。 |
 | PyTorch 2.8 | 已用原生 CUDA 编译单元验证部分 ATen 前向和反向运算。完整 Python 包仍在验证。 |
 

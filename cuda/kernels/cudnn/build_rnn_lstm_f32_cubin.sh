@@ -17,6 +17,9 @@ python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_rnn_lstm_init_f32_v1 --parameter-size 80 \
     --ptx "$PTX_INPUT" --cubin "$OUTPUT"
 python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
-    --entry nvk_cudnn_rnn_lstm_step_f32_v1 --parameter-size 120 \
+    --entry nvk_cudnn_rnn_lstm_step_f32_v2 --parameter-size 128 \
+    --ptx "$PTX_INPUT" --cubin "$OUTPUT"
+python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_rnn_lstm_init_reserve_f32_v1 --parameter-size 72 \
     --ptx "$PTX_INPUT" --cubin "$OUTPUT"
 shasum -a 256 "$OUTPUT"

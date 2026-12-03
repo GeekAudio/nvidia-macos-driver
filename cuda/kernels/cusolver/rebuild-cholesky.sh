@@ -51,7 +51,17 @@ for entry in nvk_cusolver_spotrf nvk_cusolver_dpotrf; do
         --entry "$entry" --parameter-size 32 \
         --ptx "$TEMP_DIR/cholesky.ptx" --cubin "$TEMP_DIR/cholesky.sm_86.cubin"
 done
+for entry in nvk_cusolver_spotrf_batched nvk_cusolver_dpotrf_batched; do
+    python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 32 \
+        --ptx "$TEMP_DIR/cholesky.ptx" --cubin "$TEMP_DIR/cholesky.sm_86.cubin"
+done
 for entry in nvk_cusolver_spotrs nvk_cusolver_dpotrs; do
+    python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 48 \
+        --ptx "$TEMP_DIR/cholesky.ptx" --cubin "$TEMP_DIR/cholesky.sm_86.cubin"
+done
+for entry in nvk_cusolver_spotrs_batched nvk_cusolver_dpotrs_batched; do
     python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
         --entry "$entry" --parameter-size 48 \
         --ptx "$TEMP_DIR/cholesky.ptx" --cubin "$TEMP_DIR/cholesky.sm_86.cubin"

@@ -100,4 +100,6 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGnnAggSimpleBackward(
 }
 #endif
 
+#include "cudnn_gnn_mha_gat.h"
+
 #endif

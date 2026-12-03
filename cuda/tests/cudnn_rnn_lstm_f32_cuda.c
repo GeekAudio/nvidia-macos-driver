@@ -253,8 +253,8 @@ int main(void) {
           device_x, y_desc, device_y, h_desc, device_hx, device_hy, c_desc,
           device_cx, device_cy, weight_space_size, device_weight_space,
           workspace_size, device_workspace, 0, NULL) !=
-      CUDNN_STATUS_NOT_SUPPORTED) {
-    fputs("forward accepted unsupported training mode\n", stderr);
+      CUDNN_STATUS_BAD_PARAM_SIZE_INSUFFICIENT) {
+    fputs("training forward accepted missing training workspace and reserve\n", stderr);
     goto cleanup;
   }
   CHECK_CUDA(cudaMemcpy(host_y, device_y, sizeof(host_y),

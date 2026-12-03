@@ -510,6 +510,35 @@ cudnnRNNForward(cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
                 size_t work_space_size, void *work_space,
                 size_t reserve_space_size, void *reserve_space);
 
+/* cuDNN 9.28.1 RNN backward v8 ABI. The supported FP32 single-layer
+ * unidirectional LSTM path requires BackwardData before BackwardWeights;
+ * backward-data writes gate deltas into the training reserve. */
+typedef enum {
+  CUDNN_WGRAD_MODE_ADD = 0,
+  CUDNN_WGRAD_MODE_SET = 1
+} cudnnWgradMode_t;
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnRNNBackwardData_v8(
+    cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
+    const int32_t device_sequence_lengths[], cudnnRNNDataDescriptor_t y_desc,
+    const void *y, const void *dy, cudnnRNNDataDescriptor_t x_desc, void *dx,
+    cudnnTensorDescriptor_t h_desc, const void *hx, const void *dhy, void *dhx,
+    cudnnTensorDescriptor_t c_desc, const void *cx, const void *dcy, void *dcx,
+    size_t weight_space_size, const void *weight_space,
+    size_t work_space_size, void *work_space, size_t reserve_space_size,
+    void *reserve_space);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnRNNBackwardWeights_v8(
+    cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
+    cudnnWgradMode_t add_grad, const int32_t device_sequence_lengths[],
+    cudnnRNNDataDescriptor_t x_desc, const void *x,
+    cudnnTensorDescriptor_t h_desc, const void *hx,
+    cudnnRNNDataDescriptor_t y_desc, const void *y,
+    size_t weight_space_size, void *dweight_space,
+    size_t work_space_size, void *work_space, size_t reserve_space_size,
+    void *reserve_space);
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateTensorDescriptor(cudnnTensorDescriptor_t *tensor_desc);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI

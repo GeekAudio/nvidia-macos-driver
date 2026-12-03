@@ -15,15 +15,16 @@ VERIFY="$SCRIPT_DIR/../cublaslt/verify_cubin.py"
 
 DYLD_LIBRARY_PATH= "$PTXJIT" "$NVJITLINK" "$PTX_INPUT" "$OUTPUT"
 for entry in \
-    nvk_cudnn_mha_train_forward_v1 \
-    nvk_cudnn_mha_train_output_v1 \
-    nvk_cudnn_mha_train_bwd_query_v1 \
-    nvk_cudnn_mha_train_bwd_kv_v1 \
-    nvk_cudnn_mha_train_bwd_reduce_q_v1 \
-    nvk_cudnn_mha_train_bwd_reduce_k_v1 \
-    nvk_cudnn_mha_train_bwd_reduce_v_v1 \
-    nvk_cudnn_mha_train_bwd_weights_v1; do
-    python3 "$VERIFY" --entry "$entry" --parameter-size 216 \
+    nvk_cudnn_mha_train_project_kv_v2 \
+    nvk_cudnn_mha_train_forward_v2 \
+    nvk_cudnn_mha_train_output_v2 \
+    nvk_cudnn_mha_train_bwd_query_v2 \
+    nvk_cudnn_mha_train_bwd_kv_v2 \
+    nvk_cudnn_mha_train_bwd_reduce_q_v2 \
+    nvk_cudnn_mha_train_bwd_reduce_k_v2 \
+    nvk_cudnn_mha_train_bwd_reduce_v_v2 \
+    nvk_cudnn_mha_train_bwd_weights_v2; do
+    python3 "$VERIFY" --entry "$entry" --parameter-size 320 \
         --ptx "$PTX_INPUT" --cubin "$OUTPUT"
 done
 shasum -a 256 "$OUTPUT"

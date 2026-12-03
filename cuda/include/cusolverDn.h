@@ -150,6 +150,23 @@ cusolverStatus_t CUSOLVERAPI cusolverDnSgetrs(
 cusolverStatus_t CUSOLVERAPI cusolverDnDgetrs(
     cusolverDnHandle_t handle, cublasOperation_t trans, int n, int nrhs,
     const double *a, int lda, const int *pivots, double *b, int ldb, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnCgetrf_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, cuComplex *a, int lda, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnZgetrf_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, cuDoubleComplex *a, int lda, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnCgetrf(
+    cusolverDnHandle_t handle, int m, int n, cuComplex *a, int lda,
+    cuComplex *workspace, int *pivots, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnZgetrf(
+    cusolverDnHandle_t handle, int m, int n, cuDoubleComplex *a, int lda,
+    cuDoubleComplex *workspace, int *pivots, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnCgetrs(
+    cusolverDnHandle_t handle, cublasOperation_t trans, int n, int nrhs,
+    const cuComplex *a, int lda, const int *pivots, cuComplex *b, int ldb, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnZgetrs(
+    cusolverDnHandle_t handle, cublasOperation_t trans, int n, int nrhs,
+    const cuDoubleComplex *a, int lda, const int *pivots, cuDoubleComplex *b, int ldb,
+    int *info);
 
 cusolverStatus_t CUSOLVERAPI cusolverDnSgeqrf_bufferSize(
     cusolverDnHandle_t handle, int m, int n, float *a, int lda, int *lwork);

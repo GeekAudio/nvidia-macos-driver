@@ -5,8 +5,10 @@
 #include "cudnn_pooling_internal.h"
 #include "cudnn_rnn_tanh_training_internal.h"
 #include "kernels/cudnn/rnn_lstm_f32_abi.h"
+#include "kernels/cudnn/rnn_dynamic_tanh_f32_abi.h"
 #include "kernels/cudnn/rnn_tanh_f32_abi.h"
 #include "kernels/cudnn/rnn_tanh_training_f32_abi.h"
+#include "nvrtc.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -53,6 +55,21 @@ struct rnn_tanh_module_cache {
   struct rnn_tanh_module_cache *next;
 };
 
+struct rnn_dynamic_tanh_module_cache {
+  CUcontext context;
+  unsigned long long context_id;
+  CUmodule module;
+  CUfunction forward;
+  int32_t input_size;
+  int32_t hidden_size;
+  int32_t mini_batch;
+  int32_t compute_major;
+  int32_t compute_minor;
+  uint32_t max_grid_x;
+  uint32_t max_threads_per_block;
+  struct rnn_dynamic_tanh_module_cache *next;
+};
+
 struct rnn_descriptor_info {
   cudnnRNNAlgo_t algo;
   cudnnRNNMode_t cell_mode;
@@ -93,10 +110,171 @@ static pthread_mutex_t g_rnn_module_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct rnn_module_cache *g_rnn_modules;
 static pthread_mutex_t g_rnn_tanh_module_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct rnn_tanh_module_cache *g_rnn_tanh_modules;
+static pthread_mutex_t g_rnn_dynamic_tanh_module_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct rnn_dynamic_tanh_module_cache *g_rnn_dynamic_tanh_modules;
+
+static cudnnStatus_t rnn_get_stream(cudnnHandle_t handle,
+                                    cudaStream_t *stream);
+
+static const char rnn_dynamic_tanh_source[] =
+    "#ifndef NVK_RNN_DYNAMIC_INPUT_SIZE\n"
+    "#error NVK_RNN_DYNAMIC_INPUT_SIZE is required\n"
+    "#endif\n"
+    "#ifndef NVK_RNN_DYNAMIC_HIDDEN_SIZE\n"
+    "#error NVK_RNN_DYNAMIC_HIDDEN_SIZE is required\n"
+    "#endif\n"
+    "#ifndef NVK_RNN_DYNAMIC_MINI_BATCH\n"
+    "#error NVK_RNN_DYNAMIC_MINI_BATCH is required\n"
+    "#endif\n"
+    "static __device__ __forceinline__ float nvk_rnn_dynamic_exp(float x) {\n"
+    "  float result;\n"
+    "  asm(\"ex2.approx.f32 %0, %1;\" : \"=f\"(result) :\n"
+    "      \"f\"(x * 1.4426950408889634f));\n"
+    "  return result;\n"
+    "}\n"
+    "static __device__ __forceinline__ float nvk_rnn_dynamic_tanh(float x) {\n"
+    "  const float magnitude = x < 0.0f ? -x : x;\n"
+    "  if (magnitude < 0.125f) {\n"
+    "    const float t = x * x;\n"
+    "    return x + (x * t) * (-1.0f / 3.0f +\n"
+    "        t * (2.0f / 15.0f - t * (17.0f / 315.0f)));\n"
+    "  }\n"
+    "  const float e = nvk_rnn_dynamic_exp(-2.0f * magnitude);\n"
+    "  const float value = (1.0f - e) / (1.0f + e);\n"
+    "  return x < 0.0f ? -value : value;\n"
+    "}\n"
+    "struct nvk_rnn_dynamic_tanh_params {\n"
+    "  unsigned long long x, y, weight_space, hx, hy;\n"
+    "  unsigned int max_sequence_length, batch_size, input_size, hidden_size;\n"
+    "  unsigned int hy_batch_stride, hy_hidden_stride;\n"
+    "};\n"
+    "static_assert(sizeof(nvk_rnn_dynamic_tanh_params) == 64,\n"
+    "              \"dynamic RNN parameter ABI\");\n"
+    "extern \"C\" __global__ void nvk_cudnn_rnn_dynamic_tanh_f32_v1(\n"
+    "    const nvk_rnn_dynamic_tanh_params p) {\n"
+    "  if (p.batch_size != NVK_RNN_DYNAMIC_MINI_BATCH ||\n"
+    "      p.input_size != NVK_RNN_DYNAMIC_INPUT_SIZE ||\n"
+    "      p.hidden_size != NVK_RNN_DYNAMIC_HIDDEN_SIZE ||\n"
+    "      blockIdx.x >= NVK_RNN_DYNAMIC_MINI_BATCH) return;\n"
+    "  const unsigned int batch = (unsigned int)blockIdx.x;\n"
+    "  __shared__ float state_a[NVK_RNN_DYNAMIC_HIDDEN_SIZE];\n"
+    "  __shared__ float state_b[NVK_RNN_DYNAMIC_HIDDEN_SIZE];\n"
+    "  float *previous = state_a;\n"
+    "  float *next = state_b;\n"
+    "  const float *x = (const float *)p.x;\n"
+    "  float *y = (float *)p.y;\n"
+    "  const float *weights = (const float *)p.weight_space;\n"
+    "  const float *weight_ih = weights;\n"
+    "  const float *weight_hh = weight_ih +\n"
+    "      (unsigned long long)p.hidden_size * p.input_size;\n"
+    "  const float *bias_ih = weight_hh +\n"
+    "      (unsigned long long)p.hidden_size * p.hidden_size;\n"
+    "  const float *bias_hh = bias_ih + p.hidden_size;\n"
+    "  const float *hx = (const float *)p.hx;\n"
+    "  float *hy = (float *)p.hy;\n"
+    "  for (unsigned int hidden = (unsigned int)threadIdx.x;\n"
+    "       hidden < p.hidden_size; hidden += (unsigned int)blockDim.x)\n"
+    "    previous[hidden] = hx ? hx[(unsigned long long)batch *\n"
+    "        p.hy_batch_stride + (unsigned long long)hidden *\n"
+    "        p.hy_hidden_stride] : 0.0f;\n"
+    "  __syncthreads();\n"
+    "  for (unsigned int time = 0; time < p.max_sequence_length; ++time) {\n"
+    "    for (unsigned int hidden = (unsigned int)threadIdx.x;\n"
+    "         hidden < p.hidden_size; hidden += (unsigned int)blockDim.x) {\n"
+    "      const unsigned long long input_base =\n"
+    "          ((unsigned long long)time * p.batch_size + batch) *\n"
+    "          p.input_size;\n"
+    "      const unsigned long long input_row =\n"
+    "          (unsigned long long)hidden * p.input_size;\n"
+    "      const unsigned long long recurrent_row =\n"
+    "          (unsigned long long)hidden * p.hidden_size;\n"
+    "      float value = bias_ih[hidden] + bias_hh[hidden];\n"
+    "      for (unsigned int k = 0; k < p.input_size; ++k)\n"
+    "        value += x[input_base + k] * weight_ih[input_row + k];\n"
+    "      for (unsigned int k = 0; k < p.hidden_size; ++k)\n"
+    "        value += previous[k] * weight_hh[recurrent_row + k];\n"
+    "      next[hidden] = nvk_rnn_dynamic_tanh(value);\n"
+    "    }\n"
+    "    __syncthreads();\n"
+    "    const unsigned long long output_base =\n"
+    "        ((unsigned long long)time * p.batch_size + batch) *\n"
+    "        p.hidden_size;\n"
+    "    for (unsigned int hidden = (unsigned int)threadIdx.x;\n"
+    "         hidden < p.hidden_size; hidden += (unsigned int)blockDim.x) {\n"
+    "      y[output_base + hidden] = next[hidden];\n"
+    "      if (hy && time + 1 == p.max_sequence_length)\n"
+    "        hy[(unsigned long long)batch * p.hy_batch_stride +\n"
+    "            (unsigned long long)hidden * p.hy_hidden_stride] =\n"
+    "                next[hidden];\n"
+    "    }\n"
+    "    float *swap = previous; previous = next; next = swap;\n"
+    "    __syncthreads();\n"
+    "  }\n"
+    "}\n";
 
 static cudnnStatus_t rnn_record(cudnnStatus_t status, const char *operation) {
   nvk_cudnn_error_record(status, operation, NULL);
   return status;
+}
+
+static cudnnStatus_t rnn_map_nvrtc_error(nvrtcResult result) {
+  switch (result) {
+  case NVRTC_SUCCESS:
+    return CUDNN_STATUS_SUCCESS;
+  case NVRTC_ERROR_OUT_OF_MEMORY:
+    return CUDNN_STATUS_ALLOC_FAILED;
+  case NVRTC_ERROR_INVALID_OPTION:
+    return CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH;
+  case NVRTC_ERROR_COMPILATION:
+  case NVRTC_ERROR_BUILTIN_OPERATION_FAILURE:
+    return CUDNN_STATUS_INTERNAL_ERROR_COMPILATION_FAILED;
+  case NVRTC_ERROR_INVALID_INPUT:
+  case NVRTC_ERROR_INVALID_PROGRAM:
+    return CUDNN_STATUS_INTERNAL_ERROR_UNEXPECTED_VALUE;
+  default:
+    return CUDNN_STATUS_NOT_SUPPORTED_RUNTIME_PREREQUISITE_MISSING;
+  }
+}
+
+static void rnn_nvrtc_diagnostic(nvrtcProgram program, nvrtcResult result,
+                                const char *stage, char *detail,
+                                size_t detail_capacity) {
+  if (!detail || detail_capacity == 0)
+    return;
+  detail[0] = '\0';
+  const char *error = nvrtcGetErrorString(result);
+  char *log = NULL;
+  size_t log_size = 0;
+  if (program && nvrtcGetProgramLogSize(program, &log_size) == NVRTC_SUCCESS &&
+      log_size > 1 && log_size <= 65536u) {
+    log = calloc(log_size, 1);
+    if (log && nvrtcGetProgramLog(program, log) != NVRTC_SUCCESS) {
+      free(log);
+      log = NULL;
+    }
+  }
+  if (log && log[0]) {
+    (void)snprintf(detail, detail_capacity,
+                   "%s: NVRTC %d (%s): %.700s", stage, (int)result,
+                   error ? error : "unknown NVRTC error", log);
+  } else {
+    (void)snprintf(detail, detail_capacity, "%s: NVRTC %d (%s)", stage,
+                   (int)result, error ? error : "unknown NVRTC error");
+  }
+  free(log);
+}
+
+static void rnn_driver_diagnostic(CUresult result, const char *stage,
+                                  char *detail, size_t detail_capacity) {
+  if (!detail || detail_capacity == 0)
+    return;
+  const char *description = NULL;
+  CUresult string_result = cuGetErrorString(result, &description);
+  if (string_result != CUDA_SUCCESS || !description)
+    description = "CUDA driver error string unavailable";
+  (void)snprintf(detail, detail_capacity,
+                 "%s: CUDA driver %d: %s", stage, (int)result,
+                 description);
 }
 
 static cudnnStatus_t rnn_map_driver_error(CUresult result) {
@@ -413,6 +591,342 @@ static cudnnStatus_t rnn_tanh_launch(
       NVK_CUDNN_RNN_TANH_F32_BLOCK_SIZE, 1, 1, 0, stream, arguments, NULL));
 }
 
+static bool rnn_dynamic_tanh_cache_matches(
+    const struct rnn_dynamic_tanh_module_cache *entry,
+    const struct rnn_descriptor_info *rnn, int32_t mini_batch,
+    int32_t compute_major, int32_t compute_minor) {
+  return entry->input_size == rnn->input_size &&
+         entry->hidden_size == rnn->hidden_size &&
+         entry->mini_batch == mini_batch &&
+         entry->compute_major == compute_major &&
+         entry->compute_minor == compute_minor;
+}
+
+static void rnn_dynamic_tanh_discard_destroyed_contexts(void) {
+  struct rnn_dynamic_tanh_module_cache **link =
+      &g_rnn_dynamic_tanh_modules;
+  while (*link) {
+    struct rnn_dynamic_tanh_module_cache *entry = *link;
+    unsigned long long live_id = 0;
+    CUresult result = cuCtxGetId(entry->context, &live_id);
+    if (result == CUDA_ERROR_INVALID_CONTEXT ||
+        result == CUDA_ERROR_INVALID_HANDLE ||
+        (result == CUDA_SUCCESS && live_id != entry->context_id)) {
+      *link = entry->next;
+      free(entry);
+      continue;
+    }
+    link = &entry->next;
+  }
+}
+
+static cudnnStatus_t rnn_dynamic_tanh_find_cache(
+    const struct rnn_descriptor_info *rnn, int32_t mini_batch,
+    struct rnn_dynamic_tanh_module_cache **cache_out) {
+  if (!rnn || !cache_out)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  *cache_out = NULL;
+
+  CUcontext context = NULL;
+  CUresult result = cuCtxGetCurrent(&context);
+  if (result != CUDA_SUCCESS)
+    return rnn_map_driver_error(result);
+  if (!context)
+    return CUDNN_STATUS_NOT_INITIALIZED;
+  unsigned long long context_id = 0;
+  result = cuCtxGetId(context, &context_id);
+  if (result != CUDA_SUCCESS)
+    return rnn_map_driver_error(result);
+  CUdevice device = 0;
+  int compute_major = 0;
+  int compute_minor = 0;
+  result = cuCtxGetDevice(&device);
+  if (result == CUDA_SUCCESS)
+    result = cuDeviceGetAttribute(
+        &compute_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device);
+  if (result == CUDA_SUCCESS)
+    result = cuDeviceGetAttribute(
+        &compute_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device);
+  if (result != CUDA_SUCCESS)
+    return rnn_map_driver_error(result);
+
+  pthread_mutex_lock(&g_rnn_dynamic_tanh_module_lock);
+  rnn_dynamic_tanh_discard_destroyed_contexts();
+  for (struct rnn_dynamic_tanh_module_cache *entry =
+           g_rnn_dynamic_tanh_modules;
+       entry; entry = entry->next) {
+    if (entry->context == context && entry->context_id == context_id &&
+        rnn_dynamic_tanh_cache_matches(entry, rnn, mini_batch,
+                                       compute_major, compute_minor)) {
+      *cache_out = entry;
+      pthread_mutex_unlock(&g_rnn_dynamic_tanh_module_lock);
+      return CUDNN_STATUS_SUCCESS;
+    }
+  }
+  pthread_mutex_unlock(&g_rnn_dynamic_tanh_module_lock);
+  return CUDNN_STATUS_NOT_SUPPORTED;
+}
+
+static cudnnStatus_t rnn_dynamic_tanh_compile(
+    cudnnHandle_t handle, const struct rnn_descriptor_info *rnn,
+    int32_t mini_batch, char *diagnostic, size_t diagnostic_capacity) {
+  if (diagnostic && diagnostic_capacity)
+    diagnostic[0] = '\0';
+  cudaStream_t stream = NULL;
+  cudnnStatus_t status = rnn_get_stream(handle, &stream);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  (void)stream;
+
+  CUcontext context = NULL;
+  CUresult driver_result = cuCtxGetCurrent(&context);
+  if (driver_result != CUDA_SUCCESS) {
+    rnn_driver_diagnostic(driver_result, "cuCtxGetCurrent", diagnostic,
+                          diagnostic_capacity);
+    return rnn_map_driver_error(driver_result);
+  }
+  if (!context)
+    return CUDNN_STATUS_NOT_INITIALIZED;
+  unsigned long long context_id = 0;
+  driver_result = cuCtxGetId(context, &context_id);
+  if (driver_result != CUDA_SUCCESS) {
+    rnn_driver_diagnostic(driver_result, "cuCtxGetId", diagnostic,
+                          diagnostic_capacity);
+    return rnn_map_driver_error(driver_result);
+  }
+
+  CUdevice device = 0;
+  int compute_major = 0;
+  int compute_minor = 0;
+  int max_grid_x = 0;
+  int max_threads_per_block = 0;
+  int max_shared_memory_per_block = 0;
+  driver_result = cuCtxGetDevice(&device);
+  if (driver_result == CUDA_SUCCESS)
+    driver_result = cuDeviceGetAttribute(
+        &compute_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device);
+  if (driver_result == CUDA_SUCCESS)
+    driver_result = cuDeviceGetAttribute(
+        &compute_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device);
+  if (driver_result == CUDA_SUCCESS)
+    driver_result = cuDeviceGetAttribute(
+        &max_grid_x, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X, device);
+  if (driver_result == CUDA_SUCCESS)
+    driver_result = cuDeviceGetAttribute(
+        &max_threads_per_block, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+        device);
+  if (driver_result == CUDA_SUCCESS)
+    driver_result = cuDeviceGetAttribute(
+        &max_shared_memory_per_block,
+        CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, device);
+  if (driver_result != CUDA_SUCCESS) {
+    rnn_driver_diagnostic(driver_result, "cuDeviceGetAttribute", diagnostic,
+                          diagnostic_capacity);
+    return rnn_map_driver_error(driver_result);
+  }
+
+  if (rnn->algo != CUDNN_RNN_ALGO_PERSIST_DYNAMIC ||
+      rnn->cell_mode != CUDNN_RNN_TANH || mini_batch <= 0 ||
+      mini_batch > max_grid_x || compute_major < 6 ||
+      rnn->hidden_size > 1024 || rnn->hidden_size <= 0 ||
+      rnn->hidden_size > max_threads_per_block ||
+      (uint64_t)rnn->hidden_size * 2u * sizeof(float) >
+          (uint64_t)max_shared_memory_per_block) {
+    if (diagnostic && diagnostic_capacity)
+      (void)snprintf(
+          diagnostic, diagnostic_capacity,
+          "unsupported dynamic TANH specialization: arch=%d.%d, miniBatch=%d, "
+          "maxGridX=%d, input=%d, hidden=%d, maxThreads=%d, sharedMem=%d",
+          compute_major, compute_minor, mini_batch, max_grid_x,
+          rnn->input_size, rnn->hidden_size, max_threads_per_block,
+          max_shared_memory_per_block);
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  }
+
+  pthread_mutex_lock(&g_rnn_dynamic_tanh_module_lock);
+  rnn_dynamic_tanh_discard_destroyed_contexts();
+  for (struct rnn_dynamic_tanh_module_cache *entry =
+           g_rnn_dynamic_tanh_modules;
+       entry; entry = entry->next) {
+    if (entry->context == context && entry->context_id == context_id &&
+        rnn_dynamic_tanh_cache_matches(entry, rnn, mini_batch,
+                                       compute_major, compute_minor)) {
+      pthread_mutex_unlock(&g_rnn_dynamic_tanh_module_lock);
+      return CUDNN_STATUS_SUCCESS;
+    }
+  }
+  pthread_mutex_unlock(&g_rnn_dynamic_tanh_module_lock);
+
+  nvrtcProgram program = NULL;
+  nvrtcResult nvrtc_result = nvrtcCreateProgram(
+      &program, rnn_dynamic_tanh_source, "nvk_rnn_dynamic_tanh.cu", 0, NULL,
+      NULL);
+  if (nvrtc_result != NVRTC_SUCCESS) {
+    rnn_nvrtc_diagnostic(NULL, nvrtc_result, "nvrtcCreateProgram", diagnostic,
+                         diagnostic_capacity);
+    return rnn_map_nvrtc_error(nvrtc_result);
+  }
+
+  char arch_option[64];
+  char input_option[64];
+  char hidden_option[64];
+  char batch_option[64];
+  int arch_length = snprintf(arch_option, sizeof(arch_option),
+                             "--gpu-architecture=sm_%d%d",
+                             compute_major, compute_minor);
+  int input_length = snprintf(input_option, sizeof(input_option),
+                              "-DNVK_RNN_DYNAMIC_INPUT_SIZE=%d",
+                              rnn->input_size);
+  int hidden_length = snprintf(hidden_option, sizeof(hidden_option),
+                               "-DNVK_RNN_DYNAMIC_HIDDEN_SIZE=%d",
+                               rnn->hidden_size);
+  int batch_length = snprintf(batch_option, sizeof(batch_option),
+                              "-DNVK_RNN_DYNAMIC_MINI_BATCH=%d", mini_batch);
+  if (arch_length < 0 || (size_t)arch_length >= sizeof(arch_option) ||
+      input_length < 0 || (size_t)input_length >= sizeof(input_option) ||
+      hidden_length < 0 || (size_t)hidden_length >= sizeof(hidden_option) ||
+      batch_length < 0 || (size_t)batch_length >= sizeof(batch_option)) {
+    (void)nvrtcDestroyProgram(&program);
+    if (diagnostic && diagnostic_capacity)
+      (void)snprintf(diagnostic, diagnostic_capacity,
+                     "NVRTC specialization options exceeded local bounds");
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  }
+  const char *options[] = {arch_option, "--std=c++14", input_option,
+                           hidden_option, batch_option};
+  nvrtc_result = nvrtcCompileProgram(program, 5, options);
+  if (nvrtc_result != NVRTC_SUCCESS) {
+    rnn_nvrtc_diagnostic(program, nvrtc_result, "nvrtcCompileProgram",
+                         diagnostic, diagnostic_capacity);
+    status = rnn_map_nvrtc_error(nvrtc_result);
+    (void)nvrtcDestroyProgram(&program);
+    return status;
+  }
+
+  size_t cubin_size = 0;
+  nvrtc_result = nvrtcGetCUBINSize(program, &cubin_size);
+  if (nvrtc_result != NVRTC_SUCCESS || cubin_size < 4u ||
+      cubin_size > 128u * 1024u * 1024u) {
+    if (nvrtc_result != NVRTC_SUCCESS)
+      rnn_nvrtc_diagnostic(program, nvrtc_result, "nvrtcGetCUBINSize",
+                           diagnostic, diagnostic_capacity);
+    else if (diagnostic && diagnostic_capacity)
+      (void)snprintf(diagnostic, diagnostic_capacity,
+                     "nvrtcGetCUBINSize returned invalid sm_%d%d image size %zu",
+                     compute_major, compute_minor, cubin_size);
+    (void)nvrtcDestroyProgram(&program);
+    return nvrtc_result == NVRTC_SUCCESS
+               ? CUDNN_STATUS_INTERNAL_ERROR_COMPILATION_FAILED
+               : rnn_map_nvrtc_error(nvrtc_result);
+  }
+  unsigned char *cubin = malloc(cubin_size);
+  if (!cubin) {
+    (void)nvrtcDestroyProgram(&program);
+    return CUDNN_STATUS_ALLOC_FAILED;
+  }
+  nvrtc_result = nvrtcGetCUBIN(program, (char *)cubin);
+  if (nvrtc_result != NVRTC_SUCCESS)
+    rnn_nvrtc_diagnostic(program, nvrtc_result, "nvrtcGetCUBIN", diagnostic,
+                         diagnostic_capacity);
+  (void)nvrtcDestroyProgram(&program);
+  if (nvrtc_result != NVRTC_SUCCESS) {
+    free(cubin);
+    return rnn_map_nvrtc_error(nvrtc_result);
+  }
+  if (cubin[0] != 0x7f || cubin[1] != 'E' || cubin[2] != 'L' ||
+      cubin[3] != 'F') {
+    if (diagnostic && diagnostic_capacity)
+      (void)snprintf(diagnostic, diagnostic_capacity,
+                     "NVRTC sm_%d%d output is not an ELF CUBIN image",
+                     compute_major, compute_minor);
+    free(cubin);
+    return CUDNN_STATUS_INTERNAL_ERROR_COMPILATION_FAILED;
+  }
+
+  struct rnn_dynamic_tanh_module_cache *entry = calloc(1, sizeof(*entry));
+  if (!entry) {
+    free(cubin);
+    return CUDNN_STATUS_ALLOC_FAILED;
+  }
+  driver_result = cuModuleLoadData(&entry->module, cubin);
+  free(cubin);
+  if (driver_result != CUDA_SUCCESS)
+    rnn_driver_diagnostic(driver_result, "cuModuleLoadData(CUBIN)",
+                          diagnostic, diagnostic_capacity);
+  if (driver_result == CUDA_SUCCESS)
+    driver_result = cuModuleGetFunction(
+        &entry->forward, entry->module,
+        NVK_CUDNN_RNN_DYNAMIC_TANH_F32_KERNEL);
+  if (driver_result != CUDA_SUCCESS && diagnostic && diagnostic_capacity &&
+      diagnostic[0] == '\0')
+    rnn_driver_diagnostic(driver_result, "cuModuleGetFunction", diagnostic,
+                          diagnostic_capacity);
+  if (driver_result != CUDA_SUCCESS) {
+    if (entry->module)
+      (void)cuModuleUnload(entry->module);
+    free(entry);
+    return rnn_map_driver_error(driver_result);
+  }
+  status = rnn_validate_kernel_abi(
+      entry->forward, sizeof(nvk_cudnn_rnn_dynamic_tanh_f32_params));
+  if (status != CUDNN_STATUS_SUCCESS) {
+    if (diagnostic && diagnostic_capacity)
+      (void)snprintf(diagnostic, diagnostic_capacity,
+                     "compiled CUBIN kernel has an unexpected parameter ABI");
+    (void)cuModuleUnload(entry->module);
+    free(entry);
+    return status;
+  }
+
+  entry->context = context;
+  entry->context_id = context_id;
+  entry->input_size = rnn->input_size;
+  entry->hidden_size = rnn->hidden_size;
+  entry->mini_batch = mini_batch;
+  entry->compute_major = compute_major;
+  entry->compute_minor = compute_minor;
+  entry->max_grid_x = (uint32_t)max_grid_x;
+  entry->max_threads_per_block = (uint32_t)max_threads_per_block;
+
+  pthread_mutex_lock(&g_rnn_dynamic_tanh_module_lock);
+  rnn_dynamic_tanh_discard_destroyed_contexts();
+  for (struct rnn_dynamic_tanh_module_cache *existing =
+           g_rnn_dynamic_tanh_modules;
+       existing; existing = existing->next) {
+    if (existing->context == context && existing->context_id == context_id &&
+        rnn_dynamic_tanh_cache_matches(existing, rnn, mini_batch,
+                                       compute_major, compute_minor)) {
+      pthread_mutex_unlock(&g_rnn_dynamic_tanh_module_lock);
+      (void)cuModuleUnload(entry->module);
+      free(entry);
+      return CUDNN_STATUS_SUCCESS;
+    }
+  }
+  entry->next = g_rnn_dynamic_tanh_modules;
+  g_rnn_dynamic_tanh_modules = entry;
+  pthread_mutex_unlock(&g_rnn_dynamic_tanh_module_lock);
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t rnn_dynamic_tanh_launch(
+    struct rnn_dynamic_tanh_module_cache *cache,
+    const nvk_cudnn_rnn_dynamic_tanh_f32_params *parameters,
+    CUstream stream) {
+  if (!cache || !cache->forward || !parameters ||
+      parameters->batch_size != (uint32_t)cache->mini_batch ||
+      parameters->input_size != (uint32_t)cache->input_size ||
+      parameters->hidden_size != (uint32_t)cache->hidden_size)
+    return CUDNN_STATUS_BAD_PARAM;
+  if (parameters->batch_size == 0 ||
+      parameters->batch_size > cache->max_grid_x ||
+      cache->hidden_size > (int32_t)cache->max_threads_per_block)
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  void *arguments[] = {(void *)parameters};
+  return rnn_map_driver_error(cuLaunchKernel(
+      cache->forward, (unsigned int)parameters->batch_size, 1, 1,
+      (unsigned int)cache->hidden_size, 1, 1, 0, stream, arguments, NULL));
+}
+
 static cudnnStatus_t rnn_ensure_kernels(struct rnn_module_cache **cache_out) {
   if (!cache_out)
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
@@ -532,7 +1046,10 @@ static cudnnStatus_t rnn_validate_configuration(
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
 
-  if (info->algo != CUDNN_RNN_ALGO_STANDARD ||
+  if ((info->algo != CUDNN_RNN_ALGO_STANDARD &&
+       info->algo != CUDNN_RNN_ALGO_PERSIST_DYNAMIC) ||
+      (info->algo == CUDNN_RNN_ALGO_PERSIST_DYNAMIC &&
+       info->cell_mode != CUDNN_RNN_TANH) ||
       (info->cell_mode != CUDNN_LSTM &&
        info->cell_mode != CUDNN_RNN_TANH) ||
       info->bias_mode != CUDNN_RNN_DOUBLE_BIAS ||
@@ -550,6 +1067,49 @@ static cudnnStatus_t rnn_validate_configuration(
       info->clip_mode != CUDNN_RNN_CLIP_NONE)
     return CUDNN_STATUS_NOT_SUPPORTED;
   return CUDNN_STATUS_SUCCESS;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnBuildRNNDynamic(cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
+                     int32_t mini_batch) {
+  cudnnStatus_t status = CUDNN_STATUS_BAD_PARAM;
+  struct rnn_descriptor_info rnn;
+  cudaStream_t stream = NULL;
+  char diagnostic[768] = {0};
+
+  if (mini_batch <= 0) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    (void)snprintf(diagnostic, sizeof(diagnostic),
+                   "miniBatch must be greater than zero");
+    goto done;
+  }
+  status = rnn_get_stream(handle, &stream);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  (void)stream;
+  status = rnn_validate_configuration(rnn_desc, &rnn);
+  if (status != CUDNN_STATUS_SUCCESS) {
+    (void)snprintf(diagnostic, sizeof(diagnostic),
+                   "RNN descriptor is unconfigured or unsupported by the "
+                   "current execution profile");
+    goto done;
+  }
+  if (rnn.algo != CUDNN_RNN_ALGO_PERSIST_DYNAMIC ||
+      rnn.cell_mode != CUDNN_RNN_TANH) {
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+    (void)snprintf(diagnostic, sizeof(diagnostic),
+                   "supported dynamic profile is FP32 PERSIST_DYNAMIC TANH "
+                   "inference only");
+    goto done;
+  }
+  status = rnn_dynamic_tanh_compile(handle, &rnn, mini_batch, diagnostic,
+                                    sizeof(diagnostic));
+
+done:
+  if (status != CUDNN_STATUS_SUCCESS)
+    nvk_cudnn_error_record(status, "cudnnBuildRNNDynamic",
+                           diagnostic[0] ? diagnostic : NULL);
+  return status;
 }
 
 static bool rnn_checked_mul_u64(uint64_t left, uint64_t right,
@@ -662,7 +1222,7 @@ static cudnnStatus_t rnn_forward_storage(
   memset(reserve, 0, sizeof(*reserve));
   if (mode == CUDNN_FWD_MODE_INFERENCE)
     return CUDNN_STATUS_SUCCESS;
-  if (mode != CUDNN_FWD_MODE_TRAINING)
+  if (mode != CUDNN_FWD_MODE_TRAINING || rnn->algo != CUDNN_RNN_ALGO_STANDARD)
     return CUDNN_STATUS_NOT_SUPPORTED;
   if (rnn->cell_mode == CUDNN_RNN_TANH) {
     nvk_cudnn_rnn_tanh_training_reserve_v1 tanh_reserve;
@@ -930,6 +1490,7 @@ static cudnnStatus_t rnn_forward_tanh(
   cudnnStatus_t status = CUDNN_STATUS_BAD_PARAM;
   struct rnn_state_info h_state;
   struct rnn_tanh_module_cache *cache = NULL;
+  struct rnn_dynamic_tanh_module_cache *dynamic_cache = NULL;
   size_t required_weight_size = 0;
   size_t required_workspace_size = 0;
   uint64_t input_elements = 0;
@@ -959,6 +1520,9 @@ static cudnnStatus_t rnn_forward_tanh(
       x_info->vector_size != rnn->input_size ||
       y_info->vector_size != rnn->hidden_size)
     return CUDNN_STATUS_NOT_SUPPORTED;
+  if (rnn->algo == CUDNN_RNN_ALGO_PERSIST_DYNAMIC &&
+      device_sequence_lengths)
+    return CUDNN_STATUS_NOT_SUPPORTED;
   for (int batch = 0; batch < x_info->batch_size; ++batch) {
     if (x_info->sequence_lengths[batch] != y_info->sequence_lengths[batch])
       return CUDNN_STATUS_BAD_PARAM;
@@ -966,6 +1530,16 @@ static cudnnStatus_t rnn_forward_tanh(
         !device_sequence_lengths &&
         x_info->sequence_lengths[batch] != x_info->max_sequence_length)
       return CUDNN_STATUS_BAD_PARAM;
+  }
+  if (rnn->algo == CUDNN_RNN_ALGO_PERSIST_DYNAMIC) {
+    if (x_info->batch_size <= 0 ||
+        x_info->batch_size > INT32_MAX ||
+        x_info->max_sequence_length <= 0)
+      return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    status = rnn_dynamic_tanh_find_cache(rnn, x_info->batch_size,
+                                         &dynamic_cache);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
   }
   status = rnn_tensor_state_info(h_desc, x_info->batch_size,
                                  rnn->hidden_size, &h_state);
@@ -1103,6 +1677,23 @@ static cudnnStatus_t rnn_forward_tanh(
        rnn_ranges_overlap(device_sequence_lengths, lengths_bytes,
                           reserve_space, required_reserve_size)))
     return CUDNN_STATUS_BAD_PARAM;
+
+  if (rnn->algo == CUDNN_RNN_ALGO_PERSIST_DYNAMIC) {
+    const nvk_cudnn_rnn_dynamic_tanh_f32_params params = {
+        .x = (uint64_t)(uintptr_t)x_pointer,
+        .y = (uint64_t)(uintptr_t)y_pointer,
+        .weight_space = (uint64_t)(uintptr_t)weight_space,
+        .hx = (uint64_t)(uintptr_t)hx_pointer,
+        .hy = (uint64_t)(uintptr_t)hy_pointer,
+        .max_sequence_length = (uint32_t)x_info->max_sequence_length,
+        .batch_size = (uint32_t)x_info->batch_size,
+        .input_size = (uint32_t)rnn->input_size,
+        .hidden_size = (uint32_t)rnn->hidden_size,
+        .hy_batch_stride = h_state.batch_stride,
+        .hy_hidden_stride = h_state.hidden_stride};
+    return rnn_dynamic_tanh_launch(dynamic_cache, &params,
+                                   (CUstream)stream);
+  }
 
   status = rnn_tanh_ensure_kernels(&cache);
   if (status != CUDNN_STATUS_SUCCESS)

@@ -427,12 +427,16 @@ required_build_files=(
     cudnn_gnn_mha_gat_v2_backward_cuda
     cudnn_attn_f32_gpu_regression
     cudnn_mha_training_f32_gpu_regression
+    cudnn_mha_training_projected_f32_gpu_regression
     cudnn_b2b_causal_conv1d_gpu
     cudnn_fft_causal_conv1d_gpu
     cudnn_fft_causal_conv1d_backward_gpu
+    cudnn_longfft_causal_conv1d_size_query
+    cudnn_longfft_causal_conv1d_gpu
     cudnn_legacy_fusedops_bn_finalize_gpu
     cudnn_rnn_tanh_f32_cuda
     cudnn_rnn_tanh_training_f32_cuda
+    cudnn_rnn_dynamic_f32_cuda
     cudnn_gnn_agg_maxmin_cuda
     cudnn_ctc_gpu_regression
     cudnn_causal_conv1d_gpu_regression
@@ -494,6 +498,7 @@ required_build_files=(
     cusolver_complex_cholesky_gpu
     cusolver_potri
     cusolver_lu
+    cusolver_complex_lu_gpu
     cusolver_qr
     cusolver_xgeqrf_generic_gpu
     cusolver_complex_geqrf_gpu
@@ -584,6 +589,7 @@ copy_source cuda/include/cudnn_attn.h include/cudnn_attn.h
 copy_source cuda/include/cudnn_subquadratic_ops.h include/cudnn_subquadratic_ops.h
 copy_source cuda/include/cudnn_fft_causal_conv1d.h include/cudnn_fft_causal_conv1d.h
 copy_source cuda/include/cudnn_fft_causal_conv1d_backward.h include/cudnn_fft_causal_conv1d_backward.h
+copy_source cuda/include/cudnn_longfft_causal_conv1d.h include/cudnn_longfft_causal_conv1d.h
 copy_source cuda/include/cufft.h include/cufft.h
 copy_source cuda/include/cufftXt.h include/cufftXt.h
 copy_source cuda/include/curand.h include/curand.h
@@ -727,6 +733,7 @@ copy_source cuda/tests/run_cudnn_mha_training_f32_gpu_regression.sh tests/run_cu
 copy_source cuda/cudnn_b2b_causal_conv1d_fwd.c cuda/cudnn_b2b_causal_conv1d_fwd.c
 copy_source cuda/cudnn_fft_causal_conv1d_fwd.c cuda/cudnn_fft_causal_conv1d_fwd.c
 copy_source cuda/cudnn_fft_causal_conv1d_bwd.c cuda/cudnn_fft_causal_conv1d_bwd.c
+copy_source cuda/cudnn_longfft_causal_conv1d.c cuda/cudnn_longfft_causal_conv1d.c
 copy_source cuda/cudnn_legacy_fusedops.c cuda/cudnn_legacy_fusedops.c
 for file in cudnn_b2b_causal_conv1d_gpu.c cudnn_b2b_causal_conv1d_official_abi.c \
     cudnn_b2b_causal_conv1d_cpu_oracle.c cudnn_rnn_tanh_f32_cuda.c \
@@ -736,6 +743,8 @@ for file in cudnn_b2b_causal_conv1d_gpu.c cudnn_b2b_causal_conv1d_official_abi.c
     copy_source "cuda/tests/$file" "tests/$file"
 done
 copy_source cuda/tests/cudnn_rnn_tanh_training_f32_cuda.c tests/cudnn_rnn_tanh_training_f32_cuda.c
+copy_source cuda/tests/cudnn_rnn_dynamic_f32_cuda.c tests/cudnn_rnn_dynamic_f32_cuda.c
+copy_source cuda/tests/cudnn_rnn_dynamic_f32_official_abi.c tests/cudnn_rnn_dynamic_f32_official_abi.c
 copy_source cuda/tests/run_cudnn_b2b_causal_conv1d_gpu.sh \
     tests/run_cudnn_b2b_causal_conv1d_gpu.sh 755
 copy_source cuda/tests/cudnn_fft_causal_conv1d_gpu.c tests/cudnn_fft_causal_conv1d_gpu.c
@@ -749,6 +758,12 @@ copy_source cuda/tests/cudnn_legacy_fusedops_bn_finalize_gpu.c tests/cudnn_legac
 copy_source cuda/tests/cudnn_legacy_fusedops_official_abi.c tests/cudnn_legacy_fusedops_official_abi.c
 copy_source cuda/tests/cudnn_legacy_fusedops_bn_finalize_oracle.c tests/cudnn_legacy_fusedops_bn_finalize_oracle.c
 copy_source cuda/tests/run_cudnn_fft_causal_conv1d_backward_gpu.sh tests/run_cudnn_fft_causal_conv1d_backward_gpu.sh 755
+copy_source cuda/tests/cudnn_longfft_causal_conv1d_size_query.c tests/cudnn_longfft_causal_conv1d_size_query.c
+copy_source cuda/tests/cudnn_longfft_causal_conv1d_gpu.c tests/cudnn_longfft_causal_conv1d_gpu.c
+copy_source cuda/tests/cudnn_longfft_causal_conv1d_official_abi.c tests/cudnn_longfft_causal_conv1d_official_abi.c
+copy_source cuda/tests/cudnn_long_fft_causal_conv1d_cpu_oracle.c tests/cudnn_long_fft_causal_conv1d_cpu_oracle.c
+copy_source cuda/tests/compile_cudnn_longfft_causal_conv1d_official_abi.sh tests/compile_cudnn_longfft_causal_conv1d_official_abi.sh 755
+copy_source cuda/tests/run_cudnn_long_fft_causal_conv1d_cpu_oracle.sh tests/run_cudnn_long_fft_causal_conv1d_cpu_oracle.sh 755
 copy_source cuda/tests/run_cudnn_fft_causal_conv1d_backward_cpu_oracle.sh tests/run_cudnn_fft_causal_conv1d_backward_cpu_oracle.sh 755
 copy_source cuda/tests/compile_cudnn_legacy_fusedops_official_abi.sh tests/compile_cudnn_legacy_fusedops_official_abi.sh 755
 copy_source cuda/tests/run_cudnn_legacy_fusedops_bn_finalize_gpu.sh tests/run_cudnn_legacy_fusedops_bn_finalize_gpu.sh 755
@@ -930,6 +945,11 @@ copy_source cuda/tests/run_cusolver_complex_cholesky_static_fixtures.sh \
     tests/run_cusolver_complex_cholesky_static_fixtures.sh 755
 copy_source cuda/tests/cusolver_potri.c tests/cusolver_potri.c
 copy_source cuda/tests/cusolver_lu.c tests/cusolver_lu.c
+copy_source cuda/tests/cusolver_complex_lu_gpu.c tests/cusolver_complex_lu_gpu.c
+copy_source cuda/tests/cusolver_complex_lu_official_abi.c tests/cusolver_complex_lu_official_abi.c
+copy_source cuda/tests/cusolver_complex_lu_oracle.c tests/cusolver_complex_lu_oracle.c
+copy_source cuda/tests/cusolver_complex_lu_oracle.h tests/cusolver_complex_lu_oracle.h
+copy_source cuda/tests/cusolver_complex_lu_oracle_test.c tests/cusolver_complex_lu_oracle_test.c
 copy_source cuda/tests/cusolver_qr.c tests/cusolver_qr.c
 for file in cusolver_xgeqrf_generic_gpu.c cusolver_xgeqrf_generic_official_abi.c \
     cusolver_xgeqrf_generic_oracle.c cusolver_xgeqrf_generic_oracle.h \
@@ -1118,6 +1138,13 @@ copy_source cuda/kernels/cudnn/fft_causal_conv1d_backward_f32.cu cuda/kernels/cu
 copy_source cuda/kernels/cudnn/fft_causal_conv1d_backward_f32_abi.h cuda/kernels/cudnn/fft_causal_conv1d_backward_f32_abi.h
 copy_source cuda/kernels/cudnn/fft_causal_conv1d_backward_f32.ptx cuda/kernels/cudnn/fft_causal_conv1d_backward_f32.ptx
 copy_source cuda/kernels/cudnn/fft_causal_conv1d_backward_f32.sm_86.cubin cuda/kernels/cudnn/fft_causal_conv1d_backward_f32.sm_86.cubin
+copy_source cuda/kernels/cudnn/longfft_causal_conv1d_f32.cu cuda/kernels/cudnn/longfft_causal_conv1d_f32.cu
+copy_source cuda/kernels/cudnn/longfft_causal_conv1d_f32_abi.h cuda/kernels/cudnn/longfft_causal_conv1d_f32_abi.h
+copy_source cuda/kernels/cudnn/longfft_causal_conv1d_f32.ptx cuda/kernels/cudnn/longfft_causal_conv1d_f32.ptx
+copy_source cuda/kernels/cudnn/longfft_causal_conv1d_f32.sm_86.cubin cuda/kernels/cudnn/longfft_causal_conv1d_f32.sm_86.cubin
+copy_source cuda/kernels/cudnn/build_longfft_causal_conv1d_f32_ptx.sh cuda/kernels/cudnn/build_longfft_causal_conv1d_f32_ptx.sh 755
+copy_source cuda/kernels/cudnn/build_longfft_causal_conv1d_f32_cubin.sh cuda/kernels/cudnn/build_longfft_causal_conv1d_f32_cubin.sh 755
+copy_source cuda/kernels/cudnn/verify_longfft_causal_conv1d_f32_cubin.py cuda/kernels/cudnn/verify_longfft_causal_conv1d_f32_cubin.py 755
 copy_source cuda/kernels/cudnn/bn_finalize_f32.cu cuda/kernels/cudnn/bn_finalize_f32.cu
 copy_source cuda/kernels/cudnn/bn_finalize_f32_abi.h cuda/kernels/cudnn/bn_finalize_f32_abi.h
 copy_source cuda/kernels/cudnn/bn_finalize_f32.ptx cuda/kernels/cudnn/bn_finalize_f32.ptx
@@ -1138,6 +1165,7 @@ for file in build_b2b_causal_conv1d_f32_ptx.sh build_b2b_causal_conv1d_f32_cubin
     copy_source "cuda/kernels/cudnn/$file" "cuda/kernels/cudnn/$file" 755
 done
 copy_source cuda/kernels/cudnn/rnn_tanh_training_f32_abi.h cuda/kernels/cudnn/rnn_tanh_training_f32_abi.h
+copy_source cuda/kernels/cudnn/rnn_dynamic_tanh_f32_abi.h cuda/kernels/cudnn/rnn_dynamic_tanh_f32_abi.h
 copy_source cuda/kernels/cudnn/verify_rnn_tanh_f32_cubin.py cuda/kernels/cudnn/verify_rnn_tanh_f32_cubin.py 755
 for ctc_file in ctc_f32.cu ctc_f32.ptx ctc_f32.sm_86.cubin ctc_f32_abi.h; do
     copy_source "cuda/kernels/cudnn/$ctc_file" "cuda/kernels/cudnn/$ctc_file"
@@ -2093,6 +2121,13 @@ python3 "$REPO_ROOT/cuda/kernels/cudnn/verify_fft_causal_conv1d_backward_f32_cub
     --ptx "$fft_causal_backward_fixture.ptx" --cubin "$fft_causal_backward_fixture.sm_86.cubin" ||
     fail 'cuDNN FFT causal Conv1d backward ABI verification failed'
 
+longfft_causal_fixture="$REPO_ROOT/cuda/kernels/cudnn/longfft_causal_conv1d_f32"
+verify_sha256 "$longfft_causal_fixture.ptx" 5cbaaf39f4405eadd4f45714a056af82a8bfe4edc3533b152b2d8d5fc737ae21
+verify_sha256 "$longfft_causal_fixture.sm_86.cubin" 9717f216494ff70e33a96f67cbdf270dc730b6ac2b1d0266f49394314500746c
+python3 "$REPO_ROOT/cuda/kernels/cudnn/verify_longfft_causal_conv1d_f32_cubin.py" \
+    --ptx "$longfft_causal_fixture.ptx" --cubin "$longfft_causal_fixture.sm_86.cubin" ||
+    fail 'cuDNN LongFFT causal Conv1d ABI verification failed'
+
 sh "$REPO_ROOT/cuda/kernels/cudnn/verify_bn_finalize_f32.sh" ||
     fail 'cuDNN FusedOps BN finalize PTX/cubin ABI verification failed'
 
@@ -2174,13 +2209,13 @@ for pass in zero scores features reduce_source reduce_weights; do
 done
 
 mha_training_fixture="$REPO_ROOT/cuda/kernels/cudnn/mha_training_f32"
-verify_sha256 "$mha_training_fixture.ptx" 8b55594e56a4eefa490239a1448ad3af7ea0379030b68ef1b7a64506b2c1bab4
-verify_sha256 "$mha_training_fixture.sm_86.cubin" c673a2d3fecb0bbfc8ce9fe5dea373ff596d50d84343cafffb6e3a35b2a65109
-for pass in forward output bwd_query bwd_kv bwd_reduce_q bwd_reduce_k bwd_reduce_v bwd_weights; do
-    entry="nvk_cudnn_mha_train_${pass}_v1"
+verify_sha256 "$mha_training_fixture.ptx" 2a16123cd3524fbfb710155af921f9611ce0878563728b4d934d40dac1aba00a
+verify_sha256 "$mha_training_fixture.sm_86.cubin" 21a3ccda1a494b3256e000595a5a7f7519e905946b8ead435005e5df601bf224
+for pass in project_kv forward output bwd_query bwd_kv bwd_reduce_q bwd_reduce_k bwd_reduce_v bwd_weights; do
+    entry="nvk_cudnn_mha_train_${pass}_v2"
     verify_nvptx_fixture "$mha_training_fixture.ptx" "$entry"
     python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
-        --entry "$entry" --parameter-size 216 \
+        --entry "$entry" --parameter-size 320 \
         --ptx "$mha_training_fixture.ptx" --cubin "$mha_training_fixture.sm_86.cubin" ||
         fail "cuDNN legacy MHA training ABI verification failed: $entry"
 done
@@ -2370,9 +2405,9 @@ for precision in c z; do
     done
 done
 lu_fixture="$REPO_ROOT/cuda/kernels/cusolver/lu"
-verify_sha256 "$lu_fixture.ptx" 80d25b9565b90605243894371a9eac5a640340fd80fbc17664719600531eb578
-verify_sha256 "$lu_fixture.sm_86.cubin" 213e849eaebf357b8193f726335b8e8d8ef4c0fd50e77114af416797527142eb
-for precision in s d; do
+verify_sha256 "$lu_fixture.ptx" 81e20c4396d571f74433f9574596a6967e445bdaaa64a38d01b521bebd6fca77
+verify_sha256 "$lu_fixture.sm_86.cubin" 93cacacc21739a12e07a98bad1e4e5b938355ed9c6a51d3550b9be36fe7be46f
+for precision in s d c z; do
     verify_nvptx_fixture "$lu_fixture.ptx" "nvk_cusolver_${precision}getrf" 8
     verify_nvptx_fixture "$lu_fixture.ptx" "nvk_cusolver_${precision}getrs" 8
     python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
@@ -2666,6 +2701,7 @@ From this extracted directory, run:
   ./bin/cusolver_complex_cholesky_gpu
   ./bin/cusolver_potri
   ./bin/cusolver_lu
+  ./bin/cusolver_complex_lu_gpu
   ./bin/cusolver_qr
   ./bin/cusolver_xgeqrf_generic_gpu
   ./bin/cusolver_complex_geqrf_gpu
@@ -2704,9 +2740,12 @@ From this extracted directory, run:
   ./bin/cudnn_gnn_mha_gat_v2_backward_cuda
   ./bin/cudnn_attn_f32_gpu_regression
   ./bin/cudnn_mha_training_f32_gpu_regression
+  ./bin/cudnn_mha_training_projected_f32_gpu_regression
   ./bin/cudnn_b2b_causal_conv1d_gpu
   ./bin/cudnn_fft_causal_conv1d_gpu
   ./bin/cudnn_fft_causal_conv1d_backward_gpu
+  ./bin/cudnn_longfft_causal_conv1d_size_query
+  ./bin/cudnn_longfft_causal_conv1d_gpu
   ./bin/cudnn_legacy_fusedops_bn_finalize_gpu
   ./bin/cudnn_rnn_tanh_f32_cuda
   ./bin/cudnn_rnn_tanh_training_f32_cuda
@@ -3444,6 +3483,7 @@ for relative_file in \
     bin/cusolver_complex_cholesky_gpu \
     bin/cusolver_potri \
     bin/cusolver_lu \
+    bin/cusolver_complex_lu_gpu \
     bin/cusolver_qr \
     bin/cusolver_xgeqrf_generic_gpu \
     bin/cusolver_complex_geqrf_gpu \
@@ -3463,6 +3503,11 @@ for relative_file in \
     tests/run_cusolver_complex_cholesky_static_fixtures.sh \
     tests/cusolver_potri.c \
     tests/cusolver_lu.c \
+    tests/cusolver_complex_lu_gpu.c \
+    tests/cusolver_complex_lu_official_abi.c \
+    tests/cusolver_complex_lu_oracle.c \
+    tests/cusolver_complex_lu_oracle.h \
+    tests/cusolver_complex_lu_oracle_test.c \
     tests/cusolver_qr.c \
     tests/cusolver_xgeqrf_generic_gpu.c \
     tests/cusolver_xgeqrf_generic_official_abi.c \
@@ -3591,12 +3636,16 @@ for relative_file in \
     bin/cudnn_gnn_mha_gat_v2_backward_cuda \
     bin/cudnn_attn_f32_gpu_regression \
     bin/cudnn_mha_training_f32_gpu_regression \
+    bin/cudnn_mha_training_projected_f32_gpu_regression \
     bin/cudnn_b2b_causal_conv1d_gpu \
     bin/cudnn_fft_causal_conv1d_gpu \
     bin/cudnn_fft_causal_conv1d_backward_gpu \
+    bin/cudnn_longfft_causal_conv1d_size_query \
+    bin/cudnn_longfft_causal_conv1d_gpu \
     bin/cudnn_legacy_fusedops_bn_finalize_gpu \
     bin/cudnn_rnn_tanh_f32_cuda \
     bin/cudnn_rnn_tanh_training_f32_cuda \
+    bin/cudnn_rnn_dynamic_f32_cuda \
     bin/cudnn_gnn_agg_maxmin_cuda \
     bin/cudnn_ctc_gpu_regression \
     bin/cudnn_causal_conv1d_gpu_regression \
@@ -3756,6 +3805,12 @@ for relative_file in \
     tests/cudnn_fft_causal_conv1d_cpu_oracle.c \
     tests/run_cudnn_fft_causal_conv1d_gpu.sh \
     tests/cudnn_fft_causal_conv1d_backward_gpu.c \
+    tests/cudnn_longfft_causal_conv1d_size_query.c \
+    tests/cudnn_longfft_causal_conv1d_gpu.c \
+    tests/cudnn_longfft_causal_conv1d_official_abi.c \
+    tests/cudnn_long_fft_causal_conv1d_cpu_oracle.c \
+    tests/compile_cudnn_longfft_causal_conv1d_official_abi.sh \
+    tests/run_cudnn_long_fft_causal_conv1d_cpu_oracle.sh \
     tests/cudnn_fft_causal_conv1d_backward_official_abi.c \
     tests/cudnn_fft_causal_conv1d_backward_cpu_oracle.c \
     tests/cudnn_legacy_fusedops_bn_finalize_gpu.c \
@@ -3777,9 +3832,12 @@ for relative_file in \
     tests/cudnn_rnn_tanh_f32_oracle_test.c \
     tests/cudnn_rnn_tanh_f32_test_data.h \
     tests/cudnn_rnn_tanh_training_f32_cuda.c \
+    tests/cudnn_rnn_dynamic_f32_cuda.c \
+    tests/cudnn_rnn_dynamic_f32_official_abi.c \
     cuda/cudnn_b2b_causal_conv1d_fwd.c \
     cuda/cudnn_fft_causal_conv1d_fwd.c \
     cuda/cudnn_fft_causal_conv1d_bwd.c \
+    cuda/cudnn_longfft_causal_conv1d.c \
     cuda/cudnn_rnn_tanh_training_internal.h \
     cuda/cudnn_legacy_fusedops.c \
     cuda/kernels/cudnn/b2b_causal_conv1d_f32.cu \
@@ -3797,6 +3855,13 @@ for relative_file in \
     cuda/kernels/cudnn/fft_causal_conv1d_backward_f32_abi.h \
     cuda/kernels/cudnn/fft_causal_conv1d_backward_f32.ptx \
     cuda/kernels/cudnn/fft_causal_conv1d_backward_f32.sm_86.cubin \
+    cuda/kernels/cudnn/longfft_causal_conv1d_f32.cu \
+    cuda/kernels/cudnn/longfft_causal_conv1d_f32_abi.h \
+    cuda/kernels/cudnn/longfft_causal_conv1d_f32.ptx \
+    cuda/kernels/cudnn/longfft_causal_conv1d_f32.sm_86.cubin \
+    cuda/kernels/cudnn/build_longfft_causal_conv1d_f32_ptx.sh \
+    cuda/kernels/cudnn/build_longfft_causal_conv1d_f32_cubin.sh \
+    cuda/kernels/cudnn/verify_longfft_causal_conv1d_f32_cubin.py \
     cuda/kernels/cudnn/bn_finalize_f32.cu \
     cuda/kernels/cudnn/bn_finalize_f32_abi.h \
     cuda/kernels/cudnn/bn_finalize_f32.ptx \
@@ -3817,6 +3882,7 @@ for relative_file in \
     cuda/kernels/cudnn/build_rnn_tanh_f32_ptx.sh \
     cuda/kernels/cudnn/build_rnn_tanh_f32_cubin.sh \
     cuda/kernels/cudnn/rnn_tanh_training_f32_abi.h \
+    cuda/kernels/cudnn/rnn_dynamic_tanh_f32_abi.h \
     cuda/kernels/cudnn/verify_rnn_tanh_f32_cubin.py \
     cuda/kernels/cudnn/multihead_attn_f32.cu \
     cuda/kernels/cudnn/multihead_attn_f32_abi.h \
@@ -3835,6 +3901,7 @@ for relative_file in \
     include/cudnn_subquadratic_ops.h \
     include/cudnn_fft_causal_conv1d.h \
     include/cudnn_fft_causal_conv1d_backward.h \
+    include/cudnn_longfft_causal_conv1d.h \
     cuda/kernels/cudnn/causal_conv1d_f32.sm_86.cubin \
     cuda/kernels/cudnn/ctc_f32.sm_86.cubin \
     cuda/kernels/cudnn/spatial_transformer_f32.sm_86.cubin \

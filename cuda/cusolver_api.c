@@ -102,8 +102,16 @@ static const struct {
     },
     [LU_IMAGE] = {
         "NVK_CUSOLVER_LU_CUBIN", "lu.sm_86.cubin", NVK_CUSOLVER_LU_THREADS,
-        {"nvk_cusolver_sgetrf", "nvk_cusolver_dgetrf",
-         "nvk_cusolver_sgetrs", "nvk_cusolver_dgetrs", NULL, NULL}
+        .entries = {
+            [FACTOR_F32] = "nvk_cusolver_sgetrf",
+            [FACTOR_F64] = "nvk_cusolver_dgetrf",
+            [SOLVE_F32] = "nvk_cusolver_sgetrs",
+            [SOLVE_F64] = "nvk_cusolver_dgetrs",
+            [FACTOR_C32] = "nvk_cusolver_cgetrf",
+            [FACTOR_C64] = "nvk_cusolver_zgetrf",
+            [SOLVE_C32] = "nvk_cusolver_cgetrs",
+            [SOLVE_C64] = "nvk_cusolver_zgetrs"
+        }
     },
     [QR_IMAGE] = {
         "NVK_CUSOLVER_GEQRF_CUBIN", "geqrf.sm_86.cubin", NVK_CUSOLVER_GEQRF_THREADS,
@@ -414,6 +422,15 @@ static size_t scalar_width(cudaDataType type)
     case CUDA_R_32F: return sizeof(float);
     case CUDA_R_64F: return sizeof(double);
     default: return 0;
+    }
+}
+
+static size_t legacy_lu_scalar_width(cudaDataType type)
+{
+    switch (type) {
+    case CUDA_C_32F: return sizeof(cuComplex);
+    case CUDA_C_64F: return sizeof(cuDoubleComplex);
+    default: return scalar_width(type);
     }
 }
 
@@ -1062,7 +1079,7 @@ static cusolverStatus_t getrf(cusolverDnHandle_t handle, cusolverDnParams_t para
         argument = 11;
     if (argument)
         return lu_invalid_argument(handle, info, argument, a, pivots, workspace);
-    const size_t width = scalar_width(type);
+    const size_t width = generic ? scalar_width(type) : legacy_lu_scalar_width(type);
     if (!width || type != compute_type || m > INT_MAX || n > INT_MAX || lda > UINT32_MAX)
         return CUSOLVER_STATUS_NOT_SUPPORTED;
     if (!device_span(info, sizeof(*info), _Alignof(int)))
@@ -1089,8 +1106,15 @@ static cusolverStatus_t getrf(cusolverDnHandle_t handle, cusolverDnParams_t para
         .a = (uintptr_t)a, .pivots = (uintptr_t)pivots, .info = (uintptr_t)info,
         .m = (uint32_t)m, .n = (uint32_t)n, .lda = (uint32_t)lda, .pivot64 = generic
     };
-    return launch(handle, LU_IMAGE, type == CUDA_R_32F ? FACTOR_F32 : FACTOR_F64,
-                  1, &launch_params);
+    enum solver_kernel kernel;
+    switch (type) {
+    case CUDA_R_32F: kernel = FACTOR_F32; break;
+    case CUDA_R_64F: kernel = FACTOR_F64; break;
+    case CUDA_C_32F: kernel = FACTOR_C32; break;
+    case CUDA_C_64F: kernel = FACTOR_C64; break;
+    default: return CUSOLVER_STATUS_NOT_SUPPORTED;
+    }
+    return launch(handle, LU_IMAGE, kernel, 1, &launch_params);
 }
 
 static int getrs_shape_error(cublasOperation_t trans, int64_t n, int64_t nrhs,
@@ -1121,7 +1145,7 @@ static cusolverStatus_t getrs(cusolverDnHandle_t handle, cusolverDnParams_t para
         ? 1 : getrs_shape_error(trans, n, nrhs, lda, ldb, generic);
     if (argument)
         return lu_invalid_argument(handle, info, argument, a, b, pivots);
-    const size_t width = scalar_width(type);
+    const size_t width = generic ? scalar_width(type) : legacy_lu_scalar_width(type);
     if (!width || type != type_b || n > INT_MAX || nrhs > UINT32_MAX ||
         lda > UINT32_MAX || ldb > UINT32_MAX)
         return CUSOLVER_STATUS_NOT_SUPPORTED;
@@ -1147,14 +1171,21 @@ static cusolverStatus_t getrs(cusolverDnHandle_t handle, cusolverDnParams_t para
     nvk_cusolver_getrs_params launch_params = {
         .a = (uintptr_t)a, .pivots = (uintptr_t)pivots, .b = (uintptr_t)b, .info = (uintptr_t)info,
         .n = (uint32_t)n, .nrhs = (uint32_t)nrhs, .lda = (uint32_t)lda, .ldb = (uint32_t)ldb,
-        .transpose = trans != CUBLAS_OP_N, .pivot64 = generic
+        .transpose = (uint32_t)trans, .pivot64 = generic
     };
     const unsigned int blocks = ((uint32_t)nrhs - 1) / NVK_CUSOLVER_LU_THREADS + 1;
-    return launch(handle, LU_IMAGE, type == CUDA_R_32F ? SOLVE_F32 : SOLVE_F64,
-                  blocks, &launch_params);
+    enum solver_kernel kernel;
+    switch (type) {
+    case CUDA_R_32F: kernel = SOLVE_F32; break;
+    case CUDA_R_64F: kernel = SOLVE_F64; break;
+    case CUDA_C_32F: kernel = SOLVE_C32; break;
+    case CUDA_C_64F: kernel = SOLVE_C64; break;
+    default: return CUSOLVER_STATUS_NOT_SUPPORTED;
+    }
+    return launch(handle, LU_IMAGE, kernel, blocks, &launch_params);
 }
 
-#define DEFINE_REAL_LU(prefix, scalar, type) \
+#define DEFINE_TYPED_LU(prefix, scalar, type) \
 cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##getrf_bufferSize( \
     cusolverDnHandle_t handle, int m, int n, scalar *a, int lda, int *lwork) \
 { \
@@ -1180,9 +1211,11 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##getrs( \
     return getrs(handle, NULL, trans, n, nrhs, a, lda, pivots, b, ldb, type, type, false, info); \
 }
 
-DEFINE_REAL_LU(S, float, CUDA_R_32F)
-DEFINE_REAL_LU(D, double, CUDA_R_64F)
-#undef DEFINE_REAL_LU
+DEFINE_TYPED_LU(S, float, CUDA_R_32F)
+DEFINE_TYPED_LU(D, double, CUDA_R_64F)
+DEFINE_TYPED_LU(C, cuComplex, CUDA_C_32F)
+DEFINE_TYPED_LU(Z, cuDoubleComplex, CUDA_C_64F)
+#undef DEFINE_TYPED_LU
 
 cusolverStatus_t CUSOLVERAPI cusolverDnXgetrf_bufferSize(
     cusolverDnHandle_t handle, cusolverDnParams_t params, int64_t m, int64_t n,

@@ -40,7 +40,7 @@ int main(void) {
             descriptor,
             CUDNN_ATTN_QUERYMAP_ONE_TO_ONE | CUDNN_ATTN_ENABLE_PROJ_BIASES,
             2, 0.5, CUDNN_DATA_FLOAT, CUDNN_DATA_FLOAT, CUDNN_DEFAULT_MATH,
-            NULL, NULL, 3, 3, 4, 2, 2, 3, 5, 8, 6, 2, 1) ==
+            NULL, NULL, 3, 2, 4, 2, 2, 3, 5, 8, 6, 2, 1) ==
         CUDNN_STATUS_SUCCESS);
 
   unsigned mode = 0;
@@ -62,7 +62,7 @@ int main(void) {
   CHECK(heads == 2 && scaler == 0.5);
   CHECK(data_type == CUDNN_DATA_FLOAT && compute_prec == CUDNN_DATA_FLOAT);
   CHECK(math_type == CUDNN_DEFAULT_MATH);
-  CHECK(q_size == 3 && k_size == 3 && v_size == 4);
+  CHECK(q_size == 3 && k_size == 2 && v_size == 4);
   CHECK(q_proj == 2 && k_proj == 2 && v_proj == 3 && o_proj == 5);
   CHECK(qo_max == 8 && kv_max == 6 && batch == 2 && beam == 1);
 
@@ -70,19 +70,20 @@ int main(void) {
   CHECK(cudnnGetMultiHeadAttnBuffers(handle, descriptor, &weight_bytes,
                                      &workspace_bytes, NULL) ==
         CUDNN_STATUS_SUCCESS);
-  CHECK(weight_bytes == 408 && workspace_bytes == 0);
-  size_t reserve_bytes = 17;
+  CHECK(weight_bytes == 392 && workspace_bytes == 0);
+  size_t reserve_bytes = 0;
   CHECK(cudnnGetMultiHeadAttnBuffers(handle, descriptor, &weight_bytes,
                                      &workspace_bytes, &reserve_bytes) ==
-        CUDNN_STATUS_NOT_SUPPORTED);
-  CHECK(reserve_bytes == 17);
+        CUDNN_STATUS_SUCCESS);
+  CHECK(weight_bytes == 392 && workspace_bytes == 0 &&
+        reserve_bytes == 3776);
 
-  unsigned char storage[408];
+  unsigned char storage[392];
   struct cudnnTensorStruct tensor = {0};
   cudnnTensorDescriptor_t weight_desc = (cudnnTensorDescriptor_t)&tensor;
   void *weight_address = NULL;
   const size_t offsets[CUDNN_ATTN_WKIND_COUNT] = {
-      0, 48, 96, 192, 312, 328, 344, 368};
+      0, 48, 80, 176, 296, 312, 328, 352};
   for (int kind = 0; kind < CUDNN_ATTN_WKIND_COUNT; ++kind) {
     CHECK(cudnnGetMultiHeadAttnWeights(
               handle, descriptor, (cudnnMultiHeadAttnWeightKind_t)kind,
@@ -141,7 +142,7 @@ int main(void) {
   CHECK(cudnnGetMultiHeadAttnBuffers(handle, training_descriptor, &weight_bytes,
                                      &workspace_bytes, &reserve_bytes) ==
         CUDNN_STATUS_SUCCESS);
-  CHECK(weight_bytes == 72 && workspace_bytes == 0 && reserve_bytes == 1344);
+  CHECK(weight_bytes == 72 && workspace_bytes == 0 && reserve_bytes == 1792);
   CHECK(cudnnMultiHeadAttnForward(
             handle, training_descriptor, 0, NULL, NULL, NULL, NULL, NULL,
             NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, 0, NULL,

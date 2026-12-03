@@ -5,6 +5,7 @@
 #include <cudnn.h>
 #include "cudnn_fft_causal_conv1d.h"
 #include "cudnn_fft_causal_conv1d_backward.h"
+#include "cudnn_longfft_causal_conv1d.h"
 
 #if defined(__cplusplus)
 extern "C" {

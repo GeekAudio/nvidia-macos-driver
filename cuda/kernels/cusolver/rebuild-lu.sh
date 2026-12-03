@@ -46,12 +46,14 @@ if grep -Eq '\.local|%SP' "$TEMP_DIR/lu.ptx"; then
 fi
 
 "$PTXJIT" "$NVJITLINK" "$TEMP_DIR/lu.ptx" "$TEMP_DIR/lu.sm_86.cubin"
-for entry in nvk_cusolver_sgetrf nvk_cusolver_dgetrf; do
+for entry in nvk_cusolver_sgetrf nvk_cusolver_dgetrf \
+             nvk_cusolver_cgetrf nvk_cusolver_zgetrf; do
     python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
         --entry "$entry" --parameter-size 40 \
         --ptx "$TEMP_DIR/lu.ptx" --cubin "$TEMP_DIR/lu.sm_86.cubin"
 done
-for entry in nvk_cusolver_sgetrs nvk_cusolver_dgetrs; do
+for entry in nvk_cusolver_sgetrs nvk_cusolver_dgetrs \
+             nvk_cusolver_cgetrs nvk_cusolver_zgetrs; do
     python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
         --entry "$entry" --parameter-size 56 \
         --ptx "$TEMP_DIR/lu.ptx" --cubin "$TEMP_DIR/lu.sm_86.cubin"

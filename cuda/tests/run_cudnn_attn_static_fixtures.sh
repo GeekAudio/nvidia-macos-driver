@@ -46,16 +46,20 @@ NVK_CUDNN_ATTN_F32_CUBIN="$TMP_DIR/fake.cubin" \
 "$TMP_DIR/cudnn-mha-training-oracle"
 
 VERIFY_CUBIN="$CUDA_DIR/kernels/cudnn/../cublaslt/verify_cubin.py"
+MHA_TRAINING_PTX="$TMP_DIR/mha_training_f32.ptx"
+"$CUDA_DIR/kernels/cudnn/build_mha_training_f32_ptx.sh" \
+  "$CUDA_DIR/kernels/cudnn/mha_training_f32.cu" "$MHA_TRAINING_PTX"
 for entry in \
-    nvk_cudnn_mha_train_forward_v1 \
-    nvk_cudnn_mha_train_output_v1 \
-    nvk_cudnn_mha_train_bwd_query_v1 \
-    nvk_cudnn_mha_train_bwd_kv_v1 \
-    nvk_cudnn_mha_train_bwd_reduce_q_v1 \
-    nvk_cudnn_mha_train_bwd_reduce_k_v1 \
-    nvk_cudnn_mha_train_bwd_reduce_v_v1 \
-    nvk_cudnn_mha_train_bwd_weights_v1; do
-  python3 "$VERIFY_CUBIN" --entry "$entry" --parameter-size 216 \
-    --ptx "$CUDA_DIR/kernels/cudnn/mha_training_f32.ptx" \
+    nvk_cudnn_mha_train_project_kv_v2 \
+    nvk_cudnn_mha_train_forward_v2 \
+    nvk_cudnn_mha_train_output_v2 \
+    nvk_cudnn_mha_train_bwd_query_v2 \
+    nvk_cudnn_mha_train_bwd_kv_v2 \
+    nvk_cudnn_mha_train_bwd_reduce_q_v2 \
+    nvk_cudnn_mha_train_bwd_reduce_k_v2 \
+    nvk_cudnn_mha_train_bwd_reduce_v_v2 \
+    nvk_cudnn_mha_train_bwd_weights_v2; do
+  python3 "$VERIFY_CUBIN" --entry "$entry" --parameter-size 320 \
+    --ptx "$MHA_TRAINING_PTX" \
     --cubin "$CUDA_DIR/kernels/cudnn/mha_training_f32.sm_86.cubin"
 done

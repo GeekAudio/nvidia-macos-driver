@@ -30,6 +30,9 @@ struct mha_seq_snapshot {
 };
 
 struct mha_reserve_layout {
+  size_t queries_projected;
+  size_t keys_projected;
+  size_t values_projected;
   size_t probabilities;
   size_t contexts;
   size_t dcontexts;
@@ -40,10 +43,23 @@ struct mha_reserve_layout {
   size_t total;
 };
 
+struct mha_weight_layout {
+  size_t q;
+  size_t k;
+  size_t v;
+  size_t o;
+  size_t q_bias;
+  size_t k_bias;
+  size_t v_bias;
+  size_t o_bias;
+  size_t total_elements;
+};
+
 struct mha_module_cache {
   CUcontext context;
   unsigned long long context_id;
   CUmodule module;
+  CUfunction project_kv;
   CUfunction forward;
   CUfunction output;
   CUfunction backward_query;
@@ -75,12 +91,16 @@ struct mha_training_record {
   int query_size;
   int key_size;
   int value_size;
+  int query_projection_size;
+  int key_projection_size;
+  int value_projection_size;
   int output_size;
   int max_query_time;
   int max_key_time;
   int max_batch;
   double scale;
-  bool use_output_bias;
+  bool use_projection_biases;
+  struct mha_weight_layout weights_layout;
   int *window_lo;
   int *window_hi;
   size_t window_count;
@@ -144,27 +164,32 @@ static cudnnStatus_t map_driver_error(CUresult result) {
 static bool descriptor_supported(const cudnnAttnDescriptor_t descriptor,
                                  unsigned *mode, int *heads, double *scale,
                                  int *q_size, int *k_size, int *v_size,
+                                 int *q_proj, int *k_proj, int *v_proj,
                                  int *o_size, int *max_q, int *max_k,
                                  int *max_batch, int *max_beam) {
   cudnnDataType_t data_type = (cudnnDataType_t)-1;
   cudnnDataType_t compute_type = (cudnnDataType_t)-1;
   cudnnMathType_t math_type = (cudnnMathType_t)-1;
   cudnnDropoutDescriptor_t attn_dropout = NULL, post_dropout = NULL;
-  int q_proj = -1, k_proj = -1, v_proj = -1;
   if (cudnnGetAttnDescriptor(descriptor, mode, heads, scale, &data_type,
                              &compute_type, &math_type, &attn_dropout,
-                             &post_dropout, q_size, k_size, v_size, &q_proj,
-                             &k_proj, &v_proj, o_size, max_q, max_k,
+                             &post_dropout, q_size, k_size, v_size, q_proj,
+                             k_proj, v_proj, o_size, max_q, max_k,
                              max_batch, max_beam) != CUDNN_STATUS_SUCCESS)
     return false;
   return data_type == CUDNN_DATA_FLOAT && compute_type == CUDNN_DATA_FLOAT &&
          (math_type == CUDNN_DEFAULT_MATH ||
           math_type == CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION) &&
-         !attn_dropout && !post_dropout && q_proj == 0 && k_proj == 0 &&
-         v_proj == 0 && *o_size > 0 && *q_size == *k_size && *heads > 0 &&
+         !attn_dropout && !post_dropout && *q_proj >= 0 &&
+         *q_proj == *k_proj && *v_proj >= 0 &&
+         (*q_proj != 0 || *q_size == *k_size) && *o_size > 0 && *heads > 0 &&
          *heads <= NVK_MHA_TRAINING_MAX_HEADS && *q_size > 0 &&
          *q_size <= NVK_MHA_TRAINING_MAX_VECTOR && *k_size > 0 &&
-         *v_size > 0 && *v_size <= NVK_MHA_TRAINING_MAX_VECTOR &&
+         *k_size <= NVK_MHA_TRAINING_MAX_VECTOR && *v_size > 0 &&
+         *v_size <= NVK_MHA_TRAINING_MAX_VECTOR &&
+         *q_proj <= NVK_MHA_TRAINING_MAX_VECTOR &&
+         *k_proj <= NVK_MHA_TRAINING_MAX_VECTOR &&
+         *v_proj <= NVK_MHA_TRAINING_MAX_VECTOR &&
          *o_size <= NVK_MHA_TRAINING_MAX_VECTOR && *max_q > 0 &&
          *max_q <= NVK_MHA_TRAINING_MAX_TIME && *max_k > 0 &&
          *max_k <= NVK_MHA_TRAINING_MAX_TIME && *max_batch > 0 &&
@@ -175,19 +200,25 @@ static bool descriptor_supported(const cudnnAttnDescriptor_t descriptor,
 
 static bool reserve_layout_for(size_t batch, size_t query_time,
                                size_t key_time, size_t heads,
-                               size_t query_size, size_t value_size,
+                               size_t query_size, size_t key_size,
+                               size_t value_size, size_t query_projection_size,
+                               size_t key_projection_size,
+                               size_t value_projection_size,
                                struct mha_reserve_layout *layout) {
+  const size_t q_width = query_projection_size ? query_projection_size : query_size;
+  const size_t k_width = key_projection_size ? key_projection_size : key_size;
+  const size_t v_width = value_projection_size ? value_projection_size : value_size;
   size_t rows, p_count, c_count, q_count, k_count, v_count, bytes;
   size_t cursor = 0;
   if (!layout || !checked_mul_size(batch, query_time, &rows) ||
       !checked_mul_size(rows, heads, &rows) ||
       !checked_mul_size(rows, key_time, &p_count) ||
-      !checked_mul_size(rows, value_size, &c_count) ||
-      !checked_mul_size(rows, query_size, &q_count) ||
+      !checked_mul_size(rows, v_width, &c_count) ||
+      !checked_mul_size(rows, q_width, &q_count) ||
       !checked_mul_size(batch, key_time, &rows) ||
       !checked_mul_size(rows, heads, &rows) ||
-      !checked_mul_size(rows, query_size, &k_count) ||
-      !checked_mul_size(rows, value_size, &v_count)) return false;
+      !checked_mul_size(rows, k_width, &k_count) ||
+      !checked_mul_size(rows, v_width, &v_count)) return false;
   memset(layout, 0, sizeof(*layout));
 #define RESERVE_SEGMENT(field, elements)                                      \
   do {                                                                         \
@@ -196,6 +227,9 @@ static bool reserve_layout_for(size_t batch, size_t query_time,
     if (!checked_mul_size((elements), sizeof(float), &bytes) ||                \
         !checked_add_size(cursor, bytes, &cursor)) return false;                \
   } while (0)
+  RESERVE_SEGMENT(queries_projected, q_count);
+  RESERVE_SEGMENT(keys_projected, k_count);
+  RESERVE_SEGMENT(values_projected, v_count);
   RESERVE_SEGMENT(probabilities, p_count);
   RESERVE_SEGMENT(contexts, c_count);
   RESERVE_SEGMENT(dcontexts, c_count);
@@ -462,6 +496,7 @@ static cudnnStatus_t ensure_module(struct mha_module_cache **out) {
       }                                                                         \
     }                                                                           \
   } while (0)
+  GET_KERNEL(project_kv, NVK_CUDNN_MHA_TRAINING_KERNEL_PROJECT_KV);
   GET_KERNEL(forward, NVK_CUDNN_MHA_TRAINING_KERNEL_FORWARD);
   GET_KERNEL(output, NVK_CUDNN_MHA_TRAINING_KERNEL_OUTPUT);
   GET_KERNEL(backward_query, NVK_CUDNN_MHA_TRAINING_KERNEL_BWD_QUERY);
@@ -534,14 +569,69 @@ static cudnnStatus_t get_context_and_stream(cudnnHandle_t handle,
   return CUDNN_STATUS_SUCCESS;
 }
 
+static bool append_weight_block(size_t *cursor, size_t heads, size_t rows,
+                                size_t columns, bool enabled,
+                                size_t *offset) {
+  size_t count = 0;
+  if (!cursor || !offset) return false;
+  *offset = *cursor;
+  if (!enabled) return true;
+  return checked_mul_size(heads, rows, &count) &&
+         checked_mul_size(count, columns, &count) &&
+         checked_add_size(*cursor, count, cursor);
+}
+
+static bool build_weight_layout(struct mha_training_record *r) {
+  if (!r || r->heads <= 0 || r->query_size <= 0 || r->key_size <= 0 ||
+      r->value_size <= 0 || r->query_projection_size < 0 ||
+      r->key_projection_size < 0 || r->value_projection_size < 0 ||
+      r->output_size <= 0)
+    return false;
+  const size_t heads = (size_t)r->heads;
+  const size_t q_width = (size_t)r->query_projection_size;
+  const size_t k_width = (size_t)r->key_projection_size;
+  const size_t v_width = (size_t)(r->value_projection_size
+                                      ? r->value_projection_size
+                                      : r->value_size);
+  size_t cursor = 0;
+  struct mha_weight_layout layout = {0};
+  if (!append_weight_block(&cursor, heads, q_width,
+                           (size_t)r->query_size, q_width != 0, &layout.q) ||
+      !append_weight_block(&cursor, heads, k_width,
+                           (size_t)r->key_size, k_width != 0, &layout.k) ||
+      !append_weight_block(&cursor, heads, (size_t)r->value_projection_size,
+                           (size_t)r->value_size,
+                           r->value_projection_size != 0, &layout.v) ||
+      !append_weight_block(&cursor, heads, (size_t)r->output_size, v_width,
+                           true, &layout.o) ||
+      !append_weight_block(&cursor, heads, q_width, 1,
+                           r->use_projection_biases && q_width != 0,
+                           &layout.q_bias) ||
+      !append_weight_block(&cursor, heads, k_width, 1,
+                           r->use_projection_biases && k_width != 0,
+                           &layout.k_bias) ||
+      !append_weight_block(&cursor, heads,
+                           (size_t)r->value_projection_size, 1,
+                           r->use_projection_biases && r->value_projection_size != 0,
+                           &layout.v_bias) ||
+      !append_weight_block(&cursor, heads, (size_t)r->output_size, 1,
+                           r->use_projection_biases, &layout.o_bias) ||
+      cursor > SIZE_MAX / sizeof(float))
+    return false;
+  layout.total_elements = cursor;
+  r->weights_layout = layout;
+  return true;
+}
+
 static cudnnStatus_t record_attn_descriptor(struct mha_training_record *record,
                                              cudnnAttnDescriptor_t desc) {
   unsigned mode = 0;
   int heads = 0, qs = 0, ks = 0, vs = 0, os = 0, maxq = 0, maxk = 0;
-  int maxb = 0, maxbeam = 0;
+  int maxb = 0, maxbeam = 0, qproj = 0, kproj = 0, vproj = 0;
   double scale = 0.0;
   if (!descriptor_supported(desc, &mode, &heads, &scale, &qs, &ks, &vs,
-                            &os, &maxq, &maxk, &maxb, &maxbeam))
+                            &qproj, &kproj, &vproj, &os, &maxq, &maxk, &maxb,
+                            &maxbeam))
     return CUDNN_STATUS_NOT_SUPPORTED;
   record->attn_desc = desc;
   record->attn_mode = mode;
@@ -549,28 +639,28 @@ static cudnnStatus_t record_attn_descriptor(struct mha_training_record *record,
   record->query_size = qs;
   record->key_size = ks;
   record->value_size = vs;
+  record->query_projection_size = qproj;
+  record->key_projection_size = kproj;
+  record->value_projection_size = vproj;
   record->output_size = os;
   record->max_query_time = maxq;
   record->max_key_time = maxk;
   record->max_batch = maxb;
   record->scale = scale;
-  record->use_output_bias = (mode & CUDNN_ATTN_ENABLE_PROJ_BIASES) != 0;
+  record->use_projection_biases = (mode & CUDNN_ATTN_ENABLE_PROJ_BIASES) != 0;
+  if (!build_weight_layout(record)) return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
   return reserve_layout_for((size_t)maxb, (size_t)maxq, (size_t)maxk,
-                            (size_t)heads, (size_t)qs, (size_t)vs,
-                            &record->layout)
+                            (size_t)heads, (size_t)qs, (size_t)ks,
+                            (size_t)vs, (size_t)qproj, (size_t)kproj,
+                            (size_t)vproj, &record->layout)
              ? CUDNN_STATUS_SUCCESS
              : CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
 }
 
 static size_t attn_weight_bytes(const struct mha_training_record *r) {
-  size_t matrix = 0, bias = 0, elements = 0;
-  if (!checked_mul_size((size_t)r->heads, (size_t)r->output_size, &matrix) ||
-      !checked_mul_size(matrix, (size_t)r->value_size, &matrix) ||
-      (r->use_output_bias &&
-       !checked_mul_size((size_t)r->heads, (size_t)r->output_size, &bias)) ||
-      !checked_add_size(matrix, bias, &elements) ||
-      elements > SIZE_MAX / sizeof(float)) return 0;
-  return elements * sizeof(float);
+  if (!r || r->weights_layout.total_elements > SIZE_MAX / sizeof(float))
+    return 0;
+  return r->weights_layout.total_elements * sizeof(float);
 }
 
 static cudnnStatus_t validate_shapes(const struct mha_training_record *r) {
@@ -597,7 +687,7 @@ static cudnnStatus_t validate_shapes(const struct mha_training_record *r) {
       memcmp(r->q.lengths, r->o.lengths, r->q.length_count * sizeof(int)) != 0 ||
       memcmp(r->k.lengths, r->v.lengths, r->k.length_count * sizeof(int)) != 0)
     return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
-  if (r->use_output_bias !=
+  if (r->use_projection_biases !=
       ((r->attn_mode & CUDNN_ATTN_ENABLE_PROJ_BIASES) != 0))
     return CUDNN_STATUS_BAD_PARAM;
   return CUDNN_STATUS_SUCCESS;
@@ -623,6 +713,9 @@ static nvk_cudnn_mha_training_f32_params make_params(
   p.query_lengths = (uint64_t)(uintptr_t)r->query_lengths_device;
   p.key_lengths = (uint64_t)(uintptr_t)r->key_lengths_device;
   const uintptr_t base = (uintptr_t)reserve;
+  p.queries_projected = base + r->layout.queries_projected;
+  p.keys_projected = base + r->layout.keys_projected;
+  p.values_projected = base + r->layout.values_projected;
   p.probabilities = base + r->layout.probabilities;
   p.contexts = base + r->layout.contexts;
   p.dcontexts = base + r->layout.dcontexts;
@@ -630,6 +723,14 @@ static nvk_cudnn_mha_training_f32_params make_params(
   p.dq_heads = base + r->layout.dq_heads;
   p.dk_heads = base + r->layout.dk_heads;
   p.dv_heads = base + r->layout.dv_heads;
+  p.q_matrix_offset = r->weights_layout.q;
+  p.k_matrix_offset = r->weights_layout.k;
+  p.v_matrix_offset = r->weights_layout.v;
+  p.o_matrix_offset = r->weights_layout.o;
+  p.q_bias_offset = r->weights_layout.q_bias;
+  p.k_bias_offset = r->weights_layout.k_bias;
+  p.v_bias_offset = r->weights_layout.v_bias;
+  p.o_bias_offset = r->weights_layout.o_bias;
   p.batch_size = (uint32_t)r->q.dimensions[CUDNN_SEQDATA_BATCH_DIM];
   p.query_time_size = (uint32_t)r->q.dimensions[CUDNN_SEQDATA_TIME_DIM];
   p.key_time_size = (uint32_t)r->k.dimensions[CUDNN_SEQDATA_TIME_DIM];
@@ -638,7 +739,10 @@ static nvk_cudnn_mha_training_f32_params make_params(
   p.key_size = (uint32_t)r->key_size;
   p.value_size = (uint32_t)r->value_size;
   p.output_size = (uint32_t)r->output_size;
-  p.use_output_bias = r->use_output_bias ? 1u : 0u;
+  p.query_projection_size = (uint32_t)r->query_projection_size;
+  p.key_projection_size = (uint32_t)r->key_projection_size;
+  p.value_projection_size = (uint32_t)r->value_projection_size;
+  p.use_projection_biases = r->use_projection_biases ? 1u : 0u;
   p.scale = (float)r->scale;
   return p;
 }
@@ -781,8 +885,15 @@ cudnnStatus_t nvk_cudnn_mha_training_forward(
   p.output = (uint64_t)(uintptr_t)out;
   p.residuals = (uint64_t)(uintptr_t)residuals;
   const uint64_t attn_tasks = (uint64_t)batch * (uint64_t)record->heads;
+  const uint64_t kv_projection_tasks =
+      (uint64_t)batch *
+      (uint64_t)record->k.dimensions[CUDNN_SEQDATA_TIME_DIM] *
+      (uint64_t)record->heads;
   const uint64_t output_tasks = (uint64_t)batch * (uint64_t)record->output_size;
+  status = launch(module->project_kv, kv_projection_tasks,
+                  module->max_grid_x, record->stream, &p);
   for (uint32_t qi = 0; qi < qtime; ++qi) {
+    if (status != CUDNN_STATUS_SUCCESS) break;
     p.query_time_index = qi;
     p.window_lo = (uint32_t)record->window_lo[qi];
     p.window_hi = (uint32_t)record->window_hi[qi];
@@ -838,6 +949,9 @@ static cudnnStatus_t acquire_record(cudnnHandle_t handle,
       status == CUDNN_STATUS_SUCCESS && current.attn_mode == record->attn_mode &&
       current.heads == record->heads && current.query_size == record->query_size &&
       current.key_size == record->key_size && current.value_size == record->value_size &&
+      current.query_projection_size == record->query_projection_size &&
+      current.key_projection_size == record->key_projection_size &&
+      current.value_projection_size == record->value_projection_size &&
       current.output_size == record->output_size &&
       current.max_query_time == record->max_query_time &&
       current.max_key_time == record->max_key_time &&
@@ -1064,11 +1178,7 @@ cudnnMultiHeadAttnBackwardWeights(
   p.dout = (uint64_t)(uintptr_t)dout;
   p.dweights = (uint64_t)(uintptr_t)dweights;
   p.add_grad = add_grad == CUDNN_WGRAD_MODE_ADD ? 1u : 0u;
-  const uint64_t tasks = (uint64_t)r->heads * (uint64_t)r->output_size *
-                         (uint64_t)r->value_size +
-                         (r->use_output_bias
-                              ? (uint64_t)r->heads * (uint64_t)r->output_size
-                              : 0u);
+  const uint64_t tasks = (uint64_t)r->weights_layout.total_elements;
   status = launch(module->backward_weights, tasks, module->max_grid_x,
                   r->stream, &p);
   if (status == CUDNN_STATUS_SUCCESS) {

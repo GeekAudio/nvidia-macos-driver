@@ -36,18 +36,29 @@ test -f "$CUDNN_LIBRARY"
 test -f "$CUDART_LIBRARY"
 test -f "$CUDA_DRIVER_LIBRARY"
 
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror -DNVK_TEST_OFFICIAL_HEADERS \
-    -I "$CUDA_INCLUDE_DIR" -I "$CUDNN_INCLUDE_DIR" -I "$SCRIPT_DIR" -I "$CUDA_DIR" \
-    "$SCRIPT_DIR/cudnn_mha_training_f32_gpu_regression.c" \
-    "$SCRIPT_DIR/cudnn_mha_training_f32_oracle.c" \
-    "$CUDNN_LIBRARY" "$CUDART_LIBRARY" -lm \
-    "$CUDA_DRIVER_LIBRARY" -pthread \
-    "$@" \
-    -o "$TEMP_DIR/cudnn_mha_training_f32_gpu_regression"
+build_fixture() {
+    name=$1
+    shift
+    "$CC" -std=c11 -O2 -Wall -Wextra -Werror -DNVK_TEST_OFFICIAL_HEADERS \
+        -I "$CUDA_INCLUDE_DIR" -I "$CUDNN_INCLUDE_DIR" -I "$SCRIPT_DIR" -I "$CUDA_DIR" \
+        "$@" \
+        "$SCRIPT_DIR/cudnn_mha_training_f32_gpu_regression.c" \
+        "$SCRIPT_DIR/cudnn_mha_training_f32_oracle.c" \
+        "$CUDNN_LIBRARY" "$CUDART_LIBRARY" -lm \
+        "$CUDA_DRIVER_LIBRARY" -pthread \
+        -Wl,-rpath,"$CUDNN_DIR" \
+        -o "$TEMP_DIR/cudnn_mha_training_f32_gpu_regression-$name"
+}
+
+build_fixture identity
+build_fixture qkv-projected \
+    -DNVK_MHA_TEST_KEY_DIM=2 -DNVK_MHA_TEST_Q_PROJ=4 \
+    -DNVK_MHA_TEST_K_PROJ=4 -DNVK_MHA_TEST_V_PROJ=3
 
 if [ "${NVK_MHA_GPU_FIXTURE_BUILD_ONLY:-0}" = 1 ]; then
-    file "$TEMP_DIR/cudnn_mha_training_f32_gpu_regression"
-    echo "PASS official cuDNN 9.28.1 MHA GPU fixture host link (GPU execution skipped)"
+    file "$TEMP_DIR/cudnn_mha_training_f32_gpu_regression-identity"
+    file "$TEMP_DIR/cudnn_mha_training_f32_gpu_regression-qkv-projected"
+    echo "PASS official cuDNN 9.28.1 identity/projected MHA fixture host links (GPU execution skipped)"
     exit 0
 fi
 
@@ -57,4 +68,9 @@ test -f "$TRAINING_CUBIN"
 DYLD_LIBRARY_PATH="$CUDNN_DIR:$CUDART_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
     NVK_CUDNN_ATTN_F32_CUBIN="$ATTN_CUBIN" \
     NVK_CUDNN_MHA_TRAINING_F32_CUBIN="$TRAINING_CUBIN" \
-    "$TEMP_DIR/cudnn_mha_training_f32_gpu_regression"
+    "$TEMP_DIR/cudnn_mha_training_f32_gpu_regression-identity"
+
+DYLD_LIBRARY_PATH="$CUDNN_DIR:$CUDART_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
+    NVK_CUDNN_ATTN_F32_CUBIN="$ATTN_CUBIN" \
+    NVK_CUDNN_MHA_TRAINING_F32_CUBIN="$TRAINING_CUBIN" \
+    "$TEMP_DIR/cudnn_mha_training_f32_gpu_regression-qkv-projected"

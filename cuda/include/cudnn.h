@@ -548,6 +548,9 @@ cudnnGetRNNDescriptor_v8(cudnnRNNDescriptor_t rnn_desc,
                          cudnnDropoutDescriptor_t *dropout_desc,
                          uint32_t *aux_flags);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnBuildRNNDynamic(cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
+                     int32_t mini_batch);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnRNNSetClip_v8(cudnnRNNDescriptor_t rnn_desc,
                    cudnnRNNClipMode_t clip_mode,
                    cudnnNanPropagation_t clip_nan_option, double left_clip,

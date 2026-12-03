@@ -19,15 +19,42 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef NVK_MHA_TEST_QUERY_DIM
+#define NVK_MHA_TEST_QUERY_DIM 3
+#endif
+#ifndef NVK_MHA_TEST_KEY_DIM
+#define NVK_MHA_TEST_KEY_DIM NVK_MHA_TEST_QUERY_DIM
+#endif
+#ifndef NVK_MHA_TEST_Q_PROJ
+#define NVK_MHA_TEST_Q_PROJ 0
+#endif
+#ifndef NVK_MHA_TEST_K_PROJ
+#define NVK_MHA_TEST_K_PROJ 0
+#endif
+#ifndef NVK_MHA_TEST_V_PROJ
+#define NVK_MHA_TEST_V_PROJ 0
+#endif
+
 enum {
   BATCH = 2,
   QUERY_TIME = 3,
   KEY_TIME = 4,
   HEADS = 2,
-  QUERY_SIZE = 3,
+  QUERY_SIZE = NVK_MHA_TEST_QUERY_DIM,
+  KEY_SIZE = NVK_MHA_TEST_KEY_DIM,
   VALUE_SIZE = 2,
   OUTPUT_SIZE = 3,
-  WEIGHT_COUNT = HEADS * OUTPUT_SIZE * VALUE_SIZE + HEADS * OUTPUT_SIZE
+  Q_PROJ = NVK_MHA_TEST_Q_PROJ,
+  K_PROJ = NVK_MHA_TEST_K_PROJ,
+  V_PROJ = NVK_MHA_TEST_V_PROJ,
+  Q_WIDTH = Q_PROJ ? Q_PROJ : QUERY_SIZE,
+  K_WIDTH = K_PROJ ? K_PROJ : KEY_SIZE,
+  V_WIDTH = V_PROJ ? V_PROJ : VALUE_SIZE,
+  WEIGHT_COUNT = HEADS * Q_PROJ * QUERY_SIZE +
+                 HEADS * K_PROJ * KEY_SIZE +
+                 HEADS * V_PROJ * VALUE_SIZE +
+                 HEADS * OUTPUT_SIZE * V_WIDTH +
+                 HEADS * (Q_PROJ + K_PROJ + V_PROJ + OUTPUT_SIZE)
 };
 
 struct gpu_case {
@@ -155,7 +182,7 @@ static void allocate_case(struct gpu_case *g, cudaStream_t stream,
   CUDNN(cudnnCreate(&g->handle));
   CUDNN(cudnnSetStream(g->handle, stream));
   g->queries = device_f32(BATCH * QUERY_TIME * QUERY_SIZE);
-  g->keys = device_f32(BATCH * KEY_TIME * QUERY_SIZE);
+  g->keys = device_f32(BATCH * KEY_TIME * KEY_SIZE);
   g->values = device_f32(BATCH * KEY_TIME * VALUE_SIZE);
   if (host_residual_batch)
     g->residuals = device_f32(BATCH * QUERY_TIME * OUTPUT_SIZE);
@@ -163,7 +190,7 @@ static void allocate_case(struct gpu_case *g, cudaStream_t stream,
   g->weights = device_f32(WEIGHT_COUNT);
   g->dout = device_f32(BATCH * QUERY_TIME * OUTPUT_SIZE);
   g->dqueries = device_f32(BATCH * QUERY_TIME * QUERY_SIZE);
-  g->dkeys = device_f32(BATCH * KEY_TIME * QUERY_SIZE);
+  g->dkeys = device_f32(BATCH * KEY_TIME * KEY_SIZE);
   g->dvalues = device_f32(BATCH * KEY_TIME * VALUE_SIZE);
   g->dweights = device_f32(WEIGHT_COUNT);
   CUDA(cudaMalloc((void **)&g->query_lengths, BATCH * sizeof(int)));
@@ -171,16 +198,16 @@ static void allocate_case(struct gpu_case *g, cudaStream_t stream,
   CUDA(cudaMalloc(&g->reserve, reserve_bytes));
 
   float packed_q[BATCH * QUERY_TIME * QUERY_SIZE];
-  float packed_k[BATCH * KEY_TIME * QUERY_SIZE];
+  float packed_k[BATCH * KEY_TIME * KEY_SIZE];
   float packed_v[BATCH * KEY_TIME * VALUE_SIZE];
   float packed_residual[BATCH * QUERY_TIME * OUTPUT_SIZE];
   float packed_dout[BATCH * QUERY_TIME * OUTPUT_SIZE];
   pack_time_major(host_q_batch, packed_q, QUERY_TIME, BATCH, QUERY_SIZE);
-  pack_time_major(host_k_batch, packed_k, KEY_TIME, BATCH, QUERY_SIZE);
+  pack_time_major(host_k_batch, packed_k, KEY_TIME, BATCH, KEY_SIZE);
   pack_time_major(host_v_batch, packed_v, KEY_TIME, BATCH, VALUE_SIZE);
   pack_time_major(host_dout_batch, packed_dout, QUERY_TIME, BATCH, OUTPUT_SIZE);
   copy_f32_to_device(g->queries, packed_q, BATCH * QUERY_TIME * QUERY_SIZE);
-  copy_f32_to_device(g->keys, packed_k, BATCH * KEY_TIME * QUERY_SIZE);
+  copy_f32_to_device(g->keys, packed_k, BATCH * KEY_TIME * KEY_SIZE);
   copy_f32_to_device(g->values, packed_v, BATCH * KEY_TIME * VALUE_SIZE);
   if (host_residual_batch) {
     pack_time_major(host_residual_batch, packed_residual, QUERY_TIME, BATCH,
@@ -196,7 +223,7 @@ static void allocate_case(struct gpu_case *g, cudaStream_t stream,
                   cudaMemcpyHostToDevice));
   float initial_output[BATCH * QUERY_TIME * OUTPUT_SIZE];
   float initial_gradients[BATCH * QUERY_TIME * QUERY_SIZE];
-  float initial_key_gradients[BATCH * KEY_TIME * QUERY_SIZE];
+  float initial_key_gradients[BATCH * KEY_TIME * KEY_SIZE];
   float initial_value_gradients[BATCH * KEY_TIME * VALUE_SIZE];
   float initial_weight_gradients[WEIGHT_COUNT];
   for (size_t i = 0; i < sizeof(initial_output) / sizeof(float); ++i)
@@ -214,7 +241,7 @@ static void allocate_case(struct gpu_case *g, cudaStream_t stream,
   copy_f32_to_device(g->dqueries, initial_gradients,
                      BATCH * QUERY_TIME * QUERY_SIZE);
   copy_f32_to_device(g->dkeys, initial_key_gradients,
-                     BATCH * KEY_TIME * QUERY_SIZE);
+                     BATCH * KEY_TIME * KEY_SIZE);
   copy_f32_to_device(g->dvalues, initial_value_gradients,
                      BATCH * KEY_TIME * VALUE_SIZE);
   copy_f32_to_device(g->dweights, initial_weight_gradients, WEIGHT_COUNT);
@@ -256,7 +283,7 @@ static void download_case(struct gpu_case *g, float *out_batch,
                           float *dw) {
   float out_time[BATCH * QUERY_TIME * OUTPUT_SIZE];
   float dq_time[BATCH * QUERY_TIME * QUERY_SIZE];
-  float dk_time[BATCH * KEY_TIME * QUERY_SIZE];
+  float dk_time[BATCH * KEY_TIME * KEY_SIZE];
   float dv_time[BATCH * KEY_TIME * VALUE_SIZE];
   CUDA(cudaMemcpy(out_time, g->output, sizeof(out_time), cudaMemcpyDeviceToHost));
   CUDA(cudaMemcpy(dq_time, g->dqueries, sizeof(dq_time), cudaMemcpyDeviceToHost));
@@ -266,7 +293,7 @@ static void download_case(struct gpu_case *g, float *out_batch,
                   cudaMemcpyDeviceToHost));
   unpack_time_major(out_time, out_batch, QUERY_TIME, BATCH, OUTPUT_SIZE);
   unpack_time_major(dq_time, dq_batch, QUERY_TIME, BATCH, QUERY_SIZE);
-  unpack_time_major(dk_time, dk_batch, KEY_TIME, BATCH, QUERY_SIZE);
+  unpack_time_major(dk_time, dk_batch, KEY_TIME, BATCH, KEY_SIZE);
   unpack_time_major(dv_time, dv_batch, KEY_TIME, BATCH, VALUE_SIZE);
 }
 
@@ -288,7 +315,7 @@ int main(void) {
   const int lo[QUERY_TIME] = {0, 1, 0};
   const int hi[QUERY_TIME] = {KEY_TIME, INT32_MAX, 3};
   float host_q[BATCH * QUERY_TIME * QUERY_SIZE];
-  float host_k[BATCH * KEY_TIME * QUERY_SIZE];
+  float host_k[BATCH * KEY_TIME * KEY_SIZE];
   float host_v[BATCH * KEY_TIME * VALUE_SIZE];
   float host_residual[BATCH * QUERY_TIME * OUTPUT_SIZE];
   float host_dout[BATCH * QUERY_TIME * OUTPUT_SIZE];
@@ -302,28 +329,29 @@ int main(void) {
     host_residual[i] = ((int)(i * 11u % 13u) - 6) * 0.029f;
   for (size_t i = 0; i < sizeof(host_dout) / sizeof(float); ++i)
     host_dout[i] = ((int)(i * 13u % 17u) - 8) * 0.047f;
-  const float host_weights[WEIGHT_COUNT] = {
-      0.17f, -0.31f, 0.43f, 0.29f, -0.23f, 0.37f,
-      -0.41f, 0.19f, 0.33f, -0.27f, 0.21f, 0.39f,
-      -0.14f, 0.08f, 0.11f, -0.05f, 0.19f, -0.12f};
+  float host_weights[WEIGHT_COUNT];
+  for (size_t i = 0; i < WEIGHT_COUNT; ++i)
+    host_weights[i] = ((int)(i * 17u % 29u) - 14) * 0.019f;
 
   struct nvk_mha_training_f32_case oracle = {
       .batch = BATCH, .query_time = QUERY_TIME, .key_time = KEY_TIME,
-      .heads = HEADS, .query_size = QUERY_SIZE, .key_size = QUERY_SIZE,
-      .value_size = VALUE_SIZE, .output_size = OUTPUT_SIZE, .scale = 0.41f,
+      .heads = HEADS, .query_size = QUERY_SIZE, .key_size = KEY_SIZE,
+      .value_size = VALUE_SIZE, .query_projection_size = Q_PROJ,
+      .key_projection_size = K_PROJ, .value_projection_size = V_PROJ,
+      .output_size = OUTPUT_SIZE, .scale = 0.41f,
       .query_lengths = q_lengths, .key_lengths = k_lengths,
       .window_lo = lo, .window_hi = hi, .queries = host_q, .keys = host_k,
-      .values = host_v, .weights = host_weights, .use_output_bias = 1};
+      .values = host_v, .weights = host_weights, .use_biases = 1};
   const size_t tape_bytes = nvk_mha_training_f32_tape_bytes(&oracle);
   float *tape_memory = malloc(tape_bytes);
   if (!tape_memory) fail("CPU oracle", "training tape allocation failed");
-  struct nvk_mha_training_f32_tape tape = {
-      .probabilities = tape_memory,
-      .contexts = tape_memory + (size_t)BATCH * QUERY_TIME * HEADS * KEY_TIME};
+  struct nvk_mha_training_f32_tape tape;
+  if (!nvk_mha_training_f32_tape_bind(&oracle, tape_memory, tape_bytes, &tape))
+    fail("CPU oracle", "training tape layout failed");
   float expected_train_output[BATCH * QUERY_TIME * OUTPUT_SIZE];
   float expected_inference_output[BATCH * QUERY_TIME * OUTPUT_SIZE];
   float expected_dq[BATCH * QUERY_TIME * QUERY_SIZE];
-  float expected_dk[BATCH * KEY_TIME * QUERY_SIZE];
+  float expected_dk[BATCH * KEY_TIME * KEY_SIZE];
   float expected_dv[BATCH * KEY_TIME * VALUE_SIZE];
   float expected_dw[WEIGHT_COUNT];
   if (!nvk_mha_training_f32_forward(&oracle, &tape, NULL,
@@ -344,7 +372,7 @@ int main(void) {
   CUDNN(cudnnSetAttnDescriptor(
       attn, CUDNN_ATTN_ENABLE_PROJ_BIASES, HEADS, 0.41, CUDNN_DATA_FLOAT,
       CUDNN_DATA_FLOAT, CUDNN_DEFAULT_MATH, NULL, NULL, QUERY_SIZE,
-      QUERY_SIZE, VALUE_SIZE, 0, 0, 0, OUTPUT_SIZE, QUERY_TIME, KEY_TIME,
+      KEY_SIZE, VALUE_SIZE, Q_PROJ, K_PROJ, V_PROJ, OUTPUT_SIZE, QUERY_TIME, KEY_TIME,
       BATCH, 1));
 
   cudaStream_t stream_a = NULL, stream_b = NULL;
@@ -368,7 +396,7 @@ int main(void) {
   cudnnSeqDataDescriptor_t q_desc = NULL, k_desc = NULL;
   cudnnSeqDataDescriptor_t v_desc = NULL, o_desc = NULL;
   set_sequence(&q_desc, QUERY_TIME, QUERY_SIZE, q_lengths);
-  set_sequence(&k_desc, KEY_TIME, QUERY_SIZE, k_lengths);
+  set_sequence(&k_desc, KEY_TIME, KEY_SIZE, k_lengths);
   set_sequence(&v_desc, KEY_TIME, VALUE_SIZE, k_lengths);
   set_sequence(&o_desc, QUERY_TIME, OUTPUT_SIZE, q_lengths);
 
@@ -432,8 +460,8 @@ int main(void) {
   float actual_out_b[BATCH * QUERY_TIME * OUTPUT_SIZE];
   float actual_dq_a[BATCH * QUERY_TIME * QUERY_SIZE];
   float actual_dq_b[BATCH * QUERY_TIME * QUERY_SIZE];
-  float actual_dk_a[BATCH * KEY_TIME * QUERY_SIZE];
-  float actual_dk_b[BATCH * KEY_TIME * QUERY_SIZE];
+  float actual_dk_a[BATCH * KEY_TIME * KEY_SIZE];
+  float actual_dk_b[BATCH * KEY_TIME * KEY_SIZE];
   float actual_dv_a[BATCH * KEY_TIME * VALUE_SIZE];
   float actual_dv_b[BATCH * KEY_TIME * VALUE_SIZE];
   float actual_dw_set[WEIGHT_COUNT], actual_dw_add[WEIGHT_COUNT];
@@ -449,29 +477,21 @@ int main(void) {
   compare_all("stream-a/dqueries", actual_dq_a, expected_dq,
               BATCH * QUERY_TIME * QUERY_SIZE);
   compare_all("stream-a/dkeys", actual_dk_a, expected_dk,
-              BATCH * KEY_TIME * QUERY_SIZE);
+              BATCH * KEY_TIME * KEY_SIZE);
   compare_all("stream-a/dvalues", actual_dv_a, expected_dv,
               BATCH * KEY_TIME * VALUE_SIZE);
   compare_all("stream-b/dqueries", actual_dq_b, expected_dq,
               BATCH * QUERY_TIME * QUERY_SIZE);
   compare_all("stream-b/dkeys", actual_dk_b, expected_dk,
-              BATCH * KEY_TIME * QUERY_SIZE);
+              BATCH * KEY_TIME * KEY_SIZE);
   compare_all("stream-b/dvalues", actual_dv_b, expected_dv,
               BATCH * KEY_TIME * VALUE_SIZE);
   memcpy(expected_dw_add, expected_dw, sizeof(expected_dw_add));
   for (size_t i = 0; i < WEIGHT_COUNT; ++i) expected_dw_add[i] += 0.25f;
-  compare_all("stream-a/dweights-set/matrix", actual_dw_set, expected_dw,
-              HEADS * OUTPUT_SIZE * VALUE_SIZE);
-  compare_all("stream-a/dweights-set/bias",
-              actual_dw_set + HEADS * OUTPUT_SIZE * VALUE_SIZE,
-              expected_dw + HEADS * OUTPUT_SIZE * VALUE_SIZE,
-              HEADS * OUTPUT_SIZE);
-  compare_all("stream-b/dweights-add/matrix", actual_dw_add, expected_dw_add,
-              HEADS * OUTPUT_SIZE * VALUE_SIZE);
-  compare_all("stream-b/dweights-add/bias",
-              actual_dw_add + HEADS * OUTPUT_SIZE * VALUE_SIZE,
-              expected_dw_add + HEADS * OUTPUT_SIZE * VALUE_SIZE,
-              HEADS * OUTPUT_SIZE);
+  compare_all("stream-a/dweights-set/all Q/K/V/O matrices and biases",
+              actual_dw_set, expected_dw, WEIGHT_COUNT);
+  compare_all("stream-b/dweights-add/all Q/K/V/O matrices and biases",
+              actual_dw_add, expected_dw_add, WEIGHT_COUNT);
 
   /* The inference call above must still match and must not consume reserve state. */
   float inference_packed[BATCH * QUERY_TIME * OUTPUT_SIZE];
@@ -500,15 +520,11 @@ int main(void) {
   compare_all("reserve-reuse/dqueries", actual_dq_a, expected_dq,
               BATCH * QUERY_TIME * QUERY_SIZE);
   compare_all("reserve-reuse/dkeys", actual_dk_a, expected_dk,
-              BATCH * KEY_TIME * QUERY_SIZE);
+              BATCH * KEY_TIME * KEY_SIZE);
   compare_all("reserve-reuse/dvalues", actual_dv_a, expected_dv,
               BATCH * KEY_TIME * VALUE_SIZE);
-  compare_all("reserve-reuse/dweights-set/matrix", actual_dw_set,
-              expected_dw, HEADS * OUTPUT_SIZE * VALUE_SIZE);
-  compare_all("reserve-reuse/dweights-set/bias",
-              actual_dw_set + HEADS * OUTPUT_SIZE * VALUE_SIZE,
-              expected_dw + HEADS * OUTPUT_SIZE * VALUE_SIZE,
-              HEADS * OUTPUT_SIZE);
+  compare_all("reserve-reuse/dweights-set/all Q/K/V/O matrices and biases",
+              actual_dw_set, expected_dw, WEIGHT_COUNT);
   puts("PASS MHA FP32 training, backward gradients, ADD/SET and two-stream reserve lifecycle");
 
   free_case(&a); free_case(&b);

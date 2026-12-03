@@ -496,21 +496,20 @@ one right-hand side. Workspace queries return zero.
 
 ### cuSOLVER dense LU
 
-The typed `cusolverDn{S,D}getrf_bufferSize`, `getrf`, and `getrs` calls
-and their X and deprecated generic equivalents launch four native
-`sm_86` kernels. GETRF overwrites an M×N column-major array with L and U.
+The typed `cusolverDn{S,D,C,Z}getrf_bufferSize`, `getrf`, and `getrs` calls
+launch native `sm_86` kernels. The X and deprecated generic interfaces
+support S/D. GETRF overwrites an M×N column-major array with L and U.
 It stores `min(M,N)` one-based row pivots in device memory, using 32-bit
 indices for the typed API and 64-bit indices for the generic APIs. Passing
 a null pivot array selects unpivoted factorization. A singular matrix
 reports the first zero pivot in `devInfo`.
 
 GETRS overwrites multiple right-hand sides using the supplied square LU
-factor. It supports N, T, and real C operations. The pivot input may be
+factor. It supports N, T, and C operations. The pivot input may be
 null for a factorization without row swaps. The GPU checks pivot ranges
 before any writes to B. Both operations preserve leading-dimension padding
 and route work to the handle stream. The workspace queries report zero.
-`cusolverDnSetAdvOptions` accepts `CUSOLVER_ALG_0`; alternate algorithms
-and complex data remain open.
+`cusolverDnSetAdvOptions` accepts `CUSOLVER_ALG_0`.
 
 Clients compiled with the NVIDIA cuSOLVER 11.7.5.82 headers verified the
 typed, X, and deprecated APIs on the RTX 3080 against CPU references for
@@ -519,6 +518,9 @@ solves with 131 right-hand sides, including an FP64 137×137 system and two
 CUDA Graph replays. They checked event-ordered transfers, pivot indexing,
 padding, the singular pivot, and malformed device pivot arrays with all
 right-hand sides preserved.
+Official-header C/Z tests passed pivoted N/T/C and unpivoted N solves on
+RTX 3080.
+[Complex LU regression](tests/cusolver_complex_lu_gpu.c)
 [Hardware test](tests/cusolver_lu.c) · [NVIDIA XGETRF](https://docs.nvidia.com/cuda/archive/12.9.2/cusolver/index.html#cusolverdnxgetrf)
 
 The unmodified NVIDIA typed and X examples also ran with the expected
@@ -754,7 +756,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 232 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The seven pending exports belong to dynamic RNN building, folded-convolution descriptors, divisive normalization and long FFT causal Conv1d. The following sections describe operation, type and layout coverage. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 236 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The three pending exports are the folded convolution descriptor helper and the two divisive normalization functions. The following sections describe operation, type and layout coverage. [Export audit](tests/audit-cudnn-exports.py)
 
 The 12 legacy FusedOps entry points support the plan and parameter-pack
 lifecycle for `CUDNN_FUSED_BN_FINALIZE_STATISTICS_INFERENCE`. The RTX 3080
@@ -841,14 +843,16 @@ non-default sequence axes, variable lengths, clipped attention windows and
 single-query execution. Inference buffer queries omit the training reserve
 size output. Weight queries cover projections and biases, with a null
 address and zero tensor metadata for disabled weights.
-FP32 training supports packed time/batch/beam/vector sequences with one beam,
-identity Q/K/V projections, an output projection and optional output bias,
-and dropout disabled. Forward saves a caller-allocated reserve.
+FP32 training supports packed time/batch/beam/vector sequences with one beam
+and dropout disabled. Training accepts identity or enabled Q/K/V projections,
+matching projected query and key widths, an output projection and optional
+projection biases. Forward saves intermediates in caller-allocated reserve.
 `cudnnMultiHeadAttnBackwardData` computes dQ, dK and dV.
-`cudnnMultiHeadAttnBackwardWeights` computes the output matrix and bias
+`cudnnMultiHeadAttnBackwardWeights` computes enabled matrix and bias
 gradients with ADD or SET, after backward data on the forward stream.
-RTX 3080 tests compare two streams against a CPU reference, including
-reserve reuse and the inference path.
+RTX 3080 tests built with the official headers compare identity and projected
+configurations with a CPU reference, including two independent streams,
+reserve reuse and inference.
 [Legacy MHA test](tests/cudnn_attn_f32_gpu_regression.c) · [NVIDIA cuDNN Advanced API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.1/api/cudnn-adv-library.html)
 [Legacy MHA training regression](tests/cudnn_mha_training_f32_gpu_regression.c)
 
@@ -888,6 +892,16 @@ case against a CPU oracle, all seven filter widths from 128 through 8,192,
 and both cold-capture rejection and warm-plan replay.
 [Forward regression](tests/cudnn_fft_causal_conv1d_gpu.c) · [Backward regression](tests/cudnn_fft_causal_conv1d_backward_gpu.c) · [NVIDIA FFT causal Conv1d](https://docs.nvidia.com/cudnn/operations/FFTCausalConv1d/)
 
+FP32 LongFFT causal Conv1d supports the size query, forward and backward
+for contiguous tensors with equal sequence and filter lengths. Lengths
+are powers of two from 4,096 through 8,388,608 on sm_86. Forward saves the
+signal and filter spectra in caller-allocated reserve. Backward reads that
+reserve and writes both gradients. The RTX 3080 fixture compares outputs
+and gradients to a CPU reference at length 4,096, tests an event dependency
+between two streams, and replays a warmed CUDA Graph.
+Separate impulse tests passed at lengths 65,536, 1,048,576 and 8,388,608.
+[LongFFT GPU regression](tests/cudnn_longfft_causal_conv1d_gpu.c)
+
 Legacy RNN descriptor creation, configuration, clip settings and queries
 support host-side metadata for FP16, FP32 and FP64 data descriptors.
 Rank-three tensor descriptors round-trip dimensions and strides, including
@@ -902,6 +916,15 @@ It exercises explicit device lengths, lengths from the descriptor, and full
 lengths supplied by default. The reference tests include zero-length and
 padded sequences.
 [TANH inference](tests/cudnn_rnn_tanh_f32_cuda.c) · [TANH training](tests/cudnn_rnn_tanh_training_f32_cuda.c)
+
+`cudnnBuildRNNDynamic` supports FP32 `PERSIST_DYNAMIC` TANH inference
+for a single unidirectional layer with fixed sequence lengths. NVRTC
+compiles a CUBIN specialized for the current GPU and minibatch.
+`cudnnRNNForward` uses the compiled kernel for that minibatch. The official
+header fixture tests repeated builds, minibatch matching, full-length sequence
+outputs and final states on RTX 3080. The dynamic path uses the SDK's NVRTC
+compiler cache. Standard TANH training continues to use its prebuilt kernels.
+[Dynamic RNN GPU regression](tests/cudnn_rnn_dynamic_f32_cuda.c)
 
 LSTM inference and training support FP32, one layer, one direction, double
 bias, no projection, and sequence-major unpacked data. For variable lengths,
@@ -1217,9 +1240,9 @@ PyTorch CUDA objects and the Darwin linker for executables, dylibs and
 bundles. The ABI probe matches five `TensorBase::const_data_ptr` references
 against an Apple Clang C++ object. The patched PyTorch discovery probe loads
 the CUDA Runtime and cuDNN and verifies a 513-element GPU vector result.
-The link comparison over 348 fixed CUDA objects resolves 18 additional
-cuBLAS, cuSOLVER and cuSPARSE references. The full `libtorch_cuda` link
-still has 121 unresolved symbols in that comparison.
+The link comparison over 348 fixed CUDA objects resolves six additional
+cuSOLVER references through complex LU factorization and solve. The
+comparison has 115 unresolved symbols remaining.
 [Build and test](tests/pytorch-toolchain/README.md)
 
 ### PyTorch ATen Hardshrink

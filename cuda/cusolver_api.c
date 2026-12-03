@@ -3,8 +3,11 @@
 #include "include/cuda_runtime_api.h"
 #include "include/cusolverDn.h"
 #include "kernels/cusolver/cholesky_abi.h"
+#include "kernels/cusolver/complex_gesvd_abi.h"
 #include "kernels/cusolver/complex_unmqr_abi.h"
 #include "kernels/cusolver/eigen_abi.h"
+#include "kernels/cusolver/gesvd_abi.h"
+#include "kernels/cusolver/gesvda_abi.h"
 #include "kernels/cusolver/geqrf_abi.h"
 #include "kernels/cusolver/lu_abi.h"
 #include "kernels/cusolver/orgqr_abi.h"
@@ -36,6 +39,8 @@ enum solver_kernel {
     EIGEN_S32, EIGEN_S64, EIGEN_C32, EIGEN_C64,
     EIGEN_JACOBI_S32, EIGEN_JACOBI_S64,
     EIGEN_JACOBI_C32, EIGEN_JACOBI_C64,
+    GESVD_F32, GESVD_F64, GESVD_C32, GESVD_C64,
+    GESVDA_S32, GESVDA_S64, GESVDA_C32, GESVDA_C64,
     SOLVER_KERNEL_COUNT
 };
 
@@ -44,6 +49,8 @@ enum solver_image {
     POTRI_IMAGE, COMPLEX_CHOLESKY_IMAGE, COMPLEX_QR_IMAGE,
     COMPLEX_ORGQR_IMAGE, COMPLEX_UNMQR_IMAGE,
     EIGEN_IMAGE,
+    GESVD_IMAGE, COMPLEX_GESVD_IMAGE,
+    GESVDA_IMAGE,
     SOLVER_IMAGE_COUNT
 };
 
@@ -151,6 +158,32 @@ static const struct {
             [EIGEN_JACOBI_S64] = "nvk_cusolver_dsyevj",
             [EIGEN_JACOBI_C32] = "nvk_cusolver_cheevj",
             [EIGEN_JACOBI_C64] = "nvk_cusolver_zheevj"
+        }
+    },
+    [GESVD_IMAGE] = {
+        "NVK_CUSOLVER_GESVD_CUBIN", "gesvd.sm_86.cubin",
+        NVK_CUSOLVER_GESVD_THREADS,
+        .entries = {
+            [GESVD_F32] = "nvk_cusolver_sgesvd",
+            [GESVD_F64] = "nvk_cusolver_dgesvd"
+        }
+    },
+    [COMPLEX_GESVD_IMAGE] = {
+        "NVK_CUSOLVER_COMPLEX_GESVD_CUBIN", "complex_gesvd.sm_86.cubin",
+        NVK_CUSOLVER_COMPLEX_GESVD_THREADS,
+        .entries = {
+            [GESVD_C32] = "nvk_cusolver_cgesvd",
+            [GESVD_C64] = "nvk_cusolver_zgesvd"
+        }
+    },
+    [GESVDA_IMAGE] = {
+        "NVK_CUSOLVER_GESVDA_CUBIN", "gesvda.sm_86.cubin",
+        NVK_CUSOLVER_GESVDA_THREADS,
+        .entries = {
+            [GESVDA_S32] = "nvk_cusolver_sgesvda_f32",
+            [GESVDA_S64] = "nvk_cusolver_sgesvda_f64",
+            [GESVDA_C32] = "nvk_cusolver_sgesvda_c32",
+            [GESVDA_C64] = "nvk_cusolver_sgesvda_c64"
         }
     }
 };
@@ -2209,6 +2242,428 @@ DEFINE_REAL_GEQRF(S, float, CUDA_R_32F)
 DEFINE_REAL_GEQRF(D, double, CUDA_R_64F)
 #undef DEFINE_REAL_GEQRF
 
+static bool gesvd_valid_job(signed char job)
+{
+    return job == 'A' || job == 'S' || job == 'O' || job == 'N';
+}
+
+static int gesvd_shape_error(signed char jobu, signed char jobvt,
+                             int m, int n, int lda, int ldu, int ldvt)
+{
+    if (!gesvd_valid_job(jobu))
+        return 1;
+    if (!gesvd_valid_job(jobvt) || (jobu == 'O' && jobvt == 'O'))
+        return 2;
+    if (m < 0)
+        return 3;
+    if (n < 0 || n > m)
+        return 4;
+    if (lda < (m ? m : 1))
+        return 6;
+    if (ldu < (m ? m : 1))
+        return 10;
+    if (ldvt < (n ? n : 1))
+        return 12;
+    return 0;
+}
+
+static size_t gesvd_workspace_elements(int m, int n)
+{
+    return (size_t)m * (size_t)n + (size_t)n * (size_t)n;
+}
+
+static bool separate_info_many(int *info, const void *const *pointers,
+                               size_t pointer_count)
+{
+    CUdeviceptr base;
+    size_t size;
+    if (!device_span(info, sizeof(*info), _Alignof(int)) ||
+        cuMemGetAddressRange_v2(&base, &size, (CUdeviceptr)(uintptr_t)info) != CUDA_SUCCESS)
+        return false;
+    const uintptr_t begin = (uintptr_t)base;
+    for (size_t i = 0; i < pointer_count; ++i) {
+        const uintptr_t address = (uintptr_t)pointers[i];
+        if (address && address >= begin && address - begin < size)
+            return false;
+    }
+    return true;
+}
+
+static cusolverStatus_t gesvd_invalid_argument(cusolverDnHandle_t handle, int *info,
+                                               int position,
+                                               const void *const *pointers,
+                                               size_t pointer_count)
+{
+    if (separate_info_many(info, pointers, pointer_count))
+        (void)write_info(handle, info, -position);
+    return CUSOLVER_STATUS_INVALID_VALUE;
+}
+
+static cusolverStatus_t gesvd_buffer_size(cusolverDnHandle_t handle,
+                                          int m, int n, int *lwork)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (m < 0 || n < 0 || n > m)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    if ((uint32_t)m > NVK_CUSOLVER_GESVD_MAX_M ||
+        (uint32_t)n > NVK_CUSOLVER_GESVD_MAX_N)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    const size_t required = gesvd_workspace_elements(m, n);
+    if (required > INT_MAX)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    *lwork = (int)required;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+static cusolverStatus_t gesvd(cusolverDnHandle_t handle,
+                              signed char jobu, signed char jobvt,
+                              int m, int n, void *a, int lda, void *s,
+                              void *u, int ldu, void *vt, int ldvt,
+                              void *workspace, int lwork, void *rwork,
+                              cudaDataType type, int *info)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+
+    const void *all_pointers[] = {a, s, u, vt, workspace, rwork};
+    const int argument = gesvd_shape_error(jobu, jobvt, m, n, lda, ldu, ldvt);
+    if (argument)
+        return gesvd_invalid_argument(handle, info, argument,
+                                      all_pointers, sizeof(all_pointers) / sizeof(all_pointers[0]));
+    if ((uint32_t)m > NVK_CUSOLVER_GESVD_MAX_M ||
+        (uint32_t)n > NVK_CUSOLVER_GESVD_MAX_N)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    if (lwork < 0)
+        return gesvd_invalid_argument(handle, info, 13,
+                                      all_pointers, sizeof(all_pointers) / sizeof(all_pointers[0]));
+
+    const size_t width = scalar_width(type);
+    if (!width)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    if (!device_span(info, sizeof(*info), _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    const size_t required_elements = gesvd_workspace_elements(m, n);
+    if ((size_t)lwork < required_elements)
+        return gesvd_invalid_argument(handle, info, 13,
+                                      all_pointers, sizeof(all_pointers) / sizeof(all_pointers[0]));
+    if ((size_t)lwork > SIZE_MAX / width)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+
+    size_t a_bytes = 0, s_bytes = 0, u_bytes = 0, vt_bytes = 0, rwork_bytes = 0;
+    const size_t workspace_bytes = (size_t)lwork * width;
+    if (m && n && !matrix_span(a, m, n, lda, width, &a_bytes))
+        return gesvd_invalid_argument(handle, info, 5,
+                                      all_pointers, sizeof(all_pointers) / sizeof(all_pointers[0]));
+    if (n && !device_span(s, (size_t)n * width, width))
+        return gesvd_invalid_argument(handle, info, 7,
+                                      all_pointers, sizeof(all_pointers) / sizeof(all_pointers[0]));
+    s_bytes = (size_t)n * width;
+    if (n && (jobu == 'A' || jobu == 'S')) {
+        const int u_columns = jobu == 'A' ? m : n;
+        if (!matrix_span(u, m, u_columns, ldu, width, &u_bytes))
+            return gesvd_invalid_argument(handle, info, 8,
+                                          all_pointers, sizeof(all_pointers) / sizeof(all_pointers[0]));
+    }
+    if (n && (jobvt == 'A' || jobvt == 'S')) {
+        if (!matrix_span(vt, n, n, ldvt, width, &vt_bytes))
+            return gesvd_invalid_argument(handle, info, 10,
+                                          all_pointers, sizeof(all_pointers) / sizeof(all_pointers[0]));
+    }
+    if (!device_span(workspace, workspace_bytes, width))
+        return gesvd_invalid_argument(handle, info, 12,
+                                      all_pointers, sizeof(all_pointers) / sizeof(all_pointers[0]));
+    if (rwork && n > 1) {
+        rwork_bytes = (size_t)(n - 1) * width;
+        if (!device_span(rwork, rwork_bytes, width))
+            return gesvd_invalid_argument(handle, info, 14,
+                                          all_pointers, sizeof(all_pointers) / sizeof(all_pointers[0]));
+    }
+
+    const bool alias = overlaps(info, sizeof(*info), a, a_bytes) ||
+        overlaps(info, sizeof(*info), s, s_bytes) ||
+        overlaps(info, sizeof(*info), u, u_bytes) ||
+        overlaps(info, sizeof(*info), vt, vt_bytes) ||
+        overlaps(info, sizeof(*info), workspace, workspace_bytes) ||
+        overlaps(info, sizeof(*info), rwork, rwork_bytes) ||
+        overlaps(a, a_bytes, s, s_bytes) || overlaps(a, a_bytes, u, u_bytes) ||
+        overlaps(a, a_bytes, vt, vt_bytes) || overlaps(a, a_bytes, workspace, workspace_bytes) ||
+        overlaps(a, a_bytes, rwork, rwork_bytes) || overlaps(s, s_bytes, u, u_bytes) ||
+        overlaps(s, s_bytes, vt, vt_bytes) || overlaps(s, s_bytes, workspace, workspace_bytes) ||
+        overlaps(s, s_bytes, rwork, rwork_bytes) || overlaps(u, u_bytes, vt, vt_bytes) ||
+        overlaps(u, u_bytes, workspace, workspace_bytes) || overlaps(u, u_bytes, rwork, rwork_bytes) ||
+        overlaps(vt, vt_bytes, workspace, workspace_bytes) || overlaps(vt, vt_bytes, rwork, rwork_bytes) ||
+        overlaps(workspace, workspace_bytes, rwork, rwork_bytes);
+    if (alias)
+        return gesvd_invalid_argument(handle, info, 5,
+                                      all_pointers, sizeof(all_pointers) / sizeof(all_pointers[0]));
+
+    const nvk_cusolver_gesvd_params params = {
+        .a = (uintptr_t)a, .s = (uintptr_t)s, .u = (uintptr_t)u,
+        .vt = (uintptr_t)vt, .work = (uintptr_t)workspace,
+        .rwork = (uintptr_t)rwork, .info = (uintptr_t)info,
+        .m = (uint32_t)m, .n = (uint32_t)n, .lda = (uint32_t)lda,
+        .ldu = (uint32_t)ldu, .ldvt = (uint32_t)ldvt,
+        .jobu = (uint32_t)(unsigned char)jobu,
+        .jobvt = (uint32_t)(unsigned char)jobvt, .reserved = 0
+    };
+    return launch(handle, GESVD_IMAGE,
+                  type == CUDA_R_32F ? GESVD_F32 : GESVD_F64, 1, (void *)&params);
+}
+
+#define DEFINE_REAL_GESVD(prefix, scalar, type) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##gesvd_bufferSize( \
+    cusolverDnHandle_t handle, int m, int n, int *lwork) \
+{ \
+    if (!lwork) \
+        return CUSOLVER_STATUS_INVALID_VALUE; \
+    return gesvd_buffer_size(handle, m, n, lwork); \
+} \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##gesvd( \
+    cusolverDnHandle_t handle, signed char jobu, signed char jobvt, \
+    int m, int n, scalar *a, int lda, scalar *s, scalar *u, int ldu, \
+    scalar *vt, int ldvt, scalar *workspace, int lwork, scalar *rwork, int *info) \
+{ \
+    return gesvd(handle, jobu, jobvt, m, n, a, lda, s, u, ldu, vt, ldvt, \
+                 workspace, lwork, rwork, type, info); \
+}
+
+DEFINE_REAL_GESVD(S, float, CUDA_R_32F)
+DEFINE_REAL_GESVD(D, double, CUDA_R_64F)
+#undef DEFINE_REAL_GESVD
+
+static bool complex_gesvd_valid_job(signed char job)
+{
+    return job == 'A' || job == 'S' || job == 'O' || job == 'N';
+}
+
+static int complex_gesvd_shape_error(signed char jobu, signed char jobvt,
+                                     int m, int n, int lda, int ldu, int ldvt)
+{
+    if (!complex_gesvd_valid_job(jobu))
+        return 1;
+    if (!complex_gesvd_valid_job(jobvt) || (jobu == 'O' && jobvt == 'O'))
+        return 2;
+    if (m < 0)
+        return 3;
+    if (n < 0 || n > m)
+        return 4;
+    if (lda < (m ? m : 1))
+        return 6;
+    if (ldu < (m ? m : 1))
+        return 9;
+    if (ldvt < (n ? n : 1))
+        return 11;
+    return 0;
+}
+
+static size_t complex_gesvd_workspace_elements(int m, int n)
+{
+    return (size_t)m * (size_t)n + (size_t)n * (size_t)n;
+}
+
+static bool complex_gesvd_info_separate(
+    int *info, const void *const *pointers, size_t pointer_count)
+{
+    CUdeviceptr base = 0;
+    size_t size = 0;
+    if (!device_span(info, sizeof(*info), _Alignof(int)) ||
+        cuMemGetAddressRange_v2(&base, &size, (CUdeviceptr)(uintptr_t)info) !=
+            CUDA_SUCCESS)
+        return false;
+    const uintptr_t begin = (uintptr_t)base;
+    if (size > UINTPTR_MAX - begin)
+        return false;
+    for (size_t index = 0; index < pointer_count; ++index) {
+        const uintptr_t address = (uintptr_t)pointers[index];
+        if (address && address >= begin && address - begin < size)
+            return false;
+    }
+    return true;
+}
+
+static cusolverStatus_t complex_gesvd_invalid_argument(
+    cusolverDnHandle_t handle, int *info, int position,
+    const void *const *pointers, size_t pointer_count)
+{
+    if (complex_gesvd_info_separate(info, pointers, pointer_count))
+        (void)write_info(handle, info, -position);
+    return CUSOLVER_STATUS_INVALID_VALUE;
+}
+
+static cusolverStatus_t complex_gesvd_buffer_size(
+    cusolverDnHandle_t handle, int m, int n, int *lwork)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (m < 0 || n < 0 || n > m)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    if ((uint32_t)m > NVK_CUSOLVER_COMPLEX_GESVD_MAX_M ||
+        (uint32_t)n > NVK_CUSOLVER_COMPLEX_GESVD_MAX_N)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    const size_t required = complex_gesvd_workspace_elements(m, n);
+    if (required > INT_MAX)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    *lwork = (int)required;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+static cusolverStatus_t complex_gesvd(
+    cusolverDnHandle_t handle, signed char jobu, signed char jobvt,
+    int m, int n, void *a, int lda, void *s, void *u, int ldu,
+    void *vt, int ldvt, void *workspace, int lwork, void *rwork,
+    size_t complex_width, size_t real_width, enum solver_kernel kernel,
+    int *info)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+
+    const void *all_pointers[] = {a, s, u, vt, workspace, rwork};
+    const size_t pointer_count = sizeof(all_pointers) / sizeof(all_pointers[0]);
+    const int argument = complex_gesvd_shape_error(
+        jobu, jobvt, m, n, lda, ldu, ldvt);
+    if (argument)
+        return complex_gesvd_invalid_argument(
+            handle, info, argument, all_pointers, pointer_count);
+    if ((uint32_t)m > NVK_CUSOLVER_COMPLEX_GESVD_MAX_M ||
+        (uint32_t)n > NVK_CUSOLVER_COMPLEX_GESVD_MAX_N)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    if (lwork < 0)
+        return complex_gesvd_invalid_argument(
+            handle, info, 13, all_pointers, pointer_count);
+    if (!device_span(info, sizeof(*info), _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    const size_t required_elements = complex_gesvd_workspace_elements(m, n);
+    if ((size_t)lwork < required_elements)
+        return complex_gesvd_invalid_argument(
+            handle, info, 13, all_pointers, pointer_count);
+    if (!complex_width || !real_width || (size_t)lwork > SIZE_MAX / complex_width)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+
+    const size_t workspace_bytes = (size_t)lwork * complex_width;
+    size_t a_bytes = 0;
+    size_t s_bytes = (size_t)n * real_width;
+    size_t u_bytes = 0;
+    size_t vt_bytes = 0;
+    size_t rwork_bytes = 0;
+    if (m && n && !matrix_span(a, m, n, lda, complex_width, &a_bytes))
+        return complex_gesvd_invalid_argument(
+            handle, info, 5, all_pointers, pointer_count);
+    if (n && !device_span(s, s_bytes, real_width))
+        return complex_gesvd_invalid_argument(
+            handle, info, 7, all_pointers, pointer_count);
+    if ((jobu == 'A' && m) || (jobu == 'S' && n)) {
+        const int columns = jobu == 'A' ? m : n;
+        if (!matrix_span(u, m, columns, ldu, complex_width, &u_bytes))
+            return complex_gesvd_invalid_argument(
+                handle, info, 8, all_pointers, pointer_count);
+    }
+    if (n && (jobvt == 'A' || jobvt == 'S') &&
+        !matrix_span(vt, n, n, ldvt, complex_width, &vt_bytes))
+        return complex_gesvd_invalid_argument(
+            handle, info, 10, all_pointers, pointer_count);
+    if (!device_span(workspace, workspace_bytes, complex_width))
+        return complex_gesvd_invalid_argument(
+            handle, info, 12, all_pointers, pointer_count);
+    if (rwork && n > 1) {
+        rwork_bytes = (size_t)(n - 1) * real_width;
+        if (!device_span(rwork, rwork_bytes, real_width))
+            return complex_gesvd_invalid_argument(
+                handle, info, 14, all_pointers, pointer_count);
+    }
+
+    const bool alias =
+        overlaps(info, sizeof(*info), a, a_bytes) ||
+        overlaps(info, sizeof(*info), s, s_bytes) ||
+        overlaps(info, sizeof(*info), u, u_bytes) ||
+        overlaps(info, sizeof(*info), vt, vt_bytes) ||
+        overlaps(info, sizeof(*info), workspace, workspace_bytes) ||
+        overlaps(info, sizeof(*info), rwork, rwork_bytes) ||
+        overlaps(a, a_bytes, s, s_bytes) ||
+        overlaps(a, a_bytes, u, u_bytes) ||
+        overlaps(a, a_bytes, vt, vt_bytes) ||
+        overlaps(a, a_bytes, workspace, workspace_bytes) ||
+        overlaps(a, a_bytes, rwork, rwork_bytes) ||
+        overlaps(s, s_bytes, u, u_bytes) ||
+        overlaps(s, s_bytes, vt, vt_bytes) ||
+        overlaps(s, s_bytes, workspace, workspace_bytes) ||
+        overlaps(s, s_bytes, rwork, rwork_bytes) ||
+        overlaps(u, u_bytes, vt, vt_bytes) ||
+        overlaps(u, u_bytes, workspace, workspace_bytes) ||
+        overlaps(u, u_bytes, rwork, rwork_bytes) ||
+        overlaps(vt, vt_bytes, workspace, workspace_bytes) ||
+        overlaps(vt, vt_bytes, rwork, rwork_bytes) ||
+        overlaps(workspace, workspace_bytes, rwork, rwork_bytes);
+    if (alias)
+        return complex_gesvd_invalid_argument(
+            handle, info, 5, all_pointers, pointer_count);
+
+    const nvk_cusolver_complex_gesvd_params params = {
+        .a = (uintptr_t)a,
+        .s = (uintptr_t)s,
+        .u = (uintptr_t)u,
+        .vt = (uintptr_t)vt,
+        .work = (uintptr_t)workspace,
+        .rwork = (uintptr_t)rwork,
+        .info = (uintptr_t)info,
+        .m = (uint32_t)m,
+        .n = (uint32_t)n,
+        .lda = (uint32_t)lda,
+        .ldu = (uint32_t)ldu,
+        .ldvt = (uint32_t)ldvt,
+        .jobu = (uint32_t)(unsigned char)jobu,
+        .jobvt = (uint32_t)(unsigned char)jobvt,
+        .reserved = 0
+    };
+    return launch(handle, COMPLEX_GESVD_IMAGE, kernel, 1,
+                  (void *)&params);
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnCgesvd_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, int *lwork)
+{
+    if (!lwork)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    return complex_gesvd_buffer_size(handle, m, n, lwork);
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnZgesvd_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, int *lwork)
+{
+    if (!lwork)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    return complex_gesvd_buffer_size(handle, m, n, lwork);
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnCgesvd(
+    cusolverDnHandle_t handle, signed char jobu, signed char jobvt,
+    int m, int n, cuComplex *a, int lda, float *s, cuComplex *u, int ldu,
+    cuComplex *vt, int ldvt, cuComplex *work, int lwork, float *rwork,
+    int *devInfo)
+{
+    return complex_gesvd(handle, jobu, jobvt, m, n, a, lda, s, u, ldu,
+                         vt, ldvt, work, lwork, rwork, sizeof(cuComplex),
+                         sizeof(float), GESVD_C32, devInfo);
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnZgesvd(
+    cusolverDnHandle_t handle, signed char jobu, signed char jobvt,
+    int m, int n, cuDoubleComplex *a, int lda, double *s,
+    cuDoubleComplex *u, int ldu, cuDoubleComplex *vt, int ldvt,
+    cuDoubleComplex *work, int lwork, double *rwork, int *devInfo)
+{
+    return complex_gesvd(handle, jobu, jobvt, m, n, a, lda, s, u, ldu,
+                         vt, ldvt, work, lwork, rwork,
+                         sizeof(cuDoubleComplex), sizeof(double),
+                         GESVD_C64, devInfo);
+}
+
 static int complex_geqrf_shape_error(int m, int n, int lda)
 {
     if (m < 0)
@@ -2982,3 +3437,251 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##unmqr( \
 DEFINE_COMPLEX_UNMQR(C, cuComplex, sizeof(cuComplex), QR_UNMQR_C32)
 DEFINE_COMPLEX_UNMQR(Z, cuDoubleComplex, sizeof(cuDoubleComplex), QR_UNMQR_C64)
 #undef DEFINE_COMPLEX_UNMQR
+
+static int gesvda_shape_error(cusolverEigMode_t jobz, int rank, int m, int n,
+                              int lda, long long stride_a, long long stride_s,
+                              int ldu, long long stride_u, int ldv,
+                              long long stride_v, int batch_size)
+{
+    if (jobz != CUSOLVER_EIG_MODE_NOVECTOR &&
+        jobz != CUSOLVER_EIG_MODE_VECTOR)
+        return 1;
+    if (rank < 1 || rank > n)
+        return 2;
+    if (m < 1)
+        return 3;
+    if (n < 1 || m < n || n > 32768)
+        return 4;
+    if (lda < m)
+        return 6;
+    if (stride_a < 0 || (uint64_t)stride_a < (uint64_t)lda * (uint64_t)n)
+        return 7;
+    if (stride_s < rank)
+        return 9;
+    if (ldu < m)
+        return 11;
+    if (stride_u < 0 || (uint64_t)stride_u < (uint64_t)ldu * (uint64_t)rank)
+        return 12;
+    if (ldv < n)
+        return 14;
+    if (stride_v < 0 || (uint64_t)stride_v < (uint64_t)ldv * (uint64_t)rank)
+        return 15;
+    if (batch_size < 1)
+        return 20;
+    if ((uint64_t)stride_a > (uint64_t)INT32_MAX / (uint64_t)batch_size)
+        return 7;
+    if ((uint64_t)stride_s > (uint64_t)INT32_MAX / (uint64_t)batch_size)
+        return 9;
+    if ((uint64_t)stride_u > (uint64_t)INT32_MAX / (uint64_t)batch_size)
+        return 12;
+    if ((uint64_t)stride_v > (uint64_t)INT32_MAX / (uint64_t)batch_size)
+        return 15;
+    return 0;
+}
+
+static bool gesvda_workspace_layout(int m, int n, int batch_size,
+                                    size_t scalar_width, size_t *per_batch,
+                                    size_t *residual_offset, int *lwork)
+{
+    if (m < 1 || n < 1 || batch_size < 1 || !scalar_width)
+        return false;
+    const uint64_t mn = (uint64_t)m * (uint64_t)n;
+    const uint64_t nn = (uint64_t)n * (uint64_t)n;
+    if (mn > SIZE_MAX || nn > SIZE_MAX || mn > SIZE_MAX - nn ||
+        mn + nn > SIZE_MAX - (uint64_t)n)
+        return false;
+    const uint64_t each = mn + nn + (uint64_t)n;
+    if (each > SIZE_MAX / (uint64_t)batch_size)
+        return false;
+    const uint64_t all = each * (uint64_t)batch_size;
+    if (all > SIZE_MAX / scalar_width)
+        return false;
+    const uint64_t base_bytes = all * scalar_width;
+    if (base_bytes > SIZE_MAX - 7)
+        return false;
+    const uint64_t aligned_bytes = (base_bytes + 7) & ~(uint64_t)7;
+    if ((uint64_t)batch_size > (SIZE_MAX - aligned_bytes) / sizeof(double))
+        return false;
+    const uint64_t total_bytes = aligned_bytes +
+                                 (uint64_t)batch_size * sizeof(double);
+    const uint64_t elements = total_bytes / scalar_width +
+                              (total_bytes % scalar_width != 0);
+    if (elements > INT_MAX)
+        return false;
+    *per_batch = (size_t)each;
+    *residual_offset = (size_t)aligned_bytes;
+    *lwork = (int)elements;
+    return true;
+}
+
+static cusolverStatus_t gesvda_query(cusolverEigMode_t jobz, int rank,
+                                     int m, int n, int lda, long long stride_a,
+                                     long long stride_s, int ldu,
+                                     long long stride_u, int ldv,
+                                     long long stride_v, int batch_size,
+                                     size_t scalar_width, int *lwork,
+                                     size_t *per_batch,
+                                     size_t *residual_offset)
+{
+    if (!lwork)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    const int argument = gesvda_shape_error(jobz, rank, m, n, lda, stride_a,
+                                            stride_s, ldu, stride_u, ldv,
+                                            stride_v, batch_size);
+    if (argument)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    size_t ignored_per_batch, ignored_offset;
+    if (!per_batch)
+        per_batch = &ignored_per_batch;
+    if (!residual_offset)
+        residual_offset = &ignored_offset;
+    if (!gesvda_workspace_layout(m, n, batch_size, scalar_width,
+                                 per_batch, residual_offset, lwork))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+static bool gesvda_device_batch_span(const void *pointer, long long stride,
+                                    int batch_size, size_t scalar_width,
+                                    size_t *bytes)
+{
+    if (!pointer || stride < 0 || batch_size < 1 ||
+        (uint64_t)stride > SIZE_MAX / (uint64_t)batch_size)
+        return false;
+    const uint64_t elements = (uint64_t)stride * (uint64_t)batch_size;
+    if (elements > SIZE_MAX / scalar_width)
+        return false;
+    *bytes = (size_t)elements * scalar_width;
+    return device_span(pointer, *bytes, scalar_width);
+}
+
+static cusolverStatus_t gesvda_solve(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, int rank, int m, int n,
+    const void *a, int lda, long long stride_a, void *s, long long stride_s,
+    void *u, int ldu, long long stride_u, void *v, int ldv,
+    long long stride_v, void *work, int lwork, int *info, double *host_residual,
+    int batch_size, size_t scalar_width, size_t real_width,
+    enum solver_kernel kernel)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (!info)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    const int argument = gesvda_shape_error(jobz, rank, m, n, lda, stride_a,
+                                            stride_s, ldu, stride_u, ldv,
+                                            stride_v, batch_size);
+    if (argument)
+        return invalid_argument(handle, info, argument, a, s, work);
+    if (!a)
+        return invalid_argument(handle, info, 5, a, s, work);
+    if (!s)
+        return invalid_argument(handle, info, 8, a, s, work);
+    const bool vectors = jobz == CUSOLVER_EIG_MODE_VECTOR;
+    if (vectors && !u)
+        return invalid_argument(handle, info, 10, a, s, work);
+    if (vectors && !v)
+        return invalid_argument(handle, info, 13, a, s, work);
+    if (!work)
+        return invalid_argument(handle, info, 16, a, s, work);
+    size_t workspace_per_batch, residual_offset;
+    int required_lwork;
+    status = gesvda_query(jobz, rank, m, n, lda, stride_a, stride_s,
+                          ldu, stride_u, ldv, stride_v, batch_size,
+                          scalar_width, &required_lwork, &workspace_per_batch,
+                          &residual_offset);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (lwork < required_lwork)
+        return invalid_argument(handle, info, 17, a, s, work);
+
+    size_t a_bytes, s_bytes, u_bytes = 0, v_bytes = 0;
+    if (!gesvda_device_batch_span(a, stride_a, batch_size, scalar_width,
+                                  &a_bytes))
+        return invalid_argument(handle, info, 5, a, s, work);
+    (void)a_bytes;
+    if (!gesvda_device_batch_span(s, stride_s, batch_size, real_width,
+                                  &s_bytes))
+        return invalid_argument(handle, info, 8, a, s, work);
+    (void)s_bytes;
+    if (vectors && (!gesvda_device_batch_span(u, stride_u, batch_size,
+                                               scalar_width, &u_bytes) ||
+                    !gesvda_device_batch_span(v, stride_v, batch_size,
+                                               scalar_width, &v_bytes)))
+        return invalid_argument(handle, info, 10, a, s, work);
+    (void)u_bytes;
+    (void)v_bytes;
+    if ((size_t)lwork > SIZE_MAX / scalar_width ||
+        !device_span(work, (size_t)lwork * scalar_width, scalar_width))
+        return invalid_argument(handle, info, 16, a, s, work);
+    if (!device_span(info, (size_t)batch_size * sizeof(*info), _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    const uint64_t residual_address = (uint64_t)(uintptr_t)work +
+                                      (uint64_t)residual_offset;
+    nvk_cusolver_gesvda_params params = {
+        .a = (uintptr_t)a,
+        .s = (uintptr_t)s,
+        .u = (uintptr_t)u,
+        .v = (uintptr_t)v,
+        .work = (uintptr_t)work,
+        .info = (uintptr_t)info,
+        .residual = residual_address,
+        .stride_a = (uint64_t)stride_a,
+        .stride_s = (uint64_t)stride_s,
+        .stride_u = (uint64_t)stride_u,
+        .stride_v = (uint64_t)stride_v,
+        .workspace_per_batch = workspace_per_batch,
+        .m = (uint32_t)m,
+        .n = (uint32_t)n,
+        .rank = (uint32_t)rank,
+        .lda = (uint32_t)lda,
+        .ldu = (uint32_t)ldu,
+        .ldv = (uint32_t)ldv,
+        .batch_size = (uint32_t)batch_size,
+        .jobz = vectors,
+        .compute_residual = host_residual != NULL
+    };
+    status = launch(handle, GESVDA_IMAGE, kernel, (unsigned int)batch_size,
+                    &params);
+    if (status != CUSOLVER_STATUS_SUCCESS || !host_residual)
+        return status;
+    if (cudaStreamSynchronize((cudaStream_t)handle->stream) != cudaSuccess ||
+        cudaMemcpy(host_residual, (const void *)(uintptr_t)residual_address,
+                   (size_t)batch_size * sizeof(*host_residual),
+                   cudaMemcpyDeviceToHost) != cudaSuccess)
+        return CUSOLVER_STATUS_EXECUTION_FAILED;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+#define DEFINE_GESVDA(prefix, scalar, real_scalar, width, real_width, kernel) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##gesvdaStridedBatched_bufferSize( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, int rank, int m, int n, \
+    const scalar *a, int lda, long long stride_a, const real_scalar *s, \
+    long long stride_s, const scalar *u, int ldu, long long stride_u, \
+    const scalar *v, int ldv, long long stride_v, int *lwork, int batch_size) \
+{ \
+    (void)a; (void)s; (void)u; (void)v; \
+    cusolverStatus_t status = validate_handle(handle); \
+    if (status != CUSOLVER_STATUS_SUCCESS) return status; \
+    return gesvda_query(jobz, rank, m, n, lda, stride_a, stride_s, ldu, \
+        stride_u, ldv, stride_v, batch_size, width, lwork, NULL, NULL); \
+} \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##gesvdaStridedBatched( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, int rank, int m, int n, \
+    const scalar *a, int lda, long long stride_a, real_scalar *s, \
+    long long stride_s, scalar *u, int ldu, long long stride_u, scalar *v, \
+    int ldv, long long stride_v, scalar *work, int lwork, int *info, \
+    double *host_residual, int batch_size) \
+{ \
+    return gesvda_solve(handle, jobz, rank, m, n, a, lda, stride_a, s, \
+        stride_s, u, ldu, stride_u, v, ldv, stride_v, work, lwork, info, \
+        host_residual, batch_size, width, real_width, kernel); \
+}
+
+DEFINE_GESVDA(S, float, float, sizeof(float), sizeof(float), GESVDA_S32)
+DEFINE_GESVDA(D, double, double, sizeof(double), sizeof(double), GESVDA_S64)
+DEFINE_GESVDA(C, cuComplex, float, sizeof(cuComplex), sizeof(float), GESVDA_C32)
+DEFINE_GESVDA(Z, cuDoubleComplex, double, sizeof(cuDoubleComplex), sizeof(double),
+              GESVDA_C64)
+#undef DEFINE_GESVDA

@@ -154,3 +154,90 @@ matrix variants also report residual and sweep count. `XsyevBatched` uses
 the generic typed byte-workspace interface and always sorts the results.
 `make -C cuda test-cusolver-syevj` checks the four typed single matrix calls
 and FP32 typed and generic batches.
+
+## Bounded real S/D singular value decomposition
+
+`gesvd.cu` contains FP32 and FP64 one-sided cyclic Jacobi SVD kernels for
+column-major matrices with `m >= n`, `m <= 32` and `n <= 16`. One CTA uses
+lane 0 for the small serial Jacobi iteration; `work` stores the working copy
+of A and the right singular vectors, requiring `m*n + n*n` scalar elements.
+The host API returns that element count from `gesvd_bufferSize`; it is not a
+byte count. Singular values are sorted descending and the right-vector output
+is `VT`, formed as the transpose of the internal V matrix.
+
+The source handles `jobu` and `jobvt` values `A`, `S`, `O`, and `N`, including
+the documented restriction that both cannot be `O`. `A` requests a full left
+basis, `S` requests the first n singular vectors, and `O` stores that side's
+vectors in A. `rwork` is optional. If the Jacobi iteration exhausts its sweep
+limit, `devInfo` is positive and `rwork`, when supplied, receives the largest
+remaining unnormalized column-correlation residual for each left column. This
+residual is specific to the Jacobi implementation and is not the bidiagonal
+superdiagonal produced by NVIDIA's algorithm.
+
+Offline checks generated the sm_86 cubin and verified the PTX/ELF launch ABI.
+The official CUDA 12.9 header ABI probe, local host object and S/D exported
+symbols passed; pure-Python low-rank and full-rank oracle fixtures passed for
+both precisions. RTX 3080 tests passed both ranks, all vector modes,
+reconstruction, transposed V orientation and guards.
+`make -C cuda test-cusolver-gesvd-static` reruns the ABI, host, oracle and cubin
+checks without launching a GPU. Performance has not been measured.
+
+## Complex singular value decomposition
+
+`Cgesvd` and `Zgesvd` use a one-sided complex Jacobi iteration for tall
+column-major matrices (`m >= n`, `m <= 32`, `n <= 16`). The native sm_86
+kernel uses conjugated inner products and phase-aware unitary rotations,
+returns singular values in descending order, and writes `VT = V^H`. JOBU and
+JOBVT support `A`, `S`, `O`, and `N`; requesting overwrite for both is
+invalid. The workspace query reports `m*n + n*n` complex elements, holding
+the working copy of A and the right singular vectors. The 128-thread block
+executes the bounded matrix iteration in one lane, which favors a simple
+small-matrix implementation over throughput.
+
+The implementation performs at most 80 sweeps. `devInfo` is zero on
+convergence, negative for the invalid argument position excluding the handle,
+or positive when Jacobi leaves correlated columns. NVIDIA documents `rwork`
+as `n-1` real elements containing unconverged bidiagonal superdiagonals. This
+Jacobi kernel has no bidiagonal intermediate; on its non-convergence path the
+optional `rwork` instead contains per-column Gram off-diagonal residuals.
+That positive-`devInfo` `rwork` detail is an explicit compatibility gap.
+
+`./cuda/kernels/cusolver/rebuild-complex-gesvd.sh` emits PTX and an sm_86
+cubin and verifies both 88-byte launch ABIs. The static fixture checks the
+public C/Z prototypes and the CPU oracle checks reconstruction, unitarity,
+rank-deficient and zero matrices. `make -C cuda test-cusolver-complex-gesvd`
+is the GPU fixture for C/Z, output modes, guards and stream use. Ten RTX 3080
+cases passed for full- and low-rank inputs.
+`make -C cuda test-cusolver-complex-gesvd-static` checks official ABI and host
+exports plus the CPU oracle and cubin layout without running a GPU.
+
+## Approximate tall-skinny SVD
+
+`SgesvdaStridedBatched`, `DgesvdaStridedBatched`, `CgesvdaStridedBatched`,
+and `ZgesvdaStridedBatched` compute an economy SVD for strided batches with
+`m >= n`. The native `sm_86` implementation applies cyclic one-sided Jacobi
+rotations to each matrix, sorts singular values from largest to smallest, and
+returns right singular vectors in V (not V^H). `rank` selects the number of
+values and vector columns written. The input A is preserved; `NOVECTOR` writes
+only S and info. Each batch has its own column-major strides and preserves
+leading-dimension padding. The CUDA 12.9 contract limits `n` to 32768 and
+requires `batchSize*stride{A,S,U,V} <= INT32_MAX`.
+
+The typed workspace query reports scalar elements for per-matrix rotation
+scratch plus a host-residual staging area. `info` is zero on convergence and
+`n+1` after 64 sweeps without convergence. If `h_R_nrmF` is non-null, the
+implementation synchronizes the handle stream and copies a double residual to
+the host: full rank reports the reconstruction residual, and truncated rank
+reports the signed difference `||U*S*V^H||F - ||S||F`.
+Passing null skips that
+calculation and avoids the host synchronization.
+
+This first implementation uses one 128-thread CTA per matrix and serial pair
+rotations, so it targets small or medium column counts rather than large dense
+SVD throughput. `./cuda/kernels/cusolver/rebuild-gesvda.sh` builds and checks
+the four sm_86 entries and 136-byte launch ABI. `make -C cuda
+test-cusolver-gesvda-static` verifies the NVIDIA typed ABI, local declarations,
+host exports, CPU SVD oracle, and cubin without running a GPU. The device
+fixture is `make -C cuda test-cusolver-gesvda`. Twelve RTX 3080 cases passed
+for full and truncated ranks, values-only mode, residuals and all four
+scalar types.

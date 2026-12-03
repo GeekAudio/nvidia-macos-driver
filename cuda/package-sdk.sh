@@ -514,8 +514,12 @@ required_build_files=(
     cusolver_eigen_gpu
     cusolver_eigen_oracle_test
     cusolver_syevj_gpu
+    cusolver_gesvda_gpu
+    cusolver_gesvda_oracle_test
     cusolver_orgqr
     cusolver_ormqr
+    cusolver_gesvd_gpu
+    cusolver_complex_gesvd_gpu
     make_nvfatbin
     host_register
 )
@@ -988,6 +992,19 @@ for file in cusolver_eigen_gpu.c cusolver_eigen_official_abi.c \
 done
 copy_source cuda/tests/run_cusolver_eigen_static_fixtures.sh \
     tests/run_cusolver_eigen_static_fixtures.sh 755
+for file in cusolver_complex_gesvd_gpu.c cusolver_complex_gesvd_official_abi.c \
+    cusolver_complex_gesvd_oracle.py; do
+    copy_source "cuda/tests/$file" "tests/$file"
+done
+copy_source cuda/tests/run_cusolver_complex_gesvd_static_fixtures.sh \
+    tests/run_cusolver_complex_gesvd_static_fixtures.sh 755
+for file in cusolver_gesvda_gpu.c cusolver_gesvda_official_abi.c \
+    cusolver_gesvda_oracle.c cusolver_gesvda_oracle.h \
+    cusolver_gesvda_oracle_test.c; do
+    copy_source "cuda/tests/$file" "tests/$file"
+done
+copy_source cuda/tests/run_cusolver_gesvda_static_fixtures.sh \
+    tests/run_cusolver_gesvda_static_fixtures.sh 755
 copy_source cuda/tests/cusolver_qr.c tests/cusolver_qr.c
 for file in cusolver_xgeqrf_generic_gpu.c cusolver_xgeqrf_generic_official_abi.c \
     cusolver_xgeqrf_generic_oracle.c cusolver_xgeqrf_generic_oracle.h \
@@ -1001,6 +1018,11 @@ for file in cusolver_complex_geqrf_gpu.c cusolver_complex_geqrf_official_abi.c \
 done
 copy_source cuda/tests/run_cusolver_complex_geqrf_static_fixtures.sh \
     tests/run_cusolver_complex_geqrf_static_fixtures.sh 755
+copy_source cuda/tests/cusolver_gesvd_gpu.c tests/cusolver_gesvd_gpu.c
+copy_source cuda/tests/cusolver_gesvd_official_abi.c tests/cusolver_gesvd_official_abi.c
+copy_source cuda/tests/cusolver_gesvd_oracle.py tests/cusolver_gesvd_oracle.py 755
+copy_source cuda/tests/run_cusolver_gesvd_static_fixtures.sh \
+    tests/run_cusolver_gesvd_static_fixtures.sh 755
 for file in cusolver_complex_unmqr_gpu.c cusolver_complex_unmqr_official_abi.c \
     cusolver_complex_unmqr_oracle.c cusolver_complex_unmqr_oracle.h \
     cusolver_complex_unmqr_oracle_test.c; do
@@ -1392,6 +1414,11 @@ for component in geqrf_abi.h geqrf.cu geqrf.ptx geqrf.sm_86.cubin \
 done
 copy_source cuda/kernels/cusolver/rebuild-geqrf.sh \
     cuda/kernels/cusolver/rebuild-geqrf.sh 755
+for file in gesvd_abi.h gesvd.cu gesvd.ptx gesvd.sm_86.cubin; do
+    copy_source "cuda/kernels/cusolver/$file" "cuda/kernels/cusolver/$file"
+done
+copy_source cuda/kernels/cusolver/rebuild-gesvd.sh \
+    cuda/kernels/cusolver/rebuild-gesvd.sh 755
 for file in complex_ungqr.cu complex_ungqr.ptx complex_ungqr.sm_86.cubin; do
     copy_source "cuda/kernels/cusolver/$file" "cuda/kernels/cusolver/$file"
 done
@@ -1408,6 +1435,12 @@ for component in eigen_abi.h eigen.cu eigen.ptx eigen.sm_86.cubin; do
 done
 copy_source cuda/kernels/cusolver/rebuild-eigen.sh \
     cuda/kernels/cusolver/rebuild-eigen.sh 755
+for component in complex_gesvd_abi.h complex_gesvd.cu complex_gesvd.ptx \
+    complex_gesvd.sm_86.cubin; do
+    copy_source "cuda/kernels/cusolver/$component" "cuda/kernels/cusolver/$component"
+done
+copy_source cuda/kernels/cusolver/rebuild-complex-gesvd.sh \
+    cuda/kernels/cusolver/rebuild-complex-gesvd.sh 755
 for file in complex_geqrf.cu complex_geqrf.ptx complex_geqrf.sm_86.cubin; do
     copy_source "cuda/kernels/cusolver/$file" "cuda/kernels/cusolver/$file"
 done
@@ -1729,6 +1762,36 @@ for entry in nvk_cusolver_ssyevd nvk_cusolver_dsyevd \
         --ptx "$eigen_fixture.ptx" --cubin "$eigen_fixture.sm_86.cubin" ||
         fail "cuSOLVER eigen PTX/cubin ABI verification failed: $entry"
 done
+
+verify_solver_svd_image() {
+    local fixture="$REPO_ROOT/cuda/kernels/cusolver/$1"
+    local parameter_size=$2
+    verify_sha256 "$fixture.ptx" "$3"
+    verify_sha256 "$fixture.sm_86.cubin" "$4"
+    shift 4
+    local entry
+    for entry in "$@"; do
+        verify_nvptx_fixture "$fixture.ptx" "$entry" 8
+        python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+            --entry "$entry" --parameter-size "$parameter_size" \
+            --ptx "$fixture.ptx" --cubin "$fixture.sm_86.cubin" ||
+            fail "cuSOLVER SVD PTX/cubin ABI verification failed: $entry"
+    done
+}
+
+verify_solver_svd_image gesvd 88 \
+    7a1afd376b3cd3d6f7c7b87db088ac19b3d7ad05151b904552c9321f725dd86a \
+    ebe326fab4cd8e6d432418fccc397bc96f438643e2dd4a59c9c83c05ee90b5af \
+    nvk_cusolver_sgesvd nvk_cusolver_dgesvd
+verify_solver_svd_image complex_gesvd 88 \
+    e48aed6759c0c0efe1c7320ed065c82fa6d275a73094d146d3dca35bb4a78453 \
+    71ee17c1d4063a67b0f4e8ba84ccaa08f3ea8dc8dfaa3689571107062f60b968 \
+    nvk_cusolver_cgesvd nvk_cusolver_zgesvd
+verify_solver_svd_image gesvda 136 \
+    8c92c5e4a2164b4cbd2ba0a4e451734410a5eadfb7b451b2de49470e24e1c478 \
+    80debe6f37361677821cc4fdad5394c114c2d186613c9a8cbde4e4eb6b480e08 \
+    nvk_cusolver_sgesvda_f32 nvk_cusolver_sgesvda_f64 \
+    nvk_cusolver_sgesvda_c32 nvk_cusolver_sgesvda_c64
 
 verify_sha256 "$REPO_ROOT/cuda/kernels/vector_add.clang.ptx" \
     4c2b8926166d29acd648e3cc6ea9bff06a26d94edc2c400baec8db0fb80474e6
@@ -2859,6 +2922,7 @@ From this extracted directory, run:
   ./bin/cusolver_complex_geqrf_gpu
   ./bin/cusolver_complex_ungqr_gpu
   ./bin/cusolver_complex_unmqr_gpu
+  ./bin/cusolver_complex_gesvd_gpu
   ./bin/cusolver_orgqr
   ./bin/cusolver_ormqr
   ./bin/curand_philox
@@ -2924,10 +2988,10 @@ From this extracted directory, run:
 Each executable has an @loader_path runpath to the libraries in ./bin.
 The cuBLAS, cuDNN, cuFFT, cuSPARSE and cuSOLVER libraries find their default
 fixtures relative to the installed libraries. NVK_CUFFT_CUBIN,
-NVK_CUSPARSE_SPMV_CUBIN, NVK_CUSPARSE_SPMM_CUBIN, NVK_CUSOLVER_CUBIN
-and NVK_CUSOLVER_LU_CUBIN override their respective image paths.
-Set NVK_CUSOLVER_CUBIN and NVK_CUSOLVER_LU_CUBIN explicitly when running SDK
-workspace tests.
+NVK_CUSPARSE_SPMV_CUBIN, NVK_CUSPARSE_SPMM_CUBIN, NVK_CUSOLVER_CUBIN,
+NVK_CUSOLVER_LU_CUBIN and NVK_CUSOLVER_COMPLEX_GESVD_CUBIN override their
+respective image paths. Set NVK_CUSOLVER_CUBIN, NVK_CUSOLVER_LU_CUBIN and
+NVK_CUSOLVER_COMPLEX_GESVD_CUBIN explicitly when running SDK workspace tests.
 The driver library opens the NVK ICD directly. Selection priority is an
 explicit ICD path passed to context creation, CUDA_VK_ICD_LIBRARY, the SDK's
 ../renderer/libvulkan_nouveau.dylib when bundled, then
@@ -3683,8 +3747,12 @@ for relative_file in \
     bin/cusolver_complex_geqrf_gpu \
     bin/cusolver_complex_ungqr_gpu \
     bin/cusolver_complex_unmqr_gpu \
+    bin/cusolver_complex_gesvd_gpu \
+    bin/cusolver_gesvda_gpu \
+    bin/cusolver_gesvda_oracle_test \
     bin/cusolver_orgqr \
     bin/cusolver_ormqr \
+    bin/cusolver_gesvd_gpu \
     include/cusolver_common.h \
     include/cusolverDn.h \
     tests/cusolver_cholesky.c \
@@ -3720,13 +3788,27 @@ for relative_file in \
     tests/cusolver_complex_unmqr_oracle.c \
     tests/cusolver_complex_unmqr_oracle.h \
     tests/cusolver_complex_unmqr_oracle_test.c \
+    tests/cusolver_complex_gesvd_gpu.c \
+    tests/cusolver_complex_gesvd_official_abi.c \
+    tests/cusolver_complex_gesvd_oracle.py \
+    tests/run_cusolver_complex_gesvd_static_fixtures.sh \
     tests/run_cusolver_complex_geqrf_static_fixtures.sh \
     tests/cusolver_complex_geqrf_official_abi.c \
     tests/cusolver_complex_geqrf_oracle.c \
     tests/cusolver_complex_geqrf_oracle.h \
     tests/cusolver_complex_geqrf_oracle_test.c \
+    tests/cusolver_gesvda_gpu.c \
+    tests/cusolver_gesvda_official_abi.c \
+    tests/cusolver_gesvda_oracle.c \
+    tests/cusolver_gesvda_oracle.h \
+    tests/cusolver_gesvda_oracle_test.c \
+    tests/run_cusolver_gesvda_static_fixtures.sh \
     tests/cusolver_orgqr.c \
     tests/cusolver_ormqr.c \
+    tests/cusolver_gesvd_gpu.c \
+    tests/cusolver_gesvd_official_abi.c \
+    tests/cusolver_gesvd_oracle.py \
+    tests/run_cusolver_gesvd_static_fixtures.sh \
     cuda/cusolver_api.c \
     cuda/kernels/cusolver/cholesky.cu \
     cuda/kernels/cusolver/cholesky_abi.h \
@@ -3770,6 +3852,16 @@ for relative_file in \
     cuda/kernels/cusolver/eigen.ptx \
     cuda/kernels/cusolver/eigen.sm_86.cubin \
     cuda/kernels/cusolver/rebuild-eigen.sh \
+    cuda/kernels/cusolver/complex_gesvd_abi.h \
+    cuda/kernels/cusolver/complex_gesvd.cu \
+    cuda/kernels/cusolver/complex_gesvd.ptx \
+    cuda/kernels/cusolver/complex_gesvd.sm_86.cubin \
+    cuda/kernels/cusolver/rebuild-complex-gesvd.sh \
+    cuda/kernels/cusolver/gesvda_abi.h \
+    cuda/kernels/cusolver/gesvda.cu \
+    cuda/kernels/cusolver/gesvda.ptx \
+    cuda/kernels/cusolver/gesvda.sm_86.cubin \
+    cuda/kernels/cusolver/rebuild-gesvda.sh \
     cuda/kernels/cusolver/rebuild-complex-geqrf.sh \
     cuda/kernels/cusolver/orgqr_abi.h \
     cuda/kernels/cusolver/orgqr.cu \
@@ -3780,6 +3872,10 @@ for relative_file in \
     cuda/kernels/cusolver/ormqr.cu \
     cuda/kernels/cusolver/ormqr.ptx \
     cuda/kernels/cusolver/ormqr.sm_86.cubin \
+    cuda/kernels/cusolver/gesvd_abi.h \
+    cuda/kernels/cusolver/gesvd.cu \
+    cuda/kernels/cusolver/gesvd.ptx \
+    cuda/kernels/cusolver/gesvd.sm_86.cubin \
     cuda/kernels/cusolver/rebuild-ormqr.sh \
     include/cublas_v2.h \
     cuda/kernels/cublaslt/README.md \

@@ -195,6 +195,53 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXsyevBatched(
     size_t workspaceInBytesOnDevice, void *bufferOnHost,
     size_t workspaceInBytesOnHost, int *info, int64_t batchSize);
 
+cusolverStatus_t CUSOLVERAPI cusolverDnSgesvdaStridedBatched_bufferSize(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, int rank, int m, int n,
+    const float *a, int lda, long long strideA, const float *s,
+    long long strideS, const float *u, int ldu, long long strideU,
+    const float *v, int ldv, long long strideV, int *lwork, int batchSize);
+cusolverStatus_t CUSOLVERAPI cusolverDnDgesvdaStridedBatched_bufferSize(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, int rank, int m, int n,
+    const double *a, int lda, long long strideA, const double *s,
+    long long strideS, const double *u, int ldu, long long strideU,
+    const double *v, int ldv, long long strideV, int *lwork, int batchSize);
+cusolverStatus_t CUSOLVERAPI cusolverDnCgesvdaStridedBatched_bufferSize(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, int rank, int m, int n,
+    const cuComplex *a, int lda, long long strideA, const float *s,
+    long long strideS, const cuComplex *u, int ldu, long long strideU,
+    const cuComplex *v, int ldv, long long strideV, int *lwork, int batchSize);
+cusolverStatus_t CUSOLVERAPI cusolverDnZgesvdaStridedBatched_bufferSize(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, int rank, int m, int n,
+    const cuDoubleComplex *a, int lda, long long strideA, const double *s,
+    long long strideS, const cuDoubleComplex *u, int ldu, long long strideU,
+    const cuDoubleComplex *v, int ldv, long long strideV, int *lwork,
+    int batchSize);
+
+cusolverStatus_t CUSOLVERAPI cusolverDnSgesvdaStridedBatched(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, int rank, int m, int n,
+    const float *a, int lda, long long strideA, float *s, long long strideS,
+    float *u, int ldu, long long strideU, float *v, int ldv,
+    long long strideV, float *work, int lwork, int *info, double *h_R_nrmF,
+    int batchSize);
+cusolverStatus_t CUSOLVERAPI cusolverDnDgesvdaStridedBatched(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, int rank, int m, int n,
+    const double *a, int lda, long long strideA, double *s, long long strideS,
+    double *u, int ldu, long long strideU, double *v, int ldv,
+    long long strideV, double *work, int lwork, int *info, double *h_R_nrmF,
+    int batchSize);
+cusolverStatus_t CUSOLVERAPI cusolverDnCgesvdaStridedBatched(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, int rank, int m, int n,
+    const cuComplex *a, int lda, long long strideA, float *s, long long strideS,
+    cuComplex *u, int ldu, long long strideU, cuComplex *v, int ldv,
+    long long strideV, cuComplex *work, int lwork, int *info,
+    double *h_R_nrmF, int batchSize);
+cusolverStatus_t CUSOLVERAPI cusolverDnZgesvdaStridedBatched(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, int rank, int m, int n,
+    const cuDoubleComplex *a, int lda, long long strideA, double *s,
+    long long strideS, cuDoubleComplex *u, int ldu, long long strideU,
+    cuDoubleComplex *v, int ldv, long long strideV, cuDoubleComplex *work,
+    int lwork, int *info, double *h_R_nrmF, int batchSize);
+
 
 cusolverStatus_t CUSOLVERAPI cusolverDnXsyevd_bufferSize(
     cusolverDnHandle_t handle, cusolverDnParams_t params, cusolverEigMode_t jobz,
@@ -252,6 +299,20 @@ cusolverStatus_t CUSOLVERAPI cusolverDnSgetrs(
 cusolverStatus_t CUSOLVERAPI cusolverDnDgetrs(
     cusolverDnHandle_t handle, cublasOperation_t trans, int n, int nrhs,
     const double *a, int lda, const int *pivots, double *b, int ldb, int *info);
+
+cusolverStatus_t CUSOLVERAPI cusolverDnSgesvd_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnDgesvd_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnSgesvd(
+    cusolverDnHandle_t handle, signed char jobu, signed char jobvt,
+    int m, int n, float *a, int lda, float *s, float *u, int ldu,
+    float *vt, int ldvt, float *work, int lwork, float *rwork, int *devInfo);
+cusolverStatus_t CUSOLVERAPI cusolverDnDgesvd(
+    cusolverDnHandle_t handle, signed char jobu, signed char jobvt,
+    int m, int n, double *a, int lda, double *s, double *u, int ldu,
+    double *vt, int ldvt, double *work, int lwork, double *rwork, int *devInfo);
+
 cusolverStatus_t CUSOLVERAPI cusolverDnCgetrf_bufferSize(
     cusolverDnHandle_t handle, int m, int n, cuComplex *a, int lda, int *lwork);
 cusolverStatus_t CUSOLVERAPI cusolverDnZgetrf_bufferSize(
@@ -269,6 +330,21 @@ cusolverStatus_t CUSOLVERAPI cusolverDnZgetrs(
     cusolverDnHandle_t handle, cublasOperation_t trans, int n, int nrhs,
     const cuDoubleComplex *a, int lda, const int *pivots, cuDoubleComplex *b, int ldb,
     int *info);
+
+cusolverStatus_t CUSOLVERAPI cusolverDnCgesvd_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnZgesvd_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnCgesvd(
+    cusolverDnHandle_t handle, signed char jobu, signed char jobvt,
+    int m, int n, cuComplex *a, int lda, float *s, cuComplex *u, int ldu,
+    cuComplex *vt, int ldvt, cuComplex *work, int lwork, float *rwork,
+    int *devInfo);
+cusolverStatus_t CUSOLVERAPI cusolverDnZgesvd(
+    cusolverDnHandle_t handle, signed char jobu, signed char jobvt,
+    int m, int n, cuDoubleComplex *a, int lda, double *s,
+    cuDoubleComplex *u, int ldu, cuDoubleComplex *vt, int ldvt,
+    cuDoubleComplex *work, int lwork, double *rwork, int *devInfo);
 
 cusolverStatus_t CUSOLVERAPI cusolverDnSgeqrf_bufferSize(
     cusolverDnHandle_t handle, int m, int n, float *a, int lda, int *lwork);

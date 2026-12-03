@@ -9,7 +9,8 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 case ${2:-inference} in
   inference) base=batchnorm_inference_f32; size=128 ;;
   training) base=batchnorm_training_f32; size=200 ;;
-  *) echo "expected inference or training" >&2; exit 2 ;;
+  graph) base=batchnorm_graph_f32; size=128 ;;
+  *) echo "expected inference, training or graph" >&2; exit 2 ;;
 esac
 "${CLANG:-clang}" --cuda-device-only --cuda-gpu-arch=sm_86 -nocudainc -nocudalib \
   '-D__global__=__attribute__((global))' -include __clang_cuda_builtin_vars.h \

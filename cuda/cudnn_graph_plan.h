@@ -3,6 +3,7 @@
 
 #include "include/cudnn_backend.h"
 #include "cuda_subset.h"
+#include "kernels/cudnn/batchnorm_graph_f32_abi.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -13,7 +14,8 @@ typedef enum nvk_cudnn_graph_op_kind {
     NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA = 2,
     NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER = 3,
     NVK_CUDNN_GRAPH_POINTWISE = 4,
-    NVK_CUDNN_GRAPH_MATMUL = 5
+    NVK_CUDNN_GRAPH_MATMUL = 5,
+    NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE = 6
 } nvk_cudnn_graph_op_kind;
 
 typedef struct nvk_cudnn_tensor_view {
@@ -54,7 +56,8 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_graph_op_kind op_kind;
 
     /* Forward uses x, w -> y. Backward-data uses b, w -> dx. Backward-filter
-     * uses x, b -> dw. Pointwise uses x, optional b -> y. */
+     * uses x, b -> dw. Pointwise uses x, optional b -> y. Batchnorm uses
+     * x, scale (b), bias (w), mean (dx), inverse stddev (dw) -> y. */
     nvk_cudnn_tensor_view x;
     nvk_cudnn_tensor_view b;
     nvk_cudnn_tensor_view w;
@@ -98,5 +101,9 @@ cudnnStatus_t nvk_cudnn_plan_validate_handle(cudnnBackendDescriptor_t plan,
 cudnnStatus_t nvk_cudnn_plan_get_node(cudnnBackendDescriptor_t plan,
                                       size_t index,
                                       nvk_cudnn_graph_node_view *view);
+
+cudnnStatus_t nvk_cudnn_graph_batchnorm_prepare(cudnnHandle_t candidate);
+cudnnStatus_t nvk_cudnn_graph_batchnorm_launch(
+    cudnnHandle_t handle, const nvk_cudnn_bn_graph_params *params);
 
 #endif

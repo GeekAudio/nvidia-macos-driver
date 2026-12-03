@@ -132,6 +132,19 @@ CLANG=clang LLC=llc PTXJIT=./cuda/build/ptxjit NVJITLINK=/path/to/libnvJitLink.s
   ./cuda/kernels/cudnn/rebuild-batchnorm-inference.sh ./cuda/kernels/cudnn training
 ```
 
+## Batch normalization in a cuDNN graph
+
+`nvk_cudnn_batchnorm_graph_f32` accepts a 128-byte argument block. Each GPU
+thread processes one or more output elements and reads channel statistics
+through the supplied parameter strides. The graph passes inverse standard
+deviation directly. Use `NVK_CUDNN_BATCHNORM_GRAPH_CUBIN` to select an alternate
+image. Rebuild the sm_86 fixture with the `graph` mode:
+
+```sh
+CLANG=clang LLC=llc PTXJIT=./cuda/build/ptxjit NVJITLINK=/path/to/libnvJitLink.so.12 \
+  ./cuda/kernels/cudnn/rebuild-batchnorm-inference.sh ./cuda/kernels/cudnn graph
+```
+
 ## Rebuild
 
 The PTX is generated from CUDA C with Clang/LLVM 21.1.8's NVPTX backend. nvJitLink 12.9.86 links each PTX input into a compact sm_86 cubin. The runtime imports the prebuilt cubin through `VK_NVX_binary_import`; it does not require a CUDA compiler or JIT linker.

@@ -37,10 +37,11 @@ DNN_POINTWISE_KERNEL = kernels/cudnn/pointwise_f32.sm_86.cubin
 DNN_SOFTMAX_KERNEL = kernels/cudnn/softmax_f32.sm_86.cubin
 DNN_ACTIVATION_KERNEL = kernels/cudnn/activation_f32.sm_86.cubin
 DNN_BATCHNORM_KERNEL = kernels/cudnn/batchnorm_inference_f32.sm_86.cubin
+DNN_BATCHNORM_GRAPH_KERNEL = kernels/cudnn/batchnorm_graph_f32.sm_86.cubin
 DNN_BATCHNORM_TRAINING_KERNEL = kernels/cudnn/batchnorm_training_f32.sm_86.cubin
 DNN_POOLING_KERNEL = kernels/cudnn/pooling_f32.sm_86.cubin
 DNN_SOURCES = cudnn_api.c cudnn_error.c cudnn_backend.c cudnn_graph_plan.c cudnn_graph_execute.c cudnn_pointwise.c cudnn_pooling.c
-DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/batchnorm_inference_f32_abi.h kernels/cudnn/batchnorm_training_f32_abi.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
+DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/batchnorm_inference_f32_abi.h kernels/cudnn/batchnorm_training_f32_abi.h kernels/cudnn/batchnorm_graph_f32_abi.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
 WARNINGS = -Wall -Wextra -Werror
 LOCAL_LINK = -L"$(OUT)" -Wl,-rpath,@loader_path
 DRIVER_SOURCES = backend.c va_guard.c cuda_subset.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c driver_entrypoints.c
@@ -308,6 +309,7 @@ test-cudnn-pooling: $(OUT)/cudnn_pooling
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_POOLING_CUBIN="$(abspath $(DNN_POOLING_KERNEL))" "$(OUT)/cudnn_pooling"
 
 $(OUT)/cudnn_activation: $(DNN_ACTIVATION_KERNEL)
+$(OUT)/cudnn_graph: $(DNN_BATCHNORM_GRAPH_KERNEL)
 $(OUT)/cudnn_batchnorm: $(DNN_BATCHNORM_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL)
 
 $(OUT)/runtime_vector_add: runtime_vector_add.cpp $(OUT)/libcudart.dylib
@@ -398,7 +400,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BATCHNORM_CUBIN="$(abspath $(DNN_BATCHNORM_KERNEL))" NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" "$(OUT)/cudnn_batchnorm"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_POOLING_CUBIN="$(abspath $(DNN_POOLING_KERNEL))" "$(OUT)/cudnn_pooling"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" "$(OUT)/cudnn_backward"
-	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" "$(OUT)/cudnn_graph"
+	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" NVK_CUDNN_BATCHNORM_GRAPH_CUBIN="$(abspath $(DNN_BATCHNORM_GRAPH_KERNEL))" "$(OUT)/cudnn_graph"
 	"$(CLANG_HOST_TEST)"
 	"$(OUT)/runtime_launch_config" "$(KERNEL)"
 	"$(OUT)/legacy_argument_sizes"
@@ -415,10 +417,10 @@ test-cublas-strsm-batched: $(OUT)/cublas_strsm_batched
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUBLAS_STRSM_BATCHED_CUBIN="$(abspath $(BLAS_STRSM_BATCHED_KERNEL))" "$(OUT)/cublas_strsm_batched"
 
 # Use NVIDIA's Frontend, cuDNN and CUDA headers via CUDNN_FRONTEND_CPPFLAGS.
-test-cudnn-frontend: $(DNN) $(RUNTIME) tests/cudnn_frontend.cpp
+test-cudnn-frontend: $(DNN) $(RUNTIME) tests/cudnn_frontend.cpp $(DNN_BATCHNORM_GRAPH_KERNEL)
 	$(CXX) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -std=c++17 $(CUDNN_FRONTEND_CPPFLAGS) tests/cudnn_frontend.cpp \
 	    $(LOCAL_LINK) -lcudnn_nvk -lcudart_nvk $(LDFLAGS) -o "$(OUT)/cudnn_frontend"
-	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" "$(OUT)/cudnn_frontend"
+	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" NVK_CUDNN_BATCHNORM_GRAPH_CUBIN="$(abspath $(DNN_BATCHNORM_GRAPH_KERNEL))" "$(OUT)/cudnn_frontend"
 
 # Requires the caller to supply NVK_CUDA_NVJITLINK.
 test-ptx: $(VECTOR) $(OUT)/ptxjit

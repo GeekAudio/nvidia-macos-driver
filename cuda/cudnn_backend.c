@@ -91,6 +91,10 @@ static bool descriptor_has_attribute(cudnnBackendDescriptorType_t type,
   case CUDNN_BACKEND_ENGINE_DESCRIPTOR:
     return name >= CUDNN_ATTR_ENGINE_OPERATION_GRAPH &&
            name <= CUDNN_ATTR_ENGINE_SHARED_MEMORY_LIMIT;
+  case CUDNN_BACKEND_OPERATION_NORM_FORWARD_DESCRIPTOR:
+    return (name >= CUDNN_ATTR_OPERATION_NORM_FWD_MODE &&
+            name <= CUDNN_ATTR_OPERATION_NORM_FWD_BIAS_DESC) ||
+           name == CUDNN_ATTR_OPERATION_NORM_FWD_YDESC;
   case CUDNN_BACKEND_MATMUL_DESCRIPTOR:
     return name == CUDNN_ATTR_MATMUL_COMP_TYPE ||
            name == CUDNN_ATTR_MATMUL_PADDING_VALUE;
@@ -117,6 +121,12 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   schema->maximum_count = 1;
   schema->writable = true;
   switch (name) {
+  case CUDNN_ATTR_OPERATION_NORM_FWD_MODE:
+    schema->type = CUDNN_TYPE_NORM_MODE;
+    break;
+  case CUDNN_ATTR_OPERATION_NORM_FWD_PHASE:
+    schema->type = CUDNN_TYPE_NORM_FWD_PHASE;
+    break;
   case CUDNN_ATTR_POINTWISE_MODE:
     schema->type = CUDNN_TYPE_POINTWISE_MODE;
     break;
@@ -188,6 +198,12 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   case CUDNN_ATTR_ENGINE_OPERATION_GRAPH:
   case CUDNN_ATTR_ENGINE_KNOB_INFO:
   case CUDNN_ATTR_ENGINE_LAYOUT_INFO:
+  case CUDNN_ATTR_OPERATION_NORM_FWD_XDESC:
+  case CUDNN_ATTR_OPERATION_NORM_FWD_MEAN_DESC:
+  case CUDNN_ATTR_OPERATION_NORM_FWD_INV_VARIANCE_DESC:
+  case CUDNN_ATTR_OPERATION_NORM_FWD_SCALE_DESC:
+  case CUDNN_ATTR_OPERATION_NORM_FWD_BIAS_DESC:
+  case CUDNN_ATTR_OPERATION_NORM_FWD_YDESC:
   case CUDNN_ATTR_OPERATION_MATMUL_ADESC:
   case CUDNN_ATTR_OPERATION_MATMUL_BDESC:
   case CUDNN_ATTR_OPERATION_MATMUL_CDESC:
@@ -360,6 +376,10 @@ static size_t attribute_type_size(cudnnBackendAttributeType_t type)
     return sizeof(cudnnBackendHeurMode_t);
   case CUDNN_TYPE_NAN_PROPOGATION:
     return sizeof(cudnnNanPropagation_t);
+  case CUDNN_TYPE_NORM_MODE:
+    return sizeof(cudnnBackendNormMode_t);
+  case CUDNN_TYPE_NORM_FWD_PHASE:
+    return sizeof(cudnnBackendNormFwdPhase_t);
   case CUDNN_TYPE_POINTWISE_MODE:
     return sizeof(cudnnPointwiseMode_t);
   case CUDNN_TYPE_BACKEND_DESCRIPTOR:
@@ -923,6 +943,21 @@ static cudnnStatus_t validate_required_attributes(
           return CUDNN_STATUS_NOT_SUPPORTED;
       }
     }
+    break;
+  case CUDNN_BACKEND_OPERATION_NORM_FORWARD_DESCRIPTOR:
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_MODE);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_PHASE);
+    if (*(const cudnnBackendNormMode_t *)find_attribute(
+            entry, CUDNN_ATTR_OPERATION_NORM_FWD_MODE)->values != CUDNN_BATCH_NORM ||
+        *(const cudnnBackendNormFwdPhase_t *)find_attribute(
+            entry, CUDNN_ATTR_OPERATION_NORM_FWD_PHASE)->values != CUDNN_NORM_FWD_INFERENCE)
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_XDESC);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_MEAN_DESC);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_INV_VARIANCE_DESC);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_SCALE_DESC);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_BIAS_DESC);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_YDESC);
     break;
   case CUDNN_BACKEND_OPERATION_MATMUL_DESCRIPTOR:
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_MATMUL_ADESC);

@@ -1008,6 +1008,8 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
       pointwise_arguments arguments;
       return make_pointwise_arguments(node, &arguments);
     }
+  case NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE:
+    return CUDNN_STATUS_SUCCESS; // All tensor geometry was checked at plan creation.
   case NVK_CUDNN_GRAPH_MATMUL:
     return make_matmul_arguments(node, &prepared->matmul);
   default:
@@ -1056,12 +1058,44 @@ static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
+    if (node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE) {
+      status = nvk_cudnn_graph_batchnorm_prepare(handle);
+      if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    }
     if (node.op_kind == NVK_CUDNN_GRAPH_MATMUL)
       needs_blas = true;
   }
   if (needs_blas)
     return nvk_cudnn_prepare_matmul(handle, blas_out);
   return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t execute_batchnorm_inference(
+    cudnnHandle_t handle, const nvk_cudnn_graph_node_view *node,
+    const graph_tensor_binding *bindings, size_t binding_count)
+{
+  nvk_cudnn_bn_graph_params params = {
+      .x = (uintptr_t)resolve_tensor(bindings, binding_count, &node->x),
+      .y = (uintptr_t)resolve_tensor(bindings, binding_count, &node->y),
+      .scale = (uintptr_t)resolve_tensor(bindings, binding_count, &node->b),
+      .bias = (uintptr_t)resolve_tensor(bindings, binding_count, &node->w),
+      .mean = (uintptr_t)resolve_tensor(bindings, binding_count, &node->dx),
+      .inverse_stddev = (uintptr_t)resolve_tensor(bindings, binding_count, &node->dw),
+      .scale_stride = (uint32_t)node->b.strides[1],
+      .bias_stride = (uint32_t)node->w.strides[1],
+      .mean_stride = (uint32_t)node->dx.strides[1],
+      .inverse_stride = (uint32_t)node->dw.strides[1],
+      .element_count = 1};
+  for (int axis = 0; axis < 5; ++axis) {
+    params.dimensions[axis] = axis < node->x.rank ? (uint32_t)node->x.dimensions[axis] : 1;
+    if (axis < node->x.rank) {
+      params.x_stride[axis] = (uint32_t)node->x.strides[axis];
+      params.y_stride[axis] = (uint32_t)node->y.strides[axis];
+    }
+    params.element_count *= params.dimensions[axis];
+  }
+  return nvk_cudnn_graph_batchnorm_launch(handle, &params);
 }
 
 static cudnnStatus_t execute_node(cudnnHandle_t handle,
@@ -1118,6 +1152,8 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
         node->alpha1, node->alpha2, node->relu_lower, node->relu_upper,
         node->relu_lower_slope, node->nan_propagation, stream);
   }
+  case NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE:
+    return execute_batchnorm_inference(handle, node, bindings, binding_count);
   case NVK_CUDNN_GRAPH_MATMUL:
     return execute_matmul(blas, node, &prepared->matmul, bindings,
                           binding_count);

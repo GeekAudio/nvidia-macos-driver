@@ -340,7 +340,7 @@ static cudnnStatus_t read_tensor(cudnnBackendDescriptor_t descriptor,
 
     status = get_required_attribute(descriptor, CUDNN_ATTR_TENSOR_DIMENSIONS,
                                     CUDNN_TYPE_INT64, &values, &count);
-    if (status != CUDNN_STATUS_SUCCESS || count < 2 || count > 4)
+    if (status != CUDNN_STATUS_SUCCESS || count < 2 || count > 5)
         return CUDNN_STATUS_NOT_SUPPORTED;
     tensor->rank = (int)count;
     memcpy(tensor->dimensions, values, (size_t)count * sizeof(int64_t));
@@ -742,6 +742,22 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                 return CUDNN_STATUS_BAD_PARAM;
         }
         break;
+    case CUDNN_BACKEND_OPERATION_NORM_FORWARD_DESCRIPTOR: {
+        node->view.op_kind = NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE;
+        const cudnnBackendAttributeName_t attributes[] = {
+            CUDNN_ATTR_OPERATION_NORM_FWD_XDESC,
+            CUDNN_ATTR_OPERATION_NORM_FWD_SCALE_DESC,
+            CUDNN_ATTR_OPERATION_NORM_FWD_BIAS_DESC,
+            CUDNN_ATTR_OPERATION_NORM_FWD_YDESC,
+            CUDNN_ATTR_OPERATION_NORM_FWD_MEAN_DESC,
+            CUDNN_ATTR_OPERATION_NORM_FWD_INV_VARIANCE_DESC};
+        for (size_t i = 0; i < sizeof(attributes) / sizeof(attributes[0]); ++i) {
+            status = get_one_descriptor(descriptor, attributes[i], &tensor_descriptors[i]);
+            if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+        }
+        break;
+    }
     case CUDNN_BACKEND_OPERATION_MATMUL_DESCRIPTOR:
         node->view.op_kind = NVK_CUDNN_GRAPH_MATMUL;
         node->view.alpha = 1.0f;
@@ -946,6 +962,41 @@ static cudnnStatus_t validate_pointwise_node(
     return CUDNN_STATUS_SUCCESS;
 }
 
+static cudnnStatus_t validate_batchnorm_inference_node(
+    const nvk_cudnn_graph_node_view *node)
+{
+    const nvk_cudnn_tensor_view *tensors[] = {
+        &node->x, &node->y, &node->b, &node->w, &node->dx, &node->dw};
+    const int rank = node->x.rank;
+    if (rank != 4 && rank != 5)
+        return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    for (size_t i = 0; i < sizeof(tensors) / sizeof(tensors[0]); ++i) {
+        const nvk_cudnn_tensor_view *tensor = tensors[i];
+        if (!tensor->present || tensor->rank != rank)
+            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+        if (tensor->data_type != CUDNN_DATA_FLOAT)
+            return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+        if (!tensor_has_nonoverlapping_positive_strides(tensor))
+            return CUDNN_STATUS_NOT_SUPPORTED_LAYOUT;
+        for (int axis = 0; axis < rank; ++axis) {
+            const int64_t expected =
+                i < 2 || axis == 1 ? node->x.dimensions[axis] : 1;
+            if (tensor->dimensions[axis] != expected)
+                return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+            if (tensor->strides[axis] > UINT32_MAX)
+                return CUDNN_STATUS_NOT_SUPPORTED_LAYOUT;
+        }
+    }
+    uint64_t elements = 1;
+    for (int axis = 0; axis < rank; ++axis) {
+        const uint64_t dim = (uint64_t)node->x.dimensions[axis];
+        if (elements > UINT64_C(0x80000000) / dim)
+            return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+        elements *= dim;
+    }
+    return CUDNN_STATUS_SUCCESS;
+}
+
 static bool matrix_tensor_layout_supported(
     const nvk_cudnn_tensor_view *tensor, int64_t rows, int64_t columns)
 {
@@ -1143,7 +1194,8 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
         size_t output_count = 0;
         if (node->view.op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD ||
             node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE ||
-            node->view.op_kind == NVK_CUDNN_GRAPH_MATMUL)
+            node->view.op_kind == NVK_CUDNN_GRAPH_MATMUL ||
+            node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE)
             output_roles[output_count++] = 3;
         else if (node->view.op_kind ==
                  NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA)
@@ -1165,7 +1217,7 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
     for (size_t node_index = 0; node_index < candidate.node_count;
          ++node_index) {
         nvk_graph_node *node = &candidate.nodes[node_index];
-        size_t input_roles[4];
+        size_t input_roles[5];
         size_t input_count = 0;
         switch (node->view.op_kind) {
         case NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD:
@@ -1183,6 +1235,13 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
         case NVK_CUDNN_GRAPH_MATMUL:
             input_roles[input_count++] = 0;
             input_roles[input_count++] = 2;
+            break;
+        case NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE:
+            input_roles[input_count++] = 0;
+            input_roles[input_count++] = 1;
+            input_roles[input_count++] = 2;
+            input_roles[input_count++] = 4;
+            input_roles[input_count++] = 5;
             break;
         case NVK_CUDNN_GRAPH_POINTWISE:
             input_roles[input_count++] = 0;
@@ -1310,6 +1369,8 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
             status = validate_pointwise_node(&node->view);
         else if (node->view.op_kind == NVK_CUDNN_GRAPH_MATMUL)
             status = validate_matmul_node(&node->view);
+        else if (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE)
+            status = validate_batchnorm_inference_node(&node->view);
         else
             status = validate_convolution_node(&node->view);
         if (status != CUDNN_STATUS_SUCCESS)

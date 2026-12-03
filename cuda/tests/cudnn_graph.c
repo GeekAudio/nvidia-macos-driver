@@ -1771,7 +1771,7 @@ static cudnnStatus_t create_matmul_graph(
         padding_value, NULL, graph_out);
 }
 
-static cudnnStatus_t create_matmul_plan(
+static cudnnStatus_t create_engine_zero_plan(
     GraphResources *resources, cudnnHandle_t handle,
     cudnnBackendDescriptor_t graph, cudnnBackendDescriptor_t *plan_out,
     size_t *workspace_size_out)
@@ -1836,7 +1836,7 @@ static cudnnStatus_t create_matmul_plan(
     return CUDNN_STATUS_SUCCESS;
 }
 
-static cudnnStatus_t create_matmul_variant_pack(
+static cudnnStatus_t create_graph_variant_pack(
     GraphResources *resources, const int64_t *uids, void *const *pointers,
     int64_t count, void *workspace, cudnnBackendDescriptor_t *pack_out)
 {
@@ -2161,7 +2161,7 @@ static int run_matmul_case(const MatmulCase *test_case,
         printf("PASS cuDNN Backend matmul rejects nonzero DOUBLE padding\n");
     }
 
-    CHECK_CUDNN(create_matmul_plan(&resources, handle, graph, &plan,
+    CHECK_CUDNN(create_engine_zero_plan(&resources, handle, graph, &plan,
                                    &workspace_size));
     if (workspace_size > 0)
         CHECK_CUDA(cudaMalloc(&workspace, workspace_size));
@@ -2188,7 +2188,7 @@ static int run_matmul_case(const MatmulCase *test_case,
         variant_pointers[1] = (float *)device_b_storage + kGuardElements;
         variant_pointers[2] = (float *)device_a_storage + kGuardElements;
     }
-    CHECK_CUDNN(create_matmul_variant_pack(
+    CHECK_CUDNN(create_graph_variant_pack(
         &resources, variant_uids, variant_pointers, variant_count, workspace,
         &variant_pack));
     CHECK_CUDNN(cudnnBackendExecute(handle, plan, variant_pack));
@@ -2230,7 +2230,7 @@ static int run_matmul_case(const MatmulCase *test_case,
             (float *)device_b_storage + kGuardElements,
             device_short_a
         };
-        CHECK_CUDNN(create_matmul_variant_pack(
+        CHECK_CUDNN(create_graph_variant_pack(
             &resources, variant_uids, short_pointers, 3, workspace,
             &short_pack));
         status = cudnnBackendExecute(handle, plan, short_pack);
@@ -2277,7 +2277,7 @@ static int run_matmul_case(const MatmulCase *test_case,
             (float *)device_b_storage + kGuardElements,
             alias_pointer
         };
-        status = create_matmul_variant_pack(
+        status = create_graph_variant_pack(
             &resources, variant_uids, alias_pointers, 3, workspace,
             &alias_pack);
         if (status != CUDNN_STATUS_SUCCESS) {
@@ -2322,6 +2322,109 @@ cleanup:
     free(actual_output_storage);
     free(host_alias_storage);
     free(logical_output);
+    return passed;
+}
+
+static int run_batchnorm_graph(void)
+{
+    GraphResources resources = {0};
+    cudnnHandle_t handle = NULL;
+    cudaStream_t stream = NULL;
+    cudnnBackendDescriptor_t op = NULL, graph = NULL, plan = NULL, pack = NULL;
+    void *workspace = NULL;
+    size_t workspace_bytes = 0;
+    int passed = 0;
+    enum { input, left_scale, right_scale, mean, inverse, bias, output, count };
+    const int64_t uids[count] = {901, 903, 907, 909, 911, 913, 917};
+    void *pointers[count] = {0};
+    const float guard = -934.0f;
+    const float initial[count][8] = {
+        {-2, 1, 3, -3, -1, 2, 4, 0},
+        {0.5f, -1.25f}, {1.5f, 0.25f}, {0.25f, 0.5f},
+        {0.75f, 0.25f}, {0.5f, -0.25f},
+        {guard, guard, guard, guard, guard, guard, guard, guard}
+    };
+    const int64_t dims[] = {1, 2, 1, 4}, strides[] = {8, 4, 4, 1};
+    const int64_t pdims[] = {1, 2, 1, 1}, pstrides[] = {2, 1, 1, 1};
+    cudnnBackendDescriptor_t tensors[count] = {0};
+    CHECK_CUDNN(cudnnCreate(&handle));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CHECK_CUDNN(cudnnSetStream(handle, stream));
+    for (int i = 0; i < count; ++i) {
+        bool data = i == input || i == output;
+        tensors[i] = make_tensor_ranked(&resources, uids[i], data ? dims : pdims,
+                                        data ? strides : pstrides, 4, false);
+        if (!tensors[i])
+            goto cleanup;
+        CHECK_CUDA(cudaMalloc(&pointers[i], sizeof(initial[i])));
+        CHECK_CUDA(cudaMemcpy(pointers[i], initial[i], sizeof(initial[i]), cudaMemcpyHostToDevice));
+    }
+    cudnnBackendDescriptor_t scale = make_tensor_ranked(&resources, 919, pdims, pstrides, 4, true);
+    cudnnBackendDescriptor_t normalized = make_tensor_ranked(&resources, 923, dims, strides, 4, true);
+    cudnnBackendDescriptor_t add = make_pointwise(&resources, CUDNN_POINTWISE_ADD);
+    cudnnBackendDescriptor_t relu = make_pointwise(&resources, CUDNN_POINTWISE_RELU_FWD);
+    if (!scale || !normalized || !add || !relu)
+        goto cleanup;
+    cudnnBackendDescriptor_t produce_scale = make_pointwise_operation(
+        &resources, add, tensors[left_scale], tensors[right_scale], scale);
+    cudnnBackendDescriptor_t apply_relu = make_pointwise_operation(
+        &resources, relu, normalized, NULL, tensors[output]);
+    if (!produce_scale || !apply_relu)
+        goto cleanup;
+
+    CHECK_CUDNN(create_descriptor(&resources, CUDNN_BACKEND_OPERATION_NORM_FORWARD_DESCRIPTOR, &op));
+    const cudnnBackendNormMode_t mode = CUDNN_BATCH_NORM;
+    cudnnBackendNormFwdPhase_t phase = CUDNN_NORM_FWD_TRAINING;
+    SET_ATTRIBUTE(op, CUDNN_ATTR_OPERATION_NORM_FWD_MODE, CUDNN_TYPE_NORM_MODE, 1, &mode);
+    SET_ATTRIBUTE(op, CUDNN_ATTR_OPERATION_NORM_FWD_PHASE, CUDNN_TYPE_NORM_FWD_PHASE, 1, &phase);
+    if (cudnnBackendFinalize(op) != CUDNN_STATUS_NOT_SUPPORTED)
+        goto cleanup;
+    phase = CUDNN_NORM_FWD_INFERENCE;
+    SET_ATTRIBUTE(op, CUDNN_ATTR_OPERATION_NORM_FWD_PHASE, CUDNN_TYPE_NORM_FWD_PHASE, 1, &phase);
+    SET_ATTRIBUTE(op, CUDNN_ATTR_OPERATION_NORM_FWD_XDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[input]);
+    SET_ATTRIBUTE(op, CUDNN_ATTR_OPERATION_NORM_FWD_SCALE_DESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &scale);
+    SET_ATTRIBUTE(op, CUDNN_ATTR_OPERATION_NORM_FWD_MEAN_DESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[mean]);
+    SET_ATTRIBUTE(op, CUDNN_ATTR_OPERATION_NORM_FWD_INV_VARIANCE_DESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[inverse]);
+    SET_ATTRIBUTE(op, CUDNN_ATTR_OPERATION_NORM_FWD_YDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &normalized);
+    if (cudnnBackendFinalize(op) != CUDNN_STATUS_BAD_PARAM)
+        goto cleanup;
+    SET_ATTRIBUTE(op, CUDNN_ATTR_OPERATION_NORM_FWD_BIAS_DESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[bias]);
+    FINALIZE(op);
+    CHECK_CUDNN(create_descriptor(&resources, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, &graph));
+    cudnnBackendDescriptor_t operations[] = {apply_relu, op, produce_scale};
+    SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_OPS, CUDNN_TYPE_BACKEND_DESCRIPTOR, 3, operations);
+    SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_HANDLE, CUDNN_TYPE_HANDLE, 1, &handle);
+    FINALIZE(graph);
+    CHECK_CUDNN(create_engine_zero_plan(&resources, handle, graph, &plan, &workspace_bytes));
+    if (!workspace_bytes)
+        goto cleanup;
+    CHECK_CUDA(cudaMalloc(&workspace, workspace_bytes));
+    CHECK_CUDNN(create_graph_variant_pack(&resources, uids, pointers, count, workspace, &pack));
+    CHECK_CUDNN(cudnnBackendExecute(handle, plan, pack));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    float expected[8];
+    for (int i = 0; i < 8; ++i) {
+        int channel = i / 4;
+        double total_scale = (double)initial[left_scale][channel] + initial[right_scale][channel];
+        double normalized_value = ((double)initial[input][i] - initial[mean][channel]) *
+            initial[inverse][channel] * total_scale + initial[bias][channel];
+        expected[i] = (float)fmax(0.0, normalized_value);
+    }
+    if (!device_buffer_matches_host(pointers[output], expected, 8, "shuffled batchnorm graph"))
+        goto cleanup;
+    printf("PASS cuDNN Backend shuffled scale ADD -> batchnorm -> ReLU, 8 values, %zu workspace bytes\n",
+           workspace_bytes);
+    passed = 1;
+cleanup:
+    destroy_descriptors(&resources);
+    if (handle) cudnnDestroy(handle);
+    if (stream) cudaStreamDestroy(stream);
+    if (workspace) cudaFree(workspace);
+    for (int i = 0; i < count; ++i)
+        if (pointers[i]) cudaFree(pointers[i]);
+    if (!passed)
+        fprintf(stderr, "batchnorm graph test failed\n");
     return passed;
 }
 
@@ -2386,7 +2489,8 @@ int main(void)
         .bias = 619, .added = 623, .output = 631
     };
 
-    if (!run_fused_conv_bias_relu() ||
+    if (!run_batchnorm_graph() ||
+        !run_fused_conv_bias_relu() ||
         !run_backward_graph_case(true) ||
         !run_backward_graph_case(false) ||
         !run_matmul_case(&rank2_matmul, &rank2_uids, false) ||

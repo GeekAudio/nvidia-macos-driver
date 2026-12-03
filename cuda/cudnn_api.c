@@ -2,6 +2,7 @@
 #include "cuda_subset.h"
 #include "include/cudnn.h"
 #include "cudnn_error_internal.h"
+#include "cudnn_graph_plan.h"
 #include "cudnn_matmul_internal.h"
 #include "cudnn_pooling_internal.h"
 #include "kernels/cudnn/activation_f32_abi.h"
@@ -88,6 +89,8 @@ struct cudnnContext {
   CUfunction bn_inference_function;
   CUmodule bn_training_module;
   CUfunction bn_training_function;
+  CUmodule bn_graph_module;
+  CUfunction bn_graph_function;
   cublasHandle_t matmul_handle;
   cudaStream_t stream;
   struct cudnnContext *next;
@@ -708,6 +711,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
   CUresult training_cleanup = handle->bn_training_module
                                   ? cuModuleUnload(handle->bn_training_module)
                                   : CUDA_SUCCESS;
+  CUresult graph_bn_cleanup = handle->bn_graph_module
+      ? cuModuleUnload(handle->bn_graph_module) : CUDA_SUCCESS;
   unlink_handle(handle);
   handle->magic = 0;
   CUresult free_result = cuMemFree_v2(handle->params);
@@ -725,6 +730,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
     return map_driver_error(bn_cleanup);
   if (training_cleanup != CUDA_SUCCESS)
     return map_driver_error(training_cleanup);
+  if (graph_bn_cleanup != CUDA_SUCCESS)
+    return map_driver_error(graph_bn_cleanup);
   return map_driver_error(free_result != CUDA_SUCCESS ? free_result
                                                       : module_result);
 }
@@ -1569,6 +1576,35 @@ static cudnnStatus_t ensure_bn_training_state(cudnnHandle_t handle) {
     return CUDNN_STATUS_NOT_SUPPORTED;
   return load_tensor_kernel(&handle->bn_training_module, &handle->bn_training_function,
                             path, "nvk_cudnn_batchnorm_training_f32");
+}
+
+cudnnStatus_t nvk_cudnn_graph_batchnorm_prepare(cudnnHandle_t candidate) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS || handle->bn_graph_function)
+    return status;
+  static const char *const candidates[] = {
+      "../kernels/cudnn/batchnorm_graph_f32.sm_86.cubin",
+      "../cuda/kernels/cudnn/batchnorm_graph_f32.sm_86.cubin",
+      "kernels/cudnn/batchnorm_graph_f32.sm_86.cubin",
+      "../share/nvk-cuda/kernels/cudnn/batchnorm_graph_f32.sm_86.cubin"};
+  char path[PATH_MAX];
+  if (!find_library_kernel_path(path, sizeof(path), "NVK_CUDNN_BATCHNORM_GRAPH_CUBIN",
+                                candidates, sizeof(candidates) / sizeof(candidates[0]), true))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  return load_tensor_kernel(&handle->bn_graph_module, &handle->bn_graph_function,
+                            path, "nvk_cudnn_batchnorm_graph_f32");
+}
+
+cudnnStatus_t nvk_cudnn_graph_batchnorm_launch(
+    cudnnHandle_t handle, const nvk_cudnn_bn_graph_params *params) {
+  const unsigned threads = NVK_CUDNN_BN_GRAPH_THREADS;
+  unsigned blocks = (params->element_count + threads - 1) / threads;
+  if (blocks > 65535)
+    blocks = 65535;
+  void *args[] = {(void *)params};
+  return map_driver_error(cuLaunchKernel(handle->bn_graph_function, blocks,
+      1, 1, threads, 1, 1, 0, (CUstream)handle->stream, args, NULL));
 }
 
 static cudnnStatus_t unload_softmax_state(cudnnHandle_t handle) {

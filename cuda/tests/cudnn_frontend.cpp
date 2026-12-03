@@ -216,11 +216,131 @@ void run_batched_projection(Handle &handle) {
                 static_cast<long long>(workspace_bytes));
 }
 
+void run_batchnorm_inference(Handle &handle, bool with_relu) {
+    namespace fe = cudnn_frontend;
+    using Tensor = fe::graph::Tensor_attributes;
+    const std::vector<int64_t> dims = with_relu ? std::vector<int64_t>{2, 3, 3, 5}
+                                               : std::vector<int64_t>{2, 3, 2, 3, 5};
+    const std::vector<int64_t> x_strides = with_relu ? std::vector<int64_t>{64, 1, 20, 4}
+                                                    : std::vector<int64_t>{132, 1, 64, 20, 4};
+    const std::vector<int64_t> y_strides = with_relu ? std::vector<int64_t>{45, 15, 5, 1}
+                                                    : std::vector<int64_t>{124, 39, 18, 6, 1};
+    const std::vector<int64_t> parameter_dims = with_relu ? std::vector<int64_t>{1, 3, 1, 1}
+                                                         : std::vector<int64_t>{1, 3, 1, 1, 1};
+    const std::array<int64_t, 4> channel_strides{1, 2, 3, 4};
+    const std::array<std::array<float, 3>, 4> parameter_values{{
+        {0.5f, -0.5f, 1.0f}, {1.5f, 0.75f, 0.25f}, {2.0f, -1.5f, 0.875f},
+        {-0.25f, 0.75f, -0.5f}}};
+
+    fe::graph::Graph graph;
+    graph.set_io_data_type(fe::DataType_t::FLOAT)
+         .set_intermediate_data_type(fe::DataType_t::FLOAT)
+         .set_compute_data_type(fe::DataType_t::FLOAT);
+    auto x = graph.tensor(Tensor().set_name("x").set_dim(dims).set_stride(x_strides));
+    std::array<std::shared_ptr<Tensor>, 4> parameters;
+    const std::array<const char *, 4> names{"mean", "inverse_stddev", "scale", "bias"};
+    for (size_t i = 0; i < parameters.size(); ++i) {
+        auto strides = parameter_dims;
+        strides[0] = 3 * channel_strides[i];
+        strides[1] = channel_strides[i];
+        parameters[i] = graph.tensor(Tensor().set_name(names[i]).set_dim(parameter_dims).set_stride(strides));
+    }
+    auto normalized = graph.batchnorm_inference(x, parameters[0], parameters[1],
+        parameters[2], parameters[3], fe::graph::Batchnorm_inference_attributes().set_name("batchnorm"));
+    normalized->set_dim(dims).set_stride(with_relu ? x_strides : y_strides);
+    auto y = normalized;
+    if (with_relu) {
+        y = graph.pointwise(normalized, fe::graph::Pointwise_attributes()
+            .set_name("relu").set_mode(fe::PointwiseMode_t::RELU_FWD));
+    }
+    y->set_output(true).set_dim(dims).set_stride(y_strides);
+    check(graph.validate());
+    check(graph.build_operation_graph(handle.value));
+    check(graph.create_execution_plans({fe::HeurMode_t::A}));
+    check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
+    int64_t workspace_bytes = 0;
+    check(graph.get_workspace_size(workspace_bytes));
+    if (with_relu ? workspace_bytes <= 0 : workspace_bytes != 0)
+        throw std::runtime_error("unexpected workspace requirement for batchnorm graph");
+
+    // Four guard floats keep the supplied device pointers 16-byte aligned.
+    constexpr size_t guard = 4, capacity = 288;
+    constexpr float sentinel = -975.25f;
+    std::array<float, capacity> host_x, output, expected;
+    host_x.fill(sentinel);
+    output.fill(sentinel);
+    expected.fill(sentinel);
+    size_t elements = 1;
+    for (auto dim : dims) elements *= static_cast<size_t>(dim);
+    size_t clamped = 0;
+    for (size_t element = 0; element < elements; ++element) {
+        size_t remaining = element, xi = guard, yi = guard, channel = 0;
+        for (size_t axis = dims.size(); axis-- > 0;) {
+            const size_t coordinate = remaining % static_cast<size_t>(dims[axis]);
+            remaining /= static_cast<size_t>(dims[axis]);
+            xi += coordinate * static_cast<size_t>(x_strides[axis]);
+            yi += coordinate * static_cast<size_t>(y_strides[axis]);
+            if (axis == 1) channel = coordinate;
+        }
+        const float input = (static_cast<int>((element * 17) % 31) - 15) * 0.1875f;
+        host_x[xi] = input;
+        const double z = (static_cast<double>(input) - parameter_values[0][channel]) *
+            parameter_values[1][channel] * parameter_values[2][channel] + parameter_values[3][channel];
+        clamped += with_relu && z < 0.0;
+        expected[yi] = static_cast<float>(with_relu ? std::max(0.0, z) : z);
+    }
+    if (with_relu && (clamped == 0 || clamped == elements))
+        throw std::runtime_error("batchnorm ReLU reference has no sign variation");
+    Buffer dx(sizeof(host_x)), dy(sizeof(output)), workspace(static_cast<size_t>(workspace_bytes));
+    check(cudaMemcpy(dx.ptr, host_x.data(), sizeof(host_x), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(dy.ptr, output.data(), sizeof(output), cudaMemcpyHostToDevice));
+    std::unordered_map<std::shared_ptr<Tensor>, void *> bindings{
+        {x, static_cast<float *>(dx.ptr) + guard}, {y, static_cast<float *>(dy.ptr) + guard}};
+    std::array<Buffer, 4> device_parameters{Buffer(64), Buffer(64), Buffer(64), Buffer(64)};
+    for (size_t i = 0; i < parameters.size(); ++i) {
+        std::array<float, 16> host_parameter;
+        host_parameter.fill(sentinel);
+        for (size_t c = 0; c < 3; ++c)
+            host_parameter[guard + c * channel_strides[i]] = parameter_values[i][c];
+        check(cudaMemcpy(device_parameters[i].ptr, host_parameter.data(),
+                         sizeof(host_parameter), cudaMemcpyHostToDevice));
+        bindings.emplace(parameters[i], static_cast<float *>(device_parameters[i].ptr) + guard);
+    }
+
+    Buffer short_stats(sizeof(float));
+    auto invalid = bindings;
+    invalid.at(parameters[1]) = short_stats.ptr;
+    if (!graph.execute(handle.value, invalid, workspace.ptr).is_bad())
+        throw std::runtime_error("batchnorm accepted an undersized inverse standard deviation tensor");
+    check(cudaMemcpy(output.data(), dy.ptr, sizeof(output), cudaMemcpyDeviceToHost));
+    if (!std::all_of(output.begin(), output.end(), [](float v) { return v == sentinel; }))
+        throw std::runtime_error("batchnorm wrote output after a failed binding check");
+
+    check(graph.execute(handle.value, bindings, workspace.ptr));
+    check(cudaMemcpy(output.data(), dy.ptr, sizeof(output), cudaMemcpyDeviceToHost));
+    double error = 0;
+    for (size_t i = 0; i < output.size(); ++i) {
+        const double difference = std::fabs(static_cast<double>(output[i]) - expected[i]);
+        if (!(difference <= 1e-6) || (expected[i] == sentinel && output[i] != sentinel)) {
+            std::fprintf(stderr, "batchnorm graph rank %zu output[%zu] = %g, expected %g\n",
+                         dims.size(), i, output[i], expected[i]);
+            throw std::runtime_error("cuDNN Frontend batchnorm inference mismatch");
+        }
+        error = std::max(error, difference);
+    }
+    std::printf("PASS NVIDIA cuDNN Frontend rank-%zu batchnorm%s, %zu values, %zu clamped, "
+                "max abs error %.9g, %lld workspace bytes\n", dims.size(),
+                with_relu ? "+ReLU" : "", elements, clamped, error,
+                static_cast<long long>(workspace_bytes));
+}
+
 void run() {
     open_libraries();
     Handle handle;
     run_convolution(handle);
     run_batched_projection(handle);
+    run_batchnorm_inference(handle, true);
+    run_batchnorm_inference(handle, false);
 }
 }  // namespace
 

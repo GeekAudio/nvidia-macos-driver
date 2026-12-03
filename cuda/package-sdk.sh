@@ -484,6 +484,7 @@ required_build_files=(
     cusolver_lu
     cusolver_qr
     cusolver_xgeqrf_generic_gpu
+    cusolver_complex_geqrf_gpu
     cusolver_orgqr
     cusolver_ormqr
     make_nvfatbin
@@ -856,6 +857,13 @@ for file in cusolver_xgeqrf_generic_gpu.c cusolver_xgeqrf_generic_official_abi.c
     cusolver_xgeqrf_generic_oracle_test.c; do
     copy_source "cuda/tests/$file" "tests/$file"
 done
+for file in cusolver_complex_geqrf_gpu.c cusolver_complex_geqrf_official_abi.c \
+    cusolver_complex_geqrf_oracle.c cusolver_complex_geqrf_oracle.h \
+    cusolver_complex_geqrf_oracle_test.c; do
+    copy_source "cuda/tests/$file" "tests/$file"
+done
+copy_source cuda/tests/run_cusolver_complex_geqrf_static_fixtures.sh \
+    tests/run_cusolver_complex_geqrf_static_fixtures.sh 755
 copy_source cuda/tests/cusolver_orgqr.c tests/cusolver_orgqr.c
 copy_source cuda/tests/cusolver_ormqr.c tests/cusolver_ormqr.c
 copy_source cuda/cusolver_api.c cuda/cusolver_api.c
@@ -1160,6 +1168,11 @@ for component in geqrf_abi.h geqrf.cu geqrf.ptx geqrf.sm_86.cubin \
 done
 copy_source cuda/kernels/cusolver/rebuild-geqrf.sh \
     cuda/kernels/cusolver/rebuild-geqrf.sh 755
+for file in complex_geqrf.cu complex_geqrf.ptx complex_geqrf.sm_86.cubin; do
+    copy_source "cuda/kernels/cusolver/$file" "cuda/kernels/cusolver/$file"
+done
+copy_source cuda/kernels/cusolver/rebuild-complex-geqrf.sh \
+    cuda/kernels/cusolver/rebuild-complex-geqrf.sh 755
 copy_source cuda/kernels/cusolver/rebuild-orgqr.sh \
     cuda/kernels/cusolver/rebuild-orgqr.sh 755
 copy_source cuda/kernels/cusolver/rebuild-ormqr.sh \
@@ -2149,6 +2162,17 @@ for precision in s d; do
         --ptx "$potri_fixture.ptx" --cubin "$potri_fixture.sm_86.cubin" ||
         fail "cuSOLVER $kernel PTX/cubin ABI verification failed"
 done
+complex_qr_fixture="$REPO_ROOT/cuda/kernels/cusolver/complex_geqrf"
+verify_sha256 "$complex_qr_fixture.ptx" c0d8a61be52141e75edd3813540e5a7899c90f0b5afc16a18ca8d2a6ecfa0ddd
+verify_sha256 "$complex_qr_fixture.sm_86.cubin" 69673bfffd71daa42dd226944eaf407e68576141838b7587e4a6dfa8b8994ad9
+for precision in c z; do
+    entry="nvk_cusolver_${precision}geqrf"
+    verify_nvptx_fixture "$complex_qr_fixture.ptx" "$entry" 8
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 40 \
+        --ptx "$complex_qr_fixture.ptx" --cubin "$complex_qr_fixture.sm_86.cubin" ||
+        fail "cuSOLVER complex QR PTX/cubin ABI verification failed: $entry"
+done
 orgqr_fixture="$REPO_ROOT/cuda/kernels/cusolver/orgqr"
 verify_sha256 "$orgqr_fixture.ptx" 9de16ae400717442b31b422ce179405796f907a969cba1e6d7ed0a122796a4d7
 verify_sha256 "$orgqr_fixture.sm_86.cubin" 0ade5da2932296749af8b58d852664004b4fec11effd5a82989a784278fc929f
@@ -2371,6 +2395,7 @@ From this extracted directory, run:
   ./bin/cusolver_lu
   ./bin/cusolver_qr
   ./bin/cusolver_xgeqrf_generic_gpu
+  ./bin/cusolver_complex_geqrf_gpu
   ./bin/cusolver_orgqr
   ./bin/cusolver_ormqr
   ./bin/curand_philox
@@ -3109,6 +3134,7 @@ for relative_file in \
     bin/cusolver_lu \
     bin/cusolver_qr \
     bin/cusolver_xgeqrf_generic_gpu \
+    bin/cusolver_complex_geqrf_gpu \
     bin/cusolver_orgqr \
     bin/cusolver_ormqr \
     include/cusolver_common.h \
@@ -3129,6 +3155,12 @@ for relative_file in \
     tests/cusolver_xgeqrf_generic_oracle.c \
     tests/cusolver_xgeqrf_generic_oracle.h \
     tests/cusolver_xgeqrf_generic_oracle_test.c \
+    tests/cusolver_complex_geqrf_gpu.c \
+    tests/run_cusolver_complex_geqrf_static_fixtures.sh \
+    tests/cusolver_complex_geqrf_official_abi.c \
+    tests/cusolver_complex_geqrf_oracle.c \
+    tests/cusolver_complex_geqrf_oracle.h \
+    tests/cusolver_complex_geqrf_oracle_test.c \
     tests/cusolver_orgqr.c \
     tests/cusolver_ormqr.c \
     cuda/cusolver_api.c \
@@ -3157,6 +3189,10 @@ for relative_file in \
     cuda/kernels/cusolver/geqrf.ptx \
     cuda/kernels/cusolver/geqrf.sm_86.cubin \
     cuda/kernels/cusolver/rebuild-geqrf.sh \
+    cuda/kernels/cusolver/complex_geqrf.cu \
+    cuda/kernels/cusolver/complex_geqrf.ptx \
+    cuda/kernels/cusolver/complex_geqrf.sm_86.cubin \
+    cuda/kernels/cusolver/rebuild-complex-geqrf.sh \
     cuda/kernels/cusolver/orgqr_abi.h \
     cuda/kernels/cusolver/orgqr.cu \
     cuda/kernels/cusolver/orgqr.ptx \

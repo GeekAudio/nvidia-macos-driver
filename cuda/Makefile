@@ -29,6 +29,7 @@ SOLVER_LU_KERNEL = kernels/cusolver/lu.sm_86.cubin
 SOLVER_ORMQR_KERNEL = kernels/cusolver/ormqr.sm_86.cubin
 SOLVER_ORGQR_KERNEL = kernels/cusolver/orgqr.sm_86.cubin
 SOLVER_QR_KERNEL = kernels/cusolver/geqrf.sm_86.cubin
+SOLVER_COMPLEX_QR_KERNEL = kernels/cusolver/complex_geqrf.sm_86.cubin
 NVVM = $(OUT)/libnvvm_nvk.dylib
 NVVM_HEADERS = nvvm_compile_internal.h nvvm_wire.h include/nvvm.h
 NVRTC = $(OUT)/libnvrtc_nvk.dylib
@@ -147,6 +148,7 @@ all: $(OUT)/cudnn_gnn_mha_gat_v2_cuda $(OUT)/cudnn_attn_f32_gpu_regression $(OUT
 all: $(OUT)/cusparse_spsm_gpu $(OUT)/cusparse_legacy_csr_sort_gpu $(OUT)/cusolver_xgeqrf_generic_gpu
 all: $(OUT)/cudnn_b2b_causal_conv1d_gpu $(OUT)/cudnn_rnn_tanh_f32_cuda $(OUT)/cuda_graph_node_set_params
 all: $(OUT)/cublas_complex_gemv_gpu $(OUT)/cudnn_gnn_mha_gat_backward_cuda
+all: $(OUT)/cusolver_complex_geqrf_gpu
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
 all: $(OUT)/graph_memory $(OUT)/memory_pools $(OUT)/device_max_allocation_size $(OUT)/cusparse_spmv $(OUT)/cusparse_spmm $(OUT)/cusolver_cholesky $(OUT)/cusolver_lu $(OUT)/device_reset $(OUT)/cuda_graph
@@ -264,6 +266,7 @@ $(OUT)/cusolver_cholesky_batched_gpu: tests/cusolver_cholesky_batched_gpu.c test
 	    $(LOCAL_LINK) -lcusolver -lcudart $(LDFLAGS) -o "$@"
 
 $(SOLVER): $(SOLVER_COMPLEX_KERNEL)
+$(SOLVER): $(SOLVER_COMPLEX_QR_KERNEL)
 
 $(OUT)/cusolver_complex_cholesky_gpu: tests/cusolver_complex_cholesky_gpu.c tests/cusolver_complex_cholesky_oracle.c tests/cusolver_complex_cholesky_oracle.h include/cusolverDn.h include/cuda_runtime_api.h $(OUT)/libcusolver.dylib $(OUT)/libcudart.dylib $(SOLVER_COMPLEX_KERNEL)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" tests/cusolver_complex_cholesky_oracle.c \
@@ -289,6 +292,10 @@ $(OUT)/cusolver_qr: $(SOLVER_QR_KERNEL)
 
 $(OUT)/cusolver_xgeqrf_generic_gpu: tests/cusolver_xgeqrf_generic_gpu.c tests/cusolver_xgeqrf_generic_oracle.c tests/cusolver_xgeqrf_generic_oracle.h include/cusolverDn.h include/cuda_runtime_api.h $(OUT)/libcusolver.dylib $(OUT)/libcudart.dylib $(SOLVER_QR_KERNEL)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" tests/cusolver_xgeqrf_generic_oracle.c \
+	    $(LOCAL_LINK) -lcusolver -lcudart $(LDFLAGS) -o "$@"
+
+$(OUT)/cusolver_complex_geqrf_gpu: tests/cusolver_complex_geqrf_gpu.c tests/cusolver_complex_geqrf_oracle.c tests/cusolver_complex_geqrf_oracle.h include/cusolverDn.h include/cuda_runtime_api.h $(OUT)/libcusolver.dylib $(OUT)/libcudart.dylib $(SOLVER_COMPLEX_QR_KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" tests/cusolver_complex_geqrf_oracle.c \
 	    $(LOCAL_LINK) -lcusolver -lcudart $(LDFLAGS) -o "$@"
 
 $(OUT)/cusolver_orgqr: tests/cusolver_orgqr.c include/cusolver_common.h include/cusolverDn.h include/cuda_runtime_api.h $(OUT)/libcusolver.dylib $(OUT)/libcudart.dylib
@@ -842,6 +849,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUSOLVER_LU_CUBIN="$(abspath $(SOLVER_LU_KERNEL))" "$(OUT)/cusolver_lu"
 	NVK_CUSOLVER_GEQRF_CUBIN="$(abspath $(SOLVER_QR_KERNEL))" "$(OUT)/cusolver_qr"
 	NVK_CUSOLVER_GEQRF_CUBIN="$(abspath $(SOLVER_QR_KERNEL))" "$(OUT)/cusolver_xgeqrf_generic_gpu"
+	NVK_CUSOLVER_COMPLEX_GEQRF_CUBIN="$(abspath $(SOLVER_COMPLEX_QR_KERNEL))" "$(OUT)/cusolver_complex_geqrf_gpu"
 	NVK_CUSOLVER_GEQRF_CUBIN="$(abspath $(SOLVER_QR_KERNEL))" NVK_CUSOLVER_ORGQR_CUBIN="$(abspath $(SOLVER_ORGQR_KERNEL))" "$(OUT)/cusolver_orgqr"
 	NVK_CUSOLVER_GEQRF_CUBIN="$(abspath $(SOLVER_QR_KERNEL))" NVK_CUSOLVER_ORMQR_CUBIN="$(abspath $(SOLVER_ORMQR_KERNEL))" "$(OUT)/cusolver_ormqr"
 	"$(OUT)/nvrtc_extended_abi"

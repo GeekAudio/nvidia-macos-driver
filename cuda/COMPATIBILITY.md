@@ -538,17 +538,19 @@ column-major matrices on the handle stream. They write R and the Householder
 reflectors to A and write the coefficients and status to device storage.
 The workspace queries return zero. RTX 3080 tests verified tall, wide and
 empty FP32 and FP64 matrices against CPU reconstruction and orthogonality.
-The generic `cusolverDnXgeqrf` interfaces dispatch to those kernels for
-matching FP32 or FP64 A, tau, and compute types, with zero host and device
-workspace. The 64-bit interface validates dimensions against the device
-kernel's 32-bit indexing limit.
+Typed C/Z QR supports complex FP32 and FP64. The generic `cusolverDnXgeqrf`
+interfaces dispatch to the real and complex kernels when A, tau and compute
+types match, with zero host and device workspace. The 64-bit interface
+validates dimensions against the device kernel's 32-bit indexing limit.
+The complex RTX 3080 tests check reconstruction, unitarity, diagonal phase,
+and the padding of A.
 S/D ORGQR forms Q from the stored reflectors. The RTX 3080 tests factor
 tall and wide inputs, reconstruct the source from the GPU-produced Q and R,
 and verify Q orthogonality, leading dimension padding and workspace guards.
 S/D ORMQR applies the stored reflectors to a padded C with left/right and
 N/T/C choices. All 12 RTX 3080 combinations passed against explicit CPU Q.
 The largest errors were 3.90e-7 (FP32) and 8.89e-16 (FP64).
-[GEQRF test](tests/cusolver_qr.c) · [Xgeqrf test](tests/cusolver_xgeqrf_generic_gpu.c) · [ORGQR test](tests/cusolver_orgqr.c) · [ORMQR test](tests/cusolver_ormqr.c)
+[GEQRF test](tests/cusolver_qr.c) · [Xgeqrf test](tests/cusolver_xgeqrf_generic_gpu.c) · [Complex QR test](tests/cusolver_complex_geqrf_gpu.c) · [ORGQR test](tests/cusolver_orgqr.c) · [ORMQR test](tests/cusolver_ormqr.c)
 
 ### cuDNN LayerNorm and RMSNorm forward
 

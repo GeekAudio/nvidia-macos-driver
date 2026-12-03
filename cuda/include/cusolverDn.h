@@ -161,6 +161,18 @@ cusolverStatus_t CUSOLVERAPI cusolverDnSgeqrf(
 cusolverStatus_t CUSOLVERAPI cusolverDnDgeqrf(
     cusolverDnHandle_t handle, int m, int n, double *a, int lda, double *tau,
     double *workspace, int lwork, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnCgeqrf_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, cuComplex *a, int lda,
+    int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnZgeqrf_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, cuDoubleComplex *a, int lda,
+    int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnCgeqrf(
+    cusolverDnHandle_t handle, int m, int n, cuComplex *a, int lda,
+    cuComplex *tau, cuComplex *workspace, int lwork, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnZgeqrf(
+    cusolverDnHandle_t handle, int m, int n, cuDoubleComplex *a, int lda,
+    cuDoubleComplex *tau, cuDoubleComplex *workspace, int lwork, int *info);
 cusolverStatus_t CUSOLVERAPI cusolverDnXgeqrf_bufferSize(
     cusolverDnHandle_t handle, cusolverDnParams_t params, int64_t m, int64_t n,
     cudaDataType data_type_a, const void *a, int64_t lda,

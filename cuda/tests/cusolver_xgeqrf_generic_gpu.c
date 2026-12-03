@@ -128,9 +128,9 @@ int main(void)
 
     size_t device_bytes = SIZE_MAX, host_bytes = SIZE_MAX;
     if (cusolverDnXgeqrf_bufferSize(handle, NULL, 7, 5, CUDA_C_32F,
-            NULL, 7, CUDA_C_32F, NULL, CUDA_C_32F,
+            NULL, 7, CUDA_C_32F, NULL, CUDA_R_32F,
             &device_bytes, &host_bytes) != CUSOLVER_STATUS_NOT_SUPPORTED) {
-        fprintf(stderr, "FAIL Xgeqrf must reject unimplemented complex types\n");
+        fprintf(stderr, "FAIL Xgeqrf must reject mismatched compute types\n");
         passed = 0;
     }
     if (cusolverDnXgeqrf_bufferSize(handle, NULL,

@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* By-value arguments for a column-major real Householder QR factorization. */
+/* By-value arguments for a column-major Householder QR factorization. */
 typedef struct nvk_cusolver_geqrf_params {
     uint64_t a;
     uint64_t tau;

@@ -46,6 +46,7 @@ enum { PT_LOAD = 1, PT_DYNAMIC = 2, PT_TLS = 7, PF_X = 1, PF_W = 2, PF_R = 4, SH
 enum { DT_NULL = 0, DT_STRTAB = 5, DT_SYMTAB = 6, DT_RELA = 7, DT_RELASZ = 8, DT_INIT = 12, DT_FINI = 13,
        DT_JMPREL = 23, DT_PLTRELSZ = 2, DT_INIT_ARRAY = 25, DT_INIT_ARRAYSZ = 27 };
 enum { R_64 = 1, R_GLOB_DAT = 6, R_JUMP_SLOT = 7, R_RELATIVE = 8, R_DTPMOD64 = 16, R_DTPOFF64 = 17 };
+enum { STB_GLOBAL = 1, STB_WEAK = 2, STT_TLS = 6, STV_DEFAULT = 0, STV_PROTECTED = 3 };
 
 struct elfhost_module {
     char path[1024]; const char *base_name;
@@ -104,6 +105,36 @@ static void *module_export(elfhost_module *m, const char *name) {
     for (size_t i = 1; i < m->nsym; i++) {
         const Sym *s = &m->dynsym[i];
         if (s->shndx && (s->info >> 4) != 0 && !strcmp(m->dynstr + s->name, name)) return m->base + s->value;
+    }
+    return NULL;
+}
+
+/* Resolve a DSO's undefined TLS symbol against an already loaded image. TLS offsets are relative to
+ * the defining image's PT_TLS block, so using the consumer's symbol value/module id is incorrect. */
+static const Sym *module_tls_export(const elfhost_module *m, const char *name) {
+    if (!m || !m->tls_memsz) return NULL;
+    for (size_t i = 1; i < m->nsym; i++) {
+        const Sym *s = &m->dynsym[i];
+        unsigned binding = s->info >> 4;
+        unsigned visibility = s->other & 3;
+        if (s->shndx && (s->info & 15) == STT_TLS &&
+            (binding == STB_GLOBAL || binding == STB_WEAK) &&
+            (visibility == STV_DEFAULT || visibility == STV_PROTECTED) &&
+            !strcmp(m->dynstr + s->name, name))
+            return s;
+    }
+    return NULL;
+}
+
+static elfhost_module *find_tls_owner(const char *name, size_t provider_count,
+                                     const Sym **symbol) {
+    for (size_t i = 0; i < provider_count; ++i) {
+        elfhost_module *m = g_mods[i];
+        const Sym *candidate = module_tls_export(m, name);
+        if (candidate) {
+            *symbol = candidate;
+            return m;
+        }
     }
     return NULL;
 }
@@ -378,8 +409,41 @@ static elfhost_module *load_image(const char *path, elfhost_import_override over
     }
     munmap(file, st.st_size);
     if (!m->dynsym || !m->dynstr || !m->nsym) { fail(err, errn, "no dynamic symbol table"); return NULL; }
-    /* register before relocating: the object's own TLS id and global-scope lookups must see it */
+    /* Validate imported TLS before registration: a rejected image must not consume a module id or
+     * become visible to later global lookups. The load lock keeps the provider set stable through
+     * validation and registration. */
     pthread_mutex_lock(&g_load_lock);
+    const size_t provider_count = g_nmod;
+    int tls_missing = 0;
+    const char *missing_name = NULL;
+    for (int pass = 0; pass < 2 && !tls_missing; ++pass) {
+        const Rela *r = (const Rela *)(m->base + (pass ? jmprel : rela));
+        size_t n = (pass ? pltsz : relasz) / sizeof(Rela);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t type = (uint32_t)r[i].info;
+            uint32_t si = (uint32_t)(r[i].info >> 32);
+            if (si && (type == R_DTPMOD64 || type == R_DTPOFF64)) {
+                const Sym *s = &m->dynsym[si];
+                if (!s->shndx) {
+                    const char *name = m->dynstr + s->name;
+                    const Sym *provider_symbol = NULL;
+                    if (!find_tls_owner(name, provider_count, &provider_symbol)) {
+                        tls_missing = 1;
+                        missing_name = name;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (tls_missing) {
+        snprintf(err, errn, "unresolved TLS symbol: %s", missing_name);
+        pthread_mutex_unlock(&g_load_lock);
+        munmap(m->base, m->span);
+        free(m);
+        return NULL;
+    }
+    /* register before relocating: the object's own TLS id and global-scope lookups must see it */
     g_mods[g_nmod] = m; m->id = ++g_nmod; pthread_key_create(&m->tls_key, free);
     pthread_mutex_unlock(&g_load_lock);
 
@@ -393,6 +457,15 @@ static elfhost_module *load_image(const char *path, elfhost_import_override over
             const Sym *s = &m->dynsym[si];
             const char *name = m->dynstr + s->name;
             void *S = NULL;
+            elfhost_module *tls_owner = m;
+            const Sym *tls_symbol = s;
+            if (si && !s->shndx && (type == R_DTPMOD64 || type == R_DTPOFF64)) {
+                tls_owner = find_tls_owner(name, provider_count, &tls_symbol);
+                if (!tls_owner) {
+                    snprintf(err, errn, "unresolved TLS symbol: %s", name);
+                    return NULL;
+                }
+            }
             if ((type == R_64 || type == R_GLOB_DAT || type == R_JUMP_SLOT) && si) {
                 if (s->shndx)
                     S = m->base + s->value;
@@ -403,8 +476,8 @@ static elfhost_module *load_image(const char *path, elfhost_import_override over
             case R_RELATIVE: *P = (uint64_t)m->base + r[i].addend; break;
             case R_64: *P = (uint64_t)S + r[i].addend; break;
             case R_GLOB_DAT: case R_JUMP_SLOT: *P = (uint64_t)S; break;
-            case R_DTPMOD64: *P = m->id; break;
-            case R_DTPOFF64: *P = s->value + r[i].addend; break;
+            case R_DTPMOD64: *P = tls_owner->id; break;
+            case R_DTPOFF64: *P = tls_symbol->value + r[i].addend; break;
             default: { char b[64]; snprintf(b, sizeof b, "unsupported relocation type %u", type); fail(err, errn, b); return NULL; }
             }
             counts[type & 31]++;

@@ -65,6 +65,20 @@ The SDK exports 19 of the 26 public C functions declared by NVIDIA NVRTC 12.9.86
 
 NVIDIA emits some instantiated kernel entries with weak ELF binding. After device linking, the SDK exposes a defined, default-visible weak CUDA entry to the NVK importer on its private copy of the final sm_86 image. Input images, device code and device linker resolution retain their original contents or behavior.
 
+### Linux ELF compiler workers
+
+The loader resolves a general-dynamic TLS import against the defining ELF
+image. The CPU checks verify independent storage across two threads, then
+reject an unresolved TLS import before publishing a module ID. Linux
+pthread attribute checks verify memory guards and thread-exit destructors.
+
+The isolated NVIDIA NVRTC, nvJitLink and libNVVM workers passed compile,
+link and GPU execution checks on RTX 3080. Unmodified Numba 0.59.1 also
+passed CUDA C++ compilation through NVRTC and mixed-type and libdevice
+kernels through NVIDIA libNVVM. The original cuDNN 9.28.1 ELF passed its
+LRN descriptor lifecycle on the CPU. Original CUDA Runtime device
+enumeration and original cuDNN execution remain pending.
+
 ### Device reset and context lifetimes
 
 The Driver exports both `cuDevicePrimaryCtxReset` and

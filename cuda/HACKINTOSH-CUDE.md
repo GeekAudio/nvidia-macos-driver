@@ -36,6 +36,6 @@ make -C cuda test
 
 ## 源码与许可
 
-`cuda/` 包含兼容库源码、头文件、设备内核、必要的测试镜像和回归测试。`dlss/` 中的 ELF 加载与 libc 适配代码供 CUDA 编译器适配器使用。公开 `main` 在每轮本机部署和硬件验收通过后同步，提交中的 `CUDA-Source-Commit` 记录验收所用的源码版本。
+`cuda/` 包含兼容库源码、头文件、设备内核、必要的测试镜像和回归测试。`dlss/` 中的 ELF 加载与 libc 适配代码供 CUDA 编译器适配器使用。 已验证跨 ELF 模块的线程局部存储和 Linux pthread 属性布局，以及 NVRTC、nvJitLink 与 Numba 的 RTX 回归。原厂 cuDNN 9.28.1 的 LRN 描述符已通过创建、设置和销毁，原厂 Runtime 的设备枚举仍在推进。公开 `main` 在每轮本机部署和硬件验收通过后同步，提交中的 `CUDA-Source-Commit` 记录验收所用的源码版本。
 
 [项目许可](LICENSE) · [第三方声明](NOTICE)

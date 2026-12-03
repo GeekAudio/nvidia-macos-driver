@@ -79,6 +79,45 @@ static void tattr_default(void *p) { pthread_attr_init(p); pthread_attr_setstack
 #define MAT(a) ((pthread_mutexattr_t *)lnx_obj((a), sizeof(pthread_mutexattr_t), mattr_default))
 #define TAT(a) ((pthread_attr_t *)lnx_obj((a), sizeof(pthread_attr_t), tattr_default))
 
+/* glibc exposes these attribute layouts to ELF callers; Darwin's pthread attribute types are larger
+ * and are only used behind the address map. These two Linux objects are intentionally handled inline. */
+typedef struct { int kind; int pshared; } linux_rwlockattr;
+_Static_assert(sizeof(linux_rwlockattr) == 8, "Linux pthread_rwlockattr_t ABI");
+_Static_assert(sizeof(int) == 4, "Linux pthread_condattr_t ABI");
+
+static int s_mutexattr_setpshared(void *a, int pshared) {
+    if (!a) return 22;
+    (void)MAT(a);
+    return pshared == 0 ? 0 : (pshared == 1 ? 95 : 22); /* Linux ENOTSUP / EINVAL */
+}
+static int s_condattr_init(void *a) { if (!a) return 22; *(int *)a = 0; return 0; }
+static int s_condattr_destroy(void *a) { return a ? 0 : 22; }
+static int s_condattr_setpshared(void *a, int pshared) {
+    if (!a) return 22;
+    return pshared == 0 ? 0 : (pshared == 1 ? 95 : 22);
+}
+static int s_rwlockattr_init(void *a) {
+    if (!a) return 22;
+    *(linux_rwlockattr *)a = (linux_rwlockattr){0, 0};
+    return 0;
+}
+static int s_rwlockattr_destroy(void *a) { return a ? 0 : 22; }
+static int s_rwlockattr_setpshared(void *a, int pshared) {
+    if (!a) return 22;
+    if (pshared == 0) { ((linux_rwlockattr *)a)->pshared = 0; return 0; }
+    return pshared == 1 ? 95 : 22;
+}
+
+/* ELF images are kept mapped for process life, so Darwin's thread-local destructor queue can own
+ * their C++ TLS destructors without needing a Linux DSO unload callback. */
+extern void _tlv_atexit(void (*destroy)(void *), void *object);
+static int s_cxa_thread_atexit_impl(void (*destroy)(void *), void *object, void *image) {
+    (void)image;
+    _tlv_atexit(destroy, object);
+    return 0;
+}
+static char g_linux_single_threaded;
+
 static int s_mutexattr_init(void *a) { (void)MAT(a); return 0; }
 static int s_mutexattr_destroy(void *a) { lnx_obj_drop(a); return 0; }
 static int s_mutexattr_settype(void *a, int t) {
@@ -338,6 +377,11 @@ static DIR *s_opendir(const char *p) { DIR *d = opendir(p); LLOG("opendir(%s) ->
 static const struct { const char *name; void *addr; } g_lnx[] = {
     {"pthread_mutexattr_init", (void *)s_mutexattr_init}, {"pthread_mutexattr_destroy", (void *)s_mutexattr_destroy},
     {"pthread_mutexattr_settype", (void *)s_mutexattr_settype},
+    {"pthread_mutexattr_setpshared", (void *)s_mutexattr_setpshared},
+    {"pthread_condattr_init", (void *)s_condattr_init}, {"pthread_condattr_destroy", (void *)s_condattr_destroy},
+    {"pthread_condattr_setpshared", (void *)s_condattr_setpshared},
+    {"pthread_rwlockattr_init", (void *)s_rwlockattr_init}, {"pthread_rwlockattr_destroy", (void *)s_rwlockattr_destroy},
+    {"pthread_rwlockattr_setpshared", (void *)s_rwlockattr_setpshared},
     {"pthread_mutex_init", (void *)s_mutex_init}, {"pthread_mutex_destroy", (void *)s_mutex_destroy},
     {"pthread_mutex_lock", (void *)s_mutex_lock}, {"pthread_mutex_unlock", (void *)s_mutex_unlock},
     {"pthread_mutex_trylock", (void *)s_mutex_trylock},
@@ -352,6 +396,8 @@ static const struct { const char *name; void *addr; } g_lnx[] = {
     {"pthread_attr_setinheritsched", (void *)s_attr_sched_noop}, {"pthread_attr_setschedparam", (void *)s_attr_sched_noop},
     {"pthread_attr_setschedpolicy", (void *)s_attr_sched_noop},
     {"pthread_create", (void *)s_pthread_create},
+    {"__cxa_thread_atexit_impl", (void *)s_cxa_thread_atexit_impl},
+    {"__libc_single_threaded", (void *)&g_linux_single_threaded},
     {"pthread_key_create", (void *)s_key_create}, {"__pthread_key_create", (void *)s_key_create},
     {"pthread_key_delete", (void *)s_key_delete}, {"pthread_getspecific", (void *)s_getspecific},
     {"pthread_setspecific", (void *)s_setspecific}, {"pthread_kill", (void *)s_pthread_kill},

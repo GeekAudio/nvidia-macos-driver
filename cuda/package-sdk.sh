@@ -453,6 +453,8 @@ required_build_files=(
     cudnn_im2col
     cudnn_normalization
     cudnn_lrn_reference
+    cudnn_divnorm_cpu_oracle
+    cudnn_divnorm_gpu
     cudnn_reduce
     cudnn_dropout
     cudnn_convolution_bias_activation
@@ -838,6 +840,12 @@ copy_source cuda/cudnn_api.c cuda/cudnn_api.c
 copy_source cuda/cudnn_seq_data.c cuda/cudnn_seq_data.c
 copy_source cuda/cudnn_transform_ex.c cuda/cudnn_transform_ex.c
 copy_source cuda/cudnn_lrn.c cuda/cudnn_lrn.c
+copy_source cuda/cudnn_divisive_normalization.c cuda/cudnn_divisive_normalization.c
+copy_source cuda/tests/audit-cudnn-exports.py tests/audit-cudnn-exports.py
+for file in cudnn_divnorm_cpu_oracle.c cudnn_divnorm_gpu.c check-cudnn-divnorm-gpu.py cudnn_divnorm_official_abi.c; do
+    copy_source "cuda/tests/$file" "tests/$file"
+done
+copy_source cuda/tests/compile_cudnn_divnorm_official_abi.sh tests/compile_cudnn_divnorm_official_abi.sh 755
 copy_source cuda/cudnn_im2col.c cuda/cudnn_im2col.c
 copy_source cuda/cudnn_normalization.c cuda/cudnn_normalization.c
 copy_source cuda/cudnn_reduce.c cuda/cudnn_reduce.c
@@ -1277,6 +1285,14 @@ copy_source cuda/kernels/cudnn/build_bn_finalize_f32_ptx.sh cuda/kernels/cudnn/b
 copy_source cuda/kernels/cudnn/build_bn_finalize_f32_cubin.sh cuda/kernels/cudnn/build_bn_finalize_f32_cubin.sh 755
 copy_source cuda/kernels/cudnn/verify_fft_causal_conv1d_backward_f32_cubin.py cuda/kernels/cudnn/verify_fft_causal_conv1d_backward_f32_cubin.py 755
 copy_source cuda/kernels/cudnn/verify_bn_finalize_f32.sh cuda/kernels/cudnn/verify_bn_finalize_f32.sh 755
+for file in divnorm_f32.cu divnorm_f32_abi.h divnorm_f32.ptx divnorm_f32.sm_86.cubin; do
+    copy_source "cuda/kernels/cudnn/$file" "cuda/kernels/cudnn/$file"
+done
+for file in build_divnorm_f32_ptx.sh build_divnorm_f32_cubin.sh verify_divnorm_f32.sh; do
+    copy_source "cuda/kernels/cudnn/$file" "cuda/kernels/cudnn/$file" 755
+done
+divnorm_fixture="$REPO_ROOT/cuda/kernels/cudnn/divnorm_f32"
+sh "$REPO_ROOT/cuda/kernels/cudnn/verify_divnorm_f32.sh" "$divnorm_fixture.ptx" "$divnorm_fixture.sm_86.cubin"
 for file in b2b_causal_conv1d_f32.cu b2b_causal_conv1d_f32_abi.h \
     b2b_causal_conv1d_f32.ptx b2b_causal_conv1d_f32.sm_86.cubin \
     rnn_tanh_f32.cu rnn_tanh_f32_abi.h rnn_tanh_f32.ptx rnn_tanh_f32.sm_86.cubin; do
@@ -3069,6 +3085,9 @@ From this extracted directory, run:
   ./bin/cudnn_im2col
   ./bin/cudnn_normalization
   ./bin/cudnn_lrn_reference
+  ./bin/cudnn_divnorm_cpu_oracle
+  ./bin/cudnn_divnorm_gpu > cudnn_divnorm_gpu.log
+  python3 ./tests/check-cudnn-divnorm-gpu.py < cudnn_divnorm_gpu.log
   ./bin/cudnn_reduce
   ./bin/cudnn_dropout
   ./bin/cudnn_batchnorm_ex
@@ -4085,6 +4104,8 @@ for relative_file in \
     bin/cudnn_im2col \
     bin/cudnn_normalization \
     bin/cudnn_lrn_reference \
+    bin/cudnn_divnorm_cpu_oracle \
+    bin/cudnn_divnorm_gpu \
     bin/cudnn_reduce \
     bin/cudnn_dropout \
     bin/cudnn_batchnorm_ex \
@@ -4359,6 +4380,20 @@ for relative_file in \
     tests/cudnn_im2col.c \
     tests/cudnn_normalization.c \
     tests/cudnn_lrn_reference.c \
+    cuda/cudnn_divisive_normalization.c \
+    cuda/kernels/cudnn/divnorm_f32.cu \
+    cuda/kernels/cudnn/divnorm_f32_abi.h \
+    cuda/kernels/cudnn/divnorm_f32.ptx \
+    cuda/kernels/cudnn/divnorm_f32.sm_86.cubin \
+    cuda/kernels/cudnn/build_divnorm_f32_ptx.sh \
+    cuda/kernels/cudnn/build_divnorm_f32_cubin.sh \
+    cuda/kernels/cudnn/verify_divnorm_f32.sh \
+    tests/cudnn_divnorm_cpu_oracle.c \
+    tests/cudnn_divnorm_gpu.c \
+    tests/check-cudnn-divnorm-gpu.py \
+    tests/cudnn_divnorm_official_abi.c \
+    tests/compile_cudnn_divnorm_official_abi.sh \
+    tests/audit-cudnn-exports.py \
     tests/cudnn_reduce.c \
     tests/cudnn_dropout.c \
     tests/cudnn_convolution_bias_activation.c \

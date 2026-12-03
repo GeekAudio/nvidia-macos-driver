@@ -946,7 +946,31 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 237 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The two pending exports are divisive normalization forward and backward. The following sections describe operation, type and layout coverage. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports all 239 public C functions declared in the six audited cuDNN 9.28.1 component headers. Supported operations, data types and layouts are described below. [Export audit](tests/audit-cudnn-exports.py)
+
+### cuDNN legacy divisive normalization
+
+`cudnnDivisiveNormalizationForward` and
+`cudnnDivisiveNormalizationBackward` support FP32 tensors in the
+`CUDNN_DIVNORM_PRECOMPUTED_MEANS` mode. Each spatial window is centered
+using the output site's supplied mean. Boundary windows are clipped to the
+valid input while normalization uses the full window volume. Forward
+uses the uncentered input as its numerator. Backward computes the input
+and mean gradients independently.
+
+The RTX 3080 fixture verified 288 values across two noncontiguous rank-4
+layouts with maximum absolute error below 2e-7. It compared output with
+an independent CPU formula and both gradients with central differences.
+It also checked output padding, in-place forward, optional mean gradients
+and independence from scratch initialization. The CPU oracle additionally
+covers rank 5, odd and even windows and omitted means. Reference inputs
+reflect the equation observed in NVIDIA's embedded PTX. Execution of the
+original NVIDIA library has no passing GPU comparison.
+[Hardware fixture](tests/cudnn_divnorm_gpu.c) ·
+[Numerical comparison](tests/check-cudnn-divnorm-gpu.py) ·
+[CPU oracle](tests/cudnn_divnorm_cpu_oracle.c)
+
+### cuDNN legacy FusedOps
 
 The 12 legacy FusedOps entry points support the plan and parameter-pack
 lifecycle for `CUDNN_FUSED_BN_FINALIZE_STATISTICS_INFERENCE`. The RTX 3080

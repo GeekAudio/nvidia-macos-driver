@@ -1101,6 +1101,26 @@ cudnnLRNCrossChannelBackward(
     const cudnnTensorDescriptor_t x_desc, const void *x, const void *beta,
     const cudnnTensorDescriptor_t dx_desc, void *dx);
 
+/* Legacy divisive normalization (cuDNN 9.28.1 ABI). */
+typedef enum {
+  CUDNN_DIVNORM_PRECOMPUTED_MEANS = 0
+} cudnnDivNormMode_t;
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnDivisiveNormalizationForward(
+    cudnnHandle_t handle, cudnnLRNDescriptor_t norm_desc,
+    cudnnDivNormMode_t mode, const void *alpha,
+    const cudnnTensorDescriptor_t x_desc, const void *x, const void *means,
+    void *temp, void *temp2, const void *beta,
+    const cudnnTensorDescriptor_t y_desc, void *y);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnDivisiveNormalizationBackward(
+    cudnnHandle_t handle, cudnnLRNDescriptor_t norm_desc,
+    cudnnDivNormMode_t mode, const void *alpha,
+    const cudnnTensorDescriptor_t x_desc, const void *x, const void *means,
+    const void *dy, void *temp, void *temp2, const void *beta,
+    const cudnnTensorDescriptor_t dx_means_desc, void *dx, void *d_means);
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreatePoolingDescriptor(cudnnPoolingDescriptor_t *pooling_desc);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI

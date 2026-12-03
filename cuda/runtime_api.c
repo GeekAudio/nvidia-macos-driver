@@ -59,6 +59,8 @@ static cudaError_t from_driver(CUresult result)
         return cudaErrorInvalidDevice;
     case CUDA_ERROR_INVALID_IMAGE:
         return cudaErrorInvalidKernelImage;
+    case CUDA_ERROR_OPERATING_SYSTEM:
+        return cudaErrorOperatingSystem;
     case CUDA_ERROR_INVALID_CONTEXT:
         return cudaErrorDeviceUninitialized;
     case CUDA_ERROR_INVALID_HANDLE:
@@ -1386,6 +1388,12 @@ cudaError_t CUDARTAPI cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t *node
     DRIVER_GRAPH_CALL(cuGraphGetNodes(graph, nodes, count));
 }
 
+cudaError_t CUDARTAPI cudaGraphDebugDotPrint(cudaGraph_t graph, const char *path, unsigned int flags)
+{
+    DRIVER_GRAPH_CALL(cuGraphDebugDotPrint(graph, path,
+        flags | CU_GRAPH_DEBUG_DOT_FLAGS_RUNTIME_TYPES));
+}
+
 cudaError_t CUDARTAPI cudaGraphGetEdges(cudaGraph_t graph, cudaGraphNode_t *from,
                                         cudaGraphNode_t *to, size_t *count)
 {
@@ -1784,6 +1792,7 @@ const char *CUDARTAPI cudaGetErrorName(cudaError_t error)
     case cudaErrorNotReady: return "cudaErrorNotReady";
     case cudaErrorDeviceUninitialized: return "cudaErrorDeviceUninitialized";
     case cudaErrorInvalidKernelImage: return "cudaErrorInvalidKernelImage";
+    case cudaErrorOperatingSystem: return "cudaErrorOperatingSystem";
     case cudaErrorInvalidResourceHandle: return "cudaErrorInvalidResourceHandle";
     case cudaErrorNotSupported: return "cudaErrorNotSupported";
     case cudaErrorIllegalState: return "cudaErrorIllegalState";
@@ -1824,6 +1833,7 @@ const char *CUDARTAPI cudaGetErrorString(cudaError_t error)
     case cudaErrorNotReady: return "the requested stream or event has unfinished GPU work";
     case cudaErrorDeviceUninitialized: return "there is no valid current CUDA context";
     case cudaErrorInvalidKernelImage: return "the kernel image is not a supported cubin";
+    case cudaErrorOperatingSystem: return "an operating system call failed";
     case cudaErrorInvalidResourceHandle: return "a CUDA resource handle is invalid";
     case cudaErrorNotSupported: return "the requested CUDA Runtime API operation is not supported";
     case cudaErrorIllegalState:

@@ -5570,8 +5570,13 @@ CUresult nvkCuFunctionGetParameterInfo(CUfunction function,
 
 bool nvk_graph_kernel_live(CUfunction function, const void *identity)
 {
+    return nvk_graph_kernel_name(function, identity) != NULL;
+}
+
+const char *nvk_graph_kernel_name(CUfunction function, const void *identity)
+{
     const CUfunction current = find_live_function(function);
-    return current && current->graph_identity == identity;
+    return current && current->graph_identity == identity ? current->name : NULL;
 }
 
 CUresult cuLaunchKernel(CUfunction function,
@@ -5883,6 +5888,7 @@ static const char *error_name(CUresult error)
     case CUDA_ERROR_INVALID_PTX: return "CUDA_ERROR_INVALID_PTX";
     case CUDA_ERROR_JIT_COMPILER_NOT_FOUND: return "CUDA_ERROR_JIT_COMPILER_NOT_FOUND";
     case CUDA_ERROR_FILE_NOT_FOUND: return "CUDA_ERROR_FILE_NOT_FOUND";
+    case CUDA_ERROR_OPERATING_SYSTEM: return "CUDA_ERROR_OPERATING_SYSTEM";
     case CUDA_ERROR_INVALID_CONTEXT: return "CUDA_ERROR_INVALID_CONTEXT";
     case CUDA_ERROR_INVALID_HANDLE: return "CUDA_ERROR_INVALID_HANDLE";
     case CUDA_ERROR_NOT_FOUND: return "CUDA_ERROR_NOT_FOUND";
@@ -5919,6 +5925,7 @@ static const char *error_description(CUresult error)
     case CUDA_ERROR_INVALID_PTX: return "the PTX module is invalid or could not be compiled";
     case CUDA_ERROR_JIT_COMPILER_NOT_FOUND: return "the optional PTX JIT compiler is unavailable";
     case CUDA_ERROR_FILE_NOT_FOUND: return "the cubin file does not exist";
+    case CUDA_ERROR_OPERATING_SYSTEM: return "an operating system call failed";
     case CUDA_ERROR_INVALID_CONTEXT: return "there is no current CUDA context or the context is invalid";
     case CUDA_ERROR_INVALID_HANDLE: return "the module or function handle is invalid";
     case CUDA_ERROR_NOT_FOUND: return "the requested kernel function was not found";

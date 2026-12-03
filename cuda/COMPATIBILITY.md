@@ -112,6 +112,14 @@ Another client captured cuBLAS FP32 GEMM followed by cuDNN ReLU across two
 streams. Replay produced all four expected results and preserved both guards.
 [Graph test](tests/cuda_graph.c) · [Cross-library test](tests/library_streams.c) · [NVIDIA graph APIs](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-runtime-api/group__CUDART__GRAPH.html)
 
+The Driver and Runtime DOT exporters write node IDs, dependencies, kernel
+names and transfer directions for captured graphs. Verbose output includes
+launch dimensions, memory operation sizes, stream event and node handles,
+and edge annotations. An RTX 3080 regression built with the official CUDA
+12.9 headers verifies both exports on a captured copy, fill and kernel graph,
+including validation and OS errors, then replays the same graph successfully.
+[DOT regression](tests/graph_dot.c)
+
 The capture path covers one host thread and one context per graph. Captured
 host buffers must be SDK-allocated and pinned. Pageable transfers, device-side
 graph launch, cross-device event waits, external semaphores and setters for

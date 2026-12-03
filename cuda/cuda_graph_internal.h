@@ -42,6 +42,7 @@ typedef enum {
  * stream, and event values passed here are public tokens, not object pointers. */
 void *nvk_cuda_handle_token(void);
 bool nvk_graph_kernel_live(CUfunction function, const void *identity);
+const char *nvk_graph_kernel_name(CUfunction function, const void *identity);
 CudaGraphReplayPhase nvk_graph_replay_phase(void);
 CUresult nvk_graph_capture_target(CUcontext context, CUstream stream,
                                   CudaCaptureStream **target);

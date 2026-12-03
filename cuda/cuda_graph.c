@@ -1,5 +1,7 @@
 #include "cuda_graph_internal.h"
 
+#include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1918,4 +1920,149 @@ CUresult cuGraphExecUpdate_v2(CUgraphExec exec_handle, CUgraph graph_handle,
     exec->order = new_order;
     info->result = CU_GRAPH_EXEC_UPDATE_SUCCESS;
     return CUDA_SUCCESS;
+}
+
+static const char *graph_dot_node_name(CUgraphNodeType type)
+{
+    switch (type) {
+    case CU_GRAPH_NODE_TYPE_KERNEL: return "Kernel";
+    case CU_GRAPH_NODE_TYPE_MEMCPY: return "Memcpy";
+    case CU_GRAPH_NODE_TYPE_MEMSET: return "Memset";
+    case CU_GRAPH_NODE_TYPE_EMPTY: return "Empty";
+    case CU_GRAPH_NODE_TYPE_WAIT_EVENT: return "Event Wait";
+    case CU_GRAPH_NODE_TYPE_EVENT_RECORD: return "Event Record";
+    case CU_GRAPH_NODE_TYPE_MEM_ALLOC: return "Memory Alloc";
+    case CU_GRAPH_NODE_TYPE_MEM_FREE: return "Memory Free";
+    }
+    return "Unknown";
+}
+
+static const char *graph_dot_copy_direction(CudaGraphOperation operation)
+{
+    switch (operation) {
+    case GRAPH_COPY_H_TO_D: return "HtoD";
+    case GRAPH_COPY_D_TO_H: return "DtoH";
+    case GRAPH_COPY_D_TO_D: return "DtoD";
+    default: return "Unknown";
+    }
+}
+
+static void graph_dot_write_label(FILE *out, const char *text)
+{
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+        if (*p == '"' || *p == '\\')
+            fputc('\\', out);
+        fputc(*p < 32u || *p == 127u ? '?' : *p, out);
+    }
+}
+
+static void graph_dot_write_kernel(FILE *out, const CudaGraphKernel *kernel,
+                                   unsigned int flags)
+{
+    const char *name = nvk_graph_kernel_name(kernel->function, kernel->identity);
+    fputs("\\n", out);
+    graph_dot_write_label(out, name ? name : "<unloaded>");
+    if (flags & CU_GRAPH_DEBUG_DOT_FLAGS_KERNEL_NODE_PARAMS) {
+        const char *type = (flags & CU_GRAPH_DEBUG_DOT_FLAGS_RUNTIME_TYPES)
+            ? "cudaKernelNodeParams" : "CUDA_KERNEL_NODE_PARAMS";
+        fprintf(out, "\\n%s grid=(%u,%u,%u) block=(%u,%u,%u) shared=%u parameters=%zu",
+                type, kernel->grid[0], kernel->grid[1], kernel->grid[2],
+                kernel->block[0], kernel->block[1], kernel->block[2],
+                kernel->shared, kernel->parameter_count);
+    }
+    if (flags & CU_GRAPH_DEBUG_DOT_FLAGS_KERNEL_NODE_ATTRIBUTES)
+        fputs("\\npriority=0 cooperative=0 cluster=(0,0,0)", out);
+    if (flags & CU_GRAPH_DEBUG_DOT_FLAGS_HANDLES)
+        fprintf(out, "\\nfunction=%p", (void *)kernel->function);
+}
+
+static void graph_dot_write_node(FILE *out, const GraphNode *node, size_t id,
+                                 unsigned int flags)
+{
+    fprintf(out, "  n%zu [label=\"%s %zu", id, graph_dot_node_name(node->type), id);
+    switch (node->type) {
+    case CU_GRAPH_NODE_TYPE_KERNEL:
+        graph_dot_write_kernel(out, &node->command.kernel, flags);
+        break;
+    case CU_GRAPH_NODE_TYPE_MEMCPY: {
+        const CudaGraphMemory *copy = &node->command.memory;
+        fprintf(out, " %s", graph_dot_copy_direction(copy->operation));
+        if (flags & CU_GRAPH_DEBUG_DOT_FLAGS_MEMCPY_NODE_PARAMS) {
+            fprintf(out, "\\nbytes=%zu", copy->bytes);
+            if (copy->host_source)
+                fprintf(out, " src=%p", (void *)copy->host_source);
+            else
+                fprintf(out, " src=0x%" PRIx64, copy->source);
+            if (copy->host_destination)
+                fprintf(out, " dst=%p", copy->host_destination);
+            else
+                fprintf(out, " dst=0x%" PRIx64, copy->destination);
+        }
+        break;
+    }
+    case CU_GRAPH_NODE_TYPE_MEMSET:
+        if (flags & CU_GRAPH_DEBUG_DOT_FLAGS_MEMSET_NODE_PARAMS)
+            fprintf(out, "\\nbytes=%zu value=%u dst=0x%" PRIx64,
+                    node->command.memory.bytes, (unsigned int)node->command.memory.value,
+                    node->command.memory.destination);
+        break;
+    case CU_GRAPH_NODE_TYPE_EVENT_RECORD:
+    case CU_GRAPH_NODE_TYPE_WAIT_EVENT:
+        if (flags & CU_GRAPH_DEBUG_DOT_FLAGS_EVENT_NODE_PARAMS)
+            fprintf(out, "\\nevent=%p", (void *)node->command.event);
+        break;
+    case CU_GRAPH_NODE_TYPE_MEM_ALLOC:
+        if (flags & CU_GRAPH_DEBUG_DOT_FLAGS_MEM_ALLOC_NODE_PARAMS)
+            fprintf(out, "\\nbytes=%zu address=0x%" PRIx64,
+                    node->command.allocation.params.bytesize,
+                    node->command.allocation.params.dptr);
+        break;
+    case CU_GRAPH_NODE_TYPE_MEM_FREE:
+        if (flags & CU_GRAPH_DEBUG_DOT_FLAGS_MEM_FREE_NODE_PARAMS)
+            fprintf(out, "\\naddress=0x%" PRIx64, node->command.free_address);
+        break;
+    case CU_GRAPH_NODE_TYPE_EMPTY:
+        break;
+    }
+    if (flags & CU_GRAPH_DEBUG_DOT_FLAGS_HANDLES)
+        fprintf(out, "\\nnode=%p", (void *)node->handle);
+    fputs("\"];\n", out);
+}
+
+CUresult cuGraphDebugDotPrint(CUgraph handle, const char *path, unsigned int flags)
+{
+    const unsigned int valid_flags = (CU_GRAPH_DEBUG_DOT_FLAGS_CONDITIONAL_NODE_PARAMS << 1) - 1u;
+    if (!path || !*path || (flags & ~valid_flags))
+        return CUDA_ERROR_INVALID_VALUE;
+
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph graph = find_graph(context, handle);
+    if (!graph || graph->streams)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    if (flags & CU_GRAPH_DEBUG_DOT_FLAGS_VERBOSE)
+        flags |= valid_flags & ~CU_GRAPH_DEBUG_DOT_FLAGS_RUNTIME_TYPES;
+    FILE *out = fopen(path, "w");
+    if (!out)
+        return CUDA_ERROR_OPERATING_SYSTEM;
+
+    fputs("digraph CUDA {\n", out);
+    for (size_t index = 0; index < graph->count; ++index)
+        graph_dot_write_node(out, graph->nodes[index], index, flags);
+    for (size_t index = 0; index < graph->edge_count; ++index) {
+        const GraphEdge *edge = &graph->edges[index];
+        fprintf(out, "  n%zu -> n%zu", edge->from, edge->to);
+        if (flags & CU_GRAPH_DEBUG_DOT_FLAGS_EXTRA_TOPO_INFO)
+            fprintf(out, " [label=\"edge=%zu type=%u from_port=%u to_port=%u\"]",
+                    index, (unsigned)edge->data.type,
+                    (unsigned)edge->data.from_port, (unsigned)edge->data.to_port);
+        fputs(";\n", out);
+    }
+    fputs("}\n", out);
+    const bool write_failed = ferror(out) != 0;
+    const int close_result = fclose(out);
+    return write_failed || close_result != 0 ? CUDA_ERROR_OPERATING_SYSTEM : CUDA_SUCCESS;
 }

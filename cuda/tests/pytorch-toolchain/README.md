@@ -171,7 +171,7 @@ The Darwin CUDA link rules use `-Wl,-no_fixup_chains` to rebase
 Clang's fatbin wrapper pointers. For the complete `torch_cuda` link,
 also use Xcode's `-Wl,-ld_classic`. A native Python 3.12 extension
 verified CUDA initialization, vector arithmetic, cross-stream events,
-graph replay and SVD on the RTX 3080.
+graph replay, SVD and FP32 cuDNN forward convolution on the RTX 3080.
 [Framework coverage](../../COMPATIBILITY.md#pytorch-cuda-toolchain-on-intel-macos)
 
 Run the Python GPU fixture against an existing local PyTorch install by

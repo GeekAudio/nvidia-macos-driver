@@ -73,11 +73,29 @@ def convolution(training_in, weights, output_gradient, *, use_cudnn=False):
     return y.detach(), *grad
 
 
-def check_cudnn():
+def cudnn_inputs():
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cuda.matmul.allow_tf32 = False
     x = torch.rand(2, 3, 9, 7, generator=torch.Generator().manual_seed(17)) - 0.5
     w = torch.linspace(-0.2, 0.3, 4 * 3 * 3 * 3).reshape(4, 3, 3, 3)
+    return x, w
+
+
+def check_cudnn_forward():
+    x, w = cudnn_inputs()
+    expected = torch.nn.functional.conv2d(x, w, padding=1)
+    actual = torch.ops.aten.cudnn_convolution.default(
+        x.cuda(), w.cuda(), [1, 1], [1, 1], [1, 1], 1, False, False, False
+    )
+    if not actual.is_cuda:
+        raise RuntimeError("Expected a CUDA tensor from cuDNN")
+    readback = actual.cpu()
+    torch.testing.assert_close(readback, expected, atol=3e-5, rtol=3e-5)
+    print(f"PASS PyTorch cuDNN Backend convolution forward {actual.numel()} RTX values")
+
+
+def check_cudnn():
+    x, w = cudnn_inputs()
     dy = torch.linspace(0.0, 1.0, 2 * 4 * 9 * 7).reshape(2, 4, 9, 7)
     if not torch.backends.cudnn.is_acceptable(x.to("cuda")):
         raise RuntimeError("CUDA tensor is not accepted by cuDNN")
@@ -120,13 +138,14 @@ def main():
         "vectors": check_vectors,
         "streams": check_streams_and_graph,
         "svd": check_svd,
+        "cudnn-forward": check_cudnn_forward,
         "cudnn-convolution": check_cudnn,
     }
     parser.add_argument("--case", choices=checks, action="append",
                         help="Select a case. Repeat to run several cases.")
     args = parser.parse_args()
     check_runtime(args.torch_prefix, args.cudnn_version)
-    for name in args.case or ("vectors", "streams", "svd"):
+    for name in args.case or ("vectors", "streams", "svd", "cudnn-forward"):
         checks[name]()
 
 

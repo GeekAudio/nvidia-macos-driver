@@ -840,7 +840,7 @@ static cudnnStatus_t set_attribute(
     cudnnBackendDescriptor_t descriptor,
     cudnnBackendAttributeName_t attribute_name,
     cudnnBackendAttributeType_t attribute_type, int64_t element_count,
-    const void *array_of_elements, bool allow_read_only)
+    const void *array_of_elements, bool internal)
 {
   if (element_count < 0)
     return CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND;
@@ -865,7 +865,7 @@ static cudnnStatus_t set_attribute(
       !(attribute_type == CUDNN_TYPE_DOUBLE &&
         attribute_accepts_double(attribute_name)))
     return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
-  if (!allow_read_only && !schema.writable)
+  if (!internal && !schema.writable)
     return CUDNN_STATUS_NOT_SUPPORTED;
   if (element_count < schema.minimum_count ||
       element_count > schema.maximum_count)
@@ -890,8 +890,10 @@ static cudnnStatus_t set_attribute(
     for (int64_t i = 0; i < element_count; ++i) {
       struct cudnnBackendDescriptorStruct *child =
           find_descriptor_unlocked(children[i]);
+      /* A returned engine can share the graph kept alive by its source
+       * engine config, even after the caller has released the graph handle. */
       if (!children[i] || !child || child->magic != NVK_CUDNN_BACKEND_MAGIC ||
-          child->client_released ||
+          (child->client_released && (!internal || !child->dependent_count)) ||
           !pthread_equal(child->owner, entry->owner) ||
           (child->context && new_context && child->context != new_context) ||
           child == entry || reaches_descriptor_unlocked(child, entry)) {

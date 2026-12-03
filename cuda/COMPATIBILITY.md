@@ -1488,8 +1488,11 @@ rebases (`-Wl,-no_fixup_chains`). A native Python 3.12 extension
 initialized the RTX 3080 and matched 513 vector results. It verified
 cross-stream events and CUDA Graph replay, including changed inputs,
 and all four scalar types with `gesvd`, `gesvdj` and `gesvda`.
-The PyTorch cuDNN convolution training probe receives
-`CUDNN_STATUS_NOT_SUPPORTED` at Backend engine heuristic finalization.
+PyTorch's FP32 cuDNN Backend convolution matched 504 forward results
+against a CPU reference. Engine extraction retains an operation graph
+already owned by its engine config after the original graph handle is
+released. The convolution training probe reaches the autograd worker,
+where CUDA device binding returns `CUDA_ERROR_NOT_SUPPORTED`.
 Cross-thread context and resource operations remain outside the
 supported scope.
 [Build and test](tests/pytorch-toolchain/README.md)

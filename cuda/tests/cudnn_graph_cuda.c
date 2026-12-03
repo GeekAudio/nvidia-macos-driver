@@ -237,6 +237,7 @@ int main(void)
                                          middle_desc, NULL, y_desc);
     REQUIRE(add_op && relu_op, "create pointwise operations");
 
+    size_t operation_graph_index = descriptors.count;
     CHECK_CUDNN(create_descriptor(
         &descriptors, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR,
         &operation_graph));
@@ -277,6 +278,31 @@ int main(void)
         engine_config, CUDNN_ATTR_ENGINECFG_ENGINE,
         CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &engine));
     CHECK_CUDNN(cudnnBackendFinalize(engine_config));
+
+    /* Frameworks may return a config after their graph object's destructor
+     * has run. Retrieving its engine must still retain the graph internally. */
+    CHECK_CUDNN(cudnnBackendDestroyDescriptor(operation_graph));
+    descriptors.values[operation_graph_index] = NULL;
+    cudnnBackendDescriptor_t copied_engine = NULL;
+    CHECK_CUDNN(create_descriptor(&descriptors, CUDNN_BACKEND_ENGINE_DESCRIPTOR,
+                                   &copied_engine));
+    REQUIRE(cudnnBackendSetAttribute(
+                copied_engine, CUDNN_ATTR_ENGINE_OPERATION_GRAPH,
+                CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &operation_graph) ==
+                CUDNN_STATUS_BAD_PARAM,
+            "a released graph cannot be assigned through the public setter");
+    int64_t copied_count = 0;
+    CHECK_CUDNN(cudnnBackendGetAttribute(
+        engine_config, CUDNN_ATTR_ENGINECFG_ENGINE, CUDNN_TYPE_BACKEND_DESCRIPTOR,
+        1, &copied_count, &copied_engine));
+    REQUIRE(copied_count == 1, "engine retrieval retains the released graph");
+    int64_t copied_index = -1;
+    CHECK_CUDNN(cudnnBackendGetAttribute(
+        copied_engine, CUDNN_ATTR_ENGINE_GLOBAL_INDEX, CUDNN_TYPE_INT64,
+        1, &copied_count, &copied_index));
+    REQUIRE(copied_count == 1 && copied_index == engine_index,
+            "extracted engine keeps the selected engine index");
+
     CHECK_CUDNN(create_descriptor(
         &descriptors, CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR, &plan));
     CHECK_CUDNN(cudnnBackendSetAttribute(

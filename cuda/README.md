@@ -290,3 +290,5 @@ The package script checks the fixed fixture hashes and PTX targets/entries, then
 ### Publish a validated SDK round
 
 From the full driver checkout, the maintainer deployment workflow calls `bash cuda/push-validated-sdk.sh "$commit" "$active_sdk"` after hardware regressions and post-activation checks succeed. The script checks the active package identity and checksums, then exports the committed CUDA sources and required dependencies to `GeekAudio/Hackintosh-cude` using the authenticated GitHub CLI. It requires the `hackintosh-cude` remote and verifies the resulting `main` revision. The `CUDA-Source-Commit` trailer records the validated source. An interrupted push can be retried with the same commit and SDK directory.
+
+Edit `cuda/HACKINTOSH-CUDE.md` in the driver checkout to update the public repository's root README. For a documentation-only update, pass the descendant documentation commit as the optional third argument while retaining the validated SDK commit and active package directory.

@@ -1,30 +1,41 @@
 # Hackintosh-cude
 
-面向 Intel macOS 的实验性 CUDA 和 cuDNN 兼容 SDK。应用通过 Mach-O 动态库调用已实现的 CUDA API，`sm_86` 内核通过 NVK 在 NVIDIA GPU 上执行。当前硬件验收使用 RTX 3080（GA102）。
+面向 Intel x86-64 macOS 的实验性 CUDA／cuDNN 兼容 SDK。原生 macOS 应用通过 Mach-O 动态库调用 CUDA 兼容接口，`sm_86` 内核通过 NVK 在 NVIDIA GPU 上执行。当前硬件验收使用 RTX 3080（GA102）。
 
 Experimental CUDA and cuDNN compatibility SDK for Intel macOS with NVIDIA `sm_86` GPUs. GPU kernels run through the NVK renderer.
 
-## 当前支持
+## 当前兼容范围
 
-- CUDA Driver、Runtime、显存、流、事件、CUDA Graph 与 `sm_86` 内核加载和执行。
-- cuBLAS、cuBLASLt、cuDNN、cuFFT、cuRAND、cuSPARSE、cuSOLVER、NVRTC、NVVM 和 nvJitLink 的部分接口。可用数据类型、算法和 ABI 范围见 [兼容性矩阵](cuda/COMPATIBILITY.md)。
-- llama.cpp CUDA 后端已在 RTX 3080 上运行 Qwen3-8B。37 层全部卸载到 GPU，中文和英文测试均通过 CUDA Graph 回放对照。
-- PyTorch 2.8 已验证 CMake 配置、两个真实 CUDA 编译单元及前向和反向测试。完整 Python 包仍在验证。
+| 组件 | 已验证范围 |
+| --- | --- |
+| CUDA Driver／Runtime | 显存、流、事件、CUDA Graph、`sm_86` 内核加载、跨模块设备函数调用，以及 `__device__`／`__constant__` 符号查询和拷贝。符号回归覆盖传统默认流与每线程默认流。 |
+| cuDNN 9.28.1 | 公开 C API 导出 **143 / 239**，剩余 96 个。部分卷积、归一化、注意力前向和反向及图回放已实测。导出计数按六个官方组件头文件统计，各函数支持的数据类型、布局和算法以兼容性矩阵为准。 |
+| CUDA 数学库与编译接口 | cuBLAS、cuBLASLt、cuFFT、cuRAND、cuSPARSE、cuSOLVER、NVRTC、NVVM 和 nvJitLink 的部分接口。 |
+| llama.cpp | Qwen3-8B Q4_K_M 的 **37 / 37 层**在 RTX 3080 上运行。中文和英文测试分别完成 81 和 69 次 CUDA Graph 启动，生成文本与各自关闭 CUDA Graph 的对照一致。 |
+| PyTorch 2.8 | 已用原生 CUDA 编译单元验证部分 ATen 前向和反向运算。完整 Python 包仍在验证。 |
+
+[兼容性矩阵与硬件证据](cuda/COMPATIBILITY.md) · [设备符号测试](cuda/tests/device_globals/README.md) · [llama.cpp 构建与验证](cuda/tests/ggml-graph/README.md)
 
 ## 构建与验证
 
-需要 Intel x86-64 macOS、Xcode 命令行工具、支持 `VK_NVX_binary_import` 的 NVK 驱动，以及 Khronos Vulkan-Headers。默认从 `~/Vulkan-Headers/include` 读取头文件，也可以通过 `VULKAN_HEADERS` 指定。仓库附带 `sm_86` 测试内核。
+需要 Intel x86-64 macOS、Xcode 命令行工具、Python 3 和 Khronos Vulkan-Headers。GPU 测试需要支持 `VK_NVX_binary_import` 的 NVK 驱动与兼容的 NVIDIA GPU。仓库附带 `sm_86` 测试内核。
 
 ```sh
 git clone https://github.com/GeekAudio/Hackintosh-cude.git
 cd Hackintosh-cude
+git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git cuda/build/Vulkan-Headers
+export VULKAN_HEADERS="$PWD/cuda/build/Vulkan-Headers/include"
 make -C cuda
 make -C cuda probe
 make -C cuda test
 ```
 
-构建选项、本地 SDK 打包、框架接入方式和测试命令见 [CUDA SDK 指南](cuda/README.md)。NVK 驱动的安装和源代码见 [GeekAudio/nvidia-macos-driver](https://github.com/GeekAudio/nvidia-macos-driver)。
+设备全局符号需要应用本仓库补丁构建的 NVK 渲染器。通过 `CUDA_VK_ICD_LIBRARY` 指定其动态库的绝对路径。安装驱动、构建渲染器和打包 SDK 的步骤见下列文档。
+
+[NVK 驱动](https://github.com/GeekAudio/nvidia-macos-driver) · [NVK 渲染器补丁](cuda/renderer/nvk-module-globals.patch) · [CUDA SDK 指南](cuda/README.md)
 
 ## 源码与许可
 
-`cuda/` 包含兼容库、头文件、设备内核及回归测试。`dlss/` 下保留编译器适配器使用的 ELF 加载代码。公开 `main` 按本机验收进度更新，提交中的 `CUDA-Source-Commit` 记录 SDK 的源码版本。许可与第三方声明见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。
+`cuda/` 包含兼容库源码、头文件、设备内核、必要的测试镜像和回归测试。`dlss/` 中的 ELF 加载与 libc 适配代码供 CUDA 编译器适配器使用。公开 `main` 在每轮本机部署和硬件验收通过后同步，提交中的 `CUDA-Source-Commit` 记录验收所用的源码版本。
+
+[项目许可](LICENSE) · [第三方声明](NOTICE)

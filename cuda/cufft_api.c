@@ -26,6 +26,7 @@ struct nvk_cufft_plan {
     cufftType type;
     bool double_precision;
     bool advanced_layout;
+    bool rank2_explicit_layout;
     int input_stride;
     int output_stride;
     int input_distance;
@@ -673,40 +674,22 @@ static cufftResult launch_transpose(struct nvk_cufft_plan *plan,
                          (uint32_t)element_count, parameters);
 }
 
-static cufftResult execute_complex_2d(struct nvk_cufft_plan *plan,
-                                      void *input,
-                                      void *output,
-                                      int direction)
+static cufftResult transform_2d_dense(struct nvk_cufft_plan *plan,
+                                     uint32_t inverse,
+                                     CUdeviceptr *output)
 {
-    cufftResult status = check_device_span(input, plan->complex_bytes);
-    if (status != CUFFT_SUCCESS)
-        return status;
-    status = check_device_span(output, plan->complex_bytes);
-    if (status != CUFFT_SUCCESS)
-        return status;
-    const bool in_place = input == output;
-    if (!in_place && ranges_overlap(input, plan->complex_bytes,
-                                    output, plan->complex_bytes))
-        return CUFFT_INVALID_VALUE;
-
     const int rows = plan->dimensions[0];
     const int columns = plan->dimensions[1];
     const int matrix_batch = plan->batch;
     const int saved_length = plan->length;
     const int saved_batch = plan->batch;
     const CUdeviceptr saved_roots = plan->roots;
-    CUdeviceptr input_address = (CUdeviceptr)(uintptr_t)input;
-    CUdeviceptr output_address = (CUdeviceptr)(uintptr_t)output;
     CUdeviceptr first_pass = 0;
     CUdeviceptr second_pass = 0;
-    const uint32_t inverse = direction == CUFFT_INVERSE ? 1u : 0u;
+    cufftResult status;
 
     /* Axis 1 is contiguous: transform each row, then transpose so each
      * original column is a contiguous row for the second 1-D pass. */
-    status = queue_copy(plan->scratch[0], input_address,
-                        plan->complex_bytes, plan->stream);
-    if (status != CUFFT_SUCCESS)
-        goto cleanup;
     plan->length = columns;
     plan->batch = rows * matrix_batch;
     plan->roots = plan->roots_aux;
@@ -728,14 +711,46 @@ static cufftResult execute_complex_2d(struct nvk_cufft_plan *plan,
     status = transform_full_spectrum(plan, inverse, &second_pass);
     if (status != CUFFT_SUCCESS)
         goto cleanup;
-    status = launch_transpose(plan, second_pass, output_address, columns,
+    status = launch_transpose(plan, second_pass, plan->scratch[2], columns,
                               rows, matrix_batch);
+    if (status == CUFFT_SUCCESS)
+        *output = plan->scratch[2];
 
 cleanup:
     plan->length = saved_length;
     plan->batch = saved_batch;
     plan->roots = saved_roots;
     return status;
+}
+
+static cufftResult execute_complex_2d(struct nvk_cufft_plan *plan,
+                                      void *input,
+                                      void *output,
+                                      int direction)
+{
+    cufftResult status = check_device_span(input, plan->complex_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = check_device_span(output, plan->complex_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    const bool in_place = input == output;
+    if (!in_place && ranges_overlap(input, plan->complex_bytes,
+                                    output, plan->complex_bytes))
+        return CUFFT_INVALID_VALUE;
+
+    status = queue_copy(plan->scratch[0],
+                        (CUdeviceptr)(uintptr_t)input,
+                        plan->complex_bytes, plan->stream);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    CUdeviceptr result = 0;
+    status = transform_2d_dense(plan,
+        direction == CUFFT_INVERSE ? 1u : 0u, &result);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    return queue_copy((CUdeviceptr)(uintptr_t)output, result,
+                      plan->complex_bytes, plan->stream);
 }
 
 static cufftResult copy_layout_to_dense(struct nvk_cufft_plan *plan,
@@ -988,10 +1003,10 @@ static cufftResult plan_2d_contiguous(cufftHandle *plan_out,
                                       cufftType type,
                                       int batch)
 {
-    if (type != CUFFT_C2C && type != CUFFT_Z2Z)
-        return type == CUFFT_R2C || type == CUFFT_C2R ||
-               type == CUFFT_D2Z || type == CUFFT_Z2D
-            ? CUFFT_NOT_SUPPORTED : CUFFT_INVALID_TYPE;
+    if (type != CUFFT_C2C && type != CUFFT_Z2Z &&
+        type != CUFFT_R2C && type != CUFFT_C2R &&
+        type != CUFFT_D2Z && type != CUFFT_Z2D)
+        return CUFFT_INVALID_TYPE;
     if (!valid_length(nx) || !valid_length(ny))
         return CUFFT_INVALID_SIZE;
     if (batch <= 0)
@@ -1013,7 +1028,9 @@ static cufftResult plan_2d_contiguous(cufftHandle *plan_out,
     uint32_t checked_elements = 0;
     size_t complex_bytes = 0;
     size_t real_bytes = 0;
-    const bool double_precision = type == CUFFT_Z2Z;
+    const bool double_precision = type == CUFFT_Z2Z ||
+                                  type == CUFFT_D2Z ||
+                                  type == CUFFT_Z2D;
     cufftResult status = checked_transform_geometry(
         nx, (int)column_batch, double_precision, &checked_elements,
         &complex_bytes, &real_bytes);
@@ -1102,8 +1119,26 @@ static cufftResult plan_2d_contiguous(cufftHandle *plan_out,
     plan->advanced_layout = false;
     plan->input_stride = 1;
     plan->output_stride = 1;
-    plan->input_span_bytes = complex_bytes;
-    plan->output_span_bytes = complex_bytes;
+    const bool real_forward = type == CUFFT_R2C || type == CUFFT_D2Z;
+    const bool real_inverse = type == CUFFT_C2R || type == CUFFT_Z2D;
+    const size_t half = (size_t)ny / 2u + 1u;
+    const size_t packed_elements = (size_t)nx * half * (size_t)batch;
+    if (packed_elements > SIZE_MAX / plan->complex_element_bytes) {
+        (void)cufftDestroy(*plan_out);
+        *plan_out = 0;
+        return CUFFT_INVALID_SIZE;
+    }
+    const size_t packed_bytes = packed_elements * plan->complex_element_bytes;
+    if (real_forward) {
+        plan->input_span_bytes = real_bytes;
+        plan->output_span_bytes = packed_bytes;
+    } else if (real_inverse) {
+        plan->input_span_bytes = packed_bytes;
+        plan->output_span_bytes = real_bytes;
+    } else {
+        plan->input_span_bytes = complex_bytes;
+        plan->output_span_bytes = complex_bytes;
+    }
     return CUFFT_SUCCESS;
 }
 
@@ -1130,21 +1165,37 @@ cufftResult CUFFTAPI cufftPlanMany(cufftHandle *plan_out,
                 inembed[1] <= 0 || onembed[0] <= 0 || onembed[1] <= 0 ||
                 istride <= 0 || ostride <= 0 || idist <= 0 || odist <= 0)
                 return CUFFT_INVALID_VALUE;
-            const uint64_t contiguous_distance =
-                (uint64_t)(unsigned int)n[0] *
-                (uint64_t)(unsigned int)n[1];
-            if (inembed[0] < n[0] || inembed[1] < n[1] ||
-                onembed[0] < n[0] || onembed[1] < n[1])
+            const bool real_forward = type == CUFFT_R2C || type == CUFFT_D2Z;
+            const bool real_inverse = type == CUFFT_C2R || type == CUFFT_Z2D;
+            const int input_y = real_inverse ? n[1] / 2 + 1 : n[1];
+            const int output_y = real_forward ? n[1] / 2 + 1 : n[1];
+            const uint64_t input_distance =
+                (uint64_t)(unsigned int)n[0] * (uint64_t)(unsigned int)input_y;
+            const uint64_t output_distance =
+                (uint64_t)(unsigned int)n[0] * (uint64_t)(unsigned int)output_y;
+            if (inembed[0] < n[0] || inembed[1] < input_y ||
+                onembed[0] < n[0] || onembed[1] < output_y)
                 return CUFFT_INVALID_SIZE;
-            if (inembed[0] != n[0] || inembed[1] != n[1] ||
-                onembed[0] != n[0] || onembed[1] != n[1] ||
+            if (inembed[0] != n[0] || inembed[1] != input_y ||
+                onembed[0] != n[0] || onembed[1] != output_y ||
                 istride != 1 || ostride != 1 ||
-                contiguous_distance > INT_MAX ||
-                idist != (int)contiguous_distance ||
-                odist != (int)contiguous_distance)
+                input_distance > INT_MAX || output_distance > INT_MAX ||
+                idist != (int)input_distance ||
+                odist != (int)output_distance)
                 return CUFFT_NOT_SUPPORTED;
         }
-        return plan_2d_contiguous(plan_out, n[0], n[1], type, batch);
+        cufftResult status = plan_2d_contiguous(plan_out, n[0], n[1], type,
+                                                 batch);
+        if (status == CUFFT_SUCCESS && inembed && onembed) {
+            struct nvk_cufft_plan *plan = find_plan(*plan_out);
+            if (!plan) {
+                (void)cufftDestroy(*plan_out);
+                *plan_out = 0;
+                return CUFFT_INTERNAL_ERROR;
+            }
+            plan->rank2_explicit_layout = true;
+        }
+        return status;
     }
     cufftResult status = cufftPlan1d(plan_out, n[0], type, batch);
     if (status != CUFFT_SUCCESS)
@@ -1351,6 +1402,95 @@ cufftResult CUFFTAPI cufftExecZ2Z(cufftHandle id,
     return execute_complex(id, input, output, direction, CUFFT_Z2Z);
 }
 
+static cufftResult execute_real_to_complex_2d(struct nvk_cufft_plan *plan,
+                                              void *input,
+                                              void *output)
+{
+    const int nx = plan->dimensions[0];
+    const int ny = plan->dimensions[1];
+    const int matrices = plan->batch;
+    const int rows = nx * matrices;
+    const int columns = ny * matrices;
+    const size_t half = (size_t)ny / 2u + 1u;
+    const size_t packed_row_bytes = half * plan->complex_element_bytes;
+    const size_t padded_row_bytes = 2u * half * plan->real_element_bytes;
+    const size_t packed_bytes = (size_t)rows * packed_row_bytes;
+    const bool in_place = input == output;
+    if (in_place && plan->rank2_explicit_layout)
+        return CUFFT_NOT_SUPPORTED;
+    const size_t input_span = in_place ? packed_bytes : plan->real_bytes;
+    const size_t output_span = in_place ? packed_bytes : plan->output_span_bytes;
+    cufftResult status = check_device_span(input, input_span);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = check_device_span(output, output_span);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    if (!in_place && ranges_overlap(input, input_span, output, output_span))
+        return CUFFT_INVALID_VALUE;
+
+    const int saved_length = plan->length;
+    const int saved_batch = plan->batch;
+    CUdeviceptr input_address = (CUdeviceptr)(uintptr_t)input;
+    CUdeviceptr output_address = (CUdeviceptr)(uintptr_t)output;
+    if (in_place) {
+        for (int row = 0; row < rows; ++row) {
+            CUdeviceptr source_row = input_address +
+                (CUdeviceptr)row * padded_row_bytes;
+            CUdeviceptr dense_row = plan->real_scratch +
+                (CUdeviceptr)row * (CUdeviceptr)ny *
+                    plan->real_element_bytes;
+            status = queue_copy(dense_row, source_row,
+                (size_t)ny * plan->real_element_bytes, plan->stream);
+            if (status != CUFFT_SUCCESS)
+                goto cleanup;
+        }
+    } else {
+        status = queue_copy(plan->real_scratch, input_address,
+                            plan->real_bytes, plan->stream);
+        if (status != CUFFT_SUCCESS)
+            goto cleanup;
+    }
+
+    /* Expand all real elements into a dense full-complex matrix, then use the
+     * same two separable FFT passes as rank-2 C2C/Z2Z. */
+    plan->length = nx;
+    plan->batch = columns;
+    status = launch_expand_real(plan, plan->real_scratch, plan->scratch[0]);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+    plan->batch = matrices;
+    CUdeviceptr full_spectrum = 0;
+    status = transform_2d_dense(plan, 0u, &full_spectrum);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+
+    plan->length = ny;
+    plan->batch = rows;
+    if (in_place) {
+        status = launch_pack_hermitian(plan, full_spectrum, plan->scratch[1]);
+        if (status != CUFFT_SUCCESS)
+            goto cleanup;
+        for (int row = 0; row < rows; ++row) {
+            CUdeviceptr source_row = plan->scratch[1] +
+                (CUdeviceptr)row * packed_row_bytes;
+            CUdeviceptr destination_row = output_address +
+                (CUdeviceptr)row * padded_row_bytes;
+            status = queue_copy(destination_row, source_row,
+                                packed_row_bytes, plan->stream);
+            if (status != CUFFT_SUCCESS)
+                goto cleanup;
+        }
+    } else {
+        status = launch_pack_hermitian(plan, full_spectrum, output_address);
+    }
+
+cleanup:
+    plan->length = saved_length;
+    plan->batch = saved_batch;
+    return status;
+}
+
 static cufftResult execute_real_to_complex(cufftHandle id,
                                            void *input,
                                            void *output,
@@ -1364,6 +1504,8 @@ static cufftResult execute_real_to_complex(cufftHandle id,
         return CUFFT_INVALID_TYPE;
     if (!input || !output)
         return CUFFT_INVALID_VALUE;
+    if (plan->rank == 2)
+        return execute_real_to_complex_2d(plan, input, output);
 
     const size_t half = (size_t)plan->length / 2u + 1u;
     const size_t output_bytes = half * (size_t)plan->batch *
@@ -1439,6 +1581,123 @@ cufftResult CUFFTAPI cufftExecD2Z(cufftHandle id,
     return execute_real_to_complex(id, input, output, CUFFT_D2Z);
 }
 
+static cufftResult execute_complex_to_real_2d(struct nvk_cufft_plan *plan,
+                                              void *input,
+                                              void *output)
+{
+    const int nx = plan->dimensions[0];
+    const int ny = plan->dimensions[1];
+    const int matrices = plan->batch;
+    const int rows = nx * matrices;
+    const int columns = ny * matrices;
+    const size_t half = (size_t)ny / 2u + 1u;
+    const size_t packed_row_bytes = half * plan->complex_element_bytes;
+    const size_t padded_row_bytes = 2u * half * plan->real_element_bytes;
+    const size_t packed_bytes = (size_t)rows * packed_row_bytes;
+    const bool in_place = input == output;
+    if (in_place && plan->rank2_explicit_layout)
+        return CUFFT_NOT_SUPPORTED;
+    const size_t input_span = packed_bytes;
+    const size_t output_span = in_place ? packed_bytes : plan->real_bytes;
+    cufftResult status = check_device_span(input, input_span);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = check_device_span(output, output_span);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    if (!in_place && ranges_overlap(input, input_span, output, output_span))
+        return CUFFT_INVALID_VALUE;
+
+    const int saved_length = plan->length;
+    const int saved_batch = plan->batch;
+    CUdeviceptr input_address = (CUdeviceptr)(uintptr_t)input;
+    CUdeviceptr output_address = (CUdeviceptr)(uintptr_t)output;
+    const size_t full_row_bytes = (size_t)ny * plan->complex_element_bytes;
+    const size_t low_row_bytes = half * plan->complex_element_bytes;
+    const size_t high_row_bytes = ((size_t)ny - half) *
+                                  plan->complex_element_bytes;
+
+    /* The packed 2-D Hermitian rule mirrors both axes for negative ky:
+     * X[kx,ky] = conj(X[-kx, ny-ky]). Reorder rows by -kx, apply the existing
+     * one-dimensional expansion, then splice its negative-ky halves together
+     * with the original positive-ky rows. */
+    for (int row = 0; row < rows; ++row) {
+        const int matrix = row / nx;
+        const int kx = row % nx;
+        const int mirrored_kx = (nx - kx) % nx;
+        const int mirrored_row = matrix * nx + mirrored_kx;
+        const CUdeviceptr source_row = input_address +
+            (CUdeviceptr)mirrored_row *
+                (in_place ? padded_row_bytes : packed_row_bytes);
+        const CUdeviceptr gathered_row = plan->scratch[2] +
+            (CUdeviceptr)row * packed_row_bytes;
+        status = queue_copy(gathered_row, source_row, packed_row_bytes,
+                            plan->stream);
+        if (status != CUFFT_SUCCESS)
+            goto cleanup;
+    }
+
+    plan->length = ny;
+    plan->batch = rows;
+    status = launch_expand_hermitian(plan, plan->scratch[2], plan->scratch[1]);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+    for (int row = 0; row < rows; ++row) {
+        const CUdeviceptr original_row = input_address +
+            (CUdeviceptr)row *
+                (in_place ? padded_row_bytes : packed_row_bytes);
+        const CUdeviceptr full_row = plan->scratch[0] +
+            (CUdeviceptr)row * full_row_bytes;
+        status = queue_copy(full_row, original_row, low_row_bytes,
+                            plan->stream);
+        if (status != CUFFT_SUCCESS)
+            goto cleanup;
+        if (high_row_bytes != 0) {
+            const CUdeviceptr expanded_row = plan->scratch[1] +
+                (CUdeviceptr)row * full_row_bytes;
+            status = queue_copy(full_row + low_row_bytes,
+                                expanded_row + low_row_bytes,
+                                high_row_bytes, plan->stream);
+            if (status != CUFFT_SUCCESS)
+                goto cleanup;
+        }
+    }
+
+    plan->length = nx;
+    plan->batch = matrices;
+    CUdeviceptr full_spectrum = 0;
+    status = transform_2d_dense(plan, 1u, &full_spectrum);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+    plan->length = nx;
+    plan->batch = columns;
+    status = launch_extract_real(plan, full_spectrum, plan->real_scratch);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+    if (in_place) {
+        for (int row = 0; row < rows; ++row) {
+            const CUdeviceptr dense_row = plan->real_scratch +
+                (CUdeviceptr)row * (CUdeviceptr)ny *
+                    plan->real_element_bytes;
+            const CUdeviceptr padded_row = output_address +
+                (CUdeviceptr)row * padded_row_bytes;
+            status = queue_copy(padded_row, dense_row,
+                                (size_t)ny * plan->real_element_bytes,
+                                plan->stream);
+            if (status != CUFFT_SUCCESS)
+                goto cleanup;
+        }
+    } else {
+        status = queue_copy(output_address, plan->real_scratch,
+                            plan->real_bytes, plan->stream);
+    }
+
+cleanup:
+    plan->length = saved_length;
+    plan->batch = saved_batch;
+    return status;
+}
+
 static cufftResult execute_complex_to_real(cufftHandle id,
                                            void *input,
                                            void *output,
@@ -1452,6 +1711,8 @@ static cufftResult execute_complex_to_real(cufftHandle id,
         return CUFFT_INVALID_TYPE;
     if (!input || !output)
         return CUFFT_INVALID_VALUE;
+    if (plan->rank == 2)
+        return execute_complex_to_real_2d(plan, input, output);
 
     const size_t half = (size_t)plan->length / 2u + 1u;
     const size_t input_bytes = half * (size_t)plan->batch *

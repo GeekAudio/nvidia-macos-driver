@@ -100,3 +100,50 @@ Sources: [PyTorch v2.8.0 CUDA setup](https://github.com/pytorch/pytorch/blob/v2.
 [CMake 4.5.1 CUDA toolkit discovery](https://github.com/Kitware/CMake/blob/v4.5.1/Modules/Internal/CMakeCUDAFindToolkit.cmake),
 [CMake Clang compiler version detection](https://github.com/Kitware/CMake/blob/v4.5.1/Modules/Compiler/Clang-DetermineCompilerInternal.cmake),
 [CMake CUDA compiler selection](https://cmake.org/cmake/help/v4.5/variable/CMAKE_CUDA_COMPILER.html).
+
+## Configure the native PyTorch CUDA targets
+
+Use a disposable copy of CMake 4.5.1 and a recursive checkout of PyTorch
+v2.8.0. Set `CMAKE_MODULE_ROOT` to the directory in the copied CMake
+installation that contains `Modules/`. `PYTORCH_SOURCE` is the checkout,
+and `BUILD_OUT` is a writable scratch directory. The original CMake check
+above still applies to the stock installation.
+
+From the unpacked SDK, apply the two patches and stage official headers
+and libdevice. Pass one include directory per `--include` option.
+
+```sh
+probe_dir="$PWD/tests/pytorch-toolchain"
+git -C "$CMAKE_MODULE_ROOT" apply "$probe_dir/cmake-4.5.1-darwin-cuda.patch"
+git -C "$PYTORCH_SOURCE" apply "$probe_dir/pytorch-v2.8.0-darwin-cuda.patch"
+python3 "$probe_dir/stage-toolkit.py" "$BUILD_OUT/toolkit" --sdk "$CUDA_SDK" \
+  --libdevice "$CUDA_LIBDEVICE" --include "$CUDA_RUNTIME_INCLUDE" \
+  --include "$CUDA_CRT_INCLUDE" --include "$CCCL_INCLUDE" \
+  --include "$CURAND_INCLUDE" --include "$CUBLAS_INCLUDE" \
+  --include "$CUFFT_INCLUDE" --include "$CUSOLVER_INCLUDE" \
+  --include "$CUSPARSE_INCLUDE" --include "$NVRTC_INCLUDE" \
+  --include "$CUDNN_INCLUDE"
+
+export NVK_CUDA_COMPILE_OBJECT="$CUDA_SDK/bin/compile-cu-object"
+export NVK_CUDA_HOST_CXX="$(xcrun --find clang++)"
+
+"$CMAKE_BIN" -S "$probe_dir" -B "$BUILD_OUT/native-pytorch-probe" -G Ninja \
+  -DNVK_DARWIN_CUDA=ON -DCMAKE_CUDA_COMPILER="$CLANG" \
+  -DCMAKE_OSX_SYSROOT="$MACOS_SYSROOT" \
+  -DCMAKE_USER_MAKE_RULES_OVERRIDE_CUDA="$probe_dir/nvk-clang-cuda-rules.cmake" \
+  -DTORCH_NVKCuda_ROOT="$CUDA_SDK" -DTORCH_NVKCuda_CMAKE_DIR="$probe_dir" \
+  -DTORCH_NVKCuda_TOOLKIT_ROOT="$BUILD_OUT/toolkit" -DPYTORCH_SOURCE="$PYTORCH_SOURCE"
+"$CMAKE_BIN" --build "$BUILD_OUT/native-pytorch-probe"
+"$BUILD_OUT/native-pytorch-probe/pytorch_cuda_discovery_probe"
+```
+
+This path uses Clang's actual compiler identification and CMake's native
+CUDA object rules. The PyTorch module imports the SDK's Mach-O libraries
+and checks the CUDA 12.9 headers. The probe loaded cuDNN 9.28.1 and matched
+513 vector-add outputs on the RTX 3080. The full PyTorch source also
+configured and generated targets with `USE_CUDA`, `USE_CUDNN`, `USE_NVRTC`
+and `BUILD_PYTHON` enabled. The native `torch_cuda` target compiled both
+Hardshrink and Softshrink CUDA objects. Linking those objects into the
+[ATen host harness](../pytorch-aten/README.md) passed the forward and
+backward Hardshrink tests for 1,025 contiguous and 129 strided values.
+The full framework link and Python CUDA execution remain open.

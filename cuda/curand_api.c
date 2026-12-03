@@ -314,8 +314,8 @@ static curandStatus_t validate_output_span(const void *output, size_t bytes) {
 
 static curandStatus_t generate(curandGenerator_t candidate, void *output,
                                size_t num, uint32_t mode, size_t element_bytes,
-                               uint32_t words_per_output, float mean,
-                               float stddev) {
+                               uint32_t words_per_output, double mean,
+                               double stddev) {
   if (!candidate)
     return CURAND_STATUS_NOT_INITIALIZED;
   pthread_mutex_lock(&g_generator_mutex);
@@ -333,12 +333,17 @@ static curandStatus_t generate(curandGenerator_t candidate, void *output,
     pthread_mutex_unlock(&g_generator_mutex);
     return CURAND_STATUS_TYPE_ERROR;
   }
-  if (mode == NVK_CURAND_PHILOX_MODE_NORMAL_F32) {
+  const bool normal_mode =
+      mode == NVK_CURAND_PHILOX_MODE_NORMAL_F32 ||
+      mode == NVK_CURAND_PHILOX_MODE_NORMAL_F64 ||
+      mode == NVK_CURAND_PHILOX_MODE_LOGNORMAL_F32 ||
+      mode == NVK_CURAND_PHILOX_MODE_LOGNORMAL_F64;
+  if (normal_mode) {
     if (num & 1u) {
       pthread_mutex_unlock(&g_generator_mutex);
       return CURAND_STATUS_LENGTH_NOT_MULTIPLE;
     }
-    if (!isfinite(mean) || !isfinite(stddev) || stddev < 0.0f) {
+    if (!isfinite(mean) || !isfinite(stddev) || stddev < 0.0) {
       pthread_mutex_unlock(&g_generator_mutex);
       return CURAND_STATUS_OUT_OF_RANGE;
     }
@@ -393,7 +398,7 @@ static curandStatus_t generate(curandGenerator_t candidate, void *output,
                        NVK_CURAND_PHILOX_BLOCK_SIZE;
   if (max_chunk > UINT32_MAX)
     max_chunk = UINT32_MAX;
-  if (mode == NVK_CURAND_PHILOX_MODE_NORMAL_F32)
+  if (normal_mode)
     max_chunk &= ~UINT64_C(1);
 
   size_t completed = 0;
@@ -454,5 +459,29 @@ curandStatus_t CURANDAPI curandGenerateNormal(curandGenerator_t generator,
                                               float mean, float stddev) {
   return generate(generator, outputPtr, n,
                   NVK_CURAND_PHILOX_MODE_NORMAL_F32, sizeof(*outputPtr), 1,
+                  (double)mean, (double)stddev);
+}
+
+curandStatus_t CURANDAPI curandGenerateNormalDouble(
+    curandGenerator_t generator, double *outputPtr, size_t n, double mean,
+    double stddev) {
+  return generate(generator, outputPtr, n,
+                  NVK_CURAND_PHILOX_MODE_NORMAL_F64, sizeof(*outputPtr), 1,
+                  mean, stddev);
+}
+
+curandStatus_t CURANDAPI curandGenerateLogNormal(
+    curandGenerator_t generator, float *outputPtr, size_t n, float mean,
+    float stddev) {
+  return generate(generator, outputPtr, n,
+                  NVK_CURAND_PHILOX_MODE_LOGNORMAL_F32, sizeof(*outputPtr), 1,
+                  (double)mean, (double)stddev);
+}
+
+curandStatus_t CURANDAPI curandGenerateLogNormalDouble(
+    curandGenerator_t generator, double *outputPtr, size_t n, double mean,
+    double stddev) {
+  return generate(generator, outputPtr, n,
+                  NVK_CURAND_PHILOX_MODE_LOGNORMAL_F64, sizeof(*outputPtr), 1,
                   mean, stddev);
 }

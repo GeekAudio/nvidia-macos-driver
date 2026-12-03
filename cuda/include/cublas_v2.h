@@ -224,6 +224,23 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSasum_v2(cublasHandle_t handle,
                                                      const float *x,
                                                      int incx,
                                                      float *result);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasDdot_v2(cublasHandle_t handle,
+                                                    int n,
+                                                    const double *x,
+                                                    int incx,
+                                                    const double *y,
+                                                    int incy,
+                                                    double *result);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasDnrm2_v2(cublasHandle_t handle,
+                                                     int n,
+                                                     const double *x,
+                                                     int incx,
+                                                     double *result);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasDasum_v2(cublasHandle_t handle,
+                                                     int n,
+                                                     const double *x,
+                                                     int incx,
+                                                     double *result);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemmBatched(
     cublasHandle_t handle,
     cublasOperation_t transa,
@@ -356,6 +373,9 @@ CUBLASAPI const char *CUBLASWINAPI cublasGetStatusString(cublasStatus_t status);
 #define cublasSdot cublasSdot_v2
 #define cublasSnrm2 cublasSnrm2_v2
 #define cublasSasum cublasSasum_v2
+#define cublasDdot cublasDdot_v2
+#define cublasDnrm2 cublasDnrm2_v2
+#define cublasDasum cublasDasum_v2
 #define cublasSetPointerMode cublasSetPointerMode_v2
 #define cublasGetPointerMode cublasGetPointerMode_v2
 #define cublasSetStream cublasSetStream_v2

@@ -89,3 +89,12 @@ same reflector order as transpose. Both typed workspace queries return
 zero. Rebuild and verify the sm_86 fixture with
 `./cuda/kernels/cusolver/rebuild-ormqr.sh`. The hardware test compares the
 result against an explicitly formed CPU Q.
+
+## Inverse from a Cholesky factor
+
+The real `Spotri` and `Dpotri` kernels use a 128-thread block and an
+`n*n` scalar workspace to solve through the stored triangular factor.
+They preserve the other triangle and leading-dimension padding, and
+write the first zero diagonal to device `info` as a 1-based index.
+Rebuild the 40-byte launch ABI fixture with
+`./cuda/kernels/cusolver/rebuild-potri.sh`.

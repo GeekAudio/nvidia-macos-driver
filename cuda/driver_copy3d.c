@@ -19,6 +19,22 @@ _Static_assert(offsetof(CUDA_MEMCPY3D, WidthInBytes) == 176,
                "CUDA 12.9 CUDA_MEMCPY3D WidthInBytes offset");
 _Static_assert(offsetof(CUDA_MEMCPY3D, Depth) == 192,
                "CUDA 12.9 CUDA_MEMCPY3D Depth offset");
+_Static_assert(sizeof(CUDA_MEMCPY2D) == 128,
+               "CUDA 12.9 CUDA_MEMCPY2D ABI size");
+_Static_assert(_Alignof(CUDA_MEMCPY2D) == 8,
+               "CUDA 12.9 CUDA_MEMCPY2D ABI alignment");
+_Static_assert(offsetof(CUDA_MEMCPY2D, srcMemoryType) == 16,
+               "CUDA 12.9 CUDA_MEMCPY2D srcMemoryType offset");
+_Static_assert(offsetof(CUDA_MEMCPY2D, srcPitch) == 48,
+               "CUDA 12.9 CUDA_MEMCPY2D srcPitch offset");
+_Static_assert(offsetof(CUDA_MEMCPY2D, dstMemoryType) == 72,
+               "CUDA 12.9 CUDA_MEMCPY2D dstMemoryType offset");
+_Static_assert(offsetof(CUDA_MEMCPY2D, dstPitch) == 104,
+               "CUDA 12.9 CUDA_MEMCPY2D dstPitch offset");
+_Static_assert(offsetof(CUDA_MEMCPY2D, WidthInBytes) == 112,
+               "CUDA 12.9 CUDA_MEMCPY2D WidthInBytes offset");
+_Static_assert(offsetof(CUDA_MEMCPY2D, Height) == 120,
+               "CUDA 12.9 CUDA_MEMCPY2D Height offset");
 
 typedef enum DriverCopy3DKind {
     DRIVER_COPY3D_HOST_TO_HOST,
@@ -85,7 +101,8 @@ static CUresult validate_linear_operand(CUdeviceptr device,
 
     size_t effective_height = height ? height : y_end;
     size_t plane_stride = 0;
-    if (!multiply_checked(pitch, effective_height, &plane_stride))
+    if ((z != 0 || depth_count > 1) &&
+        !multiply_checked(pitch, effective_height, &plane_stride))
         return CUDA_ERROR_INVALID_VALUE;
 
     size_t z_offset = 0;
@@ -366,4 +383,114 @@ CUresult cuMemcpy3D_v2_ptds(const CUDA_MEMCPY3D *copy)
     if (result != CUDA_SUCCESS)
         return result;
     return execute_copy3d(&plan, CU_STREAM_PER_THREAD, false);
+}
+
+static CUresult prepare_copy2d(const CUDA_MEMCPY2D *copy,
+                               CUDA_MEMCPY3D *volume,
+                               DriverCopy3DPlan *plan)
+{
+    if (!copy || !volume || !plan)
+        return CUDA_ERROR_INVALID_VALUE;
+    *volume = (CUDA_MEMCPY3D){
+        .srcXInBytes = copy->srcXInBytes,
+        .srcY = copy->srcY,
+        .srcZ = 0,
+        .srcLOD = 0,
+        .srcMemoryType = copy->srcMemoryType,
+        .srcHost = copy->srcHost,
+        .srcDevice = copy->srcDevice,
+        .srcArray = copy->srcArray,
+        .reserved0 = NULL,
+        .srcPitch = copy->srcPitch,
+        /* CUDA_MEMCPY2D has no allocation-height member. Depth and Z are
+         * fixed to one and zero, so the 3D validator's documented zero
+         * srcHeight/dstHeight form preserves the 2D address calculation. */
+        .srcHeight = 0,
+        .dstXInBytes = copy->dstXInBytes,
+        .dstY = copy->dstY,
+        .dstZ = 0,
+        .dstLOD = 0,
+        .dstMemoryType = copy->dstMemoryType,
+        .dstHost = copy->dstHost,
+        .dstDevice = copy->dstDevice,
+        .dstArray = copy->dstArray,
+        .reserved1 = NULL,
+        .dstPitch = copy->dstPitch,
+        .dstHeight = 0,
+        .WidthInBytes = copy->WidthInBytes,
+        .Height = copy->Height,
+        .Depth = 1
+    };
+    return prepare_copy3d(volume, plan);
+}
+
+static CUresult validate_2d_pitch_limit(const CUDA_MEMCPY2D *copy)
+{
+    CUdevice device = 0;
+    CUresult result = cuCtxGetDevice(&device);
+    if (result != CUDA_SUCCESS)
+        return result;
+    int max_pitch = 0;
+    result = cuDeviceGetAttribute(&max_pitch,
+                                  CU_DEVICE_ATTRIBUTE_MAX_PITCH,
+                                  device);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (max_pitch <= 0 || copy->srcPitch > (size_t)max_pitch ||
+        copy->dstPitch > (size_t)max_pitch)
+        return CUDA_ERROR_INVALID_VALUE;
+    return CUDA_SUCCESS;
+}
+
+static CUresult copy2d(const CUDA_MEMCPY2D *copy,
+                       CUstream stream,
+                       bool asynchronous)
+{
+    if (!copy)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (copy->WidthInBytes == 0 || copy->Height == 0)
+        return CUDA_SUCCESS;
+
+    CUDA_MEMCPY3D volume = {0};
+    DriverCopy3DPlan plan = {0};
+    CUresult result = prepare_copy2d(copy, &volume, &plan);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = validate_2d_pitch_limit(copy);
+    if (result != CUDA_SUCCESS)
+        return result;
+    /* The backend copies linear byte rows and imposes no NVIDIA-native pitch
+     * alignment requirement. The distinct Unaligned ABI therefore uses the
+     * same validated executor while retaining its own exported entry point. */
+    return execute_copy3d(&plan, stream, asynchronous);
+}
+
+CUresult cuMemcpy2D_v2(const CUDA_MEMCPY2D *copy)
+{
+    return copy2d(copy, CU_STREAM_LEGACY, false);
+}
+
+CUresult cuMemcpy2DUnaligned_v2(const CUDA_MEMCPY2D *copy)
+{
+    return copy2d(copy, CU_STREAM_LEGACY, false);
+}
+
+CUresult cuMemcpy2DAsync_v2(const CUDA_MEMCPY2D *copy, CUstream stream)
+{
+    return copy2d(copy, stream ? stream : CU_STREAM_LEGACY, true);
+}
+
+CUresult cuMemcpy2DAsync_v2_ptsz(const CUDA_MEMCPY2D *copy, CUstream stream)
+{
+    return copy2d(copy, stream ? stream : CU_STREAM_PER_THREAD, true);
+}
+
+CUresult cuMemcpy2D_v2_ptds(const CUDA_MEMCPY2D *copy)
+{
+    return copy2d(copy, CU_STREAM_PER_THREAD, false);
+}
+
+CUresult cuMemcpy2DUnaligned_v2_ptds(const CUDA_MEMCPY2D *copy)
+{
+    return copy2d(copy, CU_STREAM_PER_THREAD, false);
 }

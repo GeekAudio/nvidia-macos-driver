@@ -1,8 +1,7 @@
 #include "softmax_f32_abi.h"
+#include "../cublaslt/gemm_device_helpers.h"
 
 #include <stdint.h>
-
-#define NVK_DEVICE_INLINE __attribute__((device, always_inline)) static inline
 
 NVK_DEVICE_INLINE uint64_t
 nvk_cudnn_softmax_offset(uint32_t n, uint32_t c, uint32_t d,
@@ -89,10 +88,9 @@ nvk_cudnn_softmax_reduce_coords(const nvk_cudnn_softmax_params *params,
     *c = remaining;
 }
 
-extern "C" __global__ void nvk_cudnn_softmax_f32(
-    nvk_cudnn_softmax_params args)
+NVK_DEVICE_INLINE void nvk_cudnn_softmax_execute(
+    const nvk_cudnn_softmax_params *params)
 {
-    const nvk_cudnn_softmax_params *params = &args;
     const uint32_t tid = (uint32_t)threadIdx.x;
     const uint32_t row = (uint32_t)blockIdx.x;
     const uint32_t spatial_count = params->d * params->h * params->w;
@@ -121,7 +119,6 @@ extern "C" __global__ void nvk_cudnn_softmax_f32(
 
     float row_max = -__builtin_inff();
     if (forward) {
-        const float *input = (const float *)(uintptr_t)params->x;
         float local_max = -__builtin_inff();
         for (uint64_t flat_index = tid; flat_index < reduce_count;
              flat_index += NVK_CUDNN_SOFTMAX_BLOCK_SIZE) {
@@ -137,7 +134,9 @@ extern "C" __global__ void nvk_cudnn_softmax_f32(
                 params->x_stride_n, params->x_stride_c,
                 params->x_stride_d, params->x_stride_h,
                 params->x_stride_w);
-            local_max = nvk_cudnn_softmax_max(local_max, input[offset]);
+            local_max = nvk_cudnn_softmax_max(
+                local_max,
+                nvk_gemm_load(params->x, offset, params->storage_type));
         }
         reduction[tid] = local_max;
         nvk_cudnn_softmax_barrier();
@@ -153,9 +152,6 @@ extern "C" __global__ void nvk_cudnn_softmax_f32(
         nvk_cudnn_softmax_barrier();
     }
 
-    const float *forward_input = (const float *)(uintptr_t)params->x;
-    const float *backward_y = (const float *)(uintptr_t)params->y;
-    const float *backward_dy = (const float *)(uintptr_t)params->dy;
     float local_sum = 0.0f;
     float correction = 0.0f;
     for (uint64_t flat_index = tid; flat_index < reduce_count;
@@ -174,7 +170,9 @@ extern "C" __global__ void nvk_cudnn_softmax_f32(
                 row_w + width, params->x_stride_n,
                 params->x_stride_c, params->x_stride_d,
                 params->x_stride_h, params->x_stride_w);
-            term = nvk_cudnn_softmax_exp(forward_input[x_offset] - row_max);
+            const float input =
+                nvk_gemm_load(params->x, x_offset, params->storage_type);
+            term = nvk_cudnn_softmax_exp(input - row_max);
         } else {
             const uint64_t y_offset = nvk_cudnn_softmax_offset(
                 row_n, channel, row_d + depth, row_h + height,
@@ -186,8 +184,10 @@ extern "C" __global__ void nvk_cudnn_softmax_f32(
                 row_w + width, params->dy_stride_n,
                 params->dy_stride_c, params->dy_stride_d,
                 params->dy_stride_h, params->dy_stride_w);
-            const float y_value = backward_y[y_offset];
-            const float dy_value = backward_dy[dy_offset];
+            const float y_value =
+                nvk_gemm_load(params->y, y_offset, params->storage_type);
+            const float dy_value =
+                nvk_gemm_load(params->dy, dy_offset, params->storage_type);
             term = params->algorithm == NVK_CUDNN_SOFTMAX_LOG
                        ? dy_value
                        : y_value * dy_value;
@@ -211,8 +211,6 @@ extern "C" __global__ void nvk_cudnn_softmax_f32(
                                   ? nvk_cudnn_softmax_log(row_sum)
                                   : 0.0f;
 
-    float *forward_output = (float *)(uintptr_t)params->y;
-    float *backward_dx = (float *)(uintptr_t)params->dx;
     for (uint64_t flat_index = tid; flat_index < reduce_count;
          flat_index += NVK_CUDNN_SOFTMAX_BLOCK_SIZE) {
         const uint32_t flat = (uint32_t)flat_index;
@@ -233,7 +231,8 @@ extern "C" __global__ void nvk_cudnn_softmax_f32(
                 row_w + width, params->y_stride_n,
                 params->y_stride_c, params->y_stride_d,
                 params->y_stride_h, params->y_stride_w);
-            const float x_value = forward_input[x_offset];
+            const float x_value =
+                nvk_gemm_load(params->x, x_offset, params->storage_type);
             float result;
             if (params->algorithm == NVK_CUDNN_SOFTMAX_LOG) {
                 result = (x_value - row_max) - log_row_sum;
@@ -242,9 +241,11 @@ extern "C" __global__ void nvk_cudnn_softmax_f32(
             }
             float value = params->alpha * result;
             if (params->beta != 0.0f)
-                value = __builtin_fmaf(params->beta, forward_output[y_offset],
-                                       value);
-            forward_output[y_offset] = value;
+                value = __builtin_fmaf(
+                    params->beta,
+                    nvk_gemm_load(params->y, y_offset, params->storage_type),
+                    value);
+            nvk_gemm_store(params->y, y_offset, params->storage_type, value);
         } else {
             const uint64_t y_offset = nvk_cudnn_softmax_offset(
                 row_n, channel, row_d + depth, row_h + height,
@@ -261,8 +262,10 @@ extern "C" __global__ void nvk_cudnn_softmax_f32(
                 row_w + width, params->dx_stride_n,
                 params->dx_stride_c, params->dx_stride_d,
                 params->dx_stride_h, params->dx_stride_w);
-            const float y_value = backward_y[y_offset];
-            const float dy_value = backward_dy[dy_offset];
+            const float y_value =
+                nvk_gemm_load(params->y, y_offset, params->storage_type);
+            const float dy_value =
+                nvk_gemm_load(params->dy, dy_offset, params->storage_type);
             float result;
             if (params->algorithm == NVK_CUDNN_SOFTMAX_LOG) {
                 result = dy_value - nvk_cudnn_softmax_exp(y_value) * row_sum;
@@ -271,9 +274,17 @@ extern "C" __global__ void nvk_cudnn_softmax_f32(
             }
             float value = params->alpha * result;
             if (params->beta != 0.0f)
-                value = __builtin_fmaf(params->beta, backward_dx[dx_offset],
-                                       value);
-            backward_dx[dx_offset] = value;
+                value = __builtin_fmaf(
+                    params->beta,
+                    nvk_gemm_load(params->dx, dx_offset, params->storage_type),
+                    value);
+            nvk_gemm_store(params->dx, dx_offset, params->storage_type, value);
         }
     }
+}
+
+extern "C" __global__ void nvk_cudnn_softmax_v2(
+    nvk_cudnn_softmax_params args)
+{
+    nvk_cudnn_softmax_execute(&args);
 }

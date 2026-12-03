@@ -57,7 +57,9 @@ static bool pointwise_kind_uses_b(uint32_t kind)
   return kind == NVK_CUDNN_POINTWISE_ADD ||
          kind == NVK_CUDNN_POINTWISE_MUL ||
          kind == NVK_CUDNN_POINTWISE_SUB ||
-         kind == NVK_CUDNN_POINTWISE_DIV;
+         kind == NVK_CUDNN_POINTWISE_DIV ||
+         kind == NVK_CUDNN_POINTWISE_MIN ||
+         kind == NVK_CUDNN_POINTWISE_MAX;
 }
 
 static bool find_kernel_path(char *path, size_t capacity)

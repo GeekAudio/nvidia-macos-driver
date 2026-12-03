@@ -1,4 +1,7 @@
 #include <cuda_runtime_api.h>
+#ifdef NVK_TEST_CUDNN
+#include <cudnn.h>
+#endif
 
 #include <cstdio>
 
@@ -7,6 +10,16 @@ extern "C" cudaError_t launch_vector_add(
 
 int main()
 {
+#ifdef NVK_TEST_CUDNN
+    cudnnHandle_t cudnn = nullptr;
+    if (cudnnGetVersion() != CUDNN_VERSION || cudnnCreate(&cudnn) != CUDNN_STATUS_SUCCESS) {
+        std::fprintf(stderr, "PyTorch's cuDNN target did not open the expected ABI\n");
+        return 1;
+    }
+    if (cudnnDestroy(cudnn) != CUDNN_STATUS_SUCCESS)
+        return 1;
+    std::printf("PASS: PyTorch's cuDNN target loaded version %zu\n", cudnnGetVersion());
+#endif
     constexpr int count = 513;
     float input_a[count];
     float input_b[count];

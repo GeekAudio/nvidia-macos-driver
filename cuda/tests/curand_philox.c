@@ -90,6 +90,20 @@ static int run_reference_vector(void) {
 }
 
 int main(int argc, char **argv) {
+  curandStatus_t (CURANDAPI *normal_double_signature)(curandGenerator_t,
+                                                      double *, size_t,
+                                                      double, double) =
+      curandGenerateNormalDouble;
+  curandStatus_t (CURANDAPI *lognormal_signature)(curandGenerator_t, float *,
+                                                  size_t, float, float) =
+      curandGenerateLogNormal;
+  curandStatus_t (CURANDAPI *lognormal_double_signature)(curandGenerator_t,
+                                                          double *, size_t,
+                                                          double, double) =
+      curandGenerateLogNormalDouble;
+  (void)normal_double_signature;
+  (void)lognormal_signature;
+  (void)lognormal_double_signature;
   if (argc == 2 && strcmp(argv[1], "--reference-only") == 0)
     return run_reference_vector();
   if (argc != 1) {
@@ -113,6 +127,9 @@ int main(int argc, char **argv) {
   float *device_uniform = NULL;
   double *device_uniform_double = NULL;
   float *device_normal = NULL;
+  double *device_normal_double = NULL;
+  float *device_lognormal = NULL;
+  double *device_lognormal_double = NULL;
   uint32_t guarded[BASE_COUNT + 2];
   uint32_t alternate[COUNT];
   float uniform[COUNT];
@@ -120,6 +137,11 @@ int main(int argc, char **argv) {
   double double_offset_value;
   float normal[NORMAL_COUNT];
   float normal_repeat[NORMAL_COUNT];
+  double normal_double[NORMAL_COUNT];
+  double normal_double_repeat[NORMAL_COUNT];
+  float lognormal[NORMAL_COUNT];
+  double lognormal_double[NORMAL_COUNT];
+  double lognormal_double_repeat[NORMAL_COUNT];
   int exit_code = 1;
 
   int device = 0, major = 0, minor = 0;
@@ -139,6 +161,11 @@ int main(int argc, char **argv) {
   CHECK_CUDA(cudaMalloc((void **)&device_uniform_double,
                         sizeof(uniform_double)));
   CHECK_CUDA(cudaMalloc((void **)&device_normal, sizeof(normal)));
+  CHECK_CUDA(cudaMalloc((void **)&device_normal_double,
+                        sizeof(normal_double)));
+  CHECK_CUDA(cudaMalloc((void **)&device_lognormal, sizeof(lognormal)));
+  CHECK_CUDA(cudaMalloc((void **)&device_lognormal_double,
+                        sizeof(lognormal_double)));
   CHECK_CURAND(curandCreateGenerator(&generator,
                                      CURAND_RNG_PSEUDO_PHILOX4_32_10));
   CHECK_CURAND(curandSetPseudoRandomGeneratorSeed(generator, 0));
@@ -323,6 +350,199 @@ int main(int argc, char **argv) {
     goto cleanup;
   }
 
+  CHECK_CURAND(curandSetGeneratorOffset(generator, 0));
+  if (curandGenerateNormalDouble(generator, device_normal_double,
+                                 NORMAL_COUNT - 1, 0.0, 1.0) !=
+      CURAND_STATUS_LENGTH_NOT_MULTIPLE) {
+    fprintf(stderr, "odd double-normal output length was not rejected\n");
+    goto cleanup;
+  }
+  if (curandGenerateNormalDouble(generator, device_normal_double, 2, 0.0,
+                                 -1.0) != CURAND_STATUS_OUT_OF_RANGE) {
+    fprintf(stderr, "negative double-normal standard deviation was not rejected\n");
+    goto cleanup;
+  }
+  CHECK_CURAND(curandGenerateNormalDouble(generator, device_normal_double,
+                                          NORMAL_COUNT, 0.0, 1.0));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  CHECK_CUDA(cudaMemcpy(normal_double, device_normal_double,
+                        sizeof(normal_double), cudaMemcpyDeviceToHost));
+  double normal_double_sum = 0.0;
+  for (size_t i = 0; i < NORMAL_COUNT; ++i) {
+    if (!isfinite(normal_double[i]) || fabs(normal_double[i]) > 8.0) {
+      fprintf(stderr,
+              "double-normal sample is non-finite or out of bounds at %zu\n",
+              i);
+      goto cleanup;
+    }
+    normal_double_sum += normal_double[i];
+  }
+  const double normal_double_mean = normal_double_sum / NORMAL_COUNT;
+  double normal_double_squared_error = 0.0;
+  for (size_t i = 0; i < NORMAL_COUNT; ++i) {
+    const double delta = normal_double[i] - normal_double_mean;
+    normal_double_squared_error += delta * delta;
+  }
+  const double normal_double_variance =
+      normal_double_squared_error / NORMAL_COUNT;
+  if (fabs(normal_double_mean) > 0.04 || normal_double_variance < 0.94 ||
+      normal_double_variance > 1.06) {
+    fprintf(stderr,
+            "double-normal statistics out of bounds (mean %.6f, variance %.6f)\n",
+            normal_double_mean, normal_double_variance);
+    goto cleanup;
+  }
+  CHECK_CURAND(curandGenerate(generator, device_words, 2));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  CHECK_CUDA(cudaMemcpy(alternate, device_words, 2 * sizeof(uint32_t),
+                        cudaMemcpyDeviceToHost));
+  for (size_t i = 0; i < 2; ++i) {
+    if (alternate[i] != philox_word_reference(NORMAL_COUNT + i, 0)) {
+      fprintf(stderr, "double-normal stream advancement mismatch at word %zu\n",
+              i);
+      goto cleanup;
+    }
+  }
+  CHECK_CURAND(curandSetGeneratorOffset(generator, 0));
+  CHECK_CURAND(curandGenerateNormalDouble(generator, device_normal_double,
+                                          NORMAL_COUNT, 0.0, 1.0));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  CHECK_CUDA(cudaMemcpy(normal_double_repeat, device_normal_double,
+                        sizeof(normal_double_repeat), cudaMemcpyDeviceToHost));
+  if (memcmp(normal_double, normal_double_repeat,
+             sizeof(normal_double)) != 0) {
+    fprintf(stderr, "double-normal generation was not deterministic\n");
+    goto cleanup;
+  }
+  CHECK_CURAND(curandSetGeneratorOffset(generator, 1));
+  CHECK_CURAND(curandGenerateNormalDouble(generator, device_normal_double, 2,
+                                          0.0, 1.0));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  CHECK_CUDA(cudaMemcpy(normal_double_repeat, device_normal_double,
+                        2 * sizeof(double), cudaMemcpyDeviceToHost));
+  if (memcmp(normal_double_repeat, normal_double + 1,
+             2 * sizeof(double)) != 0) {
+    fprintf(stderr, "double-normal odd word offset mismatch\n");
+    goto cleanup;
+  }
+  CHECK_CURAND(curandSetGeneratorOffset(generator, 0));
+  const double precise_mean = 0x1.3c0ca428c59fbp-3;
+  CHECK_CURAND(curandGenerateNormalDouble(generator, device_normal_double, 2,
+                                          precise_mean, 0.0));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  CHECK_CUDA(cudaMemcpy(normal_double_repeat, device_normal_double,
+                        2 * sizeof(double), cudaMemcpyDeviceToHost));
+  if (normal_double_repeat[0] != precise_mean ||
+      normal_double_repeat[1] != precise_mean) {
+    fprintf(stderr, "double-normal mean or zero-deviation handling mismatch\n");
+    goto cleanup;
+  }
+
+  CHECK_CURAND(curandSetGeneratorOffset(generator, 0));
+  if (curandGenerateLogNormal(generator, device_lognormal, NORMAL_COUNT - 1,
+                              0.2f, 0.5f) !=
+      CURAND_STATUS_LENGTH_NOT_MULTIPLE) {
+    fprintf(stderr, "odd log-normal output length was not rejected\n");
+    goto cleanup;
+  }
+  CHECK_CURAND(curandGenerateLogNormal(generator, device_lognormal,
+                                       NORMAL_COUNT, 0.2f, 0.5f));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  CHECK_CUDA(cudaMemcpy(lognormal, device_lognormal, sizeof(lognormal),
+                        cudaMemcpyDeviceToHost));
+  double lognormal_log_sum = 0.0;
+  for (size_t i = 0; i < NORMAL_COUNT; ++i) {
+    if (!(lognormal[i] > 0.0f) || !isfinite(lognormal[i])) {
+      fprintf(stderr, "log-normal float sample is invalid at %zu\n", i);
+      goto cleanup;
+    }
+    lognormal_log_sum += log((double)lognormal[i]);
+  }
+  const double lognormal_log_mean = lognormal_log_sum / NORMAL_COUNT;
+  double lognormal_log_squared_error = 0.0;
+  for (size_t i = 0; i < NORMAL_COUNT; ++i) {
+    const double delta = log((double)lognormal[i]) - lognormal_log_mean;
+    lognormal_log_squared_error += delta * delta;
+  }
+  const double lognormal_log_variance =
+      lognormal_log_squared_error / NORMAL_COUNT;
+  if (fabs(lognormal_log_mean - 0.2) > 0.04 ||
+      lognormal_log_variance < 0.20 || lognormal_log_variance > 0.30) {
+    fprintf(stderr,
+            "log-normal float statistics out of bounds (log mean %.6f, variance %.6f)\n",
+            lognormal_log_mean, lognormal_log_variance);
+    goto cleanup;
+  }
+
+  CHECK_CURAND(curandSetGeneratorOffset(generator, 0));
+  if (curandGenerateLogNormalDouble(generator, device_lognormal_double,
+                                    NORMAL_COUNT - 1, 0.2, 0.5) !=
+      CURAND_STATUS_LENGTH_NOT_MULTIPLE) {
+    fprintf(stderr, "odd double log-normal output length was not rejected\n");
+    goto cleanup;
+  }
+  CHECK_CURAND(curandGenerateLogNormalDouble(generator,
+                                             device_lognormal_double,
+                                             NORMAL_COUNT, 0.2, 0.5));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  CHECK_CUDA(cudaMemcpy(lognormal_double, device_lognormal_double,
+                        sizeof(lognormal_double), cudaMemcpyDeviceToHost));
+  double lognormal_double_log_sum = 0.0;
+  for (size_t i = 0; i < NORMAL_COUNT; ++i) {
+    if (!(lognormal_double[i] > 0.0) || !isfinite(lognormal_double[i])) {
+      fprintf(stderr, "double log-normal sample is invalid at %zu\n", i);
+      goto cleanup;
+    }
+    lognormal_double_log_sum += log(lognormal_double[i]);
+  }
+  const double lognormal_double_log_mean =
+      lognormal_double_log_sum / NORMAL_COUNT;
+  double lognormal_double_log_squared_error = 0.0;
+  for (size_t i = 0; i < NORMAL_COUNT; ++i) {
+    const double delta = log(lognormal_double[i]) - lognormal_double_log_mean;
+    lognormal_double_log_squared_error += delta * delta;
+  }
+  const double lognormal_double_log_variance =
+      lognormal_double_log_squared_error / NORMAL_COUNT;
+  if (fabs(lognormal_double_log_mean - 0.2) > 0.04 ||
+      lognormal_double_log_variance < 0.20 ||
+      lognormal_double_log_variance > 0.30) {
+    fprintf(stderr,
+            "double log-normal statistics out of bounds (log mean %.6f, variance %.6f)\n",
+            lognormal_double_log_mean, lognormal_double_log_variance);
+    goto cleanup;
+  }
+  CHECK_CURAND(curandSetGeneratorOffset(generator, 0));
+  CHECK_CURAND(curandGenerateLogNormalDouble(generator,
+                                             device_lognormal_double,
+                                             NORMAL_COUNT, 0.2, 0.5));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  CHECK_CUDA(cudaMemcpy(lognormal_double_repeat, device_lognormal_double,
+                        sizeof(lognormal_double_repeat),
+                        cudaMemcpyDeviceToHost));
+  if (memcmp(lognormal_double, lognormal_double_repeat,
+             sizeof(lognormal_double)) != 0) {
+    fprintf(stderr, "double log-normal generation was not deterministic\n");
+    goto cleanup;
+  }
+  CHECK_CURAND(curandSetGeneratorOffset(generator, 0));
+  CHECK_CURAND(curandGenerateLogNormalDouble(generator,
+                                             device_lognormal_double, 2,
+                                             log(2.5), 0.0));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  CHECK_CUDA(cudaMemcpy(lognormal_double_repeat, device_lognormal_double,
+                        2 * sizeof(double), cudaMemcpyDeviceToHost));
+  for (size_t i = 0; i < 2; ++i) {
+    const double error = lognormal_double_repeat[i] - 2.5;
+    if (fabs(error) > 1.0e-14) {
+      fprintf(stderr,
+              "double log-normal transform mismatch at %zu: got %.17g (%a), "
+              "expected 2.5 (error %.3g)\n",
+              i, lognormal_double_repeat[i], lognormal_double_repeat[i], error);
+      goto cleanup;
+    }
+  }
+
   CHECK_CURAND(curandSetGeneratorOffset(generator, OFFSET));
   CHECK_CURAND(curandGenerate(generator, device_words + 1, COUNT));
   CHECK_CUDA(cudaDeviceSynchronize());
@@ -377,7 +597,7 @@ int main(int argc, char **argv) {
   }
 
   puts("PASS: RTX 3080 Philox known-answer, seed, offsets, uniform float/double,");
-  puts("      normal, stream, and guards");
+  puts("      normal/log-normal float/double, stream, and guards");
   puts("NOTE: deterministic local mapping passed; NVIDIA cuRAND bitwise parity is unverified");
   exit_code = 0;
 
@@ -395,6 +615,12 @@ cleanup:
     (void)cudaFree(device_uniform_double);
   if (device_normal)
     (void)cudaFree(device_normal);
+  if (device_normal_double)
+    (void)cudaFree(device_normal_double);
+  if (device_lognormal)
+    (void)cudaFree(device_lognormal);
+  if (device_lognormal_double)
+    (void)cudaFree(device_lognormal_double);
   if (device_words)
     (void)cudaFree(device_words);
   return exit_code;

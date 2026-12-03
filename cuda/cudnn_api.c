@@ -37,7 +37,7 @@
 #define CUDNN_TENSOR_MAX_ELEMENTS UINT64_C(0x80000000)
 #define CUDNN_KERNEL_NAME "nvk_cudnn_conv2d_f32_v2"
 #define CUDNN_KERNEL_ENV "NVK_CUDNN_CUBIN"
-#define CUDNN_SOFTMAX_KERNEL_NAME "nvk_cudnn_softmax_f32"
+#define CUDNN_SOFTMAX_KERNEL_NAME "nvk_cudnn_softmax_v2"
 #define CUDNN_SOFTMAX_KERNEL_ENV "NVK_CUDNN_SOFTMAX_CUBIN"
 #define CUDNN_ACTIVATION_KERNEL_NAME "nvk_cudnn_activation_v3"
 #define CUDNN_ACTIVATION_KERNEL_ENV "NVK_CUDNN_ACTIVATION_CUBIN"
@@ -2529,8 +2529,9 @@ static cudnnStatus_t ensure_softmax_state(cudnnHandle_t handle) {
   CUfunction function = NULL;
   CUresult result = cuModuleLoad(&module, path);
   if (result == CUDA_SUCCESS)
-    result = cuModuleGetFunction(&function, module,
-                                 CUDNN_SOFTMAX_KERNEL_NAME);
+    result = load_single_parameter_kernel(
+        module, CUDNN_SOFTMAX_KERNEL_NAME,
+        sizeof(nvk_cudnn_softmax_params), &function);
   if (result != CUDA_SUCCESS) {
     if (module)
       (void)cuModuleUnload(module);
@@ -3176,6 +3177,25 @@ static void softmax_copy_strides(const cudnnTensorDescriptor_t desc,
   *stride_w = (uint32_t)desc->w_stride;
 }
 
+static uint32_t softmax_storage_type(cudnnDataType_t data_type) {
+  switch (data_type) {
+  case CUDNN_DATA_FLOAT: return NVK_GEMM_TYPE_F32;
+  case CUDNN_DATA_HALF: return NVK_GEMM_TYPE_F16;
+  case CUDNN_DATA_BFLOAT16: return NVK_GEMM_TYPE_BF16;
+  default: return UINT32_MAX;
+  }
+}
+
+static cudnnStatus_t softmax_validate_pointer_alignment(cudnnDataType_t type,
+                                                        const void *pointer) {
+  const size_t alignment = nvk_cudnn_float_storage_bytes(type);
+  if (!alignment)
+    return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+  return (uintptr_t)pointer % alignment == 0
+             ? CUDNN_STATUS_SUCCESS
+             : CUDNN_STATUS_BAD_PARAM_MISALIGNED_POINTER;
+}
+
 static cudnnStatus_t launch_softmax(cudnnHandle_t handle,
                                     nvk_cudnn_softmax_params *params,
                                     uint64_t rows) {
@@ -3222,8 +3242,9 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSoftmaxForward(
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (xd->data_type != CUDNN_DATA_FLOAT) {
-    status = CUDNN_STATUS_NOT_SUPPORTED;
+  const uint32_t storage_type = softmax_storage_type(xd->data_type);
+  if (storage_type == UINT32_MAX) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
     goto done;
   }
 
@@ -3233,6 +3254,12 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSoftmaxForward(
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   status = tensor4d_span_bytes(yd, true, &y_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = softmax_validate_pointer_alignment(xd->data_type, x);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = softmax_validate_pointer_alignment(yd->data_type, y);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   if (x == y) {
@@ -3269,6 +3296,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSoftmaxForward(
   params.mode = (uint32_t)mode;
   params.algorithm = (uint32_t)algo;
   params.direction = NVK_CUDNN_SOFTMAX_FORWARD;
+  params.storage_type = storage_type;
   softmax_copy_strides(xd, &params.x_stride_n,
                        &params.x_stride_c, &params.x_stride_d,
                        &params.x_stride_h, &params.x_stride_w);
@@ -3313,13 +3341,13 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSoftmaxBackward(
   }
   if (!softmax_dimensions_equal(yd, dyd) ||
       !softmax_dimensions_equal(yd, dxd) ||
-      yd->data_type != dyd->data_type || yd->data_type != dxd->data_type ||
-      !softmax_strides_equal(yd, dyd)) {
+      yd->data_type != dyd->data_type || yd->data_type != dxd->data_type) {
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (yd->data_type != CUDNN_DATA_FLOAT) {
-    status = CUDNN_STATUS_NOT_SUPPORTED;
+  const uint32_t storage_type = softmax_storage_type(yd->data_type);
+  if (storage_type == UINT32_MAX) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
     goto done;
   }
 
@@ -3333,6 +3361,15 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSoftmaxBackward(
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   status = tensor4d_span_bytes(dxd, true, &dx_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = softmax_validate_pointer_alignment(yd->data_type, y);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = softmax_validate_pointer_alignment(dyd->data_type, dy);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = softmax_validate_pointer_alignment(dxd->data_type, dx);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   if (dy == dx) {
@@ -3377,6 +3414,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSoftmaxBackward(
   params.mode = (uint32_t)mode;
   params.algorithm = (uint32_t)algo;
   params.direction = NVK_CUDNN_SOFTMAX_BACKWARD;
+  params.storage_type = storage_type;
   softmax_copy_strides(yd, &params.y_stride_n,
                        &params.y_stride_c, &params.y_stride_d,
                        &params.y_stride_h, &params.y_stride_w);

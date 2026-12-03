@@ -6,6 +6,21 @@ option(TRY_NATIVE_CMAKE_CUDA
     "Ask CMake to enable CUDA with the real Clang compiler and supplied SDK root"
     OFF)
 
+if(TORCH_NVKCuda_ROOT)
+    set(CMAKE_CXX_STANDARD 17)
+    set(CAFFE2_USE_CUDA ON)
+    set(CAFFE2_USE_CUDNN ON)
+    include("${PYTORCH_SOURCE}/cmake/public/cuda.cmake")
+    if(NOT CAFFE2_USE_CUDA OR NOT CAFFE2_USE_CUDNN OR NOT TARGET torch::cudnn)
+        message(FATAL_ERROR "PyTorch CUDA and cuDNN discovery did not succeed")
+    endif()
+    add_executable(pytorch_cuda_discovery_probe link_probe.cpp vector_add.cu)
+    target_compile_definitions(pytorch_cuda_discovery_probe PRIVATE NVK_TEST_CUDNN)
+    target_link_libraries(pytorch_cuda_discovery_probe PRIVATE torch::cudart torch::cudnn)
+    target_link_options(pytorch_cuda_discovery_probe PRIVATE "-Wl,-undefined,error")
+    return()
+endif()
+
 if(TRY_NATIVE_CMAKE_CUDA)
     # This branch deliberately enables CUDA through CMake's native compiler
     # frontend. The caller must pass the real LLVM Clang binary as
@@ -47,6 +62,7 @@ foreach(required_var IN ITEMS
 endforeach()
 
 set(cuda_object "${CMAKE_CURRENT_BINARY_DIR}/vector_add.cu.o")
+set(cuda_depfile "${CMAKE_CURRENT_BINARY_DIR}/vector_add.cu.d")
 add_custom_command(
     OUTPUT "${cuda_object}"
     COMMAND "${CMAKE_COMMAND}" -E env
@@ -62,10 +78,12 @@ add_custom_command(
         "NVFATBIN=${NVFATBIN}"
         "${CUDA_SDK}/bin/compile-cu-object"
         -std=c++17 -O2 -DNDEBUG
+        -MMD -MF "${cuda_depfile}" -MQ "${cuda_object}"
         -c "${CMAKE_CURRENT_SOURCE_DIR}/vector_add.cu"
         -o "${cuda_object}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vector_add.cu"
             "${CUDA_SDK}/bin/compile-cu-object"
+    DEPFILE "${cuda_depfile}"
     COMMENT "Compiling sm_86 CUDA kernel and Darwin host stub with LLVM Clang"
     VERBATIM)
 

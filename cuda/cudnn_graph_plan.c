@@ -1152,7 +1152,15 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                 node->view.pointwise_mode != CUDNN_POINTWISE_SUB &&
                 node->view.pointwise_mode != CUDNN_POINTWISE_DIV &&
                 node->view.pointwise_mode != CUDNN_POINTWISE_EXP &&
-                node->view.pointwise_mode != CUDNN_POINTWISE_LOG)
+                node->view.pointwise_mode != CUDNN_POINTWISE_LOG &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_ABS &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_NEG &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_IDENTITY &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_SQRT &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_RSQRT &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_RECIPROCAL &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_MIN &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_MAX)
                 return CUDNN_STATUS_NOT_SUPPORTED;
             status = nvk_cudnn_backend_get_attribute_data(
                 pointwise_descriptor, CUDNN_ATTR_POINTWISE_MATH_PREC,
@@ -1204,7 +1212,9 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                 node->view.pointwise_mode == CUDNN_POINTWISE_ADD ||
                 node->view.pointwise_mode == CUDNN_POINTWISE_MUL ||
                 node->view.pointwise_mode == CUDNN_POINTWISE_SUB ||
-                node->view.pointwise_mode == CUDNN_POINTWISE_DIV;
+                node->view.pointwise_mode == CUDNN_POINTWISE_DIV ||
+                node->view.pointwise_mode == CUDNN_POINTWISE_MIN ||
+                node->view.pointwise_mode == CUDNN_POINTWISE_MAX;
             if (binary &&
                 get_one_descriptor(descriptor,
                                    CUDNN_ATTR_OPERATION_POINTWISE_BDESC,
@@ -1613,7 +1623,9 @@ static cudnnStatus_t validate_pointwise_node(const nvk_cudnn_graph_node_view *no
     const bool binary = node->pointwise_mode == CUDNN_POINTWISE_ADD ||
                         node->pointwise_mode == CUDNN_POINTWISE_MUL ||
                         node->pointwise_mode == CUDNN_POINTWISE_SUB ||
-                        node->pointwise_mode == CUDNN_POINTWISE_DIV;
+                        node->pointwise_mode == CUDNN_POINTWISE_DIV ||
+                        node->pointwise_mode == CUDNN_POINTWISE_MIN ||
+                        node->pointwise_mode == CUDNN_POINTWISE_MAX;
     if (!node->x.present || !node->y.present || rank < 3 || rank > 5 ||
         node->x.rank != rank || (binary && node->b.rank != rank) ||
         !tensor_has_nonoverlapping_positive_strides(&node->y))
@@ -1627,7 +1639,7 @@ static cudnnStatus_t validate_pointwise_node(const nvk_cudnn_graph_node_view *no
              node->b.dimensions[axis] != 1))
             return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
     }
-    if (!binary && node->nan_propagation != 0 && node->nan_propagation != 1)
+    if (node->nan_propagation != 0 && node->nan_propagation != 1)
         return CUDNN_STATUS_NOT_SUPPORTED;
     return CUDNN_STATUS_SUCCESS;
 }

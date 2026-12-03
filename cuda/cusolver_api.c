@@ -7,6 +7,7 @@
 #include "kernels/cusolver/lu_abi.h"
 #include "kernels/cusolver/orgqr_abi.h"
 #include "kernels/cusolver/ormqr_abi.h"
+#include "kernels/cusolver/potri_abi.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -22,12 +23,13 @@ enum solver_kernel {
     FACTOR_F32, FACTOR_F64, SOLVE_F32, SOLVE_F64, QR_F32, QR_F64,
     QR_COPY_F32, QR_COPY_F64, QR_ORGQR_F32, QR_ORGQR_F64,
     QR_ORMQR_F32, QR_ORMQR_F64,
+    POTRI_F32, POTRI_F64,
     SOLVER_KERNEL_COUNT
 };
 
 enum solver_image {
     CHOLESKY_IMAGE, LU_IMAGE, QR_IMAGE, ORGQR_IMAGE, ORMQR_IMAGE,
-    SOLVER_IMAGE_COUNT
+    POTRI_IMAGE, SOLVER_IMAGE_COUNT
 };
 
 static const struct {
@@ -60,6 +62,11 @@ static const struct {
         "NVK_CUSOLVER_ORMQR_CUBIN", "ormqr.sm_86.cubin", NVK_CUSOLVER_ORMQR_THREADS,
         {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
          "nvk_cusolver_sormqr", "nvk_cusolver_dormqr"}
+    },
+    [POTRI_IMAGE] = {
+        "NVK_CUSOLVER_POTRI_CUBIN", "potri.sm_86.cubin", NVK_CUSOLVER_POTRI_THREADS,
+        {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+         "nvk_cusolver_spotri", "nvk_cusolver_dpotri"}
     }
 };
 
@@ -562,6 +569,96 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potrs( \
 DEFINE_REAL_CHOLESKY(S, float, CUDA_R_32F)
 DEFINE_REAL_CHOLESKY(D, double, CUDA_R_64F)
 #undef DEFINE_REAL_CHOLESKY
+
+static bool potri_workspace_elements(int n, size_t *elements)
+{
+    if (n < 0 || (n && (size_t)n > (size_t)INT_MAX / (size_t)n))
+        return false;
+    *elements = (size_t)n * (size_t)n;
+    return true;
+}
+
+static cusolverStatus_t potri_buffer_size(cusolverDnHandle_t handle,
+                                          cublasFillMode_t uplo, int n,
+                                          int lda, int *lwork)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (factor_shape_error(uplo, n, lda, false))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    size_t elements;
+    if (!potri_workspace_elements(n, &elements))
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    *lwork = (int)elements;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+static cusolverStatus_t potri(cusolverDnHandle_t handle, cublasFillMode_t uplo,
+                              int n, void *a, int lda, void *workspace,
+                              int lwork, cudaDataType type, int *info)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    const int argument = factor_shape_error(uplo, n, lda, false);
+    if (argument)
+        return invalid_argument(handle, info, argument, a, NULL, workspace);
+    const size_t width = scalar_width(type);
+    if (!width)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    size_t required_elements;
+    if (!potri_workspace_elements(n, &required_elements))
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    if (lwork < 0 || (size_t)lwork < required_elements)
+        return invalid_argument(handle, info, 6, a, NULL, workspace);
+    if (!device_span(info, sizeof(*info), _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    size_t a_bytes = 0;
+    if (n && !matrix_span(a, n, n, lda, width, &a_bytes))
+        return invalid_argument(handle, info, 3, a, NULL, workspace);
+    const size_t workspace_bytes = (size_t)lwork * width;
+    if (!device_span(workspace, workspace_bytes, width))
+        return invalid_argument(handle, info, 5, a, NULL, workspace);
+    if (overlaps(a, a_bytes, workspace, workspace_bytes) ||
+        overlaps(info, sizeof(*info), a, a_bytes) ||
+        overlaps(info, sizeof(*info), workspace, workspace_bytes))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    nvk_cusolver_potri_params params = {
+        .a = (uintptr_t)a,
+        .workspace = (uintptr_t)workspace,
+        .info = (uintptr_t)info,
+        .n = (uint32_t)n,
+        .lda = (uint32_t)lda,
+        .uplo = (uint32_t)(uplo == CUBLAS_FILL_MODE_UPPER)
+    };
+    return launch(handle, POTRI_IMAGE,
+                  type == CUDA_R_32F ? POTRI_F32 : POTRI_F64,
+                  1, &params);
+}
+
+#define DEFINE_REAL_POTRI(prefix, scalar, type) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potri_bufferSize( \
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, \
+    scalar *a, int lda, int *lwork) \
+{ \
+    (void)a; \
+    if (!lwork) \
+        return CUSOLVER_STATUS_INVALID_VALUE; \
+    return potri_buffer_size(handle, uplo, n, lda, lwork); \
+} \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potri( \
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, \
+    scalar *a, int lda, scalar *workspace, int lwork, int *info) \
+{ \
+    return potri(handle, uplo, n, a, lda, workspace, lwork, type, info); \
+}
+
+DEFINE_REAL_POTRI(S, float, CUDA_R_32F)
+DEFINE_REAL_POTRI(D, double, CUDA_R_64F)
+#undef DEFINE_REAL_POTRI
 
 cusolverStatus_t CUSOLVERAPI cusolverDnXpotrf_bufferSize(
     cusolverDnHandle_t handle, cusolverDnParams_t params, cublasFillMode_t uplo, int64_t n,

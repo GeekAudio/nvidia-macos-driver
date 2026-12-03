@@ -26,6 +26,6 @@ SM_FLAG=$(od -An -j48 -N1 -tx1 "$OUTPUT" | tr -d ' \n')
 [ "$ABI_VERSION" = "07" ] || { echo "unexpected ELF ABI version: $ABI_VERSION" >&2; exit 1; }
 [ "$SM_FLAG" = "56" ] || { echo "output is not an sm_86 cubin" >&2; exit 1; }
 python3 "$REPO_CUDA/kernels/cublaslt/verify_cubin.py" \
-  --entry nvk_curand_philox_generate --parameter-size 40 \
+  --entry nvk_curand_philox_generate --parameter-size 48 \
   --ptx "$PTX_OUTPUT" --cubin "$OUTPUT"
 shasum -a 256 "$OUTPUT" "$PTX_OUTPUT"

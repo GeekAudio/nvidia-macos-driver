@@ -23,7 +23,7 @@ enum nvk_cudnn_softmax_direction {
 };
 
 /*
- * Device ABI for one-stream FP32 softmax. Strides are measured in elements.
+ * Device ABI for one-stream softmax. Strides are measured in elements.
  * Rank 4 uses d=1; rank 5 carries N,C,D,H,W. Host validation checks shapes,
  * stride spans, aliases, and that every launched row fits the device grid.
  */
@@ -43,7 +43,7 @@ typedef struct nvk_cudnn_softmax_params {
     uint32_t mode;
     uint32_t algorithm;
     uint32_t direction;
-    uint32_t reserved;
+    uint32_t storage_type;
 
     uint32_t x_stride_n;
     uint32_t x_stride_c;
@@ -80,6 +80,8 @@ static_assert(offsetof(nvk_cudnn_softmax_params, n) == 32,
               "cuDNN softmax parameter ABI offsets");
 static_assert(offsetof(nvk_cudnn_softmax_params, mode) == 56,
               "cuDNN softmax parameter ABI offsets");
+static_assert(offsetof(nvk_cudnn_softmax_params, storage_type) == 68,
+              "cuDNN softmax parameter ABI offsets");
 static_assert(offsetof(nvk_cudnn_softmax_params, x_stride_n) == 72,
               "cuDNN softmax parameter ABI offsets");
 static_assert(offsetof(nvk_cudnn_softmax_params, y_stride_n) == 92,
@@ -96,6 +98,8 @@ _Static_assert(sizeof(nvk_cudnn_softmax_params) == 160,
 _Static_assert(offsetof(nvk_cudnn_softmax_params, n) == 32,
                "cuDNN softmax parameter ABI offsets");
 _Static_assert(offsetof(nvk_cudnn_softmax_params, mode) == 56,
+               "cuDNN softmax parameter ABI offsets");
+_Static_assert(offsetof(nvk_cudnn_softmax_params, storage_type) == 68,
                "cuDNN softmax parameter ABI offsets");
 _Static_assert(offsetof(nvk_cudnn_softmax_params, x_stride_n) == 72,
                "cuDNN softmax parameter ABI offsets");

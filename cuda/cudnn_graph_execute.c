@@ -1036,6 +1036,8 @@ static bool pointwise_mode_uses_b(cudnnPointwiseMode_t mode)
   case CUDNN_POINTWISE_MUL:
   case CUDNN_POINTWISE_SUB:
   case CUDNN_POINTWISE_DIV:
+  case CUDNN_POINTWISE_MIN:
+  case CUDNN_POINTWISE_MAX:
     return true;
   default:
     return false;
@@ -1069,6 +1071,30 @@ static cudnnStatus_t make_pointwise_arguments(
   case CUDNN_POINTWISE_LOG:
     p->kind = NVK_CUDNN_POINTWISE_LOG;
     break;
+  case CUDNN_POINTWISE_ABS:
+    p->kind = NVK_CUDNN_POINTWISE_ABS;
+    break;
+  case CUDNN_POINTWISE_NEG:
+    p->kind = NVK_CUDNN_POINTWISE_NEG;
+    break;
+  case CUDNN_POINTWISE_IDENTITY:
+    p->kind = NVK_CUDNN_POINTWISE_IDENTITY;
+    break;
+  case CUDNN_POINTWISE_SQRT:
+    p->kind = NVK_CUDNN_POINTWISE_SQRT;
+    break;
+  case CUDNN_POINTWISE_RSQRT:
+    p->kind = NVK_CUDNN_POINTWISE_RSQRT;
+    break;
+  case CUDNN_POINTWISE_RECIPROCAL:
+    p->kind = NVK_CUDNN_POINTWISE_RECIPROCAL;
+    break;
+  case CUDNN_POINTWISE_MIN:
+    p->kind = NVK_CUDNN_POINTWISE_MIN;
+    break;
+  case CUDNN_POINTWISE_MAX:
+    p->kind = NVK_CUDNN_POINTWISE_MAX;
+    break;
   default:
     return CUDNN_STATUS_NOT_SUPPORTED;
   }
@@ -1084,8 +1110,7 @@ static cudnnStatus_t make_pointwise_arguments(
   p->z_type = pointwise_storage(node->y.data_type);
   if (p->x_type == UINT32_MAX || p->b_type == UINT32_MAX || p->z_type == UINT32_MAX)
     return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
-  if (p->kind == NVK_CUDNN_POINTWISE_RELU_FWD &&
-      (node->nan_propagation != 0 && node->nan_propagation != 1))
+  if (node->nan_propagation != 0 && node->nan_propagation != 1)
     return CUDNN_STATUS_NOT_SUPPORTED;
   if (p->kind == NVK_CUDNN_POINTWISE_RELU_FWD &&
       (isnan(node->relu_lower) || isnan(node->relu_upper) ||

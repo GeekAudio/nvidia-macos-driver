@@ -82,7 +82,7 @@ fixture=./cuda/kernels/cudnn/conv_bias
 
 ## Softmax forward and backward
 
-`nvk_cudnn_softmax_f32` takes one 160-byte parameter block by value. Each block of 256 threads reduces one INSTANCE or CHANNEL group. Forward subtracts the group maximum before computing the exponential sum. LOG returns the shifted input minus the log of that sum. Given forward output `y` and incoming gradient `dy`, backward computes `y * (dy - sum(y * dy))` for ordinary Softmax and `dy - exp(y) * sum(dy)` for LOG. The host supports rank-4 FP32 descriptors with element strides. Zero beta skips the destination read.
+`nvk_cudnn_softmax_v2` takes one 160-byte parameter block by value. Each block of 256 threads reduces one INSTANCE or CHANNEL group. Forward subtracts the group maximum before computing the exponential sum. LOG returns the shifted input minus the log of that sum. Given forward output `y` and incoming gradient `dy`, backward computes `y * (dy - sum(y * dy))` for ordinary Softmax and `dy - exp(y) * sum(dy)` for LOG. The host accepts rank-4 FP32, FP16, and BF16 descriptors with independent element strides. Reduction and scaling use FP32, and narrow outputs round to nearest even. Zero beta skips the destination read.
 
 The checked-in PTX and cubin reproduced byte-for-byte with Apple Clang 21.0.0 (clang-2100.1.1.101), NVPTX-enabled LLVM `llc` 22.1.8, and NVIDIA nvJitLink 12.9.86. From the repository root, select those compiler executables when rebuilding.
 
@@ -93,14 +93,16 @@ CLANG=/usr/bin/clang LLC=/path/to/llvm-22/bin/llc ./cuda/kernels/cudnn/build_sof
 
 | File | SHA-256 |
 | --- | --- |
-| `softmax_f32.ptx` | `50c375364e2ff659a3ab3fe641e1bd21361bd983cd2fef75706b5ce3ad7df309` |
-| `softmax_f32.sm_86.cubin` | `54fb113d356e1bb1168854d4855ec8c911447f73256f874001d31c5014d627fa` |
+| `softmax_f32.ptx` | `c3d9b0afc43ea1306fd3524a547ddd5094182d329e4523f6ddf59551fc430c98` |
+| `softmax_f32.sm_86.cubin` | `432092adbbd21b4fccc33464bd93bb58fb53191b40394f8e1f04935dad96ecfc` |
 
 ## Pointwise forward
 
 The pointwise kernels use FP32 arithmetic. ADD, SUB, MUL and DIV operate
 on `alpha1 * X` and `alpha2 * B`. EXP and LOG apply their function to the
-scaled X input. The unary operations have no B input.
+scaled X input. ABS, NEG, IDENTITY, SQRT, RSQRT and RECIPROCAL also read
+only X. MIN/MAX use numeric-preferred NaN behavior by default, propagate
+NaNs when requested, and order signed zero according to PTX.
 ReLU applies the scale, lower and upper clips, lower slope and NaN policy.
 A zero lower slope returns the lower clip even for negative infinity.
 
@@ -121,10 +123,10 @@ CLANG=clang LLC=llc ./cuda/kernels/cudnn/build_pointwise_ptx.sh
 
 | File | SHA-256 |
 | --- | --- |
-| `pointwise_f32.cu` | `b2102825e51491db808be524f9bf1f2b073c92e42672482db6a76375938ccb28` |
-| `pointwise_abi.h` | `70a0089ff43f86aafa975377449ee56a59de031507c0e4598e10c22d05e22866` |
-| `pointwise_f32.ptx` | `7770e016414dd48928710a0a7a050925f97685a360a8dd879f3a69a5d2161594` |
-| `pointwise_f32.sm_86.cubin` | `3b916a3aea4ae26501f9fa6057e12eb5d9a6308f96b670d6f53cc43a79e4df66` |
+| `pointwise_f32.cu` | `0d0b0e99e786684ad5adbf7f413a19a12f1b7d7b9c63d0bb20e62ea3cfa25b7e` |
+| `pointwise_abi.h` | `f08446cabc676b8585b756232b06b2e4e5459ba54f6ac521cc929f686fdbcf55` |
+| `pointwise_f32.ptx` | `6cd8aa85f9d73ba919e84e88b2309d284ec939303f735677373b3d4446f51d93` |
+| `pointwise_f32.sm_86.cubin` | `ca8fa365b8dc9ab4af0f9c98cc89c96b64ee648ec801e2fb9a02b459edd3b2c7` |
 
 ## Legacy activation forward and backward
 

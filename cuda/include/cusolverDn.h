@@ -44,6 +44,18 @@ cusolverStatus_t CUSOLVERAPI cusolverDnSpotrs(
 cusolverStatus_t CUSOLVERAPI cusolverDnDpotrs(
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, int nrhs,
     const double *a, int lda, double *b, int ldb, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnSpotri_bufferSize(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
+    float *a, int lda, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnDpotri_bufferSize(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
+    double *a, int lda, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnSpotri(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
+    float *a, int lda, float *workspace, int lwork, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnDpotri(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
+    double *a, int lda, double *workspace, int lwork, int *info);
 
 cusolverStatus_t CUSOLVERAPI cusolverDnXpotrf_bufferSize(
     cusolverDnHandle_t handle, cusolverDnParams_t params, cublasFillMode_t uplo, int64_t n,

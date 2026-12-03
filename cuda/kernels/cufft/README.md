@@ -2,7 +2,7 @@
 
 These CUDA ELF kernels provide the device work for the NVK-backed
 cuFFT subset for one-dimensional transforms and contiguous two-dimensional
-complex transforms. The sm_86 cubin contains the following contiguous-batch kernels:
+real and complex transforms. The sm_86 cubin contains the following contiguous-batch kernels:
 
 | Entry point | Purpose |
 | --- | --- |
@@ -27,7 +27,10 @@ RTX 3080 tests cover FP32 and FP64 real and complex one-dimensional
 transforms, odd and even lengths, batches, in-place layouts, stream selection,
 buffer guards, and a 65,536-point FP32 impulse. Rank-2 tests exercise packed
 batched C2C and Z2Z, forward and inverse, in-place execution, non-power-of-two
-axes and destination guards against CPU references. Rank-2 real and strided
+axes and destination guards against CPU references. Rank-2 R2C/D2Z pack the
+last frequency axis. C2R/Z2D reconstruct the remaining frequencies using
+the conjugate in the opposite row. RTX 3080 checks cover both precisions,
+odd and even axes, row padding, and in-place FP32 transforms. Rank-2 strided
 layouts and rank-3 transforms remain open.
 
 ## Rebuild

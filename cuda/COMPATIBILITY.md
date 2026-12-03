@@ -468,6 +468,24 @@ against reference solutions and verifies a complex numerical zero pivot.
 
 [Real hardware test](tests/cusparse_bsrsv2_gpu.c) · [Complex hardware test](tests/cusparse_bsrsv2_complex_gpu.c) · [CPU reference](tests/cusparse_bsrsv2_oracle_test.c)
 
+### cuSPARSE BSR solve with multiple right-hand sides
+
+The legacy S/D/C/Z BSRSM2 exports query workspace, analyze a BSR triangular
+matrix, solve for multiple dense right-hand sides, and report zero pivots.
+The sparse operand is non-transposed. The dense right-hand sides and
+solution accept both layouts selected by `transX`. Analysis and solve
+use the handle's stream and a caller-provided 128-byte-aligned workspace.
+
+The RTX 3080 fixture covers lower-triangular systems in all four
+precisions, real and complex dense layouts, zero- and one-based indices,
+host and device alpha, and full diagonal blocks with a row interchange.
+It checks all results with element-aligned input and output addresses
+that do not satisfy matrix-size alignment. The CPU oracle additionally
+covers upper-triangular solves and zero pivots. Upper-triangular and
+zero-pivot outputs await hardware verification in this BSRSM2 fixture.
+
+[RTX 3080 fixture](tests/cusparse_bsrsm2_gpu.c) · [Official-header ABI check](tests/cusparse_bsrsm2_official_abi.c) · [CPU reference](tests/cusparse_bsrsm2_oracle.py)
+
 ### cuSPARSE CSR SpGEMM
 
 The staged descriptor, work-estimation, compute and copy APIs support
@@ -1337,10 +1355,10 @@ PyTorch CUDA objects and the Darwin linker for executables, dylibs and
 bundles. The ABI probe matches five `TensorBase::const_data_ptr` references
 against an Apple Clang C++ object. The patched PyTorch discovery probe loads
 the CUDA Runtime and cuDNN and verifies a 513-element GPU vector result.
-The link comparison over 348 fixed CUDA objects now has 46 unresolved
-symbols. The latest change resolved 16 cuSOLVER references to legacy
-`gesvd`, strided-batched `gesvda`, and their workspace queries. PyTorch's
-default `gesvdj` path and the full `libtorch_cuda` link remain pending.
+The link comparison over 348 fixed CUDA objects now has 31 unresolved
+cuSOLVER symbols. BSRSM2 resolved the last 15 cuSPARSE references in
+that comparison. PyTorch's default `gesvdj` path, the remaining
+symmetric-indefinite solves, and the full `libtorch_cuda` link remain pending.
 [Build and test](tests/pytorch-toolchain/README.md)
 
 ### PyTorch ATen Hardshrink

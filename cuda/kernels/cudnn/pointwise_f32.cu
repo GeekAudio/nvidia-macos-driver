@@ -217,11 +217,18 @@ extern "C" __global__ void nvk_cudnn_pointwise_f32(
                              relu_lower_slope, propagate_nan);
 }
 
-extern "C" __global__ void nvk_cudnn_pointwise_strided_v3(
-    const nvk_cudnn_pointwise_params p)
+NVK_DEVICE_INLINE float pointwise_load_host_value(uint64_t raw_bits)
 {
-    uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
-                     (uint32_t)threadIdx.x;
+    const uint32_t bits = (uint32_t)raw_bits;
+    float value;
+    asm volatile("mov.b32 %0, %1;" : "=f"(value) : "r"(bits));
+    return value;
+}
+
+NVK_DEVICE_INLINE void pointwise_strided_element(
+    const nvk_cudnn_pointwise_params p, uint32_t index,
+    uint32_t allow_host_value)
+{
     if (index >= p.count)
         return;
 
@@ -234,7 +241,11 @@ extern "C" __global__ void nvk_cudnn_pointwise_strided_v3(
         b_offset += (uint64_t)coordinate * p.b_strides[axis];
         z_offset += (uint64_t)coordinate * p.z_strides[axis];
     }
-    const float x = p.alpha1 * nvk_gemm_load(p.x, x_offset, p.x_type);
+    const float x_value = allow_host_value &&
+                                  p.x_type == NVK_CUDNN_POINTWISE_HOST_VALUE_F32
+                              ? pointwise_load_host_value(p.x)
+                              : nvk_gemm_load(p.x, x_offset, p.x_type);
+    const float x = p.alpha1 * x_value;
     float value;
     if (p.kind == NVK_CUDNN_POINTWISE_RELU_FWD) {
         value = pointwise_relu(x, p.relu_lower, p.relu_upper,
@@ -245,7 +256,10 @@ extern "C" __global__ void nvk_cudnn_pointwise_strided_v3(
                p.kind == NVK_CUDNN_POINTWISE_DIV ||
                p.kind == NVK_CUDNN_POINTWISE_MIN ||
                p.kind == NVK_CUDNN_POINTWISE_MAX) {
-        const float b = nvk_gemm_load(p.b, b_offset, p.b_type);
+        const float b = allow_host_value &&
+                                p.b_type == NVK_CUDNN_POINTWISE_HOST_VALUE_F32
+                            ? pointwise_load_host_value(p.b)
+                            : nvk_gemm_load(p.b, b_offset, p.b_type);
         const float scaled_b = p.alpha2 * b;
         if (p.kind == NVK_CUDNN_POINTWISE_ADD)
             value = nvk_gemm_fma(p.alpha2, b, x);
@@ -266,4 +280,23 @@ extern "C" __global__ void nvk_cudnn_pointwise_strided_v3(
         value = pointwise_unary(x, p.kind, p.elu_alpha, p.swish_beta);
     }
     nvk_gemm_store(p.z, z_offset, p.z_type, value);
+}
+
+extern "C" __global__ void nvk_cudnn_pointwise_strided_v3(
+    const nvk_cudnn_pointwise_params p)
+{
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    pointwise_strided_element(p, index, 0);
+}
+
+/* Separate symbol so a cached/overridden pre-scalar cubin cannot accidentally
+ * interpret host scalar bits as a device address. The parameter layout stays
+ * identical to v3; only this entry accepts the reserved F32 value type. */
+extern "C" __global__ void nvk_cudnn_pointwise_strided_value_v1(
+    const nvk_cudnn_pointwise_params p)
+{
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    pointwise_strided_element(p, index, 1);
 }

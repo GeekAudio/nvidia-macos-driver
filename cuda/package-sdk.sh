@@ -480,6 +480,7 @@ required_build_files=(
     cuda_device_discovery_threads
     cuda_host_function
     cuda_multihost_graph
+    generic_address_spaces
     graph_dot
     library_streams
     async_memory
@@ -854,6 +855,7 @@ copy_source cuda/tests/compile_cudnn_divnorm_official_abi.sh tests/compile_cudnn
 copy_source cuda/cudnn_im2col.c cuda/cudnn_im2col.c
 copy_source cuda/cudnn_normalization.c cuda/cudnn_normalization.c
 copy_source cuda/cudnn_reduce.c cuda/cudnn_reduce.c
+copy_source cuda/cudnn_reduce_internal.h cuda/cudnn_reduce_internal.h
 copy_source cuda/cudnn_dropout.c cuda/cudnn_dropout.c
 copy_source cuda/tests/cudnn_frontend.cpp tests/cudnn_frontend.cpp
 copy_source cuda/tests/cudnn_norm_frontend.cpp tests/cudnn_norm_frontend.cpp
@@ -945,6 +947,7 @@ copy_source cuda/tests/cuda_profiler_control.c tests/cuda_profiler_control.c
 copy_source cuda/tests/cuda_device_discovery_threads.c tests/cuda_device_discovery_threads.c
 copy_source cuda/tests/cuda_host_function.c tests/cuda_host_function.c
 copy_source cuda/tests/cuda_multihost_graph.c tests/cuda_multihost_graph.c
+copy_source cuda/tests/generic_address_spaces.c tests/generic_address_spaces.c
 copy_source cuda/tests/init_coordinator_host.c tests/init_coordinator_host.c
 copy_source cuda/tests/run_init_coordinator_host.sh tests/run_init_coordinator_host.sh 755
 copy_source cuda/tests/context_thread_state_host.c tests/context_thread_state_host.c
@@ -1202,6 +1205,8 @@ copy_source cuda/kernels/cusparse/rebuild-bsrsm2.sh cuda/kernels/cusparse/rebuil
 copy_source cuda/kernels/compile-cu-sm86-ptx.sh cuda/kernels/compile-cu-sm86-ptx.sh 755
 copy_source cuda/kernels/build-cu-app.sh cuda/kernels/build-cu-app.sh 755
 copy_source cuda/kernels/vector_add.sm_86.cubin cuda/kernels/vector_add.sm_86.cubin
+copy_source cuda/kernels/generic_address_spaces.ptx cuda/kernels/generic_address_spaces.ptx
+copy_source cuda/kernels/generic_address_spaces.sm_86.cubin cuda/kernels/generic_address_spaces.sm_86.cubin
 copy_source cuda/kernels/vector_add.sm_86.nvfatbin cuda/kernels/vector_add.sm_86.nvfatbin
 copy_source cuda/kernels/macuda/LICENSE licenses/macuda/LICENSE
 copy_source cuda/kernels/macuda/README.md cuda/kernels/macuda/README.md
@@ -2544,12 +2549,17 @@ done
 pointwise_fixture="$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32"
 verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_f32
 verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_strided_v3
-verify_sha256 "$pointwise_fixture.ptx" 749e2560694d7a422b232cfa7e4243b16b0f7229f7b0a99d69f23eb6d4b4c1ed
-verify_sha256 "$pointwise_fixture.sm_86.cubin" ef011f5cc5da9d0dd332b0eb50896f60fed1668f4dfe8e434d6330b8d3df3ad6
+verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_strided_value_v1
+verify_sha256 "$pointwise_fixture.ptx" 3fef1938ca22ce28d10a577c3a86d0f5e520ab288db92fee61352f31a87977a3
+verify_sha256 "$pointwise_fixture.sm_86.cubin" 06edd4fe13e61d69c0b63d6228d52f81c346ed24d7d5708c950505231cf12734
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_pointwise_strided_v3 --parameter-size 160 \
     --ptx "$pointwise_fixture.ptx" --cubin "$pointwise_fixture.sm_86.cubin" ||
     fail 'cuDNN strided pointwise PTX/cubin ABI verification failed'
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_pointwise_strided_value_v1 --parameter-size 160 \
+    --ptx "$pointwise_fixture.ptx" --cubin "$pointwise_fixture.sm_86.cubin" ||
+    fail 'cuDNN by-value strided pointwise PTX/cubin ABI verification failed'
 spmv_fixture="$REPO_ROOT/cuda/kernels/cusparse/spmv"
 verify_nvptx_fixture "$spmv_fixture.ptx" nvk_cusparse_spmv
 verify_sha256 "$spmv_fixture.ptx" 82712766492255a9ad974ef8c3ef6f86de72e2a50dd08f456492166fd2560181
@@ -3653,6 +3663,7 @@ for relative_file in \
     bin/cuda_device_discovery_threads \
     bin/cuda_host_function \
     bin/cuda_multihost_graph \
+    bin/generic_address_spaces \
     bin/graph_dot \
     bin/memory_pools \
     tests/memory_pools.c \
@@ -4196,6 +4207,9 @@ for relative_file in \
     tests/cuda_device_discovery_threads.c \
     tests/cuda_host_function.c \
     tests/cuda_multihost_graph.c \
+    tests/generic_address_spaces.c \
+    cuda/kernels/generic_address_spaces.ptx \
+    cuda/kernels/generic_address_spaces.sm_86.cubin \
     tests/init_coordinator_host.c \
     tests/run_init_coordinator_host.sh \
     tests/context_thread_state_host.c \
@@ -4434,6 +4448,7 @@ for relative_file in \
     tests/compile_cudnn_divnorm_official_abi.sh \
     tests/audit-cudnn-exports.py \
     tests/cudnn_reduce.c \
+    cuda/cudnn_reduce_internal.h \
     tests/cudnn_dropout.c \
     tests/cudnn_convolution_bias_activation.c \
     cuda/kernels/cudnn/transform_tensor_f32.sm_86.cubin \

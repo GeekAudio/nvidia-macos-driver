@@ -26,6 +26,12 @@ typedef enum nvk_cudnn_pointwise_kind {
     NVK_CUDNN_POINTWISE_SWISH_FWD
 } nvk_cudnn_pointwise_kind;
 
+/* Reserved storage code used only by the versioned host-value kernel entry.
+ * The current tensor storage codes are F32=0, F16=1 and BF16=2. When this
+ * code is present, the matching x/b address field carries the raw low 32
+ * scalar bits instead of a device address. */
+#define NVK_CUDNN_POINTWISE_HOST_VALUE_F32 UINT32_MAX
+
 typedef struct nvk_cudnn_pointwise_params {
     uint64_t x, b, z;
     uint32_t dimensions[5], x_strides[5], b_strides[5], z_strides[5];

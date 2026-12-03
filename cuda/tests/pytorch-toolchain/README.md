@@ -177,6 +177,20 @@ calls from two host threads. It checks FP32 matrix products and gradients, and
 real and complex LU solves and gradients for single matrices and batches.
 [Framework coverage](../../COMPATIBILITY.md#pytorch-cuda-toolchain-on-intel-macos)
 
+Scaled dot-product attention checks force a backend and compare FP16 or BF16
+CUDA results with an independent CPU FP32 reference. The training cases also
+compare query, key and value gradients. The default suite includes noncausal
+cuDNN inference and training plus causal training through PyTorch's math
+backend. The math cases also support noncausal training. Causal cuDNN forward
+through PyTorch's bundled Frontend remains outside the verified scope.
+
+```sh
+python3 tests/pytorch-toolchain/pytorch_python_smoke.py "$TORCH_PYTHON_ROOT" \
+  --case cudnn-sdpa-fp16 --case cudnn-sdpa-bf16
+python3 tests/pytorch-toolchain/pytorch_python_smoke.py "$TORCH_PYTHON_ROOT" \
+  --case cudnn-sdpa-fp16-training --case math-sdpa-bf16-causal
+```
+
 Run the Python GPU fixture against an existing local PyTorch install by
 passing the directory that contains its `torch/` package.
 

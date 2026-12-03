@@ -596,7 +596,7 @@ index bc92a96b..e2475044 100755
  "$D/selftest" "$@"
  rm -rf "$D"
 diff --git a/nvk/dlss/patch_dlss_cache.py b/nvk/dlss/patch_dlss_cache.py
-index 93256e68..1859e763 100644
+index 93256e68..e5218497 100644
 --- a/nvk/dlss/patch_dlss_cache.py
 +++ b/nvk/dlss/patch_dlss_cache.py
 @@ -20,11 +20,13 @@ import sys
@@ -1182,3 +1182,18 @@ index 93256e68..1859e763 100644
     if (module->link_mem)
        nvkmd_mem_unref(module->link_mem);
     vk_object_free(&dev->vk, pAllocator, module);""")
+@@ -645,6 +1024,14 @@ edit("src/nouveau/vulkan/nvk_cubin.c",
+ """,
+      """      w[0x37c / 4] = align(function_info->slm_size, 16);   /* stack top: see edit 9 */
+    } else if (root_size >= 0x2c) {
++      if (function->module->info->sm == 86) {
++         /* SM86 CUDA generic shared/local pointers use these CB0 window addresses.
++          * Match the windows configured by the compute queue. */
++         const uint64_t smem_window = 0xfeull << 24;
++         const uint64_t lmem_window = 0xffull << 24;
++         memcpy((uint8_t *)root + 0x18, &smem_window, sizeof(smem_window));
++         memcpy((uint8_t *)root + 0x20, &lmem_window, sizeof(lmem_window));
++      }
+       ((uint32_t *)root)[0x28 / 4] = align(function_info->slm_size, 16);
+    }
+ """)

@@ -3,6 +3,7 @@
 #include "cudnn_api_lock.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_pooling_internal.h"
+#include "cudnn_reduce_internal.h"
 #include "include/cudnn.h"
 #include "kernels/cudnn/reduce_f32_abi.h"
 
@@ -234,6 +235,143 @@ static cudnnStatus_t reduce_validate_device_pointer(const void *pointer,
   if (((uintptr_t)pointer & (sizeof(float) - 1u)) != 0)
     return CUDNN_STATUS_BAD_PARAM_MISALIGNED_POINTER;
   return nvk_cudnn_pooling_internal_validate_device_span(pointer, span);
+}
+
+static cudnnStatus_t reduce_launch_params(
+    cudnnHandle_t handle, const nvk_cudnn_reduce_f32_params *params) {
+  if (!params || params->output_elements == 0 ||
+      params->output_elements > CUDNN_REDUCE_MAX_ELEMENTS)
+    return CUDNN_STATUS_BAD_PARAM;
+  CUfunction function = NULL;
+  cudnnStatus_t status = reduce_kernel_for_current_context(&function);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  cudaStream_t stream = NULL;
+  status = cudnnGetStream(handle, &stream);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  const unsigned int grid = (unsigned int)(
+      (params->output_elements + NVK_CUDNN_REDUCE_THREADS - 1u) /
+      NVK_CUDNN_REDUCE_THREADS);
+  void *kernel_params[] = {(void *)params};
+  const CUresult result = cuLaunchKernel(
+      function, grid, 1, 1, NVK_CUDNN_REDUCE_THREADS, 1, 1, 0,
+      (CUstream)stream, kernel_params, NULL);
+  return result == CUDA_SUCCESS ? CUDNN_STATUS_SUCCESS
+                                : CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER;
+}
+
+cudnnStatus_t nvk_cudnn_reduce_graph_prepare(cudnnHandle_t handle) {
+  cudnnStatus_t status = nvk_cudnn_pooling_internal_validate_handle(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  CUfunction function = NULL;
+  return reduce_kernel_for_current_context(&function);
+}
+
+static bool reduce_graph_tensor_span(int rank, const int64_t *dimensions,
+                                     const int64_t *strides, size_t *span) {
+  if (rank < 2 || rank > (int)NVK_CUDNN_REDUCE_RANK || !dimensions ||
+      !strides || !span)
+    return false;
+  uint64_t last_element = 0;
+  for (int axis = 0; axis < rank; ++axis) {
+    if (dimensions[axis] <= 0 || strides[axis] < 0 ||
+        (uint64_t)dimensions[axis] > UINT32_MAX ||
+        (uint64_t)strides[axis] > UINT32_MAX)
+      return false;
+    const uint64_t extent = (uint64_t)(dimensions[axis] - 1);
+    const uint64_t stride = (uint64_t)strides[axis];
+    if (extent && stride > (UINT64_MAX - last_element) / extent)
+      return false;
+    last_element += extent * stride;
+  }
+  if (last_element == UINT64_MAX ||
+      last_element + 1u > SIZE_MAX / sizeof(float))
+    return false;
+  *span = (size_t)(last_element + 1u) * sizeof(float);
+  return true;
+}
+
+cudnnStatus_t nvk_cudnn_reduce_graph_launch(
+    cudnnHandle_t handle, cudnnReduceTensorOp_t operation, int rank,
+    const int64_t *x_dimensions, const int64_t *x_strides,
+    const int64_t *y_dimensions, const int64_t *y_strides,
+    size_t x_span_bytes, size_t y_span_bytes, const void *x, void *y) {
+  cudnnStatus_t status = nvk_cudnn_pooling_internal_validate_handle(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (operation != CUDNN_REDUCE_TENSOR_ADD &&
+      operation != CUDNN_REDUCE_TENSOR_MAX)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+
+  size_t actual_x_span = 0;
+  size_t actual_y_span = 0;
+  if (!reduce_graph_tensor_span(rank, x_dimensions, x_strides,
+                                &actual_x_span) ||
+      !reduce_graph_tensor_span(rank, y_dimensions, y_strides,
+                                &actual_y_span) ||
+      actual_x_span != x_span_bytes || actual_y_span != y_span_bytes)
+    return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+
+  nvk_cudnn_reduce_f32_params params;
+  memset(&params, 0, sizeof(params));
+  uint64_t output_elements = 1;
+  uint64_t reduction_elements = 1;
+  bool has_reduced_axis = false;
+  for (size_t axis = 0; axis < NVK_CUDNN_REDUCE_RANK; ++axis) {
+    const bool present = axis < (size_t)rank;
+    const uint32_t x_extent =
+        present ? (uint32_t)x_dimensions[axis] : 1u;
+    const uint32_t y_extent =
+        present ? (uint32_t)y_dimensions[axis] : 1u;
+    const uint32_t x_stride =
+        present ? (uint32_t)x_strides[axis] : 0u;
+    const uint32_t y_stride =
+        present ? (uint32_t)y_strides[axis] : 0u;
+    if (x_extent != y_extent && y_extent != 1u)
+      return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    if (output_elements > CUDNN_REDUCE_MAX_ELEMENTS / y_extent)
+      return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    output_elements *= y_extent;
+    const uint32_t reduced_extent = y_extent == 1u && x_extent > 1u
+                                        ? x_extent
+                                        : 1u;
+    if (reduced_extent > 1u) {
+      has_reduced_axis = true;
+      if (reduction_elements >
+          CUDNN_REDUCE_MAX_ELEMENTS / reduced_extent)
+        return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+      reduction_elements *= reduced_extent;
+    }
+    params.x_dimensions[axis] = x_extent;
+    params.y_dimensions[axis] = y_extent;
+    params.x_strides[axis] = x_stride;
+    params.y_strides[axis] = y_stride;
+    params.reduce_dimensions[axis] = reduced_extent;
+  }
+  if (!has_reduced_axis)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  status = reduce_validate_device_pointer(x, x_span_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = reduce_validate_device_pointer(y, y_span_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (nvk_cudnn_pooling_internal_ranges_overlap(x, x_span_bytes, y,
+                                                y_span_bytes))
+    return CUDNN_STATUS_BAD_PARAM;
+
+  params.x = (uint64_t)(uintptr_t)x;
+  params.y = (uint64_t)(uintptr_t)y;
+  params.operation = (uint32_t)operation;
+  params.nan_propagation = 1u;
+  params.output_elements = output_elements;
+  params.reduce_elements = reduction_elements;
+  params.alpha = 1.0f;
+  params.beta = 0.0f;
+  return reduce_launch_params(handle, &params);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreateReduceTensorDescriptor(
@@ -511,23 +649,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnReduceTensor(
   memcpy(&params.alpha, alpha, sizeof(params.alpha));
   memcpy(&params.beta, beta, sizeof(params.beta));
 
-  CUfunction function = NULL;
-  status = reduce_kernel_for_current_context(&function);
-  if (status != CUDNN_STATUS_SUCCESS)
-    goto done;
-  cudaStream_t stream = NULL;
-  status = cudnnGetStream(handle, &stream);
-  if (status != CUDNN_STATUS_SUCCESS)
-    goto done;
-  const unsigned int grid = (unsigned int)(
-      (problem.output_elements + NVK_CUDNN_REDUCE_THREADS - 1u) /
-      NVK_CUDNN_REDUCE_THREADS);
-  void *kernel_params[] = {&params};
-  const CUresult result = cuLaunchKernel(
-      function, grid, 1, 1, NVK_CUDNN_REDUCE_THREADS, 1, 1, 0,
-      (CUstream)stream, kernel_params, NULL);
-  status = result == CUDA_SUCCESS ? CUDNN_STATUS_SUCCESS
-                                  : CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER;
+  status = reduce_launch_params(handle, &params);
 done:
   return reduce_record(status, "cudnnReduceTensor");
 }

@@ -25,6 +25,11 @@ The SDK loads its optional `renderer/libvulkan_nouveau.dylib` in the calling pro
 
 CUDA module-global address and symbol copies require the NVK module-global bridge. The [renderer patch](renderer/nvk-module-globals.patch) applies to HighDelay/nvidia-macos-driver-nvk at `ba557f12bf1d53748a5167f1bdc46b970c906e74`. Build it from that driver checkout, then select the resulting renderer when running the [device-global regressions](tests/device_globals/README.md).
 
+The same renderer patch initializes the SM86 CUDA generic shared and local
+address windows. Run `make -C cuda test-generic-address-spaces` with that
+renderer selected to verify cross-lane shared memory and a local pointer passed
+through a device function.
+
 ## Build and run
 
 ```sh

@@ -27,7 +27,8 @@ typedef enum nvk_cudnn_graph_op_kind {
     NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD = 11,
     NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD = 12,
     NVK_CUDNN_GRAPH_SDPA_FORWARD = 13,
-    NVK_CUDNN_GRAPH_SDPA_BACKWARD = 14
+    NVK_CUDNN_GRAPH_SDPA_BACKWARD = 14,
+    NVK_CUDNN_GRAPH_REDUCTION = 15
 } nvk_cudnn_graph_op_kind;
 
 typedef struct nvk_cudnn_tensor_view {
@@ -145,6 +146,7 @@ typedef struct nvk_cudnn_graph_node_view {
 
     nvk_cudnn_convolution_view convolution;
     nvk_cudnn_matmul_view matmul;
+    cudnnReduceTensorOp_t reduction_operation;
     nvk_cudnn_resample_view resample;
     nvk_cudnn_feature_norm_view normalization;
     float alpha;

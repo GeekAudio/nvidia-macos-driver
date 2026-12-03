@@ -1,0 +1,58 @@
+.version 8.6
+.target sm_86
+.address_size 64
+
+.func read_local(.param .u64 destination, .param .u64 source)
+{
+    .reg .u32 %value;
+    .reg .u64 %dest, %ptr;
+    ld.param.u64 %dest, [destination];
+    ld.param.u64 %ptr, [source];
+    ld.volatile.u32 %value, [%ptr + 24];
+    st.global.u32 [%dest], %value;
+    ret;
+}
+
+.visible .entry generic_local(.param .u64 output)
+{
+    .reg .u32 %lane;
+    .reg .u64 %stack, %generic, %dest, %offset;
+    .local .align 8 .b8 scratch[56];
+    mov.u32 %lane, %tid.x;
+    mov.u64 %stack, scratch;
+    cvta.local.u64 %generic, %stack;
+    st.volatile.u32 [%generic + 24], %lane;
+    ld.param.u64 %dest, [output];
+    mul.wide.u32 %offset, %lane, 4;
+    add.u64 %dest, %dest, %offset;
+    {
+        .param .u64 dst_arg;
+        .param .u64 src_arg;
+        st.param.u64 [dst_arg], %dest;
+        st.param.u64 [src_arg], %generic;
+        call.uni read_local, (dst_arg, src_arg);
+    }
+    ret;
+}
+
+.visible .entry generic_shared(.param .u64 output)
+{
+    .reg .u32 %lane, %peer, %value;
+    .reg .u64 %shared, %generic, %dest, %offset, %pointer;
+    .shared .align 4 .b8 scratch[512];
+    mov.u32 %lane, %tid.x;
+    mov.u64 %shared, scratch;
+    cvta.shared.u64 %generic, %shared;
+    mul.wide.u32 %offset, %lane, 4;
+    add.u64 %pointer, %generic, %offset;
+    st.volatile.u32 [%pointer], %lane;
+    bar.sync 0;
+    sub.u32 %peer, 127, %lane;
+    mul.wide.u32 %pointer, %peer, 4;
+    add.u64 %pointer, %generic, %pointer;
+    ld.volatile.u32 %value, [%pointer];
+    ld.param.u64 %dest, [output];
+    add.u64 %dest, %dest, %offset;
+    st.global.u32 [%dest], %value;
+    ret;
+}

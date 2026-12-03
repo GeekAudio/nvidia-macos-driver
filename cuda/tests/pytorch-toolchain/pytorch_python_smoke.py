@@ -1,9 +1,12 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import pathlib
 from threading import Barrier
 
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.functional import scaled_dot_product_attention
 
 
 def check_runtime(expected_prefix, cudnn_version):
@@ -148,6 +151,60 @@ def check_cudnn_workers():
     print("PASS two Python cuDNN workers, 1008 CUDA convolution values")
 
 
+def check_sdpa(backend, dtype, causal, training):
+    generator = torch.Generator().manual_seed(93)
+    dimensions = (1, 2, 64, 32)
+    query_cpu, key_cpu, value_cpu = (
+        (torch.randn(dimensions, generator=generator) * 0.25).to(dtype)
+        for _ in range(3)
+    )
+    gradient_cpu = (torch.randn(dimensions, generator=generator) * 0.25).to(dtype)
+    reference_query, reference_key, reference_value = (
+        tensor.float().requires_grad_(training)
+        for tensor in (query_cpu, key_cpu, value_cpu)
+    )
+    scores = torch.matmul(reference_query, reference_key.transpose(-2, -1))
+    scores = scores * (dimensions[-1] ** -0.5)
+    if causal:
+        query_length, key_length = scores.shape[-2:]
+        causal_mask = torch.ones((query_length, key_length), dtype=torch.bool).tril()
+        scores = scores.masked_fill(~causal_mask, float("-inf"))
+    probabilities = torch.softmax(scores, dim=-1)
+    expected_output = torch.matmul(probabilities, reference_value)
+    expected = [expected_output.detach()]
+    if training:
+        expected_gradients = torch.autograd.grad(
+            expected_output,
+            (reference_query, reference_key, reference_value),
+            gradient_cpu.float(),
+        )
+        expected.extend(expected_gradients)
+
+    inputs = tuple(
+        tensor.cuda().requires_grad_(training)
+        for tensor in (query_cpu, key_cpu, value_cpu)
+    )
+    with sdpa_kernel(backend):
+        actual_output = scaled_dot_product_attention(*inputs, is_causal=causal)
+        actual = [actual_output]
+        if training:
+            actual.extend(torch.autograd.grad(actual_output, inputs, gradient_cpu.cuda()))
+
+    if not all(result.is_cuda for result in actual):
+        raise RuntimeError("Expected the selected SDPA backend to return CUDA tensors")
+    tolerance = 2e-3 if dtype == torch.float16 else 1.5e-2
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result.cpu().float(), reference,
+                                   atol=tolerance, rtol=tolerance)
+
+    dtype_name = "fp16" if dtype == torch.float16 else "bf16"
+    operation_name = "forward plus dQ/dK/dV" if training else "forward"
+    causal_name = "causal" if causal else "noncausal"
+    value_count = sum(result.numel() for result in actual)
+    print(f"PASS PyTorch {backend.name} SDPA {dtype_name} {causal_name} {operation_name}, "
+          f"CPU FP32 reference, {value_count} RTX values")
+
+
 def check_svd():
     a = torch.tensor([[2., 0., 1.], [-1., 3., 0.], [0., 1., 1.],
                       [2., 0., -1.], [0., 2., 3.], [1., -2., 0.]])
@@ -275,13 +332,29 @@ def main():
         "cudnn-workers": check_cudnn_workers,
         "classic-blas-workers": check_classic_blas_workers,
     }
+    sdpa_cases = (
+        ("cudnn-sdpa-fp16", torch.float16, False, False),
+        ("cudnn-sdpa-fp16-causal", torch.float16, True, False),
+        ("cudnn-sdpa-bf16", torch.bfloat16, False, False),
+        ("cudnn-sdpa-bf16-causal", torch.bfloat16, True, False),
+        ("cudnn-sdpa-fp16-training", torch.float16, False, True),
+        ("cudnn-sdpa-fp16-training-causal", torch.float16, True, True),
+        ("cudnn-sdpa-bf16-training", torch.bfloat16, False, True),
+        ("cudnn-sdpa-bf16-training-causal", torch.bfloat16, True, True),
+    )
+    for name, dtype, causal, training in sdpa_cases:
+        checks[name] = partial(check_sdpa, SDPBackend.CUDNN_ATTENTION, dtype, causal, training)
+    for name, dtype in (("fp16", torch.float16), ("bf16", torch.bfloat16)):
+        checks[f"math-sdpa-{name}"] = partial(check_sdpa, SDPBackend.MATH, dtype, False, True)
+        checks[f"math-sdpa-{name}-causal"] = partial(check_sdpa, SDPBackend.MATH, dtype, True, True)
     parser.add_argument("--case", choices=checks, action="append",
                         help="Select a case. Repeat to run several cases.")
     args = parser.parse_args()
     check_runtime(args.torch_prefix, args.cudnn_version)
     default_cases = ("vectors", "streams", "svd", "svd-workers", "cudnn-forward",
                      "autograd", "cudnn-convolution", "cudnn-workers", "classic-blas-workers",
-                     "solve")
+                     "solve", "cudnn-sdpa-fp16", "cudnn-sdpa-bf16", "cudnn-sdpa-fp16-training",
+                     "cudnn-sdpa-bf16-training", "math-sdpa-fp16-causal", "math-sdpa-bf16-causal")
     for name in args.case or default_cases:
         checks[name]()
 

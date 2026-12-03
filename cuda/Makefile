@@ -131,7 +131,7 @@ DNN_SOURCES += cudnn_subquadratic_ops.c cudnn_b2b_causal_conv1d_fwd.c
 DNN_SOURCES += cudnn_fft_causal_conv1d_fwd.c
 DNN_SOURCES += cudnn_fft_causal_conv1d_bwd.c cudnn_legacy_fusedops.c
 DNN_SOURCES += cudnn_longfft_causal_conv1d.c
-DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h include/library_types.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/pointwise_abi.h kernels/cudnn/batchnorm_inference_f32_abi.h kernels/cudnn/batchnorm_training_f32_abi.h kernels/cudnn/batchnorm_graph_f32_abi.h kernels/cudnn/norm_forward_abi.h kernels/cudnn/tensor_fill_f32_abi.h kernels/cudnn/tensor_update_f32_abi.h kernels/cudnn/op_tensor_f32_abi.h kernels/cudnn/sdpa_forward_abi.h kernels/cudnn/sdpa_backward_abi.h kernels/cudnn/norm_backward_abi.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
+DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h include/library_types.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_reduce_internal.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/pointwise_abi.h kernels/cudnn/batchnorm_inference_f32_abi.h kernels/cudnn/batchnorm_training_f32_abi.h kernels/cudnn/batchnorm_graph_f32_abi.h kernels/cudnn/norm_forward_abi.h kernels/cudnn/tensor_fill_f32_abi.h kernels/cudnn/tensor_update_f32_abi.h kernels/cudnn/op_tensor_f32_abi.h kernels/cudnn/sdpa_forward_abi.h kernels/cudnn/sdpa_backward_abi.h kernels/cudnn/norm_backward_abi.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
 DNN_HEADERS += kernels/cudnn/transform_tensor_abi.h kernels/cudnn/lrn_f32_abi.h kernels/cudnn/divnorm_f32_abi.h kernels/cudnn/reduce_f32_abi.h
 DNN_HEADERS += kernels/cudnn/conv2d_backward_fft_f32_abi.h
 DNN_HEADERS += kernels/cudnn/dropout_f32_abi.h kernels/cudnn/im2col_f32_abi.h
@@ -221,6 +221,7 @@ all: $(OUT)/cuda_profiler_control
 all: $(OUT)/cuda_device_discovery_threads
 all: $(OUT)/cuda_host_function
 all: $(OUT)/cuda_multihost_graph
+all: $(OUT)/generic_address_spaces
 all: $(OUT)/cudnn_rnn_tanh_training_f32_cuda
 all: $(OUT)/cudnn_rnn_dynamic_f32_cuda
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
@@ -730,6 +731,14 @@ $(OUT)/cuda_host_function: tests/cuda_host_function.c cuda_subset.h include/cuda
 $(OUT)/cuda_multihost_graph: tests/cuda_multihost_graph.c cuda_subset.h include/cuda_runtime_api.h $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -pthread -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcuda -lcudart $(LDFLAGS) -o "$@"
+
+$(OUT)/generic_address_spaces: tests/generic_address_spaces.c cuda_subset.h $(OUT)/libcuda.dylib
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcuda $(LDFLAGS) -o "$@"
+
+.PHONY: test-generic-address-spaces
+test-generic-address-spaces: $(OUT)/generic_address_spaces
+	"$(OUT)/generic_address_spaces" kernels/generic_address_spaces.sm_86.cubin
 
 test-driver-proc-address: $(OUT)/driver_proc_address
 	"$(OUT)/driver_proc_address" "$(KERNEL)"

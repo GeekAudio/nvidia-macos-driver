@@ -15,8 +15,6 @@
 typedef struct nvk_graph_tensor {
     nvk_cudnn_tensor_view view;
     int producer;
-    size_t consumer_count;
-    bool allow_unconsumed;
 } nvk_graph_tensor;
 
 typedef struct nvk_graph_node {
@@ -442,7 +440,6 @@ static cudnnStatus_t intern_tensor(nvk_graph_tensor *tensors,
     size_t index = (*tensor_count)++;
     tensors[index].view = *candidate;
     tensors[index].producer = -1;
-    tensors[index].consumer_count = 0;
     *index_out = (int)index;
     return CUDNN_STATUS_SUCCESS;
 }
@@ -1486,6 +1483,51 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                  &matmul_descriptor)) != CUDNN_STATUS_SUCCESS)
             return status;
         break;
+    case CUDNN_BACKEND_OPERATION_REDUCTION_DESCRIPTOR: {
+        cudnnBackendDescriptor_t reduction_descriptor = NULL;
+        struct cudnnBackendDescriptorStruct *reduction_entry = NULL;
+        const void *value = NULL;
+        int64_t count = 0;
+        if ((status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_REDUCTION_DESC,
+                 &reduction_descriptor)) != CUDNN_STATUS_SUCCESS ||
+            (status = nvk_cudnn_backend_lookup(
+                 reduction_descriptor, CUDNN_BACKEND_REDUCTION_DESCRIPTOR,
+                 true, &reduction_entry)) != CUDNN_STATUS_SUCCESS ||
+            reduction_entry->context != graph_context)
+            return status == CUDNN_STATUS_SUCCESS ? CUDNN_STATUS_BAD_PARAM
+                                                  : status;
+        status = get_required_attribute(
+            reduction_descriptor, CUDNN_ATTR_REDUCTION_OPERATOR,
+            CUDNN_TYPE_REDUCTION_OPERATOR_TYPE, &value, &count);
+        if (status != CUDNN_STATUS_SUCCESS || count != 1)
+            return status == CUDNN_STATUS_SUCCESS ? CUDNN_STATUS_BAD_PARAM
+                                                  : status;
+        node->view.reduction_operation =
+            *(const cudnnReduceTensorOp_t *)value;
+        if (node->view.reduction_operation != CUDNN_REDUCE_TENSOR_ADD &&
+            node->view.reduction_operation != CUDNN_REDUCE_TENSOR_MAX)
+            return CUDNN_STATUS_NOT_SUPPORTED;
+        status = get_required_attribute(
+            reduction_descriptor, CUDNN_ATTR_REDUCTION_COMP_TYPE,
+            CUDNN_TYPE_DATA_TYPE, &value, &count);
+        if (status != CUDNN_STATUS_SUCCESS || count != 1)
+            return status == CUDNN_STATUS_SUCCESS ? CUDNN_STATUS_BAD_PARAM
+                                                  : status;
+        if (*(const cudnnDataType_t *)value != CUDNN_DATA_FLOAT)
+            return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+        node->view.op_kind = NVK_CUDNN_GRAPH_REDUCTION;
+        node->view.alpha = 1.0f;
+        node->view.beta = 0.0f;
+        if ((status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_REDUCTION_XDESC,
+                 &tensor_descriptors[0])) != CUDNN_STATUS_SUCCESS ||
+            (status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_REDUCTION_YDESC,
+                 &tensor_descriptors[3])) != CUDNN_STATUS_SUCCESS)
+            return status;
+        break;
+    }
     default:
         return CUDNN_STATUS_NOT_SUPPORTED;
     }
@@ -1542,17 +1584,31 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
         }
         status = read_tensor(tensor_descriptors[role], integer_tensor,
                              resample || convolution_descriptor != NULL ||
+                             node->view.op_kind == NVK_CUDNN_GRAPH_MATMUL ||
                              node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE ||
                              feature_norm || sdpa, &tensor);
         if (status != CUDNN_STATUS_SUCCESS)
             return status;
+        const bool pointwise_binary =
+            node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE &&
+            (node->view.pointwise_mode == CUDNN_POINTWISE_ADD ||
+             node->view.pointwise_mode == CUDNN_POINTWISE_MUL ||
+             node->view.pointwise_mode == CUDNN_POINTWISE_SUB ||
+             node->view.pointwise_mode == CUDNN_POINTWISE_DIV ||
+             node->view.pointwise_mode == CUDNN_POINTWISE_MIN ||
+             node->view.pointwise_mode == CUDNN_POINTWISE_MAX);
+        const bool pointwise_host_value = pointwise_binary && role < 2;
         const bool host_scalar =
             (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING && (role == 6 || role == 7)) ||
             (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD && role == 6) ||
             (feature_norm && role == 6);
-        if (!(sdpa && (role == NVK_CUDNN_GRAPH_SDPA_SCALE || sdpa_band)) &&
+        if (!pointwise_host_value &&
+            !(sdpa && (role == NVK_CUDNN_GRAPH_SDPA_SCALE || sdpa_band)) &&
             tensor.is_by_value != host_scalar)
             return CUDNN_STATUS_NOT_SUPPORTED;
+        if (pointwise_host_value && tensor.is_by_value &&
+            tensor.data_type != CUDNN_DATA_FLOAT)
+            return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
         struct cudnnBackendDescriptorStruct *tensor_entry = NULL;
         status = nvk_cudnn_backend_lookup(
             tensor_descriptors[role], CUDNN_BACKEND_TENSOR_DESCRIPTOR, true,
@@ -2221,7 +2277,7 @@ static bool matrix_tensor_layout_supported(
     const nvk_cudnn_tensor_view *tensor, int64_t rows, int64_t columns)
 {
     if (!tensor || !tensor->present || tensor->rank < 2 ||
-        tensor->rank > 4 || tensor->data_type != CUDNN_DATA_FLOAT ||
+        tensor->rank > 4 || !nvk_cudnn_float_storage_bytes(tensor->data_type) ||
         rows <= 0 || columns <= 0 ||
         !tensor_has_nonoverlapping_positive_strides(tensor))
         return false;
@@ -2247,12 +2303,17 @@ static cudnnStatus_t validate_matmul_node(nvk_cudnn_graph_node_view *node)
 {
     if (!node || !node->x.present || !node->w.present || !node->y.present ||
         node->matmul.compute_type != CUDNN_DATA_FLOAT ||
-        node->x.data_type != CUDNN_DATA_FLOAT ||
-        node->w.data_type != CUDNN_DATA_FLOAT ||
-        node->y.data_type != CUDNN_DATA_FLOAT ||
         node->x.rank < 2 || node->x.rank > 4 ||
         node->w.rank != node->x.rank || node->y.rank != node->x.rank)
         return CUDNN_STATUS_NOT_SUPPORTED;
+
+    if (!nvk_cudnn_float_storage_bytes(node->x.data_type) ||
+        !nvk_cudnn_float_storage_bytes(node->w.data_type) ||
+        !nvk_cudnn_float_storage_bytes(node->y.data_type) ||
+        node->x.data_type != node->w.data_type ||
+        (node->y.data_type != node->x.data_type &&
+         node->y.data_type != CUDNN_DATA_FLOAT))
+        return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
 
     int rank = node->x.rank;
     int matrix_axis = rank - 2;
@@ -2301,9 +2362,56 @@ static cudnnStatus_t validate_matmul_node(nvk_cudnn_graph_node_view *node)
     return CUDNN_STATUS_SUCCESS;
 }
 
+static cudnnStatus_t validate_reduction_node(
+    const nvk_cudnn_graph_node_view *node)
+{
+    const uint64_t max_elements = UINT64_C(0x80000000);
+    if (!node || !node->x.present || !node->y.present ||
+        node->x.rank < 2 || node->x.rank > 5 ||
+        node->y.rank != node->x.rank ||
+        (node->reduction_operation != CUDNN_REDUCE_TENSOR_ADD &&
+         node->reduction_operation != CUDNN_REDUCE_TENSOR_MAX))
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    if (node->x.data_type != CUDNN_DATA_FLOAT ||
+        node->y.data_type != CUDNN_DATA_FLOAT)
+        return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+    if (!tensor_has_nonoverlapping_positive_strides(&node->x) ||
+        !tensor_has_nonoverlapping_positive_strides(&node->y))
+        return CUDNN_STATUS_NOT_SUPPORTED_LAYOUT;
+
+    uint64_t output_elements = 1;
+    uint64_t reduction_elements = 1;
+    bool has_reduced_axis = false;
+    for (int axis = 0; axis < node->x.rank; ++axis) {
+        const int64_t input_extent = node->x.dimensions[axis];
+        const int64_t output_extent = node->y.dimensions[axis];
+        if (input_extent <= 0 || output_extent <= 0 ||
+            input_extent > UINT32_MAX || output_extent > UINT32_MAX ||
+            node->x.strides[axis] < 0 || node->y.strides[axis] < 0 ||
+            node->x.strides[axis] > UINT32_MAX ||
+            node->y.strides[axis] > UINT32_MAX)
+            return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+        if (output_extent != input_extent && output_extent != 1)
+            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+        if (output_elements > max_elements / (uint64_t)output_extent)
+            return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+        output_elements *= (uint64_t)output_extent;
+        if (output_extent == 1 && input_extent > 1) {
+            has_reduced_axis = true;
+            if (reduction_elements > max_elements / (uint64_t)input_extent)
+                return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+            reduction_elements *= (uint64_t)input_extent;
+        }
+    }
+    if (!has_reduced_axis)
+        return CUDNN_STATUS_BAD_PARAM;
+    return CUDNN_STATUS_SUCCESS;
+}
+
 typedef struct nvk_sdpa_composite_op {
     cudnnBackendDescriptorType_t type;
     cudnnPointwiseMode_t mode;
+    cudnnDataType_t compute_type;
     cudnnBackendDescriptor_t descriptor, x, b, t, y;
     cudnnBackendDescriptor_t m_length, n_length, k_length;
     int64_t axis;
@@ -2360,11 +2468,11 @@ static bool read_sdpa_composite_op(cudnnBackendDescriptor_t descriptor,
         cudnnDataType_t compute = CUDNN_DATA_FLOAT;
         switch (op->mode) {
         case CUDNN_POINTWISE_GEN_INDEX:
-            compute = CUDNN_DATA_INT32;
             if (get_scalar_int64(parameters, CUDNN_ATTR_POINTWISE_AXIS, &op->axis) != CUDNN_STATUS_SUCCESS)
                 return false;
             break;
         case CUDNN_POINTWISE_CMP_LT:
+        case CUDNN_POINTWISE_CMP_GE:
         case CUDNN_POINTWISE_LOGICAL_AND:
             compute = CUDNN_DATA_BOOLEAN;
             b = CUDNN_ATTR_OPERATION_POINTWISE_BDESC;
@@ -2382,8 +2490,21 @@ static bool read_sdpa_composite_op(cudnnBackendDescriptor_t descriptor,
         default:
             return false;
         }
-        if (!composite_attr_is(parameters, CUDNN_ATTR_POINTWISE_MATH_PREC, CUDNN_TYPE_DATA_TYPE, compute))
-            return false;
+        if (op->mode == CUDNN_POINTWISE_GEN_INDEX) {
+            if (composite_attr_is(parameters, CUDNN_ATTR_POINTWISE_MATH_PREC,
+                                  CUDNN_TYPE_DATA_TYPE, CUDNN_DATA_INT32))
+                op->compute_type = CUDNN_DATA_INT32;
+            else if (composite_attr_is(parameters, CUDNN_ATTR_POINTWISE_MATH_PREC,
+                                       CUDNN_TYPE_DATA_TYPE, CUDNN_DATA_FLOAT))
+                op->compute_type = CUDNN_DATA_FLOAT;
+            else
+                return false;
+        } else {
+            if (!composite_attr_is(parameters, CUDNN_ATTR_POINTWISE_MATH_PREC,
+                                   CUDNN_TYPE_DATA_TYPE, compute))
+                return false;
+            op->compute_type = compute;
+        }
         float alpha = 0.0f;
         if (get_optional_float(descriptor, CUDNN_ATTR_OPERATION_POINTWISE_ALPHA1,
                                1.0f, &alpha) != CUDNN_STATUS_SUCCESS || alpha != 1.0f ||
@@ -2513,6 +2634,21 @@ static nvk_sdpa_composite_op *take_sdpa_composite(
     return match;
 }
 
+static const nvk_sdpa_composite_op *find_sdpa_composite_producer(
+    const nvk_sdpa_composite *graph, cudnnBackendDescriptor_t output)
+{
+    const nvk_sdpa_composite_op *match = NULL;
+    for (size_t i = 0; i < graph->count; ++i) {
+        const nvk_sdpa_composite_op *op = &graph->ops[i];
+        if (op->used || !output || op->y != output)
+            continue;
+        if (match)
+            return NULL;
+        match = op;
+    }
+    return match;
+}
+
 static bool sdpa_virtual_tensor(cudnnBackendDescriptor_t tensor, cudnnDataType_t type,
                                const int64_t dimensions[4])
 {
@@ -2621,9 +2757,50 @@ static bool read_sdpa_composite_padding(nvk_sdpa_composite *graph, nvk_sdpa_padd
             return false;
         padding->indices[i] = take_sdpa_composite(graph, pw, CUDNN_POINTWISE_GEN_INDEX,
                                                  padding->select->x, NULL, padding->limits[i]->x);
-        if (!padding->indices[i] || padding->indices[i]->axis != (int64_t)i + 2)
+        if (!padding->indices[i] || padding->indices[i]->axis != (int64_t)i + 2 ||
+            padding->indices[i]->compute_type != CUDNN_DATA_INT32)
             return false;
     }
+    return true;
+}
+
+static bool read_sdpa_composite_causal(nvk_sdpa_composite *graph,
+                                       const nvk_sdpa_composite_op *select,
+                                       nvk_cudnn_graph_node_view *node)
+{
+    const cudnnBackendDescriptorType_t pw = CUDNN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR;
+    if (!select || select->type != pw || select->mode != CUDNN_POINTWISE_BINARY_SELECT ||
+        !select->x || !select->b || !select->t || !select->y)
+        return false;
+
+    const nvk_sdpa_composite_op *compare = take_sdpa_composite(
+        graph, pw, CUDNN_POINTWISE_CMP_GE, NULL, NULL, select->t);
+    if (!compare)
+        return false;
+    const nvk_sdpa_composite_op *row = take_sdpa_composite(
+        graph, pw, CUDNN_POINTWISE_GEN_INDEX, select->x, NULL, compare->x);
+    const nvk_sdpa_composite_op *column = take_sdpa_composite(
+        graph, pw, CUDNN_POINTWISE_GEN_INDEX, select->x, NULL, compare->b);
+    if (!row || !column || row == column || row->axis != 2 || column->axis != 3 ||
+        row->compute_type != CUDNN_DATA_FLOAT || column->compute_type != CUDNN_DATA_FLOAT)
+        return false;
+
+    nvk_cudnn_tensor_view score = {0}, fill = {0};
+    if (read_tensor(select->x, false, false, &score) != CUDNN_STATUS_SUCCESS ||
+        score.rank != 4 || score.data_type != CUDNN_DATA_FLOAT || !score.is_virtual ||
+        read_tensor(select->b, false, false, &fill) != CUDNN_STATUS_SUCCESS ||
+        !fill.is_by_value || fill.is_virtual || fill.data_type != CUDNN_DATA_FLOAT)
+        return false;
+    const int64_t *dims = score.dimensions;
+    if (!sdpa_virtual_tensor(select->y, CUDNN_DATA_FLOAT, dims) ||
+        !sdpa_virtual_tensor(row->y, CUDNN_DATA_INT32, dims) ||
+        !sdpa_virtual_tensor(column->y, CUDNN_DATA_INT32, dims) ||
+        !sdpa_virtual_tensor(compare->y, CUDNN_DATA_BOOLEAN, dims))
+        return false;
+
+    /* Frontend 1.12 encodes the top-left causal band as row >= column, then
+       selects score or -Inf. Normalize that exact predicate to right bound 0. */
+    node->sdpa_bands[NVK_SDPA_BAND_RIGHT].fill = fill;
     return true;
 }
 
@@ -2658,15 +2835,25 @@ static bool match_sdpa_composite(nvk_sdpa_composite *graph, nvk_cudnn_graph_node
         shifted_score = band->x;
     }
     nvk_sdpa_padding_match padding = {0};
-    padding.select = take_sdpa_composite(graph, pw, CUDNN_POINTWISE_BINARY_SELECT,
-                                         NULL, NULL, shifted_score);
+    const nvk_sdpa_composite_op *mask_select = take_sdpa_composite(
+        graph, pw, CUDNN_POINTWISE_BINARY_SELECT, NULL, NULL, shifted_score);
     cudnnBackendDescriptor_t seq_q = NULL, seq_kv = NULL;
-    if (padding.select) {
-        if (!read_sdpa_composite_padding(graph, &padding))
-            return false;
-        shifted_score = padding.select->x;
-        seq_q = padding.limits[0]->b;
-        seq_kv = padding.limits[1]->b;
+    if (mask_select) {
+        const nvk_sdpa_composite_op *predicate =
+            find_sdpa_composite_producer(graph, mask_select->t);
+        if (predicate && predicate->type == pw && predicate->mode == CUDNN_POINTWISE_CMP_GE) {
+            if (bands[NVK_SDPA_BAND_RIGHT] ||
+                !read_sdpa_composite_causal(graph, mask_select, node))
+                return false;
+            shifted_score = mask_select->x;
+        } else {
+            padding.select = mask_select;
+            if (!read_sdpa_composite_padding(graph, &padding))
+                return false;
+            shifted_score = padding.select->x;
+            seq_q = padding.limits[0]->b;
+            seq_kv = padding.limits[1]->b;
+        }
     }
     const nvk_sdpa_composite_op *sub_stats = take_sdpa_composite(
         graph, pw, CUDNN_POINTWISE_SUB, NULL, NULL, shifted_score);
@@ -3034,6 +3221,7 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
         } else if (node->view.op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD ||
             node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE ||
             node->view.op_kind == NVK_CUDNN_GRAPH_MATMUL ||
+            node->view.op_kind == NVK_CUDNN_GRAPH_REDUCTION ||
             node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE)
             output_roles[output_count++] = 3;
         else if (node->view.op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA ||
@@ -3050,22 +3238,6 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
                 goto cleanup_graph;
             }
             candidate.tensors[tensor_index].producer = (int)node_index;
-            candidate.tensors[tensor_index].allow_unconsumed =
-                (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING &&
-                 output_roles[output_index] != 3) ||
-                (node->view.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD &&
-                 output_roles[output_index] != 3) ||
-                (node->view.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD &&
-                 output_roles[output_index] == 3 &&
-                 candidate.tensors[tensor_index].view.is_virtual &&
-                 (node->tensor_indices[4] >= 0 ||
-                  node->tensor_indices[5] >= 0)) ||
-                (node->view.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD &&
-                 (output_roles[output_index] == NVK_CUDNN_GRAPH_NORM_DSCALE ||
-                  output_roles[output_index] == NVK_CUDNN_GRAPH_NORM_DBIAS)) ||
-                (node->view.op_kind == NVK_CUDNN_GRAPH_SDPA_FORWARD &&
-                 output_roles[output_index] != 3) ||
-                output_roles[output_index] == NVK_CUDNN_GRAPH_RESAMPLE_INDEX;
         }
     }
 
@@ -3090,6 +3262,9 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
         case NVK_CUDNN_GRAPH_MATMUL:
             input_roles[input_count++] = 0;
             input_roles[input_count++] = 2;
+            break;
+        case NVK_CUDNN_GRAPH_REDUCTION:
+            input_roles[input_count++] = 0;
             break;
         case NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD:
             input_roles[input_count++] = 0;
@@ -3183,7 +3358,8 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
                 goto cleanup_graph;
             }
             nvk_graph_tensor *tensor = &candidate.tensors[tensor_index];
-            tensor->consumer_count++;
+            /* A virtual output may be discarded by the graph. A virtual
+             * input must still come from another operation. */
             if (tensor->view.is_virtual && tensor->producer < 0) {
                 status = CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN;
                 goto cleanup_graph;
@@ -3208,16 +3384,6 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
                 edges[edge_offset] = 1;
                 indegree[node_index]++;
             }
-        }
-    }
-
-    for (size_t tensor_index = 0; tensor_index < tensor_count; ++tensor_index) {
-        if (candidate.tensors[tensor_index].view.is_virtual &&
-            (candidate.tensors[tensor_index].producer < 0 ||
-             (candidate.tensors[tensor_index].consumer_count == 0 &&
-              !candidate.tensors[tensor_index].allow_unconsumed))) {
-            status = CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN;
-            goto cleanup_graph;
         }
     }
 
@@ -3302,6 +3468,8 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
             status = validate_pointwise_node(&node->view);
         else if (node->view.op_kind == NVK_CUDNN_GRAPH_MATMUL)
             status = validate_matmul_node(&node->view);
+        else if (node->view.op_kind == NVK_CUDNN_GRAPH_REDUCTION)
+            status = validate_reduction_node(&node->view);
         else if (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE ||
                  node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING ||
                  node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD)

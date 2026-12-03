@@ -111,8 +111,12 @@ The original `nvk_cudnn_pointwise_f32` entry uses 23 scalar parameters for
 dense rank-3 or rank-4 FP32 output. The `nvk_cudnn_pointwise_strided_v3` entry
 uses one 160-byte by-value launch block for rank-3 through rank-5 output.
 It supports independent FP32, FP16 and BF16 storage on X, B and Z, explicit
-element strides, and zero strides for broadcast input axes. Both entries are
-in the same sm_86 cubin and use the same context-local module cache.
+element strides, and zero strides for broadcast input axes. The
+`nvk_cudnn_pointwise_strided_value_v1` entry uses the same parameter layout and
+adds pass-by-value FP32 scalar support on either binary operand. Its versioned
+symbol keeps older overridden cubins from treating host scalar bits as device
+addresses. All three entries are in the same sm_86 cubin and use the same
+context-local module cache.
 
 Rebuild with the same Clang, LLVM and nvJitLink used for convolution.
 
@@ -124,10 +128,10 @@ CLANG=clang LLC=llc ./cuda/kernels/cudnn/build_pointwise_ptx.sh
 
 | File | SHA-256 |
 | --- | --- |
-| `pointwise_f32.cu` | `0d0b0e99e786684ad5adbf7f413a19a12f1b7d7b9c63d0bb20e62ea3cfa25b7e` |
-| `pointwise_abi.h` | `f08446cabc676b8585b756232b06b2e4e5459ba54f6ac521cc929f686fdbcf55` |
-| `pointwise_f32.ptx` | `6cd8aa85f9d73ba919e84e88b2309d284ec939303f735677373b3d4446f51d93` |
-| `pointwise_f32.sm_86.cubin` | `ca8fa365b8dc9ab4af0f9c98cc89c96b64ee648ec801e2fb9a02b459edd3b2c7` |
+| `pointwise_f32.cu` | `9b10e6639ab66185647a284e70ddef2dcbe5f27ae84b55cb59878bdf9d723302` |
+| `pointwise_abi.h` | `b85151006318d95add62557168988638deb3b10223cc51b6e840573bde5f9982` |
+| `pointwise_f32.ptx` | `3fef1938ca22ce28d10a577c3a86d0f5e520ab288db92fee61352f31a87977a3` |
+| `pointwise_f32.sm_86.cubin` | `06edd4fe13e61d69c0b63d6228d52f81c346ed24d7d5708c950505231cf12734` |
 
 ## Legacy activation forward and backward
 

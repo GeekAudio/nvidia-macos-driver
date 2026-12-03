@@ -2,12 +2,22 @@
 #include "cudnn_error_internal.h"
 #include "include/cudnn_graph.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/time.h>
+#include <unistd.h>
 
 #define NVK_CUDNN_LAST_ERROR_CAPACITY 1024u
+#define NVK_CUDNN_CALLBACK_ABI_VERSION 92801u
 
 static _Thread_local char nvk_cudnn_last_error[NVK_CUDNN_LAST_ERROR_CAPACITY];
+static _Thread_local int nvk_cudnn_callback_active;
+
+static pthread_mutex_t nvk_cudnn_callback_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned nvk_cudnn_callback_mask;
+static void *nvk_cudnn_callback_udata;
+static cudnnCallback_t nvk_cudnn_callback;
 
 static const char *status_name(cudnnStatus_t status)
 {
@@ -132,6 +142,78 @@ void nvk_cudnn_error_record(cudnnStatus_t status, const char *operation,
                    "%s failed: %s (%d)", api, name, (int)status);
   }
   nvk_cudnn_last_error[sizeof(nvk_cudnn_last_error) - 1u] = '\0';
+
+  /* This compatibility implementation has real status diagnostics, but no
+   * NVIDIA internal logging source. Emit only its own ERROR event, after
+   * taking and releasing the configuration lock so callbacks may reenter. */
+  if (nvk_cudnn_callback_active)
+    return;
+
+  pthread_mutex_lock(&nvk_cudnn_callback_lock);
+  unsigned mask = nvk_cudnn_callback_mask;
+  void *udata = nvk_cudnn_callback_udata;
+  cudnnCallback_t callback = nvk_cudnn_callback;
+  pthread_mutex_unlock(&nvk_cudnn_callback_lock);
+
+  if (!callback || !(mask & CUDNN_SEV_ERROR_EN))
+    return;
+
+  char callback_message[NVK_CUDNN_LAST_ERROR_CAPACITY + 1u];
+  (void)snprintf(callback_message, NVK_CUDNN_LAST_ERROR_CAPACITY,
+                 "NVK cuDNN compatibility diagnostic: %s",
+                 nvk_cudnn_last_error);
+  size_t message_length = strnlen(callback_message,
+                                  NVK_CUDNN_LAST_ERROR_CAPACITY);
+  callback_message[message_length + 1u] = '\0';
+
+  struct timeval now = {0, 0};
+  (void)gettimeofday(&now, NULL);
+
+  cudnnDebug_t debug;
+  memset(&debug, 0, sizeof(debug));
+  debug.cudnn_version = NVK_CUDNN_CALLBACK_ABI_VERSION;
+  debug.cudnnStatus = status;
+  debug.time_sec = (unsigned)now.tv_sec;
+  debug.time_usec = (unsigned)now.tv_usec;
+  debug.handle = NULL;
+  debug.stream = NULL;
+  debug.pid = (unsigned long long)getpid();
+  uint64_t thread_id = 0;
+  if (pthread_threadid_np(NULL, &thread_id) == 0)
+    debug.tid = (unsigned long long)thread_id;
+  debug.cudaDeviceId = -1;
+
+  nvk_cudnn_callback_active = 1;
+  callback(CUDNN_SEV_ERROR, udata, &debug, callback_message);
+  nvk_cudnn_callback_active = 0;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetCallback(
+    unsigned mask, void *udata, cudnnCallback_t fptr)
+{
+  pthread_mutex_lock(&nvk_cudnn_callback_lock);
+  nvk_cudnn_callback_mask = mask;
+  nvk_cudnn_callback_udata = fptr ? udata : NULL;
+  nvk_cudnn_callback = fptr;
+  pthread_mutex_unlock(&nvk_cudnn_callback_lock);
+  return CUDNN_STATUS_SUCCESS;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetCallback(
+    unsigned *mask, void **udata, cudnnCallback_t *fptr)
+{
+  if (!mask || !udata || !fptr) {
+    nvk_cudnn_error_record(CUDNN_STATUS_BAD_PARAM_NULL_POINTER,
+                           "cudnnGetCallback", "output pointer is NULL");
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  }
+
+  pthread_mutex_lock(&nvk_cudnn_callback_lock);
+  *mask = nvk_cudnn_callback_mask;
+  *udata = nvk_cudnn_callback_udata;
+  *fptr = nvk_cudnn_callback;
+  pthread_mutex_unlock(&nvk_cudnn_callback_lock);
+  return CUDNN_STATUS_SUCCESS;
 }
 
 CUDNNAPI void CUDNNWINAPI cudnnGetLastErrorString(char *message,

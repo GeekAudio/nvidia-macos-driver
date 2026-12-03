@@ -19,6 +19,41 @@ extern "C" {
 
 typedef void *cudnnBackendDescriptor_t;
 
+/* cuDNN 9.28.1 error callback ABI. The compatibility library currently
+ * reports only real ERROR events from its instrumented API wrappers. */
+typedef enum {
+  CUDNN_SEV_FATAL = 0,
+  CUDNN_SEV_ERROR = 1,
+  CUDNN_SEV_WARNING = 2,
+  CUDNN_SEV_INFO = 3
+} cudnnSeverity_t;
+
+#define CUDNN_SEV_ERROR_EN (1U << CUDNN_SEV_ERROR)
+#define CUDNN_SEV_WARNING_EN (1U << CUDNN_SEV_WARNING)
+#define CUDNN_SEV_INFO_EN (1U << CUDNN_SEV_INFO)
+
+typedef struct cudnnDebugStruct {
+  unsigned cudnn_version;
+  cudnnStatus_t cudnnStatus;
+  unsigned time_sec;
+  unsigned time_usec;
+  unsigned time_delta;
+  cudnnHandle_t handle;
+  cudaStream_t stream;
+  unsigned long long pid;
+  unsigned long long tid;
+  int cudaDeviceId;
+  int reserved[15];
+} cudnnDebug_t;
+
+typedef void (*cudnnCallback_t)(cudnnSeverity_t sev, void *udata,
+                                const cudnnDebug_t *dbg, const char *msg);
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetCallback(
+    unsigned mask, void *udata, cudnnCallback_t fptr);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetCallback(
+    unsigned *mask, void **udata, cudnnCallback_t *fptr);
+
 CUDNNAPI void CUDNNWINAPI cudnnGetLastErrorString(char *message,
                                                   size_t max_size);
 

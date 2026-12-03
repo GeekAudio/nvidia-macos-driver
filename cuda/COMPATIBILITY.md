@@ -555,7 +555,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 141 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. The ADV exports manage sequence layout metadata. RNN, GNN and subquadratic execution remain outside this snapshot. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 143 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. The ADV exports manage sequence layout metadata. RNN, GNN and subquadratic execution remain outside this snapshot. [Export audit](tests/audit-cudnn-exports.py)
 
 The legacy tensor transform supports rank-4 FP32, FP16 and BF16 with independent strides and alpha/beta scaling. Cross-channel LRN runs FP32 rank-4 forward and backward with independently padded layouts and odd or even windows. FP32 rank-4 fused convolution uses `IMPLICIT_GEMM` and ReLU with either a separate residual or a residual that aliases the output. NVIDIA cuDNN Frontend tests also exercise Backend TANH, SIGMOID, ELU and SWISH with mixed storage. [Tensor transform](tests/cudnn_transform_tensor.c) · [LRN](tests/cudnn_lrn_reference.c) · [Fused convolution](tests/cudnn_convolution_bias_activation.c) · [Frontend](tests/cudnn_frontend.cpp)
 
@@ -568,6 +568,13 @@ BatchNorm Ex training and backward support `CUDNN_BATCHNORM_OPS_BN` for rank-4 F
 The tensor transform descriptor stores layouts and transform parameters for ranks 3–8. `cudnnInitTransformDest` builds a packed rank-4 output descriptor. `cudnnTransformTensorEx` supports FP32 rank-4 zero padding and cropping with alpha=1 and beta=0; the no-padding path uses the existing tensor transform. RTX 3080 tests covered mixed padding and cropping, independent strides, scaling and rejection of invalid calls before writes. Folding factors greater than 1 remain unsupported. Negative padding implements SDK cropping and still needs a vendor-library comparison. [Tensor transform Ex test](tests/cudnn_transform_tensor_ex.c)
 
 The four sequence descriptor functions run on the host and round-trip the four-axis layout and batch-major lengths. The regression runs with an invalid renderer path and checks that invalid lengths and duplicate axes leave the descriptor intact. [Sequence descriptor test](tests/cudnn_seq_data.c)
+
+`cudnnSetCallback` and `cudnnGetCallback` configure a process-wide handler for
+SDK error diagnostics. Handlers run synchronously outside the configuration
+lock and can reenter the SDK without recursively invoking the callback.
+Passing a null handler restores the SDK's default behavior while preserving
+the thread-local error report. The public-API test checks error delivery,
+severity masking and reentry without a renderer. [Callback test](tests/cudnn_error_callback.c)
 
 `cudnnGetTensorSizeInBytes` returns the address span of a configured FP32 tensor, including gaps between rows or channels. `cudnnSetTensor4dDescriptorEx` checks the dimensions and strides before changing the descriptor. Softmax forward and backward passed with tight and padded NHWC layouts.
 
@@ -683,8 +690,17 @@ A full framework link and Python CUDA execution remain open.
 An sm_86 module with initialized writable and constant data returned
 `{7, 5, 8}` on its first RTX 3080 launch and `{8, 5, 9}` on the second.
 The test exercises relocation, initialized loads and persistent device writes.
-Host symbol address and size lookup, and Runtime symbol registration and
-copies, remain open. [Device global probe](tests/device_globals/README.md)
+With the NVK module-global bridge, the Driver also resolves writable and
+constant symbols by name before loading a kernel function. The address
+remains valid until the module unloads. The RTX 3080 probe checks address and
+size queries, partial writes, device copies from constant memory, and rejection
+after unloading.
+
+The Runtime resolves writable and constant symbols registered by the CUDA
+compiler. The probe validates size and address queries, synchronous and
+asynchronous copies with offsets, stream ordering, and kernel access in both
+default-stream modes. These paths cover symbols stored in supported cubin
+sections. [Device global probes](tests/device_globals/README.md)
 
 ### CUDA Driver 2D memory
 

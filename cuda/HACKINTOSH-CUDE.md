@@ -10,7 +10,7 @@ Hackintosh-cuda is an experimental CUDA and cuDNN compatibility SDK for Intel x8
 
 | Component | Verified scope |
 | --- | --- |
-| CUDA Driver and Runtime | Device memory, streams, events, CUDA Graph capture and replay, graph updates, `sm_86` module loading, cross-module device calls, and queries and copies for `__device__` and `__constant__` symbols. |
+| CUDA Driver and Runtime | Device memory, asynchronous kernel launches on default and explicit streams, events, CUDA Graph capture and replay, graph updates, `sm_86` module loading, cross-module device calls, and queries and copies for `__device__` and `__constant__` symbols. |
 | CUDA libraries and compilation | Selected cuBLAS, cuBLASLt, cuFFT, cuRAND, cuSOLVER and cuSPARSE APIs. NVRTC, nvJitLink and NVVM can compile or link GPU code for execution on the RTX 3080. |
 | cuDNN 9.28.1 compatibility | Selected legacy and Backend C operations, including convolution, normalization, pooling, attention, recurrent networks and CTC. FP32 divisive normalization supports forward evaluation and both input and mean gradients. Check supported operations, data types and layouts in the compatibility matrix. |
 | llama.cpp | Qwen3-8B Q4_K_M offloads all 37 layers to the RTX 3080 through the CUDA backend. With CUDA Graphs enabled, the test runs produced the same generated text as their graph-disabled controls in English and Chinese. |
@@ -52,7 +52,7 @@ Hackintosh-cuda 是面向 Intel x86-64 macOS 的实验性 CUDA 和 cuDNN 兼容 
 
 | 组件 | 已验证范围 |
 | --- | --- |
-| CUDA Driver 和 Runtime | 显存、流、事件、CUDA Graph 捕获和回放、图更新、`sm_86` 模块加载、跨模块设备函数调用，以及 `__device__` 和 `__constant__` 符号查询和拷贝。 |
+| CUDA Driver 和 Runtime | 显存、默认流和显式流上的异步内核启动、事件、CUDA Graph 捕获和回放、图更新、`sm_86` 模块加载、跨模块设备函数调用，以及 `__device__` 和 `__constant__` 符号查询和拷贝。 |
 | CUDA 计算库与编译 | 支持部分 cuBLAS、cuBLASLt、cuFFT、cuRAND、cuSOLVER 和 cuSPARSE 接口。NVRTC、nvJitLink 和 NVVM 可编译或链接 GPU 代码，并在 RTX 3080 上执行产物。 |
 | cuDNN 9.28.1 兼容接口 | 支持部分传统和 Backend C 运算，包括卷积、归一化、池化、注意力、循环神经网络和 CTC。FP32 除法归一化支持前向计算、输入梯度和均值梯度。具体运算、数据类型和布局见兼容性矩阵。 |
 | llama.cpp | Qwen3-8B Q4_K_M 通过 CUDA 后端将全部 37 层卸载到 RTX 3080。中文和英文用例开启 CUDA Graph 后，生成文本与各自关闭 CUDA Graph 时一致。 |

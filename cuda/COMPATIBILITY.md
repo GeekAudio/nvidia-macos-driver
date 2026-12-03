@@ -89,7 +89,13 @@ it returned. It also covered versioned per-thread lookup and stream destruction.
 IPC event capability is reported as unavailable and event handle import and
 export return `NOT_SUPPORTED`. Graph capture of host functions is outside
 this scope.
-[Hardware test](tests/cuda_host_function.c) · [CUDA host function API](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-runtime-api/group__CUDART__EXECUTION.html)
+Kernels enqueued on the legacy default stream return after submission. On the
+RTX 3080, launches using both the null stream and `CU_STREAM_LEGACY` returned
+while an earlier host function was pending. The completion event remained
+pending until the callback released the stream. Each run matched 17 vector
+results and preserved its output guard.
+
+[Hardware test](tests/cuda_host_function.c) · [CUDA synchronization behavior](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-driver-api/api-sync-behavior.html)
 
 ### Host-thread device discovery
 

@@ -37,6 +37,15 @@ static bool wait_for_flag(const atomic_bool *flag)
     return false;
 }
 
+static void block_host_function(void *opaque)
+{
+    struct callback_data *data = opaque;
+    atomic_store_explicit(&data->started, true, memory_order_release);
+    if (!wait_for_flag(&data->release))
+        atomic_store_explicit(&data->timed_out, true, memory_order_relaxed);
+    atomic_fetch_add_explicit(&data->calls, 1, memory_order_relaxed);
+}
+
 static void verify_previous_gpu_work(void *opaque)
 {
     struct callback_data *data = opaque;
@@ -44,10 +53,7 @@ static void verify_previous_gpu_work(void *opaque)
     for (size_t i = 0; i < bytes; ++i)
         if (data->device_readback[i] != before_value)
             data->readback_correct = false;
-    atomic_store_explicit(&data->started, true, memory_order_release);
-    if (!wait_for_flag(&data->release))
-        atomic_store_explicit(&data->timed_out, true, memory_order_relaxed);
-    atomic_fetch_add_explicit(&data->calls, 1, memory_order_relaxed);
+    block_host_function(opaque);
 }
 
 static void count_callback(void *opaque)
@@ -55,7 +61,79 @@ static void count_callback(void *opaque)
     atomic_fetch_add_explicit((atomic_uint *)opaque, 1, memory_order_relaxed);
 }
 
-int main(void)
+static int check_default_kernel_launch(const char *image)
+{
+    enum { elements = 17 };
+    const unsigned int guard = 0x6d6d6d6du;
+    unsigned int left[elements], right[elements], output[elements + 1];
+    unsigned int count = elements;
+    CUdeviceptr a = 0, b = 0, out = 0;
+    CUmodule module = NULL;
+    CUfunction function = NULL;
+    CUevent finished = NULL;
+    DR(cuModuleLoad(&module, image));
+    DR(cuModuleGetFunction(&function, module, "vector_add"));
+    DR(cuEventCreate(&finished, CU_EVENT_DISABLE_TIMING));
+    DR(cuMemAlloc_v2(&a, sizeof(left)));
+    DR(cuMemAlloc_v2(&b, sizeof(right)));
+    DR(cuMemAlloc_v2(&out, sizeof(output)));
+    for (unsigned int index = 0; index < elements; ++index) {
+        left[index] = index * 2u + 1u;
+        right[index] = index * 3u + 7u;
+    }
+    DR(cuMemcpyHtoD_v2(a, left, sizeof(left)));
+    DR(cuMemcpyHtoD_v2(b, right, sizeof(right)));
+
+    CUstream defaults[] = { NULL, CU_STREAM_LEGACY };
+    for (size_t index = 0; index < sizeof(defaults) / sizeof(defaults[0]); ++index) {
+        CUstream stream = defaults[index];
+        struct callback_data gate = {0};
+        DR(cuMemsetD8_v2(out, 0x6d, sizeof(output)));
+        DR(cuLaunchHostFunc(stream, block_host_function, &gate));
+        if (!wait_for_flag(&gate.started)) {
+            atomic_store_explicit(&gate.release, true, memory_order_release);
+            (void)cuStreamSynchronize(stream);
+            fprintf(stderr, "Default stream host function did not start at case %zu\n", index);
+            return 1;
+        }
+        void *arguments[] = { &a, &b, &out, &count };
+        CUresult launched = cuLaunchKernel(function, 1, 1, 1, 64, 1, 1, 0,
+                                            stream, arguments, NULL);
+        CUresult recorded = launched == CUDA_SUCCESS
+            ? cuEventRecord(finished, stream) : launched;
+        CUresult queued = recorded == CUDA_SUCCESS ? cuEventQuery(finished) : recorded;
+        atomic_store_explicit(&gate.release, true, memory_order_release);
+        DR(cuStreamSynchronize(stream));
+        CHECK(launched, CUDA_SUCCESS);
+        CHECK(recorded, CUDA_SUCCESS);
+        CHECK(queued, CUDA_ERROR_NOT_READY);
+        if (atomic_load_explicit(&gate.timed_out, memory_order_relaxed)) {
+            fprintf(stderr, "Default stream launch waited for the host function at case %zu\n", index);
+            return 1;
+        }
+
+        DR(cuMemcpyDtoH_v2(output, out, sizeof(output)));
+        for (unsigned int item = 0; item < elements; ++item) {
+            if (output[item] != left[item] + right[item]) {
+                fprintf(stderr, "Default stream kernel result mismatch at %u\n", item);
+                return 1;
+            }
+        }
+        if (output[elements] != guard) {
+            fputs("Default stream kernel overwrote its output guard\n", stderr);
+            return 1;
+        }
+    }
+    DR(cuMemFree_v2(out));
+    DR(cuMemFree_v2(b));
+    DR(cuMemFree_v2(a));
+    DR(cuEventDestroy_v2(finished));
+    DR(cuModuleUnload(module));
+    puts("PASS CUDA legacy default kernel launches return before a pending host function");
+    return 0;
+}
+
+int main(int argc, char **argv)
 {
     _Static_assert(sizeof(cudaIpcEventHandle_t) == 64, "Runtime IPC event handle size");
     _Static_assert(sizeof(CUipcEventHandle) == 64, "Driver IPC event handle size");
@@ -126,6 +204,8 @@ int main(void)
     RT(cudaFreeHost(data.device_readback));
     RT(cudaFreeHost(after));
     RT(cudaFree(device));
+    if (argc > 1 && check_default_kernel_launch(argv[1]) != 0)
+        return 1;
     RT(cudaDeviceReset());
     puts("PASS CUDA stream host functions, GPU ordering, and unsupported IPC event ABI");
     return 0;

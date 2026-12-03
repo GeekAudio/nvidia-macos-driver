@@ -2999,7 +2999,7 @@ From this extracted directory, run:
   ./bin/cuda_graph_node_enabled ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_profiler_control
   ./bin/cuda_device_discovery_threads
-  ./bin/cuda_host_function
+  ./bin/cuda_host_function ./cuda/kernels/vector_add.sm_86.cubin
   sh ./tests/run_init_coordinator_host.sh
   ./bin/graph_dot ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/library_streams

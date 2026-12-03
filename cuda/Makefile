@@ -1207,7 +1207,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap test-init-coordinator-ho
 	"$(OUT)/driver_proc_address" "$(KERNEL)"
 	"$(OUT)/cuda_profiler_control"
 	"$(OUT)/cuda_device_discovery_threads"
-	"$(OUT)/cuda_host_function"
+	"$(OUT)/cuda_host_function" "$(KERNEL)"
 	"$(OUT)/driver_copy3d"
 	"$(OUT)/driver_copy3d_ptds"
 	"$(OUT)/driver_copy2d"

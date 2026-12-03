@@ -5792,11 +5792,7 @@ CUresult cuLaunchKernel(CUfunction function,
         return CUDA_ERROR_UNKNOWN;
     }
     record_stream_operation(context, stream, serial);
-    /* Preserve the existing synchronous behavior for NULL/legacy. The
-     * per-thread default stream has an independent stream serial and returns
-     * asynchronously like an ordinary stream. */
-    return phase == GRAPH_REPLAY_ENQUEUE || (stream && stream != CU_STREAM_LEGACY)
-               ? CUDA_SUCCESS : wait_for_submission(context, serial);
+    return CUDA_SUCCESS;
 }
 
 static void unload_module(CUmodule module)

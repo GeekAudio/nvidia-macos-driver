@@ -608,7 +608,7 @@ copy_source cuda/driver_copy3d.c cuda/driver_copy3d.c
 copy_source cuda/tests/driver_proc_address.c tests/driver_proc_address.c
 copy_source cuda/tests/driver_copy3d.c tests/driver_copy3d.c
 copy_source cuda/tests/driver_copy2d.c tests/driver_copy2d.c
-for file in README.md device_globals_probe.ptx driver_device_globals.c; do
+for file in README.md device_globals_probe.ptx driver_device_globals.c runtime_device_globals.cu; do
     copy_source "cuda/tests/device_globals/$file" "tests/device_globals/$file"
 done
 for file in build_probe.sh build_driver_probe.sh; do
@@ -2584,6 +2584,7 @@ for relative_file in \
     tests/device_globals/README.md \
     tests/device_globals/device_globals_probe.ptx \
     tests/device_globals/driver_device_globals.c \
+    tests/device_globals/runtime_device_globals.cu \
     tests/device_globals/build_probe.sh \
     tests/device_globals/build_driver_probe.sh \
     tests/driver_vmm.c \

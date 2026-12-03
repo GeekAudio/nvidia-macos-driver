@@ -287,6 +287,13 @@ positive and negative increments against CPU expectations.
 FP32 Sdot/Snrm2/Sasum and FP64 Ddot/Dnrm2/Dasum support host and device
 result bindings. RTX 3080 tests cover vector strides, multi-block reductions,
 and stable norms for large and small magnitudes.
+`cublasDotEx` uses the FP32 and FP64 dot reductions when both operands, the
+result, and the computation use the same supported type. Official-header
+tests use a host FP32 result and a device FP64 result, with unsupported-type
+checks. `cublasSgemmEx` uses FP32 computation and the default GEMM algorithm
+with host scalars. The 20 RTX 3080 cases cover four transpose pairs, FP32
+input/output, FP16 input with FP32 or FP16 output, and BF16 input with FP32
+or BF16 output. [GEMM test](tests/gemm_ex.c)
 [FP32 vector test](tests/cublas_vectors.c) · [FP64 vector test](tests/cublas_vectors_double.c) · [FP32 reduction test](tests/cublas_reductions.c) · [FP64 reduction test](tests/cublas_reductions_double.c)
 
 ### cuSPARSE COO
@@ -580,7 +587,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 166 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. The ADV exports manage sequence and RNN descriptors. RNN, GNN and subquadratic execution remain outside this snapshot. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 174 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. The ADV exports manage sequence and RNN descriptors. RNN, GNN and subquadratic execution remain open. [Export audit](tests/audit-cudnn-exports.py)
 
 `cudnnBackendPopulateCudaGraph` records a finalized plan into an empty CUDA
 graph. `cudnnBackendUpdateCudaGraph` replaces captured pointers for the same
@@ -590,6 +597,20 @@ headers replays FP32 add/ReLU, validates a rejected update, and replays with
 changed buffers after destroying the original graph and plan. Keep the
 cuDNN handle and the buffers alive through replay. Graph cloning and child
 graph embedding remain open. [Native graph regression](tests/cudnn_graph_cuda.c)
+
+Legacy Spatial Transformer supports FP32 2D affine-grid and bilinear-sampler
+forward and backward. The RTX 3080 regression built with the official headers
+checks rectangular input and output, NCHW-to-NHWC sampling, explicit streams,
+alpha/beta scaling and pre-write rejection. The CPU oracle defines the
+normalized-coordinate and zero-padding checks. NVIDIA library boundary
+parity remains unverified. [Spatial Transformer regression](tests/cudnn_spatial_transformer_gpu.c)
+
+`cudnnQueryRuntimeError` supports null-tag RAWCODE, NONBLOCKING and BLOCKING
+queries. It reports completed FP32 legacy Spatial Persistent BatchNorm
+forward-training overflow through the handle's diagnostic state. The RTX 3080
+regression covers asynchronous polling, stream switching, read-and-clear,
+and BatchNorm capture and replay. During capture the batch-normalization
+kernel omits overflow telemetry. [Runtime error regression](tests/cudnn_runtime_error.c)
 
 Legacy RNN descriptor creation, configuration, clip settings and queries
 support host-side metadata for FP16, FP32 and FP64 data descriptors.

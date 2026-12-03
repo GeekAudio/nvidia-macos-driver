@@ -409,6 +409,8 @@ required_build_files=(
     cudnn_metadata
     cudnn_rnn_descriptor
     cudnn_graph_cuda
+    cudnn_spatial_transformer_gpu
+    cudnn_runtime_error
     cudnn_seq_data
     cudnn_error_callback
     cudnn_transform_tensor
@@ -584,6 +586,11 @@ copy_source cuda/tests/cudnn_metadata.c tests/cudnn_metadata.c
 copy_source cuda/tests/cudnn_rnn_descriptor.c tests/cudnn_rnn_descriptor.c
 copy_source cuda/tests/cudnn_graph_cuda.c tests/cudnn_graph_cuda.c
 copy_source cuda/cudnn_rnn_descriptor.c cuda/cudnn_rnn_descriptor.c
+copy_source cuda/tests/cudnn_spatial_transformer_gpu.c tests/cudnn_spatial_transformer_gpu.c
+copy_source cuda/tests/cudnn_spatial_transformer_oracle.c tests/cudnn_spatial_transformer_oracle.c
+copy_source cuda/tests/cudnn_spatial_transformer_official_abi.c tests/cudnn_spatial_transformer_official_abi.c
+copy_source cuda/tests/cudnn_runtime_error.c tests/cudnn_runtime_error.c
+copy_source cuda/cudnn_spatial_transformer.c cuda/cudnn_spatial_transformer.c
 copy_source cuda/tests/cudnn_seq_data.c tests/cudnn_seq_data.c
 copy_source cuda/tests/cudnn_error_callback.c tests/cudnn_error_callback.c
 copy_source cuda/tests/cudnn_transform_tensor.c tests/cudnn_transform_tensor.c
@@ -773,6 +780,12 @@ for im2col_file in im2col_f32.cu im2col_f32.ptx im2col_f32.sm_86.cubin im2col_f3
 done
 for im2col_script in build_im2col_f32_ptx.sh build_im2col_f32_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$im2col_script" "cuda/kernels/cudnn/$im2col_script" 755
+done
+for spatial_file in spatial_transformer_f32.cu spatial_transformer_f32.ptx spatial_transformer_f32.sm_86.cubin spatial_transformer_f32_abi.h; do
+    copy_source "cuda/kernels/cudnn/$spatial_file" "cuda/kernels/cudnn/$spatial_file"
+done
+for spatial_script in build_spatial_transformer_f32_ptx.sh build_spatial_transformer_f32_cubin.sh; do
+    copy_source "cuda/kernels/cudnn/$spatial_script" "cuda/kernels/cudnn/$spatial_script" 755
 done
 for conv_file in conv3d.cu conv3d.ptx conv3d.sm_86.cubin conv3d_abi.h \
                  conv_bias.cu conv_bias.ptx conv_bias.sm_86.cubin conv_bias_abi.h; do
@@ -1386,11 +1399,11 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     fail 'cuDNN batchnorm PTX/cubin ABI verification failed'
 
 bn_training_fixture="$REPO_ROOT/cuda/kernels/cudnn/batchnorm_training_f32"
-verify_nvptx_fixture "$bn_training_fixture.ptx" nvk_cudnn_batchnorm_training_f32_v3
-verify_sha256 "$bn_training_fixture.ptx" 06bb91bb81115c9589b92513af39470e2818f093c298f48c9e49977aa70b822f
-verify_sha256 "$bn_training_fixture.sm_86.cubin" 486ccbca37390b637c4c34bafa0a8310f05692d3075bae9f3ff05ad50cc50476
+verify_nvptx_fixture "$bn_training_fixture.ptx" nvk_cudnn_batchnorm_training_f32_v4
+verify_sha256 "$bn_training_fixture.ptx" dbe9eff01f8236a88b4d4cc594625a12ee1a945dae1506ff106c77812f74fa98
+verify_sha256 "$bn_training_fixture.sm_86.cubin" 904b92b0e581bae39312312bbf6c0a6b032afc1d4917d8783dd79cf07ba991ec
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
-    --entry nvk_cudnn_batchnorm_training_f32_v3 --parameter-size 272 \
+    --entry nvk_cudnn_batchnorm_training_f32_v4 --parameter-size 280 \
     --ptx "$bn_training_fixture.ptx" --cubin "$bn_training_fixture.sm_86.cubin" ||
     fail 'cuDNN batchnorm training PTX/cubin ABI verification failed'
 bn_graph_fixture="$REPO_ROOT/cuda/kernels/cudnn/batchnorm_graph_f32"
@@ -1512,6 +1525,18 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_im2col_f32_v1 --parameter-size 96 \
     --ptx "$im2col_fixture.ptx" --cubin "$im2col_fixture.sm_86.cubin" ||
     fail 'cuDNN im2col PTX/cubin ABI verification failed'
+
+spatial_fixture="$REPO_ROOT/cuda/kernels/cudnn/spatial_transformer_f32"
+verify_sha256 "$spatial_fixture.ptx" ea307e016964b7b5cb74ec77b6199ec82a6da224dfbb274e1d18e3c7483212a3
+verify_sha256 "$spatial_fixture.sm_86.cubin" a2ceea81ff517dc720adc3469203a6c8b083ac0ee6306770b8bfbe7e8127fcc0
+for spec in grid_forward:32 grid_backward:32 sampler_forward:80 sampler_backward_init:120 sampler_backward:120; do
+    entry="nvk_cudnn_st_${spec%%:*}_f32_v1"
+    verify_nvptx_fixture "$spatial_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size "${spec##*:}" \
+        --ptx "$spatial_fixture.ptx" --cubin "$spatial_fixture.sm_86.cubin" ||
+        fail "cuDNN spatial transformer PTX/cubin ABI verification failed: $entry"
+done
 
 lrn_fixture="$REPO_ROOT/cuda/kernels/cudnn/lrn_f32"
 verify_sha256 "$lrn_fixture.ptx" ea7a195e1c86a5e381c86a8271e59d0542067d657eb95880626af101055d1c9d
@@ -1872,6 +1897,8 @@ From this extracted directory, run:
   ./bin/cudnn_metadata
   ./bin/cudnn_rnn_descriptor
   ./bin/cudnn_graph_cuda
+  ./bin/cudnn_spatial_transformer_gpu
+  ./bin/cudnn_runtime_error
   ./bin/cudnn_seq_data
   ./bin/cudnn_error_callback
   ./bin/cudnn_transform_tensor
@@ -2600,6 +2627,8 @@ for relative_file in \
     bin/cudnn_metadata \
     bin/cudnn_rnn_descriptor \
     bin/cudnn_graph_cuda \
+    bin/cudnn_spatial_transformer_gpu \
+    bin/cudnn_runtime_error \
     bin/cudnn_seq_data \
     bin/cudnn_error_callback \
     bin/cudnn_transform_tensor \
@@ -2669,6 +2698,9 @@ for relative_file in \
     tests/cudnn_metadata.c \
     tests/cudnn_rnn_descriptor.c \
     tests/cudnn_graph_cuda.c \
+    tests/cudnn_spatial_transformer_gpu.c \
+    tests/cudnn_runtime_error.c \
+    cuda/kernels/cudnn/spatial_transformer_f32.sm_86.cubin \
     tests/cudnn_seq_data.c \
     tests/cudnn_error_callback.c \
     tests/cudnn_transform_tensor.c \

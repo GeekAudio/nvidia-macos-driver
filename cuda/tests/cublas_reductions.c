@@ -97,6 +97,18 @@ main(void)
                      200.0f, 1.0e-6f))
         goto cleanup;
     result = -1.0f;
+    BLAS_TRY(cublasDotEx(handle, 4, device_x, CUDA_R_32F, -2,
+                         device_y, CUDA_R_32F, 2, &result, CUDA_R_32F, CUDA_R_32F));
+    if (!check_close("host-pointer FP32 DotEx", result, 200.0f, 1.0e-6f))
+        goto cleanup;
+    if (cublasDotEx(handle, 4, device_x, CUDA_R_32F, -2, device_y, CUDA_R_32F, 2,
+                    &result, CUDA_R_32F, CUDA_R_64F) != CUBLAS_STATUS_NOT_SUPPORTED ||
+        result != 200.0f) {
+        fprintf(stderr, "unsupported DotEx compute type changed output\n");
+        goto cleanup;
+    }
+    puts("PASS cuBLAS FP32 DotEx host result and unsupported compute type");
+    result = -1.0f;
     BLAS_TRY(cublasSnrm2(handle, 4, device_x, -2, &result));
     if (!check_close("host-pointer Snrm2 with negative stride", result,
                      sqrtf(30.0f), 1.0e-6f))

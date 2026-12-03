@@ -192,8 +192,9 @@ main(void)
     CUDA_TRY(cudaMemcpyAsync(device_results, device_guarded_results,
                              sizeof(device_guarded_results),
                              cudaMemcpyHostToDevice, stream));
-    BLAS_TRY(cublasDdot(handle, 4, device_x, -2,
-                        device_y, 2, device_results + 1));
+    BLAS_TRY(cublasDotEx(handle, 4, device_x, CUDA_R_64F, -2,
+                         device_y, CUDA_R_64F, 2, device_results + 1,
+                         CUDA_R_64F, CUDA_R_64F));
     BLAS_TRY(cublasDnrm2(handle, 4, device_x, -2, device_results + 3));
     BLAS_TRY(cublasDasum(handle, 4, device_x, -2, device_results + 5));
     BLAS_TRY(cublasDdot(handle, 0, NULL, 1, NULL, 1, device_results + 7));
@@ -202,7 +203,7 @@ main(void)
                         sizeof(actual_results), cudaMemcpyDeviceToHost));
     if (actual_results[0] != guard || actual_results[2] != guard ||
         actual_results[4] != guard || actual_results[6] != guard ||
-        !check_close("device-pointer Ddot", actual_results[1],
+        !check_close("device-pointer FP64 DotEx", actual_results[1],
                      200.0, 1.0e-14) ||
         !check_close("device-pointer Dnrm2", actual_results[3],
                      sqrt(30.0), 1.0e-14) ||
@@ -211,6 +212,7 @@ main(void)
         fprintf(stderr, "device-pointer FP64 reduction result or guard failed\n");
         goto cleanup;
     }
+    puts("PASS cuBLAS FP64 DotEx device result and guards");
     BLAS_TRY(cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_HOST));
     BLAS_TRY(cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_DEVICE));
     if (cublasDdot(handle, 4, device_x, -2, device_y, 2, &result) !=

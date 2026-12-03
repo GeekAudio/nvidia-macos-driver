@@ -110,6 +110,13 @@ struct cudnnOpTensorStruct {
   struct cudnnOpTensorStruct *next;
 };
 
+typedef struct cudnnRuntimeErrorStream {
+  CUstream stream;
+  CUevent event;
+  bool recorded;
+  struct cudnnRuntimeErrorStream *next;
+} cudnnRuntimeErrorStream;
+
 struct cudnnContext {
   uint64_t magic;
   pthread_t owner;
@@ -155,6 +162,11 @@ struct cudnnContext {
   CUfunction norm_backward_affine_function;
   cublasHandle_t matmul_handle;
   cudaStream_t stream;
+  uint32_t *runtime_error_host;
+  CUdeviceptr runtime_error_device;
+  CUevent runtime_error_query_event;
+  cudnnRuntimeErrorStream *runtime_error_streams;
+  bool runtime_error_poisoned;
   struct cudnnContext *next;
 };
 
@@ -472,6 +484,218 @@ static cudnnStatus_t validate_handle(cudnnHandle_t candidate,
     return CUDNN_STATUS_NOT_INITIALIZED;
   if (handle_out)
     *handle_out = handle;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t runtime_error_capture_status(CUstream stream,
+                                                  bool *capturing) {
+  if (!capturing)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  *capturing = false;
+  CUstreamCaptureStatus capture_status = CU_STREAM_CAPTURE_STATUS_NONE;
+  CUresult result = cuStreamIsCapturing(stream, &capture_status);
+  if (result == CUDA_ERROR_STREAM_CAPTURE_IMPLICIT) {
+    *capturing = true;
+    return CUDNN_STATUS_SUCCESS;
+  }
+  if (result != CUDA_SUCCESS)
+    return map_driver_error(result);
+  *capturing = capture_status != CU_STREAM_CAPTURE_STATUS_NONE;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t runtime_error_ensure_storage(cudnnHandle_t handle) {
+  if (handle->runtime_error_host && handle->runtime_error_device)
+    return CUDNN_STATUS_SUCCESS;
+
+  void *host = NULL;
+  CUresult result = cuMemHostAlloc(&host, sizeof(uint32_t), 0);
+  if (result != CUDA_SUCCESS)
+    return result == CUDA_ERROR_OUT_OF_MEMORY
+               ? CUDNN_STATUS_ALLOC_FAILED : CUDNN_STATUS_MAPPING_ERROR;
+  if (!host || (uintptr_t)host % _Alignof(uint32_t) != 0) {
+    (void)cuMemFreeHost(host);
+    return CUDNN_STATUS_MAPPING_ERROR;
+  }
+
+  CUdeviceptr device = 0;
+  result = cuMemHostGetDevicePointer_v2(&device, host, 0);
+  if (result != CUDA_SUCCESS || !device || device % _Alignof(uint32_t) != 0) {
+    (void)cuMemFreeHost(host);
+    return CUDNN_STATUS_MAPPING_ERROR;
+  }
+  *(volatile uint32_t *)host = 0;
+  handle->runtime_error_host = host;
+  handle->runtime_error_device = device;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnRuntimeErrorStream *runtime_error_find_stream(
+    cudnnHandle_t handle, CUstream stream) {
+  for (cudnnRuntimeErrorStream *item = handle->runtime_error_streams;
+       item; item = item->next)
+    if (item->stream == stream)
+      return item;
+  return NULL;
+}
+
+static cudnnStatus_t runtime_error_ensure_stream(cudnnHandle_t handle,
+                                                 CUstream stream,
+                                                 cudnnRuntimeErrorStream **out) {
+  if (!out)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  *out = runtime_error_find_stream(handle, stream);
+  if (*out)
+    return CUDNN_STATUS_SUCCESS;
+
+  cudnnRuntimeErrorStream *item = calloc(1, sizeof(*item));
+  if (!item)
+    return CUDNN_STATUS_ALLOC_FAILED;
+  item->stream = stream;
+  CUresult result = cuEventCreate(&item->event, CU_EVENT_DISABLE_TIMING);
+  if (result != CUDA_SUCCESS) {
+    free(item);
+    return map_driver_error(result);
+  }
+  item->next = handle->runtime_error_streams;
+  handle->runtime_error_streams = item;
+  *out = item;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t runtime_error_prepare_batchnorm(
+    cudnnHandle_t handle, uint64_t *device_pointer) {
+  if (!device_pointer)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  *device_pointer = 0;
+  CUstream stream = (CUstream)handle->stream;
+  bool captured = false;
+  cudnnStatus_t status = runtime_error_capture_status(stream, &captured);
+  if (status != CUDNN_STATUS_SUCCESS || captured)
+    return status;
+  status = runtime_error_ensure_storage(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  cudnnRuntimeErrorStream *slot = NULL;
+  status = runtime_error_ensure_stream(handle, stream, &slot);
+  if (status == CUDNN_STATUS_SUCCESS)
+    *device_pointer = handle->runtime_error_device;
+  return status;
+}
+
+static cudnnStatus_t runtime_error_record_batchnorm(cudnnHandle_t handle,
+                                                    CUstream stream) {
+  cudnnRuntimeErrorStream *slot = runtime_error_find_stream(handle, stream);
+  if (!slot)
+    return CUDNN_STATUS_INTERNAL_ERROR;
+  CUresult result = cuEventRecord(slot->event, stream);
+  if (result == CUDA_SUCCESS) {
+    slot->recorded = true;
+    return CUDNN_STATUS_SUCCESS;
+  }
+
+  /* The launch is already queued. Synchronize this stream before any query is
+   * allowed to read its host-visible status word. */
+  CUresult synchronized = cuStreamSynchronize(stream);
+  if (synchronized != CUDA_SUCCESS) {
+    handle->runtime_error_poisoned = true;
+    return map_driver_error(synchronized);
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t runtime_error_ensure_query_event(cudnnHandle_t handle) {
+  if (handle->runtime_error_query_event)
+    return CUDNN_STATUS_SUCCESS;
+  CUresult result = cuEventCreate(&handle->runtime_error_query_event,
+                                  CU_EVENT_DISABLE_TIMING);
+  return map_driver_error(result);
+}
+
+static cudnnStatus_t runtime_error_check_diagnostic_events(
+    cudnnHandle_t handle, bool wait, bool *ready) {
+  if (!ready)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  *ready = true;
+  for (cudnnRuntimeErrorStream *item = handle->runtime_error_streams;
+       item; item = item->next) {
+    if (!item->recorded)
+      continue;
+    CUresult result = wait ? cuEventSynchronize(item->event)
+                           : cuEventQuery(item->event);
+    if (result == CUDA_ERROR_NOT_READY) {
+      *ready = false;
+      return CUDNN_STATUS_SUCCESS;
+    }
+    if (result != CUDA_SUCCESS)
+      return map_driver_error(result);
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t runtime_error_clear_streams(cudnnHandle_t handle) {
+  cudnnRuntimeErrorStream **link = &handle->runtime_error_streams;
+  while (*link) {
+    cudnnRuntimeErrorStream *item = *link;
+    CUresult result = cuEventDestroy_v2(item->event);
+    if (result != CUDA_SUCCESS)
+      return map_driver_error(result);
+    *link = item->next;
+    free(item);
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t runtime_error_read_and_clear(cudnnHandle_t handle,
+                                                 cudnnStatus_t *status_out) {
+  if (!status_out)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  bool ready = false;
+  cudnnStatus_t status = runtime_error_check_diagnostic_events(
+      handle, false, &ready);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!ready) {
+    *status_out = CUDNN_STATUS_RUNTIME_IN_PROGRESS;
+    return CUDNN_STATUS_SUCCESS;
+  }
+
+  status = runtime_error_clear_streams(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  const uint32_t raw = handle->runtime_error_host
+      ? *(volatile uint32_t *)handle->runtime_error_host : 0;
+  /* This is the only CPU reset of the mapped GPU status word. The completed
+   * diagnostic events above guarantee no queued producer can race this store. */
+  if (handle->runtime_error_host)
+    *(volatile uint32_t *)handle->runtime_error_host = 0;
+  if (raw == (uint32_t)CUDNN_STATUS_SUCCESS)
+    *status_out = CUDNN_STATUS_SUCCESS;
+  else if (raw == (uint32_t)CUDNN_STATUS_RUNTIME_FP_OVERFLOW)
+    *status_out = CUDNN_STATUS_RUNTIME_FP_OVERFLOW;
+  else
+    *status_out = CUDNN_STATUS_INTERNAL_ERROR;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t runtime_error_release(cudnnHandle_t handle) {
+  cudnnStatus_t status = runtime_error_clear_streams(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (handle->runtime_error_query_event) {
+    CUresult result = cuEventDestroy_v2(handle->runtime_error_query_event);
+    if (result != CUDA_SUCCESS)
+      return map_driver_error(result);
+    handle->runtime_error_query_event = NULL;
+  }
+  if (handle->runtime_error_host) {
+    CUresult result = cuMemFreeHost(handle->runtime_error_host);
+    if (result != CUDA_SUCCESS)
+      return map_driver_error(result);
+    handle->runtime_error_host = NULL;
+    handle->runtime_error_device = 0;
+  }
   return CUDNN_STATUS_SUCCESS;
 }
 
@@ -1025,6 +1249,9 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
   CUresult result = cuCtxSynchronize();
   if (result != CUDA_SUCCESS)
     return map_driver_error(result);
+  status = runtime_error_release(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
   if (handle->matmul_handle) {
     cublasStatus_t cleanup = cublasDestroy_v2(handle->matmul_handle);
     if (cleanup != CUBLAS_STATUS_SUCCESS)
@@ -1132,6 +1359,72 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetStream(cudnnHandle_t candidate,
     return CUDNN_STATUS_BAD_PARAM;
   *stream_out = handle->stream;
   return CUDNN_STATUS_SUCCESS;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnQueryRuntimeError(
+    cudnnHandle_t candidate, cudnnStatus_t *rstatus,
+    cudnnErrQueryMode_t mode, cudnnRuntimeTag_t *tag) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!rstatus)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  if (tag || (mode != CUDNN_ERRQUERY_RAWCODE &&
+              mode != CUDNN_ERRQUERY_NONBLOCKING &&
+              mode != CUDNN_ERRQUERY_BLOCKING))
+    return CUDNN_STATUS_BAD_PARAM;
+  if (handle->runtime_error_poisoned)
+    return CUDNN_STATUS_INTERNAL_ERROR;
+
+  if (mode == CUDNN_ERRQUERY_RAWCODE) {
+    bool ready = false;
+    status = runtime_error_check_diagnostic_events(handle, false, &ready);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+    if (!ready) {
+      *rstatus = CUDNN_STATUS_RUNTIME_IN_PROGRESS;
+      return CUDNN_STATUS_SUCCESS;
+    }
+    return runtime_error_read_and_clear(handle, rstatus);
+  }
+
+  CUstream stream = (CUstream)handle->stream;
+  bool capturing = false;
+  status = runtime_error_capture_status(stream, &capturing);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (capturing)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  status = runtime_error_ensure_query_event(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  CUresult result = cuEventRecord(handle->runtime_error_query_event, stream);
+  if (result != CUDA_SUCCESS)
+    return map_driver_error(result);
+  if (mode == CUDNN_ERRQUERY_NONBLOCKING) {
+    result = cuEventQuery(handle->runtime_error_query_event);
+    if (result == CUDA_ERROR_NOT_READY) {
+      *rstatus = CUDNN_STATUS_RUNTIME_IN_PROGRESS;
+      return CUDNN_STATUS_SUCCESS;
+    }
+  } else {
+    result = cuEventSynchronize(handle->runtime_error_query_event);
+  }
+  if (result != CUDA_SUCCESS)
+    return map_driver_error(result);
+
+  bool ready = false;
+  status = runtime_error_check_diagnostic_events(
+      handle, mode == CUDNN_ERRQUERY_BLOCKING, &ready);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!ready) {
+    *rstatus = CUDNN_STATUS_RUNTIME_IN_PROGRESS;
+    return CUDNN_STATUS_SUCCESS;
+  }
+  return runtime_error_read_and_clear(handle, rstatus);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
@@ -3134,7 +3427,7 @@ cudnnStatus_t nvk_cudnn_batchnorm_training_prepare(cudnnHandle_t candidate) {
                                 candidates, sizeof(candidates) / sizeof(candidates[0]), true))
     return CUDNN_STATUS_NOT_SUPPORTED;
   return load_tensor_kernel(&handle->bn_training_module, &handle->bn_training_function,
-                            path, "nvk_cudnn_batchnorm_training_f32_v3", 0);
+                            path, "nvk_cudnn_batchnorm_training_f32_v4", 0);
 }
 
 cudnnStatus_t nvk_cudnn_graph_batchnorm_prepare(cudnnHandle_t candidate) {
@@ -4204,7 +4497,15 @@ static cudnnStatus_t batchnorm_forward_training_impl(
     goto done;
   memcpy(&p.alpha_data, alpha, sizeof(float));
   memcpy(&p.beta_data, beta, sizeof(float));
+  if (mode == CUDNN_BATCHNORM_SPATIAL_PERSISTENT) {
+    status = runtime_error_prepare_batchnorm(
+        handle, &p.runtime_error_state);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+  }
   status = nvk_cudnn_batchnorm_training_launch(handle, &p);
+  if (status == CUDNN_STATUS_SUCCESS && p.runtime_error_state)
+    status = runtime_error_record_batchnorm(handle, (CUstream)handle->stream);
 done:
   return status;
 }
@@ -4264,7 +4565,15 @@ static cudnnStatus_t batchnorm_backward_impl(
   memcpy(&p.beta_data, beta_data, sizeof(float));
   memcpy(&p.alpha_parameter, alpha_parameter, sizeof(float));
   memcpy(&p.beta_parameter, beta_parameter, sizeof(float));
+  if (mode == CUDNN_BATCHNORM_SPATIAL_PERSISTENT) {
+    status = runtime_error_prepare_batchnorm(
+        handle, &p.runtime_error_state);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+  }
   status = nvk_cudnn_batchnorm_training_launch(handle, &p);
+  if (status == CUDNN_STATUS_SUCCESS && p.runtime_error_state)
+    status = runtime_error_record_batchnorm(handle, (CUstream)handle->stream);
 done:
   return status;
 }

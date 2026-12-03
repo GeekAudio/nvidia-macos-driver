@@ -1555,10 +1555,12 @@ static cudnnStatus_t backend_get_attribute_impl(
 
   const void *values = NULL;
   int64_t count = 0;
+  const bool engine_note_query =
+      attributeName == CUDNN_ATTR_ENGINE_NUMERICAL_NOTE ||
+      attributeName == CUDNN_ATTR_ENGINE_BEHAVIOR_NOTE;
   bool graph_attribute =
       attributeType == CUDNN_TYPE_BACKEND_DESCRIPTOR ||
-      attributeName == CUDNN_ATTR_ENGINE_NUMERICAL_NOTE ||
-      attributeName == CUDNN_ATTR_ENGINE_BEHAVIOR_NOTE ||
+      engine_note_query ||
       attributeName == CUDNN_ATTR_ENGINECFG_WORKSPACE_SIZE ||
       attributeName == CUDNN_ATTR_ENGINECFG_SHARED_MEMORY_USED ||
       attributeName == CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE;
@@ -1571,7 +1573,8 @@ static cudnnStatus_t backend_get_attribute_impl(
     if (status != CUDNN_STATUS_NOT_SUPPORTED) {
       *result_count = count;
       if (status == CUDNN_STATUS_SUCCESS && requestedElementCount > 0 &&
-          !arrayOfElements && !cache_query_input && count > 0)
+          !arrayOfElements && !cache_query_input && !engine_note_query &&
+          count > 0)
         return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
       return status;
     }

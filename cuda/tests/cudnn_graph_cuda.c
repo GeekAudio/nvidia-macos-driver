@@ -250,7 +250,7 @@ int main(void)
     int64_t note_count = 0;
     CHECK_CUDNN(cudnnBackendGetAttribute(
         engine, CUDNN_ATTR_ENGINE_BEHAVIOR_NOTE, CUDNN_TYPE_BEHAVIOR_NOTE,
-        0, &note_count, NULL));
+        CUDNN_BEHAVIOR_NOTE_TYPE_COUNT, &note_count, NULL));
     REQUIRE(note_count == 1, "engine exposes one behavior note");
     cudnnBackendBehaviorNote_t note;
     CHECK_CUDNN(cudnnBackendGetAttribute(

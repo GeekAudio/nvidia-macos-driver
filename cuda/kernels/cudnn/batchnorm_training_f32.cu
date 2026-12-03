@@ -45,6 +45,20 @@ DEVICE void blend(float *dst, float value, float alpha, float beta) {
   *dst = alpha * value + prior;
 }
 
+DEVICE bool is_infinite(float value) {
+  return __builtin_isinf(value);
+}
+
+DEVICE void report_overflow(const nvk_cudnn_bn_training_params &p) {
+  if (p.runtime_error_state) {
+    unsigned int previous;
+    asm volatile("atom.global.exch.b32 %0, [%1], %2;"
+                 : "=r"(previous)
+                 : "l"(p.runtime_error_state), "r"(1007u)
+                 : "memory");
+  }
+}
+
 DEVICE void update_average(float *dst, const float *prior, double statistic, double factor) {
   if (factor == 1.0)
     *dst = (float)statistic;
@@ -55,7 +69,7 @@ DEVICE void update_average(float *dst, const float *prior, double statistic, dou
 }
 
 extern "C" __global__ void
-nvk_cudnn_batchnorm_training_f32_v3(nvk_cudnn_bn_training_params p) {
+nvk_cudnn_batchnorm_training_f32_v4(nvk_cudnn_bn_training_params p) {
   __attribute__((shared)) double scratch[NVK_CUDNN_BATCHNORM_BLOCK_SIZE];
   const uint64_t spatial_size = (uint64_t)p.dimensions[2] * p.dimensions[3] * p.dimensions[4];
   const uint64_t group_count = p.dimensions[1] * (p.spatial ? 1 : spatial_size);
@@ -107,6 +121,8 @@ nvk_cudnn_batchnorm_training_f32_v3(nvk_cudnn_bn_training_params p) {
       double deviation;
       asm("sqrt.rn.f64 %0, %1;" : "=d"(deviation) : "d"(variance));
       inverse = (float)(1.0 / deviation);
+      if (is_infinite(inverse))
+        report_overflow(p);
     }
 
     if (!p.backward) {
@@ -115,6 +131,8 @@ nvk_cudnn_batchnorm_training_f32_v3(nvk_cudnn_bn_training_params p) {
           saved_mean[mean_index] = (float)precise_mean;
         if (saved_inverse)
           saved_inverse[inverse_index] = inverse;
+        if (is_infinite(inverse))
+          report_overflow(p);
         if (p.running_mean) {
           const double sample_variance = sample_count > 1
               ? squared_error / (double)(sample_count - 1) : 0.0;
@@ -130,6 +148,8 @@ nvk_cudnn_batchnorm_training_f32_v3(nvk_cudnn_bn_training_params p) {
               : running_var;
           update_average(running_mean, previous_mean, precise_mean, p.average_factor);
           update_average(running_var, previous_var, sample_variance, p.average_factor);
+          if (is_infinite(*running_mean) || is_infinite(*running_var))
+            report_overflow(p);
         }
       }
       const float bias = parameter_result[bias_index];
@@ -137,8 +157,12 @@ nvk_cudnn_batchnorm_training_f32_v3(nvk_cudnn_bn_training_params p) {
         const Coordinates at = position(parameter, i, p);
         const double centered = (double)x[offset(p.x_stride, at)] - precise_mean;
         const float normalized = (float)(centered * inverse);
-        blend(out + offset(p.output_stride, at), scale[scale_index] * normalized + bias,
-              p.alpha_data, p.beta_data);
+        const float value = scale[scale_index] * normalized + bias;
+        float *destination = out + offset(p.output_stride, at);
+        blend(destination, value, p.alpha_data, p.beta_data);
+        if (is_infinite(normalized) || is_infinite(value) ||
+            is_infinite(*destination))
+          report_overflow(p);
       }
     } else {
       double scale_sum = 0.0, bias_sum = 0.0;
@@ -155,8 +179,13 @@ nvk_cudnn_batchnorm_training_f32_v3(nvk_cudnn_bn_training_params p) {
       if (threadIdx.x == 0) {
         const uint64_t dscale_index = k + parameter.c * p.channel_stride[BN_DSCALE_STRIDE];
         const uint64_t dbias_index = k + parameter.c * p.channel_stride[BN_DBIAS_STRIDE];
-        blend(parameter_result + dscale_index, (float)dscale, p.alpha_parameter, p.beta_parameter);
-        blend((float *)p.dbias + dbias_index, (float)dbias, p.alpha_parameter, p.beta_parameter);
+        float *dscale_destination = parameter_result + dscale_index;
+        float *dbias_destination = (float *)p.dbias + dbias_index;
+        blend(dscale_destination, (float)dscale, p.alpha_parameter, p.beta_parameter);
+        blend(dbias_destination, (float)dbias, p.alpha_parameter, p.beta_parameter);
+        if (is_infinite((float)dscale) || is_infinite((float)dbias) ||
+            is_infinite(*dscale_destination) || is_infinite(*dbias_destination))
+          report_overflow(p);
       }
       const double avg_scale = dscale / (double)sample_count;
       const double avg_bias = dbias / (double)sample_count;
@@ -166,7 +195,11 @@ nvk_cudnn_batchnorm_training_f32_v3(nvk_cudnn_bn_training_params p) {
         const float normalized = (float)(centered * inverse);
         const double projected = dy[offset(p.dy_stride, at)] - avg_bias - normalized * avg_scale;
         const float dx = (float)((double)scale[scale_index] * inverse * projected);
-        blend(out + offset(p.output_stride, at), dx, p.alpha_data, p.beta_data);
+        float *destination = out + offset(p.output_stride, at);
+        blend(destination, dx, p.alpha_data, p.beta_data);
+        if (is_infinite(normalized) || is_infinite(dx) ||
+            is_infinite(*destination))
+          report_overflow(p);
       }
     }
   }

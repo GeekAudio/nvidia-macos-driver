@@ -17,6 +17,22 @@
 extern "C" {
 #endif
 
+/* cuDNN 9.28.1 deprecated runtime error-query API. */
+typedef struct cudnnRuntimeTag_t cudnnRuntimeTag_t;
+typedef enum {
+  CUDNN_ERRQUERY_RAWCODE = 0,
+  CUDNN_ERRQUERY_NONBLOCKING = 1,
+  CUDNN_ERRQUERY_BLOCKING = 2
+} cudnnErrQueryMode_t;
+
+/* NVK compatibility boundary: RAWCODE returns RUNTIME_IN_PROGRESS without
+ * reading or clearing mapped telemetry while a reporting BatchNorm event is
+ * pending. Captured BatchNorm launches preserve capture behavior but do not
+ * collect runtime overflow telemetry. */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnQueryRuntimeError(
+    cudnnHandle_t handle, cudnnStatus_t *rstatus,
+    cudnnErrQueryMode_t mode, cudnnRuntimeTag_t *tag);
+
 typedef void *cudnnBackendDescriptor_t;
 
 /* cuDNN 9.28.1 error callback ABI. The compatibility library currently

@@ -1475,6 +1475,18 @@ cublasGemmEx(cublasHandle_t handle,
                    beta, c, c_type, ldc, compute_type, algorithm);
 }
 
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasSgemmEx(cublasHandle_t handle, cublasOperation_t transa,
+              cublasOperation_t transb, int m, int n, int k,
+              const float *alpha, const void *a, cudaDataType a_type, int lda,
+              const void *b, cudaDataType b_type, int ldb, const float *beta,
+              void *c, cudaDataType c_type, int ldc)
+{
+    return gemm_ex(handle, transa, transb, m, n, k,
+                   alpha, a, a_type, lda, b, b_type, ldb, beta, c, c_type, ldc,
+                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+}
+
 cublasStatus_t
 cublasSgemmStridedBatched(cublasHandle_t handle,
                           cublasOperation_t transa,
@@ -2469,6 +2481,29 @@ cublasDdot_v2(cublasHandle_t handle, int n,
 {
     return cublas_reduce_f64(handle, n, x, incx, y, incy, result,
                              NVK_CUBLAS_REDUCE_DOT);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasDotEx(cublasHandle_t handle, int n,
+             const void *x, cudaDataType x_type, int incx,
+             const void *y, cudaDataType y_type, int incy,
+             void *result, cudaDataType result_type, cudaDataType execution_type)
+{
+    if (x_type == y_type && x_type == result_type && x_type == execution_type) {
+        if (x_type == CUDA_R_32F)
+            return cublasSdot_v2(handle, n, x, incx, y, incy, result);
+        if (x_type == CUDA_R_64F)
+            return cublasDdot_v2(handle, n, x, incx, y, incy, result);
+    }
+
+    cublasHandle_t live;
+    cublasStatus_t status = validate_handle(handle, &live);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    if (!known_cuda_data_type(x_type) || !known_cuda_data_type(y_type) ||
+        !known_cuda_data_type(result_type) || !known_cuda_data_type(execution_type))
+        return CUBLAS_STATUS_INVALID_VALUE;
+    return CUBLAS_STATUS_NOT_SUPPORTED;
 }
 
 CUBLASAPI cublasStatus_t CUBLASWINAPI

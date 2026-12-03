@@ -9,8 +9,8 @@ Experimental CUDA and cuDNN compatibility SDK for Intel macOS with NVIDIA `sm_86
 | 组件 | 已验证范围 |
 | --- | --- |
 | CUDA Driver／Runtime | 显存、流、事件、CUDA Graph 捕获／回放与 DOT 导出、`sm_86` 内核加载、跨模块设备函数调用，以及 `__device__`／`__constant__` 符号查询和拷贝。符号回归覆盖传统默认流与每线程默认流。 |
-| cuDNN 9.28.1 | 公开 C API 导出 **166 / 239**，剩余 73 个。已实测部分卷积、FP32 Im2Col、归一化、注意力前后向，以及逐点算子的原生 CUDA Graph 生成、更新和回放。RNN 已通过描述符和裁剪参数测试。导出计数按六个官方组件头文件统计，具体范围见兼容性矩阵。 |
-| CUDA 数学库与编译接口 | cuBLAS、cuBLASLt、cuFFT、cuRAND、cuSPARSE、cuSOLVER、NVRTC、NVVM 和 nvJitLink 的部分接口。cuFFT Xt 支持单设备 FP32／FP64 变换和调用方工作区。 |
+| cuDNN 9.28.1 | 公开 C API 导出 **174 / 239**，剩余 65 个。RTX 3080 已验证逐点算子的 CUDA Graph、FP32 二维 Spatial Transformer 前后向，以及持久化 BatchNorm 的异步数值溢出查询。RNN 已通过描述符和裁剪参数测试。接口的类型、布局和算法限制见兼容性矩阵。 |
+| CUDA 数学库与编译接口 | cuBLAS 的 `SgemmEx` 支持 FP32 计算及规定的 FP32／FP16／BF16 存储搭配，`DotEx` 支持全 FP32 或全 FP64。cuFFT Xt 支持单设备 FP32／FP64 变换与调用方工作区。另有 cuBLASLt、cuRAND、cuSPARSE、cuSOLVER、NVRTC、NVVM 和 nvJitLink 的部分接口。 |
 | llama.cpp | Qwen3-8B Q4_K_M 的 **37 / 37 层**在 RTX 3080 上运行。中文和英文测试分别完成 81 和 69 次 CUDA Graph 启动，生成文本与各自关闭 CUDA Graph 的对照一致。 |
 | PyTorch 2.8 | 已用原生 CUDA 编译单元验证部分 ATen 前向和反向运算。完整 Python 包仍在验证。 |
 

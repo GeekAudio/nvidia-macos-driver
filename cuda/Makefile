@@ -62,6 +62,7 @@ DNN_BATCHNORM_TRAINING_KERNEL = kernels/cudnn/batchnorm_training_f32.sm_86.cubin
 DNN_OP_TENSOR_KERNEL = kernels/cudnn/op_tensor_f32.sm_86.cubin
 DNN_TRANSFORM_TENSOR_KERNEL = kernels/cudnn/transform_tensor_f32.sm_86.cubin
 DNN_IM2COL_KERNEL = kernels/cudnn/im2col_f32.sm_86.cubin
+DNN_SPATIAL_KERNEL = kernels/cudnn/spatial_transformer_f32.sm_86.cubin
 DNN_LRN_KERNEL = kernels/cudnn/lrn_f32.sm_86.cubin
 DNN_REDUCE_KERNEL = kernels/cudnn/reduce_f32.sm_86.cubin
 DNN_DROPOUT_KERNEL = kernels/cudnn/dropout_f32.sm_86.cubin
@@ -75,11 +76,14 @@ DNN_RESAMPLE3D_KERNEL = kernels/cudnn/resample3d_f32.sm_86.cubin
 DNN_SOURCES = cudnn_api.c cudnn_error.c cudnn_backend.c cudnn_graph_plan.c cudnn_graph_execute.c cudnn_pointwise.c cudnn_pooling.c
 DNN_SOURCES += cudnn_lrn.c cudnn_reduce.c cudnn_dropout.c
 DNN_SOURCES += cudnn_seq_data.c cudnn_transform_ex.c cudnn_im2col.c cudnn_normalization.c cudnn_rnn_descriptor.c
+DNN_SOURCES += cudnn_spatial_transformer.c
 DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h include/library_types.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/pointwise_abi.h kernels/cudnn/batchnorm_inference_f32_abi.h kernels/cudnn/batchnorm_training_f32_abi.h kernels/cudnn/batchnorm_graph_f32_abi.h kernels/cudnn/norm_forward_abi.h kernels/cudnn/tensor_fill_f32_abi.h kernels/cudnn/tensor_update_f32_abi.h kernels/cudnn/op_tensor_f32_abi.h kernels/cudnn/sdpa_forward_abi.h kernels/cudnn/sdpa_backward_abi.h kernels/cudnn/norm_backward_abi.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
 DNN_HEADERS += kernels/cudnn/transform_tensor_abi.h kernels/cudnn/lrn_f32_abi.h kernels/cudnn/reduce_f32_abi.h
 DNN_HEADERS += kernels/cudnn/dropout_f32_abi.h kernels/cudnn/im2col_f32_abi.h
+DNN_HEADERS += kernels/cudnn/spatial_transformer_f32_abi.h
 DNN_LEGACY_TESTS = $(addprefix $(OUT)/,cudnn_metadata cudnn_transform_tensor cudnn_transform_tensor_ex cudnn_lrn_reference cudnn_reduce cudnn_convolution_bias_activation cudnn_dropout cudnn_batchnorm_ex cudnn_seq_data cudnn_error_callback)
 DNN_LEGACY_TESTS += $(OUT)/cudnn_im2col $(OUT)/cudnn_normalization $(OUT)/cudnn_derive_filter_regression $(OUT)/cudnn_rnn_descriptor
+DNN_LEGACY_TESTS += $(OUT)/cudnn_spatial_transformer_gpu $(OUT)/cudnn_runtime_error
 WARNINGS = -Wall -Wextra -Werror
 LOCAL_LINK = -L"$(OUT)" -Wl,-rpath,@loader_path
 DRIVER_SOURCES = backend.c va_guard.c cuda_subset.c cuda_graph.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c driver_entrypoints.c driver_copy3d.c
@@ -497,6 +501,8 @@ $(OUT)/cudnn_transform_tensor: tests/cudnn_test_float16.h $(DNN_TRANSFORM_TENSOR
 $(OUT)/cudnn_transform_tensor_ex: $(DNN_TRANSFORM_TENSOR_KERNEL)
 $(OUT)/cudnn_derive_filter_regression: $(DNN_TRANSFORM_TENSOR_KERNEL)
 $(OUT)/cudnn_im2col: $(DNN_IM2COL_KERNEL)
+$(OUT)/cudnn_spatial_transformer_gpu: $(DNN_SPATIAL_KERNEL)
+$(OUT)/cudnn_runtime_error: $(DNN_BATCHNORM_TRAINING_KERNEL)
 $(OUT)/cudnn_normalization: $(DNN_BATCHNORM_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL)
 $(OUT)/cudnn_lrn_reference: CUDNN_TEST_CPPFLAGS = -DNVK_CUDNN_LRN_GPU_TEST -ffp-contract=off
 $(OUT)/cudnn_lrn_reference: $(DNN_LRN_KERNEL)
@@ -646,6 +652,8 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	"$(OUT)/cudnn_metadata"
 	"$(OUT)/cudnn_rnn_descriptor"
 	NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" "$(OUT)/cudnn_graph_cuda"
+	NVK_CUDNN_SPATIAL_TRANSFORMER_CUBIN="$(abspath $(DNN_SPATIAL_KERNEL))" "$(OUT)/cudnn_spatial_transformer_gpu"
+	NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" "$(OUT)/cudnn_runtime_error"
 	"$(OUT)/cudnn_seq_data"
 	"$(OUT)/cudnn_error_callback"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_TRANSFORM_TENSOR_CUBIN="$(abspath $(DNN_TRANSFORM_TENSOR_KERNEL))" "$(OUT)/cudnn_transform_tensor"

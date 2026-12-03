@@ -2,6 +2,7 @@
 #include <cuda_runtime_api.h>
 
 #include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -141,7 +142,8 @@ static int run_case(cublasHandle_t handle,
                     cudaDataType input_type,
                     cudaDataType output_type,
                     cublasOperation_t transa,
-                    cublasOperation_t transb)
+                    cublasOperation_t transb,
+                    bool legacy_sgemm)
 {
     const float alpha = 0.73f;
     const float beta = -0.31f;
@@ -207,14 +209,17 @@ static int run_case(cublasHandle_t handle,
         !check_cuda(cudaMemcpy(device_c, host_c, c_bytes, cudaMemcpyHostToDevice), "upload C"))
         goto cleanup;
 
-    cublasStatus_t gemm_status = cublasGemmEx(handle, transa, transb,
-                                               MATRIX_M, MATRIX_N, MATRIX_K,
-                                               &alpha, device_a, input_type, lda,
-                                               device_b, input_type, ldb,
-                                               &beta, device_c, output_type, ldc,
-                                               CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    const char *routine = legacy_sgemm ? "SgemmEx" : "GemmEx";
+    cublasStatus_t gemm_status = legacy_sgemm
+        ? cublasSgemmEx(handle, transa, transb, MATRIX_M, MATRIX_N, MATRIX_K,
+                        &alpha, device_a, input_type, lda, device_b, input_type, ldb,
+                        &beta, device_c, output_type, ldc)
+        : cublasGemmEx(handle, transa, transb, MATRIX_M, MATRIX_N, MATRIX_K,
+                       &alpha, device_a, input_type, lda, device_b, input_type, ldb,
+                       &beta, device_c, output_type, ldc,
+                       CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     if (gemm_status != CUBLAS_STATUS_SUCCESS) {
-        fprintf(stderr, "cublasGemmEx failed: %s (%s)\n",
+        fprintf(stderr, "cublas%s failed: %s (%s)\n", routine,
                 cublasGetStatusName(gemm_status), cublasGetStatusString(gemm_status));
         goto cleanup;
     }
@@ -263,8 +268,8 @@ static int run_case(cublasHandle_t handle,
         }
     }
 
-    printf("PASS GemmEx type=%d output=%d trans=%d/%d shape=%dx%dx%d, rounded output and guards\n",
-           (int)input_type, (int)output_type, (int)transa, (int)transb,
+    printf("PASS %s type=%d output=%d trans=%d/%d shape=%dx%dx%d, rounded output and guards\n",
+           routine, (int)input_type, (int)output_type, (int)transa, (int)transb,
            MATRIX_M, MATRIX_N, MATRIX_K);
     passed = 1;
 
@@ -909,7 +914,8 @@ int main(void)
                 for (int transpose_b = 0; transpose_b <= 1; transpose_b++) {
                     cublasOperation_t transa = transpose_a ? CUBLAS_OP_T : CUBLAS_OP_N;
                     cublasOperation_t transb = transpose_b ? CUBLAS_OP_T : CUBLAS_OP_N;
-                    if (!run_case(handle, input_type, outputs[output_index], transa, transb))
+                    if (!run_case(handle, input_type, outputs[output_index], transa, transb, false) ||
+                        !run_case(handle, input_type, outputs[output_index], transa, transb, true))
                         status = EXIT_FAILURE;
                 }
             }

@@ -241,6 +241,10 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasDasum_v2(cublasHandle_t handle,
                                                      const double *x,
                                                      int incx,
                                                      double *result);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasDotEx(
+    cublasHandle_t handle, int n, const void *x, cudaDataType x_type, int incx,
+    const void *y, cudaDataType y_type, int incy, void *result,
+    cudaDataType result_type, cudaDataType execution_type);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemmBatched(
     cublasHandle_t handle,
     cublasOperation_t transa,
@@ -276,6 +280,11 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasGemmEx(cublasHandle_t handle,
                                                     int ldc,
                                                     cublasComputeType_t compute_type,
                                                     cublasGemmAlgo_t algorithm);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemmEx(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int m, int n, int k, const float *alpha, const void *a, cudaDataType a_type,
+    int lda, const void *b, cudaDataType b_type, int ldb, const float *beta,
+    void *c, cudaDataType c_type, int ldc);
 /* Pointer arrays and the matrices they reference are in device memory. */
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasGemmBatchedEx(
     cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,

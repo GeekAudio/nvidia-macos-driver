@@ -549,8 +549,12 @@ static int run_plan(cudnnHandle_t handle,
     cudnnBackendDescriptor_t *created_config_results = NULL;
     int64_t result_count = 0;
     cudaStream_t execution_stream = NULL;
+    cudaGraph_t capture = NULL;
+    cudaGraphExec_t executable = NULL;
+    bool capture_active = false;
     void *workspace = NULL;
     float *sentinel_values = NULL;
+    float *actual = NULL;
     int passed = 0;
 
     if (use_heuristics) {
@@ -889,7 +893,7 @@ static int run_plan(cudnnHandle_t handle,
     CHECK_CUDNN(cudnnBackendExecute(handle, plan, variant_pack));
     CHECK_CUDNN(cudnnGetStream(handle, &execution_stream));
     CHECK_CUDA(cudaStreamSynchronize(execution_stream));
-    float *actual = malloc(output_bytes);
+    actual = malloc(output_bytes);
     if (!actual) {
         fprintf(stderr, "could not allocate output result\n");
         goto cleanup;
@@ -897,15 +901,62 @@ static int run_plan(cudnnHandle_t handle,
     copy_status = cudaMemcpy(actual, device_output, output_bytes,
                              cudaMemcpyDeviceToHost);
     if (copy_status != cudaSuccess) {
-        free(actual);
         fprintf(stderr, "could not read graph output\n");
         goto cleanup;
     }
-    passed = compare_output(actual, expected, output_count, path_name,
+    if (!compare_output(actual, expected, output_count, path_name,
+                        require_relu_mixture))
+        goto cleanup;
+
+    CHECK_CUDA(cudaMemcpy(device_output, sentinel_values, output_bytes,
+                          cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaStreamBeginCapture(execution_stream, cudaStreamCaptureModeGlobal));
+    capture_active = true;
+    CHECK_CUDNN(cudnnBackendExecute(handle, plan, variant_pack));
+    cudaError_t ended = cudaStreamEndCapture(execution_stream, &capture);
+    capture_active = false;
+    CHECK_CUDA(ended);
+    size_t node_count = 0;
+    CHECK_CUDA(cudaGraphGetNodes(capture, NULL, &node_count));
+    cudaGraphNode_t nodes[3];
+    if (node_count != (require_relu_mixture ? 3u : 1u)) {
+        fprintf(stderr, "%s captured an unexpected number of nodes: %zu\n",
+                path_name, node_count);
+        goto cleanup;
+    }
+    CHECK_CUDA(cudaGraphGetNodes(capture, nodes, &node_count));
+    for (size_t i = 0; i < node_count; ++i) {
+        enum cudaGraphNodeType type;
+        CHECK_CUDA(cudaGraphNodeGetType(nodes[i], &type));
+        if (type != cudaGraphNodeTypeKernel) {
+            fprintf(stderr, "%s captured a non-kernel node\n", path_name);
+            goto cleanup;
+        }
+    }
+    CHECK_CUDA(cudaMemcpy(actual, device_output, output_bytes, cudaMemcpyDeviceToHost));
+    if (memcmp(actual, sentinel_values, output_bytes) != 0) {
+        fprintf(stderr, "%s changed output during capture\n", path_name);
+        goto cleanup;
+    }
+    CHECK_CUDA(cudaGraphInstantiateWithFlags(&executable, capture, 0));
+    CHECK_CUDA(cudaGraphDestroy(capture));
+    capture = NULL;
+    CHECK_CUDA(cudaGraphLaunch(executable, execution_stream));
+    CHECK_CUDA(cudaStreamSynchronize(execution_stream));
+    CHECK_CUDA(cudaMemcpy(actual, device_output, output_bytes, cudaMemcpyDeviceToHost));
+    char replay_name[128];
+    snprintf(replay_name, sizeof(replay_name), "CUDA Graph replay: %s", path_name);
+    passed = compare_output(actual, expected, output_count, replay_name,
                             require_relu_mixture);
-    free(actual);
 
 cleanup:
+    if (capture_active)
+        (void)cudaStreamEndCapture(execution_stream, &capture);
+    if (executable)
+        (void)cudaGraphExecDestroy(executable);
+    if (capture)
+        (void)cudaGraphDestroy(capture);
+    free(actual);
     free(sentinel_values);
     if (variant_pack)
         (void)cudnnBackendDestroyDescriptor(variant_pack);

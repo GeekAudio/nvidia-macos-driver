@@ -976,8 +976,19 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --ptx "$REPO_ROOT/cuda/kernels/cublas/strsm_batched.ptx" \
     --cubin "$REPO_ROOT/cuda/kernels/cublas/strsm_batched.sm_86.cubin" ||
     fail 'batched STRSM PTX/cubin ABI verification failed'
-verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/conv2d_f32.ptx" nvk_cudnn_conv2d_f32
-verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/conv2d_backward_f32.ptx" nvk_cudnn_conv2d_backward_f32
+conv_fixture="$REPO_ROOT/cuda/kernels/cudnn/conv2d_f32"
+conv_backward_fixture="$REPO_ROOT/cuda/kernels/cudnn/conv2d_backward_f32"
+verify_sha256 "$conv_fixture.ptx" 9bf9456e9e23b96c26e2f0051404da4c0bd433173ba813d1e6b68035f06c3181
+verify_sha256 "$conv_fixture.sm_86.cubin" 5241e9c1a29af6c0a903352716daa44babc5c69663fd646a3274520c03e408e2
+verify_sha256 "$conv_backward_fixture.ptx" 6268d54e4b1a6865c120f985be6d5dd9361923440f1729d8fbade327f3fa8e80
+verify_sha256 "$conv_backward_fixture.sm_86.cubin" 175a1448e981d23e183e06d86fb2404b4d8d25b8264f8c39f317b380c5192ad6
+for fixture in "$conv_fixture" "$conv_backward_fixture"; do
+    entry="nvk_cudnn_${fixture##*/}_v2"
+    verify_nvptx_fixture "$fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 104 --ptx "$fixture.ptx" --cubin "$fixture.sm_86.cubin" ||
+        fail 'cuDNN convolution PTX/cubin ABI verification failed'
+done
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.ptx" nvk_cudnn_softmax_f32
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.ptx" \
     50c375364e2ff659a3ab3fe641e1bd21361bd983cd2fef75706b5ce3ad7df309

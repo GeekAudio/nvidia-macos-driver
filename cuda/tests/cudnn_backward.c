@@ -596,6 +596,145 @@ cleanup:
   return success;
 }
 
+/* Capture the error calculation and both gradients. The error and weight
+ * update stay on the GPU. Host readback checks each replay against FP32 SGD. */
+static int train_one_filter_in_graph(cudnnHandle_t handle)
+{
+  const float input[] = {-2, -1, 1, 2};
+  const float negative_target[] = {6, 3, -3, -6};
+  const float sentinel[] = {17, 17, 17, 17};
+  float one = 1, zero = 0, step = -0.05f;
+  float error[4], dx[4], weight = 0, expected_weight = 0;
+  float *x = NULL, *target = NULL, *dy = NULL, *dx_device = NULL, *w = NULL;
+  cudnnTensorDescriptor_t tensor = NULL;
+  cudnnFilterDescriptor_t filter = NULL;
+  cudnnConvolutionDescriptor_t conv = NULL;
+  cudaStream_t origin = NULL, branch = NULL;
+  cudaEvent_t error_ready = NULL, dx_ready = NULL;
+  cudaGraph_t graph = NULL;
+  cudaGraphExec_t executable = NULL;
+  int capture_active = 0;
+  int success = 0;
+
+  CUDNN_TRY(cudnnCreateTensorDescriptor(&tensor));
+  CUDNN_TRY(cudnnCreateFilterDescriptor(&filter));
+  CUDNN_TRY(cudnnCreateConvolutionDescriptor(&conv));
+  CUDNN_TRY(cudnnSetTensor4dDescriptor(tensor, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, 1, 1, 2, 2));
+  CUDNN_TRY(cudnnSetFilter4dDescriptor(filter, CUDNN_DATA_FLOAT, CUDNN_TENSOR_NCHW, 1, 1, 1, 1));
+  CUDNN_TRY(cudnnSetConvolution2dDescriptor(conv, 0, 0, 1, 1, 1, 1, CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT));
+  CUDA_TRY(cudaMalloc((void **)&x, sizeof(input)));
+  CUDA_TRY(cudaMalloc((void **)&target, sizeof(negative_target)));
+  CUDA_TRY(cudaMalloc((void **)&dy, sizeof(error)));
+  CUDA_TRY(cudaMalloc((void **)&dx_device, sizeof(dx)));
+  CUDA_TRY(cudaMalloc((void **)&w, sizeof(weight)));
+  CUDA_TRY(cudaMemcpy(x, input, sizeof(input), cudaMemcpyHostToDevice));
+  CUDA_TRY(cudaMemcpy(target, negative_target, sizeof(negative_target), cudaMemcpyHostToDevice));
+  CUDA_TRY(cudaMemcpy(dy, sentinel, sizeof(sentinel), cudaMemcpyHostToDevice));
+  CUDA_TRY(cudaMemset(w, 0, sizeof(weight)));
+  CUDA_TRY(cudaStreamCreateWithFlags(&origin, cudaStreamNonBlocking));
+  CUDA_TRY(cudaStreamCreateWithFlags(&branch, cudaStreamNonBlocking));
+  CUDA_TRY(cudaEventCreateWithFlags(&error_ready, cudaEventDisableTiming));
+  CUDA_TRY(cudaEventCreateWithFlags(&dx_ready, cudaEventDisableTiming));
+
+  CUDNN_TRY(cudnnSetStream(handle, origin));
+  CUDA_TRY(cudaStreamBeginCapture(origin, cudaStreamCaptureModeGlobal));
+  capture_active = 1;
+  CUDA_TRY(cudaMemcpyAsync(dy, target, sizeof(error), cudaMemcpyDeviceToDevice, origin));
+  CUDNN_TRY(cudnnConvolutionForward(handle, &one, tensor, x, filter, w, conv,
+      CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM, NULL, 0, &one, tensor, dy));
+  CUDA_TRY(cudaEventRecord(error_ready, origin));
+  CUDA_TRY(cudaStreamWaitEvent(branch, error_ready, 0));
+  CUDNN_TRY(cudnnSetStream(handle, branch));
+  CUDNN_TRY(cudnnConvolutionBackwardData(handle, &one, filter, w, tensor, dy, conv,
+      CUDNN_CONVOLUTION_BWD_DATA_ALGO_1, NULL, 0, &zero, tensor, dx_device));
+  CUDA_TRY(cudaEventRecord(dx_ready, branch));
+  CUDA_TRY(cudaStreamWaitEvent(origin, dx_ready, 0));
+  CUDNN_TRY(cudnnSetStream(handle, origin));
+  CUDNN_TRY(cudnnConvolutionBackwardFilter(handle, &step, tensor, x, tensor, dy, conv,
+      CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1, NULL, 0, &one, filter, w));
+  cudaError_t ended = cudaStreamEndCapture(origin, &graph);
+  capture_active = 0;
+  CUDA_TRY(ended);
+
+  cudaGraphNode_t nodes[4];
+  size_t node_count = 0, kernels = 0, copies = 0;
+  CUDA_TRY(cudaGraphGetNodes(graph, NULL, &node_count));
+  if (node_count != sizeof(nodes) / sizeof(nodes[0])) {
+    fprintf(stderr, "training capture has %zu nodes, expected four\n", node_count);
+    goto cleanup;
+  }
+  CUDA_TRY(cudaGraphGetNodes(graph, nodes, &node_count));
+  for (size_t i = 0; i < node_count; ++i) {
+    enum cudaGraphNodeType type;
+    CUDA_TRY(cudaGraphNodeGetType(nodes[i], &type));
+    kernels += type == cudaGraphNodeTypeKernel;
+    copies += type == cudaGraphNodeTypeMemcpy;
+  }
+  CUDA_TRY(cudaMemcpy(error, dy, sizeof(error), cudaMemcpyDeviceToHost));
+  CUDA_TRY(cudaMemcpy(&weight, w, sizeof(weight), cudaMemcpyDeviceToHost));
+  if (kernels != 3 || copies != 1 || memcmp(error, sentinel, sizeof(error)) || weight != 0.0f) {
+    fprintf(stderr, "training capture changed output or recorded unexpected nodes\n");
+    goto cleanup;
+  }
+
+  CUDA_TRY(cudaGraphInstantiateWithFlags(&executable, graph, 0));
+  CUDA_TRY(cudaGraphDestroy(graph));
+  graph = NULL;
+  float previous_loss = INFINITY;
+  for (int updates = 0; updates <= 32; ++updates) {
+    CUDA_TRY(cudaGraphLaunch(executable, origin));
+    CUDA_TRY(cudaStreamSynchronize(origin));
+    CUDA_TRY(cudaMemcpy(error, dy, sizeof(error), cudaMemcpyDeviceToHost));
+    CUDA_TRY(cudaMemcpy(dx, dx_device, sizeof(dx), cudaMemcpyDeviceToHost));
+    CUDA_TRY(cudaMemcpy(&weight, w, sizeof(weight), cudaMemcpyDeviceToHost));
+    float gradient = 0.0f, loss = 0.0f;
+    for (size_t i = 0; i < 4; ++i) {
+      const float expected_error = fmaf(expected_weight, input[i], negative_target[i]);
+      if (error[i] != expected_error || dx[i] != expected_weight * expected_error) {
+        fprintf(stderr, "graph training update %d element %zu: error %a, dX %a\n",
+                updates, i, error[i], dx[i]);
+        goto cleanup;
+      }
+      gradient = fmaf(input[i], expected_error, gradient);
+      loss += 0.5f * error[i] * error[i];
+    }
+    expected_weight = fmaf(1.0f, expected_weight, step * gradient);
+    if (!isfinite(loss) || loss >= previous_loss || weight != expected_weight) {
+      fprintf(stderr, "unmatched graph training update %d: loss %a, weight %a, reference %a\n",
+              updates, loss, weight, expected_weight);
+      goto cleanup;
+    }
+    if (loss == 0.0f && weight == 3.0f) {
+      printf("PASS cuDNN convolution in CUDA Graph: exact zero loss after %d updates, "
+             "%d replays on two streams, weight=%a\n", updates, updates + 1, weight);
+      success = 1;
+      break;
+    }
+    previous_loss = loss;
+  }
+  if (!success)
+    fprintf(stderr, "captured convolution training did not reach an exact zero loss\n");
+
+cleanup:
+  if (capture_active) (void)cudaStreamEndCapture(origin, &graph);
+  if (executable) (void)cudaGraphExecDestroy(executable);
+  if (graph) (void)cudaGraphDestroy(graph);
+  if (origin) (void)cudnnSetStream(handle, NULL);
+  if (dx_ready) (void)cudaEventDestroy(dx_ready);
+  if (error_ready) (void)cudaEventDestroy(error_ready);
+  if (branch) (void)cudaStreamDestroy(branch);
+  if (origin) (void)cudaStreamDestroy(origin);
+  if (w) (void)cudaFree(w);
+  if (dx_device) (void)cudaFree(dx_device);
+  if (dy) (void)cudaFree(dy);
+  if (target) (void)cudaFree(target);
+  if (x) (void)cudaFree(x);
+  if (conv) (void)cudnnDestroyConvolutionDescriptor(conv);
+  if (filter) (void)cudnnDestroyFilterDescriptor(filter);
+  if (tensor) (void)cudnnDestroyTensorDescriptor(tensor);
+  return success;
+}
+
 int main(void)
 {
   static const ConvCase cases[] = {
@@ -611,6 +750,8 @@ int main(void)
 
   CUDA_TRY(cudaSetDevice(0));
   CUDNN_TRY(cudnnCreate(&handle));
+  if (!train_one_filter_in_graph(handle))
+    goto cleanup;
   for (size_t index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
     if (!run_case(handle, &cases[index]))
       goto cleanup;

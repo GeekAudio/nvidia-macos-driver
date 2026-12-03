@@ -24,7 +24,7 @@
 #define CUDNN_HANDLE_MAGIC UINT64_C(0x4e564b4355444e4e)
 #define CUDNN_DEVICE_INDEX_LIMIT UINT64_C(0x100000000)
 #define CUDNN_TENSOR_MAX_ELEMENTS UINT64_C(0x80000000)
-#define CUDNN_KERNEL_NAME "nvk_cudnn_conv2d_f32"
+#define CUDNN_KERNEL_NAME "nvk_cudnn_conv2d_f32_v2"
 #define CUDNN_KERNEL_ENV "NVK_CUDNN_CUBIN"
 #define CUDNN_SOFTMAX_KERNEL_NAME "nvk_cudnn_softmax_f32"
 #define CUDNN_SOFTMAX_KERNEL_ENV "NVK_CUDNN_SOFTMAX_CUBIN"
@@ -76,7 +76,6 @@ struct cudnnContext {
   CUcontext context;
   CUmodule module;
   CUfunction function;
-  CUdeviceptr params;
   CUmodule backward_module;
   CUfunction backward_function;
   CUmodule softmax_module;
@@ -523,6 +522,34 @@ static void fill_conv_params(nvk_cudnn_conv2d_params *params, const void *x,
   memcpy(&params->beta, beta, sizeof(params->beta));
 }
 
+static CUresult load_conv_function(CUmodule module, const char *entry,
+                                   CUfunction *function) {
+  CUresult result = cuModuleGetFunction(function, module, entry);
+  uint32_t count;
+  if (result == CUDA_SUCCESS)
+    result = nvkCuFunctionGetParameterCount(*function, &count);
+  if (result != CUDA_SUCCESS)
+    return result;
+  if (count != 1)
+    return CUDA_ERROR_INVALID_IMAGE;
+  size_t offset, bytes;
+  result = cuFuncGetParamInfo(*function, 0, &offset, &bytes);
+  if (result != CUDA_SUCCESS)
+    return result;
+  return offset == 0 && bytes == sizeof(nvk_cudnn_conv2d_params)
+             ? CUDA_SUCCESS : CUDA_ERROR_INVALID_IMAGE;
+}
+
+static cudnnStatus_t launch_conv_kernel(cudnnHandle_t handle, CUfunction function,
+                                       nvk_cudnn_conv2d_params *params,
+                                       uint64_t outputs) {
+  void *kernel_params[] = {params};
+  unsigned int grid = (unsigned int)((outputs + 127) / 128);
+  return map_driver_error(cuLaunchKernel(
+      function, grid, 1, 1, 128, 1, 1, 0, (CUstream)handle->stream,
+      kernel_params, NULL));
+}
+
 static bool find_library_kernel_path(
     char *path, size_t capacity, const char *environment_variable,
     const char *const *candidates, size_t candidate_count,
@@ -636,13 +663,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreate(cudnnHandle_t *handle_out) {
   }
   result = cuModuleLoad(&handle->module, path);
   if (result == CUDA_SUCCESS)
-    result = cuModuleGetFunction(&handle->function, handle->module,
-                                 CUDNN_KERNEL_NAME);
-  if (result == CUDA_SUCCESS)
-    result = cuMemAlloc_v2(&handle->params, sizeof(nvk_cudnn_conv2d_params));
+    result = load_conv_function(handle->module, CUDNN_KERNEL_NAME, &handle->function);
   if (result != CUDA_SUCCESS) {
-    if (handle->params)
-      cuMemFree_v2(handle->params);
     if (handle->module)
       cuModuleUnload(handle->module);
     handle->magic = 0;
@@ -715,7 +737,6 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
       ? cuModuleUnload(handle->bn_graph_module) : CUDA_SUCCESS;
   unlink_handle(handle);
   handle->magic = 0;
-  CUresult free_result = cuMemFree_v2(handle->params);
   CUresult module_result = cuModuleUnload(handle->module);
   free(handle);
   if (backward_cleanup_status != CUDNN_STATUS_SUCCESS)
@@ -732,8 +753,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
     return map_driver_error(training_cleanup);
   if (graph_bn_cleanup != CUDA_SUCCESS)
     return map_driver_error(graph_bn_cleanup);
-  return map_driver_error(free_result != CUDA_SUCCESS ? free_result
-                                                      : module_result);
+  return map_driver_error(module_result);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetStream(cudnnHandle_t candidate,
@@ -1357,17 +1377,7 @@ static cudnnStatus_t nvk_cudnn_convolution_forward_impl(
       find_convolution((cudnnConvolutionDescriptor_t)conv_desc);
   nvk_cudnn_conv2d_params params;
   fill_conv_params(&params, x, w, y, xd, wd, conv, oh, ow, alpha, beta, 0);
-  CUresult result = cuMemcpyHtoDAsync_v2(handle->params, &params,
-                                         sizeof(params),
-                                         (CUstream)handle->stream);
-  if (result != CUDA_SUCCESS)
-    return map_driver_error(result);
-  CUdeviceptr params_device = handle->params;
-  void *kernel_params[] = {&params_device};
-  unsigned int grid = (unsigned int)((outputs + 127) / 128);
-  result = cuLaunchKernel(handle->function, grid, 1, 1, 128, 1, 1, 0,
-                          (CUstream)handle->stream, kernel_params, NULL);
-  return map_driver_error(result);
+  return launch_conv_kernel(handle, handle->function, &params, outputs);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionForward(
@@ -1434,7 +1444,7 @@ CUDNNAPI const char *CUDNNWINAPI cudnnGetErrorString(cudnnStatus_t status) {
 
 /* The backward cubin is kept out of cudnnCreate so programs that use only the
  * forward API do not require this optional kernel artifact. */
-#define CUDNN_BACKWARD_KERNEL_NAME "nvk_cudnn_conv2d_backward_f32"
+#define CUDNN_BACKWARD_KERNEL_NAME "nvk_cudnn_conv2d_backward_f32_v2"
 #define CUDNN_BACKWARD_KERNEL_ENV "NVK_CUDNN_BACKWARD_CUBIN"
 
 static bool find_backward_kernel_path(char *path, size_t capacity) {
@@ -1449,8 +1459,11 @@ static bool find_backward_kernel_path(char *path, size_t capacity) {
 }
 
 static cudnnStatus_t ensure_backward_state(cudnnHandle_t handle) {
-  if (handle->backward_module && handle->backward_function)
+  if (handle->backward_function)
     return CUDNN_STATUS_SUCCESS;
+  cudnnStatus_t cleanup = unload_backward_state(handle);
+  if (cleanup != CUDNN_STATUS_SUCCESS)
+    return cleanup;
   char path[PATH_MAX];
   if (!find_backward_kernel_path(path, sizeof(path)))
     return CUDNN_STATUS_NOT_SUPPORTED;
@@ -1458,14 +1471,12 @@ static cudnnStatus_t ensure_backward_state(cudnnHandle_t handle) {
   CUfunction function = NULL;
   CUresult result = cuModuleLoad(&module, path);
   if (result == CUDA_SUCCESS)
-    result = cuModuleGetFunction(&function, module,
-                                 CUDNN_BACKWARD_KERNEL_NAME);
+    result = load_conv_function(module, CUDNN_BACKWARD_KERNEL_NAME, &function);
   if (result != CUDA_SUCCESS) {
-    if (module) {
-      CUresult unload_result = cuModuleUnload(module);
-      if (unload_result != CUDA_SUCCESS)
-        return map_driver_error(unload_result);
-    }
+    /* Capture may prevent immediate unload of an incompatible override.
+     * Retain the module so a subsequent call can release it safely. */
+    handle->backward_module = module;
+    (void)unload_backward_state(handle);
     return map_driver_error(result);
   }
   handle->backward_module = module;
@@ -2585,10 +2596,12 @@ static cudnnStatus_t unload_backward_state(cudnnHandle_t handle) {
     handle->backward_function = NULL;
     return CUDNN_STATUS_SUCCESS;
   }
-  CUmodule module = handle->backward_module;
-  handle->backward_module = NULL;
-  handle->backward_function = NULL;
-  return map_driver_error(cuModuleUnload(module));
+  CUresult result = cuModuleUnload(handle->backward_module);
+  if (result == CUDA_SUCCESS) {
+    handle->backward_module = NULL;
+    handle->backward_function = NULL;
+  }
+  return map_driver_error(result);
 }
 
 static cudnnStatus_t validate_backward_descriptors(
@@ -2631,22 +2644,12 @@ static bool backward_launch_count_fits(uint64_t count) {
 }
 
 static cudnnStatus_t launch_backward(cudnnHandle_t handle,
-                                     const nvk_cudnn_conv2d_params *params,
+                                     nvk_cudnn_conv2d_params *params,
                                      uint64_t outputs) {
   cudnnStatus_t status = ensure_backward_state(handle);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  CUresult result = cuMemcpyHtoDAsync_v2(handle->params, params,
-                                         sizeof(*params),
-                                         (CUstream)handle->stream);
-  if (result != CUDA_SUCCESS)
-    return map_driver_error(result);
-  CUdeviceptr params_device = handle->params;
-  void *kernel_params[] = {&params_device};
-  unsigned int grid = (unsigned int)((outputs + 127) / 128);
-  result = cuLaunchKernel(handle->backward_function, grid, 1, 1, 128, 1, 1, 0,
-                          (CUstream)handle->stream, kernel_params, NULL);
-  return map_driver_error(result);
+  return launch_conv_kernel(handle, handle->backward_function, params, outputs);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI

@@ -75,8 +75,29 @@ streams. Replay produced all four expected results and preserved both guards.
 The capture path covers one host thread and one context per graph. Captured
 host buffers must be SDK-allocated and pinned. Pageable transfers, external
 event nodes, device-side graph launch, node parameter setters and graph
-allocation nodes remain open. The cuDNN convolution paths currently upload
-their parameters from host staging and require separate capture support.
+allocation nodes remain open.
+
+### cuDNN convolution captured into CUDA Graph
+
+The FP32 forward, backward-data and backward-filter kernels take their 104-byte
+parameter blocks by value. Each captured node retains its own launch arguments
+without a parameter upload. Keep the cuDNN handle and device allocations alive
+through replay. The convolution cubin overrides require the v2 kernel ABI.
+
+On the RTX 3080, a graph spanning two streams fitted a 1×1 convolution to
+y = 3x. Each replay ran the error calculation, input-gradient convolution
+and weight update on the GPU. The host checked the pre-update error and
+input gradient and the new weight against FP32 references. It observed
+exact zero loss after 25 updates, on the 26th replay, with weight exactly 3.
+Capture recorded one device copy and three kernel nodes and left the
+destination untouched until replay. This result covers that four-sample
+training case. [Legacy training test](tests/cudnn_backward.c)
+
+The cuDNN Backend test also captured and replayed convolution+bias+ReLU
+through heuristic A and an explicit engine, with 90 reference outputs per
+plan. Backward-data and backward-filter plans produced 32 and 54 reference
+outputs. Each replay matched the CPU reference and the test checked output
+guards. [Backend capture test](tests/cudnn_graph.c) · [CUDA stream capture](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-c-programming-guide/index.html#creating-a-graph-using-stream-capture)
 
 ### Device linking on the RTX 3080
 
@@ -178,7 +199,7 @@ the upstream graph optimization switch enabled. These runs used context
 PDL disabled and Flash Attention disabled. They cover stable-shape decode.
 [Reproduction and trace source](tests/ggml-graph/README.md#verifying-cuda-graph-replay)
 
-The recorded RTX 3080 runs passed Driver API vector-add for lengths 1, 64, 65, and 4099 with intact guards. Those lengths also passed with an ELF cubin loaded from memory, an uncompressed NVIDIA cubin fatbin loaded from memory, and Clang-generated PTX loaded from memory. The imported GEMM fixture passed all four transpose combinations; all 399 elements matched the CPU reference exactly, including the initial-output contribution. Runtime vector-add passed the same four lengths. Runtime plus cuBLAS SGEMM passed nine N/T/C transpose pairs and its offset-pointer, padding, zero-K/zero-beta, bounds, and last-error checks. `cublasGemmEx` passed FP32, FP16, and BF16 input/output combinations across the supported transpose cases, with rounded outputs and guards. The new strided-batched entry points passed official CUDA-header tests; address overflow/final-range checks and colliding output batches were rejected before writes. The cuDNN 9 forward subset passed three numerical reference cases and negative/error checks. Backward-data and backward-filter using `ALGO_1` each passed two CPU-reference shapes with max absolute error 0, also with official cuDNN 9.28.1 headers; cases include batch/grouping, filter flip, beta-zero with NaN initial output, stride, padding, and dilation. The FP32 1x1 training check fits y = 3x from an initial weight of zero with a learning rate of 0.05. The GPU performs convolution and weight updates. The host computes the loss and output gradients. Across three runs the loss fell from 45 to 0.0439453125 at step 5, then to 2.84217e-13 at step 24. At step 25 the weight was exactly 3 and each of the four predictions matched its target exactly. The Clang host launch stub passed its 65-element check.
+The recorded RTX 3080 runs passed Driver API vector-add for lengths 1, 64, 65, and 4099 with intact guards. Those lengths also passed with an ELF cubin loaded from memory, an uncompressed NVIDIA cubin fatbin loaded from memory, and Clang-generated PTX loaded from memory. The imported GEMM fixture passed all four transpose combinations; all 399 elements matched the CPU reference exactly, including the initial-output contribution. Runtime vector-add passed the same four lengths. Runtime plus cuBLAS SGEMM passed nine N/T/C transpose pairs and its offset-pointer, padding, zero-K/zero-beta, bounds, and last-error checks. `cublasGemmEx` passed FP32, FP16, and BF16 input/output combinations across the supported transpose cases, with rounded outputs and guards. The new strided-batched entry points passed official CUDA-header tests; address overflow/final-range checks and colliding output batches were rejected before writes. The cuDNN 9 forward subset passed three numerical reference cases and negative/error checks. Backward-data and backward-filter using `ALGO_1` each passed two CPU-reference shapes with max absolute error 0, also with official cuDNN 9.28.1 headers; cases include batch/grouping, filter flip, beta-zero with NaN initial output, stride, padding, and dilation. The direct-launch FP32 1x1 training check fits y = 3x from an initial weight of zero with a learning rate of 0.05. The GPU performs convolution and weight updates. The host computes the loss and output gradients. Across three runs the loss fell from 45 to 0.0439453125 at step 5, then to 2.84217e-13 at step 24. At step 25 the weight was exactly 3 and each of the four predictions matched its target exactly. The Clang host launch stub passed its 65-element check.
 
 The public `cudnnSoftmaxForward` and `cudnnSoftmaxBackward` calls ran on the RTX 3080 for FAST, ACCURATE, and LOG with both INSTANCE and CHANNEL reductions. The CPU reference uses double precision and rounds the final result to FP32. The largest absolute difference across the numerical cases was 1.20e−7 (rounded up). The 273-element INSTANCE reduction differed by at most 7.46e−9 in either direction. Tests cover NCHW, canonical and padded NHWC layouts, forward and gradient in-place aliases, alpha/beta accumulation, a NaN-filled destination with zero beta, event-ordered streams, and handle reuse after replacing a destroyed stream. This coverage applies to the legacy rank-4 FP32 APIs.
 

@@ -1,14 +1,17 @@
 # FP32 cuDNN kernels
 
 The convolution forward and gradient kernels implement the FP32 cuDNN subset described below. They use contiguous NCHW tensors and OIHW filters. Both implement groups, stride, symmetric padding, dilation, and alpha/beta accumulation. A zero beta skips the read of the destination tensor.
+Each launch passes one 104-byte parameter block by value. CUDA Graph captures
+retain that block per node. Custom convolution overrides must use the v2
+entry and argument ABI from this SDK.
 
 ## Forward
 
-`conv2d_f32.cu` provides `nvk_cudnn_conv2d_f32`, with one thread gathering each output element. Mode 0 performs cross-correlation. Mode 1 reverses the filter in both spatial dimensions for mathematical convolution.
+`conv2d_f32.cu` provides `nvk_cudnn_conv2d_f32_v2`, with one thread gathering each output element. Mode 0 performs cross-correlation. Mode 1 reverses the filter in both spatial dimensions for mathematical convolution.
 
 ## Backward
 
-`conv2d_backward_f32.cu` provides one entry, `nvk_cudnn_conv2d_backward_f32`. Each thread gathers one destination gradient element. The shared 104-byte parameter structure remains `conv2d_f32_abi.h`:
+`conv2d_backward_f32.cu` provides one entry, `nvk_cudnn_conv2d_backward_f32_v2`. Each thread gathers one destination gradient element. Both v2 entries use the parameter structure in `conv2d_f32_abi.h`:
 
 - `mode & 1`: 0 for cross-correlation, 1 for convolution with the spatial filter flip.
 - `mode & 2`: 0 computes dX; 2 computes dW.
@@ -168,7 +171,7 @@ CLANG=clang LLC=llc ./cuda/kernels/cudnn/build_ptx.sh \
   ./cuda/kernels/cudnn/conv2d_backward_f32.ptx
 ```
 
-Each cubin has one visible kernel parameter matching the shared ABI and no text relocations or 64-bit integer division helper.
+Each cubin has one visible 104-byte parameter matching the shared ABI. Both regenerated images reproduced byte for byte with this toolchain.
 
 ## Validation and limits
 
@@ -176,10 +179,10 @@ Three small forward-convolution cases passed comparison against a CPU reference 
 
 SHA-256:
 
-- Forward CUDA C: `f2ff6be0a063db79e6b899e12c292056266f6f59769a9a70512172ef00464f9f`
-- Forward PTX: `307320c42be73cc7a4ea35497a138315e199a3525087fa39382a59c7a519162e`
-- Forward sm_86 cubin: `37a6756774a9e1fa258f0e85ac6b81b372209c96182865fde1e6474fb0b0e81e`
-- Backward CUDA C: `305f58c26e1b213666e7f92ac8a146ee19e1463a9b0ab6efc25e8ab84306678c`
-- Backward PTX: `6a6026f011944d5aa5262957549def9c773a230e71d3b02a09d8e871639e7882`
-- Backward sm_86 cubin: `318efbab2b69e29cf0209b21971d32e6c318cb6937ab283f556c8b92105386fd`
+- Forward CUDA C: `ad47b624c7f58ffd94d4056052d964628254aee18d14934739a5e3e6f6e56703`
+- Forward PTX: `9bf9456e9e23b96c26e2f0051404da4c0bd433173ba813d1e6b68035f06c3181`
+- Forward sm_86 cubin: `5241e9c1a29af6c0a903352716daa44babc5c69663fd646a3274520c03e408e2`
+- Backward CUDA C: `68ff264ab18885d97dbed6d6d654c4a5ea160648d0354164435af2e403c6adfa`
+- Backward PTX: `6268d54e4b1a6865c120f985be6d5dd9361923440f1729d8fbade327f3fa8e80`
+- Backward sm_86 cubin: `175a1448e981d23e183e06d86fb2404b4d8d25b8264f8c39f317b380c5192ad6`
 - Shared ABI header: `50dca5a064ef418fec804c1162168396b3f10f3fe83b2f4f39b00931632fa262`

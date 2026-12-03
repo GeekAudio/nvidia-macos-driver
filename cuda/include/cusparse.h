@@ -140,12 +140,18 @@ typedef enum {
 } cusparseSpSVAlg_t;
 
 typedef enum {
+    CUSPARSE_SOLVE_POLICY_NO_LEVEL = 0,
+    CUSPARSE_SOLVE_POLICY_USE_LEVEL = 1
+} cusparseSolvePolicy_t;
+
+typedef enum {
     CUSPARSE_SPSV_UPDATE_GENERAL = 0,
     CUSPARSE_SPSV_UPDATE_DIAGONAL = 1
 } cusparseSpSVUpdate_t;
 
 typedef struct cusparseContext *cusparseHandle_t;
 typedef struct cusparseMatDescr *cusparseMatDescr_t;
+typedef struct bsrsv2Info *bsrsv2Info_t;
 typedef struct cusparseSpMatDescr *cusparseSpMatDescr_t;
 typedef const struct cusparseSpMatDescr *cusparseConstSpMatDescr_t;
 typedef struct cusparseDnVecDescr *cusparseDnVecDescr_t;
@@ -240,6 +246,50 @@ cusparseStatus_t CUSPARSEAPI cusparseZbsrmv(
     const cuDoubleComplex *block_values, const int *row_offsets,
     const int *column_indices, int block_dim, const cuDoubleComplex *x,
     const cuDoubleComplex *beta, cuDoubleComplex *y);
+
+/* Deprecated BSR triangular solve, implemented for FP32/FP64. */
+cusparseStatus_t CUSPARSEAPI cusparseCreateBsrsv2Info(bsrsv2Info_t *info);
+cusparseStatus_t CUSPARSEAPI cusparseDestroyBsrsv2Info(bsrsv2Info_t info);
+cusparseStatus_t CUSPARSEAPI cusparseSbsrsv2_bufferSize(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb,
+    const cusparseMatDescr_t matrix_a, float *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    bsrsv2Info_t info, int *buffer_size_in_bytes);
+cusparseStatus_t CUSPARSEAPI cusparseDbsrsv2_bufferSize(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb,
+    const cusparseMatDescr_t matrix_a, double *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    bsrsv2Info_t info, int *buffer_size_in_bytes);
+cusparseStatus_t CUSPARSEAPI cusparseSbsrsv2_analysis(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb,
+    const cusparseMatDescr_t matrix_a, const float *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    bsrsv2Info_t info, cusparseSolvePolicy_t policy, void *buffer);
+cusparseStatus_t CUSPARSEAPI cusparseDbsrsv2_analysis(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb,
+    const cusparseMatDescr_t matrix_a, const double *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    bsrsv2Info_t info, cusparseSolvePolicy_t policy, void *buffer);
+cusparseStatus_t CUSPARSEAPI cusparseSbsrsv2_solve(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb, const float *alpha,
+    const cusparseMatDescr_t matrix_a, const float *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    bsrsv2Info_t info, const float *rhs, float *solution,
+    cusparseSolvePolicy_t policy, void *buffer);
+cusparseStatus_t CUSPARSEAPI cusparseDbsrsv2_solve(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb, const double *alpha,
+    const cusparseMatDescr_t matrix_a, const double *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    bsrsv2Info_t info, const double *rhs, double *solution,
+    cusparseSolvePolicy_t policy, void *buffer);
+cusparseStatus_t CUSPARSEAPI cusparseXbsrsv2_zeroPivot(
+    cusparseHandle_t handle, bsrsv2Info_t info, int *position);
 
 /* Legacy matrix-descriptor metadata used by the deprecated sparse routines. */
 cusparseStatus_t CUSPARSEAPI cusparseCreateMatDescr(cusparseMatDescr_t *descrA);

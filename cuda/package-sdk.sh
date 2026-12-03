@@ -489,6 +489,8 @@ required_build_files=(
     cusparse_legacy_gpu
     cusparse_csrgeam2_gpu
     cusparse_bsrmm_gpu
+    cusparse_bsrsv2_gpu
+    cusparse_bsrsv2_oracle_test
     cusparse_legacy_sort_gpu
     cusparse_legacy_csr_sort_gpu
     cusparse_spsm_gpu
@@ -904,6 +906,7 @@ copy_source cuda/cusparse_api.c cuda/cusparse_api.c
 copy_source cuda/cusparse_internal.h cuda/cusparse_internal.h
 copy_source cuda/cusparse_legacy.c cuda/cusparse_legacy.c
 copy_source cuda/cusparse_bsrmm.c cuda/cusparse_bsrmm.c
+copy_source cuda/cusparse_bsrsv2.c cuda/cusparse_bsrsv2.c
 copy_source cuda/cusparse_legacy_sort.c cuda/cusparse_legacy_sort.c
 copy_source cuda/tests/cusparse_legacy_sort_gpu.c tests/cusparse_legacy_sort_gpu.c
 copy_source cuda/cusparse_spsm.c cuda/cusparse_spsm.c
@@ -926,6 +929,12 @@ copy_source cuda/tests/cusparse_bsrmm_official_abi.c tests/cusparse_bsrmm_offici
 copy_source cuda/tests/cusparse_bsrmm_oracle.c tests/cusparse_bsrmm_oracle.c
 copy_source cuda/tests/cusparse_bsrmm_oracle.h tests/cusparse_bsrmm_oracle.h
 copy_source cuda/tests/cusparse_bsrmm_oracle_test.c tests/cusparse_bsrmm_oracle_test.c
+copy_source cuda/tests/cusparse_bsrsv2_gpu.c tests/cusparse_bsrsv2_gpu.c
+copy_source cuda/tests/cusparse_bsrsv2_official_abi.c tests/cusparse_bsrsv2_official_abi.c
+copy_source cuda/tests/cusparse_bsrsv2_oracle.c tests/cusparse_bsrsv2_oracle.c
+copy_source cuda/tests/cusparse_bsrsv2_oracle.h tests/cusparse_bsrsv2_oracle.h
+copy_source cuda/tests/cusparse_bsrsv2_oracle_test.c tests/cusparse_bsrsv2_oracle_test.c
+copy_source cuda/tests/run_cusparse_bsrsv2_static_fixtures.sh tests/run_cusparse_bsrsv2_static_fixtures.sh 755
 copy_source cuda/tests/cusparse_legacy_descriptor_cpu.c tests/cusparse_legacy_descriptor_cpu.c
 copy_source cuda/tests/cusparse_legacy_official_abi.c tests/cusparse_legacy_official_abi.c
 copy_source cuda/cusparse_sddmm.c cuda/cusparse_sddmm.c
@@ -1065,6 +1074,11 @@ copy_source cuda/kernels/cusparse/bsr_product_abi.h cuda/kernels/cusparse/bsr_pr
 copy_source cuda/kernels/cusparse/bsrmm_expand.sm_86.ptx cuda/kernels/cusparse/bsrmm_expand.sm_86.ptx
 copy_source cuda/kernels/cusparse/bsrmm_expand.sm_86.cubin cuda/kernels/cusparse/bsrmm_expand.sm_86.cubin
 copy_source cuda/kernels/cusparse/rebuild-bsrmm.sh cuda/kernels/cusparse/rebuild-bsrmm.sh 755
+copy_source cuda/kernels/cusparse/bsrsv2.cu cuda/kernels/cusparse/bsrsv2.cu
+copy_source cuda/kernels/cusparse/bsrsv2_abi.h cuda/kernels/cusparse/bsrsv2_abi.h
+copy_source cuda/kernels/cusparse/bsrsv2.ptx cuda/kernels/cusparse/bsrsv2.ptx
+copy_source cuda/kernels/cusparse/bsrsv2.sm_86.cubin cuda/kernels/cusparse/bsrsv2.sm_86.cubin
+copy_source cuda/kernels/cusparse/rebuild-bsrsv2.sh cuda/kernels/cusparse/rebuild-bsrsv2.sh 755
 copy_source cuda/kernels/compile-cu-sm86-ptx.sh cuda/kernels/compile-cu-sm86-ptx.sh 755
 copy_source cuda/kernels/build-cu-app.sh cuda/kernels/build-cu-app.sh 755
 copy_source cuda/kernels/vector_add.sm_86.cubin cuda/kernels/vector_add.sm_86.cubin
@@ -2363,6 +2377,18 @@ for precision in f32 f64 c32 c64; do
         fail "cuSPARSE direct BSR product ABI verification failed: $entry"
 done
 
+bsrsv2_fixture="$REPO_ROOT/cuda/kernels/cusparse/bsrsv2"
+verify_sha256 "$bsrsv2_fixture.ptx" 0e5576e68aa3b6a9d130fce91441c2ba47bffcf60c0735ff3c216ecdce6167b7
+verify_sha256 "$bsrsv2_fixture.sm_86.cubin" cac91afbff5a2e847aab9451517064b84a2c1b760636789b175ad21194e062b2
+for spec in analysis solve_f32 solve_f64; do
+    entry="nvk_cusparse_bsrsv2_$spec"
+    verify_nvptx_fixture "$bsrsv2_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 112 \
+        --ptx "$bsrsv2_fixture.ptx" --cubin "$bsrsv2_fixture.sm_86.cubin" ||
+        fail "cuSPARSE BSRsv2 ABI verification failed: $entry"
+done
+
 sddmm_fixture="$REPO_ROOT/cuda/kernels/cusparse/sddmm"
 verify_sha256 "$sddmm_fixture.ptx" 9bee11716b5bcef9d9311b0dd893b57306811274545288e786b12973fcc6047b
 verify_sha256 "$sddmm_fixture.sm_86.cubin" dfdaf983d1722852a058f35b444b7f8b00f072cc4480b790a1530045a9bbe91c
@@ -2717,6 +2743,8 @@ From this extracted directory, run:
   ./bin/cusparse_legacy_gpu
   ./bin/cusparse_csrgeam2_gpu
   ./bin/cusparse_bsrmm_gpu
+  ./bin/cusparse_bsrsv2_gpu
+  ./bin/cusparse_bsrsv2_oracle_test
   ./bin/cusparse_legacy_sort_gpu
   ./bin/cusparse_legacy_csr_sort_gpu
   ./bin/cusparse_spsm_gpu
@@ -3436,6 +3464,8 @@ for relative_file in \
     bin/cusparse_legacy_gpu \
     bin/cusparse_csrgeam2_gpu \
     bin/cusparse_bsrmm_gpu \
+    bin/cusparse_bsrsv2_gpu \
+    bin/cusparse_bsrsv2_oracle_test \
     bin/cusparse_legacy_sort_gpu \
     bin/cusparse_legacy_csr_sort_gpu \
     bin/cusparse_spsm_gpu \
@@ -3452,6 +3482,12 @@ for relative_file in \
     tests/cusparse_bsrmm_oracle.c \
     tests/cusparse_bsrmm_oracle.h \
     tests/cusparse_bsrmm_oracle_test.c \
+    tests/cusparse_bsrsv2_gpu.c \
+    tests/cusparse_bsrsv2_official_abi.c \
+    tests/cusparse_bsrsv2_oracle.c \
+    tests/cusparse_bsrsv2_oracle.h \
+    tests/cusparse_bsrsv2_oracle_test.c \
+    tests/run_cusparse_bsrsv2_static_fixtures.sh \
     tests/cusparse_legacy_sort_gpu.c \
     tests/cusparse_legacy_csr_sort_gpu.c \
     tests/cusparse_legacy_csr_sort_official_abi.c \
@@ -3463,6 +3499,7 @@ for relative_file in \
     tests/cusparse_spsm_oracle_test.c \
     cuda/cusparse_spsm.c \
     cuda/cusparse_bsrmm.c \
+    cuda/cusparse_bsrsv2.c \
     cuda/kernels/cusparse/legacy_sort.sm_86.cubin \
     cuda/kernels/cusparse/legacy.sm_86.cubin \
     cuda/kernels/cusparse/bsrmm_expand.cu \
@@ -3470,6 +3507,11 @@ for relative_file in \
     cuda/kernels/cusparse/bsrmm_expand.sm_86.ptx \
     cuda/kernels/cusparse/bsrmm_expand.sm_86.cubin \
     cuda/kernels/cusparse/rebuild-bsrmm.sh \
+    cuda/kernels/cusparse/bsrsv2.cu \
+    cuda/kernels/cusparse/bsrsv2_abi.h \
+    cuda/kernels/cusparse/bsrsv2.ptx \
+    cuda/kernels/cusparse/bsrsv2.sm_86.cubin \
+    cuda/kernels/cusparse/rebuild-bsrsv2.sh \
     tests/cusparse_sddmm_gpu.c \
     cuda/kernels/cusparse/sddmm.sm_86.cubin \
     tests/cusparse_spsv.c \

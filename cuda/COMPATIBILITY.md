@@ -441,6 +441,16 @@ host and device scalars, output padding, zero beta with NaN destinations,
 and graph replay.
 [BSR regression](tests/cusparse_bsrmm_gpu.c)
 
+### cuSPARSE BSR triangular solve
+
+The legacy FP32 and FP64 BSRsv2 path factors full diagonal blocks with
+partial pivoting. It uses a caller-supplied device workspace for analysis
+and solve. The RTX 3080 tests cover the non-transposed solve on an explicit
+stream, zero- and one-based indexes, host and device pointer modes, dense
+diagonal blocks that require row swaps, unit diagonal, and structural and
+numerical zero pivots.
+[BSRsv2 hardware test](tests/cusparse_bsrsv2_gpu.c) · [CPU reference](tests/cusparse_bsrsv2_oracle_test.c)
+
 ### cuSPARSE CSR SpGEMM
 
 The staged descriptor, work-estimation, compute and copy APIs support
@@ -1249,9 +1259,8 @@ PyTorch CUDA objects and the Darwin linker for executables, dylibs and
 bundles. The ABI probe matches five `TensorBase::const_data_ptr` references
 against an Apple Clang C++ object. The patched PyTorch discovery probe loads
 the CUDA Runtime and cuDNN and verifies a 513-element GPU vector result.
-The link comparison over 348 fixed CUDA objects resolves four cuBLAS
-batched QR references in addition to the six cuSOLVER complex LU references
-resolved earlier. The link still has 111 unresolved symbols.
+The link comparison over 348 fixed CUDA objects resolves nine cuSPARSE
+BSRsv2 references. The link still has 102 unresolved symbols.
 [Build and test](tests/pytorch-toolchain/README.md)
 
 ### PyTorch ATen Hardshrink

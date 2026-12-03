@@ -19,6 +19,7 @@ SPSV_KERNEL = kernels/cusparse/spsv.sm_86.cubin
 SPARSE_LEGACY_KERNEL = kernels/cusparse/legacy.sm_86.cubin
 SPARSE_SDDMM_KERNEL = kernels/cusparse/sddmm.sm_86.cubin
 SPARSE_SORT_KERNEL = kernels/cusparse/legacy_sort.sm_86.cubin
+SPARSE_BSRSV2_KERNEL = kernels/cusparse/bsrsv2.sm_86.cubin
 SPMV_COO_KERNEL = kernels/cusparse/spmv_coo.sm_86.cubin
 SPMM_COO_KERNEL = kernels/cusparse/spmm_coo.sm_86.cubin
 SOLVER = $(OUT)/libcusolver_nvk.dylib
@@ -155,6 +156,7 @@ ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
 ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libcurand.dylib $(OUT)/libcusparse.dylib $(OUT)/libcusolver.dylib $(OUT)/libnvvm.dylib $(OUT)/libnvrtc.dylib $(OUT)/libnvJitLink.dylib
 
 .PHONY: all test test-device-reset test-driver-proc-address test-cudnn-pooling test-cudnn-norm test-cudnn-norm-frontend test-cudnn-norm-backward test-cudnn-norm-backward-frontend test-cudnn-sdpa test-cudnn-sdpa-frontend test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-cublas-geqrf-batched test-cusolver-lu test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
+.PHONY: test-cusparse-bsrsv2 test-cusparse-bsrsv2-static
 .PHONY: test-cusolver-qr test-nvrtc-extended test-nvrtc-pch-artifact
 all: $(OUT)/driver_copy2d $(OUT)/driver_copy2d_ptds $(OUT)/cusolver_potri $(OUT)/cublas_reductions_double $(OUT)/nvrtc_pch_artifact $(OUT)/cusolver_ormqr $(OUT)/driver_copy3d $(OUT)/driver_copy3d_ptds $(OUT)/cublas_vectors_double $(OUT)/cusparse_spsv $(OUT)/cusparse_spgemm $(OUT)/fft_plan_many $(OUT)/cudnn_tensor_utilities $(OUT)/cublas_reductions $(OUT)/cusolver_orgqr $(OUT)/cublas_vectors $(OUT)/cusparse_coo $(OUT)/fft_double $(OUT)/cudnn_op_tensor $(OUT)/cusolver_qr $(OUT)/nvrtc_extended_abi $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds $(OUT)/curand_philox
 all: $(OUT)/driver_vmm $(OUT)/runtime_graph_dependencies $(OUT)/graph_dot $(OUT)/fft_xt_workarea
@@ -171,7 +173,7 @@ all: $(OUT)/cudnn_b2b_causal_conv1d_gpu $(OUT)/cudnn_rnn_tanh_f32_cuda $(OUT)/cu
 all: $(OUT)/cublas_complex_gemv_gpu $(OUT)/cudnn_gnn_mha_gat_backward_cuda
 all: $(OUT)/cusolver_complex_geqrf_gpu
 all: $(OUT)/cuda_graph_exec_kernel_params $(OUT)/cuda_graph_exec_event_setters $(OUT)/cublas_trsm_typed_gpu $(OUT)/cusolver_complex_ungqr_gpu
-all: $(OUT)/cudnn_fft_causal_conv1d_gpu $(OUT)/cusparse_bsrmm_gpu $(OUT)/cusparse_csrgeam2_gpu
+all: $(OUT)/cudnn_fft_causal_conv1d_gpu $(OUT)/cusparse_bsrmm_gpu $(OUT)/cusparse_csrgeam2_gpu $(OUT)/cusparse_bsrsv2_gpu $(OUT)/cusparse_bsrsv2_oracle_test
 all: $(OUT)/cudnn_fft_causal_conv1d_backward_gpu $(OUT)/cudnn_legacy_fusedops_bn_finalize_gpu
 all: $(OUT)/cudnn_longfft_causal_conv1d_size_query $(OUT)/cudnn_longfft_causal_conv1d_gpu
 all: $(OUT)/cudnn_mha_training_projected_f32_gpu_regression
@@ -247,14 +249,15 @@ $(OUT)/curand_philox: tests/curand_philox.c include/curand.h $(OUT)/libcurand.dy
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
 	    $(LOCAL_LINK) -lcurand -lcudart $(LDFLAGS) -o "$@"
 
-$(SPARSE): Makefile cusparse_api.c cusparse_legacy.c cusparse_sddmm.c cusparse_internal.h kernels/cusparse/spmv_abi.h kernels/cusparse/spmm_abi.h kernels/cusparse/coo_abi.h kernels/cusparse/spsv_abi.h $(SPSV_KERNEL) kernels/cusparse/spgemm_abi.h $(SPGEMM_KERNEL) kernels/cusparse/legacy_abi.h $(SPARSE_LEGACY_KERNEL) kernels/cusparse/sddmm_abi.h $(SPARSE_SDDMM_KERNEL) include/cusparse.h include/library_types.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
+$(SPARSE): Makefile cusparse_api.c cusparse_legacy.c cusparse_sddmm.c cusparse_internal.h kernels/cusparse/spmv_abi.h kernels/cusparse/spmm_abi.h kernels/cusparse/coo_abi.h kernels/cusparse/spsv_abi.h $(SPSV_KERNEL) kernels/cusparse/spgemm_abi.h $(SPGEMM_KERNEL) kernels/cusparse/legacy_abi.h $(SPARSE_LEGACY_KERNEL) kernels/cusparse/sddmm_abi.h $(SPARSE_SDDMM_KERNEL) include/cusparse.h include/library_types.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB) cusparse_bsrsv2.c kernels/cusparse/bsrsv2_abi.h $(SPARSE_BSRSV2_KERNEL)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcusparse_nvk.dylib '-Wl,-exported_symbol,_cusparse*' \
-	    cusparse_api.c cusparse_legacy.c cusparse_sddmm.c cusparse_legacy_sort.c cusparse_spsm.c cusparse_bsrmm.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
+	    cusparse_api.c cusparse_legacy.c cusparse_sddmm.c cusparse_legacy_sort.c cusparse_spsm.c cusparse_bsrmm.c cusparse_bsrsv2.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
 $(SPARSE): cusparse_legacy_sort.c kernels/cusparse/legacy_sort_abi.h $(SPARSE_SORT_KERNEL)
 $(SPARSE): cusparse_spsm.c
 $(SPARSE): cusparse_bsrmm.c kernels/cusparse/bsrmm_expand.sm_86.cubin kernels/cusparse/bsr_product_abi.h
+$(SPARSE): cusparse_bsrsv2.c kernels/cusparse/bsrsv2_abi.h $(SPARSE_BSRSV2_KERNEL)
 
 $(OUT)/libcusparse.dylib: $(SPARSE)
 	ln -sfn libcusparse_nvk.dylib "$@"
@@ -277,6 +280,13 @@ $(OUT)/cusparse_csrgeam2_gpu: tests/cusparse_csrgeam2_gpu.c tests/cusparse_csrge
 $(OUT)/cusparse_bsrmm_gpu: tests/cusparse_bsrmm_gpu.c tests/cusparse_bsrmm_oracle.c tests/cusparse_bsrmm_oracle.h tests/cusparse_test_util.h include/cusparse.h $(OUT)/libcusparse.dylib $(OUT)/libcudart.dylib kernels/cusparse/bsrmm_expand.sm_86.cubin
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" tests/cusparse_bsrmm_oracle.c \
 	    $(LOCAL_LINK) -lcusparse -lcudart $(LDFLAGS) -o "$@"
+
+$(OUT)/cusparse_bsrsv2_gpu: tests/cusparse_bsrsv2_gpu.c tests/cusparse_bsrsv2_oracle.c tests/cusparse_bsrsv2_oracle.h tests/cusparse_test_util.h include/cusparse.h $(OUT)/libcusparse.dylib $(OUT)/libcudart.dylib $(SPARSE_BSRSV2_KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" tests/cusparse_bsrsv2_oracle.c \
+	    $(LOCAL_LINK) -lcusparse -lcudart $(LDFLAGS) -o "$@"
+
+$(OUT)/cusparse_bsrsv2_oracle_test: tests/cusparse_bsrsv2_oracle.c tests/cusparse_bsrsv2_oracle.h tests/cusparse_bsrsv2_oracle_test.c | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) tests/cusparse_bsrsv2_oracle.c tests/cusparse_bsrsv2_oracle_test.c -lm -o "$@"
 $(OUT)/cusparse_legacy_sort_gpu $(OUT)/cusparse_legacy_csr_sort_gpu: $(SPARSE_SORT_KERNEL)
 
 $(OUT)/cusparse_sddmm_gpu: tests/cusparse_sddmm_gpu.c tests/cusparse_sddmm_oracle.c tests/cusparse_sddmm_oracle.h tests/cusparse_test_util.h include/cusparse.h $(OUT)/libcusparse.dylib $(OUT)/libcudart.dylib $(SPARSE_SDDMM_KERNEL)
@@ -796,6 +806,11 @@ $(OUT)/occupancy: tests/occupancy.cpp $(OUT)/occupancy_kernel.o $(RUNTIME) $(LIB
 
 OFFICIAL_CUDA_RUNTIME_INCLUDE ?= build/official-headers/nvidia-cuda-runtime-cu12-12.9.79/nvidia/cuda_runtime/include
 OFFICIAL_CUDA_CRT_INCLUDE ?= build/official-headers/nvidia-cuda-nvcc-cu12-12.9.86/nvidia/cuda_nvcc/include
+OFFICIAL_CUSPARSE_INCLUDE ?= build/official-headers/cusparse-12.5.10.65
+CUDA_TOOLKIT_INCLUDE ?= $(OFFICIAL_CUDA_RUNTIME_INCLUDE)
+CUDA_LLVM_TOOLCHAIN_BIN ?= $(HOME)/Library/Application Support/GeekAudio/CUDA-LLVM-Toolchain/prefix/bin
+PTXJIT ?= $(abspath $(OUT)/ptxjit)
+LLC ?= $(CUDA_LLVM_TOOLCHAIN_BIN)/llc
 test-occupancy-oracle: $(OUT)/occupancy_kernel.o $(RUNTIME) $(LIB)
 	@test -f "$(OFFICIAL_CUDA_RUNTIME_INCLUDE)/cuda_occupancy.h" || \
 	    { echo 'set OFFICIAL_CUDA_RUNTIME_INCLUDE to the official CUDA 12.9 Runtime include directory' >&2; exit 1; }
@@ -807,6 +822,17 @@ test-occupancy-oracle: $(OUT)/occupancy_kernel.o $(RUNTIME) $(LIB)
 	    tests/occupancy.cpp $(OUT)/occupancy_kernel.o $(LOCAL_LINK) -lcudart_nvk \
 	    $(LDFLAGS) -o "$(OUT)/occupancy_oracle"
 	"$(OUT)/occupancy_oracle"
+
+test-cusparse-bsrsv2: $(OUT)/cusparse_bsrsv2_gpu $(OUT)/cusparse_bsrsv2_oracle_test
+	"$(OUT)/cusparse_bsrsv2_oracle_test"
+	NVK_CUSPARSE_BSRSV2_CUBIN="$(abspath $(SPARSE_BSRSV2_KERNEL))" "$(OUT)/cusparse_bsrsv2_gpu"
+
+test-cusparse-bsrsv2-static: $(OUT)/ptxjit
+	OFFICIAL_CUSPARSE_INCLUDE="$(abspath $(OFFICIAL_CUSPARSE_INCLUDE))" \
+	CUDA_TOOLKIT_INCLUDE="$(abspath $(CUDA_TOOLKIT_INCLUDE))" \
+	CUDA_LLVM_TOOLCHAIN_BIN="$(CUDA_LLVM_TOOLCHAIN_BIN)" \
+	PTXJIT="$(PTXJIT)" NVJITLINK="$(NVJITLINK)" LLC="$(LLC)" \
+	    ./tests/run_cusparse_bsrsv2_static_fixtures.sh "$(OUT)/cusparse-bsrsv2-static"
 
 $(CLANG_HOST_STUB) $(OUT)/stream_events.o $(OUT)/async_memory.o: $(OUT)/%.o: tests/%.cu tests/clang_host_compat.h $(CLANG_HOST_FATBIN) include/cuda.h include/cuda_runtime.h include/cuda_runtime_api.h cuda_subset.h | $(OUT)
 	$(CXX) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -x cuda --cuda-host-only --cuda-gpu-arch=sm_86 \
@@ -965,6 +991,8 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUSPARSE_LEGACY_CUBIN="$(abspath $(SPARSE_LEGACY_KERNEL))" "$(OUT)/cusparse_legacy_gpu"
 	NVK_CUSPARSE_LEGACY_CUBIN="$(abspath $(SPARSE_LEGACY_KERNEL))" "$(OUT)/cusparse_csrgeam2_gpu"
 	NVK_CUSPARSE_BSRMM_CUBIN="$(abspath kernels/cusparse/bsrmm_expand.sm_86.cubin)" "$(OUT)/cusparse_bsrmm_gpu"
+	"$(OUT)/cusparse_bsrsv2_oracle_test"
+	NVK_CUSPARSE_BSRSV2_CUBIN="$(abspath $(SPARSE_BSRSV2_KERNEL))" "$(OUT)/cusparse_bsrsv2_gpu"
 	NVK_CUSPARSE_SDDMM_CUBIN="$(abspath $(SPARSE_SDDMM_KERNEL))" "$(OUT)/cusparse_sddmm_gpu"
 	NVK_CUSPARSE_SPSV_CUBIN="$(abspath $(SPSV_KERNEL))" "$(OUT)/cusparse_spsm_gpu"
 	NVK_CUSPARSE_SORT_CUBIN="$(abspath $(SPARSE_SORT_KERNEL))" "$(OUT)/cusparse_legacy_sort_gpu"

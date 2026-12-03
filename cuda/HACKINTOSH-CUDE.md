@@ -10,9 +10,9 @@ Experimental CUDA and cuDNN compatibility SDK for Intel macOS with NVIDIA `sm_86
 | --- | --- |
 | CUDA Driver／Runtime | 显存、流、事件、CUDA Graph 捕获／回放、图节点删除、可执行图的事件更新及同一上下文内的异签名内核替换、源图与可执行图的子图参数更新、子图嵌套、克隆与 DOT 导出、`sm_86` 内核加载、跨模块设备函数调用，以及 `__device__`／`__constant__` 符号查询和拷贝。符号回归覆盖传统默认流与每线程默认流。 |
 | cuDNN 9.28.1 | 公开 C API 导出 **236 / 239**，剩余 3 个。RTX 3080 已验证 FP32／FP64／FP16／BF16 FFT 因果一维卷积前向和 FP32 反向、FP32 长 FFT 前后向、传统 FusedOps 的 FP32 BN 推理统计合成、传统 MHA 的 FP32 推理及单 beam 下带 Q/K/V 投影的训练，以及 FP32 TANH RNN 和 LSTM 推理与训练、动态编译的 FP32 TANH 推理、GNN、CTC 和二维 Spatial Transformer 的部分配置。具体范围见兼容性矩阵。 |
-| CUDA 数学库与编译接口 | 已验证 cuBLAS FP64 与 C32／C64 GEMM、跨步批处理、复数点积和 GEMV、实数与复数 TRSM，以及四种精度的批量 LU 和 QR，cuSOLVER 实数和复数 QR（含通用接口、显式 Q 构造以及应用 Q）、LU 和 Cholesky（含批量接口），cuFFT Xt 单设备 FP32／FP64 变换，以及 cuSPARSE CSRGEAM2、四种精度的 BSRMM 与 BSRMV、SDDMM、SpSM、CSR／COO 稳定排序和 COO 转 CSR 行偏移。另有 cuBLASLt、cuRAND、NVRTC、NVVM 和 nvJitLink 的部分接口。 |
+| CUDA 数学库与编译接口 | 已验证 cuBLAS FP64 与 C32／C64 GEMM、跨步批处理、复数点积和 GEMV、实数与复数 TRSM，以及四种精度的批量 LU 和 QR，cuSOLVER 实数和复数 QR（含通用接口、显式 Q 构造以及应用 Q）、LU 和 Cholesky（含批量接口），cuFFT Xt 单设备 FP32／FP64 变换，以及 cuSPARSE CSRGEAM2、四种精度的 BSRMM 与 BSRMV、FP32／FP64 BSRsv2、SDDMM、SpSM、CSR／COO 稳定排序和 COO 转 CSR 行偏移。另有 cuBLASLt、cuRAND、NVRTC、NVVM 和 nvJitLink 的部分接口。 |
 | llama.cpp | Qwen3-8B Q4_K_M 的 **37 / 37 层**在 RTX 3080 上运行。中文和英文测试分别完成 81 和 69 次 CUDA Graph 启动，生成文本与各自关闭 CUDA Graph 的对照一致。 |
-| PyTorch 2.8 | Apple Clang 与 CUDA 宿主对象的 `TensorBase` ABI 已比对通过。CMake 可构建 Mach-O CUDA 可执行文件、动态库和 bundle，cuDNN 探针在 RTX 3080 上通过。已验证部分 ATen 前向和反向运算。固定 348 个目标文件的链接对照确认四种精度的 cuBLAS 批量 QR 消除了 4 个未解析符号，剩余 111 个。完整 `libtorch_cuda` 链接和 Python `torch.cuda` 仍在推进。 |
+| PyTorch 2.8 | Apple Clang 与 CUDA 宿主对象的 `TensorBase` ABI 已比对通过。CMake 可构建 Mach-O CUDA 可执行文件、动态库和 bundle，cuDNN 探针在 RTX 3080 上通过。已验证部分 ATen 前向和反向运算。固定 348 个目标文件的链接对照确认 FP32／FP64 BSRsv2 消除了 9 个未解析符号，剩余 102 个。完整 `libtorch_cuda` 链接和 Python `torch.cuda` 仍在推进。 |
 
 [兼容性矩阵与硬件证据](cuda/COMPATIBILITY.md) · [设备符号测试](cuda/tests/device_globals/README.md) · [llama.cpp 构建与验证](cuda/tests/ggml-graph/README.md)
 

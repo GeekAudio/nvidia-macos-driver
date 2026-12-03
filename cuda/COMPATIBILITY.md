@@ -625,6 +625,16 @@ addition and passed result and guard checks on the RTX 3080. Runtime
 registration retains its uncompressed sm_86 cubin requirement.
 [Fixture test](tests/test_module_fatbin.py)
 
+### CMake client using the CUDA SDK compiler
+
+CMake 4.5.1 built a native x86-64 Mach-O client with an SDK
+`compile-cu-object` custom command and linked with strict undefined-symbol
+checks. The client matched all 513 CUDA vector-add results on the RTX 3080.
+CMake's stock CUDA language initialization with Clang still requires an
+`nvcc` toolkit discovery path. The stock PyTorch 2.8 configure also uses
+FindCUDA and compares compiler and toolkit versions. Full PyTorch CUDA
+configuration remains open. [CMake toolchain probe](tests/pytorch-toolchain/README.md)
+
 ### CUDA device globals inside cubins
 
 An sm_86 module with initialized writable and constant data returned

@@ -2550,8 +2550,9 @@ pointwise_fixture="$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32"
 verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_f32
 verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_strided_v3
 verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_strided_value_v1
-verify_sha256 "$pointwise_fixture.ptx" 3fef1938ca22ce28d10a577c3a86d0f5e520ab288db92fee61352f31a87977a3
-verify_sha256 "$pointwise_fixture.sm_86.cubin" 06edd4fe13e61d69c0b63d6228d52f81c346ed24d7d5708c950505231cf12734
+verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_predicate_v1
+verify_sha256 "$pointwise_fixture.ptx" 300c6fbca1aac79b31b5d132fa73219e34ce0a52bcd86f33679a76048f57d50f
+verify_sha256 "$pointwise_fixture.sm_86.cubin" 95351b0f48a7f7742d4c8f1945ab4f2d9f069dc45952fb11f32fdb9d5fb26de0
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_pointwise_strided_v3 --parameter-size 160 \
     --ptx "$pointwise_fixture.ptx" --cubin "$pointwise_fixture.sm_86.cubin" ||
@@ -2560,6 +2561,10 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_pointwise_strided_value_v1 --parameter-size 160 \
     --ptx "$pointwise_fixture.ptx" --cubin "$pointwise_fixture.sm_86.cubin" ||
     fail 'cuDNN by-value strided pointwise PTX/cubin ABI verification failed'
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_pointwise_predicate_v1 --parameter-size 160 \
+    --ptx "$pointwise_fixture.ptx" --cubin "$pointwise_fixture.sm_86.cubin" ||
+    fail 'cuDNN packed predicate pointwise PTX/cubin ABI verification failed'
 spmv_fixture="$REPO_ROOT/cuda/kernels/cusparse/spmv"
 verify_nvptx_fixture "$spmv_fixture.ptx" nvk_cusparse_spmv
 verify_sha256 "$spmv_fixture.ptx" 82712766492255a9ad974ef8c3ef6f86de72e2a50dd08f456492166fd2560181
@@ -3215,6 +3220,7 @@ FindEx overwrites the caller's destination tensor. Backward-bias performs FP32 r
 FP32/FP16/BF16 input. It also provides FP32 softmax forward/backward for INSTANCE and
 CHANNEL modes, FP32/FP16/BF16 2D and 3D pooling forward/backward and FP32 rank-4 batch normalization inference and training with input and parameter gradients. The Backend API executes FP32/FP16/BF16 convolution, supports FP32 destinations
 from narrow convolution inputs, and provides mixed-storage pointwise operations,
+INT32 index generation and comparisons with packed predicates, binary selection,
 FP32 matrix multiplication, FP32/FP16/BF16 2D and 3D Resample pooling and batch normalization inference and training graphs. See tests/cudnn_graph.c for
 examples of batch broadcasting, pitched matrices and virtual intermediates.
 The kernel rebuild script verifies the sm_86 legacy pooling and Backend

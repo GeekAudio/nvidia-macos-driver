@@ -283,10 +283,20 @@ static bool checked_tensor_bytes(nvk_cudnn_tensor_view *tensor, size_t width)
             return false;
         last_element += extent * stride;
     }
-    if (last_element == UINT64_MAX ||
-        last_element + 1u > SIZE_MAX / width)
-        return false;
-    tensor->storage_bytes = (size_t)(last_element + 1u) * width;
+    if (tensor->data_type == CUDNN_DATA_BOOLEAN) {
+        if (last_element == UINT64_MAX)
+            return false;
+        const uint64_t bits = last_element + 1u;
+        const uint64_t bytes = bits / 8u + (bits % 8u != 0);
+        if (bytes > SIZE_MAX)
+            return false;
+        tensor->storage_bytes = (size_t)bytes;
+    } else {
+        if (last_element == UINT64_MAX ||
+            last_element + 1u > SIZE_MAX / width)
+            return false;
+        tensor->storage_bytes = (size_t)(last_element + 1u) * width;
+    }
     return true;
 }
 
@@ -329,9 +339,11 @@ static bool tensor_has_nonoverlapping_positive_strides(
     return true;
 }
 
-static cudnnStatus_t read_tensor(cudnnBackendDescriptor_t descriptor, bool index_tensor,
-                                 bool allow_smaller_float,
-                                 nvk_cudnn_tensor_view *tensor)
+static cudnnStatus_t read_tensor_internal(cudnnBackendDescriptor_t descriptor,
+                                          bool index_tensor,
+                                          bool allow_smaller_float,
+                                          bool allow_packed_boolean,
+                                          nvk_cudnn_tensor_view *tensor)
 {
     struct cudnnBackendDescriptorStruct *entry = NULL;
     cudnnStatus_t status = nvk_cudnn_backend_lookup(
@@ -355,6 +367,11 @@ static cudnnStatus_t read_tensor(cudnnBackendDescriptor_t descriptor, bool index
     size_t width = nvk_cudnn_float_storage_bytes(tensor->data_type);
     if (index_tensor)
         width = nvk_cudnn_index_width(tensor->data_type);
+    else if (tensor->data_type == CUDNN_DATA_BOOLEAN) {
+        if (!allow_packed_boolean)
+            return CUDNN_STATUS_NOT_SUPPORTED;
+        width = 1;
+    }
     else if (!allow_smaller_float && tensor->data_type != CUDNN_DATA_FLOAT)
         return CUDNN_STATUS_NOT_SUPPORTED;
     if (!width)
@@ -406,6 +423,14 @@ static cudnnStatus_t read_tensor(cudnnBackendDescriptor_t descriptor, bool index
     tensor->present = true;
     return checked_tensor_bytes(tensor, width) ? CUDNN_STATUS_SUCCESS
                                         : CUDNN_STATUS_BAD_PARAM;
+}
+
+static cudnnStatus_t read_tensor(cudnnBackendDescriptor_t descriptor,
+                                 bool index_tensor, bool allow_smaller_float,
+                                 nvk_cudnn_tensor_view *tensor)
+{
+    return read_tensor_internal(descriptor, index_tensor, allow_smaller_float,
+                                false, tensor);
 }
 
 static bool tensor_metadata_equal(const nvk_cudnn_tensor_view *left,
@@ -1036,6 +1061,21 @@ static cudnnStatus_t read_sdpa_softmax(
                                 false, stats_log2);
 }
 
+static bool pointwise_mode_is_comparison(cudnnPointwiseMode_t mode)
+{
+    return mode == CUDNN_POINTWISE_CMP_EQ || mode == CUDNN_POINTWISE_CMP_NEQ ||
+           mode == CUDNN_POINTWISE_CMP_GT || mode == CUDNN_POINTWISE_CMP_GE ||
+           mode == CUDNN_POINTWISE_CMP_LT || mode == CUDNN_POINTWISE_CMP_LE;
+}
+
+static bool pointwise_mode_is_float_binary(cudnnPointwiseMode_t mode)
+{
+    return mode == CUDNN_POINTWISE_ADD || mode == CUDNN_POINTWISE_MUL ||
+           mode == CUDNN_POINTWISE_SUB || mode == CUDNN_POINTWISE_DIV ||
+           mode == CUDNN_POINTWISE_MIN || mode == CUDNN_POINTWISE_MAX ||
+           mode == CUDNN_POINTWISE_BINARY_SELECT;
+}
+
 static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                                     cudnnBackendDescriptorType_t type,
                                     nvk_graph_node *node,
@@ -1161,14 +1201,36 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                 node->view.pointwise_mode != CUDNN_POINTWISE_TANH_FWD &&
                 node->view.pointwise_mode != CUDNN_POINTWISE_SIGMOID_FWD &&
                 node->view.pointwise_mode != CUDNN_POINTWISE_ELU_FWD &&
-                node->view.pointwise_mode != CUDNN_POINTWISE_SWISH_FWD)
+                node->view.pointwise_mode != CUDNN_POINTWISE_SWISH_FWD &&
+                !pointwise_mode_is_comparison(node->view.pointwise_mode) &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_GEN_INDEX &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_BINARY_SELECT)
                 return CUDNN_STATUS_NOT_SUPPORTED;
             status = nvk_cudnn_backend_get_attribute_data(
                 pointwise_descriptor, CUDNN_ATTR_POINTWISE_MATH_PREC,
                 CUDNN_TYPE_DATA_TYPE, &values, &count);
-            if (status != CUDNN_STATUS_SUCCESS || !values || count != 1 ||
-                *(const cudnnDataType_t *)values != CUDNN_DATA_FLOAT)
+            if (status != CUDNN_STATUS_SUCCESS || !values || count != 1)
                 return CUDNN_STATUS_NOT_SUPPORTED;
+            const cudnnDataType_t pointwise_compute_type =
+                *(const cudnnDataType_t *)values;
+            if (node->view.pointwise_mode == CUDNN_POINTWISE_GEN_INDEX) {
+                if (pointwise_compute_type != CUDNN_DATA_FLOAT &&
+                    pointwise_compute_type != CUDNN_DATA_INT32)
+                    return CUDNN_STATUS_NOT_SUPPORTED;
+                int64_t axis = 0;
+                status = get_scalar_int64(pointwise_descriptor,
+                                          CUDNN_ATTR_POINTWISE_AXIS, &axis);
+                if (status != CUDNN_STATUS_SUCCESS || axis < INT32_MIN ||
+                    axis > INT32_MAX)
+                    return CUDNN_STATUS_BAD_PARAM;
+                node->view.pointwise_axis = (int32_t)axis;
+            } else if (pointwise_mode_is_comparison(node->view.pointwise_mode)) {
+                if (pointwise_compute_type != CUDNN_DATA_BOOLEAN &&
+                    pointwise_compute_type != CUDNN_DATA_INT32)
+                    return CUDNN_STATUS_NOT_SUPPORTED;
+            } else if (pointwise_compute_type != CUDNN_DATA_FLOAT) {
+                return CUDNN_STATUS_NOT_SUPPORTED;
+            }
             status = nvk_cudnn_backend_get_attribute_data(
                 pointwise_descriptor, CUDNN_ATTR_POINTWISE_NAN_PROPAGATION,
                 CUDNN_TYPE_NAN_PROPOGATION, &values, &count);
@@ -1219,13 +1281,18 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                                         1.0f, &node->view.alpha2);
             if (status != CUDNN_STATUS_SUCCESS)
                 return status;
-            const bool binary =
-                node->view.pointwise_mode == CUDNN_POINTWISE_ADD ||
-                node->view.pointwise_mode == CUDNN_POINTWISE_MUL ||
-                node->view.pointwise_mode == CUDNN_POINTWISE_SUB ||
-                node->view.pointwise_mode == CUDNN_POINTWISE_DIV ||
-                node->view.pointwise_mode == CUDNN_POINTWISE_MIN ||
-                node->view.pointwise_mode == CUDNN_POINTWISE_MAX;
+            const bool binary = pointwise_mode_is_float_binary(
+                                    node->view.pointwise_mode) ||
+                                pointwise_mode_is_comparison(
+                                    node->view.pointwise_mode);
+            const bool has_predicate =
+                node->view.pointwise_mode == CUDNN_POINTWISE_BINARY_SELECT;
+            if (has_predicate &&
+                get_one_descriptor(descriptor,
+                                   CUDNN_ATTR_OPERATION_POINTWISE_TDESC,
+                                   &tensor_descriptors[NVK_CUDNN_GRAPH_POINTWISE_T]) !=
+                    CUDNN_STATUS_SUCCESS)
+                return CUDNN_STATUS_BAD_PARAM;
             if (binary &&
                 get_one_descriptor(descriptor,
                                    CUDNN_ATTR_OPERATION_POINTWISE_BDESC,
@@ -1235,6 +1302,16 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
             if (!binary) {
                 status = nvk_cudnn_backend_get_attribute_data(
                     descriptor, CUDNN_ATTR_OPERATION_POINTWISE_BDESC,
+                    CUDNN_TYPE_BACKEND_DESCRIPTOR, &values, &count);
+                if (status == CUDNN_STATUS_SUCCESS)
+                    return CUDNN_STATUS_BAD_PARAM;
+                if (status != CUDNN_STATUS_BAD_PARAM &&
+                    status != CUDNN_STATUS_NOT_SUPPORTED)
+                    return status;
+            }
+            if (!has_predicate) {
+                status = nvk_cudnn_backend_get_attribute_data(
+                    descriptor, CUDNN_ATTR_OPERATION_POINTWISE_TDESC,
                     CUDNN_TYPE_BACKEND_DESCRIPTOR, &values, &count);
                 if (status == CUDNN_STATUS_SUCCESS)
                     return CUDNN_STATUS_BAD_PARAM;
@@ -1573,6 +1650,14 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
             role == NVK_CUDNN_GRAPH_SDPA_RIGHT_BOUND ||
             role == NVK_CUDNN_GRAPH_SDPA_LEFT_SEQ_Q || role == NVK_CUDNN_GRAPH_SDPA_LEFT_SEQ_KV ||
             role == NVK_CUDNN_GRAPH_SDPA_RIGHT_SEQ_Q || role == NVK_CUDNN_GRAPH_SDPA_RIGHT_SEQ_KV;
+        if (node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE) {
+            const cudnnPointwiseMode_t mode = node->view.pointwise_mode;
+            integer_tensor |=
+                (mode == CUDNN_POINTWISE_GEN_INDEX &&
+                 role == NVK_CUDNN_GRAPH_Y) ||
+                (pointwise_mode_is_comparison(mode) &&
+                 (role == NVK_CUDNN_GRAPH_X || role == NVK_CUDNN_GRAPH_B));
+        }
         if (role == NVK_CUDNN_GRAPH_SDPA_LEFT_BOUND) {
             const void *data_type = NULL;
             int64_t count = 0;
@@ -1582,21 +1667,24 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                 return status;
             integer_tensor = *(const cudnnDataType_t *)data_type == CUDNN_DATA_INT32;
         }
-        status = read_tensor(tensor_descriptors[role], integer_tensor,
-                             resample || convolution_descriptor != NULL ||
-                             node->view.op_kind == NVK_CUDNN_GRAPH_MATMUL ||
-                             node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE ||
-                             feature_norm || sdpa, &tensor);
+        const bool pointwise_predicate_tensor =
+            node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE &&
+            ((pointwise_mode_is_comparison(node->view.pointwise_mode) &&
+              role == NVK_CUDNN_GRAPH_Y) ||
+             (node->view.pointwise_mode == CUDNN_POINTWISE_BINARY_SELECT &&
+              role == NVK_CUDNN_GRAPH_POINTWISE_T));
+        status = read_tensor_internal(
+            tensor_descriptors[role], integer_tensor,
+            resample || convolution_descriptor != NULL ||
+                node->view.op_kind == NVK_CUDNN_GRAPH_MATMUL ||
+                node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE ||
+                feature_norm || sdpa,
+            pointwise_predicate_tensor, &tensor);
         if (status != CUDNN_STATUS_SUCCESS)
             return status;
         const bool pointwise_binary =
             node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE &&
-            (node->view.pointwise_mode == CUDNN_POINTWISE_ADD ||
-             node->view.pointwise_mode == CUDNN_POINTWISE_MUL ||
-             node->view.pointwise_mode == CUDNN_POINTWISE_SUB ||
-             node->view.pointwise_mode == CUDNN_POINTWISE_DIV ||
-             node->view.pointwise_mode == CUDNN_POINTWISE_MIN ||
-             node->view.pointwise_mode == CUDNN_POINTWISE_MAX);
+            pointwise_mode_is_float_binary(node->view.pointwise_mode);
         const bool pointwise_host_value = pointwise_binary && role < 2;
         const bool host_scalar =
             (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING && (role == 6 || role == 7)) ||
@@ -1687,28 +1775,133 @@ static cudnnStatus_t validate_convolution_node(
     return CUDNN_STATUS_SUCCESS;
 }
 
+static bool pointwise_input_broadcasts(const nvk_cudnn_tensor_view *input,
+                                       const nvk_cudnn_tensor_view *output)
+{
+    if (!input->present)
+        return false;
+    if (input->is_by_value) {
+        if (input->is_virtual || input->data_type != CUDNN_DATA_FLOAT)
+            return false;
+        for (int axis = 0; axis < input->rank; ++axis)
+            if (input->dimensions[axis] != 1)
+                return false;
+        return true;
+    }
+    if (input->rank != output->rank)
+        return false;
+    for (int axis = 0; axis < output->rank; ++axis)
+        if (input->dimensions[axis] != output->dimensions[axis] &&
+            input->dimensions[axis] != 1)
+            return false;
+    return true;
+}
+
+static bool pointwise_float_input_matches_output(
+    const nvk_cudnn_tensor_view *input, const nvk_cudnn_tensor_view *output)
+{
+    if (!nvk_cudnn_float_storage_bytes(output->data_type))
+        return false;
+    if (input->is_by_value)
+        return !input->is_virtual && input->data_type == CUDNN_DATA_FLOAT;
+    return input->data_type == output->data_type;
+}
+
+static bool pointwise_dense_row_major(const nvk_cudnn_tensor_view *tensor)
+{
+    uint64_t expected_stride = 1;
+    for (int axis = tensor->rank - 1; axis >= 0; --axis) {
+        if (tensor->dimensions[axis] > 1 &&
+            (uint64_t)tensor->strides[axis] != expected_stride)
+            return false;
+        const uint64_t dimension = (uint64_t)tensor->dimensions[axis];
+        if (dimension && expected_stride > UINT64_MAX / dimension)
+            return false;
+        expected_stride *= dimension;
+    }
+    return true;
+}
+
 static cudnnStatus_t validate_pointwise_node(const nvk_cudnn_graph_node_view *node)
 {
+    const cudnnPointwiseMode_t mode = node->pointwise_mode;
     const int rank = node->y.rank;
+    const bool generate_index = mode == CUDNN_POINTWISE_GEN_INDEX;
+    const bool comparison = pointwise_mode_is_comparison(mode);
+    const bool select = mode == CUDNN_POINTWISE_BINARY_SELECT;
     const bool binary = node->pointwise_mode == CUDNN_POINTWISE_ADD ||
                         node->pointwise_mode == CUDNN_POINTWISE_MUL ||
                         node->pointwise_mode == CUDNN_POINTWISE_SUB ||
                         node->pointwise_mode == CUDNN_POINTWISE_DIV ||
                         node->pointwise_mode == CUDNN_POINTWISE_MIN ||
                         node->pointwise_mode == CUDNN_POINTWISE_MAX;
-    if (!node->x.present || !node->y.present || rank < 3 || rank > 5 ||
-        node->x.rank != rank || (binary && node->b.rank != rank) ||
+    const bool any_binary = binary || comparison || select;
+    const bool rank_supported = rank >= 2 && rank <= 5;
+    if (!node->x.present || !node->y.present || !rank_supported ||
         !tensor_has_nonoverlapping_positive_strides(&node->y))
         return CUDNN_STATUS_NOT_SUPPORTED;
-    if (binary != node->b.present)
-        return CUDNN_STATUS_BAD_PARAM;
-    for (int axis = 0; axis < rank; ++axis) {
-        if ((node->x.dimensions[axis] != node->y.dimensions[axis] &&
-             node->x.dimensions[axis] != 1) ||
-            (binary && node->b.dimensions[axis] != node->y.dimensions[axis] &&
-             node->b.dimensions[axis] != 1))
-            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+
+    if (!generate_index && !comparison && !select && rank < 3)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+
+    if (generate_index) {
+        if (node->b.present || node->pointwise_t.present || node->x.is_by_value ||
+            node->y.is_by_value ||
+            node->x.rank != rank ||
+            !nvk_cudnn_float_storage_bytes(node->x.data_type) ||
+            node->y.data_type != CUDNN_DATA_INT32 || node->pointwise_axis < 0 ||
+            node->pointwise_axis >= rank || node->alpha1 != 1.0f ||
+            node->alpha2 != 1.0f)
+            return CUDNN_STATUS_NOT_SUPPORTED;
+        for (int axis = 0; axis < rank; ++axis)
+            if (node->x.dimensions[axis] != node->y.dimensions[axis])
+                return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+        if (node->x.dimensions[node->pointwise_axis] >
+            (int64_t)INT32_MAX + 1)
+            return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+        return CUDNN_STATUS_SUCCESS;
     }
+
+    if (any_binary != node->b.present)
+        return CUDNN_STATUS_BAD_PARAM;
+    if (select != node->pointwise_t.present)
+        return CUDNN_STATUS_BAD_PARAM;
+
+    if (comparison) {
+        if (node->x.is_by_value || node->b.is_by_value ||
+            node->y.is_by_value ||
+            node->x.rank != rank || node->b.rank != rank ||
+            node->x.data_type != CUDNN_DATA_INT32 ||
+            node->b.data_type != CUDNN_DATA_INT32 ||
+            node->y.data_type != CUDNN_DATA_BOOLEAN ||
+            !pointwise_dense_row_major(&node->y) ||
+            node->alpha1 != 1.0f || node->alpha2 != 1.0f)
+            return CUDNN_STATUS_NOT_SUPPORTED;
+    } else if (select) {
+        if (node->pointwise_t.data_type != CUDNN_DATA_BOOLEAN ||
+            node->pointwise_t.is_by_value || node->pointwise_t.rank != rank ||
+            !pointwise_float_input_matches_output(&node->x, &node->y) ||
+            !pointwise_float_input_matches_output(&node->b, &node->y) ||
+            node->alpha1 != 1.0f || node->alpha2 != 1.0f)
+            return CUDNN_STATUS_NOT_SUPPORTED;
+    } else {
+        if (node->x.rank != rank || (binary && node->b.rank != rank) ||
+            !nvk_cudnn_float_storage_bytes(node->x.data_type) ||
+            !nvk_cudnn_float_storage_bytes(node->y.data_type) ||
+            (binary && !nvk_cudnn_float_storage_bytes(node->b.data_type)))
+            return CUDNN_STATUS_NOT_SUPPORTED;
+    }
+
+    if (binary || comparison || select) {
+        if (!pointwise_input_broadcasts(&node->x, &node->y) ||
+            !pointwise_input_broadcasts(&node->b, &node->y))
+            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+        if (select && !pointwise_input_broadcasts(&node->pointwise_t, &node->y))
+            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    } else if (!pointwise_input_broadcasts(&node->x, &node->y)) {
+        return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    }
+
     if (node->nan_propagation != 0 && node->nan_propagation != 1)
         return CUDNN_STATUS_NOT_SUPPORTED;
     return CUDNN_STATUS_SUCCESS;
@@ -3346,6 +3539,8 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
             input_roles[input_count++] = 0;
             if (node->tensor_indices[1] >= 0)
                 input_roles[input_count++] = 1;
+            if (node->tensor_indices[NVK_CUDNN_GRAPH_POINTWISE_T] >= 0)
+                input_roles[input_count++] = NVK_CUDNN_GRAPH_POINTWISE_T;
             break;
         default:
             status = CUDNN_STATUS_NOT_SUPPORTED;

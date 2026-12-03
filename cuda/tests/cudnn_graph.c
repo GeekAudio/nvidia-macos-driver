@@ -246,6 +246,47 @@ static cudnnBackendDescriptor_t make_pointwise(
     return pointwise;
 }
 
+static cudnnBackendDescriptor_t make_pointwise_compute(
+    GraphResources *resources, cudnnPointwiseMode_t mode,
+    cudnnDataType_t compute_type)
+{
+    cudnnBackendDescriptor_t pointwise = NULL;
+    if (create_descriptor(resources, CUDNN_BACKEND_POINTWISE_DESCRIPTOR,
+                          &pointwise) != CUDNN_STATUS_SUCCESS)
+        return NULL;
+    if (cudnnBackendSetAttribute(pointwise, CUDNN_ATTR_POINTWISE_MODE,
+                                 CUDNN_TYPE_POINTWISE_MODE, 1,
+                                 &mode) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendSetAttribute(pointwise, CUDNN_ATTR_POINTWISE_MATH_PREC,
+                                 CUDNN_TYPE_DATA_TYPE, 1,
+                                 &compute_type) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendFinalize(pointwise) != CUDNN_STATUS_SUCCESS)
+        return NULL;
+    return pointwise;
+}
+
+static cudnnBackendDescriptor_t make_pointwise_axis(
+    GraphResources *resources, cudnnPointwiseMode_t mode,
+    cudnnDataType_t compute_type, int64_t axis)
+{
+    cudnnBackendDescriptor_t pointwise = NULL;
+    if (create_descriptor(resources, CUDNN_BACKEND_POINTWISE_DESCRIPTOR,
+                          &pointwise) != CUDNN_STATUS_SUCCESS)
+        return NULL;
+    if (cudnnBackendSetAttribute(pointwise, CUDNN_ATTR_POINTWISE_MODE,
+                                 CUDNN_TYPE_POINTWISE_MODE, 1,
+                                 &mode) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendSetAttribute(pointwise, CUDNN_ATTR_POINTWISE_MATH_PREC,
+                                 CUDNN_TYPE_DATA_TYPE, 1,
+                                 &compute_type) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendSetAttribute(pointwise, CUDNN_ATTR_POINTWISE_AXIS,
+                                 CUDNN_TYPE_INT64, 1,
+                                 &axis) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendFinalize(pointwise) != CUDNN_STATUS_SUCCESS)
+        return NULL;
+    return pointwise;
+}
+
 static cudnnBackendDescriptor_t make_pointwise_operation(
     GraphResources *resources, cudnnBackendDescriptor_t pointwise,
     cudnnBackendDescriptor_t x, cudnnBackendDescriptor_t b,
@@ -284,6 +325,86 @@ static cudnnBackendDescriptor_t make_pointwise_operation(
         cudnnBackendFinalize(operation) != CUDNN_STATUS_SUCCESS)
         return NULL;
     return operation;
+}
+
+static cudnnBackendDescriptor_t make_pointwise_select_operation(
+    GraphResources *resources, cudnnBackendDescriptor_t pointwise,
+    cudnnBackendDescriptor_t x, cudnnBackendDescriptor_t b,
+    cudnnBackendDescriptor_t t, cudnnBackendDescriptor_t y)
+{
+    cudnnBackendDescriptor_t operation = NULL;
+    float alpha1 = 1.0f;
+    float alpha2 = 1.0f;
+    if (create_descriptor(resources,
+                          CUDNN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR,
+                          &operation) != CUDNN_STATUS_SUCCESS)
+        return NULL;
+    if (cudnnBackendSetAttribute(
+            operation, CUDNN_ATTR_OPERATION_POINTWISE_PW_DESCRIPTOR,
+            CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &pointwise) !=
+            CUDNN_STATUS_SUCCESS ||
+        cudnnBackendSetAttribute(operation,
+                                 CUDNN_ATTR_OPERATION_POINTWISE_XDESC,
+                                 CUDNN_TYPE_BACKEND_DESCRIPTOR, 1,
+                                 &x) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendSetAttribute(operation,
+                                 CUDNN_ATTR_OPERATION_POINTWISE_BDESC,
+                                 CUDNN_TYPE_BACKEND_DESCRIPTOR, 1,
+                                 &b) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendSetAttribute(operation,
+                                 CUDNN_ATTR_OPERATION_POINTWISE_TDESC,
+                                 CUDNN_TYPE_BACKEND_DESCRIPTOR, 1,
+                                 &t) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendSetAttribute(operation,
+                                 CUDNN_ATTR_OPERATION_POINTWISE_YDESC,
+                                 CUDNN_TYPE_BACKEND_DESCRIPTOR, 1,
+                                 &y) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendSetAttribute(operation,
+                                 CUDNN_ATTR_OPERATION_POINTWISE_ALPHA1,
+                                 CUDNN_TYPE_FLOAT, 1,
+                                 &alpha1) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendSetAttribute(operation,
+                                 CUDNN_ATTR_OPERATION_POINTWISE_ALPHA2,
+                                 CUDNN_TYPE_FLOAT, 1,
+                                 &alpha2) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendFinalize(operation) != CUDNN_STATUS_SUCCESS)
+        return NULL;
+    return operation;
+}
+
+static cudnnBackendDescriptor_t make_by_value_float_scalar(
+    GraphResources *resources, int64_t uid)
+{
+    cudnnBackendDescriptor_t tensor = NULL;
+    const int64_t dimension = 1;
+    const int64_t stride = 1;
+    const int64_t alignment = sizeof(float);
+    const cudnnDataType_t type = CUDNN_DATA_FLOAT;
+    const bool by_value = true;
+    if (create_descriptor(resources, CUDNN_BACKEND_TENSOR_DESCRIPTOR,
+                          &tensor) != CUDNN_STATUS_SUCCESS)
+        return NULL;
+    if (cudnnBackendSetAttribute(tensor, CUDNN_ATTR_TENSOR_DATA_TYPE,
+                                 CUDNN_TYPE_DATA_TYPE, 1,
+                                 (void *)&type) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendSetAttribute(tensor, CUDNN_ATTR_TENSOR_DIMENSIONS,
+                                 CUDNN_TYPE_INT64, 1,
+                                 (void *)&dimension) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendSetAttribute(tensor, CUDNN_ATTR_TENSOR_STRIDES,
+                                 CUDNN_TYPE_INT64, 1,
+                                 (void *)&stride) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendSetAttribute(tensor, CUDNN_ATTR_TENSOR_UNIQUE_ID,
+                                 CUDNN_TYPE_INT64, 1,
+                                 &uid) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendSetAttribute(tensor, CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT,
+                                 CUDNN_TYPE_INT64, 1,
+                                 (void *)&alignment) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendSetAttribute(tensor, CUDNN_ATTR_TENSOR_IS_BY_VALUE,
+                                 CUDNN_TYPE_BOOLEAN, 1,
+                                 (void *)&by_value) != CUDNN_STATUS_SUCCESS ||
+        cudnnBackendFinalize(tensor) != CUDNN_STATUS_SUCCESS)
+        return NULL;
+    return tensor;
 }
 
 static int initialize_data(float *input, float *filter, float *bias)
@@ -3937,6 +4058,389 @@ cleanup:
     return success;
 }
 
+static int run_pointwise_index_compare_select(void)
+{
+    enum {
+        kUidScore = 801,
+        kUidIndexRow = 803,
+        kUidIndexColumn = 805,
+        kUidCompareLeft = 807,
+        kUidCompareRight = 809,
+        kUidCompareMask = 811,
+        kUidSelectFill = 813,
+        kUidSelectMask = 815,
+        kUidSelectOutput = 817,
+        kSequence = 17,
+        kRows = 2,
+        kMaskBytes = 3,
+        kStridedMaskBits = (kSequence - 1) * 2 + 1,
+        kStridedMaskBytes = (kStridedMaskBits + 7) / 8,
+        kIndexRowSpan = (kRows - 1) * 50 + (kSequence - 1) * 2 + 1,
+        kIndexColumnSpan = (kRows - 1) * 30 + (kSequence - 1) + 1,
+        kOutputSpan = (kRows - 1) * 24 + (kSequence - 1) + 1
+    };
+    static const int32_t compare_left[kSequence] = {
+        16777216, 16777216, -4, -5, INT32_MAX, INT32_MIN,
+        -16777217, 42, 0, -1, 9, 9, 100, -100, 65537, 65536, 0};
+    static const int32_t compare_right[kSequence] = {
+        16777217, 16777217, -5, -4, INT32_MAX, INT32_MIN,
+        -16777216, 41, 0, 0, 8, 9, 101, -101, 65536, 65537, 0};
+    const int64_t score_dimensions[4] = {1, 1, kRows, kSequence};
+    const int64_t score_strides[4] = {kRows * kSequence, kRows * kSequence,
+                                      kSequence, 1};
+    const int64_t index_row_strides[4] = {100, 100, 50, 2};
+    const int64_t index_column_strides[4] = {60, 60, 30, 1};
+    const int64_t compare_dimensions[4] = {1, 1, 1, kSequence};
+    const int64_t compare_strides[4] = {kSequence, kSequence, kSequence, 1};
+    const int64_t strided_mask_strides[4] = {kSequence * 2, kSequence * 2,
+                                             kSequence * 2, 2};
+    const int64_t select_output_strides[4] = {48, 48, 24, 1};
+    const int64_t alignment_float = sizeof(float);
+    const int64_t alignment_int = sizeof(int32_t);
+    const int64_t alignment_byte = 1;
+    const int64_t uid_score = kUidScore;
+    const int64_t uid_index_row = kUidIndexRow;
+    const int64_t uid_index_column = kUidIndexColumn;
+    const int64_t uid_compare_left = kUidCompareLeft;
+    const int64_t uid_compare_right = kUidCompareRight;
+    const int64_t uid_compare_mask = kUidCompareMask;
+    const int64_t uid_select_mask = kUidSelectMask;
+    const int64_t uid_select_output = kUidSelectOutput;
+    const cudnnDataType_t float_type = CUDNN_DATA_FLOAT;
+    const cudnnDataType_t int_type = CUDNN_DATA_INT32;
+    const cudnnDataType_t bool_type = CUDNN_DATA_BOOLEAN;
+    const int32_t guard_int = INT32_C(0x5a5a5a5a);
+    const unsigned char guard_byte = 0xa5;
+    const unsigned char trailing_guard_byte = 0x5a;
+    const float output_sentinel = 991.75f;
+
+    GraphResources resources = {0};
+    cudnnHandle_t handle = NULL;
+    cudaStream_t stream = NULL;
+    cudnnBackendDescriptor_t tensors[9] = {0};
+    cudnnBackendDescriptor_t pointwise[4] = {0};
+    cudnnBackendDescriptor_t operations[4] = {0};
+    cudnnBackendDescriptor_t graph = NULL, plan = NULL, pack = NULL;
+    void *device_score = NULL, *device_index_row = NULL;
+    void *device_index_column = NULL, *device_compare_left = NULL;
+    void *device_compare_right = NULL, *device_compare_mask = NULL;
+    void *device_select_mask = NULL, *device_select_output = NULL;
+    void *workspace = NULL;
+    float host_score[kRows * kSequence];
+    int32_t host_index_row[kIndexRowSpan + 2];
+    int32_t host_index_column[kIndexColumnSpan + 2];
+    int32_t host_compare_left[kSequence + 2];
+    int32_t host_compare_right[kSequence + 2];
+    unsigned char host_compare_mask[kMaskBytes + 2];
+    unsigned char host_select_mask[kStridedMaskBytes + 2];
+    float host_select_output[kOutputSpan + 2];
+    unsigned char expected_mask[kMaskBytes] = {0};
+    bool predicate[kSequence];
+    float host_fill = -INFINITY;
+    size_t workspace_size = 0;
+    int passed = 0;
+
+    for (int row = 0; row < kRows; ++row) {
+        for (int column = 0; column < kSequence; ++column) {
+            const size_t index = (size_t)row * kSequence + (size_t)column;
+            host_score[index] = (float)(row * 100 + column) + 0.25f;
+        }
+    }
+    for (size_t index = 0; index < sizeof(host_index_row) / sizeof(host_index_row[0]); ++index)
+        host_index_row[index] = guard_int;
+    for (size_t index = 0; index < sizeof(host_index_column) / sizeof(host_index_column[0]); ++index)
+        host_index_column[index] = guard_int;
+    for (size_t index = 0; index < sizeof(host_compare_left) / sizeof(host_compare_left[0]); ++index) {
+        host_compare_left[index] = guard_int;
+        host_compare_right[index] = guard_int;
+    }
+    memcpy(host_compare_left + 1, compare_left, sizeof(compare_left));
+    memcpy(host_compare_right + 1, compare_right, sizeof(compare_right));
+    memset(host_compare_mask, guard_byte, sizeof(host_compare_mask));
+    memset(host_select_mask, guard_byte, sizeof(host_select_mask));
+    host_compare_mask[0] = guard_byte;
+    host_compare_mask[kMaskBytes + 1] = trailing_guard_byte;
+    host_select_mask[0] = guard_byte;
+    host_select_mask[kStridedMaskBytes + 1] = trailing_guard_byte;
+    memset(host_select_mask + 1, 0, kStridedMaskBytes);
+    for (size_t index = 0; index < sizeof(host_select_output) / sizeof(host_select_output[0]); ++index)
+        host_select_output[index] = output_sentinel;
+
+    for (int index = 0; index < kSequence; ++index) {
+        predicate[index] = compare_left[index] >= compare_right[index];
+        if (predicate[index]) {
+            expected_mask[index / 8] |= (unsigned char)(1u << (index % 8));
+            const int bit_offset = index * 2;
+            host_select_mask[1 + bit_offset / 8] |=
+                (unsigned char)(1u << (bit_offset % 8));
+        }
+    }
+
+    CHECK_CUDNN(cudnnCreate(&handle));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CHECK_CUDNN(cudnnSetStream(handle, stream));
+
+    tensors[0] = make_tensor_typed(&resources, uid_score, score_dimensions,
+                                   score_strides, 4, false, float_type,
+                                   alignment_float);
+    tensors[1] = make_tensor_typed(&resources, uid_index_row, score_dimensions,
+                                   index_row_strides, 4, false, int_type,
+                                   alignment_int);
+    tensors[2] = make_tensor_typed(&resources, uid_index_column, score_dimensions,
+                                   index_column_strides, 4, false, int_type,
+                                   alignment_int);
+    tensors[3] = make_tensor_typed(&resources, uid_compare_left, compare_dimensions,
+                                   compare_strides, 4, false, int_type,
+                                   alignment_int);
+    tensors[4] = make_tensor_typed(&resources, uid_compare_right, compare_dimensions,
+                                   compare_strides, 4, false, int_type,
+                                   alignment_int);
+    tensors[5] = make_tensor_typed(&resources, uid_compare_mask, compare_dimensions,
+                                   compare_strides, 4, false, bool_type,
+                                   alignment_byte);
+    tensors[6] = make_by_value_float_scalar(&resources, kUidSelectFill);
+    tensors[7] = make_tensor_typed(&resources, uid_select_mask, compare_dimensions,
+                                   strided_mask_strides, 4, false, bool_type,
+                                   alignment_byte);
+    tensors[8] = make_tensor_typed(&resources, uid_select_output, score_dimensions,
+                                   select_output_strides, 4, false, float_type,
+                                   alignment_float);
+    for (size_t index = 0; index < sizeof(tensors) / sizeof(tensors[0]); ++index) {
+        if (!tensors[index]) {
+            fprintf(stderr, "could not create a pointwise acceptance tensor\n");
+            goto cleanup;
+        }
+    }
+
+    pointwise[0] = make_pointwise_axis(&resources, CUDNN_POINTWISE_GEN_INDEX,
+                                       int_type, 2);
+    pointwise[1] = make_pointwise_axis(&resources, CUDNN_POINTWISE_GEN_INDEX,
+                                       int_type, 3);
+    pointwise[2] = make_pointwise_compute(&resources, CUDNN_POINTWISE_CMP_GE,
+                                          bool_type);
+    pointwise[3] = make_pointwise(&resources, CUDNN_POINTWISE_BINARY_SELECT);
+    for (size_t index = 0; index < sizeof(pointwise) / sizeof(pointwise[0]); ++index) {
+        if (!pointwise[index]) {
+            fprintf(stderr, "could not create a pointwise acceptance mode\n");
+            goto cleanup;
+        }
+    }
+    operations[0] = make_pointwise_operation(&resources, pointwise[0],
+                                             tensors[0], NULL, tensors[1]);
+    operations[1] = make_pointwise_operation(&resources, pointwise[1],
+                                             tensors[0], NULL, tensors[2]);
+    operations[2] = make_pointwise_operation(&resources, pointwise[2],
+                                             tensors[3], tensors[4], tensors[5]);
+    operations[3] = make_pointwise_select_operation(
+        &resources, pointwise[3], tensors[0], tensors[6], tensors[7], tensors[8]);
+    for (size_t index = 0; index < sizeof(operations) / sizeof(operations[0]); ++index) {
+        if (!operations[index]) {
+            fprintf(stderr, "could not create a pointwise acceptance operation\n");
+            goto cleanup;
+        }
+    }
+
+    CHECK_CUDNN(create_descriptor(&resources,
+                                  CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR,
+                                  &graph));
+    CHECK_CUDNN(cudnnBackendSetAttribute(
+        graph, CUDNN_ATTR_OPERATIONGRAPH_OPS, CUDNN_TYPE_BACKEND_DESCRIPTOR,
+        (int64_t)(sizeof(operations) / sizeof(operations[0])), operations));
+    CHECK_CUDNN(cudnnBackendSetAttribute(
+        graph, CUDNN_ATTR_OPERATIONGRAPH_HANDLE, CUDNN_TYPE_HANDLE, 1, &handle));
+    CHECK_CUDNN(cudnnBackendFinalize(graph));
+
+    CHECK_CUDA(cudaMalloc(&device_score, sizeof(host_score)));
+    CHECK_CUDA(cudaMemcpy(device_score, host_score, sizeof(host_score),
+                          cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMalloc(&device_index_row, sizeof(host_index_row)));
+    CHECK_CUDA(cudaMemcpy(device_index_row, host_index_row,
+                          sizeof(host_index_row), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMalloc(&device_index_column, sizeof(host_index_column)));
+    CHECK_CUDA(cudaMemcpy(device_index_column, host_index_column,
+                          sizeof(host_index_column), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMalloc(&device_compare_left, sizeof(host_compare_left)));
+    CHECK_CUDA(cudaMemcpy(device_compare_left, host_compare_left,
+                          sizeof(host_compare_left), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMalloc(&device_compare_right, sizeof(host_compare_right)));
+    CHECK_CUDA(cudaMemcpy(device_compare_right, host_compare_right,
+                          sizeof(host_compare_right), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMalloc(&device_compare_mask, sizeof(host_compare_mask)));
+    CHECK_CUDA(cudaMemcpy(device_compare_mask, host_compare_mask,
+                          sizeof(host_compare_mask), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMalloc(&device_select_mask, sizeof(host_select_mask)));
+    CHECK_CUDA(cudaMemcpy(device_select_mask, host_select_mask,
+                          sizeof(host_select_mask), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMalloc(&device_select_output, sizeof(host_select_output)));
+    CHECK_CUDA(cudaMemcpy(device_select_output, host_select_output,
+                          sizeof(host_select_output), cudaMemcpyHostToDevice));
+
+    CHECK_CUDNN(create_engine_zero_plan(&resources, handle, graph, &plan,
+                                        &workspace_size));
+    if (workspace_size > 0)
+        CHECK_CUDA(cudaMalloc(&workspace, workspace_size));
+
+    {
+        const int64_t uids[] = {
+            kUidScore, kUidIndexRow, kUidIndexColumn, kUidCompareLeft,
+            kUidCompareRight, kUidCompareMask, kUidSelectFill,
+            kUidSelectMask, kUidSelectOutput};
+        void *pointers[] = {
+            device_score, (int32_t *)device_index_row + 1,
+            (int32_t *)device_index_column + 1,
+            (int32_t *)device_compare_left + 1,
+            (int32_t *)device_compare_right + 1,
+            (unsigned char *)device_compare_mask + 1, &host_fill,
+            (unsigned char *)device_select_mask + 1,
+            (float *)device_select_output + 1};
+        CHECK_CUDNN(create_graph_variant_pack(
+            &resources, uids, pointers,
+            (int64_t)(sizeof(uids) / sizeof(uids[0])), workspace, &pack));
+    }
+    CHECK_CUDNN(cudnnBackendExecute(handle, plan, pack));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    CHECK_CUDA(cudaMemcpy(host_index_row, device_index_row,
+                          sizeof(host_index_row), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(host_index_column, device_index_column,
+                          sizeof(host_index_column), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(host_compare_mask, device_compare_mask,
+                          sizeof(host_compare_mask), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(host_select_mask, device_select_mask,
+                          sizeof(host_select_mask), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(host_select_output, device_select_output,
+                          sizeof(host_select_output), cudaMemcpyDeviceToHost));
+
+    if (host_index_row[0] != guard_int ||
+        host_index_row[kIndexRowSpan + 1] != guard_int ||
+        host_index_column[0] != guard_int ||
+        host_index_column[kIndexColumnSpan + 1] != guard_int) {
+        fprintf(stderr, "GEN_INDEX changed a pitched output guard\n");
+        goto cleanup;
+    }
+    for (int row = 0; row < kRows; ++row) {
+        for (int column = 0; column < kSequence; ++column) {
+            const size_t row_offset = 1u + (size_t)row * 50u + (size_t)column * 2u;
+            const size_t column_offset = 1u + (size_t)row * 30u + (size_t)column;
+            if (host_index_row[row_offset] != row ||
+                host_index_column[column_offset] != column) {
+                fprintf(stderr,
+                        "GEN_INDEX axis result mismatch at (%d,%d)\n",
+                        row, column);
+                goto cleanup;
+            }
+        }
+    }
+    for (size_t offset = 0; offset < kIndexRowSpan; ++offset) {
+        bool logical = false;
+        for (int row = 0; row < kRows && !logical; ++row)
+            for (int column = 0; column < kSequence; ++column)
+                if (offset == (size_t)row * 50u + (size_t)column * 2u) {
+                    logical = true;
+                    break;
+                }
+        if (!logical && host_index_row[offset + 1] != guard_int) {
+            fprintf(stderr, "GEN_INDEX axis 2 changed output padding\n");
+            goto cleanup;
+        }
+    }
+    for (size_t offset = 0; offset < kIndexColumnSpan; ++offset) {
+        bool logical = false;
+        for (int row = 0; row < kRows && !logical; ++row)
+            for (int column = 0; column < kSequence; ++column)
+                if (offset == (size_t)row * 30u + (size_t)column) {
+                    logical = true;
+                    break;
+                }
+        if (!logical && host_index_column[offset + 1] != guard_int) {
+            fprintf(stderr, "GEN_INDEX axis 3 changed output padding\n");
+            goto cleanup;
+        }
+    }
+    if (host_compare_mask[0] != guard_byte ||
+        host_compare_mask[kMaskBytes + 1] != trailing_guard_byte ||
+        memcmp(host_compare_mask + 1, expected_mask, sizeof(expected_mask)) != 0 ||
+        (host_compare_mask[kMaskBytes] & 0xfeu) != 0) {
+        fprintf(stderr,
+                "INT32 CMP_GE packed BOOLEAN output mismatch or guard damage\n");
+        goto cleanup;
+    }
+    if (host_select_mask[0] != guard_byte ||
+        host_select_mask[kStridedMaskBytes + 1] != trailing_guard_byte) {
+        fprintf(stderr, "BINARY_SELECT changed a packed mask guard\n");
+        goto cleanup;
+    }
+    for (int row = 0; row < kRows; ++row) {
+        for (int column = 0; column < kSequence; ++column) {
+            const size_t output_offset = 1u + (size_t)row * 24u + (size_t)column;
+            const size_t mask_bit = (size_t)column * 2u;
+            const bool selected =
+                ((host_select_mask[1 + mask_bit / 8] >> (mask_bit % 8)) & 1u) != 0;
+            const float actual = host_select_output[output_offset];
+            if (selected) {
+                const float expected = host_score[(size_t)row * kSequence + column];
+                if (actual != expected) {
+                    fprintf(stderr, "BINARY_SELECT true branch mismatch at (%d,%d)\n",
+                            row, column);
+                    goto cleanup;
+                }
+            } else if (!isinf(actual) || !signbit(actual)) {
+                fprintf(stderr, "BINARY_SELECT did not preserve negative infinity at (%d,%d)\n",
+                        row, column);
+                goto cleanup;
+            }
+        }
+    }
+    if (host_select_output[0] != output_sentinel ||
+        host_select_output[kOutputSpan + 1] != output_sentinel) {
+        fprintf(stderr, "BINARY_SELECT changed an output guard\n");
+        goto cleanup;
+    }
+    for (size_t offset = 0; offset < kOutputSpan; ++offset) {
+        bool logical = false;
+        for (int row = 0; row < kRows && !logical; ++row)
+            for (int column = 0; column < kSequence; ++column)
+                if (offset == (size_t)row * 24u + (size_t)column) {
+                    logical = true;
+                    break;
+                }
+        if (!logical && host_select_output[offset + 1] != output_sentinel) {
+            fprintf(stderr, "BINARY_SELECT changed pitched output padding\n");
+            goto cleanup;
+        }
+    }
+
+    printf("PASS cuDNN Backend GEN_INDEX axes 2/3 with pitched INT32 output, "
+           "INT32 CMP_GE packed BOOLEAN, broadcast strided-mask BINARY_SELECT\n");
+    passed = 1;
+
+cleanup:
+    if (workspace)
+        (void)cudaFree(workspace);
+    if (device_select_output)
+        (void)cudaFree(device_select_output);
+    if (device_select_mask)
+        (void)cudaFree(device_select_mask);
+    if (device_compare_mask)
+        (void)cudaFree(device_compare_mask);
+    if (device_compare_right)
+        (void)cudaFree(device_compare_right);
+    if (device_compare_left)
+        (void)cudaFree(device_compare_left);
+    if (device_index_column)
+        (void)cudaFree(device_index_column);
+    if (device_index_row)
+        (void)cudaFree(device_index_row);
+    if (device_score)
+        (void)cudaFree(device_score);
+    destroy_descriptors(&resources);
+    if (handle)
+        (void)cudnnDestroy(handle);
+    if (stream)
+        (void)cudaStreamDestroy(stream);
+    return passed;
+}
+
 int main(void)
 {
     const cudnnDataType_t conv_types[] = {CUDNN_DATA_FLOAT, CUDNN_DATA_HALF, CUDNN_DATA_BFLOAT16};
@@ -4036,7 +4540,8 @@ int main(void)
         !run_matmul_case(&rank3_matmul, &rank3_uids, true) ||
         !run_matmul_case(&rank3_interleaved_output,
                          &rank3_interleaved_uids, false) ||
-        !run_matmul_case(&rank4_matmul_bias_relu, &rank4_uids, false))
+        !run_matmul_case(&rank4_matmul_bias_relu, &rank4_uids, false) ||
+        !run_pointwise_index_compare_select())
         return EXIT_FAILURE;
     return EXIT_SUCCESS;
 }

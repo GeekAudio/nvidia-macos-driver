@@ -300,3 +300,138 @@ extern "C" __global__ void nvk_cudnn_pointwise_strided_value_v1(
                            (uint32_t)threadIdx.x;
     pointwise_strided_element(p, index, 1);
 }
+
+NVK_DEVICE_INLINE bool pointwise_predicate_offsets(
+    const nvk_cudnn_pointwise_predicate_params p, uint32_t logical_index,
+    uint64_t *x_offset, uint64_t *b_offset, uint64_t *t_offset,
+    uint64_t *z_offset, uint32_t *axis_coordinate)
+{
+    *x_offset = 0;
+    *b_offset = 0;
+    *t_offset = 0;
+    *z_offset = 0;
+    *axis_coordinate = 0;
+    #pragma unroll
+    for (int axis = 4; axis >= 0; --axis) {
+        const uint32_t dimension = p.dimensions[axis];
+        if (dimension == 0)
+            return false;
+        const uint32_t coordinate = logical_index % dimension;
+        logical_index /= dimension;
+        *x_offset += (uint64_t)coordinate * p.x_strides[axis];
+        *b_offset += (uint64_t)coordinate * p.b_strides[axis];
+        *t_offset += (uint64_t)coordinate * p.t_strides[axis];
+        *z_offset += (uint64_t)coordinate * p.z_strides[axis];
+        if ((uint32_t)axis == p.axis)
+            *axis_coordinate = coordinate;
+    }
+    return true;
+}
+
+NVK_DEVICE_INLINE bool pointwise_int32_compare(int32_t x, int32_t b,
+                                               uint32_t kind)
+{
+    switch (kind) {
+    case NVK_CUDNN_POINTWISE_CMP_EQ: return x == b;
+    case NVK_CUDNN_POINTWISE_CMP_NEQ: return x != b;
+    case NVK_CUDNN_POINTWISE_CMP_GT: return x > b;
+    case NVK_CUDNN_POINTWISE_CMP_GE: return x >= b;
+    case NVK_CUDNN_POINTWISE_CMP_LT: return x < b;
+    case NVK_CUDNN_POINTWISE_CMP_LE: return x <= b;
+    default: return false;
+    }
+}
+
+NVK_DEVICE_INLINE uint32_t pointwise_load_packed_bool(uint64_t address,
+                                                       uint64_t bit_offset)
+{
+    const uint8_t packed = ((const uint8_t *)(uintptr_t)address)[bit_offset >> 3];
+    return (packed >> (bit_offset & 7u)) & 1u;
+}
+
+NVK_DEVICE_INLINE void pointwise_select_store(
+    uint64_t source, uint64_t source_offset, uint32_t source_type,
+    uint64_t destination, uint64_t destination_offset, uint32_t destination_type)
+{
+    if (source_type == NVK_CUDNN_POINTWISE_HOST_VALUE_F32) {
+        if (destination_type == NVK_GEMM_TYPE_F32) {
+            ((uint32_t *)(uintptr_t)destination)[destination_offset] =
+                (uint32_t)source;
+            return;
+        }
+    } else if (source_type == destination_type) {
+        if (source_type == NVK_GEMM_TYPE_F32) {
+            ((uint32_t *)(uintptr_t)destination)[destination_offset] =
+                ((const uint32_t *)(uintptr_t)source)[source_offset];
+            return;
+        }
+        if (source_type == NVK_GEMM_TYPE_F16 ||
+            source_type == NVK_GEMM_TYPE_BF16) {
+            ((uint16_t *)(uintptr_t)destination)[destination_offset] =
+                ((const uint16_t *)(uintptr_t)source)[source_offset];
+            return;
+        }
+    }
+
+    const float value = source_type == NVK_CUDNN_POINTWISE_HOST_VALUE_F32
+                            ? pointwise_load_host_value(source)
+                            : nvk_gemm_load(source, source_offset, source_type);
+    nvk_gemm_store(destination, destination_offset, destination_type, value);
+}
+
+extern "C" __global__ void nvk_cudnn_pointwise_predicate_v1(
+    const nvk_cudnn_pointwise_predicate_params p)
+{
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    if (p.kind >= NVK_CUDNN_POINTWISE_CMP_EQ &&
+        p.kind <= NVK_CUDNN_POINTWISE_CMP_LE) {
+        const uint32_t byte_count = (uint32_t)(((uint64_t)p.count + 7u) / 8u);
+        if (index >= byte_count)
+            return;
+        const uint32_t first_element = index * 8u;
+        uint8_t packed = 0;
+        #pragma unroll 1
+        for (uint32_t lane = 0; lane < 8; ++lane) {
+            const uint32_t logical_index = first_element + lane;
+            if (logical_index >= p.count)
+                break;
+            uint64_t x_offset, b_offset, t_offset, z_offset;
+            uint32_t axis_coordinate;
+            if (!pointwise_predicate_offsets(p, logical_index,
+                                             &x_offset, &b_offset, &t_offset,
+                                             &z_offset, &axis_coordinate))
+                return;
+            const int32_t x = ((const int32_t *)(uintptr_t)p.x)[x_offset];
+            const int32_t b = ((const int32_t *)(uintptr_t)p.b)[b_offset];
+            if (pointwise_int32_compare(x, b, p.kind))
+                packed |= (uint8_t)(1u << lane);
+        }
+        ((uint8_t *)(uintptr_t)p.z)[index] = packed;
+        return;
+    }
+
+    if (index >= p.count)
+        return;
+    uint64_t x_offset, b_offset, t_offset, z_offset;
+    uint32_t axis_coordinate;
+    if (!pointwise_predicate_offsets(p, index, &x_offset, &b_offset,
+                                     &t_offset, &z_offset, &axis_coordinate))
+        return;
+
+    if (p.kind == NVK_CUDNN_POINTWISE_GEN_INDEX) {
+        if (p.axis < 5)
+            ((int32_t *)(uintptr_t)p.z)[z_offset] = (int32_t)axis_coordinate;
+        return;
+    }
+
+    if (p.kind == NVK_CUDNN_POINTWISE_BINARY_SELECT) {
+        const bool select_x = pointwise_load_packed_bool(p.t, t_offset) != 0;
+        if (select_x)
+            pointwise_select_store(p.x, x_offset, p.x_type, p.z, z_offset,
+                                   p.z_type);
+        else
+            pointwise_select_store(p.b, b_offset, p.b_type, p.z, z_offset,
+                                   p.z_type);
+    }
+}

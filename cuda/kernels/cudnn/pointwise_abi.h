@@ -23,7 +23,15 @@ typedef enum nvk_cudnn_pointwise_kind {
     NVK_CUDNN_POINTWISE_TANH_FWD,
     NVK_CUDNN_POINTWISE_SIGMOID_FWD,
     NVK_CUDNN_POINTWISE_ELU_FWD,
-    NVK_CUDNN_POINTWISE_SWISH_FWD
+    NVK_CUDNN_POINTWISE_SWISH_FWD,
+    NVK_CUDNN_POINTWISE_GEN_INDEX,
+    NVK_CUDNN_POINTWISE_CMP_EQ,
+    NVK_CUDNN_POINTWISE_CMP_NEQ,
+    NVK_CUDNN_POINTWISE_CMP_GT,
+    NVK_CUDNN_POINTWISE_CMP_GE,
+    NVK_CUDNN_POINTWISE_CMP_LT,
+    NVK_CUDNN_POINTWISE_CMP_LE,
+    NVK_CUDNN_POINTWISE_BINARY_SELECT
 } nvk_cudnn_pointwise_kind;
 
 /* Reserved storage code used only by the versioned host-value kernel entry.
@@ -40,18 +48,35 @@ typedef struct nvk_cudnn_pointwise_params {
     float elu_alpha, swish_beta;
 } nvk_cudnn_pointwise_params;
 
+/* Versioned ABI for predicates and selection. BOOL tensors use cuDNN's packed
+ * representation, with eight logical values per byte in least-significant-bit
+ * first order. Strides for packed BOOL inputs are measured in logical bits. */
+typedef struct nvk_cudnn_pointwise_predicate_params {
+    uint64_t x, b, t, z;
+    uint32_t dimensions[5], x_strides[5], b_strides[5], t_strides[5], z_strides[5];
+    uint32_t count, kind, axis, x_type, b_type, z_type;
+} nvk_cudnn_pointwise_predicate_params;
+
 #ifdef __cplusplus
 static_assert(sizeof(nvk_cudnn_pointwise_params) == 160, "cuDNN pointwise ABI size");
 static_assert(offsetof(nvk_cudnn_pointwise_params, count) == 104, "cuDNN pointwise ABI layout");
 static_assert(offsetof(nvk_cudnn_pointwise_params, alpha1) == 128, "cuDNN pointwise alpha layout");
 static_assert(offsetof(nvk_cudnn_pointwise_params, elu_alpha) == 148, "cuDNN pointwise ELU layout");
 static_assert(offsetof(nvk_cudnn_pointwise_params, swish_beta) == 152, "cuDNN pointwise Swish layout");
+static_assert(sizeof(nvk_cudnn_pointwise_predicate_params) == 160, "cuDNN pointwise predicate ABI size");
+static_assert(offsetof(nvk_cudnn_pointwise_predicate_params, dimensions) == 32, "cuDNN pointwise predicate dimensions layout");
+static_assert(offsetof(nvk_cudnn_pointwise_predicate_params, count) == 132, "cuDNN pointwise predicate count layout");
+static_assert(offsetof(nvk_cudnn_pointwise_predicate_params, z_type) == 152, "cuDNN pointwise predicate type layout");
 #else
 _Static_assert(sizeof(nvk_cudnn_pointwise_params) == 160, "cuDNN pointwise ABI size");
 _Static_assert(offsetof(nvk_cudnn_pointwise_params, count) == 104, "cuDNN pointwise ABI layout");
 _Static_assert(offsetof(nvk_cudnn_pointwise_params, alpha1) == 128, "cuDNN pointwise alpha layout");
 _Static_assert(offsetof(nvk_cudnn_pointwise_params, elu_alpha) == 148, "cuDNN pointwise ELU layout");
 _Static_assert(offsetof(nvk_cudnn_pointwise_params, swish_beta) == 152, "cuDNN pointwise Swish layout");
+_Static_assert(sizeof(nvk_cudnn_pointwise_predicate_params) == 160, "cuDNN pointwise predicate ABI size");
+_Static_assert(offsetof(nvk_cudnn_pointwise_predicate_params, dimensions) == 32, "cuDNN pointwise predicate dimensions layout");
+_Static_assert(offsetof(nvk_cudnn_pointwise_predicate_params, count) == 132, "cuDNN pointwise predicate count layout");
+_Static_assert(offsetof(nvk_cudnn_pointwise_predicate_params, z_type) == 152, "cuDNN pointwise predicate type layout");
 #endif
 
 #endif

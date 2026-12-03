@@ -41,7 +41,11 @@ typedef struct graph_tensor_binding {
 } graph_tensor_binding;
 
 typedef struct pointwise_arguments {
-  nvk_cudnn_pointwise_params params;
+  union {
+    nvk_cudnn_pointwise_params params;
+    nvk_cudnn_pointwise_predicate_params predicate_params;
+  };
+  bool predicate;
   bool strided;
   bool host_value;
 } pointwise_arguments;
@@ -1070,6 +1074,66 @@ static bool pointwise_mode_uses_b(cudnnPointwiseMode_t mode)
   }
 }
 
+static cudnnStatus_t validate_pointwise_grid(uint64_t items)
+{
+  CUdevice device = 0;
+  int max_grid_x = 0;
+  CUresult result = cuDeviceGet(&device, 0);
+  if (result == CUDA_SUCCESS)
+    result = cuDeviceGetAttribute(&max_grid_x, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X, device);
+  if (result != CUDA_SUCCESS)
+    return CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER;
+  if (max_grid_x <= 0 || (items + 127u) / 128u > (uint64_t)max_grid_x)
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t make_pointwise_predicate_arguments(
+    const nvk_cudnn_graph_node_view *node, pointwise_arguments *arguments, uint32_t kind)
+{
+  nvk_cudnn_pointwise_predicate_params *p = &arguments->predicate_params;
+  const bool index = kind == NVK_CUDNN_POINTWISE_GEN_INDEX;
+  const bool select = kind == NVK_CUDNN_POINTWISE_BINARY_SELECT;
+  const int rank = node->y.rank;
+  p->kind = kind;
+  arguments->predicate = true;
+  if (index)
+    p->axis = (uint32_t)(node->pointwise_axis + 5 - rank);
+  if (select) {
+    p->x_type = node->x.is_by_value ? NVK_CUDNN_POINTWISE_HOST_VALUE_F32
+                                    : pointwise_storage(node->x.data_type);
+    p->b_type = node->b.is_by_value ? NVK_CUDNN_POINTWISE_HOST_VALUE_F32
+                                    : pointwise_storage(node->b.data_type);
+    p->z_type = pointwise_storage(node->y.data_type);
+  }
+
+  const nvk_cudnn_tensor_view *views[] = {&node->x, &node->b, &node->pointwise_t, &node->y};
+  uint32_t *strides[] = {p->x_strides, p->b_strides, p->t_strides, p->z_strides};
+  uint64_t count = 1;
+  for (int axis = 0; axis < 5; ++axis) {
+    const int logical_axis = axis - (5 - rank);
+    p->dimensions[axis] = 1;
+    if (logical_axis < 0)
+      continue;
+    const int64_t dim = node->y.dimensions[logical_axis];
+    if (dim <= 0 || (uint64_t)dim > UINT32_MAX / count)
+      return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    p->dimensions[axis] = (uint32_t)dim;
+    count *= (uint64_t)dim;
+    for (size_t role = index ? 3 : 0; role < sizeof(views) / sizeof(views[0]); ++role) {
+      const nvk_cudnn_tensor_view *view = views[role];
+      if (!view->present || view->is_by_value || view->dimensions[logical_axis] == 1)
+        continue;
+      const int64_t stride = view->strides[logical_axis];
+      if (stride < 0 || stride > UINT32_MAX)
+        return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+      strides[role][axis] = (uint32_t)stride;
+    }
+  }
+  p->count = (uint32_t)count;
+  return validate_pointwise_grid(index || select ? count : (count + 7u) / 8u);
+}
+
 static cudnnStatus_t make_pointwise_arguments(
     const nvk_cudnn_graph_node_view *node, pointwise_arguments *arguments)
 {
@@ -1133,6 +1197,22 @@ static cudnnStatus_t make_pointwise_arguments(
   case CUDNN_POINTWISE_SWISH_FWD:
     p->kind = NVK_CUDNN_POINTWISE_SWISH_FWD;
     break;
+  case CUDNN_POINTWISE_GEN_INDEX:
+    return make_pointwise_predicate_arguments(node, arguments, NVK_CUDNN_POINTWISE_GEN_INDEX);
+  case CUDNN_POINTWISE_CMP_EQ:
+    return make_pointwise_predicate_arguments(node, arguments, NVK_CUDNN_POINTWISE_CMP_EQ);
+  case CUDNN_POINTWISE_CMP_NEQ:
+    return make_pointwise_predicate_arguments(node, arguments, NVK_CUDNN_POINTWISE_CMP_NEQ);
+  case CUDNN_POINTWISE_CMP_GT:
+    return make_pointwise_predicate_arguments(node, arguments, NVK_CUDNN_POINTWISE_CMP_GT);
+  case CUDNN_POINTWISE_CMP_GE:
+    return make_pointwise_predicate_arguments(node, arguments, NVK_CUDNN_POINTWISE_CMP_GE);
+  case CUDNN_POINTWISE_CMP_LT:
+    return make_pointwise_predicate_arguments(node, arguments, NVK_CUDNN_POINTWISE_CMP_LT);
+  case CUDNN_POINTWISE_CMP_LE:
+    return make_pointwise_predicate_arguments(node, arguments, NVK_CUDNN_POINTWISE_CMP_LE);
+  case CUDNN_POINTWISE_BINARY_SELECT:
+    return make_pointwise_predicate_arguments(node, arguments, NVK_CUDNN_POINTWISE_BINARY_SELECT);
   default:
     return CUDNN_STATUS_NOT_SUPPORTED;
   }
@@ -1206,16 +1286,7 @@ static cudnnStatus_t make_pointwise_arguments(
   arguments->strided = !dense;
   arguments->host_value = x_host_value || b_host_value;
 
-  CUdevice device = 0;
-  int max_grid_x = 0;
-  CUresult result = cuDeviceGet(&device, 0);
-  if (result == CUDA_SUCCESS)
-    result = cuDeviceGetAttribute(&max_grid_x, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X, device);
-  if (result != CUDA_SUCCESS)
-    return CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER;
-  if (max_grid_x <= 0 || (count + 127u) / 128u > (uint64_t)max_grid_x)
-    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-  return CUDNN_STATUS_SUCCESS;
+  return validate_pointwise_grid(count);
 }
 
 static cudnnStatus_t make_matmul_arguments(
@@ -1652,6 +1723,8 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
     status = make_pointwise_arguments(node, &prepared->pointwise);
     if (status != CUDNN_STATUS_SUCCESS)
       return status;
+    if (prepared->pointwise.predicate)
+      return nvk_cudnn_pointwise_predicate_prepare();
     return nvk_cudnn_pointwise_prepare(prepared->pointwise.strided,
                                       prepared->pointwise.host_value);
   case NVK_CUDNN_GRAPH_REDUCTION:
@@ -1929,28 +2002,31 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
         resolve_tensor(bindings, binding_count, &node->b),
         alpha, beta, NVK_CUDNN_CONV_FILTER_GRADIENT);
   case NVK_CUDNN_GRAPH_POINTWISE: {
+    const nvk_cudnn_tensor_view *inputs[] = {&node->x, &node->b};
+    uint64_t values[2] = {0};
+    for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
+      if (inputs[i]->is_by_value) {
+        const uint32_t *bits = resolve_host_scalar_bits(bindings, binding_count, inputs[i]);
+        if (!bits)
+          return CUDNN_STATUS_BAD_PARAM;
+        values[i] = *bits;
+      } else {
+        values[i] = (uintptr_t)resolve_tensor(bindings, binding_count, inputs[i]);
+      }
+    }
+    const uint64_t output = (uintptr_t)resolve_tensor(bindings, binding_count, &node->y);
+    if (prepared->pointwise.predicate) {
+      nvk_cudnn_pointwise_predicate_params p = prepared->pointwise.predicate_params;
+      p.x = values[0];
+      p.b = values[1];
+      p.t = (uintptr_t)resolve_tensor(bindings, binding_count, &node->pointwise_t);
+      p.z = output;
+      return nvk_cudnn_pointwise_predicate_execute(&p, stream);
+    }
     nvk_cudnn_pointwise_params p = prepared->pointwise.params;
-    if (node->x.is_by_value) {
-      const uint32_t *bits = resolve_host_scalar_bits(bindings, binding_count,
-                                                       &node->x);
-      if (!bits)
-        return CUDNN_STATUS_BAD_PARAM;
-      p.x = *bits;
-    } else {
-      p.x = (CUdeviceptr)(uintptr_t)resolve_tensor(bindings, binding_count,
-                                                   &node->x);
-    }
-    if (node->b.is_by_value) {
-      const uint32_t *bits = resolve_host_scalar_bits(bindings, binding_count,
-                                                       &node->b);
-      if (!bits)
-        return CUDNN_STATUS_BAD_PARAM;
-      p.b = *bits;
-    } else {
-      p.b = (CUdeviceptr)(uintptr_t)resolve_tensor(bindings, binding_count,
-                                                   &node->b);
-    }
-    p.z = (CUdeviceptr)(uintptr_t)resolve_tensor(bindings, binding_count, &node->y);
+    p.x = values[0];
+    p.b = values[1];
+    p.z = output;
     return nvk_cudnn_pointwise_execute(&p, prepared->pointwise.strided, stream);
   }
   case NVK_CUDNN_GRAPH_RESAMPLE_FORWARD:

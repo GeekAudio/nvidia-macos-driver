@@ -115,8 +115,12 @@ element strides, and zero strides for broadcast input axes. The
 `nvk_cudnn_pointwise_strided_value_v1` entry uses the same parameter layout and
 adds pass-by-value FP32 scalar support on either binary operand. Its versioned
 symbol keeps older overridden cubins from treating host scalar bits as device
-addresses. All three entries are in the same sm_86 cubin and use the same
-context-local module cache.
+addresses. The `nvk_cudnn_pointwise_predicate_v1` entry handles INT32 index
+generation, signed INT32 comparisons and floating-point binary selection with a
+separate 160-byte parameter layout. A compare thread packs up to eight
+row-major results into one byte. Selection reads only the chosen data operand
+and preserves the original bits when the input and output use the same storage
+type. The entries share one sm_86 cubin and context-local module cache.
 
 Rebuild with the same Clang, LLVM and nvJitLink used for convolution.
 
@@ -128,10 +132,10 @@ CLANG=clang LLC=llc ./cuda/kernels/cudnn/build_pointwise_ptx.sh
 
 | File | SHA-256 |
 | --- | --- |
-| `pointwise_f32.cu` | `9b10e6639ab66185647a284e70ddef2dcbe5f27ae84b55cb59878bdf9d723302` |
-| `pointwise_abi.h` | `b85151006318d95add62557168988638deb3b10223cc51b6e840573bde5f9982` |
-| `pointwise_f32.ptx` | `3fef1938ca22ce28d10a577c3a86d0f5e520ab288db92fee61352f31a87977a3` |
-| `pointwise_f32.sm_86.cubin` | `06edd4fe13e61d69c0b63d6228d52f81c346ed24d7d5708c950505231cf12734` |
+| `pointwise_f32.cu` | `9d0251e23947919d4b3401ed951358780e630412e5c7be24ed6756695fc6053f` |
+| `pointwise_abi.h` | `b5d6d42167b7b62e6081e0e727fbc55cdf7dbbdb7cc73a28f3116b3606677857` |
+| `pointwise_f32.ptx` | `300c6fbca1aac79b31b5d132fa73219e34ce0a52bcd86f33679a76048f57d50f` |
+| `pointwise_f32.sm_86.cubin` | `95351b0f48a7f7742d4c8f1945ab4f2d9f069dc45952fb11f32fdb9d5fb26de0` |
 
 ## Legacy activation forward and backward
 

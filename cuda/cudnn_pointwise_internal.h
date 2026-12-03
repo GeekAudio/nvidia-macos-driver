@@ -10,5 +10,8 @@
 cudnnStatus_t nvk_cudnn_pointwise_prepare(bool strided, bool host_value);
 cudnnStatus_t nvk_cudnn_pointwise_execute(nvk_cudnn_pointwise_params *params,
                                         bool strided, cudaStream_t stream);
+cudnnStatus_t nvk_cudnn_pointwise_predicate_prepare(void);
+cudnnStatus_t nvk_cudnn_pointwise_predicate_execute(
+    nvk_cudnn_pointwise_predicate_params *params, cudaStream_t stream);
 
 #endif

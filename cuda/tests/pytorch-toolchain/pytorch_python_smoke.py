@@ -354,7 +354,9 @@ def main():
     default_cases = ("vectors", "streams", "svd", "svd-workers", "cudnn-forward",
                      "autograd", "cudnn-convolution", "cudnn-workers", "classic-blas-workers",
                      "solve", "cudnn-sdpa-fp16", "cudnn-sdpa-bf16", "cudnn-sdpa-fp16-training",
-                     "cudnn-sdpa-bf16-training", "math-sdpa-fp16-causal", "math-sdpa-bf16-causal")
+                     "cudnn-sdpa-bf16-training", "cudnn-sdpa-fp16-causal", "cudnn-sdpa-bf16-causal",
+                     "cudnn-sdpa-fp16-training-causal", "cudnn-sdpa-bf16-training-causal",
+                     "math-sdpa-fp16-causal", "math-sdpa-bf16-causal")
     for name in args.case or default_cases:
         checks[name]()
 

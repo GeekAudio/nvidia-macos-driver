@@ -21,6 +21,7 @@ struct PointwiseModuleCache {
   CUfunction function;
   CUfunction strided_function;
   CUfunction host_value_function;
+  CUfunction predicate_function;
   uint32_t max_grid_x;
   struct PointwiseModuleCache *next;
 };
@@ -196,64 +197,48 @@ module_load_failed: {
 }
 }
 
-static cudnnStatus_t validate_strided_function(CUfunction function)
+static cudnnStatus_t load_packed_kernel(CUmodule module, const char *name,
+                                        size_t parameter_size, CUfunction *cache)
 {
+  if (*cache)
+    return CUDNN_STATUS_SUCCESS;
+  CUfunction function = NULL;
+  CUresult result = cuModuleGetFunction(&function, module, name);
+  if (result == CUDA_ERROR_NOT_FOUND)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (result != CUDA_SUCCESS)
+    return map_driver_error(result);
   uint32_t count = 0;
   size_t offset = 0, size = 0;
-  CUresult result = nvkCuFunctionGetParameterCount(function, &count);
+  result = nvkCuFunctionGetParameterCount(function, &count);
   if (result == CUDA_SUCCESS && count == 1)
     result = cuFuncGetParamInfo(function, 0, &offset, &size);
   if (result != CUDA_SUCCESS)
     return map_driver_error(result);
-  return count == 1 && offset == 0 &&
-                 size == sizeof(nvk_cudnn_pointwise_params)
-             ? CUDNN_STATUS_SUCCESS
-             : CUDNN_STATUS_ARCH_MISMATCH;
+  if (count != 1 || offset != 0 || size != parameter_size)
+    return CUDNN_STATUS_ARCH_MISMATCH;
+  *cache = function;
+  return CUDNN_STATUS_SUCCESS;
 }
 
 static cudnnStatus_t select_kernel(struct PointwiseModuleCache *entry,
                                    bool strided, bool host_value,
                                    CUfunction *function)
 {
-  if (host_value) {
-    if (!strided)
-      return CUDNN_STATUS_NOT_SUPPORTED;
-    if (!entry->host_value_function) {
-      CUfunction candidate = NULL;
-      CUresult result = cuModuleGetFunction(
-          &candidate, entry->module,
-          "nvk_cudnn_pointwise_strided_value_v1");
-      if (result == CUDA_ERROR_NOT_FOUND)
-        return CUDNN_STATUS_NOT_SUPPORTED;
-      if (result != CUDA_SUCCESS)
-        return map_driver_error(result);
-      cudnnStatus_t status = validate_strided_function(candidate);
-      if (status != CUDNN_STATUS_SUCCESS)
-        return status;
-      entry->host_value_function = candidate;
-    }
-    *function = entry->host_value_function;
-    return CUDNN_STATUS_SUCCESS;
-  }
   if (!strided) {
+    if (host_value)
+      return CUDNN_STATUS_NOT_SUPPORTED;
     *function = entry->function;
     return CUDNN_STATUS_SUCCESS;
   }
-  if (!entry->strided_function) {
-    CUfunction candidate = NULL;
-    CUresult result = cuModuleGetFunction(&candidate, entry->module,
-                                          "nvk_cudnn_pointwise_strided_v3");
-    if (result == CUDA_ERROR_NOT_FOUND)
-      return CUDNN_STATUS_NOT_SUPPORTED;
-    if (result != CUDA_SUCCESS)
-      return map_driver_error(result);
-    cudnnStatus_t status = validate_strided_function(candidate);
-    if (status != CUDNN_STATUS_SUCCESS)
-      return status;
-    entry->strided_function = candidate;
-  }
-  *function = entry->strided_function;
-  return CUDNN_STATUS_SUCCESS;
+  CUfunction *cache = host_value ? &entry->host_value_function : &entry->strided_function;
+  const char *name = host_value ? "nvk_cudnn_pointwise_strided_value_v1"
+                                : "nvk_cudnn_pointwise_strided_v3";
+  cudnnStatus_t status = load_packed_kernel(
+      entry->module, name, sizeof(nvk_cudnn_pointwise_params), cache);
+  if (status == CUDNN_STATUS_SUCCESS)
+    *function = *cache;
+  return status;
 }
 
 cudnnStatus_t nvk_cudnn_pointwise_prepare(bool strided, bool host_value)
@@ -264,6 +249,55 @@ cudnnStatus_t nvk_cudnn_pointwise_prepare(bool strided, bool host_value)
     return status;
   CUfunction function;
   return select_kernel(entry, strided, host_value, &function);
+}
+
+static cudnnStatus_t prepare_predicate_kernel(struct PointwiseModuleCache **entry)
+{
+  cudnnStatus_t status = ensure_kernel(entry);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  return load_packed_kernel((*entry)->module, "nvk_cudnn_pointwise_predicate_v1",
+                            sizeof(nvk_cudnn_pointwise_predicate_params),
+                            &(*entry)->predicate_function);
+}
+
+cudnnStatus_t nvk_cudnn_pointwise_predicate_prepare(void)
+{
+  struct PointwiseModuleCache *entry = NULL;
+  return prepare_predicate_kernel(&entry);
+}
+
+static cudnnStatus_t launch_pointwise(const struct PointwiseModuleCache *entry,
+                                      CUfunction function, uint64_t items,
+                                      void **parameters, cudaStream_t stream)
+{
+  const uint64_t blocks = (items + POINTWISE_BLOCK_SIZE - 1u) / POINTWISE_BLOCK_SIZE;
+  if (blocks == 0 || blocks > entry->max_grid_x)
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  return map_driver_error(cuLaunchKernel(
+      function, (unsigned int)blocks, 1, 1, POINTWISE_BLOCK_SIZE, 1, 1,
+      0, (CUstream)stream, parameters, NULL));
+}
+
+cudnnStatus_t nvk_cudnn_pointwise_predicate_execute(
+    nvk_cudnn_pointwise_predicate_params *p, cudaStream_t stream)
+{
+  if (!p || !p->z)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  const bool select = p->kind == NVK_CUDNN_POINTWISE_BINARY_SELECT;
+  const bool index = p->kind == NVK_CUDNN_POINTWISE_GEN_INDEX;
+  if (!index && ((!p->x && p->x_type != NVK_CUDNN_POINTWISE_HOST_VALUE_F32) ||
+                 (!p->b && p->b_type != NVK_CUDNN_POINTWISE_HOST_VALUE_F32) ||
+                 (select && !p->t)))
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  struct PointwiseModuleCache *entry = NULL;
+  cudnnStatus_t status = prepare_predicate_kernel(&entry);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  // Comparisons pack eight consecutive logical elements in each output byte.
+  const uint64_t items = index || select ? p->count : ((uint64_t)p->count + 7u) / 8u;
+  void *parameters[] = {p};
+  return launch_pointwise(entry, entry->predicate_function, items, parameters, stream);
 }
 
 cudnnStatus_t nvk_cudnn_pointwise_execute(nvk_cudnn_pointwise_params *p,
@@ -291,11 +325,6 @@ cudnnStatus_t nvk_cudnn_pointwise_execute(nvk_cudnn_pointwise_params *p,
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
 
-  const uint64_t block_count =
-      ((uint64_t)p->count + POINTWISE_BLOCK_SIZE - 1u) / POINTWISE_BLOCK_SIZE;
-  if (block_count == 0 || block_count > entry->max_grid_x)
-    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-
   void *strided_parameters[] = {p};
   void *dense_parameters[] = {
       &p->x, &p->b, &p->z, &p->count,
@@ -305,8 +334,6 @@ cudnnStatus_t nvk_cudnn_pointwise_execute(nvk_cudnn_pointwise_params *p,
       &p->kind, &p->alpha1, &p->alpha2, &p->relu_lower,
       &p->relu_upper, &p->relu_slope, &p->propagate_nan,
       &p->elu_alpha, &p->swish_beta};
-  CUresult result = cuLaunchKernel(
-      function, (unsigned int)block_count, 1, 1, POINTWISE_BLOCK_SIZE, 1, 1,
-      0, (CUstream)stream, strided ? strided_parameters : dense_parameters, NULL);
-  return map_driver_error(result);
+  return launch_pointwise(entry, function, p->count,
+                          strided ? strided_parameters : dense_parameters, stream);
 }

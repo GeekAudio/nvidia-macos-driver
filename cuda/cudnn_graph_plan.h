@@ -100,7 +100,7 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_graph_op_kind op_kind;
 
     /* Forward uses x, w -> y. Backward-data uses b, w -> dx. Backward-filter
-     * uses x, b -> dw. Pointwise uses x, optional b -> y. Batchnorm uses
+     * uses x, b -> dw. Pointwise uses x, optional b and predicate t -> y. Batchnorm uses
      * x, scale (b), bias (w), mean (dx), inverse stddev (dw) -> y.
      * Feature normalization uses x, optional scale (b), optional bias (w),
      * and epsilon -> y, with optional training statistics in dx and dw.
@@ -127,6 +127,7 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_tensor_view normalization_dscale;
     nvk_cudnn_tensor_view normalization_dbias;
     nvk_cudnn_tensor_view resample_index;
+    nvk_cudnn_tensor_view pointwise_t;
 
     /* SDPA uses x, b, w for Q, K, V and y for O. */
     nvk_cudnn_tensor_view sdpa_stats;
@@ -153,6 +154,7 @@ typedef struct nvk_cudnn_graph_node_view {
     float beta;
 
     int32_t pointwise_mode;
+    int32_t pointwise_axis;
     int32_t nan_propagation;
     float alpha1;
     float alpha2;
@@ -163,6 +165,12 @@ typedef struct nvk_cudnn_graph_node_view {
     float swish_beta;
     size_t workspace_size;
 } nvk_cudnn_graph_node_view;
+
+enum {
+    NVK_CUDNN_GRAPH_X = 0,
+    NVK_CUDNN_GRAPH_B = 1,
+    NVK_CUDNN_GRAPH_Y = 3
+};
 
 enum {
     NVK_CUDNN_GRAPH_NORM_DY = 12,
@@ -195,6 +203,7 @@ enum {
     NVK_CUDNN_GRAPH_SDPA_DROPOUT_OFFSET,
     NVK_CUDNN_GRAPH_SDPA_DROPOUT_DUMP,
     NVK_CUDNN_GRAPH_SDPA_COMPOSITE_DROPOUT_SCALE,
+    NVK_CUDNN_GRAPH_POINTWISE_T,
     NVK_CUDNN_GRAPH_TENSOR_ROLES
 };
 
@@ -216,7 +225,7 @@ static inline nvk_cudnn_tensor_view *nvk_cudnn_graph_tensor_at(
         &node->sdpa_composite_delta, &node->sdpa_composite_dq_accum, &node->sdpa_composite_one,
         &node->sdpa_composite_padding_fill, &node->sdpa_dropout_seed,
         &node->sdpa_dropout_offset, &node->sdpa_dropout_dump,
-        &node->sdpa_composite_dropout_scale};
+        &node->sdpa_composite_dropout_scale, &node->pointwise_t};
     return roles[role];
 }
 

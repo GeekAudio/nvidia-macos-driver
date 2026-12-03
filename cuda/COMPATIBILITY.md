@@ -459,6 +459,12 @@ virtual tensors. NVIDIA cuDNN Frontend also verified SUB, DIV, EXP, LOG,
 ABS, NEG, IDENTITY, SQRT, RSQRT, RECIPROCAL, MIN and MAX with FP16 inputs,
 BF16 binary broadcast storage and FP32 output. MIN/MAX ignore one NaN in
 the default NaN mode and order negative and positive zero as specified by PTX.
+GEN_INDEX writes INT32 coordinates along the chosen axis. Integer comparisons
+accept broadcast INT32 inputs and write a row-major BOOL tensor packed eight
+elements per byte, least-significant bit first. BINARY_SELECT supports
+broadcast packed predicates, matching FP32, FP16 or BF16 device tensor
+storage, and FP32 host scalar operands.
+[NVIDIA cuDNN Backend graph documentation](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.6.0/developer/graph-api.html)
 
 On the RTX 3080, NVIDIA cuDNN Frontend v1.33.0 validated 216 FP32 forward and
 gradient results from FP16 or BF16 convolution inputs in 2D and 3D. Four more
@@ -1558,12 +1564,11 @@ threads ran FP32 matrix products and both gradients through classic cuBLAS.
 The LU solve test compares the solution, status and both gradients against
 CPU for single matrices and batches in FP32, FP64, complex64 and complex128.
 The pinned PyTorch cuDNN Frontend builds dense attention with batched matmul,
-pass-by-value scaling, FP32 reductions and pointwise operations. FP16 and BF16
-noncausal inference and training match a CPU FP32 reference, including dQ/dK/dV.
-PyTorch's math backend matches both causal and noncausal references and gradients
-in the same two storage formats. The direct cuDNN causal backward graph also
-accepts the pinned Frontend's row/column predicate sequence. The Frontend's
-causal forward graph remains unsupported.
+pass-by-value scaling, FP32 reductions and pointwise operations. Causal attention
+uses row and column coordinates, a packed integer comparison predicate and
+binary selection to apply the mask. FP16 and BF16 inference and training match
+a CPU FP32 reference for causal and noncausal attention, including dQ/dK/dV.
+PyTorch's math backend also matches both CPU references in the same two formats.
 [Build and test](tests/pytorch-toolchain/README.md)
 
 ### PyTorch ATen Hardshrink

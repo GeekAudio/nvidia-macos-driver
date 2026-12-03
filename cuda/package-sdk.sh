@@ -691,6 +691,7 @@ copy_source cuda/tests/cudnn_activation.c tests/cudnn_activation.c
 copy_source cuda/tests/cudnn_metadata.c tests/cudnn_metadata.c
 copy_source cuda/tests/cudnn_rnn_descriptor.c tests/cudnn_rnn_descriptor.c
 copy_source cuda/tests/cudnn_graph_cuda.c tests/cudnn_graph_cuda.c
+copy_source cuda/cudnn_api_lock.h cuda/cudnn_api_lock.h
 copy_source cuda/cudnn_rnn_descriptor.c cuda/cudnn_rnn_descriptor.c
 copy_source cuda/cudnn_rnn_execute.c cuda/cudnn_rnn_execute.c
 copy_source cuda/cudnn_rnn_backward_execute.c cuda/cudnn_rnn_backward_execute.c
@@ -4222,6 +4223,7 @@ for relative_file in \
     tests/cudnn_activation.c \
     tests/cudnn_metadata.c \
     tests/cudnn_rnn_descriptor.c \
+    cuda/cudnn_api_lock.h \
     tests/cudnn_rnn_lstm_f32_cuda.c \
     tests/cudnn_rnn_lstm_training_f32_cuda.c \
     tests/cudnn_reorder_filter_gpu.c \

@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_pooling_internal.h"
 #include "kernels/cudnn/spatial_transformer_f32_abi.h"
@@ -404,6 +405,7 @@ static cudnnStatus_t st_get_stream_and_kernels(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreateSpatialTransformerDescriptor(
     cudnnSpatialTransformerDescriptor_t *out) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -433,6 +435,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetSpatialTransformerNdDescriptor(
     cudnnSpatialTransformerDescriptor_t candidate,
     cudnnSamplerType_t sampler_type, cudnnDataType_t data_type, int nb_dims,
     const int dim_a[]) {
+  NVK_CUDNN_API_GUARD();
   cudnnSpatialTransformerDescriptor_t descriptor = NULL;
   cudnnStatus_t status = st_validate_descriptor(candidate, &descriptor);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -490,6 +493,7 @@ done:
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroySpatialTransformerDescriptor(
     cudnnSpatialTransformerDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -514,6 +518,7 @@ done:
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSpatialTfGridGeneratorForward(
     cudnnHandle_t handle, const cudnnSpatialTransformerDescriptor_t candidate,
     const void *theta, void *grid) {
+  NVK_CUDNN_API_GUARD();
   cudnnSpatialTransformerDescriptor_t descriptor = NULL;
   cudnnStatus_t status =
       nvk_cudnn_pooling_internal_validate_handle(handle);
@@ -572,6 +577,7 @@ done:
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSpatialTfGridGeneratorBackward(
     cudnnHandle_t handle, const cudnnSpatialTransformerDescriptor_t candidate,
     const void *dgrid, void *dtheta) {
+  NVK_CUDNN_API_GUARD();
   cudnnSpatialTransformerDescriptor_t descriptor = NULL;
   cudnnStatus_t status =
       nvk_cudnn_pooling_internal_validate_handle(handle);
@@ -633,6 +639,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSpatialTfSamplerForward(
     const void *alpha, const cudnnTensorDescriptor_t x_desc, const void *x,
     const void *grid, const void *beta, cudnnTensorDescriptor_t y_desc,
     void *y) {
+  NVK_CUDNN_API_GUARD();
   cudnnSpatialTransformerDescriptor_t descriptor = NULL;
   cudnnStatus_t status =
       nvk_cudnn_pooling_internal_validate_handle(handle);
@@ -726,6 +733,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSpatialTfSamplerBackward(
     const void *beta, const cudnnTensorDescriptor_t dx_desc, void *dx,
     const void *alpha_dgrid, const cudnnTensorDescriptor_t dy_desc,
     const void *dy, const void *grid, const void *beta_dgrid, void *dgrid) {
+  NVK_CUDNN_API_GUARD();
   cudnnSpatialTransformerDescriptor_t descriptor = NULL;
   cudnnStatus_t status =
       nvk_cudnn_pooling_internal_validate_handle(handle);

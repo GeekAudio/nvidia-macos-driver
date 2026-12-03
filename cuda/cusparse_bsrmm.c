@@ -589,6 +589,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSbsrmm(cusparseHandle_t handle,
     int leading_dimension_b, const float *beta, float *matrix_c,
     int leading_dimension_c)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     return bsrmm_run(handle, direction, operation_a, operation_b, mb, n, kb,
         nnzb, alpha, matrix_a, block_values, row_offsets, column_indices,
         block_dim, matrix_b, leading_dimension_b, beta, matrix_c,
@@ -604,6 +605,7 @@ cusparseStatus_t CUSPARSEAPI cusparseDbsrmm(cusparseHandle_t handle,
     int leading_dimension_b, const double *beta, double *matrix_c,
     int leading_dimension_c)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     return bsrmm_run(handle, direction, operation_a, operation_b, mb, n, kb,
         nnzb, alpha, matrix_a, block_values, row_offsets, column_indices,
         block_dim, matrix_b, leading_dimension_b, beta, matrix_c,
@@ -619,6 +621,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCbsrmm(
     const cuComplex *matrix_b, int leading_dimension_b,
     const cuComplex *beta, cuComplex *matrix_c, int leading_dimension_c)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     return bsr_product_run(handle, direction, operation_a, operation_b,
         mb, n, kb, nnzb, alpha, matrix_a, block_values, row_offsets,
         column_indices, block_dim, matrix_b, leading_dimension_b, beta,
@@ -635,6 +638,7 @@ cusparseStatus_t CUSPARSEAPI cusparseZbsrmm(
     const cuDoubleComplex *matrix_b, int leading_dimension_b,
     const cuDoubleComplex *beta, cuDoubleComplex *matrix_c, int leading_dimension_c)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     return bsr_product_run(handle, direction, operation_a, operation_b,
         mb, n, kb, nnzb, alpha, matrix_a, block_values, row_offsets,
         column_indices, block_dim, matrix_b, leading_dimension_b, beta,
@@ -650,6 +654,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSbsrmv(
     const int *column_indices, int block_dim, const float *x,
     const float *beta, float *y)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     return bsrmv_run(handle, direction, operation, mb, kb, nnzb, alpha,
         matrix_a, block_values, row_offsets, column_indices, block_dim,
         x, beta, y, sizeof(*alpha), "nvk_cusparse_bsr_product_f32");
@@ -663,6 +668,7 @@ cusparseStatus_t CUSPARSEAPI cusparseDbsrmv(
     const int *column_indices, int block_dim, const double *x,
     const double *beta, double *y)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     return bsrmv_run(handle, direction, operation, mb, kb, nnzb, alpha,
         matrix_a, block_values, row_offsets, column_indices, block_dim,
         x, beta, y, sizeof(*alpha), "nvk_cusparse_bsr_product_f64");
@@ -676,6 +682,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCbsrmv(
     const int *column_indices, int block_dim, const cuComplex *x,
     const cuComplex *beta, cuComplex *y)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     return bsrmv_run(handle, direction, operation, mb, kb, nnzb, alpha,
         matrix_a, block_values, row_offsets, column_indices, block_dim,
         x, beta, y, sizeof(*alpha), "nvk_cusparse_bsr_product_c32");
@@ -689,6 +696,7 @@ cusparseStatus_t CUSPARSEAPI cusparseZbsrmv(
     const int *column_indices, int block_dim, const cuDoubleComplex *x,
     const cuDoubleComplex *beta, cuDoubleComplex *y)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     return bsrmv_run(handle, direction, operation, mb, kb, nnzb, alpha,
         matrix_a, block_values, row_offsets, column_indices, block_dim,
         x, beta, y, sizeof(*alpha), "nvk_cusparse_bsr_product_c64");

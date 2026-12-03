@@ -152,44 +152,100 @@ static int check_cuda(cudaError_t status, const char *where)
     return 0;
 }
 
-typedef struct {
-    cublasStatus_t status;
-} OwnerThreadProbe;
+typedef cublasStatus_t (CUBLASWINAPI *lt_preference_set_signature)(
+    cublasLtMatmulPreference_t, cublasLtMatmulPreferenceAttributes_t,
+    const void *, size_t);
+typedef cublasStatus_t (CUBLASWINAPI *lt_preference_get_signature)(
+    cublasLtMatmulPreference_t, cublasLtMatmulPreferenceAttributes_t,
+    void *, size_t, size_t *);
 
-static void *worker_first_lt_call(void *opaque)
+_Static_assert(_Generic(&cublasLtMatmulPreferenceSetAttribute,
+                        lt_preference_set_signature: 1, default: 0),
+               "cuBLASLt preference setter ABI");
+_Static_assert(_Generic(&cublasLtMatmulPreferenceGetAttribute,
+                        lt_preference_get_signature: 1, default: 0),
+               "cuBLASLt preference getter ABI");
+
+typedef struct {
+    cublasLtMatmulPreference_t preference;
+    cublasLtHandle_t handle;
+    uint64_t expected_workspace;
+    uint64_t observed_workspace;
+    size_t size_written;
+    cudaError_t device_status;
+    cublasStatus_t set_status;
+    cublasStatus_t get_status;
+    cublasStatus_t destroy_status;
+    cublasStatus_t handle_destroy_status;
+} WorkerPreferenceProbe;
+
+static void *worker_shared_preference(void *opaque)
 {
-    OwnerThreadProbe *probe = opaque;
-    cublasLtMatmulPreference_t preference = NULL;
-    probe->status = cublasLtMatmulPreferenceCreate(&preference);
-    if (probe->status == CUBLAS_STATUS_SUCCESS && preference)
-        cublasLtMatmulPreferenceDestroy(preference);
+    WorkerPreferenceProbe *probe = opaque;
+    probe->device_status = cudaSetDevice(0);
+    if (probe->device_status != cudaSuccess)
+        return NULL;
+    probe->set_status = cublasLtMatmulPreferenceSetAttribute(
+        probe->preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+        &probe->expected_workspace, sizeof(probe->expected_workspace));
+    probe->get_status = cublasLtMatmulPreferenceGetAttribute(
+        probe->preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+        &probe->observed_workspace, sizeof(probe->observed_workspace),
+        &probe->size_written);
+    probe->destroy_status = cublasLtMatmulPreferenceDestroy(probe->preference);
+    probe->handle_destroy_status = cublasLtDestroy(probe->handle);
     return NULL;
 }
 
-static int owner_thread_init_regression(void)
+static int cross_thread_shared_registry_regression(void)
 {
-    OwnerThreadProbe probe = { CUBLAS_STATUS_SUCCESS };
+    WorkerPreferenceProbe probe = {
+        .expected_workspace = UINT64_C(16384),
+        .device_status = cudaErrorUnknown,
+        .set_status = CUBLAS_STATUS_INTERNAL_ERROR,
+        .get_status = CUBLAS_STATUS_INTERNAL_ERROR,
+        .destroy_status = CUBLAS_STATUS_INTERNAL_ERROR,
+        .handle_destroy_status = CUBLAS_STATUS_INTERNAL_ERROR,
+    };
     pthread_t worker;
-    cublasLtHandle_t owner_handle = NULL;
+    cublasLtHandle_t handle = NULL;
+    if (!check_blas(cublasLtMatmulPreferenceCreate(&probe.preference),
+                    "main-thread preference create"))
+        return 0;
+    if (!check_blas(cublasLtCreate(&handle), "main-thread shared handle create")) {
+        cublasLtMatmulPreferenceDestroy(probe.preference);
+        return 0;
+    }
+    probe.handle = handle;
 
-    if (pthread_create(&worker, NULL, worker_first_lt_call, &probe) != 0) {
-        fprintf(stderr, "pthread_create for owner-thread probe failed\n");
+    if (pthread_create(&worker, NULL, worker_shared_preference, &probe) != 0) {
+        fprintf(stderr, "pthread_create for shared cuBLASLt preference failed\n");
+        cublasLtMatmulPreferenceDestroy(probe.preference);
+        cublasLtDestroy(handle);
         return 0;
     }
     if (pthread_join(worker, NULL) != 0) {
-        fprintf(stderr, "pthread_join for owner-thread probe failed\n");
+        fprintf(stderr, "pthread_join for shared cuBLASLt preference failed\n");
         return 0;
     }
-    if (probe.status != CUBLAS_STATUS_NOT_SUPPORTED) {
-        fprintf(stderr, "worker's first cuBLASLt call returned %s (%d), expected NOT_SUPPORTED\n",
-                blas_status_name(probe.status), (int)probe.status);
+    if (probe.device_status != cudaSuccess ||
+        probe.set_status != CUBLAS_STATUS_SUCCESS ||
+        probe.get_status != CUBLAS_STATUS_SUCCESS ||
+        probe.destroy_status != CUBLAS_STATUS_SUCCESS ||
+        probe.handle_destroy_status != CUBLAS_STATUS_SUCCESS ||
+        probe.size_written != sizeof(probe.expected_workspace) ||
+        probe.observed_workspace != probe.expected_workspace) {
+        fprintf(stderr, "cross-thread cuBLASLt ABI failed: device=%s set=%s get=%s preference_destroy=%s handle_destroy=%s bytes=%zu value=%llu\n",
+                cudaGetErrorName(probe.device_status),
+                blas_status_name(probe.set_status),
+                blas_status_name(probe.get_status),
+                blas_status_name(probe.destroy_status),
+                blas_status_name(probe.handle_destroy_status),
+                probe.size_written,
+                (unsigned long long)probe.observed_workspace);
         return 0;
     }
-    if (!check_blas(cublasLtCreate(&owner_handle), "owner-thread cublasLtCreate"))
-        return 0;
-    if (!check_blas(cublasLtDestroy(owner_handle), "owner-thread cublasLtDestroy"))
-        return 0;
-    puts("PASS cuBLASLt owner-thread order: main context, worker first call rejected, main create/destroy succeeds");
+    puts("PASS cuBLASLt cross-thread handle/preference ABI and registry lifetime");
     return 1;
 }
 
@@ -1160,7 +1216,7 @@ int main(void)
 
     if (!check_cuda(cudaSetDevice(0), "initialize main CUDA context"))
         goto cleanup;
-    if (!owner_thread_init_regression())
+    if (!cross_thread_shared_registry_regression())
         goto cleanup;
     if (!check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create explicit stream") ||
         !check_blas(cublasLtCreate(&handle), "cublasLtCreate") ||

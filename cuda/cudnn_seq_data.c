@@ -1,4 +1,5 @@
 #include "include/cudnn.h"
+#include "cudnn_api_lock.h"
 
 #include <pthread.h>
 #include <stdbool.h>
@@ -39,6 +40,7 @@ static bool is_supported_sequence_data_type(cudnnDataType_t data_type) {
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateSeqDataDescriptor(cudnnSeqDataDescriptor_t *out) {
+  NVK_CUDNN_API_GUARD();
   if (!out)
     return CUDNN_STATUS_BAD_PARAM;
   *out = NULL;
@@ -57,6 +59,7 @@ cudnnCreateSeqDataDescriptor(cudnnSeqDataDescriptor_t *out) {
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnDestroySeqDataDescriptor(cudnnSeqDataDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate)
     return CUDNN_STATUS_SUCCESS;
 
@@ -83,6 +86,7 @@ cudnnSetSeqDataDescriptor(cudnnSeqDataDescriptor_t candidate,
                           const int dim_a[], const cudnnSeqDataAxis_t axes[],
                           size_t sequence_length_count,
                           const int sequence_lengths[], void *padding_fill) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate)
     return CUDNN_STATUS_BAD_PARAM;
   if (nb_dims <= 0)
@@ -162,6 +166,7 @@ cudnnGetSeqDataDescriptor(const cudnnSeqDataDescriptor_t candidate,
                           size_t *sequence_length_count,
                           size_t sequence_length_size_requested,
                           int sequence_lengths[], void *padding_fill) {
+  NVK_CUDNN_API_GUARD();
   (void)padding_fill; /* Set accepts only NULL, so no fill value is stored. */
   if (!candidate || nb_dims_requested < 0)
     return CUDNN_STATUS_BAD_PARAM;

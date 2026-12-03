@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "include/cudnn.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_pooling_internal.h"
@@ -146,7 +147,9 @@ static cudnnStatus_t synchronize_pending_work(
     pushed = true;
   }
 
+  const unsigned lock_depth = nvk_cudnn_api_lock_suspend();
   result = cuStreamSynchronize(descriptor->last_stream);
+  nvk_cudnn_api_lock_resume(lock_depth);
   CUresult pop_result = CUDA_SUCCESS;
   if (pushed) {
     CUcontext popped = NULL;
@@ -488,6 +491,7 @@ static cudnnStatus_t launch_dropout_kernel(CUfunction function,
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreateDropoutDescriptor(
     cudnnDropoutDescriptor_t *descriptor_out) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -513,6 +517,7 @@ done:
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroyDropoutDescriptor(
     cudnnDropoutDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   cudnnDropoutDescriptor_t descriptor = NULL;
   cudnnStatus_t status = validate_dropout_descriptor(candidate, &descriptor);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -539,6 +544,7 @@ done:
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetDropoutDescriptor(
     cudnnDropoutDescriptor_t candidate, cudnnHandle_t handle, float dropout,
     void *states, size_t state_size_in_bytes, unsigned long long seed) {
+  NVK_CUDNN_API_GUARD();
   cudnnDropoutDescriptor_t descriptor = NULL;
   CUstream stream = NULL;
   CUcontext context = NULL;
@@ -606,6 +612,7 @@ done:
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetDropoutDescriptor(
     cudnnDropoutDescriptor_t candidate, cudnnHandle_t handle, float *dropout,
     void **states, unsigned long long *seed) {
+  NVK_CUDNN_API_GUARD();
   cudnnDropoutDescriptor_t descriptor = NULL;
   CUcontext context = NULL;
   cudnnStatus_t status = validate_dropout_descriptor(candidate, &descriptor);
@@ -634,6 +641,7 @@ done:
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnRestoreDropoutDescriptor(
     cudnnDropoutDescriptor_t candidate, cudnnHandle_t handle, float dropout,
     void *states, size_t state_size_in_bytes, unsigned long long seed) {
+  NVK_CUDNN_API_GUARD();
   cudnnDropoutDescriptor_t descriptor = NULL;
   CUstream stream = NULL;
   CUcontext context = NULL;
@@ -698,6 +706,7 @@ done:
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDropoutGetStatesSize(
     cudnnHandle_t handle, size_t *size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status =
       nvk_cudnn_pooling_internal_validate_handle(handle);
   if (status == CUDNN_STATUS_SUCCESS) {
@@ -712,6 +721,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDropoutGetStatesSize(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDropoutGetReserveSpaceSize(
     cudnnTensorDescriptor_t x_desc, size_t *size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -743,6 +753,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDropoutForward(
     const cudnnTensorDescriptor_t x_desc, const void *x,
     const cudnnTensorDescriptor_t y_desc, void *y, void *reserve_space,
     size_t reserve_space_size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   cudnnDropoutDescriptor_t descriptor = NULL;
   CUstream stream = NULL;
   CUcontext context = NULL;
@@ -831,6 +842,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDropoutBackward(
     const cudnnTensorDescriptor_t dy_desc, const void *dy,
     const cudnnTensorDescriptor_t dx_desc, void *dx, void *reserve_space,
     size_t reserve_space_size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   cudnnDropoutDescriptor_t descriptor = NULL;
   CUstream stream = NULL;
   CUcontext context = NULL;

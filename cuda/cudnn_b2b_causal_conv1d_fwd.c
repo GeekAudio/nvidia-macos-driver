@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_pooling_internal.h"
 #include "include/cudnn_subquadratic_ops.h"
@@ -398,6 +399,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnB2BCausalConv1dForward(
     const void *weights_mixer, const void *skip_bias, void *y, void *y_gated,
     int batch, int dim, int seq_len, int kernel_size_proj,
     int kernel_size_mixer, cudnnDataType_t data_type) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = b2b_causal_forward(stream, x, weights_proj,
       weights_mixer, skip_bias, y, y_gated, batch, dim, seq_len,
       kernel_size_proj, kernel_size_mixer, data_type);
@@ -496,6 +498,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnB2BCausalConv1dBackward(
     void *dskip_bias, int batch, int dim, int seq_len, int kernel_size_proj,
     int kernel_size_mixer, cudnnDataType_t data_type,
     cudnnDataType_t gradient_type) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = b2b_causal_backward(stream, x, weights_proj,
       weights_mixer, skip_bias, y, dy, dx, dweights_proj, dweights_mixer,
       dskip_bias, batch, dim, seq_len, kernel_size_proj, kernel_size_mixer,

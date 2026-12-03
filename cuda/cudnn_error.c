@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cudnn_error_internal.h"
+#include "cudnn_api_lock.h"
 #include "include/cudnn_graph.h"
 
 #include <pthread.h>
@@ -184,13 +185,20 @@ void nvk_cudnn_error_record(cudnnStatus_t status, const char *operation,
   debug.cudaDeviceId = -1;
 
   nvk_cudnn_callback_active = 1;
+  /* User callbacks may reenter cuDNN directly or on a worker thread. All
+   * registry work for the failing call is complete before diagnostics are
+   * emitted, so do not hold the component API mutex across arbitrary user
+   * callback code. The callback configuration mutex was already released. */
+  const unsigned lock_depth = nvk_cudnn_api_lock_suspend();
   callback(CUDNN_SEV_ERROR, udata, &debug, callback_message);
+  nvk_cudnn_api_lock_resume(lock_depth);
   nvk_cudnn_callback_active = 0;
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetCallback(
     unsigned mask, void *udata, cudnnCallback_t fptr)
 {
+  NVK_CUDNN_API_GUARD();
   pthread_mutex_lock(&nvk_cudnn_callback_lock);
   nvk_cudnn_callback_mask = mask;
   nvk_cudnn_callback_udata = fptr ? udata : NULL;
@@ -202,6 +210,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetCallback(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetCallback(
     unsigned *mask, void **udata, cudnnCallback_t *fptr)
 {
+  NVK_CUDNN_API_GUARD();
   if (!mask || !udata || !fptr) {
     nvk_cudnn_error_record(CUDNN_STATUS_BAD_PARAM_NULL_POINTER,
                            "cudnnGetCallback", "output pointer is NULL");
@@ -219,6 +228,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetCallback(
 CUDNNAPI void CUDNNWINAPI cudnnGetLastErrorString(char *message,
                                                    size_t max_size)
 {
+  NVK_CUDNN_API_GUARD();
   if (!message || max_size == 0)
     return;
 

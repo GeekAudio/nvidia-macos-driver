@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "include/cudnn_gnn_ops.h"
 #include "cudnn_error_internal.h"
 #include "kernels/cudnn/gnn_agg_simple_abi.h"
@@ -138,7 +139,7 @@ static cudnnStatus_t gnn_get_functions(CUcontext context, CUfunction *forward,
 static cudnnStatus_t gnn_validate_context(cudaStream_t stream,
                                           CUcontext *context,
                                           CUdevice *device) {
-  CUresult result = nvkCuRequireContextThread();
+  CUresult result = cuInit(0);
   if (result != CUDA_SUCCESS)
     return gnn_map_driver_error(result);
   CUcontext current = NULL;
@@ -667,6 +668,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGnnAggSimpleForward(
     const void *concatFeatures, void *output, void *outPositions,
     int nodeFeatDim, int edgeFeatDim, int concatFeatDim,
     cudnnDataType_t dataType, cudnnGnnAggOp_t aggOp) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = gnn_forward_impl(
       stream, graph, nodeFeatures, edgeFeatures, concatFeatures, output,
       outPositions, nodeFeatDim, edgeFeatDim, concatFeatDim, dataType, aggOp);
@@ -680,6 +682,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGnnAggSimpleBackward(
     void *gradNodeFeatures, void *gradEdgeFeatures,
     void *gradConcatFeatures, int nodeFeatDim, int edgeFeatDim,
     int concatFeatDim, cudnnDataType_t dataType, cudnnGnnAggOp_t aggOp) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = gnn_backward_impl(
       stream, graph, gradOutput, outPositions, gradNodeFeatures,
       gradEdgeFeatures, gradConcatFeatures, nodeFeatDim, edgeFeatDim,

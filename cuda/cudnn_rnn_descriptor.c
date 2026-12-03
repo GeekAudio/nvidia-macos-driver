@@ -1,4 +1,5 @@
 #include "include/cudnn.h"
+#include "cudnn_api_lock.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -110,6 +111,7 @@ static bool valid_clip_range(double left_clip, double right_clip) {
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateRNNDataDescriptor(cudnnRNNDataDescriptor_t *descriptor_out) {
+  NVK_CUDNN_API_GUARD();
   if (!descriptor_out)
     return CUDNN_STATUS_BAD_PARAM;
   *descriptor_out = NULL;
@@ -128,6 +130,7 @@ cudnnCreateRNNDataDescriptor(cudnnRNNDataDescriptor_t *descriptor_out) {
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnDestroyRNNDataDescriptor(cudnnRNNDataDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate)
     return CUDNN_STATUS_SUCCESS;
 
@@ -153,6 +156,7 @@ cudnnSetRNNDataDescriptor(cudnnRNNDataDescriptor_t candidate,
                           cudnnRNNDataLayout_t layout, int max_seq_length,
                           int batch_size, int vector_size,
                           const int sequence_lengths[], void *padding_fill) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate || max_seq_length <= 0 || batch_size <= 0 || vector_size <= 0 ||
       !sequence_lengths)
     return CUDNN_STATUS_BAD_PARAM;
@@ -220,6 +224,7 @@ cudnnGetRNNDataDescriptor(cudnnRNNDataDescriptor_t candidate,
                           int *batch_size, int *vector_size,
                           int array_length_requested, int sequence_lengths[],
                           void *padding_fill) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate || !data_type || !layout || !max_seq_length || !batch_size ||
       !vector_size || !padding_fill || array_length_requested < 0 ||
       (array_length_requested > 0 && !sequence_lengths))
@@ -254,6 +259,7 @@ cudnnGetRNNDataDescriptor(cudnnRNNDataDescriptor_t candidate,
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateRNNDescriptor(cudnnRNNDescriptor_t *descriptor_out) {
+  NVK_CUDNN_API_GUARD();
   if (!descriptor_out)
     return CUDNN_STATUS_BAD_PARAM;
   *descriptor_out = NULL;
@@ -274,6 +280,7 @@ cudnnCreateRNNDescriptor(cudnnRNNDescriptor_t *descriptor_out) {
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnDestroyRNNDescriptor(cudnnRNNDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate)
     return CUDNN_STATUS_SUCCESS;
 
@@ -305,6 +312,7 @@ cudnnSetRNNDescriptor_v8(cudnnRNNDescriptor_t candidate,
                          int32_t num_layers,
                          cudnnDropoutDescriptor_t dropout_desc,
                          uint32_t aux_flags) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate || dropout_desc == NULL ||
       !valid_rnn_enum_values(algo, cell_mode, bias_mode, direction_mode,
                              input_mode) ||
@@ -393,6 +401,7 @@ cudnnGetRNNDescriptor_v8(cudnnRNNDescriptor_t candidate,
                          int32_t *num_layers,
                          cudnnDropoutDescriptor_t *dropout_desc,
                          uint32_t *aux_flags) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate)
     return CUDNN_STATUS_BAD_PARAM;
 
@@ -462,6 +471,7 @@ cudnnRNNSetClip_v8(cudnnRNNDescriptor_t rnn_desc,
                    cudnnRNNClipMode_t clip_mode,
                    cudnnNanPropagation_t clip_nan_option, double left_clip,
                    double right_clip) {
+  NVK_CUDNN_API_GUARD();
   return set_rnn_clip(rnn_desc, clip_mode, clip_nan_option, left_clip,
                       right_clip);
 }
@@ -471,6 +481,7 @@ cudnnRNNGetClip_v8(cudnnRNNDescriptor_t candidate,
                    cudnnRNNClipMode_t *clip_mode,
                    cudnnNanPropagation_t *clip_nan_option, double *left_clip,
                    double *right_clip) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate)
     return CUDNN_STATUS_BAD_PARAM;
 
@@ -496,6 +507,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnRNNSetClip_v9(cudnnRNNDescriptor_t candidate,
                    cudnnRNNClipMode_t clip_mode, double left_clip,
                    double right_clip) {
+  NVK_CUDNN_API_GUARD();
   return set_rnn_clip(candidate, clip_mode, CUDNN_NOT_PROPAGATE_NAN,
                       left_clip, right_clip);
 }
@@ -504,6 +516,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnRNNGetClip_v9(cudnnRNNDescriptor_t candidate,
                    cudnnRNNClipMode_t *clip_mode, double *left_clip,
                    double *right_clip) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate)
     return CUDNN_STATUS_BAD_PARAM;
 

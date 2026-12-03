@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_pooling_internal.h"
 #include "kernels/cudnn/im2col_f32_abi.h"
@@ -216,6 +217,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnIm2Col(
     cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
     const void *x, const cudnnFilterDescriptor_t w_desc,
     const cudnnConvolutionDescriptor_t conv_desc, void *col_buffer) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_validate_handle(handle);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;

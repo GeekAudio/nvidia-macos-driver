@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "include/cudnn.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_pooling_internal.h"
@@ -569,6 +570,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnRNNBackwardData_v8(
     const void *dcy_pointer, void *dcx_pointer, size_t weight_space_size,
     const void *weight_space, size_t work_space_size, void *work_space,
     size_t reserve_space_size, void *reserve_space) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = CUDNN_STATUS_BAD_PARAM;
   rnn_bwd_descriptor_info rnn;
   rnn_bwd_data_info x;
@@ -849,6 +851,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnRNNBackwardWeights_v8(
     size_t weight_space_size, void *dweight_space,
     size_t work_space_size, void *work_space, size_t reserve_space_size,
     void *reserve_space) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = CUDNN_STATUS_BAD_PARAM;
   rnn_bwd_descriptor_info rnn;
   rnn_bwd_data_info x;

@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "include/cudnn.h"
 #include "cudnn_error_internal.h"
 #include "kernels/cudnn/bn_finalize_f32_abi.h"
@@ -579,6 +580,7 @@ static void snapshot_variant_pack(const cudnnFusedOpsVariantParamPack_t source,
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreateFusedOpsConstParamPack(
     cudnnFusedOpsConstParamPack_t *constPack, cudnnFusedOps_t ops) {
+  NVK_CUDNN_API_GUARD();
   if (!constPack || !fused_ops_valid(ops))
     return fused_record(__func__, CUDNN_STATUS_BAD_PARAM);
   *constPack = NULL;
@@ -605,6 +607,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreateFusedOpsConstParamPack(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroyFusedOpsConstParamPack(
     cudnnFusedOpsConstParamPack_t candidate) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate)
     return CUDNN_STATUS_SUCCESS;
   pthread_mutex_lock(&g_fused_ops_lock);
@@ -625,6 +628,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroyFusedOpsConstParamPack(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetFusedOpsConstParamPackAttribute(
     cudnnFusedOpsConstParamPack_t candidate,
     cudnnFusedOpsConstParamLabel_t label, const void *param) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate)
     return fused_record(__func__, CUDNN_STATUS_BAD_PARAM);
   pthread_mutex_lock(&g_fused_ops_lock);
@@ -716,6 +720,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetFusedOpsConstParamPackAttribute(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFusedOpsConstParamPackAttribute(
     const cudnnFusedOpsConstParamPack_t candidate,
     cudnnFusedOpsConstParamLabel_t label, void *param, int *isNULL) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate || !param || !isNULL)
     return fused_record(__func__, CUDNN_STATUS_BAD_PARAM);
   pthread_mutex_lock(&g_fused_ops_lock);
@@ -785,6 +790,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFusedOpsConstParamPackAttribute(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreateFusedOpsPlan(
     cudnnFusedOpsPlan_t *plan, cudnnFusedOps_t ops) {
+  NVK_CUDNN_API_GUARD();
   if (!plan || !fused_ops_valid(ops))
     return fused_record(__func__, CUDNN_STATUS_BAD_PARAM);
   *plan = NULL;
@@ -802,6 +808,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreateFusedOpsPlan(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroyFusedOpsPlan(
     cudnnFusedOpsPlan_t candidate) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate)
     return CUDNN_STATUS_SUCCESS;
   pthread_mutex_lock(&g_fused_ops_lock);
@@ -823,6 +830,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnMakeFusedOpsPlan(
     cudnnHandle_t handle, cudnnFusedOpsPlan_t candidate,
     const cudnnFusedOpsConstParamPack_t const_candidate,
     size_t *workspaceSizeInBytes) {
+  NVK_CUDNN_API_GUARD();
   if (!handle || !candidate || !const_candidate || !workspaceSizeInBytes)
     return fused_record(__func__, CUDNN_STATUS_BAD_PARAM);
   *workspaceSizeInBytes = 0;
@@ -962,6 +970,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnMakeFusedOpsPlan(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreateFusedOpsVariantParamPack(
     cudnnFusedOpsVariantParamPack_t *varPack, cudnnFusedOps_t ops) {
+  NVK_CUDNN_API_GUARD();
   if (!varPack || !fused_ops_valid(ops))
     return fused_record(__func__, CUDNN_STATUS_BAD_PARAM);
   *varPack = NULL;
@@ -979,6 +988,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreateFusedOpsVariantParamPack(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroyFusedOpsVariantParamPack(
     cudnnFusedOpsVariantParamPack_t candidate) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate)
     return CUDNN_STATUS_SUCCESS;
   pthread_mutex_lock(&g_fused_ops_lock);
@@ -999,6 +1009,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroyFusedOpsVariantParamPack(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetFusedOpsVariantParamPackAttribute(
     cudnnFusedOpsVariantParamPack_t candidate,
     cudnnFusedOpsVariantParamLabel_t label, void *ptr) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate)
     return fused_record(__func__, CUDNN_STATUS_BAD_PARAM);
   pthread_mutex_lock(&g_fused_ops_lock);
@@ -1054,6 +1065,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetFusedOpsVariantParamPackAttribute(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFusedOpsVariantParamPackAttribute(
     const cudnnFusedOpsVariantParamPack_t candidate,
     cudnnFusedOpsVariantParamLabel_t label, void *ptr) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate || !ptr)
     return fused_record(__func__, CUDNN_STATUS_BAD_PARAM);
   pthread_mutex_lock(&g_fused_ops_lock);
@@ -1160,6 +1172,7 @@ static cudnnStatus_t validate_variant_pointers(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFusedOpsExecute(
     cudnnHandle_t handle, const cudnnFusedOpsPlan_t plan_candidate,
     cudnnFusedOpsVariantParamPack_t variant_candidate) {
+  NVK_CUDNN_API_GUARD();
   if (!handle || !plan_candidate || !variant_candidate)
     return fused_record(__func__, CUDNN_STATUS_BAD_PARAM);
   FusedVariantSnapshot variant;

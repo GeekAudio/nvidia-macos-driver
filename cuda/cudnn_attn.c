@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "include/cudnn_attn.h"
 #include "cudnn_attn_training_internal.h"
 #include "cudnn_error_internal.h"
@@ -148,6 +149,7 @@ static cudnnStatus_t get_weight_layout(const struct cudnnAttnStruct *descriptor,
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateAttnDescriptor(cudnnAttnDescriptor_t *out) {
+  NVK_CUDNN_API_GUARD();
   if (!out)
     return CUDNN_STATUS_BAD_PARAM;
   *out = NULL;
@@ -165,6 +167,7 @@ cudnnCreateAttnDescriptor(cudnnAttnDescriptor_t *out) {
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnDestroyAttnDescriptor(cudnnAttnDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate)
     return CUDNN_STATUS_SUCCESS;
 
@@ -195,6 +198,7 @@ cudnnSetAttnDescriptor(cudnnAttnDescriptor_t candidate, unsigned attn_mode,
                        int k_proj_size, int v_proj_size, int o_proj_size,
                        int qo_max_seq_length, int kv_max_seq_length,
                        int max_batch_size, int max_beam_size) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate)
     return CUDNN_STATUS_BAD_PARAM;
   if ((unsigned)data_type > (unsigned)CUDNN_DATA_FP8_E5M3 ||
@@ -262,6 +266,7 @@ cudnnGetAttnDescriptor(cudnnAttnDescriptor_t candidate, unsigned *attn_mode,
                        int *k_proj_size, int *v_proj_size, int *o_proj_size,
                        int *qo_max_seq_length, int *kv_max_seq_length,
                        int *max_batch_size, int *max_beam_size) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate)
     return CUDNN_STATUS_BAD_PARAM;
   pthread_mutex_lock(&g_attn_lock);
@@ -305,6 +310,7 @@ cudnnGetMultiHeadAttnBuffers(cudnnHandle_t handle,
                              size_t *weight_size_in_bytes,
                              size_t *work_space_size_in_bytes,
                              size_t *reserve_space_size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   if (!weight_size_in_bytes || !work_space_size_in_bytes)
     return CUDNN_STATUS_BAD_PARAM;
   cudnnStatus_t status = validate_handle(handle);
@@ -345,6 +351,7 @@ cudnnGetMultiHeadAttnWeights(cudnnHandle_t handle,
                              size_t weight_size_in_bytes, const void *weights,
                              cudnnTensorDescriptor_t weight_desc,
                              void **weight_address) {
+  NVK_CUDNN_API_GUARD();
   if (!weight_desc || !weight_address || weight_kind < CUDNN_MH_ATTN_Q_WEIGHTS ||
       weight_kind >= CUDNN_ATTN_WKIND_COUNT)
     return CUDNN_STATUS_BAD_PARAM;
@@ -711,6 +718,7 @@ cudnnMultiHeadAttnForward(cudnnHandle_t handle,
                           size_t work_space_size_in_bytes, void *work_space,
                           size_t reserve_space_size_in_bytes,
                           void *reserve_space) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = CUDNN_STATUS_SUCCESS;
   cudaStream_t stream = NULL;
   struct attn_seq_info q = {0}, k = {0}, v = {0}, o = {0};

@@ -1,5 +1,7 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
+#include "cudnn_backend_internal.h"
 #include "include/cudnn.h"
 #include "include/cufft.h"
 #include "cudnn_error_internal.h"
@@ -31,6 +33,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -222,6 +225,86 @@ static cudnnConvolutionDescriptor_t g_convolutions;
 static cudnnActivationDescriptor_t g_activations;
 static cudnnOpTensorDescriptor_t g_op_tensors;
 
+static pthread_once_t g_cudnn_api_lock_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_cudnn_api_lock;
+static _Thread_local unsigned g_cudnn_api_lock_depth;
+static _Atomic unsigned g_cudnn_api_active_count;
+
+static void initialize_cudnn_api_lock(void) {
+  pthread_mutexattr_t attributes;
+  if (pthread_mutexattr_init(&attributes) != 0)
+    abort();
+  if (pthread_mutexattr_settype(&attributes, PTHREAD_MUTEX_RECURSIVE) != 0) {
+    (void)pthread_mutexattr_destroy(&attributes);
+    abort();
+  }
+  int result = pthread_mutex_init(&g_cudnn_api_lock, &attributes);
+  (void)pthread_mutexattr_destroy(&attributes);
+  if (result != 0)
+    abort();
+}
+
+void nvk_cudnn_api_lock_enter(nvk_cudnn_api_guard *guard) {
+  if (!guard || guard->active)
+    abort();
+  const unsigned active_before =
+      atomic_fetch_add_explicit(&g_cudnn_api_active_count, 1,
+                                memory_order_acq_rel);
+  if (active_before == UINT_MAX ||
+      pthread_once(&g_cudnn_api_lock_once, initialize_cudnn_api_lock) != 0 ||
+      pthread_mutex_lock(&g_cudnn_api_lock) != 0)
+    abort();
+  guard->active = 1;
+  if (g_cudnn_api_lock_depth == UINT_MAX)
+    abort();
+  ++g_cudnn_api_lock_depth;
+}
+
+void nvk_cudnn_api_lock_leave(nvk_cudnn_api_guard *guard) {
+  if (!guard || !guard->active)
+    return;
+  if (g_cudnn_api_lock_depth == 0)
+    abort();
+  guard->active = 0;
+  --g_cudnn_api_lock_depth;
+  const unsigned active_before =
+      atomic_fetch_sub_explicit(&g_cudnn_api_active_count, 1,
+                                memory_order_acq_rel);
+  if (active_before == 0)
+    abort();
+  if (active_before == 1)
+    nvk_cudnn_backend_reap_pending_internal();
+  if (pthread_mutex_unlock(&g_cudnn_api_lock) != 0)
+    abort();
+}
+
+/* Release every recursive level before a blocking CUDA wait. The handle or
+ * descriptor used by each wait is protected by its existing per-thread owner
+ * rule, and each wait site reacquires before touching any shared registry. */
+unsigned nvk_cudnn_api_lock_suspend(void) {
+  const unsigned depth = g_cudnn_api_lock_depth;
+  for (unsigned i = 0; i < depth; ++i) {
+    if (pthread_mutex_unlock(&g_cudnn_api_lock) != 0)
+      abort();
+  }
+  g_cudnn_api_lock_depth = 0;
+  return depth;
+}
+
+void nvk_cudnn_api_lock_resume(unsigned depth) {
+  if (g_cudnn_api_lock_depth != 0)
+    abort();
+  for (unsigned i = 0; i < depth; ++i) {
+    if (pthread_mutex_lock(&g_cudnn_api_lock) != 0)
+      abort();
+    ++g_cudnn_api_lock_depth;
+  }
+}
+
+unsigned nvk_cudnn_api_lock_active_count(void) {
+  return atomic_load_explicit(&g_cudnn_api_active_count, memory_order_acquire);
+}
+
 static cudnnStatus_t unload_backward_state(cudnnHandle_t handle);
 static cudnnStatus_t ensure_backward_state(cudnnHandle_t handle);
 static cudnnStatus_t unload_backward_fft_state(cudnnHandle_t handle);
@@ -235,7 +318,9 @@ static cudnnStatus_t unload_activation_state(cudnnHandle_t handle);
 static cudnnStatus_t unload_pooling_state(cudnnHandle_t handle);
 
 static cudnnStatus_t require_owner(void) {
-  CUresult result = nvkCuRequireContextThread();
+  /* cuInit is process-wide; the CUDA context itself is selected per thread.
+   * Do not require the Driver's initialization-owner thread here. */
+  CUresult result = cuInit(0);
   if (result == CUDA_SUCCESS)
     return CUDNN_STATUS_SUCCESS;
   return result == CUDA_ERROR_NOT_SUPPORTED ? CUDNN_STATUS_NOT_SUPPORTED
@@ -286,9 +371,9 @@ static cudnnStatus_t map_driver_error(CUresult result) {
   }
 }
 
-/* Registry access is thread-affine: every operation that traverses or mutates
- * a descriptor/handle registry first passes require_owner or validate_handle.
- * Calls from other threads are rejected before touching shared registry state.
+/* Exported cuDNN calls hold the recursive component lock while traversing or
+ * mutating registries, including registries implemented in other translation
+ * units. Handles retain their per-thread owner and current-context checks.
  */
 static bool checked_elements(int rank, const int dimensions[], size_t *elements) {
   size_t value = 1;
@@ -630,7 +715,9 @@ static cudnnStatus_t runtime_error_record_batchnorm(cudnnHandle_t handle,
 
   /* The launch is already queued. Synchronize this stream before any query is
    * allowed to read its host-visible status word. */
+  const unsigned lock_depth = nvk_cudnn_api_lock_suspend();
   CUresult synchronized = cuStreamSynchronize(stream);
+  nvk_cudnn_api_lock_resume(lock_depth);
   if (synchronized != CUDA_SUCCESS) {
     handle->runtime_error_poisoned = true;
     return map_driver_error(synchronized);
@@ -655,8 +742,14 @@ static cudnnStatus_t runtime_error_check_diagnostic_events(
        item; item = item->next) {
     if (!item->recorded)
       continue;
-    CUresult result = wait ? cuEventSynchronize(item->event)
-                           : cuEventQuery(item->event);
+    CUresult result;
+    if (wait) {
+      const unsigned lock_depth = nvk_cudnn_api_lock_suspend();
+      result = cuEventSynchronize(item->event);
+      nvk_cudnn_api_lock_resume(lock_depth);
+    } else {
+      result = cuEventQuery(item->event);
+    }
     if (result == CUDA_ERROR_NOT_READY) {
       *ready = false;
       return CUDNN_STATUS_SUCCESS;
@@ -1199,6 +1292,7 @@ static void unlink_handle(cudnnHandle_t handle) {
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreate(cudnnHandle_t *handle_out) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -1276,11 +1370,14 @@ cudnnStatus_t nvk_cudnn_prepare_matmul(cudnnHandle_t candidate,
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
+  const unsigned lock_depth = nvk_cudnn_api_lock_suspend();
   CUresult result = cuCtxSynchronize();
+  nvk_cudnn_api_lock_resume(lock_depth);
   if (result != CUDA_SUCCESS)
     return map_driver_error(result);
   status = runtime_error_release(handle);
@@ -1373,6 +1470,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetStream(cudnnHandle_t candidate,
                                                   cudaStream_t stream) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -1389,6 +1487,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetStream(cudnnHandle_t candidate,
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetStream(cudnnHandle_t candidate,
                                                   cudaStream_t *stream_out) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -1402,6 +1501,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetStream(cudnnHandle_t candidate,
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnQueryRuntimeError(
     cudnnHandle_t candidate, cudnnStatus_t *rstatus,
     cudnnErrQueryMode_t mode, cudnnRuntimeTag_t *tag) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -1448,7 +1548,9 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnQueryRuntimeError(
       return CUDNN_STATUS_SUCCESS;
     }
   } else {
+    const unsigned lock_depth = nvk_cudnn_api_lock_suspend();
     result = cuEventSynchronize(handle->runtime_error_query_event);
+    nvk_cudnn_api_lock_resume(lock_depth);
   }
   if (result != CUDA_SUCCESS)
     return map_driver_error(result);
@@ -1467,6 +1569,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnQueryRuntimeError(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateTensorDescriptor(cudnnTensorDescriptor_t *out) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -1483,6 +1586,7 @@ cudnnCreateTensorDescriptor(cudnnTensorDescriptor_t *out) {
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnDestroyTensorDescriptor(cudnnTensorDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -1543,6 +1647,7 @@ cudnnStatus_t nvk_cudnn_set_empty_weight_tensor(cudnnTensorDescriptor_t candidat
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensorNdDescriptor(
     cudnnTensorDescriptor_t candidate, cudnnDataType_t data_type,
     int rank, const int dimensions[], const int strides[]) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -1553,6 +1658,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensorNdDescriptor(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensorNdDescriptorEx(
     cudnnTensorDescriptor_t candidate, cudnnTensorFormat_t format,
     cudnnDataType_t data_type, int rank, const int dimensions[]) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -1585,6 +1691,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensorNdDescriptorEx(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensor4dDescriptor(
     cudnnTensorDescriptor_t candidate, cudnnTensorFormat_t format,
     cudnnDataType_t data_type, int n, int c, int h, int w) {
+  NVK_CUDNN_API_GUARD();
   const int dimensions[] = {n, c, h, w};
   return cudnnSetTensorNdDescriptorEx(candidate, format, data_type, 4, dimensions);
 }
@@ -1592,6 +1699,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensor4dDescriptor(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensor4dDescriptorEx(
     cudnnTensorDescriptor_t candidate, cudnnDataType_t data_type, int n, int c,
     int h, int w, int ns, int cs, int hs, int ws) {
+  NVK_CUDNN_API_GUARD();
   const int dimensions[] = {n, c, h, w};
   const int strides[] = {ns, cs, hs, ws};
   return cudnnSetTensorNdDescriptor(candidate, data_type, 4, dimensions, strides);
@@ -1600,6 +1708,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensor4dDescriptorEx(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensorNdDescriptor(
     const cudnnTensorDescriptor_t candidate, int capacity,
     cudnnDataType_t *data_type, int *rank, int dimensions[], int strides[]) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -1621,6 +1730,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensorNdDescriptor(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensor4dDescriptor(
     const cudnnTensorDescriptor_t candidate, cudnnDataType_t *data_type, int *n,
     int *c, int *h, int *w, int *ns, int *cs, int *hs, int *ws) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -1652,6 +1762,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensor4dDescriptor(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnGetTensorSizeInBytes(const cudnnTensorDescriptor_t candidate,
                           size_t *size) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -1676,6 +1787,7 @@ cudnnGetTensorSizeInBytes(const cudnnTensorDescriptor_t candidate,
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateOpTensorDescriptor(cudnnOpTensorDescriptor_t *out) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -1700,6 +1812,7 @@ done:
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnDestroyOpTensorDescriptor(cudnnOpTensorDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -1724,6 +1837,7 @@ cudnnSetOpTensorDescriptor(cudnnOpTensorDescriptor_t candidate,
                            cudnnOpTensorOp_t op,
                            cudnnDataType_t compute_type,
                            cudnnNanPropagation_t nan_propagation) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -1753,6 +1867,7 @@ cudnnGetOpTensorDescriptor(const cudnnOpTensorDescriptor_t candidate,
                            cudnnOpTensorOp_t *op,
                            cudnnDataType_t *compute_type,
                            cudnnNanPropagation_t *nan_propagation) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -1805,6 +1920,7 @@ cudnnOpTensor(cudnnHandle_t candidate,
               const cudnnTensorDescriptor_t b_candidate, const void *b,
               const void *beta, const cudnnTensorDescriptor_t c_candidate,
               void *c) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle = NULL;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -2070,6 +2186,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensor(
     cudnnHandle_t candidate, const void *alpha,
     const cudnnTensorDescriptor_t x_candidate, const void *x,
     const void *beta, const cudnnTensorDescriptor_t y_candidate, void *y) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle = NULL;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -2168,6 +2285,7 @@ cudnnAddTensor(cudnnHandle_t candidate, const void *alpha,
                const cudnnTensorDescriptor_t a_candidate, const void *a,
                const void *beta, const cudnnTensorDescriptor_t c_candidate,
                void *c) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle = NULL;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -2200,6 +2318,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnScaleTensor(cudnnHandle_t candidate,
                  const cudnnTensorDescriptor_t y_candidate, void *y,
                  const void *alpha) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle = NULL;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -2228,6 +2347,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnSetTensor(cudnnHandle_t candidate,
                const cudnnTensorDescriptor_t y_candidate, void *y,
                const void *value) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle = NULL;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -2295,6 +2415,7 @@ done:
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreateActivationDescriptor(
     cudnnActivationDescriptor_t *activation_desc) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -2320,6 +2441,7 @@ done:
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnDestroyActivationDescriptor(cudnnActivationDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -2344,6 +2466,7 @@ cudnnSetActivationDescriptor(cudnnActivationDescriptor_t candidate,
                              cudnnActivationMode_t mode,
                              cudnnNanPropagation_t nan_propagation,
                              double coef) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -2370,6 +2493,7 @@ cudnnGetActivationDescriptor(const cudnnActivationDescriptor_t candidate,
                              cudnnActivationMode_t *mode,
                              cudnnNanPropagation_t *nan_propagation,
                              double *coef) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -2394,6 +2518,7 @@ done:
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnSetActivationDescriptorSwishBeta(cudnnActivationDescriptor_t candidate,
                                       double swish_beta) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status == CUDNN_STATUS_SUCCESS) {
     cudnnActivationDescriptor_t desc = find_activation(candidate);
@@ -2409,6 +2534,7 @@ cudnnSetActivationDescriptorSwishBeta(cudnnActivationDescriptor_t candidate,
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnGetActivationDescriptorSwishBeta(cudnnActivationDescriptor_t candidate,
                                       double *swish_beta) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status == CUDNN_STATUS_SUCCESS) {
     cudnnActivationDescriptor_t desc = find_activation(candidate);
@@ -2423,6 +2549,7 @@ cudnnGetActivationDescriptorSwishBeta(cudnnActivationDescriptor_t candidate,
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateFilterDescriptor(cudnnFilterDescriptor_t *out) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2439,6 +2566,7 @@ cudnnCreateFilterDescriptor(cudnnFilterDescriptor_t *out) {
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnDestroyFilterDescriptor(cudnnFilterDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2456,6 +2584,7 @@ cudnnDestroyFilterDescriptor(cudnnFilterDescriptor_t candidate) {
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetFilterNdDescriptor(
     cudnnFilterDescriptor_t candidate, cudnnDataType_t data_type,
     cudnnTensorFormat_t format, int rank, const int dimensions[]) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2503,6 +2632,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetFilterNdDescriptor(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetFilter4dDescriptor(
     cudnnFilterDescriptor_t candidate, cudnnDataType_t data_type,
     cudnnTensorFormat_t format, int k, int c, int h, int w) {
+  NVK_CUDNN_API_GUARD();
   const int dimensions[] = {k, c, h, w};
   return cudnnSetFilterNdDescriptor(candidate, data_type, format, 4, dimensions);
 }
@@ -2511,6 +2641,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFilterNdDescriptor(
     const cudnnFilterDescriptor_t candidate, int requested,
     cudnnDataType_t *data_type, cudnnTensorFormat_t *format, int *rank,
     int dimensions[]) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2534,6 +2665,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFilterNdDescriptor(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFilter4dDescriptor(
     const cudnnFilterDescriptor_t candidate, cudnnDataType_t *data_type,
     cudnnTensorFormat_t *format, int *k, int *c, int *h, int *w) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2557,6 +2689,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFilter4dDescriptor(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFilterSizeInBytes(
     const cudnnFilterDescriptor_t candidate, size_t *bytes) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2583,6 +2716,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnReorderFilterAndBias(
     cudnnReorderType_t reorder_type, const void *filter_data,
     void *reordered_filter_data, int reorder_bias, const void *bias_data,
     void *reordered_bias_data) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate || !filter_candidate || !filter_data ||
       !reordered_filter_data ||
       (reorder_bias > 0 && (!bias_data || !reordered_bias_data)))
@@ -2634,6 +2768,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnReorderFilterAndBias(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateConvolutionDescriptor(cudnnConvolutionDescriptor_t *out) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2654,6 +2789,7 @@ cudnnCreateConvolutionDescriptor(cudnnConvolutionDescriptor_t *out) {
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnDestroyConvolutionDescriptor(cudnnConvolutionDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2701,6 +2837,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionNdDescriptor(
     cudnnConvolutionDescriptor_t candidate, int rank, const int padding[],
     const int stride[], const int dilation[], cudnnConvolutionMode_t mode,
     cudnnDataType_t compute_type) {
+  NVK_CUDNN_API_GUARD();
   return nvk_cudnn_set_convolution_geometry(candidate, rank, padding, padding,
                                             stride, dilation, mode, compute_type);
 }
@@ -2708,6 +2845,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionNdDescriptor(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolution2dDescriptor(
     cudnnConvolutionDescriptor_t candidate, int ph, int pw, int sh, int sw,
     int dh, int dw, cudnnConvolutionMode_t mode, cudnnDataType_t compute_type) {
+  NVK_CUDNN_API_GUARD();
   const int padding[] = {ph, pw}, stride[] = {sh, sw}, dilation[] = {dh, dw};
   return cudnnSetConvolutionNdDescriptor(candidate, 2, padding, stride,
                                          dilation, mode, compute_type);
@@ -2717,6 +2855,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionNdDescriptor(
     const cudnnConvolutionDescriptor_t candidate, int requested, int *rank,
     int padding[], int stride[], int dilation[], cudnnConvolutionMode_t *mode,
     cudnnDataType_t *compute_type) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2747,6 +2886,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolution2dDescriptor(
     const cudnnConvolutionDescriptor_t candidate, int *ph, int *pw, int *sh,
     int *sw, int *dh, int *dw, cudnnConvolutionMode_t *mode,
     cudnnDataType_t *compute_type) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2774,6 +2914,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolution2dDescriptor(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionGroupCount(
     cudnnConvolutionDescriptor_t candidate, int group_count) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2786,6 +2927,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionGroupCount(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionGroupCount(
     cudnnConvolutionDescriptor_t candidate, int *group_count) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2798,6 +2940,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionGroupCount(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionReorderType(
     cudnnConvolutionDescriptor_t candidate, cudnnReorderType_t reorder_type) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2816,6 +2959,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionReorderType(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionReorderType(
     cudnnConvolutionDescriptor_t candidate, cudnnReorderType_t *reorder_type) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2828,6 +2972,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionReorderType(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionMathType(
     cudnnConvolutionDescriptor_t candidate, cudnnMathType_t math_type) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2842,6 +2987,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionMathType(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionMathType(
     cudnnConvolutionDescriptor_t candidate, cudnnMathType_t *math_type) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2856,6 +3002,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionNdForwardOutputDim(
     const cudnnConvolutionDescriptor_t conv,
     const cudnnTensorDescriptor_t input, const cudnnFilterDescriptor_t filter,
     int requested, int dimensions[]) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -2873,6 +3020,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolution2dForwardOutputDim(
     const cudnnConvolutionDescriptor_t conv,
     const cudnnTensorDescriptor_t input, const cudnnFilterDescriptor_t filter,
     int *n, int *c, int *h, int *w) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -3015,6 +3163,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardWorkspaceSize(
     const cudnnConvolutionDescriptor_t conv_desc,
     const cudnnTensorDescriptor_t y_desc, cudnnConvolutionFwdAlgo_t algo,
     size_t *size_out) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = validate_handle(handle, NULL);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -3068,6 +3217,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionForward(
     cudnnConvolutionFwdAlgo_t algo, void *workspace, size_t workspace_size,
     const void *beta, const cudnnTensorDescriptor_t y_desc, void *y)
 {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_convolution_forward_impl(
       candidate, alpha, x_desc, x, w_desc, w, conv_desc, algo, workspace,
       workspace_size, beta, y_desc, y);
@@ -3089,6 +3239,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBiasActivationForward(
     const void *z, const cudnnTensorDescriptor_t bias_candidate,
     const void *bias, const cudnnActivationDescriptor_t activation_candidate,
     const cudnnTensorDescriptor_t y_candidate, void *y) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle = NULL;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -3262,16 +3413,19 @@ done:
 }
 
 CUDNNAPI size_t CUDNNWINAPI cudnnGetVersion(void) {
+  NVK_CUDNN_API_GUARD();
   return NVK_CUDNN_VERSION_ENCODED;
 }
 
 CUDNNAPI size_t CUDNNWINAPI cudnnGetMaxDeviceVersion(void) {
+  NVK_CUDNN_API_GUARD();
   /* This compatibility build contains sm_86 kernels and does not claim a
    * higher native architecture limit from NVIDIA's unrelated cuDNN binary. */
   return 860;
 }
 
 CUDNNAPI size_t CUDNNWINAPI cudnnGetCudartVersion(void) {
+  NVK_CUDNN_API_GUARD();
   int version = 0;
   if (cudaRuntimeGetVersion(&version) != cudaSuccess || version <= 0)
     return 0;
@@ -3280,6 +3434,7 @@ CUDNNAPI size_t CUDNNWINAPI cudnnGetCudartVersion(void) {
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetProperty(
     libraryPropertyType type, int *value) {
+  NVK_CUDNN_API_GUARD();
   if (!value)
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
   const size_t version = cudnnGetVersion();
@@ -3305,22 +3460,27 @@ static cudnnStatus_t check_component_version(size_t component_version) {
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnAdvVersionCheck(void) {
+  NVK_CUDNN_API_GUARD();
   return check_component_version(NVK_CUDNN_ADV_COMPONENT_VERSION);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGraphVersionCheck(void) {
+  NVK_CUDNN_API_GUARD();
   return check_component_version(NVK_CUDNN_GRAPH_COMPONENT_VERSION);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCnnVersionCheck(void) {
+  NVK_CUDNN_API_GUARD();
   return check_component_version(NVK_CUDNN_CNN_COMPONENT_VERSION);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnOpsVersionCheck(void) {
+  NVK_CUDNN_API_GUARD();
   return check_component_version(NVK_CUDNN_OPS_COMPONENT_VERSION);
 }
 
 CUDNNAPI const char *CUDNNWINAPI cudnnGetErrorString(cudnnStatus_t status) {
+  NVK_CUDNN_API_GUARD();
   switch (status) {
   case CUDNN_STATUS_SUCCESS:
     return "The operation completed successfully.";
@@ -4107,6 +4267,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSoftmaxForward(
     cudnnSoftmaxMode_t mode, const void *alpha,
     const cudnnTensorDescriptor_t x_desc, const void *x, const void *beta,
     const cudnnTensorDescriptor_t y_desc, void *y) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle = NULL;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -4206,6 +4367,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSoftmaxBackward(
     const cudnnTensorDescriptor_t y_desc, const void *y,
     const cudnnTensorDescriptor_t dy_desc, const void *dy, const void *beta,
     const cudnnTensorDescriptor_t dx_desc, void *dx) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle = NULL;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -4345,6 +4507,7 @@ static bool batchnorm_valid_mode(cudnnBatchNormMode_t mode) {
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDeriveBNTensorDescriptor(
     cudnnTensorDescriptor_t derived, const cudnnTensorDescriptor_t x_desc,
     cudnnBatchNormMode_t mode) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -4376,6 +4539,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDeriveNormTensorDescriptor(
     cudnnTensorDescriptor_t derived_mean_var_desc,
     const cudnnTensorDescriptor_t x_desc, cudnnNormMode_t mode,
     int group_count) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -4434,6 +4598,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardInference(
     const cudnnTensorDescriptor_t y_desc, void *y,
     const cudnnTensorDescriptor_t parameter_desc, const void *scale,
     const void *bias, const void *mean, const void *variance, double epsilon) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -4654,6 +4819,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardTraining(
     const cudnnTensorDescriptor_t parameter_desc, const void *scale,
     const void *bias, double average_factor, void *running_mean,
     void *running_variance, double epsilon, void *saved_mean, void *saved_inverse) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status == CUDNN_STATUS_SUCCESS)
@@ -4723,6 +4889,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationBackward(
     const cudnnTensorDescriptor_t dx_desc, void *dx,
     const cudnnTensorDescriptor_t parameter_desc, const void *scale, void *dscale,
     void *dbias, double epsilon, const void *saved_mean, const void *saved_inverse) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status == CUDNN_STATUS_SUCCESS)
@@ -4752,6 +4919,7 @@ cudnnGetBatchNormalizationForwardTrainingExWorkspaceSize(
     const cudnnTensorDescriptor_t z_desc, const cudnnTensorDescriptor_t y_desc,
     const cudnnTensorDescriptor_t parameter_desc,
     const cudnnActivationDescriptor_t activation_desc, size_t *size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   (void)z_desc;
   (void)activation_desc;
   cudnnHandle_t handle;
@@ -4786,6 +4954,7 @@ cudnnGetBatchNormalizationBackwardExWorkspaceSize(
     const cudnnTensorDescriptor_t dz_desc, const cudnnTensorDescriptor_t dx_desc,
     const cudnnTensorDescriptor_t parameter_desc,
     const cudnnActivationDescriptor_t activation_desc, size_t *size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   (void)y_desc;
   (void)dz_desc;
   (void)activation_desc;
@@ -4820,6 +4989,7 @@ cudnnGetBatchNormalizationTrainingExReserveSpaceSize(
     cudnnBatchNormOps_t bn_ops,
     const cudnnActivationDescriptor_t activation_desc,
     const cudnnTensorDescriptor_t x_desc, size_t *size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   (void)activation_desc;
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
@@ -4857,6 +5027,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardTrainingEx(
     void *saved_inverse, cudnnActivationDescriptor_t activation_desc,
     void *workspace, size_t workspace_size_in_bytes, void *reserve_space,
     size_t reserve_space_size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   (void)z_desc;
   (void)z_data;
   (void)activation_desc;
@@ -4891,6 +5062,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationBackwardEx(
     cudnnActivationDescriptor_t activation_desc, void *workspace,
     size_t workspace_size_in_bytes, void *reserve_space,
     size_t reserve_space_size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   (void)y_desc;
   (void)y_data;
   (void)dz_desc;
@@ -4951,6 +5123,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationForward(
     cudnnActivationDescriptor_t activation_candidate, const void *alpha,
     const cudnnTensorDescriptor_t x_candidate, const void *x,
     const void *beta, const cudnnTensorDescriptor_t y_candidate, void *y) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle = NULL;
   cudnnStatus_t status = validate_handle(handle_candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -5035,6 +5208,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationBackward(
     const cudnnTensorDescriptor_t dy_candidate, const void *dy,
     const cudnnTensorDescriptor_t x_candidate, const void *x,
     const void *beta, const cudnnTensorDescriptor_t dx_candidate, void *dx) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle = NULL;
   cudnnStatus_t status = validate_handle(handle_candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -5791,6 +5965,7 @@ cudnnGetConvolutionBackwardDataWorkspaceSize(
     const cudnnConvolutionDescriptor_t conv_desc,
     const cudnnTensorDescriptor_t dx_desc,
     cudnnConvolutionBwdDataAlgo_t algo, size_t *size_out) {
+  NVK_CUDNN_API_GUARD();
   cudnnHandle_t handle = NULL;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -5847,6 +6022,7 @@ cudnnGetFoldedConvBackwardDataDescriptors(
     cudnnTensorTransformDescriptor_t diff_pad_transform_desc,
     cudnnTensorTransformDescriptor_t grad_fold_transform_desc,
     cudnnTensorTransformDescriptor_t grad_unfold_transform_desc) {
+  NVK_CUDNN_API_GUARD();
   if (!candidate || !filter_desc || !diff_desc || !conv_desc || !grad_desc ||
       !folded_filter_desc || !padded_diff_desc || !folded_conv_desc ||
       !folded_grad_desc || !filter_fold_transform_desc ||
@@ -6127,6 +6303,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardData(
     size_t workspace_size, const void *beta,
     const cudnnTensorDescriptor_t dx_desc, void *dx)
 {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_convolution_backward_data_impl(
       candidate, alpha, w_desc, w, dy_desc, dy, conv_desc, algo, workspace,
       workspace_size, beta, dx_desc, dx);
@@ -6141,6 +6318,7 @@ cudnnGetConvolutionBackwardFilterWorkspaceSize(
     const cudnnConvolutionDescriptor_t conv_desc,
     const cudnnFilterDescriptor_t dw_desc,
     cudnnConvolutionBwdFilterAlgo_t algo, size_t *size_out) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = validate_handle(candidate, NULL);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -6207,6 +6385,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardFilter(
     size_t workspace_size, const void *beta,
     const cudnnFilterDescriptor_t dw_desc, void *dw)
 {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_convolution_backward_filter_impl(
       candidate, alpha, x_desc, x, dy_desc, dy, conv_desc, algo, workspace,
       workspace_size, beta, dw_desc, dw);
@@ -6226,16 +6405,19 @@ static cudnnStatus_t convolution_algorithm_max_count(cudnnHandle_t handle,
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardAlgorithmMaxCount(
     cudnnHandle_t handle, int *count) {
+  NVK_CUDNN_API_GUARD();
   return convolution_algorithm_max_count(handle, count);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionBackwardDataAlgorithmMaxCount(
     cudnnHandle_t handle, int *count) {
+  NVK_CUDNN_API_GUARD();
   return convolution_algorithm_max_count(handle, count);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionBackwardFilterAlgorithmMaxCount(
     cudnnHandle_t handle, int *count) {
+  NVK_CUDNN_API_GUARD();
   return convolution_algorithm_max_count(handle, count);
 }
 
@@ -6244,6 +6426,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardAlgorithm_v7(
     const cudnnFilterDescriptor_t w_desc, const cudnnConvolutionDescriptor_t conv,
     const cudnnTensorDescriptor_t y_desc, int requested, int *returned,
     cudnnConvolutionFwdAlgoPerf_t results[]) {
+  NVK_CUDNN_API_GUARD();
   if (requested <= 0 || !returned || !results)
     return CUDNN_STATUS_BAD_PARAM;
   const cudnnConvolutionFwdAlgo_t algo = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM;
@@ -6264,6 +6447,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionBackwardDataAlgorithm_v7(
     const cudnnTensorDescriptor_t dy_desc, const cudnnConvolutionDescriptor_t conv,
     const cudnnTensorDescriptor_t dx_desc, int requested, int *returned,
     cudnnConvolutionBwdDataAlgoPerf_t results[]) {
+  NVK_CUDNN_API_GUARD();
   if (requested <= 0 || !returned || !results)
     return CUDNN_STATUS_BAD_PARAM;
   const cudnnConvolutionBwdDataAlgo_t algo = CUDNN_CONVOLUTION_BWD_DATA_ALGO_1;
@@ -6284,6 +6468,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionBackwardFilterAlgorithm_v7
     const cudnnTensorDescriptor_t dy_desc, const cudnnConvolutionDescriptor_t conv,
     const cudnnFilterDescriptor_t dw_desc, int requested, int *returned,
     cudnnConvolutionBwdFilterAlgoPerf_t results[]) {
+  NVK_CUDNN_API_GUARD();
   if (requested <= 0 || !returned || !results)
     return CUDNN_STATUS_BAD_PARAM;
   const cudnnConvolutionBwdFilterAlgo_t algo = CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1;
@@ -6329,14 +6514,20 @@ static cudnnStatus_t time_convolution(
                                xd, wd, yd, conv, &alpha, &beta, direction, outputs);
   if (status == CUDNN_STATUS_SUCCESS && result == CUDA_SUCCESS)
     result = cuEventRecord(stop, stream);
-  if (status == CUDNN_STATUS_SUCCESS && result == CUDA_SUCCESS)
+  if (status == CUDNN_STATUS_SUCCESS && result == CUDA_SUCCESS) {
+    const unsigned lock_depth = nvk_cudnn_api_lock_suspend();
     result = cuEventSynchronize(stop);
+    nvk_cudnn_api_lock_resume(lock_depth);
+  }
   if (status == CUDNN_STATUS_SUCCESS && result == CUDA_SUCCESS)
     result = cuEventElapsedTime_v2(milliseconds, start, stop);
   if (status == CUDNN_STATUS_SUCCESS)
     status = map_driver_error(result);
-  if (status != CUDNN_STATUS_SUCCESS)
+  if (status != CUDNN_STATUS_SUCCESS) {
+    const unsigned lock_depth = nvk_cudnn_api_lock_suspend();
     (void)cuStreamSynchronize(stream);
+    nvk_cudnn_api_lock_resume(lock_depth);
+  }
   else if (!isfinite(*milliseconds) || *milliseconds < 0.0f)
     status = CUDNN_STATUS_INTERNAL_ERROR;
   else
@@ -6462,6 +6653,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionForwardAlgorithm(
     const cudnnFilterDescriptor_t w_desc, const cudnnConvolutionDescriptor_t conv,
     const cudnnTensorDescriptor_t y_desc, int requested, int *returned,
     cudnnConvolutionFwdAlgoPerf_t results[]) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = find_convolution_algorithm(handle, x_desc, w_desc, y_desc,
       conv, NULL, NULL, 0, NVK_CUDNN_CONV_FORWARD, requested, returned, results);
   nvk_cudnn_error_record(status, __func__, NULL);
@@ -6474,6 +6666,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionForwardAlgorithmEx(
     const cudnnConvolutionDescriptor_t conv, const cudnnTensorDescriptor_t y_desc,
     void *y, int requested, int *returned, cudnnConvolutionFwdAlgoPerf_t results[],
     void *workspace, size_t workspace_size) {
+  NVK_CUDNN_API_GUARD();
   const void *buffers[] = {x, w, y};
   cudnnStatus_t status = find_convolution_algorithm(handle, x_desc, w_desc, y_desc,
       conv, buffers, workspace, workspace_size, NVK_CUDNN_CONV_FORWARD,
@@ -6487,6 +6680,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionBackwardDataAlgorithm(
     const cudnnTensorDescriptor_t dy_desc, const cudnnConvolutionDescriptor_t conv,
     const cudnnTensorDescriptor_t dx_desc, int requested, int *returned,
     cudnnConvolutionBwdDataAlgoPerf_t results[]) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = find_convolution_algorithm(handle, dx_desc, w_desc, dy_desc,
       conv, NULL, NULL, 0, NVK_CUDNN_CONV_INPUT_GRADIENT, requested, returned, results);
   nvk_cudnn_error_record(status, __func__, NULL);
@@ -6499,6 +6693,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionBackwardDataAlgorithmEx(
     const cudnnConvolutionDescriptor_t conv, const cudnnTensorDescriptor_t dx_desc,
     void *dx, int requested, int *returned, cudnnConvolutionBwdDataAlgoPerf_t results[],
     void *workspace, size_t workspace_size) {
+  NVK_CUDNN_API_GUARD();
   const void *buffers[] = {dx, w, dy};
   cudnnStatus_t status = find_convolution_algorithm(handle, dx_desc, w_desc, dy_desc,
       conv, buffers, workspace, workspace_size, NVK_CUDNN_CONV_INPUT_GRADIENT,
@@ -6512,6 +6707,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionBackwardFilterAlgorithm(
     const cudnnTensorDescriptor_t dy_desc, const cudnnConvolutionDescriptor_t conv,
     const cudnnFilterDescriptor_t dw_desc, int requested, int *returned,
     cudnnConvolutionBwdFilterAlgoPerf_t results[]) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = find_convolution_algorithm(handle, x_desc, dw_desc, dy_desc,
       conv, NULL, NULL, 0, NVK_CUDNN_CONV_FILTER_GRADIENT, requested, returned, results);
   nvk_cudnn_error_record(status, __func__, NULL);
@@ -6524,6 +6720,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionBackwardFilterAlgorithmEx
     const cudnnConvolutionDescriptor_t conv, const cudnnFilterDescriptor_t dw_desc,
     void *dw, int requested, int *returned, cudnnConvolutionBwdFilterAlgoPerf_t results[],
     void *workspace, size_t workspace_size) {
+  NVK_CUDNN_API_GUARD();
   const void *buffers[] = {x, dw, dy};
   cudnnStatus_t status = find_convolution_algorithm(handle, x_desc, dw_desc, dy_desc,
       conv, buffers, workspace, workspace_size, NVK_CUDNN_CONV_FILTER_GRADIENT,
@@ -6619,6 +6816,7 @@ static cudnnStatus_t convolution_backward_bias(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardBias(
     cudnnHandle_t handle, const void *alpha, const cudnnTensorDescriptor_t dy_desc,
     const void *dy, const void *beta, const cudnnTensorDescriptor_t db_desc, void *db) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = convolution_backward_bias(handle, alpha, dy_desc, dy,
                                                    beta, db_desc, db);
   nvk_cudnn_error_record(status, "cudnnConvolutionBackwardBias", NULL);

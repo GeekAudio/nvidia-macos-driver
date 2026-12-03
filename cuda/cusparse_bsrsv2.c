@@ -491,6 +491,7 @@ static nvk_cusparse_bsrsv2_params bsrsv2_parameters(
 }
 
 cusparseStatus_t CUSPARSEAPI cusparseCreateBsrsv2Info(bsrsv2Info_t *info) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   if (!info)
     return CUSPARSE_STATUS_INVALID_VALUE;
   *info = NULL;
@@ -506,6 +507,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCreateBsrsv2Info(bsrsv2Info_t *info) {
 }
 
 cusparseStatus_t CUSPARSEAPI cusparseDestroyBsrsv2Info(bsrsv2Info_t info) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   if (!info)
     return CUSPARSE_STATUS_INVALID_VALUE;
   pthread_mutex_lock(&bsrsv2_info_lock);
@@ -570,6 +572,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSbsrsv2_bufferSize(
     const cusparseMatDescr_t matrix_a, float *block_values,
     const int *row_offsets, const int *column_indices, int block_dim,
     bsrsv2Info_t info, int *buffer_size_in_bytes) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   return bsrsv2_buffer_size(handle, direction, operation, mb, nnzb,
       matrix_a, block_values, row_offsets, column_indices, block_dim, info,
       sizeof(float), buffer_size_in_bytes);
@@ -581,6 +584,7 @@ cusparseStatus_t CUSPARSEAPI cusparseDbsrsv2_bufferSize(
     const cusparseMatDescr_t matrix_a, double *block_values,
     const int *row_offsets, const int *column_indices, int block_dim,
     bsrsv2Info_t info, int *buffer_size_in_bytes) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   return bsrsv2_buffer_size(handle, direction, operation, mb, nnzb,
       matrix_a, block_values, row_offsets, column_indices, block_dim, info,
       sizeof(double), buffer_size_in_bytes);
@@ -592,6 +596,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCbsrsv2_bufferSize(
     const cusparseMatDescr_t matrix_a, cuComplex *block_values,
     const int *row_offsets, const int *column_indices, int block_dim,
     bsrsv2Info_t info, int *buffer_size_in_bytes) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   return bsrsv2_buffer_size(handle, direction, operation, mb, nnzb,
       matrix_a, block_values, row_offsets, column_indices, block_dim, info,
       sizeof(cuComplex), buffer_size_in_bytes);
@@ -603,6 +608,7 @@ cusparseStatus_t CUSPARSEAPI cusparseZbsrsv2_bufferSize(
     const cusparseMatDescr_t matrix_a, cuDoubleComplex *block_values,
     const int *row_offsets, const int *column_indices, int block_dim,
     bsrsv2Info_t info, int *buffer_size_in_bytes) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   return bsrsv2_buffer_size(handle, direction, operation, mb, nnzb,
       matrix_a, block_values, row_offsets, column_indices, block_dim, info,
       sizeof(cuDoubleComplex), buffer_size_in_bytes);
@@ -658,6 +664,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCbsrsv2_bufferSizeExt(
     const cusparseMatDescr_t matrix_a, cuComplex *block_values,
     const int *row_offsets, const int *column_indices, int block_dim,
     bsrsv2Info_t info, size_t *buffer_size_in_bytes) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   return bsrsv2_buffer_size_ext(handle, direction, operation, mb, nnzb,
       matrix_a, block_values, row_offsets, column_indices, block_dim, info,
       sizeof(cuComplex), buffer_size_in_bytes);
@@ -669,6 +676,7 @@ cusparseStatus_t CUSPARSEAPI cusparseZbsrsv2_bufferSizeExt(
     const cusparseMatDescr_t matrix_a, cuDoubleComplex *block_values,
     const int *row_offsets, const int *column_indices, int block_dim,
     bsrsv2Info_t info, size_t *buffer_size_in_bytes) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   return bsrsv2_buffer_size_ext(handle, direction, operation, mb, nnzb,
       matrix_a, block_values, row_offsets, column_indices, block_dim, info,
       sizeof(cuDoubleComplex), buffer_size_in_bytes);
@@ -778,6 +786,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSbsrsv2_analysis(
     const cusparseMatDescr_t matrix_a, const float *block_values,
     const int *row_offsets, const int *column_indices, int block_dim,
     bsrsv2Info_t info, cusparseSolvePolicy_t policy, void *buffer) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   return bsrsv2_analysis(handle, direction, operation, mb, nnzb, matrix_a,
       block_values, row_offsets, column_indices, block_dim, info, policy,
       buffer, sizeof(float));
@@ -789,6 +798,7 @@ cusparseStatus_t CUSPARSEAPI cusparseDbsrsv2_analysis(
     const cusparseMatDescr_t matrix_a, const double *block_values,
     const int *row_offsets, const int *column_indices, int block_dim,
     bsrsv2Info_t info, cusparseSolvePolicy_t policy, void *buffer) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   return bsrsv2_analysis(handle, direction, operation, mb, nnzb, matrix_a,
       block_values, row_offsets, column_indices, block_dim, info, policy,
       buffer, sizeof(double));
@@ -800,6 +810,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCbsrsv2_analysis(
     const cusparseMatDescr_t matrix_a, const cuComplex *block_values,
     const int *row_offsets, const int *column_indices, int block_dim,
     bsrsv2Info_t info, cusparseSolvePolicy_t policy, void *buffer) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   return bsrsv2_analysis(handle, direction, operation, mb, nnzb, matrix_a,
       block_values, row_offsets, column_indices, block_dim, info, policy,
       buffer, sizeof(cuComplex));
@@ -812,6 +823,7 @@ cusparseStatus_t CUSPARSEAPI cusparseZbsrsv2_analysis(
     const cuDoubleComplex *block_values, const int *row_offsets,
     const int *column_indices, int block_dim, bsrsv2Info_t info,
     cusparseSolvePolicy_t policy, void *buffer) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   return bsrsv2_analysis(handle, direction, operation, mb, nnzb, matrix_a,
       block_values, row_offsets, column_indices, block_dim, info, policy,
       buffer, sizeof(cuDoubleComplex));
@@ -940,6 +952,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSbsrsv2_solve(
     const int *row_offsets, const int *column_indices, int block_dim,
     bsrsv2Info_t info, const float *rhs, float *solution,
     cusparseSolvePolicy_t policy, void *buffer) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   return bsrsv2_solve(handle, direction, operation, mb, nnzb, alpha, matrix_a,
       block_values, row_offsets, column_indices, block_dim, info, rhs,
       solution, policy, buffer, sizeof(float));
@@ -952,6 +965,7 @@ cusparseStatus_t CUSPARSEAPI cusparseDbsrsv2_solve(
     const int *row_offsets, const int *column_indices, int block_dim,
     bsrsv2Info_t info, const double *rhs, double *solution,
     cusparseSolvePolicy_t policy, void *buffer) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   return bsrsv2_solve(handle, direction, operation, mb, nnzb, alpha, matrix_a,
       block_values, row_offsets, column_indices, block_dim, info, rhs,
       solution, policy, buffer, sizeof(double));
@@ -1112,6 +1126,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCbsrsv2_solve(
     const int *column_indices, int block_dim, bsrsv2Info_t info,
     const cuComplex *rhs, cuComplex *solution,
     cusparseSolvePolicy_t policy, void *buffer) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   return bsrsv2_solve_complex(handle, direction, operation, mb, nnzb, alpha,
       matrix_a, block_values, row_offsets, column_indices, block_dim, info,
       rhs, solution, policy, buffer, sizeof(cuComplex));
@@ -1125,6 +1140,7 @@ cusparseStatus_t CUSPARSEAPI cusparseZbsrsv2_solve(
     const int *column_indices, int block_dim, bsrsv2Info_t info,
     const cuDoubleComplex *rhs, cuDoubleComplex *solution,
     cusparseSolvePolicy_t policy, void *buffer) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   return bsrsv2_solve_complex(handle, direction, operation, mb, nnzb, alpha,
       matrix_a, block_values, row_offsets, column_indices, block_dim, info,
       rhs, solution, policy, buffer, sizeof(cuDoubleComplex));
@@ -1132,6 +1148,7 @@ cusparseStatus_t CUSPARSEAPI cusparseZbsrsv2_solve(
 
 cusparseStatus_t CUSPARSEAPI cusparseXbsrsv2_zeroPivot(
     cusparseHandle_t handle, bsrsv2Info_t info, int *position) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   if (!info || !position)
     return CUSPARSE_STATUS_INVALID_VALUE;
   cudaStream_t stream = NULL;

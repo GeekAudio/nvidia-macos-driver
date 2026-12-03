@@ -270,6 +270,63 @@ static pthread_mutex_t parameters_lock = PTHREAD_MUTEX_INITIALIZER;
 static syevjInfo_t syevj_infos;
 static pthread_mutex_t syevj_infos_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/*
+ * This recursive component lock spans each public cuSOLVER call. It protects
+ * handle registration, per-handle module/stream state, and the lookup-to-use
+ * lifetime of parameter and Jacobi info objects. Lock order is:
+ * solver_api_lock -> one existing registry lock -> Driver state lock.
+ * No code may acquire solver_api_lock while holding a registry or Driver lock.
+ */
+static pthread_once_t solver_api_lock_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t solver_api_lock;
+static int solver_api_lock_init_status;
+
+struct solver_api_scope {
+    bool locked;
+};
+
+static void solver_api_lock_initialize(void)
+{
+    pthread_mutexattr_t attributes;
+    int status = pthread_mutexattr_init(&attributes);
+    if (status != 0) {
+        solver_api_lock_init_status = status;
+        return;
+    }
+    status = pthread_mutexattr_settype(&attributes, PTHREAD_MUTEX_RECURSIVE);
+    if (status == 0)
+        status = pthread_mutex_init(&solver_api_lock, &attributes);
+    (void)pthread_mutexattr_destroy(&attributes);
+    solver_api_lock_init_status = status;
+}
+
+static int solver_api_scope_enter(struct solver_api_scope *scope)
+{
+    scope->locked = false;
+    int status = pthread_once(&solver_api_lock_once, solver_api_lock_initialize);
+    if (status == 0)
+        status = solver_api_lock_init_status;
+    if (status == 0)
+        status = pthread_mutex_lock(&solver_api_lock);
+    if (status == 0)
+        scope->locked = true;
+    return status;
+}
+
+static void solver_api_scope_leave(struct solver_api_scope *scope)
+{
+    if (scope->locked) {
+        scope->locked = false;
+        (void)pthread_mutex_unlock(&solver_api_lock);
+    }
+}
+
+#define CUSOLVER_API_GUARD \
+    struct solver_api_scope solver_scope \
+        __attribute__((cleanup(solver_api_scope_leave))) = {0}; \
+    if (solver_api_scope_enter(&solver_scope) != 0) \
+        return CUSOLVER_STATUS_INTERNAL_ERROR
+
 static cusolverStatus_t from_driver(CUresult result)
 {
     switch (result) {
@@ -296,7 +353,7 @@ static cusolverDnHandle_t *handle_link(cusolverDnHandle_t candidate)
 
 static cusolverStatus_t validate_handle(cusolverDnHandle_t handle)
 {
-    CUresult result = nvkCuRequireContextThread();
+    CUresult result = cuInit(0);
     if (result != CUDA_SUCCESS)
         return from_driver(result);
     if (!*handle_link(handle))
@@ -311,6 +368,7 @@ static cusolverStatus_t validate_handle(cusolverDnHandle_t handle)
 
 cusolverStatus_t CUSOLVERAPI cusolverGetProperty(libraryPropertyType type, int *value)
 {
+    CUSOLVER_API_GUARD;
     if (!value)
         return CUSOLVER_STATUS_INVALID_VALUE;
     switch (type) {
@@ -324,6 +382,7 @@ cusolverStatus_t CUSOLVERAPI cusolverGetProperty(libraryPropertyType type, int *
 
 cusolverStatus_t CUSOLVERAPI cusolverGetVersion(int *version)
 {
+    CUSOLVER_API_GUARD;
     if (!version)
         return CUSOLVER_STATUS_INVALID_VALUE;
     *version = CUSOLVER_VERSION;
@@ -332,6 +391,7 @@ cusolverStatus_t CUSOLVERAPI cusolverGetVersion(int *version)
 
 cusolverStatus_t CUSOLVERAPI cusolverDnCreate(cusolverDnHandle_t *out)
 {
+    CUSOLVER_API_GUARD;
     if (!out)
         return CUSOLVER_STATUS_INVALID_VALUE;
     *out = NULL;
@@ -356,7 +416,8 @@ cusolverStatus_t CUSOLVERAPI cusolverDnCreate(cusolverDnHandle_t *out)
 
 cusolverStatus_t CUSOLVERAPI cusolverDnDestroy(cusolverDnHandle_t handle)
 {
-    CUresult result = nvkCuRequireContextThread();
+    CUSOLVER_API_GUARD;
+    CUresult result = cuInit(0);
     if (result != CUDA_SUCCESS)
         return from_driver(result);
     cusolverDnHandle_t *link = handle_link(handle);
@@ -386,6 +447,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnDestroy(cusolverDnHandle_t handle)
 
 cusolverStatus_t CUSOLVERAPI cusolverDnSetStream(cusolverDnHandle_t handle, cudaStream_t stream)
 {
+    CUSOLVER_API_GUARD;
     cusolverStatus_t status = validate_handle(handle);
     if (status != CUSOLVER_STATUS_SUCCESS)
         return status;
@@ -398,6 +460,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnSetStream(cusolverDnHandle_t handle, cuda
 
 cusolverStatus_t CUSOLVERAPI cusolverDnGetStream(cusolverDnHandle_t handle, cudaStream_t *stream)
 {
+    CUSOLVER_API_GUARD;
     cusolverStatus_t status = validate_handle(handle);
     if (status != CUSOLVER_STATUS_SUCCESS)
         return status;
@@ -427,6 +490,7 @@ static bool valid_params(cusolverDnParams_t params)
 
 cusolverStatus_t CUSOLVERAPI cusolverDnCreateParams(cusolverDnParams_t *out)
 {
+    CUSOLVER_API_GUARD;
     if (!out)
         return CUSOLVER_STATUS_INVALID_VALUE;
     *out = NULL;
@@ -443,6 +507,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnCreateParams(cusolverDnParams_t *out)
 
 cusolverStatus_t CUSOLVERAPI cusolverDnDestroyParams(cusolverDnParams_t params)
 {
+    CUSOLVER_API_GUARD;
     pthread_mutex_lock(&parameters_lock);
     cusolverDnParams_t *link = params_link(params);
     cusolverDnParams_t found = *link;
@@ -458,6 +523,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnDestroyParams(cusolverDnParams_t params)
 cusolverStatus_t CUSOLVERAPI cusolverDnSetAdvOptions(
     cusolverDnParams_t params, cusolverDnFunction_t function, cusolverAlgMode_t algorithm)
 {
+    CUSOLVER_API_GUARD;
     if (!params || !valid_params(params) ||
         (function != CUSOLVERDN_GETRF && function != CUSOLVERDN_POTRF) ||
         (algorithm != CUSOLVER_ALG_0 && algorithm != CUSOLVER_ALG_1 &&
@@ -912,6 +978,7 @@ static cusolverStatus_t solve_batched(
 cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potrf_bufferSize( \
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, scalar *a, int lda, int *lwork) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; \
     if (!lwork) \
         return CUSOLVER_STATUS_INVALID_VALUE; \
@@ -924,6 +991,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potrf( \
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, scalar *a, int lda, \
     scalar *workspace, int lwork, int *info) \
 { \
+    CUSOLVER_API_GUARD; \
     if (lwork < 0) { \
         cusolverStatus_t status = validate_handle(handle); \
         if (status != CUSOLVER_STATUS_SUCCESS) \
@@ -938,6 +1006,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potrs( \
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, int nrhs, \
     const scalar *a, int lda, scalar *b, int ldb, int *info) \
 { \
+    CUSOLVER_API_GUARD; \
     return solve(handle, uplo, n, nrhs, a, lda, b, ldb, type, type, false, info); \
 }
 
@@ -952,6 +1021,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potrfBatched( \
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, \
     scalar *a_array[], int lda, int *info_array, int batch_size) \
 { \
+    CUSOLVER_API_GUARD; \
     return factor_batched(handle, uplo, n, (const void *)a_array, lda, \
                           info_array, batch_size, type); \
 } \
@@ -960,6 +1030,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potrsBatched( \
     scalar *a_array[], int lda, scalar *b_array[], int ldb, int *info, \
     int batch_size) \
 { \
+    CUSOLVER_API_GUARD; \
     return solve_batched(handle, uplo, n, nrhs, (const void *)a_array, lda, \
                          (const void *)b_array, ldb, info, batch_size, type); \
 }
@@ -1044,6 +1115,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potri_bufferSize( \
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, \
     scalar *a, int lda, int *lwork) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; \
     if (!lwork) \
         return CUSOLVER_STATUS_INVALID_VALUE; \
@@ -1053,6 +1125,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potri( \
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, \
     scalar *a, int lda, scalar *workspace, int lwork, int *info) \
 { \
+    CUSOLVER_API_GUARD; \
     return potri(handle, uplo, n, a, lda, workspace, lwork, type, info); \
 }
 
@@ -1195,6 +1268,7 @@ static cusolverStatus_t sytrf_factor(cusolverDnHandle_t handle, cublasFillMode_t
 cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##sytrf_bufferSize( \
     cusolverDnHandle_t handle, int n, scalar *a, int lda, int *lwork) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; \
     return sytrf_buffer_size(handle, n, lda, lwork, type); \
 } \
@@ -1202,6 +1276,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##sytrf( \
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, scalar *a, int lda, \
     int *dev_ipiv, scalar *work, int lwork, int *dev_info) \
 { \
+    CUSOLVER_API_GUARD; \
     return sytrf_factor(handle, uplo, n, a, lda, dev_ipiv, work, lwork, dev_info, type); \
 }
 
@@ -1228,6 +1303,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXsytrs_bufferSize(
     cudaDataType data_type_b, void *b, int64_t ldb,
     size_t *device_workspace_bytes, size_t *host_workspace_bytes)
 {
+    CUSOLVER_API_GUARD;
     (void)a; (void)dev_ipiv; (void)b;
     cusolverStatus_t status = validate_handle(handle);
     if (status != CUSOLVER_STATUS_SUCCESS)
@@ -1253,6 +1329,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXsytrs(
     void *device_workspace, size_t device_workspace_bytes,
     void *host_workspace, size_t host_workspace_bytes, int *dev_info)
 {
+    CUSOLVER_API_GUARD;
     cusolverStatus_t status = validate_handle(handle);
     if (status != CUSOLVER_STATUS_SUCCESS)
         return status;
@@ -1450,6 +1527,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##_bufferSize( \
     cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo, \
     int n, const scalar *a, int lda, const real_scalar *w, int *lwork) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; \
     (void)w; \
     return eigen_buffer_size(handle, jobz, uplo, n, lda, lwork); \
@@ -1459,6 +1537,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix( \
     int n, scalar *a, int lda, real_scalar *w, scalar *work, int lwork, \
     int *info) \
 { \
+    CUSOLVER_API_GUARD; \
     const size_t work_bytes = lwork < 0 ? 0 : (size_t)lwork * scalar_width; \
     return eigen_solve(handle, jobz, uplo, n, a, lda, w, work, work_bytes, \
                        scalar_width, real_width, kernel, \
@@ -1507,6 +1586,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXsyevd_bufferSize(
     cudaDataType compute_type, size_t *device_workspace_bytes,
     size_t *host_workspace_bytes)
 {
+    CUSOLVER_API_GUARD;
     (void)a;
     (void)w;
     if (!device_workspace_bytes || !host_workspace_bytes || !valid_params(params))
@@ -1533,6 +1613,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXsyevd(
     void *device_workspace, size_t device_workspace_bytes,
     void *host_workspace, size_t host_workspace_bytes, int *info)
 {
+    CUSOLVER_API_GUARD;
     cusolverStatus_t status = validate_handle(handle);
     if (status != CUSOLVER_STATUS_SUCCESS)
         return status;
@@ -1629,6 +1710,7 @@ static cusolverStatus_t ensure_syevj_outputs(cusolverDnHandle_t handle,
 
 cusolverStatus_t CUSOLVERAPI cusolverDnCreateSyevjInfo(syevjInfo_t *out)
 {
+    CUSOLVER_API_GUARD;
     if (!out)
         return CUSOLVER_STATUS_INVALID_VALUE;
     *out = NULL;
@@ -1647,6 +1729,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnCreateSyevjInfo(syevjInfo_t *out)
 
 cusolverStatus_t CUSOLVERAPI cusolverDnDestroySyevjInfo(syevjInfo_t info)
 {
+    CUSOLVER_API_GUARD;
     pthread_mutex_lock(&syevj_infos_lock);
     syevjInfo_t *link = syevj_info_link(info);
     syevjInfo_t found = *link;
@@ -1690,6 +1773,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnDestroySyevjInfo(syevjInfo_t info)
 cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjSetTolerance(syevjInfo_t info,
                                                            double tolerance)
 {
+    CUSOLVER_API_GUARD;
     if (!isfinite(tolerance) || tolerance < 0.0)
         return CUSOLVER_STATUS_INVALID_VALUE;
     pthread_mutex_lock(&syevj_infos_lock);
@@ -1706,6 +1790,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjSetTolerance(syevjInfo_t info,
 cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjSetMaxSweeps(syevjInfo_t info,
                                                            int max_sweeps)
 {
+    CUSOLVER_API_GUARD;
     if (max_sweeps < 0)
         return CUSOLVER_STATUS_INVALID_VALUE;
     pthread_mutex_lock(&syevj_infos_lock);
@@ -1721,6 +1806,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjSetMaxSweeps(syevjInfo_t info,
 cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjSetSortEig(syevjInfo_t info,
                                                         int sort_eig)
 {
+    CUSOLVER_API_GUARD;
     if (sort_eig != 0 && sort_eig != 1)
         return CUSOLVER_STATUS_INVALID_VALUE;
     pthread_mutex_lock(&syevj_infos_lock);
@@ -1777,12 +1863,14 @@ static cusolverStatus_t syevj_get_output(cusolverDnHandle_t handle,
 cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjGetResidual(
     cusolverDnHandle_t handle, syevjInfo_t info, double *residual)
 {
+    CUSOLVER_API_GUARD;
     return syevj_get_output(handle, info, residual, true);
 }
 
 cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjGetSweeps(
     cusolverDnHandle_t handle, syevjInfo_t info, int *executed_sweeps)
 {
+    CUSOLVER_API_GUARD;
     return syevj_get_output(handle, info, executed_sweeps, false);
 }
 
@@ -1991,6 +2079,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##_bufferSize( \
     int n, const scalar *a, int lda, const real_scalar *w, int *lwork, \
     syevjInfo_t params) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; (void)w; \
     return syevj_buffer_size(handle, jobz, uplo, n, lda, 1, params, lwork); \
 } \
@@ -1999,6 +2088,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix( \
     int n, scalar *a, int lda, real_scalar *w, scalar *work, int lwork, \
     int *info, syevjInfo_t params) \
 { \
+    CUSOLVER_API_GUARD; \
     return syevj_solve(handle, jobz, uplo, n, a, lda, w, work, lwork, \
                        width, real_width, kernel, info, params, 1, 0, 0, NULL); \
 }
@@ -2016,6 +2106,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##_bufferSize( \
     int n, const scalar *a, int lda, const real_scalar *w, int *lwork, \
     syevjInfo_t params, int batchSize) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; (void)w; \
     return syevj_buffer_size(handle, jobz, uplo, n, lda, batchSize, params, lwork); \
 } \
@@ -2024,6 +2115,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix( \
     int n, scalar *a, int lda, real_scalar *w, scalar *work, int lwork, \
     int *info, syevjInfo_t params, int batchSize) \
 { \
+    CUSOLVER_API_GUARD; \
     return syevj_solve(handle, jobz, uplo, n, a, lda, w, work, lwork, \
                        width, real_width, kernel, info, params, batchSize, \
                        0, 1, NULL); \
@@ -2074,6 +2166,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXsyevBatched_bufferSize(
     size_t *device_workspace_bytes, size_t *host_workspace_bytes,
     int64_t batch_size)
 {
+    CUSOLVER_API_GUARD;
     (void)a;
     (void)w;
     if (!device_workspace_bytes || !host_workspace_bytes || !valid_params(params))
@@ -2103,6 +2196,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXsyevBatched(
     void *host_workspace, size_t host_workspace_bytes, int *info,
     int64_t batch_size)
 {
+    CUSOLVER_API_GUARD;
     cusolverStatus_t status = validate_handle(handle);
     if (status != CUSOLVER_STATUS_SUCCESS)
         return status;
@@ -2138,6 +2232,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXpotrf_bufferSize(
     cudaDataType type_a, const void *a, int64_t lda, cudaDataType compute_type,
     size_t *device_workspace_bytes, size_t *host_workspace_bytes)
 {
+    CUSOLVER_API_GUARD;
     (void)a;
     if (!device_workspace_bytes || !host_workspace_bytes || !valid_params(params))
         return CUSOLVER_STATUS_INVALID_VALUE;
@@ -2157,6 +2252,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXpotrf(
     void *device_workspace, size_t device_workspace_bytes,
     void *host_workspace, size_t host_workspace_bytes, int *info)
 {
+    CUSOLVER_API_GUARD;
     const bool params_valid = valid_params(params);
     if (!params_valid || (host_workspace_bytes && !host_workspace)) {
         cusolverStatus_t status = validate_handle(handle);
@@ -2175,6 +2271,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXpotrs(
     int64_t nrhs, cudaDataType type_a, const void *a, int64_t lda, cudaDataType type_b,
     void *b, int64_t ldb, int *info)
 {
+    CUSOLVER_API_GUARD;
     if (!valid_params(params)) {
         cusolverStatus_t status = validate_handle(handle);
         if (status != CUSOLVER_STATUS_SUCCESS)
@@ -2189,6 +2286,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnPotrf_bufferSize(
     cudaDataType type_a, const void *a, int64_t lda, cudaDataType compute_type,
     size_t *workspace_bytes)
 {
+    CUSOLVER_API_GUARD;
     size_t host_bytes;
     return cusolverDnXpotrf_bufferSize(handle, params, uplo, n, type_a, a, lda,
                                       compute_type, workspace_bytes, &host_bytes);
@@ -2199,6 +2297,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnPotrf(
     cudaDataType type_a, void *a, int64_t lda, cudaDataType compute_type,
     void *workspace, size_t workspace_bytes, int *info)
 {
+    CUSOLVER_API_GUARD;
     return cusolverDnXpotrf(handle, params, uplo, n, type_a, a, lda, compute_type,
                            workspace, workspace_bytes, NULL, 0, info);
 }
@@ -2208,6 +2307,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnPotrs(
     int64_t nrhs, cudaDataType type_a, const void *a, int64_t lda, cudaDataType type_b,
     void *b, int64_t ldb, int *info)
 {
+    CUSOLVER_API_GUARD;
     return cusolverDnXpotrs(handle, params, uplo, n, nrhs, type_a, a, lda, type_b, b, ldb, info);
 }
 
@@ -2376,6 +2476,7 @@ static cusolverStatus_t getrs(cusolverDnHandle_t handle, cusolverDnParams_t para
 cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##getrf_bufferSize( \
     cusolverDnHandle_t handle, int m, int n, scalar *a, int lda, int *lwork) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; \
     if (!lwork) \
         return CUSOLVER_STATUS_INVALID_VALUE; \
@@ -2388,6 +2489,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##getrf( \
     cusolverDnHandle_t handle, int m, int n, scalar *a, int lda, scalar *workspace, \
     int *pivots, int *info) \
 { \
+    CUSOLVER_API_GUARD; \
     return getrf(handle, NULL, m, n, a, lda, pivots, type, type, false, \
                  workspace, 0, NULL, 0, info); \
 } \
@@ -2395,6 +2497,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##getrs( \
     cusolverDnHandle_t handle, cublasOperation_t trans, int n, int nrhs, \
     const scalar *a, int lda, const int *pivots, scalar *b, int ldb, int *info) \
 { \
+    CUSOLVER_API_GUARD; \
     return getrs(handle, NULL, trans, n, nrhs, a, lda, pivots, b, ldb, type, type, false, info); \
 }
 
@@ -2409,6 +2512,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXgetrf_bufferSize(
     cudaDataType type_a, const void *a, int64_t lda, cudaDataType compute_type,
     size_t *device_workspace_bytes, size_t *host_workspace_bytes)
 {
+    CUSOLVER_API_GUARD;
     (void)a;
     if (!device_workspace_bytes || !host_workspace_bytes || !valid_params(params))
         return CUSOLVER_STATUS_INVALID_VALUE;
@@ -2428,6 +2532,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXgetrf(
     void *device_workspace, size_t device_workspace_bytes,
     void *host_workspace, size_t host_workspace_bytes, int *info)
 {
+    CUSOLVER_API_GUARD;
     return getrf(handle, params, m, n, a, lda, pivots, type_a, compute_type, true,
                  device_workspace, device_workspace_bytes, host_workspace, host_workspace_bytes, info);
 }
@@ -2437,6 +2542,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXgetrs(
     int64_t n, int64_t nrhs, cudaDataType type_a, const void *a, int64_t lda,
     const int64_t *pivots, cudaDataType type_b, void *b, int64_t ldb, int *info)
 {
+    CUSOLVER_API_GUARD;
     return getrs(handle, params, trans, n, nrhs, a, lda, pivots, b, ldb, type_a, type_b, true,
                  info);
 }
@@ -2446,6 +2552,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnGetrf_bufferSize(
     cudaDataType type_a, const void *a, int64_t lda, cudaDataType compute_type,
     size_t *workspace_bytes)
 {
+    CUSOLVER_API_GUARD;
     size_t host_bytes;
     return cusolverDnXgetrf_bufferSize(handle, params, m, n, type_a, a, lda, compute_type,
                                       workspace_bytes, &host_bytes);
@@ -2456,6 +2563,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnGetrf(
     cudaDataType type_a, void *a, int64_t lda, int64_t *pivots, cudaDataType compute_type,
     void *workspace, size_t workspace_bytes, int *info)
 {
+    CUSOLVER_API_GUARD;
     return cusolverDnXgetrf(handle, params, m, n, type_a, a, lda, pivots, compute_type,
                            workspace, workspace_bytes, NULL, 0, info);
 }
@@ -2465,6 +2573,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnGetrs(
     int64_t n, int64_t nrhs, cudaDataType type_a, const void *a, int64_t lda,
     const int64_t *pivots, cudaDataType type_b, void *b, int64_t ldb, int *info)
 {
+    CUSOLVER_API_GUARD;
     return cusolverDnXgetrs(handle, params, trans, n, nrhs, type_a, a, lda, pivots, type_b,
                            b, ldb, info);
 }
@@ -2543,6 +2652,7 @@ static cusolverStatus_t geqrf(cusolverDnHandle_t handle, int m, int n,
 cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##geqrf_bufferSize( \
     cusolverDnHandle_t handle, int m, int n, scalar *a, int lda, int *lwork) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; \
     if (!lwork) \
         return CUSOLVER_STATUS_INVALID_VALUE; \
@@ -2555,6 +2665,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##geqrf( \
     cusolverDnHandle_t handle, int m, int n, scalar *a, int lda, scalar *tau, \
     scalar *workspace, int lwork, int *info) \
 { \
+    CUSOLVER_API_GUARD; \
     return geqrf(handle, m, n, a, lda, tau, type, workspace, lwork, info); \
 }
 
@@ -2738,6 +2849,7 @@ static cusolverStatus_t gesvd(cusolverDnHandle_t handle,
 cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##gesvd_bufferSize( \
     cusolverDnHandle_t handle, int m, int n, int *lwork) \
 { \
+    CUSOLVER_API_GUARD; \
     if (!lwork) \
         return CUSOLVER_STATUS_INVALID_VALUE; \
     return gesvd_buffer_size(handle, m, n, lwork); \
@@ -2747,6 +2859,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##gesvd( \
     int m, int n, scalar *a, int lda, scalar *s, scalar *u, int ldu, \
     scalar *vt, int ldvt, scalar *workspace, int lwork, scalar *rwork, int *info) \
 { \
+    CUSOLVER_API_GUARD; \
     return gesvd(handle, jobu, jobvt, m, n, a, lda, s, u, ldu, vt, ldvt, \
                  workspace, lwork, rwork, type, info); \
 }
@@ -2948,6 +3061,7 @@ static cusolverStatus_t complex_gesvd(
 cusolverStatus_t CUSOLVERAPI cusolverDnCgesvd_bufferSize(
     cusolverDnHandle_t handle, int m, int n, int *lwork)
 {
+    CUSOLVER_API_GUARD;
     if (!lwork)
         return CUSOLVER_STATUS_INVALID_VALUE;
     return complex_gesvd_buffer_size(handle, m, n, lwork);
@@ -2956,6 +3070,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnCgesvd_bufferSize(
 cusolverStatus_t CUSOLVERAPI cusolverDnZgesvd_bufferSize(
     cusolverDnHandle_t handle, int m, int n, int *lwork)
 {
+    CUSOLVER_API_GUARD;
     if (!lwork)
         return CUSOLVER_STATUS_INVALID_VALUE;
     return complex_gesvd_buffer_size(handle, m, n, lwork);
@@ -2967,6 +3082,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnCgesvd(
     cuComplex *vt, int ldvt, cuComplex *work, int lwork, float *rwork,
     int *devInfo)
 {
+    CUSOLVER_API_GUARD;
     return complex_gesvd(handle, jobu, jobvt, m, n, a, lda, s, u, ldu,
                          vt, ldvt, work, lwork, rwork, sizeof(cuComplex),
                          sizeof(float), GESVD_C32, devInfo);
@@ -2978,6 +3094,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnZgesvd(
     cuDoubleComplex *u, int ldu, cuDoubleComplex *vt, int ldvt,
     cuDoubleComplex *work, int lwork, double *rwork, int *devInfo)
 {
+    CUSOLVER_API_GUARD;
     return complex_gesvd(handle, jobu, jobvt, m, n, a, lda, s, u, ldu,
                          vt, ldvt, work, lwork, rwork,
                          sizeof(cuDoubleComplex), sizeof(double),
@@ -3047,6 +3164,7 @@ static cusolverStatus_t complex_geqrf(cusolverDnHandle_t handle, int m, int n,
 cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##geqrf_bufferSize( \
     cusolverDnHandle_t handle, int m, int n, scalar *a, int lda, int *lwork) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; \
     if (!lwork) \
         return CUSOLVER_STATUS_INVALID_VALUE; \
@@ -3059,6 +3177,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##geqrf( \
     cusolverDnHandle_t handle, int m, int n, scalar *a, int lda, scalar *tau, \
     scalar *workspace, int lwork, int *info) \
 { \
+    CUSOLVER_API_GUARD; \
     return complex_geqrf(handle, m, n, a, lda, tau, width, kernel, \
                          workspace, lwork, info); \
 }
@@ -3128,6 +3247,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXgeqrf_bufferSize(
     cudaDataType data_type_tau, const void *tau, cudaDataType compute_type,
     size_t *device_workspace_bytes, size_t *host_workspace_bytes)
 {
+    CUSOLVER_API_GUARD;
     (void)a;
     (void)tau;
     if (!device_workspace_bytes || !host_workspace_bytes ||
@@ -3157,6 +3277,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXgeqrf(
     void *device_workspace, size_t device_workspace_bytes,
     void *host_workspace, size_t host_workspace_bytes, int *info)
 {
+    CUSOLVER_API_GUARD;
     cusolverStatus_t status = validate_handle(handle);
     if (status != CUSOLVER_STATUS_SUCCESS)
         return status;
@@ -3340,6 +3461,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##orgqr_bufferSize( \
     cusolverDnHandle_t handle, int m, int n, int k, scalar *a, int lda, \
     scalar *tau, int *lwork) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; \
     (void)tau; \
     if (!lwork) \
@@ -3350,6 +3472,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##orgqr( \
     cusolverDnHandle_t handle, int m, int n, int k, scalar *a, int lda, \
     const scalar *tau, scalar *workspace, int lwork, int *info) \
 { \
+    CUSOLVER_API_GUARD; \
     return orgqr(handle, m, n, k, a, lda, tau, workspace, lwork, type, info); \
 }
 
@@ -3438,6 +3561,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##ungqr_bufferSize( \
     cusolverDnHandle_t handle, int m, int n, int k, const scalar *a, int lda, \
     const scalar *tau, int *lwork) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; \
     (void)tau; \
     if (!lwork) \
@@ -3448,6 +3572,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##ungqr( \
     cusolverDnHandle_t handle, int m, int n, int k, scalar *a, int lda, \
     const scalar *tau, scalar *workspace, int lwork, int *info) \
 { \
+    CUSOLVER_API_GUARD; \
     return complex_ungqr(handle, m, n, k, a, lda, tau, width, copy_kernel, \
                          ungqr_kernel, workspace, lwork, info); \
 }
@@ -3607,6 +3732,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##ormqr_bufferSize( \
     int m, int n, int k, const scalar *a, int lda, const scalar *tau, \
     const scalar *c, int ldc, int *lwork) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; \
     (void)tau; \
     (void)c; \
@@ -3619,6 +3745,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##ormqr( \
     int m, int n, int k, const scalar *a, int lda, const scalar *tau, \
     scalar *c, int ldc, scalar *workspace, int lwork, int *info) \
 { \
+    CUSOLVER_API_GUARD; \
     return ormqr(handle, side, trans, m, n, k, a, lda, tau, c, ldc, \
                  workspace, lwork, type, info); \
 }
@@ -3738,6 +3865,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##unmqr_bufferSize( \
     int m, int n, int k, const scalar *a, int lda, const scalar *tau, \
     const scalar *c, int ldc, int *lwork) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; \
     (void)tau; \
     (void)c; \
@@ -3750,6 +3878,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##unmqr( \
     int m, int n, int k, const scalar *a, int lda, const scalar *tau, \
     scalar *c, int ldc, scalar *workspace, int lwork, int *info) \
 { \
+    CUSOLVER_API_GUARD; \
     return complex_unmqr(handle, side, trans, m, n, k, a, lda, tau, c, ldc, \
         workspace, lwork, width, kernel, info); \
 }
@@ -3981,6 +4110,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##gesvdaStridedBatched_bufferSize
     long long stride_s, const scalar *u, int ldu, long long stride_u, \
     const scalar *v, int ldv, long long stride_v, int *lwork, int batch_size) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; (void)s; (void)u; (void)v; \
     cusolverStatus_t status = validate_handle(handle); \
     if (status != CUSOLVER_STATUS_SUCCESS) return status; \
@@ -3994,6 +4124,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##gesvdaStridedBatched( \
     int ldv, long long stride_v, scalar *work, int lwork, int *info, \
     double *host_residual, int batch_size) \
 { \
+    CUSOLVER_API_GUARD; \
     return gesvda_solve(handle, jobz, rank, m, n, a, lda, stride_a, s, \
         stride_s, u, ldu, stride_u, v, ldv, stride_v, work, lwork, info, \
         host_residual, batch_size, width, real_width, kernel); \

@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "include/cudnn_gnn_mha_gat_v2_backward.h"
 #include "cudnn_error_internal.h"
 #include "kernels/cudnn/gnn_mha_gat_v2_backward_f32_abi.h"
@@ -168,7 +169,7 @@ static cudnnStatus_t gatv2b_validate_context(cudaStream_t stream,
                                              CUcontext *context,
                                              CUdevice *device,
                                              bool *is_capturing) {
-  CUresult result = nvkCuRequireContextThread();
+  CUresult result = cuInit(0);
   if (result != CUDA_SUCCESS)
     return gatv2b_map_driver_error(result);
   CUcontext current = NULL;
@@ -703,6 +704,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGnnMhaGatV2Backward(
     void *gradWspaceFeat, void *gradWspaceWeights, int dimNode,
     const cudnnGnnMhaParams_t *params, cudnnDataType_t dataType,
     cudnnDataType_t gradType) {
+  NVK_CUDNN_API_GUARD();
   const cudnnStatus_t status = gatv2b_backward_impl(
       stream, graph, gradOut, srcFeatures, dstFeatures, edgeFeatures,
       attnWeights, smScores, actScores, dropoutMask, gradAttention,

@@ -3,6 +3,7 @@
 #include "cublaslt_internal.h"
 #include "include/cuda_runtime_api.h"
 
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -12,7 +13,6 @@
 
 struct LtLayoutState {
   cublasLtMatrixLayout_t object;
-  pthread_t owner;
   cudaDataType type;
   uint64_t rows;
   uint64_t cols;
@@ -25,7 +25,6 @@ struct LtLayoutState {
 
 struct LtMatmulDescState {
   cublasLtMatmulDesc_t object;
-  pthread_t owner;
   cublasComputeType_t compute_type;
   cudaDataType scale_type;
   cublasLtPointerMode_t pointer_mode;
@@ -42,7 +41,6 @@ struct LtMatmulDescState {
 
 struct LtPreferenceState {
   cublasLtMatmulPreference_t object;
-  pthread_t owner;
   uint32_t search_mode;
   uint64_t max_workspace_bytes;
   uint32_t reduction_scheme_mask;
@@ -59,13 +57,66 @@ static struct cublasLtContext *g_handles;
 static struct LtLayoutState *g_layouts;
 static struct LtMatmulDescState *g_matmul_descs;
 static struct LtPreferenceState *g_preferences;
+static pthread_mutex_t g_registry_mutex;
+static pthread_cond_t g_registry_idle = PTHREAD_COND_INITIALIZER;
+static pthread_once_t g_registry_once = PTHREAD_ONCE_INIT;
+static int g_registry_init_error;
 
-static cublasStatus_t require_owner(void) {
-  CUresult result = nvkCuRequireContextThread();
+static void initialize_registry_mutex(void) {
+  pthread_mutexattr_t attributes;
+  int error = pthread_mutexattr_init(&attributes);
+  if (error != 0) {
+    g_registry_init_error = error;
+    return;
+  }
+  error = pthread_mutexattr_settype(&attributes, PTHREAD_MUTEX_RECURSIVE);
+  if (error == 0)
+    error = pthread_mutex_init(&g_registry_mutex, &attributes);
+  pthread_mutexattr_destroy(&attributes);
+  g_registry_init_error = error;
+}
+
+int nvk_cublaslt_registry_lock(void) {
+  int error = pthread_once(&g_registry_once, initialize_registry_mutex);
+  if (error != 0)
+    return error;
+  if (g_registry_init_error != 0)
+    return g_registry_init_error;
+  return pthread_mutex_lock(&g_registry_mutex);
+}
+
+void nvk_cublaslt_registry_unlock(void) {
+  (void)pthread_mutex_unlock(&g_registry_mutex);
+}
+
+int nvk_cublaslt_registry_wait_idle(struct cublasLtContext *state) {
+  if (!state)
+    return EINVAL;
+  while (state->active_calls != 0) {
+    int error = pthread_cond_wait(&g_registry_idle, &g_registry_mutex);
+    if (error != 0)
+      return error;
+  }
+  return 0;
+}
+
+cublasStatus_t nvk_cublaslt_require_initialized(void) {
+  CUresult result = cuInit(0);
   if (result == CUDA_SUCCESS)
     return CUBLAS_STATUS_SUCCESS;
   return result == CUDA_ERROR_NOT_SUPPORTED ? CUBLAS_STATUS_NOT_SUPPORTED
                                             : CUBLAS_STATUS_NOT_INITIALIZED;
+}
+
+void nvk_cublaslt_release_handle(struct cublasLtContext *state) {
+  if (!state || nvk_cublaslt_registry_lock() != 0)
+    return;
+  if (state->active_calls > 0) {
+    --state->active_calls;
+    if (state->active_calls == 0)
+      (void)pthread_cond_broadcast(&g_registry_idle);
+  }
+  nvk_cublaslt_registry_unlock();
 }
 
 static cublasStatus_t map_driver_error(CUresult result) {
@@ -96,22 +147,13 @@ static struct cublasLtContext *find_handle(cublasLtHandle_t candidate) {
 }
 
 cublasStatus_t nvk_cublaslt_validate_handle(
-    cublasLtHandle_t candidate, struct cublasLtContext **state) {
-  cublasStatus_t status = require_owner();
-  if (status != CUBLAS_STATUS_SUCCESS)
-    return status;
+    cublasLtHandle_t candidate, CUcontext current_context,
+    struct cublasLtContext **state) {
   if (state)
     *state = NULL;
   struct cublasLtContext *handle = find_handle(candidate);
-  if (!handle)
-    return CUBLAS_STATUS_NOT_INITIALIZED;
-  if (!pthread_equal(handle->owner, pthread_self()))
-    return CUBLAS_STATUS_NOT_SUPPORTED;
-  CUcontext current = NULL;
-  CUresult result = cuCtxGetCurrent(&current);
-  if (result == CUDA_ERROR_NOT_SUPPORTED)
-    return CUBLAS_STATUS_NOT_SUPPORTED;
-  if (result != CUDA_SUCCESS || !current || current != handle->context)
+  if (!handle || handle->destroying || !current_context ||
+      current_context != handle->context)
     return CUBLAS_STATUS_NOT_INITIALIZED;
   if (state)
     *state = handle;
@@ -333,7 +375,7 @@ static bool preference_attr_size(cublasLtMatmulPreferenceAttributes_t attr,
 
 CUBLASAPI cublasStatus_t CUBLASWINAPI
 cublasLtCreate(cublasLtHandle_t *light_handle_out) {
-  cublasStatus_t status = require_owner();
+  cublasStatus_t status = nvk_cublaslt_require_initialized();
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
   if (!light_handle_out)
@@ -355,51 +397,96 @@ cublasLtCreate(cublasLtHandle_t *light_handle_out) {
   struct cublasLtContext *handle = calloc(1, sizeof(*handle));
   if (!handle)
     return CUBLAS_STATUS_ALLOC_FAILED;
+  if (pthread_mutex_init(&handle->kernel_mutex, NULL) != 0) {
+    free(handle);
+    return CUBLAS_STATUS_ALLOC_FAILED;
+  }
   handle->magic = NVK_CUBLASLT_HANDLE_MAGIC;
-  handle->owner = pthread_self();
   handle->context = current;
+  if (nvk_cublaslt_registry_lock() != 0) {
+    pthread_mutex_destroy(&handle->kernel_mutex);
+    free(handle);
+    return CUBLAS_STATUS_INTERNAL_ERROR;
+  }
   handle->next = g_handles;
   g_handles = handle;
   *light_handle_out = handle;
+  nvk_cublaslt_registry_unlock();
   return CUBLAS_STATUS_SUCCESS;
 }
 
 CUBLASAPI cublasStatus_t CUBLASWINAPI
 cublasLtDestroy(cublasLtHandle_t candidate) {
-  struct cublasLtContext *handle = NULL;
-  cublasStatus_t status = nvk_cublaslt_validate_handle(candidate, &handle);
+  cublasStatus_t status = nvk_cublaslt_require_initialized();
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
+  CUcontext current = NULL;
+  CUresult driver_result = cuCtxGetCurrent(&current);
+  if (driver_result == CUDA_ERROR_NOT_SUPPORTED)
+    return CUBLAS_STATUS_NOT_SUPPORTED;
+  if (driver_result != CUDA_SUCCESS || !current)
+    return CUBLAS_STATUS_NOT_INITIALIZED;
+
+  NVK_CUBLASLT_REGISTRY_SCOPE();
+  struct cublasLtContext *handle = NULL;
+  status = nvk_cublaslt_validate_handle(candidate, current, &handle);
+  if (status != CUBLAS_STATUS_SUCCESS)
+    return status;
+  if (handle->destroying)
+    return CUBLAS_STATUS_NOT_INITIALIZED;
+  handle->destroying = true;
+  if (nvk_cublaslt_registry_wait_idle(handle) != 0) {
+    handle->destroying = false;
+    return CUBLAS_STATUS_INTERNAL_ERROR;
+  }
+
+  nvk_cublaslt_registry_unlock();
+  nvk_cublaslt_registry_scope_.locked = false;
 
   if (handle->matmul_module) {
-    CUresult result = cuCtxSynchronize();
-    if (result != CUDA_SUCCESS)
-      return map_driver_error(result);
-    result = cuModuleUnload(handle->matmul_module);
-    if (result != CUDA_SUCCESS)
-      return map_driver_error(result);
+    driver_result = cuCtxSynchronize();
+    if (driver_result != CUDA_SUCCESS)
+      goto restore_handle;
+    driver_result = cuModuleUnload(handle->matmul_module);
+    if (driver_result != CUDA_SUCCESS)
+      goto restore_handle;
     handle->matmul_module = NULL;
     handle->matmul_function = NULL;
   }
 
+  if (nvk_cublaslt_registry_lock() != 0)
+    return CUBLAS_STATUS_INTERNAL_ERROR;
   struct cublasLtContext **link = &g_handles;
   while (*link && *link != handle)
     link = &(*link)->next;
-  if (!*link)
+  if (!*link) {
+    nvk_cublaslt_registry_unlock();
     return CUBLAS_STATUS_NOT_INITIALIZED;
+  }
   *link = handle->next;
   handle->magic = 0;
+  nvk_cublaslt_registry_unlock();
+  pthread_mutex_destroy(&handle->kernel_mutex);
   free(handle);
   return CUBLAS_STATUS_SUCCESS;
+
+restore_handle:
+  status = map_driver_error(driver_result);
+  if (nvk_cublaslt_registry_lock() == 0) {
+    handle->destroying = false;
+    nvk_cublaslt_registry_unlock();
+  }
+  return status;
 }
 
 CUBLASAPI cublasStatus_t CUBLASWINAPI
 cublasLtMatrixLayoutCreate(cublasLtMatrixLayout_t *layout_out,
                            cudaDataType type, uint64_t rows, uint64_t cols,
                            int64_t ld) {
-  cublasStatus_t status = require_owner();
+  cublasStatus_t status = nvk_cublaslt_require_initialized();
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
+  NVK_CUBLASLT_REGISTRY_SCOPE();
   if (!layout_out)
     return CUBLAS_STATUS_INVALID_VALUE;
   *layout_out = NULL;
@@ -414,7 +501,6 @@ cublasLtMatrixLayoutCreate(cublasLtMatrixLayout_t *layout_out,
     return CUBLAS_STATUS_ALLOC_FAILED;
   }
   layout->object = object;
-  layout->owner = pthread_self();
   layout->type = type;
   layout->rows = rows;
   layout->cols = cols;
@@ -430,14 +516,13 @@ cublasLtMatrixLayoutCreate(cublasLtMatrixLayout_t *layout_out,
 
 CUBLASAPI cublasStatus_t CUBLASWINAPI
 cublasLtMatrixLayoutDestroy(cublasLtMatrixLayout_t candidate) {
-  cublasStatus_t status = require_owner();
+  cublasStatus_t status = nvk_cublaslt_require_initialized();
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
+  NVK_CUBLASLT_REGISTRY_SCOPE();
   struct LtLayoutState *layout = find_layout(candidate);
   if (!layout)
     return CUBLAS_STATUS_INVALID_VALUE;
-  if (!pthread_equal(layout->owner, pthread_self()))
-    return CUBLAS_STATUS_NOT_SUPPORTED;
   struct LtLayoutState **link = &g_layouts;
   while (*link && *link != layout)
     link = &(*link)->next;
@@ -451,14 +536,13 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI
 cublasLtMatrixLayoutSetAttribute(cublasLtMatrixLayout_t candidate,
                                  cublasLtMatrixLayoutAttribute_t attr,
                                  const void *buf, size_t size_in_bytes) {
-  cublasStatus_t status = require_owner();
+  cublasStatus_t status = nvk_cublaslt_require_initialized();
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
+  NVK_CUBLASLT_REGISTRY_SCOPE();
   struct LtLayoutState *layout = find_layout(candidate);
   if (!layout)
     return CUBLAS_STATUS_INVALID_VALUE;
-  if (!pthread_equal(layout->owner, pthread_self()))
-    return CUBLAS_STATUS_NOT_SUPPORTED;
   size_t expected_size = 0;
   if (!layout_attr_size(attr, &expected_size))
     return CUBLAS_STATUS_INVALID_VALUE;
@@ -552,14 +636,13 @@ cublasLtMatrixLayoutGetAttribute(cublasLtMatrixLayout_t candidate,
                                  cublasLtMatrixLayoutAttribute_t attr,
                                  void *buf, size_t size_in_bytes,
                                  size_t *size_written) {
-  cublasStatus_t status = require_owner();
+  cublasStatus_t status = nvk_cublaslt_require_initialized();
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
+  NVK_CUBLASLT_REGISTRY_SCOPE();
   struct LtLayoutState *layout = find_layout(candidate);
   if (!layout)
     return CUBLAS_STATUS_INVALID_VALUE;
-  if (!pthread_equal(layout->owner, pthread_self()))
-    return CUBLAS_STATUS_NOT_SUPPORTED;
   size_t expected_size = 0;
   if (!layout_attr_size(attr, &expected_size))
     return CUBLAS_STATUS_INVALID_VALUE;
@@ -633,9 +716,10 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI
 cublasLtMatmulDescCreate(cublasLtMatmulDesc_t *desc_out,
                          cublasComputeType_t compute_type,
                          cudaDataType_t scale_type) {
-  cublasStatus_t status = require_owner();
+  cublasStatus_t status = nvk_cublaslt_require_initialized();
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
+  NVK_CUBLASLT_REGISTRY_SCOPE();
   if (!desc_out)
     return CUBLAS_STATUS_INVALID_VALUE;
   *desc_out = NULL;
@@ -650,7 +734,6 @@ cublasLtMatmulDescCreate(cublasLtMatmulDesc_t *desc_out,
     return CUBLAS_STATUS_ALLOC_FAILED;
   }
   desc->object = object;
-  desc->owner = pthread_self();
   desc->compute_type = compute_type;
   desc->scale_type = scale_type;
   desc->pointer_mode = CUBLASLT_POINTER_MODE_HOST;
@@ -670,14 +753,13 @@ cublasLtMatmulDescCreate(cublasLtMatmulDesc_t *desc_out,
 
 CUBLASAPI cublasStatus_t CUBLASWINAPI
 cublasLtMatmulDescDestroy(cublasLtMatmulDesc_t candidate) {
-  cublasStatus_t status = require_owner();
+  cublasStatus_t status = nvk_cublaslt_require_initialized();
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
+  NVK_CUBLASLT_REGISTRY_SCOPE();
   struct LtMatmulDescState *desc = find_matmul_desc(candidate);
   if (!desc)
     return CUBLAS_STATUS_INVALID_VALUE;
-  if (!pthread_equal(desc->owner, pthread_self()))
-    return CUBLAS_STATUS_NOT_SUPPORTED;
   struct LtMatmulDescState **link = &g_matmul_descs;
   while (*link && *link != desc)
     link = &(*link)->next;
@@ -691,14 +773,13 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI
 cublasLtMatmulDescSetAttribute(cublasLtMatmulDesc_t candidate,
                                cublasLtMatmulDescAttributes_t attr,
                                const void *buf, size_t size_in_bytes) {
-  cublasStatus_t status = require_owner();
+  cublasStatus_t status = nvk_cublaslt_require_initialized();
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
+  NVK_CUBLASLT_REGISTRY_SCOPE();
   struct LtMatmulDescState *desc = find_matmul_desc(candidate);
   if (!desc)
     return CUBLAS_STATUS_INVALID_VALUE;
-  if (!pthread_equal(desc->owner, pthread_self()))
-    return CUBLAS_STATUS_NOT_SUPPORTED;
   size_t expected_size = 0;
   if (!matmul_desc_attr_size(attr, &expected_size))
     return CUBLAS_STATUS_INVALID_VALUE;
@@ -813,14 +894,13 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI
 cublasLtMatmulDescGetAttribute(cublasLtMatmulDesc_t candidate,
                                cublasLtMatmulDescAttributes_t attr, void *buf,
                                size_t size_in_bytes, size_t *size_written) {
-  cublasStatus_t status = require_owner();
+  cublasStatus_t status = nvk_cublaslt_require_initialized();
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
+  NVK_CUBLASLT_REGISTRY_SCOPE();
   struct LtMatmulDescState *desc = find_matmul_desc(candidate);
   if (!desc)
     return CUBLAS_STATUS_INVALID_VALUE;
-  if (!pthread_equal(desc->owner, pthread_self()))
-    return CUBLAS_STATUS_NOT_SUPPORTED;
   size_t expected_size = 0;
   if (!matmul_desc_attr_size(attr, &expected_size))
     return CUBLAS_STATUS_INVALID_VALUE;
@@ -875,9 +955,10 @@ cublasLtMatmulDescGetAttribute(cublasLtMatmulDesc_t candidate,
 
 CUBLASAPI cublasStatus_t CUBLASWINAPI
 cublasLtMatmulPreferenceCreate(cublasLtMatmulPreference_t *pref_out) {
-  cublasStatus_t status = require_owner();
+  cublasStatus_t status = nvk_cublaslt_require_initialized();
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
+  NVK_CUBLASLT_REGISTRY_SCOPE();
   if (!pref_out)
     return CUBLAS_STATUS_INVALID_VALUE;
   *pref_out = NULL;
@@ -890,7 +971,6 @@ cublasLtMatmulPreferenceCreate(cublasLtMatmulPreference_t *pref_out) {
     return CUBLAS_STATUS_ALLOC_FAILED;
   }
   pref->object = object;
-  pref->owner = pthread_self();
   pref->search_mode = CUBLASLT_SEARCH_BEST_FIT;
   pref->max_workspace_bytes = 0;
   pref->reduction_scheme_mask = CUBLASLT_REDUCTION_SCHEME_MASK;
@@ -908,14 +988,13 @@ cublasLtMatmulPreferenceCreate(cublasLtMatmulPreference_t *pref_out) {
 
 CUBLASAPI cublasStatus_t CUBLASWINAPI
 cublasLtMatmulPreferenceDestroy(cublasLtMatmulPreference_t candidate) {
-  cublasStatus_t status = require_owner();
+  cublasStatus_t status = nvk_cublaslt_require_initialized();
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
+  NVK_CUBLASLT_REGISTRY_SCOPE();
   struct LtPreferenceState *pref = find_preference(candidate);
   if (!pref)
     return CUBLAS_STATUS_INVALID_VALUE;
-  if (!pthread_equal(pref->owner, pthread_self()))
-    return CUBLAS_STATUS_NOT_SUPPORTED;
   struct LtPreferenceState **link = &g_preferences;
   while (*link && *link != pref)
     link = &(*link)->next;
@@ -934,14 +1013,13 @@ cublasLtMatmulPreferenceSetAttribute(
     cublasLtMatmulPreference_t candidate,
     cublasLtMatmulPreferenceAttributes_t attr, const void *buf,
     size_t size_in_bytes) {
-  cublasStatus_t status = require_owner();
+  cublasStatus_t status = nvk_cublaslt_require_initialized();
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
+  NVK_CUBLASLT_REGISTRY_SCOPE();
   struct LtPreferenceState *pref = find_preference(candidate);
   if (!pref)
     return CUBLAS_STATUS_INVALID_VALUE;
-  if (!pthread_equal(pref->owner, pthread_self()))
-    return CUBLAS_STATUS_NOT_SUPPORTED;
   size_t expected_size = 0;
   if (!preference_attr_size(attr, &expected_size))
     return CUBLAS_STATUS_INVALID_VALUE;
@@ -1017,14 +1095,13 @@ cublasLtMatmulPreferenceGetAttribute(
     cublasLtMatmulPreference_t candidate,
     cublasLtMatmulPreferenceAttributes_t attr, void *buf,
     size_t size_in_bytes, size_t *size_written) {
-  cublasStatus_t status = require_owner();
+  cublasStatus_t status = nvk_cublaslt_require_initialized();
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
+  NVK_CUBLASLT_REGISTRY_SCOPE();
   struct LtPreferenceState *pref = find_preference(candidate);
   if (!pref)
     return CUBLAS_STATUS_INVALID_VALUE;
-  if (!pthread_equal(pref->owner, pthread_self()))
-    return CUBLAS_STATUS_NOT_SUPPORTED;
   size_t expected_size = 0;
   if (!preference_attr_size(attr, &expected_size))
     return CUBLAS_STATUS_INVALID_VALUE;
@@ -1084,12 +1161,25 @@ cublasStatus_t nvk_cublaslt_snapshot_matmul(
     cublasLtMatrixLayout_t a_candidate, cublasLtMatrixLayout_t b_candidate,
     cublasLtMatrixLayout_t c_candidate, cublasLtMatrixLayout_t d_candidate,
     cublasLtMatmulPreference_t preference_candidate,
-    nvk_cublaslt_matmul_snapshot *snapshot) {
-  if (!snapshot)
+    nvk_cublaslt_matmul_snapshot *snapshot,
+    struct cublasLtContext **state_lease) {
+  if (!snapshot || !state_lease)
     return CUBLAS_STATUS_INVALID_VALUE;
+  *state_lease = NULL;
+  cublasStatus_t status = nvk_cublaslt_require_initialized();
+  if (status != CUBLAS_STATUS_SUCCESS)
+    return status;
+  CUcontext current_context = NULL;
+  CUresult driver_result = cuCtxGetCurrent(&current_context);
+  if (driver_result == CUDA_ERROR_NOT_SUPPORTED)
+    return CUBLAS_STATUS_NOT_SUPPORTED;
+  if (driver_result != CUDA_SUCCESS || !current_context)
+    return CUBLAS_STATUS_NOT_INITIALIZED;
+
+  NVK_CUBLASLT_REGISTRY_SCOPE();
   struct cublasLtContext *handle = NULL;
-  cublasStatus_t status = nvk_cublaslt_validate_handle(handle_candidate,
-                                                       &handle);
+  status = nvk_cublaslt_validate_handle(handle_candidate, current_context,
+                                       &handle);
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
   struct LtMatmulDescState *desc = find_matmul_desc(operation);
@@ -1102,12 +1192,8 @@ cublasStatus_t nvk_cublaslt_snapshot_matmul(
   if (!desc || !a || !b || !c || !d ||
       (preference_candidate && !preference))
     return CUBLAS_STATUS_INVALID_VALUE;
-  pthread_t caller = pthread_self();
-  if (!pthread_equal(desc->owner, caller) || !pthread_equal(a->owner, caller) ||
-      !pthread_equal(b->owner, caller) || !pthread_equal(c->owner, caller) ||
-      !pthread_equal(d->owner, caller) ||
-      (preference && !pthread_equal(preference->owner, caller)))
-    return CUBLAS_STATUS_NOT_SUPPORTED;
+  if (handle->active_calls == SIZE_MAX)
+    return CUBLAS_STATUS_INTERNAL_ERROR;
 
   nvk_cublaslt_matmul_snapshot local;
   memset(&local, 0, sizeof(local));
@@ -1138,5 +1224,7 @@ cublasStatus_t nvk_cublaslt_snapshot_matmul(
   local.min_alignment_d_bytes = preference ? preference->min_alignment_d_bytes
                                             : 256;
   *snapshot = local;
+  ++handle->active_calls;
+  *state_lease = handle;
   return CUBLAS_STATUS_SUCCESS;
 }

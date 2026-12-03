@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cudnn_attn_training_internal.h"
+#include "cudnn_api_lock.h"
 #include "cuda_subset.h"
 #include "cudnn_error_internal.h"
 #include "kernels/cudnn/mha_training_f32_abi.h"
@@ -986,6 +987,7 @@ cudnnMultiHeadAttnBackwardData(
     void *dvalues, const void *values, size_t weight_size_in_bytes,
     const void *weights, size_t work_space_size_in_bytes, void *work_space,
     size_t reserve_space_size_in_bytes, void *reserve_space) {
+  NVK_CUDNN_API_GUARD();
   if (work_space_size_in_bytes || work_space)
     return finish(CUDNN_STATUS_NOT_SUPPORTED, "cudnnMultiHeadAttnBackwardData");
   struct mha_training_record *r = NULL;
@@ -1113,6 +1115,7 @@ cudnnMultiHeadAttnBackwardWeights(
     const void *dout, size_t weight_size_in_bytes, const void *weights,
     void *dweights, size_t work_space_size_in_bytes, void *work_space,
     size_t reserve_space_size_in_bytes, void *reserve_space) {
+  NVK_CUDNN_API_GUARD();
   if (work_space_size_in_bytes || work_space)
     return finish(CUDNN_STATUS_NOT_SUPPORTED, "cudnnMultiHeadAttnBackwardWeights");
   if (add_grad != CUDNN_WGRAD_MODE_ADD && add_grad != CUDNN_WGRAD_MODE_SET)

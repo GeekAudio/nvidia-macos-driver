@@ -4,6 +4,7 @@
 #include "cuda_subset.h"
 #include "include/cublasLt.h"
 
+#include <stdbool.h>
 #include <pthread.h>
 #include <stdint.h>
 
@@ -14,10 +15,12 @@
  * classic cuBLAS GEMM cubin. */
 struct cublasLtContext {
   uint64_t magic;
-  pthread_t owner;
   CUcontext context;
   CUmodule matmul_module;
   CUfunction matmul_function;
+  pthread_mutex_t kernel_mutex;
+  size_t active_calls;
+  bool destroying;
   struct cublasLtContext *next;
 };
 
@@ -55,11 +58,36 @@ typedef struct nvk_cublaslt_matmul_snapshot {
   uint32_t min_alignment_d_bytes;
 } nvk_cublaslt_matmul_snapshot;
 
+typedef struct nvk_cublaslt_registry_scope {
+  bool locked;
+} nvk_cublaslt_registry_scope;
+
+int nvk_cublaslt_registry_lock(void);
+void nvk_cublaslt_registry_unlock(void);
+
+static inline void nvk_cublaslt_registry_scope_cleanup(
+    nvk_cublaslt_registry_scope *scope) {
+  if (scope && scope->locked)
+    nvk_cublaslt_registry_unlock();
+}
+
+#define NVK_CUBLASLT_REGISTRY_SCOPE()                                      \
+  nvk_cublaslt_registry_scope nvk_cublaslt_registry_scope_                 \
+      __attribute__((cleanup(nvk_cublaslt_registry_scope_cleanup))) = {0}; \
+  if (nvk_cublaslt_registry_lock() != 0)                                   \
+    return CUBLAS_STATUS_INTERNAL_ERROR;                                   \
+  nvk_cublaslt_registry_scope_.locked = true
+
+int nvk_cublaslt_registry_wait_idle(struct cublasLtContext *state);
+cublasStatus_t nvk_cublaslt_require_initialized(void);
+void nvk_cublaslt_release_handle(struct cublasLtContext *state);
+
 /* Validate a public Lt handle without dereferencing an untrusted pointer.
- * On success, state belongs to the current owner thread/current CUDA context.
+ * Caller holds the registry lock and provides the current CUDA context.
  */
 cublasStatus_t nvk_cublaslt_validate_handle(
-    cublasLtHandle_t candidate, struct cublasLtContext **state);
+    cublasLtHandle_t candidate, CUcontext current_context,
+    struct cublasLtContext **state);
 
 /* Validate all public objects and copy metadata to caller-owned storage. A
  * NULL preference requests NVIDIA's default preference values. */
@@ -68,6 +96,7 @@ cublasStatus_t nvk_cublaslt_snapshot_matmul(
     cublasLtMatrixLayout_t a, cublasLtMatrixLayout_t b,
     cublasLtMatrixLayout_t c, cublasLtMatrixLayout_t d,
     cublasLtMatmulPreference_t preference,
-    nvk_cublaslt_matmul_snapshot *snapshot);
+    nvk_cublaslt_matmul_snapshot *snapshot,
+    struct cublasLtContext **state_lease);
 
 #endif

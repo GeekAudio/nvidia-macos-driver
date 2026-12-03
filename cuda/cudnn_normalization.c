@@ -1,4 +1,5 @@
 #include "include/cudnn.h"
+#include "cudnn_api_lock.h"
 #include "cudnn_error_internal.h"
 
 enum { NORMALIZATION_DESCRIPTOR_CAPACITY = 8 };
@@ -95,6 +96,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnNormalizationForwardInference(
     cudnnActivationDescriptor_t activation_desc,
     const cudnnTensorDescriptor_t y_desc, void *y, double epsilon,
     int group_count) {
+  NVK_CUDNN_API_GUARD();
   (void)z_desc;
   (void)z;
   (void)activation_desc;
@@ -122,6 +124,7 @@ cudnnGetNormalizationForwardTrainingWorkspaceSize(
     const cudnnActivationDescriptor_t activation_desc,
     const cudnnTensorDescriptor_t mean_var_desc, size_t *size_in_bytes,
     int group_count) {
+  NVK_CUDNN_API_GUARD();
   (void)z_desc;
   (void)activation_desc;
   cudnnBatchNormMode_t batchnorm_mode;
@@ -151,6 +154,7 @@ cudnnGetNormalizationBackwardWorkspaceSize(
     const cudnnActivationDescriptor_t activation_desc,
     const cudnnTensorDescriptor_t mean_var_desc, size_t *size_in_bytes,
     int group_count) {
+  NVK_CUDNN_API_GUARD();
   (void)activation_desc;
   cudnnBatchNormMode_t batchnorm_mode;
   cudnnStatus_t status = normalization_map_config(
@@ -174,6 +178,7 @@ cudnnGetNormalizationTrainingReserveSpaceSize(
     const cudnnActivationDescriptor_t activation_desc,
     const cudnnTensorDescriptor_t x_desc, size_t *size_in_bytes,
     int group_count) {
+  NVK_CUDNN_API_GUARD();
   (void)activation_desc;
   cudnnBatchNormMode_t batchnorm_mode;
   cudnnStatus_t status = normalization_map_config(
@@ -200,6 +205,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnNormalizationForwardTraining(
     const cudnnTensorDescriptor_t y_desc, void *y_data, void *workspace,
     size_t workspace_size_in_bytes, void *reserve_space,
     size_t reserve_space_size_in_bytes, int group_count) {
+  NVK_CUDNN_API_GUARD();
   (void)activation_desc;
   (void)z_desc;
   (void)z_data;
@@ -235,6 +241,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnNormalizationBackward(
     const void *saved_inverse, cudnnActivationDescriptor_t activation_desc,
     void *workspace, size_t workspace_size_in_bytes, void *reserve_space,
     size_t reserve_space_size_in_bytes, int group_count) {
+  NVK_CUDNN_API_GUARD();
   (void)bias;
   (void)activation_desc;
   cudnnBatchNormMode_t batchnorm_mode;

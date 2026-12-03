@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_pooling_internal.h"
 #include "include/cudnn_fft_causal_conv1d.h"
@@ -499,6 +500,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFFTCausalConv1dForward(
     cudaStream_t stream, const void *x, const void *weight, void *y,
     int batch, int dim, int seq_len, int kernel_size,
     cudnnDataType_t data_type) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = CUDNN_STATUS_SUCCESS;
   struct fft_causal_plan_cache *plans = NULL;
   CUdeviceptr input_tiles = 0, input_spectrum = 0, convolution_tiles = 0;

@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_pooling_internal.h"
 #include "kernels/cudnn/lrn_f32_abi.h"
@@ -322,6 +323,7 @@ static void fill_params(nvk_cudnn_lrn_params *params,
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateLRNDescriptor(cudnnLRNDescriptor_t *norm_desc) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -351,6 +353,7 @@ done:
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnSetLRNDescriptor(cudnnLRNDescriptor_t candidate, unsigned lrn_n,
                       double lrn_alpha, double lrn_beta, double lrn_k) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -375,6 +378,7 @@ done:
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnGetLRNDescriptor(cudnnLRNDescriptor_t candidate, unsigned *lrn_n,
                       double *lrn_alpha, double *lrn_beta, double *lrn_k) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -399,6 +403,7 @@ done:
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnDestroyLRNDescriptor(cudnnLRNDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -426,6 +431,7 @@ cudnnLRNCrossChannelForward(cudnnHandle_t handle,
                             const void *x_pointer, const void *beta_pointer,
                             const cudnnTensorDescriptor_t y_candidate,
                             void *y_pointer) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -496,6 +502,7 @@ cudnnLRNCrossChannelBackward(
     const cudnnTensorDescriptor_t x_candidate, const void *x_pointer,
     const void *beta_pointer, const cudnnTensorDescriptor_t dx_candidate,
     void *dx_pointer) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;

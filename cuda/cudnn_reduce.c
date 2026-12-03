@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_pooling_internal.h"
 #include "include/cudnn.h"
@@ -237,6 +238,7 @@ static cudnnStatus_t reduce_validate_device_pointer(const void *pointer,
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreateReduceTensorDescriptor(
     cudnnReduceTensorDescriptor_t *out) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -260,6 +262,7 @@ done:
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroyReduceTensorDescriptor(
     cudnnReduceTensorDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -283,6 +286,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetReduceTensorDescriptor(
     cudnnReduceTensorOp_t operation, cudnnDataType_t compute_type,
     cudnnNanPropagation_t nan_propagation,
     cudnnReduceTensorIndices_t indices, cudnnIndicesType_t indices_type) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -326,6 +330,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetReduceTensorDescriptor(
     cudnnNanPropagation_t *nan_propagation,
     cudnnReduceTensorIndices_t *indices,
     cudnnIndicesType_t *indices_type) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -393,6 +398,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetReductionWorkspaceSize(
     cudnnHandle_t handle, const cudnnReduceTensorDescriptor_t reduce_desc,
     const cudnnTensorDescriptor_t a_desc,
     const cudnnTensorDescriptor_t c_desc, size_t *size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   return reduce_query_size(handle, reduce_desc, a_desc, c_desc, size_in_bytes,
                            false, "cudnnGetReductionWorkspaceSize");
 }
@@ -401,6 +407,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetReductionIndicesSize(
     cudnnHandle_t handle, const cudnnReduceTensorDescriptor_t reduce_desc,
     const cudnnTensorDescriptor_t a_desc,
     const cudnnTensorDescriptor_t c_desc, size_t *size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   return reduce_query_size(handle, reduce_desc, a_desc, c_desc, size_in_bytes,
                            true, "cudnnGetReductionIndicesSize");
 }
@@ -412,6 +419,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnReduceTensor(
     size_t workspace_size_in_bytes, const void *alpha,
     const cudnnTensorDescriptor_t a_desc, const void *a, const void *beta,
     const cudnnTensorDescriptor_t c_desc, void *c) {
+  NVK_CUDNN_API_GUARD();
   (void)workspace;
   (void)workspace_size_in_bytes;
   cudnnStatus_t status = nvk_cudnn_pooling_internal_validate_handle(handle);

@@ -1,4 +1,5 @@
 #include "cudnn_error_internal.h"
+#include "cudnn_api_lock.h"
 #include "cudnn_pooling_internal.h"
 
 #include <limits.h>
@@ -191,6 +192,7 @@ static bool pooling_all_windows_intersect_input(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreatePoolingDescriptor(cudnnPoolingDescriptor_t *pooling_desc) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -215,6 +217,7 @@ done:
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnDestroyPoolingDescriptor(cudnnPoolingDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -275,6 +278,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetPoolingNdDescriptor(
     cudnnPoolingDescriptor_t candidate, cudnnPoolingMode_t mode,
     cudnnNanPropagation_t nan, int rank, const int window[],
     const int padding[], const int strides[]) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = set_pooling_nd(candidate, mode, nan, rank, window, padding, strides);
   nvk_cudnn_error_record(status, "cudnnSetPoolingNdDescriptor", NULL);
   return status;
@@ -284,6 +288,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetPooling2dDescriptor(
     cudnnPoolingDescriptor_t candidate, cudnnPoolingMode_t mode,
     cudnnNanPropagation_t nan, int window_h, int window_w, int pad_h, int pad_w,
     int stride_h, int stride_w) {
+  NVK_CUDNN_API_GUARD();
   const int window[] = {window_h, window_w};
   const int padding[] = {pad_h, pad_w};
   const int strides[] = {stride_h, stride_w};
@@ -295,6 +300,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetPooling2dDescriptor(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetPoolingNdDescriptor(
     const cudnnPoolingDescriptor_t candidate, int capacity, cudnnPoolingMode_t *mode,
     cudnnNanPropagation_t *nan, int *rank, int window[], int padding[], int strides[]) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -326,6 +332,7 @@ cudnnGetPooling2dDescriptor(const cudnnPoolingDescriptor_t candidate,
                             cudnnNanPropagation_t *nan_propagation,
                             int *window_h, int *window_w, int *pad_h,
                             int *pad_w, int *stride_h, int *stride_w) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -358,6 +365,7 @@ cudnnGetPooling2dForwardOutputDim(
     const cudnnPoolingDescriptor_t candidate,
     const cudnnTensorDescriptor_t input_desc, int *n, int *c, int *h,
     int *w) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -388,6 +396,7 @@ done:
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetPoolingNdForwardOutputDim(
     const cudnnPoolingDescriptor_t candidate, const cudnnTensorDescriptor_t input_desc,
     int rank, int output[]) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
@@ -437,6 +446,7 @@ cudnnPoolingForward(cudnnHandle_t handle,
                     const void *alpha, const cudnnTensorDescriptor_t x_desc,
                     const void *x, const void *beta,
                     const cudnnTensorDescriptor_t y_desc, void *y) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status =
       nvk_cudnn_pooling_internal_validate_handle(handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -526,6 +536,7 @@ cudnnPoolingBackward(cudnnHandle_t handle,
                      const void *dy, const cudnnTensorDescriptor_t x_desc,
                      const void *x, const void *beta,
                      const cudnnTensorDescriptor_t dx_desc, void *dx) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status =
       nvk_cudnn_pooling_internal_validate_handle(handle);
   if (status != CUDNN_STATUS_SUCCESS)

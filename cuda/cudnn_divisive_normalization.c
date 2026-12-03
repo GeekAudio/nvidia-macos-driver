@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_pooling_internal.h"
 #include "kernels/cudnn/divnorm_f32_abi.h"
@@ -418,6 +419,7 @@ cudnnDivisiveNormalizationForward(
     const void *means_pointer, void *temp_pointer, void *temp2_pointer,
     const void *beta_pointer, const cudnnTensorDescriptor_t y_candidate,
     void *y_pointer) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -507,6 +509,7 @@ cudnnDivisiveNormalizationBackward(
     void *temp2_pointer, const void *beta_pointer,
     const cudnnTensorDescriptor_t dx_means_candidate, void *dx_pointer,
     void *d_means_pointer) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;

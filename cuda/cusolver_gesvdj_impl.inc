@@ -35,6 +35,7 @@ static bool valid_gesvdj_info(gesvdjInfo_t info)
 
 cusolverStatus_t CUSOLVERAPI cusolverDnCreateGesvdjInfo(gesvdjInfo_t *out)
 {
+    CUSOLVER_API_GUARD;
     if (!out)
         return CUSOLVER_STATUS_INVALID_VALUE;
     *out = NULL;
@@ -53,6 +54,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnCreateGesvdjInfo(gesvdjInfo_t *out)
 
 cusolverStatus_t CUSOLVERAPI cusolverDnDestroyGesvdjInfo(gesvdjInfo_t info)
 {
+    CUSOLVER_API_GUARD;
     pthread_mutex_lock(&gesvdj_infos_lock);
     gesvdjInfo_t *link = gesvdj_info_link(info);
     gesvdjInfo_t found = *link;
@@ -101,6 +103,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnDestroyGesvdjInfo(gesvdjInfo_t info)
 cusolverStatus_t CUSOLVERAPI cusolverDnXgesvdjSetTolerance(
     gesvdjInfo_t info, double tolerance)
 {
+    CUSOLVER_API_GUARD;
     if (!isfinite(tolerance) || tolerance < 0.0)
         return CUSOLVER_STATUS_INVALID_VALUE;
     pthread_mutex_lock(&gesvdj_infos_lock);
@@ -117,6 +120,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXgesvdjSetTolerance(
 cusolverStatus_t CUSOLVERAPI cusolverDnXgesvdjSetMaxSweeps(
     gesvdjInfo_t info, int max_sweeps)
 {
+    CUSOLVER_API_GUARD;
     if (max_sweeps < 0)
         return CUSOLVER_STATUS_INVALID_VALUE;
     pthread_mutex_lock(&gesvdj_infos_lock);
@@ -132,6 +136,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXgesvdjSetMaxSweeps(
 cusolverStatus_t CUSOLVERAPI cusolverDnXgesvdjSetSortEig(
     gesvdjInfo_t info, int sort_svd)
 {
+    CUSOLVER_API_GUARD;
     if (sort_svd != 0 && sort_svd != 1)
         return CUSOLVER_STATUS_INVALID_VALUE;
     pthread_mutex_lock(&gesvdj_infos_lock);
@@ -253,12 +258,14 @@ static cusolverStatus_t gesvdj_get_output(cusolverDnHandle_t handle,
 cusolverStatus_t CUSOLVERAPI cusolverDnXgesvdjGetResidual(
     cusolverDnHandle_t handle, gesvdjInfo_t info, double *residual)
 {
+    CUSOLVER_API_GUARD;
     return gesvdj_get_output(handle, info, residual, true);
 }
 
 cusolverStatus_t CUSOLVERAPI cusolverDnXgesvdjGetSweeps(
     cusolverDnHandle_t handle, gesvdjInfo_t info, int *executed_sweeps)
 {
+    CUSOLVER_API_GUARD;
     return gesvdj_get_output(handle, info, executed_sweeps, false);
 }
 
@@ -511,6 +518,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##_bufferSize( \
     const scalar *a, int lda, const real_scalar *s, const scalar *u, int ldu, \
     const scalar *v, int ldv, int *lwork, gesvdjInfo_t params) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; (void)s; (void)u; (void)v; \
     return gesvdj_buffer_size(handle, jobz, econ, m, n, lda, ldu, ldv, \
                               params, 1, 0, lwork); \
@@ -520,6 +528,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix( \
     scalar *a, int lda, real_scalar *s, scalar *u, int ldu, scalar *v, int ldv, \
     scalar *work, int lwork, int *info, gesvdjInfo_t params) \
 { \
+    CUSOLVER_API_GUARD; \
     return gesvdj_solve(handle, jobz, econ, m, n, a, lda, s, u, ldu, v, ldv, \
                         work, lwork, info, params, 1, width, real_width, \
                         compute_kernel, finish_kernel, 0); \
@@ -537,6 +546,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##_bufferSize( \
     const scalar *a, int lda, const real_scalar *s, const scalar *u, int ldu, \
     const scalar *v, int ldv, int *lwork, gesvdjInfo_t params, int batchSize) \
 { \
+    CUSOLVER_API_GUARD; \
     (void)a; (void)s; (void)u; (void)v; \
     return gesvdj_buffer_size(handle, jobz, 0, m, n, lda, ldu, ldv, \
                               params, batchSize, 1, lwork); \
@@ -546,6 +556,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix( \
     scalar *a, int lda, real_scalar *s, scalar *u, int ldu, scalar *v, int ldv, \
     scalar *work, int lwork, int *info, gesvdjInfo_t params, int batchSize) \
 { \
+    CUSOLVER_API_GUARD; \
     return gesvdj_solve(handle, jobz, 0, m, n, a, lda, s, u, ldu, v, ldv, \
                         work, lwork, info, params, batchSize, width, real_width, \
                         compute_kernel, finish_kernel, 1); \

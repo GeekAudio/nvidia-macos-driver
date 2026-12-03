@@ -434,6 +434,7 @@ static nvk_cusparse_bsrsm2_params bsrsm2_parameters(
 }
 
 cusparseStatus_t CUSPARSEAPI cusparseCreateBsrsm2Info(bsrsm2Info_t *info) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   if (!info)
     return CUSPARSE_STATUS_INVALID_VALUE;
   *info = NULL;
@@ -449,6 +450,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCreateBsrsm2Info(bsrsm2Info_t *info) {
 }
 
 cusparseStatus_t CUSPARSEAPI cusparseDestroyBsrsm2Info(bsrsm2Info_t info) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   if (!info)
     return CUSPARSE_STATUS_INVALID_VALUE;
   pthread_mutex_lock(&bsrsm2_info_lock);
@@ -527,6 +529,7 @@ cusparseStatus_t CUSPARSEAPI cusparse##PREFIX##bsrsm2_bufferSize( \
     int mb, int n, int nnzb, const cusparseMatDescr_t matrix_a, \
     TYPE *block_values, const int *row_offsets, const int *column_indices, \
     int block_dim, bsrsm2Info_t info, int *buffer_size_in_bytes) { \
+    NVK_CUSPARSE_LOCK_SCOPE; \
   return bsrsm2_buffer_size(handle, direction, operation_a, operation_x, \
       mb, n, nnzb, matrix_a, block_values, row_offsets, column_indices, \
       block_dim, info, WIDTH, KIND, buffer_size_in_bytes); \
@@ -653,6 +656,7 @@ cusparseStatus_t CUSPARSEAPI cusparse##PREFIX##bsrsm2_analysis( \
     const TYPE *block_values, const int *row_offsets, \
     const int *column_indices, int block_dim, bsrsm2Info_t info, \
     cusparseSolvePolicy_t policy, void *buffer) { \
+    NVK_CUSPARSE_LOCK_SCOPE; \
   return bsrsm2_analysis(handle, direction, operation_a, operation_x, \
       mb, n, nnzb, matrix_a, block_values, row_offsets, column_indices, \
       block_dim, info, policy, buffer, WIDTH, KIND); \
@@ -817,6 +821,7 @@ cusparseStatus_t CUSPARSEAPI cusparse##PREFIX##bsrsm2_solve( \
     const int *row_offsets, const int *column_indices, int block_dim, \
     bsrsm2Info_t info, const TYPE *rhs, int ldb, TYPE *solution, int ldx, \
     cusparseSolvePolicy_t policy, void *buffer) { \
+    NVK_CUSPARSE_LOCK_SCOPE; \
   return bsrsm2_solve(handle, direction, operation_a, operation_x, \
       mb, n, nnzb, alpha, matrix_a, block_values, row_offsets, \
       column_indices, block_dim, info, rhs, ldb, solution, ldx, policy, \
@@ -832,6 +837,7 @@ BSRSM2_SOLVE_WRAPPER(Z, cuDoubleComplex, sizeof(cuDoubleComplex), BSRS2_C64)
 
 cusparseStatus_t CUSPARSEAPI cusparseXbsrsm2_zeroPivot(
     cusparseHandle_t handle, bsrsm2Info_t info, int *position) {
+    NVK_CUSPARSE_LOCK_SCOPE;
   if (!info || !position)
     return CUSPARSE_STATUS_INVALID_VALUE;
   cudaStream_t stream = NULL;

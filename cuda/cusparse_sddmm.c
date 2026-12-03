@@ -252,6 +252,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSDDMM_bufferSize(
     const void *beta, cusparseSpMatDescr_t c, cudaDataType compute,
     cusparseSDDMMAlg_t algorithm, size_t *bytes)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!bytes)
         return CUSPARSE_STATUS_INVALID_VALUE;
     SddmmCall call;
@@ -268,6 +269,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSDDMM_preprocess(
     const void *beta, cusparseSpMatDescr_t c, cudaDataType compute,
     cusparseSDDMMAlg_t algorithm, void *workspace)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     (void)workspace;
     SddmmCall call;
     return sddmm_validate(handle, op_a, op_b, alpha, a, b, beta, c,
@@ -280,6 +282,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSDDMM(
     const void *beta, cusparseSpMatDescr_t c, cudaDataType compute,
     cusparseSDDMMAlg_t algorithm, void *workspace)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     (void)workspace;
     SddmmCall call;
     cusparseStatus_t status = sddmm_validate(handle, op_a, op_b, alpha, a, b,

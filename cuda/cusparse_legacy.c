@@ -57,6 +57,7 @@ static cusparseMatDescr_t *descriptor_link(cusparseMatDescr_t candidate)
 
 cusparseStatus_t CUSPARSEAPI cusparseCreateMatDescr(cusparseMatDescr_t *descrA)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!descrA)
         return CUSPARSE_STATUS_INVALID_VALUE;
     *descrA = NULL;
@@ -77,6 +78,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCreateMatDescr(cusparseMatDescr_t *descrA)
 
 cusparseStatus_t CUSPARSEAPI cusparseDestroyMatDescr(cusparseMatDescr_t descrA)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!descrA)
         return CUSPARSE_STATUS_INVALID_VALUE;
     pthread_mutex_lock(&descriptor_lock);
@@ -94,6 +96,7 @@ cusparseStatus_t CUSPARSEAPI cusparseDestroyMatDescr(cusparseMatDescr_t descrA)
 cusparseStatus_t CUSPARSEAPI cusparseSetMatType(cusparseMatDescr_t descrA,
                                                 cusparseMatrixType_t type)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!valid_matrix_type(type))
         return CUSPARSE_STATUS_INVALID_VALUE;
     pthread_mutex_lock(&descriptor_lock);
@@ -109,6 +112,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSetMatType(cusparseMatDescr_t descrA,
 
 cusparseMatrixType_t CUSPARSEAPI cusparseGetMatType(const cusparseMatDescr_t descrA)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseMatrixType_t result = CUSPARSE_MATRIX_TYPE_GENERAL;
     pthread_mutex_lock(&descriptor_lock);
     cusparseMatDescr_t *link = descriptor_link((cusparseMatDescr_t)descrA);
@@ -121,6 +125,7 @@ cusparseMatrixType_t CUSPARSEAPI cusparseGetMatType(const cusparseMatDescr_t des
 cusparseStatus_t CUSPARSEAPI cusparseSetMatFillMode(cusparseMatDescr_t descrA,
                                                     cusparseFillMode_t fillMode)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!valid_fill_mode(fillMode))
         return CUSPARSE_STATUS_INVALID_VALUE;
     pthread_mutex_lock(&descriptor_lock);
@@ -136,6 +141,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSetMatFillMode(cusparseMatDescr_t descrA,
 
 cusparseFillMode_t CUSPARSEAPI cusparseGetMatFillMode(const cusparseMatDescr_t descrA)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseFillMode_t result = CUSPARSE_FILL_MODE_LOWER;
     pthread_mutex_lock(&descriptor_lock);
     cusparseMatDescr_t *link = descriptor_link((cusparseMatDescr_t)descrA);
@@ -148,6 +154,7 @@ cusparseFillMode_t CUSPARSEAPI cusparseGetMatFillMode(const cusparseMatDescr_t d
 cusparseStatus_t CUSPARSEAPI cusparseSetMatDiagType(cusparseMatDescr_t descrA,
                                                    cusparseDiagType_t diagType)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!valid_diag_type(diagType))
         return CUSPARSE_STATUS_INVALID_VALUE;
     pthread_mutex_lock(&descriptor_lock);
@@ -163,6 +170,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSetMatDiagType(cusparseMatDescr_t descrA,
 
 cusparseDiagType_t CUSPARSEAPI cusparseGetMatDiagType(const cusparseMatDescr_t descrA)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseDiagType_t result = CUSPARSE_DIAG_TYPE_NON_UNIT;
     pthread_mutex_lock(&descriptor_lock);
     cusparseMatDescr_t *link = descriptor_link((cusparseMatDescr_t)descrA);
@@ -175,6 +183,7 @@ cusparseDiagType_t CUSPARSEAPI cusparseGetMatDiagType(const cusparseMatDescr_t d
 cusparseStatus_t CUSPARSEAPI cusparseSetMatIndexBase(cusparseMatDescr_t descrA,
                                                      cusparseIndexBase_t base)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!valid_index_base(base))
         return CUSPARSE_STATUS_INVALID_VALUE;
     pthread_mutex_lock(&descriptor_lock);
@@ -190,6 +199,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSetMatIndexBase(cusparseMatDescr_t descrA,
 
 cusparseIndexBase_t CUSPARSEAPI cusparseGetMatIndexBase(const cusparseMatDescr_t descrA)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseIndexBase_t result = CUSPARSE_INDEX_BASE_ZERO;
     pthread_mutex_lock(&descriptor_lock);
     cusparseMatDescr_t *link = descriptor_link((cusparseMatDescr_t)descrA);
@@ -348,6 +358,7 @@ static cusparseStatus_t validate_handle_and_stream(cusparseHandle_t handle,
 cusparseStatus_t CUSPARSEAPI cusparseCreateIdentityPermutation(cusparseHandle_t handle,
                                                                 int n, int *p)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (n < 0 || (n > 0 && !p))
         return CUSPARSE_STATUS_INVALID_VALUE;
     cudaStream_t stream = NULL;
@@ -377,6 +388,7 @@ cusparseStatus_t CUSPARSEAPI cusparseXcoo2csr(cusparseHandle_t handle,
                                               int m, int *csrSortedRowPtr,
                                               cusparseIndexBase_t idxBase)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (nnz < 0 || m < 0 || !valid_index_base(idxBase) || !csrSortedRowPtr ||
         (nnz > 0 && !cooRowInd) || (nnz > INT_MAX - (int)idxBase))
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -436,6 +448,7 @@ typedef struct {
 cusparseStatus_t nvk_cusparse_legacy_general_base(
     cusparseMatDescr_t descriptor, cusparseIndexBase_t *base)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     bool found = false;
     cusparseMatrixType_t type = CUSPARSE_MATRIX_TYPE_GENERAL;
     pthread_mutex_lock(&descriptor_lock);
@@ -661,6 +674,7 @@ cusparseStatus_t CUSPARSEAPI NAME( \
     const TYPE *values_c, const int *row_c, const int *col_c, \
     size_t *size_in_bytes) \
 { \
+    NVK_CUSPARSE_LOCK_SCOPE; \
     (void)values_c; (void)row_c; (void)col_c; \
     return geam2_buffer_size_ext(handle, m, n, alpha, descr_a, nnz_a, \
         values_a, row_a, col_a, beta, descr_b, nnz_b, values_b, row_b, \
@@ -681,6 +695,7 @@ cusparseStatus_t CUSPARSEAPI cusparseXcsrgeam2Nnz(
     const cusparseMatDescr_t descr_c, int *row_c,
     int *nnz_total_dev_host_ptr, void *workspace)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     Geam2Inputs inputs;
     cusparseStatus_t status = geam2_validate_inputs(handle, m, n,
         descr_a, nnz_a, row_a, col_a, descr_b, nnz_b, row_b, col_b,
@@ -928,6 +943,7 @@ cusparseStatus_t CUSPARSEAPI NAME( \
     const int *row_b, const int *col_b, const cusparseMatDescr_t descr_c, \
     TYPE *values_c, int *row_c, int *col_c, void *workspace) \
 { \
+    NVK_CUSPARSE_LOCK_SCOPE; \
     return geam2_numeric(handle, m, n, alpha, descr_a, nnz_a, values_a, \
         row_a, col_a, beta, descr_b, nnz_b, values_b, row_b, col_b, \
         descr_c, values_c, row_c, col_c, workspace, KIND); \

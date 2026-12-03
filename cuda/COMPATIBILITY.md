@@ -134,6 +134,18 @@ on an explicit stream was handed to another thread.
 
 [Hardware tests](tests/cuda_host_function.c) · [Capture test](tests/cuda_multihost_graph.c) · [NVIDIA stream API](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-driver-api/group__CUDA__STREAM.html)
 
+### Companion libraries on multiple host threads
+
+cuDNN, cuFFT, cuSOLVER, cuSPARSE and cuBLASLt support separate handles
+or plans on threads sharing the primary context. A cuDNN-populated CUDA Graph keeps
+its retained execution plan through a Driver graph clone on another host
+thread, including after release of the plan's client handle. Two cuSPARSE
+host threads ran 14 CSR and CSC SpMV cases with CPU reference checks.
+Two cuBLASLt workers completed the CUDA GEMM and descriptor regression.
+The classic cuBLAS registry remains restricted to its host thread.
+
+[cuDNN graph regression](tests/cudnn_graph_cuda.c) · [cuSPARSE SpMV regression](tests/cusparse_spmv.c)
+
 ### Runtime primary context selection
 
 `cudaInitDevice` initializes the device primary context and preserves the calling
@@ -1527,8 +1539,10 @@ PyTorch's FP32 cuDNN Backend convolution matched 504 forward results
 against a CPU reference. Engine extraction retains an operation graph
 already owned by its engine config after the original graph handle is
 released. Native PyTorch elementwise autograd matched 17 CUDA gradients
-from its device worker. PyTorch cuDNN convolution training requires
-companion library support on that worker.
+from its device worker. FP32 cuDNN convolution training matched 504
+outputs, 378 input gradients and 108 weight gradients. Two Python
+cuDNN workers matched 1,008 convolution results and two cuSOLVER
+workers matched six real and complex-case singular values.
 [Build and test](tests/pytorch-toolchain/README.md)
 
 ### PyTorch ATen Hardshrink

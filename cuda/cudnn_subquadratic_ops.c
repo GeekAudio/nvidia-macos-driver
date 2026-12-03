@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_pooling_internal.h"
 #include "include/cudnn_subquadratic_ops.h"
@@ -317,6 +318,7 @@ static cudnnStatus_t causal_validate_allocation(const void *pointer,
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSubquadraticOpsVersionCheck(void) {
+  NVK_CUDNN_API_GUARD();
   const cudnnStatus_t status = causal_check_version();
   nvk_cudnn_error_record(status, "cudnnSubquadraticOpsVersionCheck", NULL);
   return status;
@@ -326,6 +328,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCausalConv1dForward(
     cudaStream_t stream, const void *x, const void *weight, const void *bias,
     void *y, int batch, int dim, int seq_len, int kernel_size,
     cudnnDataType_t data_type, cudnnCausalConv1dActivation_t activation) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = causal_check_version();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -382,6 +385,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCausalConv1dBackward(
     int seq_len, int kernel_size, cudnnDataType_t data_type,
     cudnnDataType_t dw_data_type,
     cudnnCausalConv1dActivation_t activation) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = causal_check_version();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -671,6 +675,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCausalConv1dNwhForward(
     cudaStream_t stream, const void *x, const void *weight, const void *bias,
     void *y, int batch, int dim, int seq_len, int kernel_size,
     cudnnDataType_t data_type, cudnnCausalConv1dActivation_t activation) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = causal_check_version();
   if (status != CUDNN_STATUS_SUCCESS)
     goto nwh_done;
@@ -727,6 +732,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCausalConv1dNwhBackward(
     int seq_len, int kernel_size, cudnnDataType_t data_type,
     cudnnDataType_t dw_data_type,
     cudnnCausalConv1dActivation_t activation) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = causal_check_version();
   if (status != CUDNN_STATUS_SUCCESS)
     goto nwh_backward_done;

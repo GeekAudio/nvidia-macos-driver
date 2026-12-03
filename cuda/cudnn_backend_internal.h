@@ -25,6 +25,8 @@ struct cudnnBackendDescriptorStruct {
   bool finalized;
   bool client_released;
   bool auto_destroy_when_unreferenced;
+  bool destroy_pending;
+  bool destroying;
   pthread_t owner;
   CUcontext context;
   nvk_cudnn_backend_attribute *attributes;
@@ -66,6 +68,7 @@ cudnnStatus_t nvk_cudnn_backend_retain_internal(
     cudnnBackendDescriptor_t descriptor,
     cudnnBackendDescriptorType_t expected_type);
 void nvk_cudnn_backend_release_internal(void *descriptor);
+void nvk_cudnn_backend_reap_pending_internal(void);
 
 /* Implemented by cudnn_graph_plan.c. Graph-specific validation may add
  * read-only attributes with the internal setter before marking finalization. */

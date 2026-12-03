@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "include/cudnn_gnn_mha_gat_v2.h"
 #include "cudnn_error_internal.h"
 #include "kernels/cudnn/gnn_mha_gat_v2_f32_abi.h"
@@ -139,7 +140,7 @@ static cudnnStatus_t gatv2_get_functions(CUcontext context, CUfunction *scores,
 static cudnnStatus_t gatv2_validate_context(cudaStream_t stream,
                                          CUcontext *context,
                                          CUdevice *device) {
-  CUresult result = nvkCuRequireContextThread();
+  CUresult result = cuInit(0);
   if (result != CUDA_SUCCESS)
     return gatv2_map_driver_error(result);
   CUcontext current = NULL;
@@ -514,6 +515,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGnnMhaGatV2Forward(
     const float *dropoutMask, void *output, void *smScores, void *actScores,
     int dimNode, const cudnnGnnMhaParams_t *params,
     cudnnDataType_t dataType) {
+  NVK_CUDNN_API_GUARD();
   const cudnnStatus_t status = gatv2_forward_impl(
       stream, graph, srcFeatures, dstFeatures, edgeFeatures, attnWeights,
       dropoutMask, output, smScores, actScores, dimNode, params, dataType);

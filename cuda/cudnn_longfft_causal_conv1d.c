@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_pooling_internal.h"
 #include "include/cudnn_longfft_causal_conv1d.h"
@@ -589,6 +590,7 @@ cudnnLongFFTCausalConv1dGetBufferSizes(
     int batch, int dim, int seq_len, int kernel_size,
     cudnnDataType_t data_type, size_t *workspace_size_in_bytes,
     size_t *reserve_space_size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = CUDNN_STATUS_SUCCESS;
   struct fft_causal_long_layout layout;
   if (!workspace_size_in_bytes || !reserve_space_size_in_bytes) {
@@ -618,6 +620,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnLongFFTCausalConv1dForward(
     int batch, int dim, int seq_len, int kernel_size,
     cudnnDataType_t data_type, void *workspace, size_t workspace_size,
     void *reserve_space, size_t reserve_space_size) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = CUDNN_STATUS_SUCCESS;
   struct fft_causal_long_layout layout = {0};
   struct fft_causal_module_cache *module = NULL;
@@ -867,6 +870,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnLongFFTCausalConv1dBackward(
     int batch, int dim, int seq_len, int kernel_size,
     cudnnDataType_t data_type, void *workspace, size_t workspace_size,
     void *reserve_space, size_t reserve_space_size) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = CUDNN_STATUS_SUCCESS;
   struct fft_causal_long_layout layout = {0};
   struct fft_causal_module_cache *module = NULL;

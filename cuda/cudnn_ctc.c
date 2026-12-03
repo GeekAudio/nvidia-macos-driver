@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "include/cudnn.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_pooling_internal.h"
@@ -629,6 +630,7 @@ static cudnnStatus_t ctc_launch(
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateCTCLossDescriptor(cudnnCTCLossDescriptor_t *ctc_loss_desc) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -657,6 +659,7 @@ done:
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnDestroyCTCLossDescriptor(cudnnCTCLossDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -682,6 +685,7 @@ done:
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnSetCTCLossDescriptor(cudnnCTCLossDescriptor_t candidate,
                           cudnnDataType_t compute_type) {
+  NVK_CUDNN_API_GUARD();
   cudnnCTCLossDescriptor_t descriptor = NULL;
   cudnnStatus_t status = ctc_validate_descriptor(candidate, &descriptor, false);
   if (status == CUDNN_STATUS_SUCCESS)
@@ -696,6 +700,7 @@ cudnnSetCTCLossDescriptorEx(cudnnCTCLossDescriptor_t candidate,
                             cudnnDataType_t compute_type,
                             cudnnLossNormalizationMode_t normalization,
                             cudnnNanPropagation_t gradient_mode) {
+  NVK_CUDNN_API_GUARD();
   cudnnCTCLossDescriptor_t descriptor = NULL;
   cudnnStatus_t status = ctc_validate_descriptor(candidate, &descriptor, false);
   if (status == CUDNN_STATUS_SUCCESS &&
@@ -718,6 +723,7 @@ cudnnSetCTCLossDescriptor_v8(cudnnCTCLossDescriptor_t candidate,
                              cudnnLossNormalizationMode_t normalization,
                              cudnnNanPropagation_t gradient_mode,
                              int max_label_length) {
+  NVK_CUDNN_API_GUARD();
   cudnnCTCLossDescriptor_t descriptor = NULL;
   cudnnStatus_t status = ctc_validate_descriptor(candidate, &descriptor, false);
   if (status == CUDNN_STATUS_SUCCESS &&
@@ -740,6 +746,7 @@ cudnnSetCTCLossDescriptor_v9(cudnnCTCLossDescriptor_t candidate,
                              cudnnLossNormalizationMode_t normalization,
                              cudnnCTCGradMode_t gradient_mode,
                              int max_label_length) {
+  NVK_CUDNN_API_GUARD();
   cudnnCTCLossDescriptor_t descriptor = NULL;
   cudnnStatus_t status = ctc_validate_descriptor(candidate, &descriptor, false);
   if (status == CUDNN_STATUS_SUCCESS)
@@ -751,6 +758,7 @@ cudnnSetCTCLossDescriptor_v9(cudnnCTCLossDescriptor_t candidate,
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnGetCTCLossDescriptor(cudnnCTCLossDescriptor_t candidate,
                           cudnnDataType_t *compute_type) {
+  NVK_CUDNN_API_GUARD();
   cudnnCTCLossDescriptor_t descriptor = NULL;
   cudnnStatus_t status = ctc_validate_descriptor(candidate, &descriptor, true);
   if (status == CUDNN_STATUS_SUCCESS && !compute_type)
@@ -765,6 +773,7 @@ cudnnGetCTCLossDescriptorEx(cudnnCTCLossDescriptor_t candidate,
                             cudnnDataType_t *compute_type,
                             cudnnLossNormalizationMode_t *normalization,
                             cudnnNanPropagation_t *gradient_mode) {
+  NVK_CUDNN_API_GUARD();
   cudnnCTCLossDescriptor_t descriptor = NULL;
   cudnnStatus_t status = ctc_validate_descriptor(candidate, &descriptor, true);
   if (status == CUDNN_STATUS_SUCCESS &&
@@ -786,6 +795,7 @@ cudnnGetCTCLossDescriptor_v8(cudnnCTCLossDescriptor_t candidate,
                              cudnnLossNormalizationMode_t *normalization,
                              cudnnNanPropagation_t *gradient_mode,
                              int *max_label_length) {
+  NVK_CUDNN_API_GUARD();
   cudnnCTCLossDescriptor_t descriptor = NULL;
   cudnnStatus_t status = ctc_validate_descriptor(candidate, &descriptor, true);
   if (status == CUDNN_STATUS_SUCCESS &&
@@ -809,6 +819,7 @@ cudnnGetCTCLossDescriptor_v9(cudnnCTCLossDescriptor_t candidate,
                              cudnnLossNormalizationMode_t *normalization,
                              cudnnCTCGradMode_t *gradient_mode,
                              int *max_label_length) {
+  NVK_CUDNN_API_GUARD();
   cudnnCTCLossDescriptor_t descriptor = NULL;
   cudnnStatus_t status = ctc_validate_descriptor(candidate, &descriptor, true);
   if (status == CUDNN_STATUS_SUCCESS &&
@@ -831,6 +842,7 @@ cudnnGetCTCLossWorkspaceSize(
     const int *label_lengths, const int *input_lengths,
     cudnnCTCLossAlgo_t algorithm, cudnnCTCLossDescriptor_t candidate,
     size_t *size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_validate_handle(handle);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -868,6 +880,7 @@ cudnnGetCTCLossWorkspaceSize_v8(
     cudnnCTCLossDescriptor_t candidate,
     const cudnnTensorDescriptor_t probs_desc,
     const cudnnTensorDescriptor_t gradients_desc, size_t *size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_validate_handle(handle);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -906,6 +919,7 @@ cudnnCTCLoss(cudnnHandle_t handle,
              cudnnCTCLossAlgo_t algorithm,
              cudnnCTCLossDescriptor_t candidate, void *workspace,
              size_t workspace_size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_validate_handle(handle);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -995,6 +1009,7 @@ cudnnCTCLoss_v8(cudnnHandle_t handle, cudnnCTCLossAlgo_t algorithm,
                 const cudnnTensorDescriptor_t gradients_desc,
                 void *gradients, size_t workspace_size_in_bytes,
                 void *workspace) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_validate_handle(handle);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;

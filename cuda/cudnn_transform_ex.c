@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cudnn_error_internal.h"
+#include "cudnn_api_lock.h"
 #include "cudnn_pooling_internal.h"
 
 #include <limits.h>
@@ -512,6 +513,7 @@ cleanup: {
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreateTensorTransformDescriptor(
     cudnnTensorTransformDescriptor_t *out) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -544,6 +546,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensorTransformDescriptor(
     const cudnnTensorFormat_t dest_format, const int32_t pad_before[],
     const int32_t pad_after[], const uint32_t fold[],
     const cudnnFoldingDirection_t direction) {
+  NVK_CUDNN_API_GUARD();
   cudnnTensorTransformDescriptor_t descriptor = NULL;
   cudnnStatus_t status = validate_transform_descriptor(candidate, &descriptor);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -587,6 +590,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensorTransformDescriptor(
     cudnnTensorTransformDescriptor_t candidate, uint32_t nb_dims_requested,
     cudnnTensorFormat_t *dest_format, int32_t pad_before[],
     int32_t pad_after[], uint32_t fold[], cudnnFoldingDirection_t *direction) {
+  NVK_CUDNN_API_GUARD();
   cudnnTensorTransformDescriptor_t descriptor = NULL;
   cudnnStatus_t status = validate_transform_descriptor(candidate, &descriptor);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -634,6 +638,7 @@ done:
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroyTensorTransformDescriptor(
     cudnnTensorTransformDescriptor_t candidate) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_pooling_internal_require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -658,6 +663,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnInitTransformDest(
     const cudnnTensorTransformDescriptor_t candidate,
     const cudnnTensorDescriptor_t src_desc,
     cudnnTensorDescriptor_t dest_desc, size_t *dest_size_in_bytes) {
+  NVK_CUDNN_API_GUARD();
   cudnnTensorTransformDescriptor_t transform = NULL;
   cudnnStatus_t status = validate_transform_descriptor(candidate, &transform);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -738,6 +744,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensorEx(
     const cudnnTensorDescriptor_t src_desc, const void *src_data,
     const void *beta, const cudnnTensorDescriptor_t dest_desc,
     void *dest_data) {
+  NVK_CUDNN_API_GUARD();
   cudnnTensorTransformDescriptor_t transform = NULL;
   cudnnStatus_t status = validate_transform_descriptor(candidate, &transform);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -962,6 +969,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformFilter(
     const void *alpha, const cudnnFilterDescriptor_t src_filter_desc,
     const void *src_data, const void *beta,
     const cudnnFilterDescriptor_t dest_filter_desc, void *dest_data) {
+  NVK_CUDNN_API_GUARD();
   cudnnTensorDescriptor_t src_tensor_desc = NULL;
   cudnnTensorDescriptor_t dest_tensor_desc = NULL;
   cudnnStatus_t status = nvk_cudnn_pooling_internal_validate_handle(handle);

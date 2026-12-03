@@ -626,6 +626,20 @@ find_kernel_path(char *path, size_t capacity)
   return false;
 }
 
+static void unlock_mutex_cleanup(pthread_mutex_t **mutex)
+{
+  if (mutex && *mutex)
+    (void)pthread_mutex_unlock(*mutex);
+}
+
+static void release_handle_lease_cleanup(struct cublasLtContext **state)
+{
+  if (state && *state) {
+    nvk_cublaslt_release_handle(*state);
+    *state = NULL;
+  }
+}
+
 static cublasStatus_t
 ensure_kernel(struct cublasLtContext *state, CUfunction *function_out)
 {
@@ -636,6 +650,11 @@ ensure_kernel(struct cublasLtContext *state, CUfunction *function_out)
 
   if (!state || !function_out)
     return CUBLAS_STATUS_INVALID_VALUE;
+  pthread_mutex_t *kernel_mutex __attribute__((cleanup(unlock_mutex_cleanup))) =
+      NULL;
+  if (pthread_mutex_lock(&state->kernel_mutex) != 0)
+    return CUBLAS_STATUS_INTERNAL_ERROR;
+  kernel_mutex = &state->kernel_mutex;
   if (state->matmul_module && state->matmul_function) {
     *function_out = state->matmul_function;
     return CUBLAS_STATUS_SUCCESS;
@@ -712,15 +731,24 @@ prepare_snapshot(cublasLtHandle_t handle,
                  cublasLtMatrixLayout_t d,
                  cublasLtMatmulPreference_t preference,
                  nvk_cublaslt_matmul_snapshot *snapshot,
-                 struct LtGemmPlan *plan)
+                 struct LtGemmPlan *plan,
+                 struct cublasLtContext **state_lease)
 {
+  if (!state_lease)
+    return CUBLAS_STATUS_INVALID_VALUE;
+  *state_lease = NULL;
   if (!c)
     c = d;
   cublasStatus_t status = nvk_cublaslt_snapshot_matmul(
-      handle, operation, a, b, c, d, preference, snapshot);
+      handle, operation, a, b, c, d, preference, snapshot, state_lease);
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
-  return build_plan(snapshot, plan);
+  status = build_plan(snapshot, plan);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    nvk_cublaslt_release_handle(*state_lease);
+    *state_lease = NULL;
+  }
+  return status;
 }
 
 cublasStatus_t CUBLASWINAPI
@@ -737,6 +765,8 @@ cublasLtMatmulAlgoGetHeuristic(cublasLtHandle_t lightHandle,
 {
   nvk_cublaslt_matmul_snapshot snapshot;
   struct LtGemmPlan plan;
+  struct cublasLtContext *state_lease
+      __attribute__((cleanup(release_handle_lease_cleanup))) = NULL;
   cublasStatus_t status;
   CUdevice device = 0;
   int multiprocessor_count = 0;
@@ -747,7 +777,8 @@ cublasLtMatmulAlgoGetHeuristic(cublasLtHandle_t lightHandle,
     return CUBLAS_STATUS_INVALID_VALUE;
 
   status = prepare_snapshot(lightHandle, operationDesc, Adesc, Bdesc, Cdesc,
-                            Ddesc, preference, &snapshot, &plan);
+                            Ddesc, preference, &snapshot, &plan,
+                            &state_lease);
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
   status = validate_alignment_preference(&snapshot, &plan);
@@ -800,7 +831,8 @@ cublasLtMatmul(cublasLtHandle_t lightHandle,
 {
   nvk_cublaslt_matmul_snapshot snapshot;
   struct LtGemmPlan plan;
-  struct cublasLtContext *state = NULL;
+  struct cublasLtContext *state_lease
+      __attribute__((cleanup(release_handle_lease_cleanup))) = NULL;
   nvk_cublaslt_gemm_params parameters;
   void *kernel_parameters[1];
   CUfunction function = NULL;
@@ -819,10 +851,7 @@ cublasLtMatmul(cublasLtHandle_t lightHandle,
     return CUBLAS_STATUS_INVALID_VALUE;
 
   status = prepare_snapshot(lightHandle, computeDesc, Adesc, Bdesc, Cdesc,
-                            Ddesc, NULL, &snapshot, &plan);
-  if (status != CUBLAS_STATUS_SUCCESS)
-    return status;
-  status = nvk_cublaslt_validate_handle(lightHandle, &state);
+                            Ddesc, NULL, &snapshot, &plan, &state_lease);
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
 
@@ -856,7 +885,7 @@ cublasLtMatmul(cublasLtHandle_t lightHandle,
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
 
-  status = ensure_kernel(state, &function);
+  status = ensure_kernel(state_lease, &function);
   if (status != CUBLAS_STATUS_SUCCESS)
     return status;
 

@@ -195,6 +195,7 @@ cusparseStatus_t CUSPARSEAPI cusparseXcoosort_bufferSizeExt(
     cusparseHandle_t handle, int m, int n, int nnz, const int *cooRows,
     const int *cooCols, size_t *pBufferSizeInBytes)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     (void)m;
     (void)n;
     if (!pBufferSizeInBytes || nnz < 0 || (nnz > 0 && (!cooRows || !cooCols)))
@@ -295,6 +296,7 @@ cusparseStatus_t CUSPARSEAPI cusparseXcoosortByRow(
     cusparseHandle_t handle, int m, int n, int nnz, int *cooRows,
     int *cooCols, int *P, void *pBuffer)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     return coo_sort(handle, m, n, nnz, cooRows, cooCols, P, pBuffer, 0);
 }
 
@@ -302,6 +304,7 @@ cusparseStatus_t CUSPARSEAPI cusparseXcoosortByColumn(
     cusparseHandle_t handle, int m, int n, int nnz, int *cooRows,
     int *cooCols, int *P, void *pBuffer)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     return coo_sort(handle, m, n, nnz, cooRows, cooCols, P, pBuffer, 1);
 }
 
@@ -377,6 +380,7 @@ cusparseStatus_t CUSPARSEAPI cusparseXcsrsort_bufferSizeExt(
     cusparseHandle_t handle, int m, int n, int nnz, const int *csrRowPtr,
     const int *csrColInd, size_t *pBufferSizeInBytes)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     size_t row_bytes = 0, column_bytes = 0;
     if (!pBufferSizeInBytes ||
         !valid_csr_sort_inputs(m, n, nnz, csrRowPtr, csrColInd,
@@ -405,6 +409,7 @@ cusparseStatus_t CUSPARSEAPI cusparseXcsrsort(
     const cusparseMatDescr_t descrA, const int *csrRowPtr,
     int *csrColInd, int *P, void *pBuffer)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!descrA ||
         !valid_csr_sort_workspace(m, n, nnz, csrRowPtr, csrColInd, P, pBuffer))
         return CUSPARSE_STATUS_INVALID_VALUE;

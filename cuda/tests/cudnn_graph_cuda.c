@@ -4,6 +4,7 @@
 #include <cuda_runtime_api.h>
 
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,6 +18,36 @@ typedef struct descriptor_list {
     cudnnBackendDescriptor_t values[kDescriptorCapacity];
     size_t count;
 } descriptor_list;
+
+struct clone_request {
+    CUcontext context;
+    CUgraph source;
+    CUgraph clone;
+    CUresult result;
+};
+
+static void *clone_on_worker(void *opaque)
+{
+    struct clone_request *request = opaque;
+    request->result = cuCtxSetCurrent(request->context);
+    if (request->result == CUDA_SUCCESS)
+        request->result = cuGraphClone(&request->clone, request->source);
+    return NULL;
+}
+
+static CUresult clone_from_worker(CUgraph *clone, CUgraph source)
+{
+    struct clone_request request = {.source = source};
+    CUresult result = cuCtxGetCurrent(&request.context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, clone_on_worker, &request) != 0 ||
+        pthread_join(worker, NULL) != 0)
+        return CUDA_ERROR_OPERATING_SYSTEM;
+    *clone = request.clone;
+    return request.result;
+}
 
 #define REQUIRE(condition, label) do { \
     if (!(condition)) { \
@@ -445,7 +476,7 @@ int main(void)
     /* Clone through the Driver ABI. The cloned graph must keep the cuDNN
      * execution-plan owner and accept a graph update using that plan key. */
     CUgraph driver_clone = NULL;
-    CHECK_DRIVER(cuGraphClone(&driver_clone, (CUgraph)graph));
+    CHECK_DRIVER(clone_from_worker(&driver_clone, (CUgraph)graph));
     cloned_graph = (cudaGraph_t)driver_clone;
     REQUIRE(cloned_graph && cloned_graph != graph,
             "Driver graph clone returns an independent graph handle");
@@ -512,6 +543,10 @@ int main(void)
             descriptors.values[i] = NULL;
     CHECK_CUDA(cudaGraphDestroy(graph));
     graph = NULL;
+    CUgraph released_plan_clone = NULL;
+    CHECK_DRIVER(clone_from_worker(&released_plan_clone, (CUgraph)cloned_graph2));
+    CHECK_CUDA(cudaGraphDestroy(cloned_graph2));
+    cloned_graph2 = (cudaGraph_t)released_plan_clone;
     /* Instantiate after the plan's client reference and source graph are gone:
      * the clone itself must have retained the plan and its kernel resources. */
     CHECK_CUDA(cudaGraphInstantiateWithFlags(&cloned_executable, cloned_graph, 0));

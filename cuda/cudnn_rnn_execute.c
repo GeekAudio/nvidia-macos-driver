@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "cudnn_api_lock.h"
 #include "include/cudnn.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_pooling_internal.h"
@@ -1072,6 +1073,7 @@ static cudnnStatus_t rnn_validate_configuration(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnBuildRNNDynamic(cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
                      int32_t mini_batch) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = CUDNN_STATUS_BAD_PARAM;
   struct rnn_descriptor_info rnn;
   cudaStream_t stream = NULL;
@@ -1327,6 +1329,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnGetRNNWeightSpaceSize(cudnnHandle_t handle,
                            cudnnRNNDescriptor_t rnn_desc,
                            size_t *weight_space_size) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = CUDNN_STATUS_BAD_PARAM;
   struct rnn_descriptor_info rnn;
   size_t size = 0;
@@ -1355,6 +1358,7 @@ cudnnGetRNNWeightParams(cudnnHandle_t handle,
                         const void *weight_space, int32_t linear_layer_id,
                         cudnnTensorDescriptor_t matrix_desc, void **matrix,
                         cudnnTensorDescriptor_t bias_desc, void **bias) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = CUDNN_STATUS_BAD_PARAM;
   struct rnn_descriptor_info rnn;
   size_t required_size = 0;
@@ -1445,6 +1449,7 @@ cudnnGetRNNTempSpaceSizes(cudnnHandle_t handle,
                           cudnnRNNDataDescriptor_t x_desc,
                           size_t *work_space_size,
                           size_t *reserve_space_size) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = CUDNN_STATUS_BAD_PARAM;
   struct rnn_descriptor_info rnn;
   struct rnn_data_info x;
@@ -1826,6 +1831,7 @@ cudnnRNNForward(cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
                 size_t weight_space_size, const void *weight_space,
                 size_t work_space_size, void *work_space,
                 size_t reserve_space_size, void *reserve_space) {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = CUDNN_STATUS_BAD_PARAM;
   struct rnn_descriptor_info rnn;
   struct rnn_data_info x_info;

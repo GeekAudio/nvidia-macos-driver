@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cudnn_graph_plan.h"
+#include "cudnn_api_lock.h"
 #include "cudnn_backend_internal.h"
 #include "cudnn_error_internal.h"
 #include "cuda_graph_internal.h"
@@ -1908,6 +1909,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetExecutionPlanWorkspaceSize(
     cudnnHandle_t handle, cudnnBackendDescriptor_t execution_plan,
     cudnnBackendDescriptor_t variant_pack, size_t *workspace_size_out)
 {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_get_execution_plan_workspace_size_impl(
       handle, execution_plan, variant_pack, workspace_size_out);
   nvk_cudnn_error_record(status, "cudnnGetExecutionPlanWorkspaceSize", NULL);
@@ -2055,6 +2057,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBackendExecute(
     cudnnHandle_t handle, cudnnBackendDescriptor_t execution_plan,
     cudnnBackendDescriptor_t variant_pack)
 {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = nvk_cudnn_backend_execute_impl(
       handle, execution_plan, variant_pack, false, NULL);
   nvk_cudnn_error_record(status, "cudnnBackendExecute", NULL);
@@ -2236,6 +2239,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBackendPopulateCudaGraph(
     cudnnHandle_t handle, cudnnBackendDescriptor_t executionPlan,
     cudnnBackendDescriptor_t variantPack, cudaGraph_t graph)
 {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = populate_or_update_cuda_graph(
       handle, executionPlan, variantPack, graph, false);
   nvk_cudnn_error_record(status, "cudnnBackendPopulateCudaGraph", NULL);
@@ -2246,6 +2250,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBackendUpdateCudaGraph(
     cudnnHandle_t handle, cudnnBackendDescriptor_t executionPlan,
     cudnnBackendDescriptor_t variantPack, cudaGraph_t graph)
 {
+  NVK_CUDNN_API_GUARD();
   cudnnStatus_t status = populate_or_update_cuda_graph(
       handle, executionPlan, variantPack, graph, true);
   nvk_cudnn_error_record(status, "cudnnBackendUpdateCudaGraph", NULL);

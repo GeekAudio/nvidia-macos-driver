@@ -156,17 +156,11 @@ static cusparseStatus_t from_driver(CUresult result)
     }
 }
 
-#define REQUIRE_OWNER() do { \
-    CUresult result = nvkCuRequireContextThread(); \
-    if (result != CUDA_SUCCESS) return from_driver(result); \
-} while (0)
-
 #define FIND_LINK(link, head, candidate) \
     for (link = &(head); *link && *link != (candidate); link = &(*link)->next) { }
 
 static cusparseStatus_t validate_handle(cusparseHandle_t candidate)
 {
-    REQUIRE_OWNER();
     cusparseHandle_t *link;
     FIND_LINK(link, handles, candidate);
     if (!*link)
@@ -220,6 +214,7 @@ static size_t index_size(cusparseIndexType_t type)
 
 cusparseStatus_t CUSPARSEAPI cusparseCreate(cusparseHandle_t *out)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!out)
         return CUSPARSE_STATUS_INVALID_VALUE;
     *out = NULL;
@@ -247,7 +242,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCreate(cusparseHandle_t *out)
 
 cusparseStatus_t CUSPARSEAPI cusparseDestroy(cusparseHandle_t candidate)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseHandle_t *link;
     FIND_LINK(link, handles, candidate);
     if (!*link)
@@ -297,6 +292,7 @@ cusparseStatus_t CUSPARSEAPI cusparseDestroy(cusparseHandle_t candidate)
 
 cusparseStatus_t CUSPARSEAPI cusparseGetVersion(cusparseHandle_t handle, int *version)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!version)
         return CUSPARSE_STATUS_INVALID_VALUE;
     cusparseStatus_t status = validate_handle(handle);
@@ -307,6 +303,7 @@ cusparseStatus_t CUSPARSEAPI cusparseGetVersion(cusparseHandle_t handle, int *ve
 
 cusparseStatus_t CUSPARSEAPI cusparseGetProperty(libraryPropertyType property, int *value)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!value)
         return CUSPARSE_STATUS_INVALID_VALUE;
     switch (property) {
@@ -338,18 +335,21 @@ static const struct {
 
 const char *CUSPARSEAPI cusparseGetErrorName(cusparseStatus_t status)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     return (unsigned)status < sizeof(errors) / sizeof(errors[0]) ? errors[status].name
                                                                  : "CUSPARSE_STATUS_UNKNOWN";
 }
 
 const char *CUSPARSEAPI cusparseGetErrorString(cusparseStatus_t status)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     return (unsigned)status < sizeof(errors) / sizeof(errors[0]) ? errors[status].description
                                                                  : "Unknown cuSPARSE error";
 }
 
 cusparseStatus_t CUSPARSEAPI cusparseSetStream(cusparseHandle_t handle, cudaStream_t stream)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseStatus_t status = validate_handle(handle);
     if (status != CUSPARSE_STATUS_SUCCESS)
         return status;
@@ -362,6 +362,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSetStream(cusparseHandle_t handle, cudaStre
 
 cusparseStatus_t CUSPARSEAPI cusparseGetStream(cusparseHandle_t handle, cudaStream_t *stream)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!stream)
         return CUSPARSE_STATUS_INVALID_VALUE;
     cusparseStatus_t status = validate_handle(handle);
@@ -373,6 +374,7 @@ cusparseStatus_t CUSPARSEAPI cusparseGetStream(cusparseHandle_t handle, cudaStre
 cusparseStatus_t CUSPARSEAPI cusparseSetPointerMode(cusparseHandle_t handle,
                                                   cusparsePointerMode_t mode)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (mode != CUSPARSE_POINTER_MODE_HOST && mode != CUSPARSE_POINTER_MODE_DEVICE)
         return CUSPARSE_STATUS_INVALID_VALUE;
     cusparseStatus_t status = validate_handle(handle);
@@ -384,6 +386,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSetPointerMode(cusparseHandle_t handle,
 cusparseStatus_t CUSPARSEAPI cusparseGetPointerMode(cusparseHandle_t handle,
                                                   cusparsePointerMode_t *mode)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!mode)
         return CUSPARSE_STATUS_INVALID_VALUE;
     cusparseStatus_t status = validate_handle(handle);
@@ -398,7 +401,6 @@ static cusparseStatus_t create_matrix(cusparseSpMatDescr_t *out,
     cusparseIndexType_t index_type, cusparseIndexBase_t base, cudaDataType type,
     cusparseFormat_t format, bool read_only)
 {
-    REQUIRE_OWNER();
     if (rows < 0 || columns < 0 || nnz < 0 ||
         (nnz != 0 && (rows == 0 || columns == 0)) ||
         (base != CUSPARSE_INDEX_BASE_ZERO && base != CUSPARSE_INDEX_BASE_ONE))
@@ -435,6 +437,7 @@ cusparseStatus_t CUSPARSEAPI name(descriptor_type *out, int64_t rows, \
     qualifier void *values, cusparseIndexType_t offset_type, cusparseIndexType_t index_type, \
     cusparseIndexBase_t base, cudaDataType type) \
 { \
+    NVK_CUSPARSE_LOCK_SCOPE; \
     if (!out) return CUSPARSE_STATUS_INVALID_VALUE; \
     cusparseSpMatDescr_t matrix = NULL; \
     cusparseStatus_t status = create_matrix(&matrix, rows, columns, nnz, offsets, indices, \
@@ -453,6 +456,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCreateCoo(cusparseSpMatDescr_t *out,
     void *column_indices, void *values, cusparseIndexType_t index_type,
     cusparseIndexBase_t base, cudaDataType type)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!out)
         return CUSPARSE_STATUS_INVALID_VALUE;
     *out = NULL;
@@ -465,6 +469,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCreateConstCoo(cusparseConstSpMatDescr_t *o
     const void *column_indices, const void *values, cusparseIndexType_t index_type,
     cusparseIndexBase_t base, cudaDataType type)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!out)
         return CUSPARSE_STATUS_INVALID_VALUE;
     *out = NULL;
@@ -477,7 +482,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCreateConstCoo(cusparseConstSpMatDescr_t *o
 
 cusparseStatus_t CUSPARSEAPI cusparseDestroySpMat(cusparseConstSpMatDescr_t matrix)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseSpMatDescr_t *link;
     FIND_LINK(link, matrices, matrix);
     if (!*link)
@@ -491,7 +496,7 @@ cusparseStatus_t CUSPARSEAPI cusparseDestroySpMat(cusparseConstSpMatDescr_t matr
 cusparseStatus_t CUSPARSEAPI cusparseSpMatGetSize(cusparseConstSpMatDescr_t candidate,
     int64_t *rows, int64_t *columns, int64_t *nnz)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseSpMatDescr_t matrix = matrix_record(candidate);
     if (!matrix || !rows || !columns || !nnz)
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -504,7 +509,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMatGetSize(cusparseConstSpMatDescr_t cand
 #define DEFINE_MATRIX_GETTER(name, output_type, member) \
 cusparseStatus_t CUSPARSEAPI name(cusparseConstSpMatDescr_t candidate, output_type *out) \
 { \
-    REQUIRE_OWNER(); \
+    NVK_CUSPARSE_LOCK_SCOPE; \
     cusparseSpMatDescr_t matrix = matrix_record(candidate); \
     if (!matrix || !out) return CUSPARSE_STATUS_INVALID_VALUE; \
     *out = matrix->member; \
@@ -517,7 +522,7 @@ DEFINE_MATRIX_GETTER(cusparseConstSpMatGetValues, const void *, values)
 
 cusparseStatus_t CUSPARSEAPI cusparseSpMatGetValues(cusparseSpMatDescr_t candidate, void **values)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseSpMatDescr_t matrix = matrix_record(candidate);
     if (!matrix || matrix->read_only || !values)
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -527,7 +532,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMatGetValues(cusparseSpMatDescr_t candida
 
 cusparseStatus_t CUSPARSEAPI cusparseSpMatSetValues(cusparseSpMatDescr_t candidate, void *values)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseSpMatDescr_t matrix = matrix_record(candidate);
     if (!matrix || matrix->read_only || (!values && matrix->nnz != 0))
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -539,7 +544,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMatGetAttribute(
     cusparseConstSpMatDescr_t candidate, cusparseSpMatAttribute_t attribute,
     void *data, size_t data_size)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseSpMatDescr_t matrix = matrix_record(candidate);
     if (!matrix || !data)
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -563,7 +568,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMatSetAttribute(
     cusparseSpMatDescr_t candidate, cusparseSpMatAttribute_t attribute,
     void *data, size_t data_size)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseSpMatDescr_t matrix = matrix_record(candidate);
     if (!matrix || !data || matrix->read_only)
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -596,7 +601,6 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMatSetAttribute(
 static cusparseStatus_t set_matrix_pointers(cusparseSpMatDescr_t candidate,
     void *offsets, void *indices, void *values, cusparseFormat_t format)
 {
-    REQUIRE_OWNER();
     cusparseSpMatDescr_t matrix = matrix_record(candidate);
     if (!matrix || matrix->read_only || matrix->format != format ||
         !offsets || (matrix->nnz && (!indices || !values)))
@@ -610,12 +614,14 @@ static cusparseStatus_t set_matrix_pointers(cusparseSpMatDescr_t candidate,
 cusparseStatus_t CUSPARSEAPI cusparseCsrSetPointers(cusparseSpMatDescr_t matrix,
     void *offsets, void *indices, void *values)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     return set_matrix_pointers(matrix, offsets, indices, values, CUSPARSE_FORMAT_CSR);
 }
 
 cusparseStatus_t CUSPARSEAPI cusparseCscSetPointers(cusparseSpMatDescr_t matrix,
     void *offsets, void *indices, void *values)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     return set_matrix_pointers(matrix, offsets, indices, values, CUSPARSE_FORMAT_CSC);
 }
 
@@ -625,7 +631,7 @@ cusparseStatus_t CUSPARSEAPI name(descriptor_type candidate, int64_t *rows, \
     qualifier void **values, cusparseIndexType_t *offset_type, cusparseIndexType_t *index_type, \
     cusparseIndexBase_t *base, cudaDataType *type) \
 { \
-    REQUIRE_OWNER(); \
+    NVK_CUSPARSE_LOCK_SCOPE; \
     cusparseSpMatDescr_t matrix = matrix_record(candidate); \
     if (!matrix || (mutable && matrix->read_only) || matrix->format != expected_format || \
         !rows || !columns || !nnz || !offsets || !indices || !values || !offset_type || \
@@ -655,7 +661,7 @@ cusparseStatus_t CUSPARSEAPI name(descriptor_type candidate, int64_t *rows, \
     qualifier void **column_indices, qualifier void **values, \
     cusparseIndexType_t *index_type, cusparseIndexBase_t *base, cudaDataType *type) \
 { \
-    REQUIRE_OWNER(); \
+    NVK_CUSPARSE_LOCK_SCOPE; \
     cusparseSpMatDescr_t matrix = matrix_record(candidate); \
     if (!matrix || (mutable && matrix->read_only) || matrix->format != CUSPARSE_FORMAT_COO || \
         !rows || !columns || !nnz || !row_indices || !column_indices || !values || \
@@ -679,7 +685,7 @@ DEFINE_COO_GETTER(cusparseConstCooGet, cusparseConstSpMatDescr_t, const, false)
 cusparseStatus_t CUSPARSEAPI cusparseCooSetPointers(cusparseSpMatDescr_t candidate,
     void *row_indices, void *column_indices, void *values)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseSpMatDescr_t matrix = matrix_record(candidate);
     if (!matrix || matrix->read_only || matrix->format != CUSPARSE_FORMAT_COO ||
         (matrix->nnz && (!row_indices || !column_indices || !values)))
@@ -693,7 +699,6 @@ cusparseStatus_t CUSPARSEAPI cusparseCooSetPointers(cusparseSpMatDescr_t candida
 static cusparseStatus_t create_vector(cusparseDnVecDescr_t *out, int64_t size,
     const void *values, cudaDataType type, bool read_only)
 {
-    REQUIRE_OWNER();
     if (size < 0)
         return CUSPARSE_STATUS_INVALID_VALUE;
     if (!scalar_size(type))
@@ -711,6 +716,7 @@ static cusparseStatus_t create_vector(cusparseDnVecDescr_t *out, int64_t size,
 cusparseStatus_t CUSPARSEAPI cusparseCreateDnVec(cusparseDnVecDescr_t *out,
     int64_t size, void *values, cudaDataType type)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!out)
         return CUSPARSE_STATUS_INVALID_VALUE;
     *out = NULL;
@@ -720,6 +726,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCreateDnVec(cusparseDnVecDescr_t *out,
 cusparseStatus_t CUSPARSEAPI cusparseCreateConstDnVec(cusparseConstDnVecDescr_t *out,
     int64_t size, const void *values, cudaDataType type)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!out)
         return CUSPARSE_STATUS_INVALID_VALUE;
     cusparseDnVecDescr_t vector = NULL;
@@ -730,7 +737,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCreateConstDnVec(cusparseConstDnVecDescr_t 
 
 cusparseStatus_t CUSPARSEAPI cusparseDestroyDnVec(cusparseConstDnVecDescr_t vector)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseDnVecDescr_t *link;
     FIND_LINK(link, vectors, vector);
     if (!*link)
@@ -744,7 +751,7 @@ cusparseStatus_t CUSPARSEAPI cusparseDestroyDnVec(cusparseConstDnVecDescr_t vect
 cusparseStatus_t CUSPARSEAPI cusparseConstDnVecGet(cusparseConstDnVecDescr_t candidate,
     int64_t *size, const void **values, cudaDataType *type)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseDnVecDescr_t vector = vector_record(candidate);
     if (!vector || !size || !values || !type)
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -757,7 +764,7 @@ cusparseStatus_t CUSPARSEAPI cusparseConstDnVecGet(cusparseConstDnVecDescr_t can
 cusparseStatus_t CUSPARSEAPI cusparseDnVecGet(cusparseDnVecDescr_t candidate,
     int64_t *size, void **values, cudaDataType *type)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseDnVecDescr_t vector = vector_record(candidate);
     if (!vector || vector->read_only || !size || !values || !type)
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -770,7 +777,7 @@ cusparseStatus_t CUSPARSEAPI cusparseDnVecGet(cusparseDnVecDescr_t candidate,
 cusparseStatus_t CUSPARSEAPI cusparseConstDnVecGetValues(cusparseConstDnVecDescr_t candidate,
     const void **values)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseDnVecDescr_t vector = vector_record(candidate);
     if (!vector || !values)
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -780,7 +787,7 @@ cusparseStatus_t CUSPARSEAPI cusparseConstDnVecGetValues(cusparseConstDnVecDescr
 
 cusparseStatus_t CUSPARSEAPI cusparseDnVecGetValues(cusparseDnVecDescr_t candidate, void **values)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseDnVecDescr_t vector = vector_record(candidate);
     if (!vector || vector->read_only || !values)
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -790,7 +797,7 @@ cusparseStatus_t CUSPARSEAPI cusparseDnVecGetValues(cusparseDnVecDescr_t candida
 
 cusparseStatus_t CUSPARSEAPI cusparseDnVecSetValues(cusparseDnVecDescr_t candidate, void *values)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseDnVecDescr_t vector = vector_record(candidate);
     if (!vector || vector->read_only || (!values && vector->size != 0))
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -847,6 +854,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMV_bufferSize(cusparseHandle_t handle,
     cusparseConstDnVecDescr_t x, const void *beta, cusparseDnVecDescr_t y,
     cudaDataType type, cusparseSpMVAlg_t algorithm, size_t *bytes)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!bytes)
         return CUSPARSE_STATUS_INVALID_VALUE;
     SpMV call;
@@ -862,6 +870,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMV_preprocess(cusparseHandle_t handle,
     cusparseConstDnVecDescr_t x, const void *beta, cusparseDnVecDescr_t y,
     cudaDataType type, cusparseSpMVAlg_t algorithm, void *workspace)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     (void)workspace;
     // The kernels use no external scratch or cached matrix preprocessing.
     SpMV call;
@@ -1006,6 +1015,7 @@ static cusparseStatus_t launch_sparse_kernel(cusparseHandle_t handle, int kernel
 cusparseStatus_t nvk_cusparse_sddmm_launch(cusparseHandle_t handle,
                                            void *parameters, uint64_t count)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!parameters)
         return CUSPARSE_STATUS_INVALID_VALUE;
     cusparseStatus_t status = validate_handle(handle);
@@ -1167,10 +1177,10 @@ static cusparseStatus_t validate_spsv(cusparseHandle_t handle,
 
 cusparseStatus_t CUSPARSEAPI cusparseSpSV_createDescr(cusparseSpSVDescr_t *out)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!out)
         return CUSPARSE_STATUS_INVALID_VALUE;
     *out = NULL;
-    REQUIRE_OWNER();
     CUcontext context = NULL;
     unsigned long long context_id = 0;
     CUresult result = cuCtxGetCurrent(&context);
@@ -1192,7 +1202,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpSV_createDescr(cusparseSpSVDescr_t *out)
 
 cusparseStatus_t CUSPARSEAPI cusparseSpSV_destroyDescr(cusparseSpSVDescr_t candidate)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseSpSVDescr_t *link;
     FIND_LINK(link, spsv_descriptors, candidate);
     if (!*link || !spsv_descriptor_context(candidate, NULL))
@@ -1208,6 +1218,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpSV_bufferSize(cusparseHandle_t handle,
     cusparseDnVecDescr_t y, cudaDataType compute_type, cusparseSpSVAlg_t algorithm,
     cusparseSpSVDescr_t descriptor, size_t *bytes)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!bytes)
         return CUSPARSE_STATUS_INVALID_VALUE;
     SpSV call = {0};
@@ -1224,6 +1235,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpSV_analysis(cusparseHandle_t handle,
     cusparseDnVecDescr_t y, cudaDataType compute_type, cusparseSpSVAlg_t algorithm,
     cusparseSpSVDescr_t descriptor, void *workspace)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     (void)workspace; // This implementation has no scratch or cached matrix preprocessing.
     SpSV call = {0};
     cusparseStatus_t status = validate_spsv(handle, operation, alpha, matrix, x, y,
@@ -1267,6 +1279,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpSV_solve(cusparseHandle_t handle,
     cusparseDnVecDescr_t y, cudaDataType compute_type, cusparseSpSVAlg_t algorithm,
     cusparseSpSVDescr_t descriptor)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     SpSV call = {0};
     cusparseStatus_t status = validate_spsv(handle, operation, alpha, matrix, x, y,
                                              compute_type, algorithm, descriptor, &call);
@@ -1319,6 +1332,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpSV_solve(cusparseHandle_t handle,
 cusparseStatus_t CUSPARSEAPI cusparseSpSV_updateMatrix(cusparseHandle_t handle,
     cusparseSpSVDescr_t descriptor, void *new_values, cusparseSpSVUpdate_t update_part)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseStatus_t status = validate_handle(handle);
     if (status != CUSPARSE_STATUS_SUCCESS)
         return status;
@@ -1356,6 +1370,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMV(cusparseHandle_t handle,
     cusparseConstDnVecDescr_t x, const void *beta, cusparseDnVecDescr_t y,
     cudaDataType type, cusparseSpMVAlg_t algorithm, void *workspace)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     (void)workspace;
     SpMV call;
     cusparseStatus_t status = validate_spmv(handle, op, alpha, matrix, x, beta, y,
@@ -1432,7 +1447,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMV(cusparseHandle_t handle,
 cusparseStatus_t CUSPARSEAPI cusparseSpMatGetStridedBatch(
     cusparseConstSpMatDescr_t candidate, int *batch_count)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseSpMatDescr_t matrix = matrix_record(candidate);
     if (!matrix || !batch_count)
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -1443,7 +1458,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMatGetStridedBatch(
 cusparseStatus_t CUSPARSEAPI cusparseCsrSetStridedBatch(cusparseSpMatDescr_t candidate,
     int batch_count, int64_t offset_stride, int64_t data_stride)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseSpMatDescr_t matrix = matrix_record(candidate);
     if (!matrix || matrix->read_only || matrix->format != CUSPARSE_FORMAT_CSR ||
         batch_count < 1 || batch_count > SPARSE_MAX_BATCHES ||
@@ -1459,7 +1474,6 @@ static cusparseStatus_t create_dense_matrix(cusparseDnMatDescr_t *out,
     int64_t rows, int64_t columns, int64_t ld, const void *values,
     cudaDataType type, cusparseOrder_t order, bool read_only)
 {
-    REQUIRE_OWNER();
     if (rows < 0 || columns < 0 ||
         (order != CUSPARSE_ORDER_COL && order != CUSPARSE_ORDER_ROW) ||
         ld < (order == CUSPARSE_ORDER_COL ? rows : columns))
@@ -1482,6 +1496,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCreateDnMat(cusparseDnMatDescr_t *out,
     int64_t rows, int64_t columns, int64_t ld, void *values,
     cudaDataType type, cusparseOrder_t order)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!out)
         return CUSPARSE_STATUS_INVALID_VALUE;
     *out = NULL;
@@ -1492,6 +1507,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCreateConstDnMat(cusparseConstDnMatDescr_t 
     int64_t rows, int64_t columns, int64_t ld, const void *values,
     cudaDataType type, cusparseOrder_t order)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!out)
         return CUSPARSE_STATUS_INVALID_VALUE;
     cusparseDnMatDescr_t matrix = NULL;
@@ -1503,7 +1519,7 @@ cusparseStatus_t CUSPARSEAPI cusparseCreateConstDnMat(cusparseConstDnMatDescr_t 
 
 cusparseStatus_t CUSPARSEAPI cusparseDestroyDnMat(cusparseConstDnMatDescr_t candidate)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseDnMatDescr_t *link;
     FIND_LINK(link, dense_matrices, candidate);
     if (!*link)
@@ -1519,7 +1535,7 @@ cusparseStatus_t CUSPARSEAPI name(descriptor_type candidate, int64_t *rows, \
     int64_t *columns, int64_t *ld, qualifier void **values, \
     cudaDataType *type, cusparseOrder_t *order) \
 { \
-    REQUIRE_OWNER(); \
+    NVK_CUSPARSE_LOCK_SCOPE; \
     cusparseDnMatDescr_t matrix = dense_record(candidate); \
     if (!matrix || (mutable && matrix->read_only) || \
         !rows || !columns || !ld || !values || !type || !order) \
@@ -1538,7 +1554,7 @@ DEFINE_DENSE_GETTER(cusparseConstDnMatGet, cusparseConstDnMatDescr_t, const, fal
 
 cusparseStatus_t CUSPARSEAPI cusparseDnMatGetValues(cusparseDnMatDescr_t candidate, void **values)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseDnMatDescr_t matrix = dense_record(candidate);
     if (!matrix || matrix->read_only || !values)
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -1549,7 +1565,7 @@ cusparseStatus_t CUSPARSEAPI cusparseDnMatGetValues(cusparseDnMatDescr_t candida
 cusparseStatus_t CUSPARSEAPI cusparseConstDnMatGetValues(cusparseConstDnMatDescr_t candidate,
                                                         const void **values)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseDnMatDescr_t matrix = dense_record(candidate);
     if (!matrix || !values)
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -1559,7 +1575,7 @@ cusparseStatus_t CUSPARSEAPI cusparseConstDnMatGetValues(cusparseConstDnMatDescr
 
 cusparseStatus_t CUSPARSEAPI cusparseDnMatSetValues(cusparseDnMatDescr_t candidate, void *values)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseDnMatDescr_t matrix = dense_record(candidate);
     if (!matrix || matrix->read_only || (!values && matrix->rows && matrix->columns))
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -1570,7 +1586,7 @@ cusparseStatus_t CUSPARSEAPI cusparseDnMatSetValues(cusparseDnMatDescr_t candida
 cusparseStatus_t CUSPARSEAPI cusparseDnMatSetStridedBatch(cusparseDnMatDescr_t candidate,
     int batch_count, int64_t batch_stride)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseDnMatDescr_t matrix = dense_record(candidate);
     if (!matrix || matrix->read_only ||
         batch_count < 1 || batch_count > SPARSE_MAX_BATCHES || batch_stride < 0)
@@ -1583,7 +1599,7 @@ cusparseStatus_t CUSPARSEAPI cusparseDnMatSetStridedBatch(cusparseDnMatDescr_t c
 cusparseStatus_t CUSPARSEAPI cusparseDnMatGetStridedBatch(cusparseConstDnMatDescr_t candidate,
     int *batch_count, int64_t *batch_stride)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseDnMatDescr_t matrix = dense_record(candidate);
     if (!matrix || !batch_count || !batch_stride)
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -1715,6 +1731,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMM_bufferSize(cusparseHandle_t handle,
     cusparseConstSpMatDescr_t a, cusparseConstDnMatDescr_t b, const void *beta,
     cusparseDnMatDescr_t c, cudaDataType type, cusparseSpMMAlg_t algorithm, size_t *bytes)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!bytes)
         return CUSPARSE_STATUS_INVALID_VALUE;
     SpMM plan;
@@ -1730,6 +1747,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMM_preprocess(cusparseHandle_t handle,
     cusparseConstSpMatDescr_t a, cusparseConstDnMatDescr_t b, const void *beta,
     cusparseDnMatDescr_t c, cudaDataType type, cusparseSpMMAlg_t algorithm, void *workspace)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     (void)workspace;
     SpMM plan;
     return validate_spmm(handle, op_a, op_b, alpha, a, b, beta, c, type, algorithm, &plan);
@@ -1740,6 +1758,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMM(cusparseHandle_t handle,
     cusparseConstSpMatDescr_t a, cusparseConstDnMatDescr_t b, const void *beta,
     cusparseDnMatDescr_t c, cudaDataType type, cusparseSpMMAlg_t algorithm, void *workspace)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     (void)workspace;
     SpMM plan;
     cusparseStatus_t status = validate_spmm(handle, op_a, op_b, alpha, a, b, beta, c, type,
@@ -2206,7 +2225,7 @@ static void spgemm_bind_call(cusparseSpGEMMDescr_t descriptor,
 cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_createDescr(
     cusparseSpGEMMDescr_t *out)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!out)
         return CUSPARSE_STATUS_INVALID_VALUE;
     *out = NULL;
@@ -2222,7 +2241,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_createDescr(
 cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_destroyDescr(
     cusparseSpGEMMDescr_t candidate)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseSpGEMMDescr_t *link;
     FIND_LINK(link, spgemm_descriptors, candidate);
     if (!*link)
@@ -2239,7 +2258,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_destroyDescr(
 cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_getNumProducts(
     cusparseSpGEMMDescr_t descriptor, int64_t *num_products)
 {
-    REQUIRE_OWNER();
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!num_products || !spgemm_descriptor_context(descriptor, NULL) ||
         !descriptor->analyzed)
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -2255,6 +2274,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_workEstimation(
     cusparseSpGEMMAlg_t algorithm, cusparseSpGEMMDescr_t descriptor,
     size_t *buffer_size, void *workspace)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!buffer_size)
         return CUSPARSE_STATUS_INVALID_VALUE;
     SpGEMMCall call;
@@ -2359,6 +2379,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_compute(
     cusparseSpGEMMAlg_t algorithm, cusparseSpGEMMDescr_t descriptor,
     size_t *buffer_size, void *workspace)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!buffer_size)
         return CUSPARSE_STATUS_INVALID_VALUE;
     SpGEMMCall call;
@@ -2458,6 +2479,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_copy(
     const void *beta, cusparseSpMatDescr_t matrix_c, cudaDataType compute_type,
     cusparseSpGEMMAlg_t algorithm, cusparseSpGEMMDescr_t descriptor)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     SpGEMMCall call;
     cusparseStatus_t status = validate_spgemm(handle, operation_a, operation_b,
         alpha, matrix_a, matrix_b, beta, matrix_c, compute_type, algorithm,

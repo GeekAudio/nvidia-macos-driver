@@ -58,17 +58,6 @@ typedef struct {
 
 static cusparseSpSMDescr_t spsm_descriptors;
 
-static cusparseStatus_t spsm_require_owner(void)
-{
-    const CUresult result = nvkCuRequireContextThread();
-    if (result == CUDA_SUCCESS)
-        return CUSPARSE_STATUS_SUCCESS;
-    if (result == CUDA_ERROR_OUT_OF_MEMORY)
-        return CUSPARSE_STATUS_ALLOC_FAILED;
-    if (result == CUDA_ERROR_NOT_SUPPORTED)
-        return CUSPARSE_STATUS_NOT_SUPPORTED;
-    return CUSPARSE_STATUS_NOT_INITIALIZED;
-}
 
 static size_t spsm_scalar_size(cudaDataType type)
 {
@@ -139,8 +128,6 @@ static cusparseSpSMDescr_t *spsm_find_link(cusparseSpSMDescr_t candidate)
 
 static bool spsm_descriptor_context(cusparseSpSMDescr_t descriptor)
 {
-    if (spsm_require_owner() != CUSPARSE_STATUS_SUCCESS)
-        return false;
     cusparseSpSMDescr_t *link = spsm_find_link(descriptor);
     if (!*link)
         return false;
@@ -441,12 +428,10 @@ static void spsm_store_signature(cusparseSpSMDescr_t descriptor,
 
 cusparseStatus_t CUSPARSEAPI cusparseSpSM_createDescr(cusparseSpSMDescr_t *out)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!out)
         return CUSPARSE_STATUS_INVALID_VALUE;
     *out = NULL;
-    cusparseStatus_t owner_status = spsm_require_owner();
-    if (owner_status != CUSPARSE_STATUS_SUCCESS)
-        return owner_status;
     CUcontext context = NULL;
     unsigned long long context_id = 0;
     CUresult result = cuCtxGetCurrent(&context);
@@ -469,9 +454,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpSM_createDescr(cusparseSpSMDescr_t *out)
 cusparseStatus_t CUSPARSEAPI cusparseSpSM_destroyDescr(
     cusparseSpSMDescr_t candidate)
 {
-    cusparseStatus_t owner_status = spsm_require_owner();
-    if (owner_status != CUSPARSE_STATUS_SUCCESS)
-        return owner_status;
+    NVK_CUSPARSE_LOCK_SCOPE;
     cusparseSpSMDescr_t *link = spsm_find_link(candidate);
     if (!*link || !spsm_descriptor_context(candidate))
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -489,6 +472,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpSM_bufferSize(
     cudaDataType compute_type, cusparseSpSMAlg_t algorithm,
     cusparseSpSMDescr_t descriptor, size_t *buffer_size)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!buffer_size || !descriptor || !spsm_descriptor_context(descriptor))
         return CUSPARSE_STATUS_INVALID_VALUE;
     SpSMCall call;
@@ -506,6 +490,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpSM_analysis(
     cudaDataType compute_type, cusparseSpSMAlg_t algorithm,
     cusparseSpSMDescr_t descriptor, void *external_buffer)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!descriptor || !spsm_descriptor_context(descriptor))
         return CUSPARSE_STATUS_INVALID_VALUE;
     SpSMCall call;
@@ -566,6 +551,7 @@ cusparseStatus_t CUSPARSEAPI cusparseSpSM_solve(
     cudaDataType compute_type, cusparseSpSMAlg_t algorithm,
     cusparseSpSMDescr_t descriptor)
 {
+    NVK_CUSPARSE_LOCK_SCOPE;
     if (!descriptor || !spsm_descriptor_context(descriptor) || !descriptor->analyzed)
         return CUSPARSE_STATUS_INVALID_VALUE;
     SpSMCall call;

@@ -1,17 +1,25 @@
-# FP32 cuDNN kernels
+# cuDNN kernels
 
-The convolution forward and gradient kernels implement the FP32 cuDNN subset described below. They use contiguous NCHW tensors and OIHW filters. Both implement groups, stride, symmetric padding, dilation, and alpha/beta accumulation. A zero beta skips the read of the destination tensor.
-Each launch passes one 104-byte parameter block by value. CUDA Graph captures
-retain that block per node. Custom convolution overrides must use the v2
-entry and argument ABI from this SDK.
+The 2D convolution kernels support forward, input gradient and filter gradient
+with FP32, FP16 or BF16 storage and FP32 accumulation. All three operations
+support groups, stride, symmetric padding, dilation, and alpha/beta scaling.
+Zero beta skips the destination read.
+
+The packed FP32 NCHW/OIHW path still uses the v2 kernel entries with one
+104-byte launch parameter block. Each cubin also supplies three v3 entries
+for FP32, FP16 and BF16. A 152-byte v3 block appends the input, weight and
+output element strides in logical NCHW/OIHW axis order. This supports pitched
+data tensors and packed OIHW or OHWI filters. CUDA Graph retains the argument
+block by value per node. Overrides must export the selected entry with its
+corresponding argument ABI.
 
 ## Forward
 
-`conv2d_f32.cu` provides `nvk_cudnn_conv2d_f32_v2`, with one thread gathering each output element. Mode 0 performs cross-correlation. Mode 1 reverses the filter in both spatial dimensions for mathematical convolution.
+`conv2d_f32.cu` provides `nvk_cudnn_conv2d_f32_v2`, with one thread gathering each output element. The v3 variants perform the same gather through element strides. Mode 0 performs cross-correlation. Mode 1 reverses the filter in both spatial dimensions for mathematical convolution.
 
 ## Backward
 
-`conv2d_backward_f32.cu` provides one entry, `nvk_cudnn_conv2d_backward_f32_v2`. Each thread gathers one destination gradient element. Both v2 entries use the parameter structure in `conv2d_f32_abi.h`:
+`conv2d_backward_f32.cu` provides `nvk_cudnn_conv2d_backward_f32_v2` and three v3 variants. Each thread gathers one destination gradient element. The v2 entries use the parameter structure in `conv2d_f32_abi.h`:
 
 - `mode & 1`: 0 for cross-correlation, 1 for convolution with the spatial filter flip.
 - `mode & 2`: 0 computes dX; 2 computes dW.
@@ -152,7 +160,7 @@ CLANG=clang LLC=llc PTXJIT=./cuda/build/ptxjit NVJITLINK=/path/to/libnvJitLink.s
 
 ## Rebuild
 
-The PTX is generated from CUDA C with Clang/LLVM 21.1.8's NVPTX backend. nvJitLink 12.9.86 links each PTX input into a compact sm_86 cubin. The runtime imports the prebuilt cubin through `VK_NVX_binary_import`; it does not require a CUDA compiler or JIT linker.
+The convolution fixtures rebuild with Apple Clang 21.0.0 and LLVM llc 22.1.8. nvJitLink 12.9.86 links each PTX input into a compact sm_86 cubin. The runtime imports the prebuilt cubin through `VK_NVX_binary_import`; it does not require a CUDA compiler or JIT linker.
 
 With a Clang and `llc` build that has NVPTX support, plus nvJitLink 12.9.86:
 
@@ -171,18 +179,24 @@ CLANG=clang LLC=llc ./cuda/kernels/cudnn/build_ptx.sh \
   ./cuda/kernels/cudnn/conv2d_backward_f32.ptx
 ```
 
-Each cubin has one visible 104-byte parameter matching the shared ABI. Both regenerated images reproduced byte for byte with this toolchain.
+Each cubin exports one v2 entry with a 104-byte parameter and three v3 entries
+with 152-byte parameters. Both regenerated images reproduced byte for byte.
 
 ## Validation and limits
 
-Three small forward-convolution cases passed comparison against a CPU reference on sm_86. Two backward cases ran on sm_86 and covered both dX and dW; each reported maximum error 0. Larger shapes, performance, other GPU architectures, other data types, and non-contiguous layouts remain unvalidated. These kernels do not implement the complete cuDNN API.
+The RTX 3080 suite checked FP32, FP16 and BF16 forward, input gradients and
+filter gradients against a CPU scatter reference for grouped convolutions
+with pitch, dilation, padding and two storage layouts. Legacy calls and
+Backend CUDA Graph replay passed 5,688 comparisons. The cuDNN Frontend also
+checked 72 FP16/BF16 forward and gradient values.
 
-SHA-256:
-
-- Forward CUDA C: `ad47b624c7f58ffd94d4056052d964628254aee18d14934739a5e3e6f6e56703`
-- Forward PTX: `9bf9456e9e23b96c26e2f0051404da4c0bd433173ba813d1e6b68035f06c3181`
-- Forward sm_86 cubin: `5241e9c1a29af6c0a903352716daa44babc5c69663fd646a3274520c03e408e2`
-- Backward CUDA C: `68ff264ab18885d97dbed6d6d654c4a5ea160648d0354164435af2e403c6adfa`
-- Backward PTX: `6268d54e4b1a6865c120f985be6d5dd9361923440f1729d8fbade327f3fa8e80`
-- Backward sm_86 cubin: `175a1448e981d23e183e06d86fb2404b4d8d25b8264f8c39f317b380c5192ad6`
-- Shared ABI header: `50dca5a064ef418fec804c1162168396b3f10f3fe83b2f4f39b00931632fa262`
+| File | SHA-256 |
+| --- | --- |
+| `conv2d_f32.cu` | `dc6ad3b233f24eb4d6cdb37bf8cf0cd146b151d8a76bf56db2a254e6be67ae90` |
+| `conv2d_f32.ptx` | `e29aaf37415170fc62ac7efd97558d42f68572a0f0df404621d1799793639222` |
+| `conv2d_f32.sm_86.cubin` | `990dd0537ed699a0a623b92d0deb3903b01b6e16cb2521c160effa01052b0de4` |
+| `conv2d_backward_f32.cu` | `019b7a1cbb148c7aea3159447cb78a6c3429f4170c3ae43f6a7ec5a385fe28e0` |
+| `conv2d_backward_f32.ptx` | `2b1d2929c9da651bf7ea0e8c62b1cbb3d6ad30c23891a5fd017915861c54a8b1` |
+| `conv2d_backward_f32.sm_86.cubin` | `8c6696caa79a5ac98cec59960b8a0bbe585c33ad5467745d4cddb7652a154af0` |
+| `conv2d_f32_abi.h` | `e10a31219ca5a72751dfd5d9c1f0897a1300c056be016100930996134c4d9e55` |
+| `conv2d_device.h` | `38c9767a11b9f00296dff24cf0513e16e92d3e1b241c0794d5581f1e1ff8dea9` |

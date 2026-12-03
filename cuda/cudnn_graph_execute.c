@@ -4,6 +4,7 @@
 #include "cudnn_error_internal.h"
 #include "cudnn_matmul_internal.h"
 #include "cudnn_pointwise_internal.h"
+#include "cudnn_pooling_internal.h"
 #include "include/cublas_v2.h"
 
 #include <limits.h>
@@ -855,7 +856,7 @@ static cudnnStatus_t create_tensor_descriptor(
     cudnnTensorDescriptor_t *descriptor)
 {
   if (!view->present || view->rank != 4 ||
-      view->data_type != CUDNN_DATA_FLOAT)
+      !nvk_cudnn_float_storage_bytes(view->data_type))
     return CUDNN_STATUS_NOT_SUPPORTED;
   int dimensions[4];
   int strides[4];
@@ -870,7 +871,7 @@ static cudnnStatus_t create_tensor_descriptor(
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   status = cudnnSetTensor4dDescriptorEx(
-      *descriptor, CUDNN_DATA_FLOAT, dimensions[0], dimensions[1],
+      *descriptor, view->data_type, dimensions[0], dimensions[1],
       dimensions[2], dimensions[3], strides[0], strides[1], strides[2],
       strides[3]);
   if (status != CUDNN_STATUS_SUCCESS) {
@@ -885,8 +886,11 @@ static cudnnStatus_t create_filter_descriptor(
     cudnnFilterDescriptor_t *descriptor)
 {
   if (!view->present || view->rank != 4 ||
-      view->data_type != CUDNN_DATA_FLOAT)
+      !nvk_cudnn_float_storage_bytes(view->data_type))
     return CUDNN_STATUS_NOT_SUPPORTED;
+  cudnnTensorFormat_t format;
+  if (!nvk_cudnn_convolution_filter_format(view, &format))
+    return CUDNN_STATUS_NOT_SUPPORTED_LAYOUT;
   int dimensions[4];
   for (int axis = 0; axis < 4; ++axis) {
     if (!int_value(view->dimensions[axis], &dimensions[axis]) ||
@@ -896,8 +900,8 @@ static cudnnStatus_t create_filter_descriptor(
   cudnnStatus_t status = cudnnCreateFilterDescriptor(descriptor);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  status = cudnnSetFilter4dDescriptor(*descriptor, CUDNN_DATA_FLOAT,
-                                      CUDNN_TENSOR_NCHW, dimensions[0],
+  status = cudnnSetFilter4dDescriptor(*descriptor, view->data_type,
+                                      format, dimensions[0],
                                       dimensions[1], dimensions[2],
                                       dimensions[3]);
   if (status != CUDNN_STATUS_SUCCESS) {
@@ -971,8 +975,10 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
         &workspace_size);
     if (status != CUDNN_STATUS_SUCCESS)
       return status;
-    return workspace_size == 0 && node->workspace_size == 0
-               ? CUDNN_STATUS_SUCCESS : CUDNN_STATUS_NOT_SUPPORTED;
+    if (workspace_size != 0 || node->workspace_size != 0)
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    return nvk_cudnn_prepare_convolution(handle, prepared->x, prepared->w,
+                                         prepared->y, false);
   }
   case NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA: {
     status = create_filter_descriptor(&node->w, &prepared->w);
@@ -996,8 +1002,10 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
         &workspace_size);
     if (status != CUDNN_STATUS_SUCCESS)
       return status;
-    return workspace_size == 0 && node->workspace_size == 0
-               ? CUDNN_STATUS_SUCCESS : CUDNN_STATUS_NOT_SUPPORTED;
+    if (workspace_size != 0 || node->workspace_size != 0)
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    return nvk_cudnn_prepare_convolution(handle, prepared->dx, prepared->w,
+                                         prepared->b, true);
   }
   case NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER: {
     status = create_tensor_descriptor(&node->x, &prepared->x);
@@ -1021,8 +1029,10 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
         &workspace_size);
     if (status != CUDNN_STATUS_SUCCESS)
       return status;
-    return workspace_size == 0 && node->workspace_size == 0
-               ? CUDNN_STATUS_SUCCESS : CUDNN_STATUS_NOT_SUPPORTED;
+    if (workspace_size != 0 || node->workspace_size != 0)
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    return nvk_cudnn_prepare_convolution(handle, prepared->x, prepared->dw,
+                                         prepared->b, true);
   }
   case NVK_CUDNN_GRAPH_POINTWISE:
     if (node->workspace_size != 0)
@@ -1074,13 +1084,7 @@ static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
     cudnnStatus_t status = nvk_cudnn_plan_get_node(plan, index, &node);
     if (status != CUDNN_STATUS_SUCCESS)
       return status;
-    if (node.op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA ||
-        node.op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER) {
-      extern cudnnStatus_t nvk_cudnn_prepare_backward(cudnnHandle_t);
-      status = nvk_cudnn_prepare_backward(handle);
-      if (status != CUDNN_STATUS_SUCCESS)
-        return status;
-    } else if (node.op_kind == NVK_CUDNN_GRAPH_POINTWISE) {
+    if (node.op_kind == NVK_CUDNN_GRAPH_POINTWISE) {
       status = nvk_cudnn_pointwise_prepare();
       if (status != CUDNN_STATUS_SUCCESS)
         return status;

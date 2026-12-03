@@ -1,9 +1,9 @@
-#include "conv2d_f32_abi.h"
+#include "conv2d_device.h"
 
-#include <stdint.h>
-
-extern "C" __global__ void nvk_cudnn_conv2d_backward_f32_v2(
-    const nvk_cudnn_conv2d_params params)
+template <uint32_t Type, bool Strided>
+NVK_DEVICE_INLINE void conv_backward(const nvk_cudnn_conv2d_params &params,
+                                    const uint32_t xs[4], const uint32_t ws[4],
+                                    const uint32_t ys[4])
 {
     // The host bounds every target tensor to fewer than 2^32 elements. Keep
     // all flat-index decoding in 32 bits; use 64 bits only for byte offsets.
@@ -48,9 +48,6 @@ extern "C" __global__ void nvk_cudnn_conv2d_backward_f32_v2(
     if (target_count >= target_count_limit || (uint64_t)index >= target_count)
         return;
 
-    const float *input_or_dx = (const float *)(uintptr_t)params.x;
-    const float *weights_or_dw = (const float *)(uintptr_t)params.w;
-    const float *dy = (const float *)(uintptr_t)params.y;
     float sum = 0.0f;
 
     if (!filter_gradient) {
@@ -107,31 +104,20 @@ extern "C" __global__ void nvk_cudnn_conv2d_backward_f32_v2(
 
                     const uint32_t weight_x =
                         convolution_mode ? s - 1u - filter_x : filter_x;
-                    const uint64_t weight_offset =
-                        (((uint64_t)output_channel *
-                              (uint64_t)input_channels_per_group +
-                          (uint64_t)channel_in_group) *
-                             (uint64_t)r +
-                         (uint64_t)weight_y) *
-                            (uint64_t)s +
-                        (uint64_t)weight_x;
-                    const uint64_t dy_offset =
-                        (((uint64_t)batch * (uint64_t)k +
-                          (uint64_t)output_channel) *
-                             (uint64_t)out_h +
-                         (uint64_t)output_y) *
-                            (uint64_t)out_w +
-                        (uint64_t)output_x;
-                    sum = __fmaf_rn(dy[dy_offset], weights_or_dw[weight_offset],
-                                    sum);
+                    const uint64_t weight_offset = conv_offset<Strided>(
+                        ws, output_channel, channel_in_group, weight_y, weight_x,
+                        input_channels_per_group, r, s);
+                    const uint64_t dy_offset = conv_offset<Strided>(
+                        ys, batch, output_channel, output_y, output_x, k, out_h, out_w);
+                    sum = nvk_gemm_fma(nvk_gemm_load(params.y, dy_offset, Type),
+                                       nvk_gemm_load(params.w, weight_offset, Type), sum);
                 }
             }
         }
 
-        float value = params.alpha * sum;
-        if (params.beta != 0.0f)
-            value = __fmaf_rn(params.beta, input_or_dx[index], value);
-        ((float *)(uintptr_t)params.x)[index] = value;
+        const uint64_t dx_offset = Strided ? conv_offset<true>(
+            xs, batch, input_channel, dx_y, dx_x, c, h, width) : index;
+        conv_store<Type>(params.x, dx_offset, sum, params.alpha, params.beta);
         return;
     }
 
@@ -165,27 +151,44 @@ extern "C" __global__ void nvk_cudnn_conv2d_backward_f32_v2(
                 if (input_x < 0 || input_x >= params.width)
                     continue;
 
-                const uint64_t input_offset =
-                    (((uint64_t)batch * (uint64_t)c +
-                      (uint64_t)input_channel) *
-                         (uint64_t)h +
-                     (uint64_t)input_y) *
-                        (uint64_t)width +
-                    (uint64_t)input_x;
-                const uint64_t dy_offset =
-                    (((uint64_t)batch * (uint64_t)k +
-                      (uint64_t)output_channel) *
-                         (uint64_t)out_h +
-                     (uint64_t)output_y) *
-                        (uint64_t)out_w +
-                    (uint64_t)output_x;
-                sum = __fmaf_rn(dy[dy_offset], input_or_dx[input_offset], sum);
+                const uint64_t input_offset = conv_offset<Strided>(
+                    xs, batch, input_channel, input_y, input_x, c, h, width);
+                const uint64_t dy_offset = conv_offset<Strided>(
+                    ys, batch, output_channel, output_y, output_x, k, out_h, out_w);
+                sum = nvk_gemm_fma(nvk_gemm_load(params.y, dy_offset, Type),
+                                   nvk_gemm_load(params.x, input_offset, Type), sum);
             }
         }
     }
 
-    float value = params.alpha * sum;
-    if (params.beta != 0.0f)
-        value = __fmaf_rn(params.beta, weights_or_dw[index], value);
-    ((float *)(uintptr_t)params.w)[index] = value;
+    const uint64_t dw_offset = Strided ? conv_offset<true>(
+        ws, output_channel, channel_in_group, filter_y, filter_x,
+        input_channels_per_group, r, s) : index;
+    conv_store<Type>(params.w, dw_offset, sum, params.alpha, params.beta);
+}
+
+extern "C" __global__ void nvk_cudnn_conv2d_backward_f32_v2(const nvk_cudnn_conv2d_params params)
+{
+    conv_backward<NVK_GEMM_TYPE_F32, false>(params, nullptr, nullptr, nullptr);
+}
+
+extern "C" __global__ void nvk_cudnn_conv2d_backward_f32_v3(
+    const nvk_cudnn_conv2d_strided_params params)
+{
+    conv_backward<NVK_GEMM_TYPE_F32, true>(
+        params.base, params.x_strides, params.w_strides, params.y_strides);
+}
+
+extern "C" __global__ void nvk_cudnn_conv2d_backward_f16_v3(
+    const nvk_cudnn_conv2d_strided_params params)
+{
+    conv_backward<NVK_GEMM_TYPE_F16, true>(
+        params.base, params.x_strides, params.w_strides, params.y_strides);
+}
+
+extern "C" __global__ void nvk_cudnn_conv2d_backward_bf16_v3(
+    const nvk_cudnn_conv2d_strided_params params)
+{
+    conv_backward<NVK_GEMM_TYPE_BF16, true>(
+        params.base, params.x_strides, params.w_strides, params.y_strides);
 }

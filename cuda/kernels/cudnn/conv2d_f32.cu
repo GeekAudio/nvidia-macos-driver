@@ -1,8 +1,9 @@
-#include "conv2d_f32_abi.h"
+#include "conv2d_device.h"
 
-#include <stdint.h>
-
-extern "C" __global__ void nvk_cudnn_conv2d_f32_v2(const nvk_cudnn_conv2d_params params)
+template <uint32_t Type, bool Strided>
+NVK_DEVICE_INLINE void conv_forward(const nvk_cudnn_conv2d_params &params,
+                                   const uint32_t xs[4], const uint32_t ws[4],
+                                   const uint32_t ys[4])
 {
     // Host validation caps every tensor and the output at UINT32_MAX elements.
     // Keep flat-index division in 32 bits to avoid an LLVM __cuda_sm20_div_u64
@@ -29,9 +30,6 @@ extern "C" __global__ void nvk_cudnn_conv2d_f32_v2(const nvk_cudnn_conv2d_params
     const int32_t input_channels_per_group = params.c / params.groups;
     const int32_t group = output_channel / output_channels_per_group;
 
-    const float *input = (const float *)(uintptr_t)params.x;
-    const float *filter = (const float *)(uintptr_t)params.w;
-    float *output = (float *)(uintptr_t)params.y;
     float sum = 0.0f;
 
     for (int32_t channel_in_group = 0;
@@ -56,26 +54,45 @@ extern "C" __global__ void nvk_cudnn_conv2d_f32_v2(const nvk_cudnn_conv2d_params
 
                 const int32_t weight_x =
                     params.mode == 0 ? filter_x : params.s - 1 - filter_x;
-                const uint64_t input_offset =
-                    (((uint64_t)batch * (uint64_t)params.c + (uint64_t)input_channel) *
-                         (uint64_t)params.h +
-                     (uint64_t)input_y) *
-                        (uint64_t)params.width +
-                    (uint64_t)input_x;
-                const uint64_t filter_offset =
-                    (((uint64_t)output_channel * (uint64_t)input_channels_per_group +
-                      (uint64_t)channel_in_group) *
-                         (uint64_t)params.r +
-                     (uint64_t)weight_y) *
-                        (uint64_t)params.s +
-                    (uint64_t)weight_x;
-                sum = __fmaf_rn(input[input_offset], filter[filter_offset], sum);
+                const uint64_t input_offset = conv_offset<Strided>(
+                    xs, batch, input_channel, input_y, input_x, params.c,
+                    params.h, params.width);
+                const uint64_t filter_offset = conv_offset<Strided>(
+                    ws, output_channel, channel_in_group, weight_y, weight_x,
+                    input_channels_per_group, params.r, params.s);
+                sum = nvk_gemm_fma(nvk_gemm_load(params.x, input_offset, Type),
+                                   nvk_gemm_load(params.w, filter_offset, Type), sum);
             }
         }
     }
 
-    float value = params.alpha * sum;
-    if (params.beta != 0.0f)
-        value = __fmaf_rn(params.beta, output[output_index], value);
-    output[output_index] = value;
+    const uint64_t output_offset = Strided ? conv_offset<true>(
+        ys, batch, output_channel, output_y, output_x, out_k, out_h, out_w) : output_index;
+    conv_store<Type>(params.y, output_offset, sum, params.alpha, params.beta);
+}
+
+extern "C" __global__ void nvk_cudnn_conv2d_f32_v2(const nvk_cudnn_conv2d_params params)
+{
+    conv_forward<NVK_GEMM_TYPE_F32, false>(params, nullptr, nullptr, nullptr);
+}
+
+extern "C" __global__ void nvk_cudnn_conv2d_f32_v3(
+    const nvk_cudnn_conv2d_strided_params params)
+{
+    conv_forward<NVK_GEMM_TYPE_F32, true>(
+        params.base, params.x_strides, params.w_strides, params.y_strides);
+}
+
+extern "C" __global__ void nvk_cudnn_conv2d_f16_v3(
+    const nvk_cudnn_conv2d_strided_params params)
+{
+    conv_forward<NVK_GEMM_TYPE_F16, true>(
+        params.base, params.x_strides, params.w_strides, params.y_strides);
+}
+
+extern "C" __global__ void nvk_cudnn_conv2d_bf16_v3(
+    const nvk_cudnn_conv2d_strided_params params)
+{
+    conv_forward<NVK_GEMM_TYPE_BF16, true>(
+        params.base, params.x_strides, params.w_strides, params.y_strides);
 }

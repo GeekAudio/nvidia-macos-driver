@@ -163,6 +163,12 @@ cudnnStatus_t nvk_cudnn_plan_get_node(cudnnBackendDescriptor_t plan,
                                       size_t index,
                                       nvk_cudnn_graph_node_view *view);
 
+bool nvk_cudnn_convolution_filter_format(const nvk_cudnn_tensor_view *tensor,
+                                        cudnnTensorFormat_t *format);
+cudnnStatus_t nvk_cudnn_prepare_convolution(cudnnHandle_t handle,
+    cudnnTensorDescriptor_t x, cudnnFilterDescriptor_t w,
+    cudnnTensorDescriptor_t y, bool backward);
+
 cudnnStatus_t nvk_cudnn_graph_resample_prepare(cudnnHandle_t candidate,
                                                cudnnDataType_t storage_type,
                                                bool volumetric);

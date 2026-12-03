@@ -431,18 +431,30 @@ static cudnnStatus_t intern_tensor(nvk_graph_tensor *tensors,
     return CUDNN_STATUS_SUCCESS;
 }
 
-static bool is_contiguous_nchw(const nvk_cudnn_tensor_view *tensor)
+bool nvk_cudnn_convolution_filter_format(const nvk_cudnn_tensor_view *tensor,
+                                        cudnnTensorFormat_t *format)
 {
     if (!tensor || tensor->rank != 4)
         return false;
-    int64_t expected = 1;
-    for (int axis = 3; axis >= 0; --axis) {
-        if (tensor->strides[axis] != expected ||
-            tensor->dimensions[axis] > INT64_MAX / expected)
-            return false;
-        expected *= tensor->dimensions[axis];
+    const int orders[][4] = {{3, 2, 1, 0}, {1, 3, 2, 0}};
+    const cudnnTensorFormat_t formats[] = {CUDNN_TENSOR_NCHW, CUDNN_TENSOR_NHWC};
+    for (size_t layout = 0; layout < sizeof(formats) / sizeof(formats[0]); ++layout) {
+        int64_t expected = 1;
+        for (int index = 0; index < 4; ++index) {
+            const int axis = orders[layout][index];
+            const int64_t dimension = tensor->dimensions[axis];
+            if (dimension <= 0 || dimension > INT64_MAX / expected ||
+                (dimension > 1 && tensor->strides[axis] != expected))
+                break;
+            expected *= dimension;
+            if (index == 3) {
+                if (format)
+                    *format = formats[layout];
+                return true;
+            }
+        }
     }
-    return true;
+    return false;
 }
 
 static bool is_contiguous_row_major(const nvk_cudnn_tensor_view *tensor)
@@ -1131,7 +1143,7 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
             continue;
         nvk_cudnn_tensor_view tensor = {0};
         status = read_tensor(tensor_descriptors[role], role == NVK_CUDNN_GRAPH_RESAMPLE_INDEX,
-                             resample, &tensor);
+                             resample || convolution_descriptor != NULL, &tensor);
         if (status != CUDNN_STATUS_SUCCESS)
             return status;
         const bool host_scalar =
@@ -1169,39 +1181,27 @@ static void materialize_node_tensors(nvk_graph_node *node,
 static cudnnStatus_t validate_convolution_node(
     nvk_cudnn_graph_node_view *node)
 {
-    const nvk_cudnn_tensor_view *input = NULL;
-    const nvk_cudnn_tensor_view *filter = &node->w;
-    const nvk_cudnn_tensor_view *output = NULL;
-    if (node->op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD) {
-        input = &node->x;
-        output = &node->y;
-    } else if (node->op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA) {
-        input = &node->dx;
-        output = &node->b;
-    } else {
-        input = &node->x;
-        filter = &node->dw;
-        output = &node->b;
-    }
-    if (!input->present || !filter->present || !output->present ||
-        input->data_type != CUDNN_DATA_FLOAT ||
-        filter->data_type != CUDNN_DATA_FLOAT ||
-        output->data_type != CUDNN_DATA_FLOAT ||
-        !is_contiguous_nchw(input) || !is_contiguous_nchw(filter) ||
-        !is_contiguous_nchw(output))
+    const bool backward_data = node->op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA;
+    const bool backward_filter = node->op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER;
+    const nvk_cudnn_tensor_view *x = backward_data ? &node->dx : &node->x;
+    const nvk_cudnn_tensor_view *w = backward_filter ? &node->dw : &node->w;
+    const nvk_cudnn_tensor_view *y = backward_data || backward_filter ? &node->b : &node->y;
+    if (!x->present || !w->present || !y->present ||
+        x->rank != 4 || w->rank != 4 || y->rank != 4 ||
+        !nvk_cudnn_float_storage_bytes(x->data_type) ||
+        w->data_type != x->data_type || y->data_type != x->data_type ||
+        !nvk_cudnn_convolution_filter_format(w, NULL) ||
+        !tensor_has_nonoverlapping_positive_strides(x) ||
+        !tensor_has_nonoverlapping_positive_strides(y))
         return CUDNN_STATUS_NOT_SUPPORTED;
-    const nvk_cudnn_tensor_view *x = input;
-    const nvk_cudnn_tensor_view *w = filter;
-    const nvk_cudnn_tensor_view *y = node->op_kind ==
-        NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA ? &node->b :
-        (node->op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER
-             ? &node->b : &node->y);
-    if (node->op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA)
-        x = &node->dx;
-    if (node->op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER)
-        x = &node->x;
-    if (x->rank != 4 || w->rank != 4 || y->rank != 4 ||
-        x->dimensions[0] != y->dimensions[0] ||
+    for (int axis = 0; axis < 4; ++axis) {
+        if (x->strides[axis] <= 0 || x->strides[axis] > INT_MAX ||
+            y->strides[axis] <= 0 || y->strides[axis] > INT_MAX ||
+            x->dimensions[axis] > INT_MAX || y->dimensions[axis] > INT_MAX ||
+            w->dimensions[axis] > INT_MAX)
+            return CUDNN_STATUS_NOT_SUPPORTED;
+    }
+    if (x->dimensions[0] != y->dimensions[0] ||
         x->dimensions[1] % w->dimensions[1] != 0 ||
         x->dimensions[1] / w->dimensions[1] > INT_MAX ||
         w->dimensions[0] % (x->dimensions[1] / w->dimensions[1]) != 0 ||

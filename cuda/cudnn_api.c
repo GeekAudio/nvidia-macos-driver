@@ -77,8 +77,10 @@ struct cudnnContext {
   CUcontext context;
   CUmodule module;
   CUfunction function;
+  CUfunction strided_forward[3];
   CUmodule backward_module;
   CUfunction backward_function;
+  CUfunction strided_backward[3];
   CUmodule softmax_module;
   CUfunction softmax_function;
   CUmodule activation_module;
@@ -108,6 +110,9 @@ static cudnnConvolutionDescriptor_t g_convolutions;
 static cudnnActivationDescriptor_t g_activations;
 
 static cudnnStatus_t unload_backward_state(cudnnHandle_t handle);
+static cudnnStatus_t ensure_backward_state(cudnnHandle_t handle);
+static void tensor_copy_strides(const cudnnTensorDescriptor_t desc,
+                                uint32_t strides[4]);
 static cudnnStatus_t unload_softmax_state(cudnnHandle_t handle);
 static cudnnStatus_t unload_activation_state(cudnnHandle_t handle);
 static cudnnStatus_t unload_pooling_state(cudnnHandle_t handle);
@@ -247,13 +252,6 @@ static cudnnStatus_t checked_span_for_device_pointer(const void *pointer,
   return offset <= allocation_size && bytes <= allocation_size - (size_t)offset
              ? CUDNN_STATUS_SUCCESS
              : CUDNN_STATUS_BAD_PARAM;
-}
-
-static bool checked_tensor_bytes(int n, int c, int h, int w, size_t *bytes) {
-  size_t elements;
-  return checked_tensor_elements(n, c, h, w, &elements) &&
-         elements <= SIZE_MAX / sizeof(float) &&
-         ((*bytes = elements * sizeof(float)), true);
 }
 
 static bool device_ranges_overlap(const void *left, size_t left_size,
@@ -435,11 +433,8 @@ compute_output_dims(const cudnnConvolutionDescriptor_t conv_candidate,
   if (!conv || !input || !filter || !conv->configured || !input->configured ||
       !filter->configured)
     return CUDNN_STATUS_BAD_PARAM;
-  if (input->rank != 4 || input->data_type != CUDNN_DATA_FLOAT ||
-      filter->data_type != CUDNN_DATA_FLOAT ||
+  if (input->rank != 4 || input->data_type != filter->data_type ||
       conv->compute_type != CUDNN_DATA_FLOAT)
-    return CUDNN_STATUS_NOT_SUPPORTED;
-  if (input->format != CUDNN_TENSOR_NCHW || filter->format != CUDNN_TENSOR_NCHW)
     return CUDNN_STATUS_NOT_SUPPORTED;
   if (conv->group_count <= 0 || input->c % conv->group_count != 0 ||
       filter->c != input->c / conv->group_count ||
@@ -509,7 +504,7 @@ static void fill_conv_params(nvk_cudnn_conv2d_params *params, const void *x,
 }
 
 static CUresult load_conv_function(CUmodule module, const char *entry,
-                                   CUfunction *function) {
+                                   size_t expected_bytes, CUfunction *function) {
   CUresult result = cuModuleGetFunction(function, module, entry);
   uint32_t count;
   if (result == CUDA_SUCCESS)
@@ -522,14 +517,95 @@ static CUresult load_conv_function(CUmodule module, const char *entry,
   result = cuFuncGetParamInfo(*function, 0, &offset, &bytes);
   if (result != CUDA_SUCCESS)
     return result;
-  return offset == 0 && bytes == sizeof(nvk_cudnn_conv2d_params)
+  return offset == 0 && bytes == expected_bytes
              ? CUDA_SUCCESS : CUDA_ERROR_INVALID_IMAGE;
 }
 
-static cudnnStatus_t launch_conv_kernel(cudnnHandle_t handle, CUfunction function,
+static cudnnStatus_t convolution_function(cudnnHandle_t handle,
+    cudnnTensorDescriptor_t xd, cudnnFilterDescriptor_t wd,
+    cudnnTensorDescriptor_t yd, bool backward, bool *strided,
+    CUfunction *function) {
+  *strided = xd->data_type != CUDNN_DATA_FLOAT ||
+      wd->format != CUDNN_TENSOR_NCHW ||
+      !has_contiguous_nchw_strides(xd) || !has_contiguous_nchw_strides(yd);
+  if (backward) {
+    cudnnStatus_t status = ensure_backward_state(handle);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+  }
+  if (!*strided) {
+    *function = backward ? handle->backward_function : handle->function;
+    return CUDNN_STATUS_SUCCESS;
+  }
+
+  const size_t index = xd->data_type == CUDNN_DATA_FLOAT ? 0 :
+                       xd->data_type == CUDNN_DATA_HALF ? 1 : 2;
+  static const char *const entries[2][3] = {
+      {"nvk_cudnn_conv2d_f32_v3", "nvk_cudnn_conv2d_f16_v3",
+       "nvk_cudnn_conv2d_bf16_v3"},
+      {"nvk_cudnn_conv2d_backward_f32_v3", "nvk_cudnn_conv2d_backward_f16_v3",
+       "nvk_cudnn_conv2d_backward_bf16_v3"}};
+  CUfunction *cached = (backward ? handle->strided_backward
+                                  : handle->strided_forward) + index;
+  if (!*cached) {
+    CUfunction loaded = NULL;
+    CUresult result = load_conv_function(
+        backward ? handle->backward_module : handle->module,
+        entries[backward][index], sizeof(nvk_cudnn_conv2d_strided_params), &loaded);
+    if (result != CUDA_SUCCESS)
+      return result == CUDA_ERROR_NOT_FOUND ? CUDNN_STATUS_NOT_SUPPORTED
+                                             : map_driver_error(result);
+    *cached = loaded;
+  }
+  *function = *cached;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+cudnnStatus_t nvk_cudnn_prepare_convolution(cudnnHandle_t handle,
+    cudnnTensorDescriptor_t xd, cudnnFilterDescriptor_t wd,
+    cudnnTensorDescriptor_t yd, bool backward) {
+  bool strided;
+  CUfunction function;
+  return convolution_function(handle, xd, wd, yd, backward, &strided, &function);
+}
+
+static void filter_copy_strides(cudnnFilterDescriptor_t desc, uint32_t strides[4]) {
+  const uint32_t channels = (uint32_t)desc->c;
+  const uint32_t height = (uint32_t)desc->h;
+  const uint32_t width = (uint32_t)desc->w;
+  strides[0] = channels * height * width;
+  if (desc->format == CUDNN_TENSOR_NHWC) {
+    strides[1] = 1;
+    strides[2] = channels * width;
+    strides[3] = channels;
+  } else {
+    strides[1] = height * width;
+    strides[2] = width;
+    strides[3] = 1;
+  }
+}
+
+static cudnnStatus_t launch_conv_kernel(cudnnHandle_t handle,
                                        nvk_cudnn_conv2d_params *params,
+                                       cudnnTensorDescriptor_t xd,
+                                       cudnnFilterDescriptor_t wd,
+                                       cudnnTensorDescriptor_t yd, bool backward,
                                        uint64_t outputs) {
+  bool strided;
+  CUfunction function;
+  cudnnStatus_t status = convolution_function(handle, xd, wd, yd, backward,
+                                               &strided, &function);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  nvk_cudnn_conv2d_strided_params extended;
   void *kernel_params[] = {params};
+  if (strided) {
+    memcpy(&extended.base, params, sizeof(*params));
+    tensor_copy_strides(xd, extended.x_strides);
+    filter_copy_strides(wd, extended.w_strides);
+    tensor_copy_strides(yd, extended.y_strides);
+    kernel_params[0] = &extended;
+  }
   unsigned int grid = (unsigned int)((outputs + 127) / 128);
   return map_driver_error(cuLaunchKernel(
       function, grid, 1, 1, 128, 1, 1, 0, (CUstream)handle->stream,
@@ -649,7 +725,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreate(cudnnHandle_t *handle_out) {
   }
   result = cuModuleLoad(&handle->module, path);
   if (result == CUDA_SUCCESS)
-    result = load_conv_function(handle->module, CUDNN_KERNEL_NAME, &handle->function);
+    result = load_conv_function(handle->module, CUDNN_KERNEL_NAME,
+                                sizeof(nvk_cudnn_conv2d_params), &handle->function);
   if (result != CUDA_SUCCESS) {
     if (handle->module)
       cuModuleUnload(handle->module);
@@ -1141,7 +1218,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetFilter4dDescriptor(
     return CUDNN_STATUS_BAD_PARAM;
   if (format != CUDNN_TENSOR_NCHW && format != CUDNN_TENSOR_NHWC)
     return CUDNN_STATUS_NOT_SUPPORTED;
-  if (data_type != CUDNN_DATA_FLOAT)
+  if (!nvk_cudnn_float_storage_bytes(data_type))
     return CUDNN_STATUS_NOT_SUPPORTED;
   size_t elements;
   if (!checked_tensor_elements(k, c, h, w, &elements))
@@ -1309,6 +1386,60 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolution2dForwardOutputDim(
   return compute_output_dims(conv, input, filter, n, c, h, w);
 }
 
+static cudnnStatus_t validate_convolution_descriptors(
+    const cudnnTensorDescriptor_t x, const cudnnFilterDescriptor_t filter,
+    const cudnnTensorDescriptor_t y,
+    const cudnnConvolutionDescriptor_t conv, int *out_h, int *out_w,
+    size_t *x_bytes, size_t *filter_bytes, size_t *y_bytes) {
+  if (!x || !filter || !y || !conv || !y->configured)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  int n, k, h, w;
+  cudnnStatus_t status =
+      compute_output_dims(conv, x, filter, &n, &k, &h, &w);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (y->rank != 4 || y->data_type != x->data_type)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (y->n != n || y->c != k || y->h != h || y->w != w)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  status = tensor4d_span_bytes(x, true, x_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = tensor4d_span_bytes(y, true, y_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  size_t filter_elements;
+  if (!checked_tensor_elements(filter->k, filter->c, filter->h, filter->w,
+                               &filter_elements))
+    return CUDNN_STATUS_BAD_PARAM;
+  *filter_bytes = filter_elements * nvk_cudnn_float_storage_bytes(filter->data_type);
+  *out_h = h;
+  *out_w = w;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t validate_convolution_buffers(
+    const void *input, size_t input_bytes, const void *filter, size_t filter_bytes,
+    const void *output, size_t output_bytes, cudnnDataType_t type) {
+  const size_t width = nvk_cudnn_float_storage_bytes(type);
+  const void *const pointers[] = {input, filter, output};
+  const size_t sizes[] = {input_bytes, filter_bytes, output_bytes};
+  for (size_t i = 0; i < sizeof(pointers) / sizeof(pointers[0]); ++i) {
+    if ((uintptr_t)pointers[i] % width)
+      return CUDNN_STATUS_BAD_PARAM;
+    cudnnStatus_t status = checked_span_for_device_pointer(pointers[i], sizes[i]);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+  }
+  if (device_ranges_overlap(input, input_bytes, output, output_bytes) ||
+      device_ranges_overlap(filter, filter_bytes, output, output_bytes))
+    return CUDNN_STATUS_BAD_PARAM;
+  return CUDNN_STATUS_SUCCESS;
+}
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardWorkspaceSize(
     cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
     const cudnnFilterDescriptor_t w_desc,
@@ -1325,21 +1456,12 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardWorkspaceSize(
     return CUDNN_STATUS_BAD_PARAM;
   if (algo != CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM)
     return CUDNN_STATUS_NOT_SUPPORTED;
-  int n, k, oh, ow;
-  status = compute_output_dims(conv_desc, x_desc, w_desc, &n, &k, &oh, &ow);
+  int oh, ow;
+  size_t x_bytes, w_bytes, y_bytes;
+  status = validate_convolution_descriptors(x_desc, w_desc, y_desc, conv_desc,
+                                            &oh, &ow, &x_bytes, &w_bytes, &y_bytes);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  cudnnTensorDescriptor_t x = (cudnnTensorDescriptor_t)x_desc;
-  cudnnTensorDescriptor_t y = (cudnnTensorDescriptor_t)y_desc;
-  if (!has_contiguous_nchw_strides(x))
-    return CUDNN_STATUS_NOT_SUPPORTED;
-  if (!y->configured)
-    return CUDNN_STATUS_BAD_PARAM;
-  if (y->data_type != CUDNN_DATA_FLOAT || y->format != CUDNN_TENSOR_NCHW)
-    return CUDNN_STATUS_NOT_SUPPORTED;
-  if (y->n != n || y->c != k || y->h != oh || y->w != ow ||
-      !has_contiguous_nchw_strides(y))
-    return CUDNN_STATUS_BAD_PARAM;
   *size_out = 0;
   return CUDNN_STATUS_SUCCESS;
 }
@@ -1362,49 +1484,25 @@ static cudnnStatus_t nvk_cudnn_convolution_forward_impl(
                : CUDNN_STATUS_NOT_SUPPORTED;
   if (workspace_size != 0 && !workspace)
     return CUDNN_STATUS_BAD_PARAM;
-  int n, k, oh, ow;
-  status = compute_output_dims(conv_desc, x_desc, w_desc, &n, &k, &oh, &ow);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  cudnnTensorDescriptor_t xd = find_tensor((cudnnTensorDescriptor_t)x_desc),
-                          yd = find_tensor((cudnnTensorDescriptor_t)y_desc);
+  cudnnTensorDescriptor_t xd = find_tensor((cudnnTensorDescriptor_t)x_desc);
+  cudnnTensorDescriptor_t yd = find_tensor((cudnnTensorDescriptor_t)y_desc);
   cudnnFilterDescriptor_t wd = find_filter((cudnnFilterDescriptor_t)w_desc);
-  if (!yd || !yd->configured)
-    return CUDNN_STATUS_BAD_PARAM;
-  if (yd->data_type != CUDNN_DATA_FLOAT || yd->format != CUDNN_TENSOR_NCHW)
-    return CUDNN_STATUS_NOT_SUPPORTED;
-  if (yd->n != n || yd->c != k || yd->h != oh || yd->w != ow ||
-      !has_contiguous_nchw_strides(yd))
-    return CUDNN_STATUS_BAD_PARAM;
-  if (!has_contiguous_nchw_strides(xd))
-    return CUDNN_STATUS_NOT_SUPPORTED;
+  cudnnConvolutionDescriptor_t conv = find_convolution((cudnnConvolutionDescriptor_t)conv_desc);
+  int oh, ow;
   size_t x_bytes, w_bytes, y_bytes;
-  if (!checked_tensor_bytes(xd->n, xd->c, xd->h, xd->w, &x_bytes) ||
-      !checked_tensor_bytes(wd->k, wd->c, wd->h, wd->w, &w_bytes) ||
-      !checked_tensor_bytes(yd->n, yd->c, yd->h, yd->w, &y_bytes))
-    return CUDNN_STATUS_BAD_PARAM;
-  status = checked_span_for_device_pointer(x, x_bytes);
+  status = validate_convolution_descriptors(xd, wd, yd, conv, &oh, &ow,
+                                            &x_bytes, &w_bytes, &y_bytes);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  status = checked_span_for_device_pointer(w, w_bytes);
+  status = validate_convolution_buffers(x, x_bytes, w, w_bytes, y, y_bytes,
+                                       xd->data_type);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  status = checked_span_for_device_pointer(y, y_bytes);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  if (device_ranges_overlap(x, x_bytes, y, y_bytes) ||
-      device_ranges_overlap(w, w_bytes, y, y_bytes))
-    return CUDNN_STATUS_BAD_PARAM;
-  uint64_t outputs = (uint64_t)n * (uint64_t)k * (uint64_t)oh * (uint64_t)ow;
-  if (outputs >= CUDNN_DEVICE_INDEX_LIMIT ||
-      outputs > UINT64_C(2147483647) * 128)
-    return CUDNN_STATUS_NOT_SUPPORTED;
 
-  cudnnConvolutionDescriptor_t conv =
-      find_convolution((cudnnConvolutionDescriptor_t)conv_desc);
+  uint64_t outputs = (uint64_t)yd->n * (uint64_t)yd->c * (uint64_t)oh * (uint64_t)ow;
   nvk_cudnn_conv2d_params params;
   fill_conv_params(&params, x, w, y, xd, wd, conv, oh, ow, alpha, beta, 0);
-  return launch_conv_kernel(handle, handle->function, &params, outputs);
+  return launch_conv_kernel(handle, &params, xd, wd, yd, false, outputs);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionForward(
@@ -1498,7 +1596,8 @@ static cudnnStatus_t ensure_backward_state(cudnnHandle_t handle) {
   CUfunction function = NULL;
   CUresult result = cuModuleLoad(&module, path);
   if (result == CUDA_SUCCESS)
-    result = load_conv_function(module, CUDNN_BACKWARD_KERNEL_NAME, &function);
+    result = load_conv_function(module, CUDNN_BACKWARD_KERNEL_NAME,
+                                sizeof(nvk_cudnn_conv2d_params), &function);
   if (result != CUDA_SUCCESS) {
     /* Capture may prevent immediate unload of an incompatible override.
      * Retain the module so a subsequent call can release it safely. */
@@ -2692,13 +2791,6 @@ done:
   return status;
 }
 
-cudnnStatus_t nvk_cudnn_prepare_backward(cudnnHandle_t candidate) {
-  cudnnHandle_t handle = NULL;
-  cudnnStatus_t status = validate_handle(candidate, &handle);
-  return status == CUDNN_STATUS_SUCCESS ? ensure_backward_state(handle)
-                                        : status;
-}
-
 static cudnnStatus_t unload_backward_state(cudnnHandle_t handle) {
   if (!handle->backward_module) {
     handle->backward_function = NULL;
@@ -2708,56 +2800,15 @@ static cudnnStatus_t unload_backward_state(cudnnHandle_t handle) {
   if (result == CUDA_SUCCESS) {
     handle->backward_module = NULL;
     handle->backward_function = NULL;
+    memset(handle->strided_backward, 0, sizeof(handle->strided_backward));
   }
   return map_driver_error(result);
-}
-
-static cudnnStatus_t validate_backward_descriptors(
-    const cudnnTensorDescriptor_t x, const cudnnFilterDescriptor_t filter,
-    const cudnnTensorDescriptor_t dy,
-    const cudnnConvolutionDescriptor_t conv, int *out_h, int *out_w,
-    size_t *x_bytes, size_t *filter_bytes, size_t *dy_bytes) {
-  if (!x || !filter || !dy || !conv || !x->configured ||
-      !filter->configured || !dy->configured)
-    return CUDNN_STATUS_BAD_PARAM;
-
-  int n, k, h, w;
-  cudnnStatus_t status =
-      compute_output_dims(conv, x, filter, &n, &k, &h, &w);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  if (dy->data_type != CUDNN_DATA_FLOAT || dy->format != CUDNN_TENSOR_NCHW)
-    return CUDNN_STATUS_NOT_SUPPORTED;
-  if (dy->n != n || dy->c != k || dy->h != h || dy->w != w ||
-      !has_contiguous_nchw_strides(dy))
-    return CUDNN_STATUS_BAD_PARAM;
-  if (!has_contiguous_nchw_strides(x))
-    return CUDNN_STATUS_NOT_SUPPORTED;
-  if (!checked_tensor_bytes(x->n, x->c, x->h, x->w, x_bytes) ||
-      !checked_tensor_bytes(filter->k, filter->c, filter->h, filter->w,
-                            filter_bytes) ||
-      !checked_tensor_bytes(dy->n, dy->c, dy->h, dy->w, dy_bytes))
-    return CUDNN_STATUS_BAD_PARAM;
-  if (out_h)
-    *out_h = h;
-  if (out_w)
-    *out_w = w;
-  return CUDNN_STATUS_SUCCESS;
 }
 
 static bool backward_launch_count_fits(uint64_t count) {
   /* The cubin forms the last thread index in uint32_t. Keep the rounded-up
    * 128-thread grid within UINT32_MAX as well as keeping the element count. */
   return count > 0 && count <= CUDNN_DEVICE_INDEX_LIMIT - 128;
-}
-
-static cudnnStatus_t launch_backward(cudnnHandle_t handle,
-                                     nvk_cudnn_conv2d_params *params,
-                                     uint64_t outputs) {
-  cudnnStatus_t status = ensure_backward_state(handle);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  return launch_conv_kernel(handle, handle->backward_function, params, outputs);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
@@ -2779,7 +2830,7 @@ cudnnGetConvolutionBackwardDataWorkspaceSize(
     return CUDNN_STATUS_NOT_SUPPORTED;
   size_t dx_bytes, w_bytes, dy_bytes;
   int out_h, out_w;
-  status = validate_backward_descriptors(
+  status = validate_convolution_descriptors(
       find_tensor((cudnnTensorDescriptor_t)dx_desc),
       find_filter((cudnnFilterDescriptor_t)w_desc),
       find_tensor((cudnnTensorDescriptor_t)dy_desc),
@@ -2825,22 +2876,14 @@ static cudnnStatus_t nvk_cudnn_convolution_backward_data_impl(
     return CUDNN_STATUS_BAD_PARAM;
   size_t dx_bytes, w_bytes, dy_bytes;
   int out_h, out_w;
-  status = validate_backward_descriptors(dxd, wd, dyd, conv, &out_h, &out_w,
+  status = validate_convolution_descriptors(dxd, wd, dyd, conv, &out_h, &out_w,
                                          &dx_bytes, &w_bytes, &dy_bytes);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  status = checked_span_for_device_pointer(dx, dx_bytes);
+  status = validate_convolution_buffers(w, w_bytes, dy, dy_bytes, dx, dx_bytes,
+                                       dxd->data_type);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  status = checked_span_for_device_pointer(w, w_bytes);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  status = checked_span_for_device_pointer(dy, dy_bytes);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  if (device_ranges_overlap(dx, dx_bytes, w, w_bytes) ||
-      device_ranges_overlap(dx, dx_bytes, dy, dy_bytes))
-    return CUDNN_STATUS_BAD_PARAM;
 
   uint64_t outputs = (uint64_t)dxd->n * (uint64_t)dxd->c *
                      (uint64_t)dxd->h * (uint64_t)dxd->w;
@@ -2849,7 +2892,7 @@ static cudnnStatus_t nvk_cudnn_convolution_backward_data_impl(
   nvk_cudnn_conv2d_params params;
   fill_conv_params(&params, dx, w, dy, dxd, wd, conv, out_h, out_w, alpha,
                    beta, 0);
-  return launch_backward(handle, &params, outputs);
+  return launch_conv_kernel(handle, &params, dxd, wd, dyd, true, outputs);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardData(
@@ -2887,7 +2930,7 @@ cudnnGetConvolutionBackwardFilterWorkspaceSize(
     return CUDNN_STATUS_NOT_SUPPORTED;
   size_t x_bytes, dw_bytes, dy_bytes;
   int out_h, out_w;
-  status = validate_backward_descriptors(
+  status = validate_convolution_descriptors(
       find_tensor((cudnnTensorDescriptor_t)x_desc),
       find_filter((cudnnFilterDescriptor_t)dw_desc),
       find_tensor((cudnnTensorDescriptor_t)dy_desc),
@@ -2934,22 +2977,14 @@ static cudnnStatus_t nvk_cudnn_convolution_backward_filter_impl(
     return CUDNN_STATUS_BAD_PARAM;
   size_t x_bytes, dw_bytes, dy_bytes;
   int out_h, out_w;
-  status = validate_backward_descriptors(xd, dwd, dyd, conv, &out_h, &out_w,
+  status = validate_convolution_descriptors(xd, dwd, dyd, conv, &out_h, &out_w,
                                          &x_bytes, &dw_bytes, &dy_bytes);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  status = checked_span_for_device_pointer(x, x_bytes);
+  status = validate_convolution_buffers(x, x_bytes, dy, dy_bytes, dw, dw_bytes,
+                                       xd->data_type);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  status = checked_span_for_device_pointer(dy, dy_bytes);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  status = checked_span_for_device_pointer(dw, dw_bytes);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  if (device_ranges_overlap(dw, dw_bytes, x, x_bytes) ||
-      device_ranges_overlap(dw, dw_bytes, dy, dy_bytes))
-    return CUDNN_STATUS_BAD_PARAM;
 
   uint64_t outputs = (uint64_t)dwd->k * (uint64_t)dwd->c *
                      (uint64_t)dwd->h * (uint64_t)dwd->w;
@@ -2959,7 +2994,7 @@ static cudnnStatus_t nvk_cudnn_convolution_backward_filter_impl(
   nvk_cudnn_conv2d_params params;
   fill_conv_params(&params, x, dw, dy, xd, dwd, conv, out_h, out_w, alpha, beta,
                    2);
-  return launch_backward(handle, &params, outputs);
+  return launch_conv_kernel(handle, &params, xd, dwd, dyd, true, outputs);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardFilter(

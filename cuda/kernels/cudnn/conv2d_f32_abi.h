@@ -29,14 +29,25 @@ typedef struct nvk_cudnn_conv2d_params {
     float beta;
 } nvk_cudnn_conv2d_params;
 
+typedef struct nvk_cudnn_conv2d_strided_params {
+    nvk_cudnn_conv2d_params base;
+    uint32_t x_strides[4];
+    uint32_t w_strides[4];
+    uint32_t y_strides[4];
+} nvk_cudnn_conv2d_strided_params;
+
 #if defined(__cplusplus)
 static_assert(sizeof(nvk_cudnn_conv2d_params) == 104, "cuDNN conv parameter ABI size");
+static_assert(sizeof(nvk_cudnn_conv2d_strided_params) == 152, "cuDNN strided conv parameter ABI size");
+static_assert(offsetof(nvk_cudnn_conv2d_strided_params, x_strides) == 104, "cuDNN strided conv parameter ABI offsets");
 static_assert(offsetof(nvk_cudnn_conv2d_params, n) == 24, "cuDNN conv parameter ABI offsets");
 static_assert(offsetof(nvk_cudnn_conv2d_params, mode) == 88, "cuDNN conv parameter ABI offsets");
 static_assert(offsetof(nvk_cudnn_conv2d_params, alpha) == 92, "cuDNN conv parameter ABI offsets");
 static_assert(offsetof(nvk_cudnn_conv2d_params, beta) == 96, "cuDNN conv parameter ABI offsets");
 #else
 _Static_assert(sizeof(nvk_cudnn_conv2d_params) == 104, "cuDNN conv parameter ABI size");
+_Static_assert(sizeof(nvk_cudnn_conv2d_strided_params) == 152, "cuDNN strided conv parameter ABI size");
+_Static_assert(offsetof(nvk_cudnn_conv2d_strided_params, x_strides) == 104, "cuDNN strided conv parameter ABI offsets");
 _Static_assert(offsetof(nvk_cudnn_conv2d_params, n) == 24, "cuDNN conv parameter ABI offsets");
 _Static_assert(offsetof(nvk_cudnn_conv2d_params, mode) == 88, "cuDNN conv parameter ABI offsets");
 _Static_assert(offsetof(nvk_cudnn_conv2d_params, alpha) == 92, "cuDNN conv parameter ABI offsets");

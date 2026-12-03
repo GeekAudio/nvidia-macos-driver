@@ -169,16 +169,13 @@ static cudnnBackendDescriptor_t make_tensor(
                               is_virtual);
 }
 
-static cudnnBackendDescriptor_t make_convolution(
-    GraphResources *resources, int64_t pad_height, int64_t pad_width)
+static cudnnBackendDescriptor_t make_convolution_ex(
+    GraphResources *resources, int64_t padding[2], int64_t stride[2],
+    int64_t dilation[2], cudnnConvolutionMode_t mode)
 {
     cudnnBackendDescriptor_t convolution = NULL;
     cudnnDataType_t compute_type = CUDNN_DATA_FLOAT;
-    cudnnConvolutionMode_t mode = CUDNN_CROSS_CORRELATION;
     int64_t spatial_dimensions = 2;
-    int64_t padding[2] = {pad_height, pad_width};
-    int64_t stride[2] = {1, 1};
-    int64_t dilation[2] = {1, 1};
     if (create_descriptor(resources, CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR,
                           &convolution) != CUDNN_STATUS_SUCCESS)
         return NULL;
@@ -212,6 +209,14 @@ static cudnnBackendDescriptor_t make_convolution(
         cudnnBackendFinalize(convolution) != CUDNN_STATUS_SUCCESS)
         return NULL;
     return convolution;
+}
+
+static cudnnBackendDescriptor_t make_convolution(
+    GraphResources *resources, int64_t pad_height, int64_t pad_width)
+{
+    int64_t padding[2] = {pad_height, pad_width};
+    int64_t unit[2] = {1, 1};
+    return make_convolution_ex(resources, padding, unit, unit, CUDNN_CROSS_CORRELATION);
 }
 
 static cudnnBackendDescriptor_t make_pointwise(
@@ -3235,8 +3240,278 @@ cleanup:
     return passed;
 }
 
+enum { ConvX, ConvW, ConvDY, ConvDX, ConvDW, ConvY, ConvTensors };
+enum { ConvStorage = 224, ConvGuard = 1 };
+
+static size_t convolution_test_offset(const int64_t strides[4],
+                                      int n, int c, int h, int w)
+{
+    return ConvGuard + (size_t)(n * strides[0] + c * strides[1] +
+                                h * strides[2] + w * strides[3]);
+}
+
+static int make_typed_convolution_plan(
+    GraphResources *resources, cudnnHandle_t handle,
+    cudnnBackendDescriptor_t tensors[ConvTensors], bool flip,
+    float alpha, float beta, cudnnBackendDescriptor_t *plan)
+{
+    int64_t padding[] = {1, 0}, stride[] = {2, 1}, dilation[] = {1, 2};
+    const cudnnConvolutionMode_t mode = flip ? CUDNN_CONVOLUTION : CUDNN_CROSS_CORRELATION;
+    cudnnBackendDescriptor_t conv = make_convolution_ex(resources, padding, stride, dilation, mode);
+    if (!conv)
+        return 0;
+    const struct {
+        cudnnBackendDescriptorType_t type;
+        cudnnBackendAttributeName_t conv, alpha, beta, tensors[3];
+        int roles[3];
+    } specs[] = {
+        {CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR,
+         CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_CONV_DESC,
+         CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_ALPHA, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_BETA,
+         {CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_X, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_W,
+          CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_Y}, {ConvX, ConvW, ConvY}},
+        {CUDNN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_DATA_DESCRIPTOR,
+         CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_CONV_DESC,
+         CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_ALPHA, CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_BETA,
+         {CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_W, CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DY,
+          CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DX}, {ConvW, ConvDY, ConvDX}},
+        {CUDNN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_FILTER_DESCRIPTOR,
+         CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_CONV_DESC,
+         CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_ALPHA, CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_BETA,
+         {CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_X, CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DY,
+          CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DW}, {ConvX, ConvDY, ConvDW}}};
+    cudnnBackendDescriptor_t operations[3] = {0}, graph = NULL;
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK_CUDNN(create_descriptor(resources, specs[i].type, &operations[i]));
+        SET_ATTRIBUTE(operations[i], specs[i].conv, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &conv);
+        SET_ATTRIBUTE(operations[i], specs[i].alpha, CUDNN_TYPE_FLOAT, 1, &alpha);
+        SET_ATTRIBUTE(operations[i], specs[i].beta, CUDNN_TYPE_FLOAT, 1, &beta);
+        for (size_t tensor = 0; tensor < 3; ++tensor)
+            SET_ATTRIBUTE(operations[i], specs[i].tensors[tensor],
+                          CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[specs[i].roles[tensor]]);
+        FINALIZE(operations[i]);
+    }
+    CHECK_CUDNN(create_descriptor(resources, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, &graph));
+    SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_HANDLE, CUDNN_TYPE_HANDLE, 1, &handle);
+    SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_OPS, CUDNN_TYPE_BACKEND_DESCRIPTOR, 3, operations);
+    FINALIZE(graph);
+    size_t workspace;
+    CHECK_CUDNN(create_engine_zero_plan(resources, handle, graph, plan, &workspace));
+    return workspace == 0;
+cleanup:
+    return 0;
+}
+
+static void convolution_scatter_reference(const int64_t *const strides[ConvTensors],
+    bool flip, const float input[ConvTensors][ConvStorage],
+    double expected[ConvTensors][ConvStorage])
+{
+    for (int n = 0; n < 2; ++n)
+        for (int k = 0; k < 6; ++k)
+            for (int oh = 0; oh < 3; ++oh)
+                for (int ow = 0; ow < 3; ++ow) {
+                    const size_t y = convolution_test_offset(strides[ConvY], n, k, oh, ow);
+                    const size_t dy = convolution_test_offset(strides[ConvDY], n, k, oh, ow);
+                    for (int dc = 0; dc < 2; ++dc)
+                        for (int r = 0; r < 2; ++r)
+                            for (int s = 0; s < 2; ++s) {
+                                const int ih = 2 * oh - 1 + r, iw = ow + 2 * s;
+                                if (ih < 0 || ih >= 4)
+                                    continue;
+                                const int c = (k / 3) * 2 + dc;
+                                const int wr = flip ? 1 - r : r, ws = flip ? 1 - s : s;
+                                const size_t x = convolution_test_offset(strides[ConvX], n, c, ih, iw);
+                                const size_t w = convolution_test_offset(strides[ConvW], k, dc, wr, ws);
+                                const size_t dx = convolution_test_offset(strides[ConvDX], n, c, ih, iw);
+                                const size_t dw = convolution_test_offset(strides[ConvDW], k, dc, wr, ws);
+                                expected[ConvY][y] += (double)input[ConvX][x] * input[ConvW][w];
+                                expected[ConvDX][dx] += (double)input[ConvDY][dy] * input[ConvW][w];
+                                expected[ConvDW][dw] += (double)input[ConvX][x] * input[ConvDY][dy];
+                            }
+                }
+}
+
+static int test_typed_convolution(cudnnDataType_t type, bool last)
+{
+    const int64_t x[] = {2, 4, 4, 5}, w[] = {6, 2, 2, 2}, y[] = {2, 6, 3, 3};
+    const int64_t x_first[] = {102, 24, 5, 1}, x_last[] = {104, 1, 25, 4};
+    const int64_t w_first[] = {8, 4, 2, 1}, w_last[] = {8, 1, 4, 2};
+    const int64_t y_first[] = {68, 11, 3, 1}, y_last[] = {78, 1, 24, 6};
+    const int64_t *const dims[ConvTensors] = {x, w, y, x, w, y};
+    const int64_t *const strides[ConvTensors] = {
+        last ? x_last : x_first, last ? w_last : w_first, last ? y_last : y_first,
+        last ? x_last : x_first, last ? w_last : w_first, last ? y_last : y_first};
+    int64_t uids[ConvTensors] = {901, 902, 903, 904, 905, 906};
+    const bool narrow_type = type != CUDNN_DATA_FLOAT;
+    const size_t width = narrow_type ? sizeof(uint16_t) : sizeof(float);
+    const size_t bytes = ConvStorage * width;
+    const float sentinel = -0.375f, alpha = 0.75f, beta = last ? -0.5f : 0.0f;
+    const cudnnConvolutionMode_t mode = last ? CUDNN_CONVOLUTION : CUDNN_CROSS_CORRELATION;
+    const cudnnTensorFormat_t format = last ? CUDNN_TENSOR_NHWC : CUDNN_TENSOR_NCHW;
+
+    cudnnHandle_t handle = NULL;
+    cudaStream_t stream = NULL;
+    cudaGraph_t graph = NULL;
+    cudaGraphExec_t exec = NULL;
+    cudnnConvolutionDescriptor_t conv = NULL;
+    cudnnFilterDescriptor_t filter = NULL;
+    cudnnTensorDescriptor_t xd = NULL, yd = NULL;
+    GraphResources resources = {0};
+    cudnnBackendDescriptor_t tensors[ConvTensors] = {0}, plan = NULL, pack = NULL;
+    void *allocations[ConvTensors] = {0}, *buffers[ConvTensors] = {0};
+    bool logical[ConvTensors][ConvStorage] = {0};
+    float host[ConvTensors][ConvStorage];
+    uint16_t narrow[ConvStorage];
+    float actual[ConvStorage];
+    int result = 0;
+
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CHECK_CUDNN(cudnnCreate(&handle));
+    CHECK_CUDNN(cudnnSetStream(handle, stream));
+    CHECK_CUDNN(cudnnCreateConvolutionDescriptor(&conv));
+    CHECK_CUDNN(cudnnSetConvolution2dDescriptor(conv, 1, 0, 2, 1, 1, 2, mode, CUDNN_DATA_FLOAT));
+    CHECK_CUDNN(cudnnSetConvolutionGroupCount(conv, 2));
+    CHECK_CUDNN(cudnnCreateFilterDescriptor(&filter));
+    CHECK_CUDNN(cudnnSetFilter4dDescriptor(filter, type, format, 6, 2, 2, 2));
+    CHECK_CUDNN(cudnnCreateTensorDescriptor(&xd));
+    CHECK_CUDNN(cudnnCreateTensorDescriptor(&yd));
+    CHECK_CUDNN(cudnnSetTensor4dDescriptorEx(xd, type, 2, 4, 4, 5,
+        (int)strides[ConvX][0], (int)strides[ConvX][1], (int)strides[ConvX][2], (int)strides[ConvX][3]));
+    CHECK_CUDNN(cudnnSetTensor4dDescriptorEx(yd, type, 2, 6, 3, 3,
+        (int)strides[ConvY][0], (int)strides[ConvY][1], (int)strides[ConvY][2], (int)strides[ConvY][3]));
+
+    for (int role = 0; role < ConvTensors; ++role) {
+        CHECK_CUDA(cudaMalloc(&allocations[role], bytes));
+        buffers[role] = (unsigned char *)allocations[role] + ConvGuard * width;
+        tensors[role] = make_tensor_typed(&resources, uids[role], dims[role],
+                                         strides[role], 4, false, type, (int64_t)width);
+        if (!tensors[role])
+            goto cleanup;
+        for (int n = 0; n < dims[role][0]; ++n)
+            for (int c = 0; c < dims[role][1]; ++c)
+                for (int h = 0; h < dims[role][2]; ++h)
+                    for (int w_index = 0; w_index < dims[role][3]; ++w_index)
+                        logical[role][convolution_test_offset(strides[role], n, c, h, w_index)] = true;
+    }
+    if (!make_typed_convolution_plan(&resources, handle, tensors, last, alpha, beta, &plan))
+        goto cleanup;
+    CHECK_CUDNN(create_descriptor(&resources, CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR, &pack));
+    SET_ATTRIBUTE(pack, CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, ConvTensors, uids);
+    SET_ATTRIBUTE(pack, CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, ConvTensors, buffers);
+    FINALIZE(pack);
+
+    for (int pass = 0; pass < 3; ++pass) {
+        double reference[ConvTensors][ConvStorage] = {0};
+        for (int role = 0; role < ConvTensors; ++role) {
+            for (size_t i = 0; i < ConvStorage; ++i) {
+                float value = sentinel;
+                if (logical[role][i])
+                    value = role < ConvDX
+                        ? ((int)((i * 7u + (size_t)(role + pass * 3)) % 19u) - 9) * 0.0625f
+                        : beta == 0 ? NAN : 0.5f;
+                host[role][i] = value;
+                if (narrow_type)
+                    narrow[i] = cudnn_test_encode16(type, value);
+            }
+            CHECK_CUDA(cudaMemcpy(allocations[role], narrow_type ? (void *)narrow : (void *)host[role],
+                                  bytes, cudaMemcpyHostToDevice));
+        }
+        convolution_scatter_reference(strides, last, host, reference);
+        if (pass == 0) {
+            if (cudnnConvolutionForward(handle, &alpha, xd, buffers[ConvX], filter,
+                    buffers[ConvW], conv, CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM, NULL, 0,
+                    &beta, yd, (unsigned char *)buffers[ConvY] + 1) != CUDNN_STATUS_BAD_PARAM ||
+                cudnnConvolutionForward(handle, &alpha, xd, buffers[ConvX], filter,
+                    buffers[ConvW], conv, CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM, NULL, 0,
+                    &beta, yd, (unsigned char *)buffers[ConvY] + 160 * width) != CUDNN_STATUS_BAD_PARAM)
+                goto cleanup;
+            CHECK_CUDA(cudaMemcpy(narrow_type ? (void *)narrow : (void *)actual, allocations[ConvY],
+                                  bytes, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < ConvStorage; ++i) {
+                const float expected = host[ConvY][i];
+                if (narrow_type ? narrow[i] != cudnn_test_encode16(type, expected)
+                                : memcmp(&actual[i], &expected, sizeof(expected)) != 0)
+                    goto cleanup;
+            }
+            CHECK_CUDNN(cudnnConvolutionForward(handle, &alpha, xd, buffers[ConvX], filter,
+                buffers[ConvW], conv, CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM, NULL, 0,
+                &beta, yd, buffers[ConvY]));
+            CHECK_CUDNN(cudnnConvolutionBackwardData(handle, &alpha, filter, buffers[ConvW], yd,
+                buffers[ConvDY], conv, CUDNN_CONVOLUTION_BWD_DATA_ALGO_1, NULL, 0,
+                &beta, xd, buffers[ConvDX]));
+            CHECK_CUDNN(cudnnConvolutionBackwardFilter(handle, &alpha, xd, buffers[ConvX], yd,
+                buffers[ConvDY], conv, CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1, NULL, 0,
+                &beta, filter, buffers[ConvDW]));
+        } else {
+            if (pass == 1) {
+                CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                cudnnStatus_t captured = cudnnBackendExecute(handle, plan, pack);
+                cudaError_t ended = cudaStreamEndCapture(stream, &graph);
+                CHECK_CUDNN(captured);
+                CHECK_CUDA(ended);
+                size_t nodes = 0;
+                CHECK_CUDA(cudaGraphGetNodes(graph, NULL, &nodes));
+                if (nodes != 3)
+                    goto cleanup;
+                CHECK_CUDA(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+            }
+            CHECK_CUDA(cudaGraphLaunch(exec, stream));
+        }
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        for (int role = ConvDX; role < ConvTensors; ++role) {
+            CHECK_CUDA(cudaMemcpy(narrow_type ? (void *)narrow : (void *)actual, allocations[role],
+                                  bytes, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < ConvStorage; ++i) {
+                const float expected = logical[role][i]
+                    ? (float)(alpha * reference[role][i] + (beta == 0 ? 0.0 : beta * host[role][i]))
+                    : sentinel;
+                if (narrow_type ? narrow[i] != cudnn_test_encode16(type, expected)
+                                : actual[i] != expected) {
+                    fprintf(stderr, "Convolution role %d offset %zu pass %d expected %g, read %g\n",
+                            role, i, pass, expected,
+                            narrow_type ? cudnn_test_decode16(type, narrow[i]) : actual[i]);
+                    goto cleanup;
+                }
+            }
+        }
+    }
+    printf("PASS cuDNN typed convolution %s %s, 948 forward/gradient values, guards and two CUDA Graph replays\n",
+           type == CUDNN_DATA_HALF ? "FP16" : type == CUDNN_DATA_BFLOAT16 ? "BF16" : "FP32",
+           last ? "pitched NHWC/OHWI" : "pitched NCHW/OIHW");
+    result = 1;
+cleanup:
+    if (!result)
+        fprintf(stderr, "Typed convolution failed for type %d and NHWC %d\n", type, last);
+    if (exec)
+        (void)cudaGraphExecDestroy(exec);
+    if (graph)
+        (void)cudaGraphDestroy(graph);
+    for (int role = 0; role < ConvTensors; ++role)
+        if (allocations[role])
+            (void)cudaFree(allocations[role]);
+    destroy_descriptors(&resources);
+    if (xd)
+        (void)cudnnDestroyTensorDescriptor(xd);
+    if (yd)
+        (void)cudnnDestroyTensorDescriptor(yd);
+    if (filter)
+        (void)cudnnDestroyFilterDescriptor(filter);
+    if (conv)
+        (void)cudnnDestroyConvolutionDescriptor(conv);
+    if (handle)
+        (void)cudnnDestroy(handle);
+    if (stream)
+        (void)cudaStreamDestroy(stream);
+    return result;
+}
+
 int main(void)
 {
+    const cudnnDataType_t conv_types[] = {CUDNN_DATA_FLOAT, CUDNN_DATA_HALF, CUDNN_DATA_BFLOAT16};
+    for (size_t i = 0; i < sizeof(conv_types) / sizeof(conv_types[0]); ++i)
+        if (!test_typed_convolution(conv_types[i], false) ||
+            !test_typed_convolution(conv_types[i], true))
+            return 1;
     if (!test_pooling_volumes())
         return 1;
 

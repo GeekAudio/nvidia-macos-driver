@@ -604,6 +604,7 @@ copy_source cuda/kernels/cudnn/conv2d_f32.cu cuda/kernels/cudnn/conv2d_f32.cu
 copy_source cuda/kernels/cudnn/conv2d_f32.ptx cuda/kernels/cudnn/conv2d_f32.ptx
 copy_source cuda/kernels/cudnn/conv2d_f32.sm_86.cubin cuda/kernels/cudnn/conv2d_f32.sm_86.cubin
 copy_source cuda/kernels/cudnn/conv2d_f32_abi.h cuda/kernels/cudnn/conv2d_f32_abi.h
+copy_source cuda/kernels/cudnn/conv2d_device.h cuda/kernels/cudnn/conv2d_device.h
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.cu cuda/kernels/cudnn/conv2d_backward_f32.cu
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.ptx cuda/kernels/cudnn/conv2d_backward_f32.ptx
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin
@@ -988,16 +989,24 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     fail 'batched STRSM PTX/cubin ABI verification failed'
 conv_fixture="$REPO_ROOT/cuda/kernels/cudnn/conv2d_f32"
 conv_backward_fixture="$REPO_ROOT/cuda/kernels/cudnn/conv2d_backward_f32"
-verify_sha256 "$conv_fixture.ptx" 9bf9456e9e23b96c26e2f0051404da4c0bd433173ba813d1e6b68035f06c3181
-verify_sha256 "$conv_fixture.sm_86.cubin" 5241e9c1a29af6c0a903352716daa44babc5c69663fd646a3274520c03e408e2
-verify_sha256 "$conv_backward_fixture.ptx" 6268d54e4b1a6865c120f985be6d5dd9361923440f1729d8fbade327f3fa8e80
-verify_sha256 "$conv_backward_fixture.sm_86.cubin" 175a1448e981d23e183e06d86fb2404b4d8d25b8264f8c39f317b380c5192ad6
+verify_sha256 "$conv_fixture.ptx" e29aaf37415170fc62ac7efd97558d42f68572a0f0df404621d1799793639222
+verify_sha256 "$conv_fixture.sm_86.cubin" 990dd0537ed699a0a623b92d0deb3903b01b6e16cb2521c160effa01052b0de4
+verify_sha256 "$conv_backward_fixture.ptx" 2b1d2929c9da651bf7ea0e8c62b1cbb3d6ad30c23891a5fd017915861c54a8b1
+verify_sha256 "$conv_backward_fixture.sm_86.cubin" 8c6696caa79a5ac98cec59960b8a0bbe585c33ad5467745d4cddb7652a154af0
 for fixture in "$conv_fixture" "$conv_backward_fixture"; do
     entry="nvk_cudnn_${fixture##*/}_v2"
     verify_nvptx_fixture "$fixture.ptx" "$entry"
     python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
         --entry "$entry" --parameter-size 104 --ptx "$fixture.ptx" --cubin "$fixture.sm_86.cubin" ||
         fail 'cuDNN convolution PTX/cubin ABI verification failed'
+    for format in f32 f16 bf16; do
+        entry="nvk_cudnn_${fixture##*/}"
+        entry="${entry%_f32}_${format}_v3"
+        verify_nvptx_fixture "$fixture.ptx" "$entry"
+        python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+            --entry "$entry" --parameter-size 152 --ptx "$fixture.ptx" --cubin "$fixture.sm_86.cubin" ||
+            fail "cuDNN convolution $entry PTX/cubin ABI verification failed"
+    done
 done
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.ptx" nvk_cudnn_softmax_f32
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.ptx" \
@@ -1140,7 +1149,7 @@ NVK CUDA Compatibility SDK for Intel macOS
 This experimental SDK provides limited CUDA Driver and Runtime APIs, cuBLAS,
 descriptor-based cuBLASLt matrix multiplication, cuSPARSE real CSR/CSC SpMV
 and strided-batch SpMM, cuFFT single-precision 1D transforms, a limited
-NVRTC-compatible compiler API, and cuDNN-compatible FP32 convolution, pooling,
+NVRTC-compatible compiler API, and cuDNN-compatible convolution, pooling,
 softmax and operation graphs. A limited nvJitLink API
 adapter supports PTX linking and device-LTO linking through an isolated worker.
 CUDA Graph supports selected kernel and memory nodes, event-linked stream
@@ -1299,10 +1308,11 @@ upper/lower, N/T/C and unit/non-unit triangular solves. Its A/B pointer arrays
 remain device-resident and are consumed in the selected stream. See
 `tests/cublas_strsm_batched.c` and `cuda/kernels/cublas/README.md`.
 The cuDNN subset
-provides FP32 NCHW/OIHW forward convolution and backward-data / backward-filter
-operations using ALGO_1, plus FP32 softmax forward/backward for INSTANCE and
-CHANNEL modes, FP32/FP16/BF16 2D and 3D pooling forward/backward and FP32 rank-4 batch normalization inference and training with input and parameter gradients. The Backend API executes FP32 convolution, matrix
-multiplication, pointwise operations, FP32/FP16/BF16 2D and 3D Resample pooling and batch normalization inference and training graphs. See tests/cudnn_graph.c for
+provides FP32/FP16/BF16 2D convolution forward and backward-data / backward-filter
+with FP32 accumulation, positive-stride data tensors and packed OIHW/OHWI filters.
+It also provides FP32 softmax forward/backward for INSTANCE and
+CHANNEL modes, FP32/FP16/BF16 2D and 3D pooling forward/backward and FP32 rank-4 batch normalization inference and training with input and parameter gradients. The Backend API executes FP32/FP16/BF16 convolution, FP32 matrix
+multiplication and pointwise operations, FP32/FP16/BF16 2D and 3D Resample pooling and batch normalization inference and training graphs. See tests/cudnn_graph.c for
 examples of batch broadcasting, pitched matrices and virtual intermediates.
 The kernel rebuild script verifies the sm_86 legacy pooling and Backend
 Resample PTX/cubin fixtures. From the SDK root, supply LLVM, NVIDIA's Linux
@@ -1843,6 +1853,7 @@ for relative_file in \
     tests/numba_cuda.py \
     cuda/kernels/cudnn/pointwise_f32.sm_86.cubin \
     cuda/kernels/cudnn/pooling_f32_abi.h \
+    cuda/kernels/cudnn/conv2d_device.h \
     cuda/kernels/cudnn/pooling_f32.cu \
     cuda/kernels/cudnn/pooling_f32.ptx \
     cuda/kernels/cudnn/pooling_f32.sm_86.cubin \

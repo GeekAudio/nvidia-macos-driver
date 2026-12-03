@@ -19,10 +19,10 @@ trap 'rm -rf "$TEMP_DIR"' EXIT HUP INT TERM
 mkdir -p "$(dirname "$OUTPUT")"
 
 "$CLANG" --cuda-device-only --cuda-gpu-arch=sm_86 -nocudainc -nocudalib \
-    '-D__global__=__attribute__((global))' -D__fmaf_rn=__builtin_fmaf \
+    '-D__global__=__attribute__((global))' \
     -include __clang_cuda_builtin_vars.h -I "$SCRIPT_DIR" \
-    -O2 -S -emit-llvm "$SOURCE" -o "$TEMP_DIR/device.ll"
-"$LLC" -march=nvptx64 -mcpu=sm_86 -mattr=+ptx70 -O=2 \
+    -O2 -ffp-contract=off -S -emit-llvm "$SOURCE" -o "$TEMP_DIR/device.ll"
+"$LLC" -march=nvptx64 -mcpu=sm_86 -mattr=+ptx71 -O=2 \
     "$TEMP_DIR/device.ll" -o "$OUTPUT"
 grep -Fqx '.target sm_86' "$OUTPUT"
 grep -Eq '^[[:space:]]*\.visible[[:space:]]+\.entry[[:space:]]+' "$OUTPUT"

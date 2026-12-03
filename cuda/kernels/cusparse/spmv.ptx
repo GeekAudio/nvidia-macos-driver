@@ -156,7 +156,7 @@ $L__BB0_14:
 	setp.eq.b32 	%p11, %r2, 0;
 	bra.uni 	$L__BB0_16;
 $L__BB0_41:                             //   in Loop: Header=BB0_16 Depth=1
-	mul.rn.f64 	%rd171, %rd217, %rd231;
+	mul.rn.f64 	%rd171, %rd217, %rd230;
 	add.rn.f64 	%rd172, %rd171, %rd233;
 	st.global.b64 	[%rd71], %rd172;
 $L__BB0_42:                             //   in Loop: Header=BB0_16 Depth=1
@@ -166,7 +166,7 @@ $L__BB0_42:                             //   in Loop: Header=BB0_16 Depth=1
 	bra.uni 	$L__BB0_85;
 $L__BB0_16:                             // =>This Loop Header: Depth=1
                                         //     Child Loop BB0_29 Depth 2
-	mov.b64 	%rd231, 0d0000000000000000;
+	mov.b64 	%rd230, 0d0000000000000000;
 	shl.b64 	%rd211, %rd2, 3;
 	@%p1 bra 	$L__BB0_38;
 // %bb.17:                              //   in Loop: Header=BB0_16 Depth=1
@@ -200,16 +200,16 @@ $L__BB0_23:                             //   in Loop: Header=BB0_16 Depth=1
 	@%p16 bra 	$L__BB0_38;
 // %bb.25:                              //   in Loop: Header=BB0_16 Depth=1
 	setp.ne.b32 	%p17, %r1, 2;
-	sub.s64 	%rd228, %rd220, %rd32;
-	mov.b64 	%rd231, 0d0000000000000000;
-	mov.b64 	%rd222, %rd231;
+	sub.s64 	%rd226, %rd220, %rd32;
+	mov.b64 	%rd230, 0d0000000000000000;
+	mov.b64 	%rd222, %rd230;
 	@%p17 bra 	$L__BB0_27;
 // %bb.26:                              //   in Loop: Header=BB0_16 Depth=1
 	add.s64 	%rd46, %rd27, %rd211;
 	ld.global.b64 	%rd150, [%rd46];
 	mul.rn.f64 	%rd222, %rd217, %rd150;
 $L__BB0_27:                             //   in Loop: Header=BB0_16 Depth=1
-	setp.ge.u64 	%p18, %rd228, %rd44;
+	setp.ge.u64 	%p18, %rd226, %rd44;
 	@%p18 bra 	$L__BB0_38;
 // %bb.28:                              // %.preheader4
                                         //   in Loop: Header=BB0_16 Depth=1
@@ -226,20 +226,20 @@ $L__BB0_36:                             //   in Loop: Header=BB0_29 Depth=2
 	add.s64 	%rd157, %rd27, %rd210;
 	ld.global.b64 	%rd158, [%rd157];
 	mul.rn.f64 	%rd159, %rd155, %rd158;
-	sub.rn.f64 	%rd160, %rd159, %rd230;
-	add.rn.f64 	%rd62, %rd231, %rd160;
+	sub.rn.f64 	%rd160, %rd159, %rd231;
+	add.rn.f64 	%rd62, %rd230, %rd160;
 	and.b64 	%rd161, %rd62, 9223372036854775807;
 	setp.lt.s64 	%p23, %rd161, 9218868437227405312;
-	sub.rn.f64 	%rd162, %rd62, %rd231;
+	sub.rn.f64 	%rd162, %rd62, %rd230;
 	sub.rn.f64 	%rd163, %rd162, %rd160;
-	selp.f64 	%rd230, %rd163, 0d0000000000000000, %p23;
-	mov.b64 	%rd231, %rd62;
+	selp.f64 	%rd231, %rd163, 0d0000000000000000, %p23;
+	mov.b64 	%rd230, %rd62;
 $L__BB0_37:                             //   in Loop: Header=BB0_29 Depth=2
-	add.s64 	%rd228, %rd228, 1;
+	add.s64 	%rd226, %rd226, 1;
 	add.s64 	%rd225, %rd225, 8;
 	add.s64 	%rd224, %rd224, 4;
 	add.s64 	%rd223, %rd223, 8;
-	setp.lt.u64 	%p24, %rd228, %rd44;
+	setp.lt.u64 	%p24, %rd226, %rd44;
 	@%p24 bra 	$L__BB0_29;
 	bra.uni 	$L__BB0_38;
 $L__BB0_29:                             //   Parent Loop BB0_16 Depth=1
@@ -333,7 +333,7 @@ $L__BB0_56:
 	setp.eq.b32 	%p39, %r15, 0;
 	bra.uni 	$L__BB0_58;
 $L__BB0_83:                             //   in Loop: Header=BB0_58 Depth=1
-	mul.rn.f32 	%r56, %r63, %r69;
+	mul.rn.f32 	%r56, %r63, %r68;
 	add.rn.f32 	%r57, %r56, %r71;
 	st.global.b32 	[%rd120], %r57;
 $L__BB0_84:                             //   in Loop: Header=BB0_58 Depth=1
@@ -343,7 +343,7 @@ $L__BB0_84:                             //   in Loop: Header=BB0_58 Depth=1
 	bra.uni 	$L__BB0_85;
 $L__BB0_58:                             // =>This Loop Header: Depth=1
                                         //     Child Loop BB0_71 Depth 2
-	mov.b32 	%r69, 0f00000000;
+	mov.b32 	%r68, 0f00000000;
 	@%p2 bra 	$L__BB0_80;
 // %bb.59:                              //   in Loop: Header=BB0_58 Depth=1
 	shl.b64 	%rd212, %rd2, 3;
@@ -377,8 +377,8 @@ $L__BB0_65:                             //   in Loop: Header=BB0_58 Depth=1
 	@%p44 bra 	$L__BB0_80;
 // %bb.67:                              //   in Loop: Header=BB0_58 Depth=1
 	setp.ne.b32 	%p45, %r1, 2;
-	mov.b32 	%r69, 0f00000000;
-	mov.b32 	%r65, %r69;
+	mov.b32 	%r68, 0f00000000;
+	mov.b32 	%r65, %r68;
 	@%p45 bra 	$L__BB0_69;
 // %bb.68:                              //   in Loop: Header=BB0_58 Depth=1
 	shl.b64 	%rd198, %rd2, 2;
@@ -405,14 +405,14 @@ $L__BB0_78:                             //   in Loop: Header=BB0_71 Depth=2
 	add.s64 	%rd202, %rd85, %rd201;
 	ld.global.b32 	%r46, [%rd202];
 	mul.rn.f32 	%r47, %r45, %r46;
-	sub.rn.f32 	%r48, %r47, %r68;
-	add.rn.f32 	%r21, %r69, %r48;
+	sub.rn.f32 	%r48, %r47, %r69;
+	add.rn.f32 	%r21, %r68, %r48;
 	and.b32 	%r49, %r21, 2147483647;
 	setp.lt.s32 	%p51, %r49, 2139095040;
-	sub.rn.f32 	%r50, %r21, %r69;
+	sub.rn.f32 	%r50, %r21, %r68;
 	sub.rn.f32 	%r51, %r50, %r48;
-	selp.f32 	%r68, %r51, 0f00000000, %p51;
-	mov.b32 	%r69, %r21;
+	selp.f32 	%r69, %r51, 0f00000000, %p51;
+	mov.b32 	%r68, %r21;
 $L__BB0_79:                             //   in Loop: Header=BB0_71 Depth=2
 	add.s64 	%rd242, %rd242, 1;
 	add.s64 	%rd241, %rd241, 8;

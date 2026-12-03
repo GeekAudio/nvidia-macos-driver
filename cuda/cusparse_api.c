@@ -2,6 +2,7 @@
 #include "cuda_subset.h"
 #include "include/cusparse.h"
 #include "kernels/cusparse/spmv_abi.h"
+#include "kernels/cusparse/spmm_abi.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -14,11 +15,18 @@
 #include <string.h>
 #include <unistd.h>
 
+enum { SPMV_KERNEL, SPMM_KERNEL, SPARSE_KERNEL_COUNT };
+enum { SPARSE_MAX_BATCHES = 65535 };
+
+typedef struct {
+    CUmodule module;
+    CUfunction function;
+} SparseKernel;
+
 struct cusparseContext {
     CUcontext context;
     unsigned long long context_id;
-    CUmodule module;
-    CUfunction spmv;
+    SparseKernel kernels[SPARSE_KERNEL_COUNT];
     cudaStream_t stream;
     cusparsePointerMode_t pointer_mode;
     struct cusparseContext *next;
@@ -26,6 +34,8 @@ struct cusparseContext {
 
 struct cusparseSpMatDescr {
     int64_t rows, columns, nnz;
+    int batch_count;
+    int64_t offset_batch_stride, data_batch_stride;
     const void *offsets, *indices, *values;
     cusparseIndexType_t offset_type, index_type;
     cusparseIndexBase_t base;
@@ -43,9 +53,20 @@ struct cusparseDnVecDescr {
     struct cusparseDnVecDescr *next;
 };
 
+struct cusparseDnMatDescr {
+    int64_t rows, columns, ld, batch_stride;
+    const void *values;
+    cudaDataType type;
+    cusparseOrder_t order;
+    int batch_count;
+    bool read_only;
+    struct cusparseDnMatDescr *next;
+};
+
 static cusparseHandle_t handles;
 static cusparseSpMatDescr_t matrices;
 static cusparseDnVecDescr_t vectors;
+static cusparseDnMatDescr_t dense_matrices;
 
 static cusparseStatus_t from_driver(CUresult result)
 {
@@ -98,6 +119,13 @@ static cusparseDnVecDescr_t vector_record(cusparseConstDnVecDescr_t candidate)
 {
     cusparseDnVecDescr_t *link;
     FIND_LINK(link, vectors, candidate);
+    return *link;
+}
+
+static cusparseDnMatDescr_t dense_record(cusparseConstDnMatDescr_t candidate)
+{
+    cusparseDnMatDescr_t *link;
+    FIND_LINK(link, dense_matrices, candidate);
     return *link;
 }
 
@@ -159,10 +187,13 @@ cusparseStatus_t CUSPARSEAPI cusparseDestroy(cusparseHandle_t candidate)
         cusparseStatus_t status = validate_handle(candidate);
         if (status != CUSPARSE_STATUS_SUCCESS)
             return status;
-        if (candidate->module) {
-            result = cuModuleUnload(candidate->module);
+        for (size_t i = 0; i < SPARSE_KERNEL_COUNT; ++i) {
+            if (!candidate->kernels[i].module)
+                continue;
+            result = cuModuleUnload(candidate->kernels[i].module);
             if (result != CUDA_SUCCESS)
                 return from_driver(result);
+            candidate->kernels[i] = (SparseKernel){0};
         }
     } else if (result != CUDA_SUCCESS && result != CUDA_ERROR_INVALID_CONTEXT) {
         return from_driver(result);
@@ -291,7 +322,8 @@ static cusparseStatus_t create_matrix(cusparseSpMatDescr_t *out,
     if (!matrix)
         return CUSPARSE_STATUS_ALLOC_FAILED;
     *matrix = (struct cusparseSpMatDescr){
-        .rows = rows, .columns = columns, .nnz = nnz, .offsets = offsets, .indices = indices,
+        .rows = rows, .columns = columns, .nnz = nnz, .batch_count = 1,
+        .offsets = offsets, .indices = indices,
         .values = values, .offset_type = offset_type, .index_type = index_type,
         .base = base, .format = format, .type = type, .read_only = read_only, .next = matrices};
     matrices = matrix;
@@ -563,7 +595,7 @@ static cusparseStatus_t validate_spmv(cusparseHandle_t handle, cusparseOperation
     *call = (SpMV){.matrix = matrix_record(matrix), .x = vector_record(x), .y = vector_record(y)};
     if (!call->matrix || !call->x || !call->y || call->y->read_only)
         return CUSPARSE_STATUS_INVALID_VALUE;
-    if (!scalar_size(type) || call->matrix->type != type || call->x->type != type ||
+    if (call->matrix->batch_count != 1 || !scalar_size(type) || call->matrix->type != type || call->x->type != type ||
         call->y->type != type || (algorithm != CUSPARSE_SPMV_ALG_DEFAULT &&
         algorithm != CUSPARSE_SPMV_CSR_ALG1 && algorithm != CUSPARSE_SPMV_CSR_ALG2))
         return CUSPARSE_STATUS_NOT_SUPPORTED;
@@ -626,9 +658,9 @@ static bool overlaps(const void *a, size_t as, const void *b, size_t bs)
     return left <= right ? right - left < as : left - right < bs;
 }
 
-static bool kernel_path(char path[PATH_MAX])
+static bool kernel_path(char path[PATH_MAX], const char *environment, const char *fixture)
 {
-    const char *override = getenv("NVK_CUSPARSE_SPMV_CUBIN");
+    const char *override = getenv(environment);
     if (override && *override) {
         if (strlen(override) >= PATH_MAX || access(override, R_OK) != 0)
             return false;
@@ -641,37 +673,39 @@ static bool kernel_path(char path[PATH_MAX])
     const char *slash = strrchr(info.dli_fname, '/');
     if (!slash || slash - info.dli_fname >= PATH_MAX)
         return false;
-    const char *const suffixes[] = {
-        "../cuda/kernels/cusparse/spmv.sm_86.cubin",
-        "../kernels/cusparse/spmv.sm_86.cubin"};
-    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i) {
-        int written = snprintf(path, PATH_MAX, "%.*s/%s",
-            (int)(slash - info.dli_fname), info.dli_fname, suffixes[i]);
+    const char *const prefixes[] = {"../cuda/kernels/cusparse", "../kernels/cusparse"};
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+        int written = snprintf(path, PATH_MAX, "%.*s/%s/%s",
+            (int)(slash - info.dli_fname), info.dli_fname, prefixes[i], fixture);
         if (written > 0 && written < PATH_MAX && access(path, R_OK) == 0)
             return true;
     }
     return false;
 }
 
-static cusparseStatus_t prepare_kernel(cusparseHandle_t handle)
+static cusparseStatus_t prepare_kernel(cusparseHandle_t handle, int index)
 {
-    if (handle->spmv)
+    static const struct {
+        const char *environment, *fixture, *entry;
+    } metadata[SPARSE_KERNEL_COUNT] = {
+        [SPMV_KERNEL] = {"NVK_CUSPARSE_SPMV_CUBIN", "spmv.sm_86.cubin", "nvk_cusparse_spmv"},
+        [SPMM_KERNEL] = {"NVK_CUSPARSE_SPMM_CUBIN", "spmm.sm_86.cubin", "nvk_cusparse_spmm"}};
+    SparseKernel *kernel = &handle->kernels[index];
+    if (kernel->function)
         return CUSPARSE_STATUS_SUCCESS;
     char path[PATH_MAX];
-    if (!kernel_path(path))
+    if (!kernel_path(path, metadata[index].environment, metadata[index].fixture))
         return CUSPARSE_STATUS_NOT_SUPPORTED;
-    CUmodule module = NULL;
-    CUfunction function = NULL;
-    CUresult result = cuModuleLoad(&module, path);
+    SparseKernel loaded = {0};
+    CUresult result = cuModuleLoad(&loaded.module, path);
     if (result == CUDA_SUCCESS)
-        result = cuModuleGetFunction(&function, module, "nvk_cusparse_spmv");
+        result = cuModuleGetFunction(&loaded.function, loaded.module, metadata[index].entry);
     if (result != CUDA_SUCCESS) {
-        if (module)
-            (void)cuModuleUnload(module);
+        if (loaded.module)
+            (void)cuModuleUnload(loaded.module);
         return from_driver(result);
     }
-    handle->module = module;
-    handle->spmv = function;
+    *kernel = loaded;
     return CUSPARSE_STATUS_SUCCESS;
 }
 
@@ -688,16 +722,36 @@ static bool read_host_scalar(const void *data, cudaDataType type, double *result
     return true;
 }
 
-static cusparseStatus_t launch(cusparseHandle_t handle, nvk_cusparse_spmv_params *p,
-    unsigned operation, uint64_t count)
+static cusparseStatus_t pack_scalars(cusparseHandle_t handle, cudaDataType type,
+    const void *alpha, const void *beta, const void *output, size_t output_span,
+    uint64_t *device_alpha, uint64_t *device_beta, double *host_alpha, double *host_beta)
+{
+    if (handle->pointer_mode == CUSPARSE_POINTER_MODE_DEVICE) {
+        size_t alpha_size, beta_size;
+        const size_t width = scalar_size(type);
+        if (!device_span(alpha, 1, width, &alpha_size) || !device_span(beta, 1, width, &beta_size) ||
+            overlaps(alpha, alpha_size, output, output_span) ||
+            overlaps(beta, beta_size, output, output_span))
+            return CUSPARSE_STATUS_INVALID_VALUE;
+        *device_alpha = (uintptr_t)alpha;
+        *device_beta = (uintptr_t)beta;
+    } else if (!read_host_scalar(alpha, type, host_alpha) ||
+               !read_host_scalar(beta, type, host_beta)) {
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    }
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+static cusparseStatus_t launch_sparse_kernel(cusparseHandle_t handle, int kernel,
+                                             void *parameters, uint64_t count)
 {
     if (!count)
         return CUSPARSE_STATUS_SUCCESS;
-    p->operation = operation;
-    uint64_t grids = (count + NVK_SPMV_THREADS - 1) / NVK_SPMV_THREADS;
+    const uint64_t grids = (count - 1) / NVK_SPMV_THREADS + 1;
     unsigned blocks = grids > 65535 ? 65535u : (unsigned)grids;
-    void *args[] = {p};
-    return from_driver(cuLaunchKernel(handle->spmv, blocks, 1, 1, NVK_SPMV_THREADS, 1, 1,
+    void *args[] = {parameters};
+    return from_driver(cuLaunchKernel(handle->kernels[kernel].function, blocks,
+                                      1, 1, NVK_SPMV_THREADS, 1, 1,
                                       0, (CUstream)handle->stream, args, NULL));
 }
 
@@ -745,30 +799,379 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMV(cusparseHandle_t handle,
                 return CUSPARSE_STATUS_INVALID_VALUE;
         }
     }
-    if (handle->pointer_mode == CUSPARSE_POINTER_MODE_DEVICE) {
-        size_t alpha_size, beta_size;
-        if (!device_span(alpha, 1, width, &alpha_size) || !device_span(beta, 1, width, &beta_size) ||
-            overlaps(alpha, alpha_size, y->values, y_span) || overlaps(beta, beta_size, y->values, y_span))
-            return CUSPARSE_STATUS_INVALID_VALUE;
-        p.device_alpha = (uintptr_t)alpha;
-        p.device_beta = (uintptr_t)beta;
-    } else if (!read_host_scalar(alpha, type, &p.alpha) ||
-               !read_host_scalar(beta, type, &p.beta)) {
-        return CUSPARSE_STATUS_INVALID_VALUE;
-    }
+    status = pack_scalars(handle, type, alpha, beta, y->values, y_span,
+                          &p.device_alpha, &p.device_beta, &p.alpha, &p.beta);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
 
     // Validate all inputs before either launch changes y.
     unsigned flags;
     CUresult result = cuStreamGetFlags((CUstream)handle->stream, &flags);
     if (result != CUDA_SUCCESS)
         return from_driver(result);
-    status = prepare_kernel(handle);
+    status = prepare_kernel(handle, SPMV_KERNEL);
     if (status != CUSPARSE_STATUS_SUCCESS)
         return status;
-    if (!call.scatter)
-        return launch(handle, &p, NVK_SPMV_DOT, rows);
-    status = launch(handle, &p, NVK_SPMV_SCALE_OUTPUT, columns);
-    if (status != CUSPARSE_STATUS_SUCCESS || !p.nonzeros)
+    if (call.scatter) {
+        p.operation = NVK_SPMV_SCALE_OUTPUT;
+        status = launch_sparse_kernel(handle, SPMV_KERNEL, &p, columns);
+        if (status != CUSPARSE_STATUS_SUCCESS || !p.nonzeros)
+            return status;
+    }
+    p.operation = call.scatter ? NVK_SPMV_SCATTER : NVK_SPMV_DOT;
+    return launch_sparse_kernel(handle, SPMV_KERNEL, &p, rows);
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpMatGetStridedBatch(
+    cusparseConstSpMatDescr_t candidate, int *batch_count)
+{
+    REQUIRE_OWNER();
+    cusparseSpMatDescr_t matrix = matrix_record(candidate);
+    if (!matrix || !batch_count)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    *batch_count = matrix->batch_count;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseCsrSetStridedBatch(cusparseSpMatDescr_t candidate,
+    int batch_count, int64_t offset_stride, int64_t data_stride)
+{
+    REQUIRE_OWNER();
+    cusparseSpMatDescr_t matrix = matrix_record(candidate);
+    if (!matrix || matrix->read_only || matrix->format != CUSPARSE_FORMAT_CSR ||
+        batch_count < 1 || batch_count > SPARSE_MAX_BATCHES ||
+        offset_stride < 0 || data_stride < 0)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    matrix->batch_count = batch_count;
+    matrix->offset_batch_stride = offset_stride;
+    matrix->data_batch_stride = data_stride;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+static cusparseStatus_t create_dense_matrix(cusparseDnMatDescr_t *out,
+    int64_t rows, int64_t columns, int64_t ld, const void *values,
+    cudaDataType type, cusparseOrder_t order, bool read_only)
+{
+    REQUIRE_OWNER();
+    if (rows < 0 || columns < 0 ||
+        (order != CUSPARSE_ORDER_COL && order != CUSPARSE_ORDER_ROW) ||
+        ld < (order == CUSPARSE_ORDER_COL ? rows : columns))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (!scalar_size(type))
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+    cusparseDnMatDescr_t matrix = calloc(1, sizeof(*matrix));
+    if (!matrix)
+        return CUSPARSE_STATUS_ALLOC_FAILED;
+    *matrix = (struct cusparseDnMatDescr){
+        .rows = rows, .columns = columns, .ld = ld, .values = values,
+        .type = type, .order = order, .batch_count = 1,
+        .read_only = read_only, .next = dense_matrices};
+    dense_matrices = matrix;
+    *out = matrix;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseCreateDnMat(cusparseDnMatDescr_t *out,
+    int64_t rows, int64_t columns, int64_t ld, void *values,
+    cudaDataType type, cusparseOrder_t order)
+{
+    if (!out)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    *out = NULL;
+    return create_dense_matrix(out, rows, columns, ld, values, type, order, false);
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseCreateConstDnMat(cusparseConstDnMatDescr_t *out,
+    int64_t rows, int64_t columns, int64_t ld, const void *values,
+    cudaDataType type, cusparseOrder_t order)
+{
+    if (!out)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    cusparseDnMatDescr_t matrix = NULL;
+    cusparseStatus_t status = create_dense_matrix(&matrix, rows, columns, ld, values,
+                                                   type, order, true);
+    *out = matrix;
+    return status;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseDestroyDnMat(cusparseConstDnMatDescr_t candidate)
+{
+    REQUIRE_OWNER();
+    cusparseDnMatDescr_t *link;
+    FIND_LINK(link, dense_matrices, candidate);
+    if (!*link)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    cusparseDnMatDescr_t matrix = *link;
+    *link = matrix->next;
+    free(matrix);
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+#define DEFINE_DENSE_GETTER(name, descriptor_type, qualifier, mutable) \
+cusparseStatus_t CUSPARSEAPI name(descriptor_type candidate, int64_t *rows, \
+    int64_t *columns, int64_t *ld, qualifier void **values, \
+    cudaDataType *type, cusparseOrder_t *order) \
+{ \
+    REQUIRE_OWNER(); \
+    cusparseDnMatDescr_t matrix = dense_record(candidate); \
+    if (!matrix || (mutable && matrix->read_only) || \
+        !rows || !columns || !ld || !values || !type || !order) \
+        return CUSPARSE_STATUS_INVALID_VALUE; \
+    *rows = matrix->rows; \
+    *columns = matrix->columns; \
+    *ld = matrix->ld; \
+    *values = (qualifier void *)matrix->values; \
+    *type = matrix->type; \
+    *order = matrix->order; \
+    return CUSPARSE_STATUS_SUCCESS; \
+}
+
+DEFINE_DENSE_GETTER(cusparseDnMatGet, cusparseDnMatDescr_t, , true)
+DEFINE_DENSE_GETTER(cusparseConstDnMatGet, cusparseConstDnMatDescr_t, const, false)
+
+cusparseStatus_t CUSPARSEAPI cusparseDnMatGetValues(cusparseDnMatDescr_t candidate, void **values)
+{
+    REQUIRE_OWNER();
+    cusparseDnMatDescr_t matrix = dense_record(candidate);
+    if (!matrix || matrix->read_only || !values)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    *values = (void *)matrix->values;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseConstDnMatGetValues(cusparseConstDnMatDescr_t candidate,
+                                                        const void **values)
+{
+    REQUIRE_OWNER();
+    cusparseDnMatDescr_t matrix = dense_record(candidate);
+    if (!matrix || !values)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    *values = matrix->values;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseDnMatSetValues(cusparseDnMatDescr_t candidate, void *values)
+{
+    REQUIRE_OWNER();
+    cusparseDnMatDescr_t matrix = dense_record(candidate);
+    if (!matrix || matrix->read_only || (!values && matrix->rows && matrix->columns))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    matrix->values = values;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseDnMatSetStridedBatch(cusparseDnMatDescr_t candidate,
+    int batch_count, int64_t batch_stride)
+{
+    REQUIRE_OWNER();
+    cusparseDnMatDescr_t matrix = dense_record(candidate);
+    if (!matrix || matrix->read_only ||
+        batch_count < 1 || batch_count > SPARSE_MAX_BATCHES || batch_stride < 0)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    matrix->batch_count = batch_count;
+    matrix->batch_stride = batch_stride;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseDnMatGetStridedBatch(cusparseConstDnMatDescr_t candidate,
+    int *batch_count, int64_t *batch_stride)
+{
+    REQUIRE_OWNER();
+    cusparseDnMatDescr_t matrix = dense_record(candidate);
+    if (!matrix || !batch_count || !batch_stride)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    *batch_count = matrix->batch_count;
+    *batch_stride = matrix->batch_stride;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+typedef struct {
+    nvk_cusparse_spmm_params parameters;
+    bool scatter;
+    uint64_t offset_extent, sparse_extent, b_extent, c_extent;
+    uint64_t output_tasks, compute_tasks;
+} SpMM;
+
+static bool add_scaled_size(uint64_t size, uint64_t stride, uint64_t index, uint64_t *total)
+{
+    if (index && stride > (UINT64_MAX - size) / index)
+        return false;
+    *total = size + stride * index;
+    return true;
+}
+
+static bool dense_batch_extent(cusparseConstDnMatDescr_t matrix, bool output, uint64_t *total)
+{
+    *total = 0;
+    if (!matrix->rows || !matrix->columns)
+        return true;
+    const bool row_major = matrix->order == CUSPARSE_ORDER_ROW;
+    const uint64_t major = row_major ? matrix->rows : matrix->columns;
+    const uint64_t minor = row_major ? matrix->columns : matrix->rows;
+    uint64_t single;
+    if (!add_scaled_size(minor, matrix->ld, major - 1, &single) ||
+        (output && matrix->batch_count > 1 && (uint64_t)matrix->batch_stride < single))
+        return false;
+    return add_scaled_size(single, matrix->batch_stride, matrix->batch_count - 1, total);
+}
+
+static bool task_count(uint64_t rows, uint64_t columns, uint64_t batches, uint64_t *tasks)
+{
+    uint64_t matrix;
+    return add_scaled_size(0, rows, columns, &matrix) &&
+           add_scaled_size(0, matrix, batches, tasks);
+}
+
+static cusparseStatus_t validate_spmm(cusparseHandle_t handle,
+    cusparseOperation_t op_a, cusparseOperation_t op_b,
+    const void *alpha, cusparseConstSpMatDescr_t a_candidate,
+    cusparseConstDnMatDescr_t b_candidate, const void *beta, cusparseDnMatDescr_t c_candidate,
+    cudaDataType type, cusparseSpMMAlg_t algorithm, SpMM *plan)
+{
+    cusparseStatus_t status = validate_handle(handle);
+    if (status != CUSPARSE_STATUS_SUCCESS)
         return status;
-    return launch(handle, &p, NVK_SPMV_SCATTER, rows);
+    if (!alpha || !beta || op_a < CUSPARSE_OPERATION_NON_TRANSPOSE ||
+        op_a > CUSPARSE_OPERATION_CONJUGATE_TRANSPOSE || op_b < CUSPARSE_OPERATION_NON_TRANSPOSE ||
+        op_b > CUSPARSE_OPERATION_CONJUGATE_TRANSPOSE)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    cusparseSpMatDescr_t a = matrix_record(a_candidate);
+    cusparseDnMatDescr_t b = dense_record(b_candidate), c = dense_record(c_candidate);
+    if (!a || !b || !c || c->read_only)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (!scalar_size(type) || a->type != type || b->type != type || c->type != type)
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+
+    const bool transpose_a = op_a != CUSPARSE_OPERATION_NON_TRANSPOSE;
+    const bool transpose_b = op_b != CUSPARSE_OPERATION_NON_TRANSPOSE;
+    const bool csc = a->format == CUSPARSE_FORMAT_CSC;
+    const bool scatter = transpose_a != csc;
+    if (algorithm != CUSPARSE_SPMM_ALG_DEFAULT && algorithm != CUSPARSE_SPMM_CSR_ALG1 &&
+        algorithm != CUSPARSE_SPMM_CSR_ALG2 &&
+        !(algorithm == CUSPARSE_SPMM_CSR_ALG3 && !transpose_a && !scatter &&
+          op_b != CUSPARSE_OPERATION_CONJUGATE_TRANSPOSE && c->batch_count == 1))
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+    if (c->rows != (transpose_a ? a->columns : a->rows) ||
+        (transpose_a ? a->rows : a->columns) != (transpose_b ? b->columns : b->rows) ||
+        c->columns != (transpose_b ? b->rows : b->columns) ||
+        (a->batch_count != 1 && a->batch_count != c->batch_count) ||
+        (b->batch_count != 1 && b->batch_count != c->batch_count))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+
+    *plan = (SpMM){.scatter = scatter};
+    nvk_cusparse_spmm_params *p = &plan->parameters;
+    const uint64_t rows = csc ? a->columns : a->rows;
+    const uint64_t columns = csc ? a->rows : a->columns;
+    if (!dense_batch_extent(b, false, &plan->b_extent) ||
+        !dense_batch_extent(c, true, &plan->c_extent) ||
+        !task_count(c->rows, c->columns, c->batch_count, &plan->output_tasks) ||
+        (a->nnz && (!add_scaled_size(rows + 1, a->offset_batch_stride, a->batch_count - 1,
+                                      &plan->offset_extent) ||
+                    !add_scaled_size(a->nnz, a->data_batch_stride, a->batch_count - 1,
+                                      &plan->sparse_extent))) ||
+        !task_count(rows, c->columns, c->batch_count, &plan->compute_tasks))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+
+    const bool b_row_major = b->order == CUSPARSE_ORDER_ROW;
+    const bool c_row_major = c->order == CUSPARSE_ORDER_ROW;
+    *p = (nvk_cusparse_spmm_params){
+        .offsets = (uintptr_t)a->offsets, .indices = (uintptr_t)a->indices,
+        .values = (uintptr_t)a->values, .b = (uintptr_t)b->values, .c = (uintptr_t)c->values,
+        .rows = rows, .columns = columns, .nonzeros = (uint64_t)a->nnz,
+        .dense_columns = (uint64_t)c->columns,
+        .b_row_stride = b_row_major != transpose_b ? (uint64_t)b->ld : 1,
+        .b_column_stride = b_row_major != transpose_b ? 1 : (uint64_t)b->ld,
+        .c_row_stride = c_row_major ? (uint64_t)c->ld : 1,
+        .c_column_stride = c_row_major ? 1 : (uint64_t)c->ld,
+        .offset_batch_stride = a->batch_count == 1 ? 0 : (uint64_t)a->offset_batch_stride,
+        .sparse_batch_stride = a->batch_count == 1 ? 0 : (uint64_t)a->data_batch_stride,
+        .b_batch_stride = b->batch_count == 1 ? 0 : (uint64_t)b->batch_stride,
+        .c_batch_stride = c->batch_count == 1 ? 0 : (uint64_t)c->batch_stride,
+        .offsets_64 = a->offset_type == CUSPARSE_INDEX_64I,
+        .indices_64 = a->index_type == CUSPARSE_INDEX_64I,
+        .index_base = a->base, .use_fp64 = type == CUDA_R_64F, .c_row_major = c_row_major};
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpMM_bufferSize(cusparseHandle_t handle,
+    cusparseOperation_t op_a, cusparseOperation_t op_b, const void *alpha,
+    cusparseConstSpMatDescr_t a, cusparseConstDnMatDescr_t b, const void *beta,
+    cusparseDnMatDescr_t c, cudaDataType type, cusparseSpMMAlg_t algorithm, size_t *bytes)
+{
+    if (!bytes)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    SpMM plan;
+    cusparseStatus_t status = validate_spmm(handle, op_a, op_b, alpha, a, b, beta, c, type,
+                                           algorithm, &plan);
+    if (status == CUSPARSE_STATUS_SUCCESS)
+        *bytes = 0;
+    return status;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpMM_preprocess(cusparseHandle_t handle,
+    cusparseOperation_t op_a, cusparseOperation_t op_b, const void *alpha,
+    cusparseConstSpMatDescr_t a, cusparseConstDnMatDescr_t b, const void *beta,
+    cusparseDnMatDescr_t c, cudaDataType type, cusparseSpMMAlg_t algorithm, void *workspace)
+{
+    (void)workspace;
+    SpMM plan;
+    return validate_spmm(handle, op_a, op_b, alpha, a, b, beta, c, type, algorithm, &plan);
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpMM(cusparseHandle_t handle,
+    cusparseOperation_t op_a, cusparseOperation_t op_b, const void *alpha,
+    cusparseConstSpMatDescr_t a, cusparseConstDnMatDescr_t b, const void *beta,
+    cusparseDnMatDescr_t c, cudaDataType type, cusparseSpMMAlg_t algorithm, void *workspace)
+{
+    (void)workspace;
+    SpMM plan;
+    cusparseStatus_t status = validate_spmm(handle, op_a, op_b, alpha, a, b, beta, c, type,
+                                           algorithm, &plan);
+    if (status != CUSPARSE_STATUS_SUCCESS || !plan.output_tasks)
+        return status;
+
+    nvk_cusparse_spmm_params *p = &plan.parameters;
+    const size_t width = scalar_size(type);
+    size_t c_span;
+    if (!device_span(c->values, plan.c_extent, width, &c_span))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (p->nonzeros) {
+        const struct {
+            const void *data;
+            uint64_t count;
+            size_t width;
+        } inputs[] = {
+            {a->offsets, plan.offset_extent, index_size(a->offset_type)},
+            {a->indices, plan.sparse_extent, index_size(a->index_type)},
+            {a->values, plan.sparse_extent, width}, {b->values, plan.b_extent, width}};
+        for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
+            size_t span;
+            if (!device_span(inputs[i].data, inputs[i].count, inputs[i].width, &span) ||
+                overlaps(inputs[i].data, span, c->values, c_span))
+                return CUSPARSE_STATUS_INVALID_VALUE;
+        }
+    }
+    status = pack_scalars(handle, type, alpha, beta, c->values, c_span,
+                          &p->device_alpha, &p->device_beta, &p->alpha, &p->beta);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+
+    unsigned flags;
+    CUresult result = cuStreamGetFlags((CUstream)handle->stream, &flags);
+    if (result != CUDA_SUCCESS)
+        return from_driver(result);
+    status = prepare_kernel(handle, SPMM_KERNEL);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+
+    if (plan.scatter) {
+        p->operation = NVK_SPMV_SCALE_OUTPUT;
+        p->task_count = plan.output_tasks;
+        status = launch_sparse_kernel(handle, SPMM_KERNEL, p, p->task_count);
+        if (status != CUSPARSE_STATUS_SUCCESS || !p->nonzeros)
+            return status;
+    }
+    p->operation = plan.scatter ? NVK_SPMV_SCATTER : NVK_SPMV_DOT;
+    p->task_count = plan.compute_tasks;
+    return launch_sparse_kernel(handle, SPMM_KERNEL, p, p->task_count);
 }

@@ -1,32 +1,6 @@
 #include "spmv_abi.h"
 
-#define DEVICE static __attribute__((device, always_inline)) inline
-
-DEVICE int64_t read_index(uint64_t address, uint64_t position, bool wide) {
-    if (wide)
-        return ((const int64_t *)address)[position];
-    return ((const int32_t *)address)[position];
-}
-
-DEVICE void accumulate(float *address, float value) {
-    asm volatile("red.global.add.f32 [%0], %1;" :: "l"(address), "f"(value) : "memory");
-}
-
-DEVICE void accumulate(double *address, double value) {
-    asm volatile("red.global.add.f64 [%0], %1;" :: "l"(address), "d"(value) : "memory");
-}
-
-DEVICE float scalar(uint64_t address, float value) {
-    if (address)
-        asm volatile("ld.global.f32 %0, [%1];" : "=f"(value) : "l"(address) : "memory");
-    return value;
-}
-
-DEVICE double scalar(uint64_t address, double value) {
-    if (address)
-        asm volatile("ld.global.f64 %0, [%1];" : "=d"(value) : "l"(address) : "memory");
-    return value;
-}
+#include "sparse_device.cuh"
 
 template <typename T>
 DEVICE void spmv(const nvk_cusparse_spmv_params &p) {
@@ -67,13 +41,8 @@ DEVICE void spmv(const nvk_cusparse_spmv_params &p) {
                         continue;
                     if (scatter)
                         accumulate(y + col, coefficient * values[position]);
-                    else {
-                        const T term = values[position] * x[col] - compensation;
-                        const T total = sum + term;
-                        compensation = __builtin_isfinite(total)
-                            ? (total - sum) - term : T(0);
-                        sum = total;
-                    }
+                    else
+                        add_term(values[position] * x[col], sum, compensation);
                 }
             }
         }

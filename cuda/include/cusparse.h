@@ -76,11 +76,31 @@ typedef enum {
     CUSPARSE_SPMV_SELL_ALG1 = 5
 } cusparseSpMVAlg_t;
 
+typedef enum {
+    CUSPARSE_ORDER_COL = 1,
+    CUSPARSE_ORDER_ROW = 2
+} cusparseOrder_t;
+
+typedef enum {
+    CUSPARSE_SPMM_ALG_DEFAULT = 0,
+    CUSPARSE_SPMM_COO_ALG1 = 1,
+    CUSPARSE_SPMM_COO_ALG2 = 2,
+    CUSPARSE_SPMM_COO_ALG3 = 3,
+    CUSPARSE_SPMM_COO_ALG4 = 5,
+    CUSPARSE_SPMM_CSR_ALG1 = 4,
+    CUSPARSE_SPMM_CSR_ALG2 = 6,
+    CUSPARSE_SPMM_CSR_ALG3 = 12,
+    CUSPARSE_SPMM_BLOCKED_ELL_ALG1 = 13,
+    CUSPARSE_SPMM_BSR_ALG1 = 14
+} cusparseSpMMAlg_t;
+
 typedef struct cusparseContext *cusparseHandle_t;
 typedef struct cusparseSpMatDescr *cusparseSpMatDescr_t;
 typedef const struct cusparseSpMatDescr *cusparseConstSpMatDescr_t;
 typedef struct cusparseDnVecDescr *cusparseDnVecDescr_t;
 typedef const struct cusparseDnVecDescr *cusparseConstDnVecDescr_t;
+typedef struct cusparseDnMatDescr *cusparseDnMatDescr_t;
+typedef const struct cusparseDnMatDescr *cusparseConstDnMatDescr_t;
 
 cusparseStatus_t CUSPARSEAPI cusparseCreate(cusparseHandle_t *handle);
 cusparseStatus_t CUSPARSEAPI cusparseDestroy(cusparseHandle_t handle);
@@ -157,6 +177,29 @@ cusparseStatus_t CUSPARSEAPI cusparseConstDnVecGetValues(cusparseConstDnVecDescr
     const void **values);
 cusparseStatus_t CUSPARSEAPI cusparseDnVecSetValues(cusparseDnVecDescr_t vector, void *values);
 
+cusparseStatus_t CUSPARSEAPI cusparseSpMatGetStridedBatch(cusparseConstSpMatDescr_t matrix,
+    int *batch_count);
+cusparseStatus_t CUSPARSEAPI cusparseCsrSetStridedBatch(cusparseSpMatDescr_t matrix,
+    int batch_count, int64_t offset_stride, int64_t data_stride);
+cusparseStatus_t CUSPARSEAPI cusparseCreateDnMat(cusparseDnMatDescr_t *matrix,
+    int64_t rows, int64_t columns, int64_t ld, void *values, cudaDataType type, cusparseOrder_t order);
+cusparseStatus_t CUSPARSEAPI cusparseCreateConstDnMat(cusparseConstDnMatDescr_t *matrix,
+    int64_t rows, int64_t columns, int64_t ld, const void *values, cudaDataType type, cusparseOrder_t order);
+cusparseStatus_t CUSPARSEAPI cusparseDestroyDnMat(cusparseConstDnMatDescr_t matrix);
+cusparseStatus_t CUSPARSEAPI cusparseDnMatGet(cusparseDnMatDescr_t matrix, int64_t *rows,
+    int64_t *columns, int64_t *ld, void **values, cudaDataType *type, cusparseOrder_t *order);
+cusparseStatus_t CUSPARSEAPI cusparseConstDnMatGet(cusparseConstDnMatDescr_t matrix,
+    int64_t *rows, int64_t *columns, int64_t *ld, const void **values,
+    cudaDataType *type, cusparseOrder_t *order);
+cusparseStatus_t CUSPARSEAPI cusparseDnMatGetValues(cusparseDnMatDescr_t matrix, void **values);
+cusparseStatus_t CUSPARSEAPI cusparseConstDnMatGetValues(cusparseConstDnMatDescr_t matrix,
+    const void **values);
+cusparseStatus_t CUSPARSEAPI cusparseDnMatSetValues(cusparseDnMatDescr_t matrix, void *values);
+cusparseStatus_t CUSPARSEAPI cusparseDnMatSetStridedBatch(cusparseDnMatDescr_t matrix,
+    int batch_count, int64_t batch_stride);
+cusparseStatus_t CUSPARSEAPI cusparseDnMatGetStridedBatch(cusparseConstDnMatDescr_t matrix,
+    int *batch_count, int64_t *batch_stride);
+
 cusparseStatus_t CUSPARSEAPI cusparseSpMV_bufferSize(
     cusparseHandle_t handle, cusparseOperation_t op, const void *alpha,
     cusparseConstSpMatDescr_t matrix, cusparseConstDnVecDescr_t x, const void *beta,
@@ -169,6 +212,22 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMV(
     cusparseHandle_t handle, cusparseOperation_t op, const void *alpha,
     cusparseConstSpMatDescr_t matrix, cusparseConstDnVecDescr_t x, const void *beta,
     cusparseDnVecDescr_t y, cudaDataType compute, cusparseSpMVAlg_t algorithm, void *workspace);
+
+cusparseStatus_t CUSPARSEAPI cusparseSpMM_bufferSize(
+    cusparseHandle_t handle, cusparseOperation_t op_a, cusparseOperation_t op_b,
+    const void *alpha, cusparseConstSpMatDescr_t a, cusparseConstDnMatDescr_t b,
+    const void *beta, cusparseDnMatDescr_t c, cudaDataType compute,
+    cusparseSpMMAlg_t algorithm, size_t *bytes);
+cusparseStatus_t CUSPARSEAPI cusparseSpMM_preprocess(
+    cusparseHandle_t handle, cusparseOperation_t op_a, cusparseOperation_t op_b,
+    const void *alpha, cusparseConstSpMatDescr_t a, cusparseConstDnMatDescr_t b,
+    const void *beta, cusparseDnMatDescr_t c, cudaDataType compute,
+    cusparseSpMMAlg_t algorithm, void *workspace);
+cusparseStatus_t CUSPARSEAPI cusparseSpMM(
+    cusparseHandle_t handle, cusparseOperation_t op_a, cusparseOperation_t op_b,
+    const void *alpha, cusparseConstSpMatDescr_t a, cusparseConstDnMatDescr_t b,
+    const void *beta, cusparseDnMatDescr_t c, cudaDataType compute,
+    cusparseSpMMAlg_t algorithm, void *workspace);
 
 #ifdef __cplusplus
 }

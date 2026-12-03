@@ -379,6 +379,7 @@ required_build_files=(
     async_memory
     fft
     cusparse_spmv
+    cusparse_spmm
     make_nvfatbin
     host_register
 )
@@ -525,6 +526,8 @@ copy_source cuda/tests/library_streams.c tests/library_streams.c
 copy_source cuda/tests/async_memory.cu tests/async_memory.cu
 copy_source cuda/tests/fft.c tests/fft.c
 copy_source cuda/tests/cusparse_spmv.c tests/cusparse_spmv.c
+copy_source cuda/tests/cusparse_spmm.c tests/cusparse_spmm.c
+copy_source cuda/tests/cusparse_test_util.h tests/cusparse_test_util.h
 copy_source cuda/cusparse_api.c cuda/cusparse_api.c
 copy_source cuda/tests/clang_host_compat.h tests/clang_host_compat.h
 copy_source cuda/tests/make_nvfatbin.c tests/make_nvfatbin.c
@@ -630,7 +633,8 @@ done
 for fft_script in build_cubin.sh build_ptx.sh; do
     copy_source "cuda/kernels/cufft/$fft_script" "cuda/kernels/cufft/$fft_script" 755
 done
-for file in spmv.cu spmv_abi.h spmv.ptx spmv.sm_86.cubin README.md; do
+for file in spmv.cu spmv_abi.h spmv.ptx spmv.sm_86.cubin \
+    spmm.cu spmm_abi.h spmm.ptx spmm.sm_86.cubin sparse_device.cuh README.md; do
     copy_source "cuda/kernels/cusparse/$file" "cuda/kernels/cusparse/$file"
 done
 copy_source cuda/kernels/cusparse/rebuild-spmv.sh cuda/kernels/cusparse/rebuild-spmv.sh 755
@@ -1030,12 +1034,20 @@ verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32.sm_86.cubin" \
     4773b3579c13348ff10f35015cdd70b22ad06a890408459d362f91641933b542
 spmv_fixture="$REPO_ROOT/cuda/kernels/cusparse/spmv"
 verify_nvptx_fixture "$spmv_fixture.ptx" nvk_cusparse_spmv
-verify_sha256 "$spmv_fixture.ptx" de2661d8b6b078a6854529679b9cae05c1f823789532dd7dedb86cb8b8189021
-verify_sha256 "$spmv_fixture.sm_86.cubin" 47be970a72b5508146c7953fa1363ede7b54502249bc030548f78a23d5ef937a
+verify_sha256 "$spmv_fixture.ptx" 82712766492255a9ad974ef8c3ef6f86de72e2a50dd08f456492166fd2560181
+verify_sha256 "$spmv_fixture.sm_86.cubin" 95d369700143d66d436ac73fde4ffd018883c96a16bb08c3cad95846c92f76a1
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cusparse_spmv --parameter-size 120 \
     --ptx "$spmv_fixture.ptx" --cubin "$spmv_fixture.sm_86.cubin" ||
     fail 'cuSPARSE SpMV PTX/cubin ABI verification failed'
+spmm_fixture="$REPO_ROOT/cuda/kernels/cusparse/spmm"
+verify_nvptx_fixture "$spmm_fixture.ptx" nvk_cusparse_spmm
+verify_sha256 "$spmm_fixture.ptx" a130fa4d72a3e7ef32c708115b364d1bdecb4eee6231e60a367541ad6d2dcc20
+verify_sha256 "$spmm_fixture.sm_86.cubin" 307c7a386bab1c5b1eade5aa796c014d6d1792fb3946b5c09933571b50dd8704
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cusparse_spmm --parameter-size 200 \
+    --ptx "$spmm_fixture.ptx" --cubin "$spmm_fixture.sm_86.cubin" ||
+    fail 'cuSPARSE SpMM PTX/cubin ABI verification failed'
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cufft/fft_kernels.ptx" nvk_cufft_radix2_stage
 verify_sha256 "$REPO_ROOT/cuda/kernels/cufft/fft_kernels.sm_86.cubin" \
     35542b0494b8a64eb71912d033ddd3ea67e3b04ef95d179b7a744246d6b6bc4b
@@ -1079,9 +1091,10 @@ cat > "$package_root/README.txt" <<'EOF'
 NVK CUDA Compatibility SDK for Intel macOS
 
 This experimental SDK provides limited CUDA Driver and Runtime APIs, cuBLAS,
-descriptor-based cuBLASLt matrix multiplication, cuSPARSE real CSR/CSC SpMV,
-cuFFT single-precision 1D transforms, a limited NVRTC-compatible compiler API, and cuDNN-compatible FP32
-convolution, pooling, softmax and operation graphs. A limited nvJitLink API
+descriptor-based cuBLASLt matrix multiplication, cuSPARSE real CSR/CSC SpMV
+and strided-batch SpMM, cuFFT single-precision 1D transforms, a limited
+NVRTC-compatible compiler API, and cuDNN-compatible FP32 convolution, pooling,
+softmax and operation graphs. A limited nvJitLink API
 adapter supports PTX linking and device-LTO linking through an isolated worker.
 It is for native x86_64 macOS host programs that load compatible NVIDIA sm_86 cubins. Its GPU
 backend is a native NVIDIA NVK Vulkan ICD. An SDK-local renderer may be a
@@ -1152,12 +1165,13 @@ From this extracted directory, run:
   ./bin/async_memory
   ./bin/fft
   ./bin/cusparse_spmv
+  ./bin/cusparse_spmm
   ./bin/host_register ./cuda/kernels/vector_add.sm_86.cubin
 
 Each executable has an @loader_path runpath to the libraries in ./bin.
 The cuBLAS, cuDNN, cuFFT and cuSPARSE libraries find their default fixtures
-relative to the installed libraries. NVK_CUFFT_CUBIN and
-NVK_CUSPARSE_SPMV_CUBIN override their respective image paths.
+relative to the installed libraries. NVK_CUFFT_CUBIN, NVK_CUSPARSE_SPMV_CUBIN
+and NVK_CUSPARSE_SPMM_CUBIN override their respective image paths.
 The driver library opens the NVK ICD directly. Selection priority is an
 explicit ICD path passed to context creation, CUDA_VK_ICD_LIBRARY, the SDK's
 ../renderer/libvulkan_nouveau.dylib when bundled, then
@@ -1663,14 +1677,22 @@ for relative_file in \
     include/cublasLt.h \
     bin/libcusparse_nvk.dylib \
     bin/cusparse_spmv \
+    bin/cusparse_spmm \
     include/cusparse.h \
     include/library_types.h \
     tests/cusparse_spmv.c \
+    tests/cusparse_spmm.c \
+    tests/cusparse_test_util.h \
     cuda/cusparse_api.c \
     cuda/kernels/cusparse/spmv.cu \
     cuda/kernels/cusparse/spmv_abi.h \
     cuda/kernels/cusparse/spmv.ptx \
     cuda/kernels/cusparse/spmv.sm_86.cubin \
+    cuda/kernels/cusparse/spmm.cu \
+    cuda/kernels/cusparse/spmm_abi.h \
+    cuda/kernels/cusparse/spmm.ptx \
+    cuda/kernels/cusparse/spmm.sm_86.cubin \
+    cuda/kernels/cusparse/sparse_device.cuh \
     cuda/kernels/cusparse/README.md \
     cuda/kernels/cusparse/rebuild-spmv.sh \
     include/cublas_v2.h \

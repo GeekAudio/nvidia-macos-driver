@@ -892,7 +892,8 @@ bool nvk_cusparse_overlaps(const void *a, size_t as, const void *b, size_t bs)
     return left <= right ? right - left < as : left - right < bs;
 }
 
-static bool kernel_path(char path[PATH_MAX], const char *environment, const char *fixture)
+bool nvk_cusparse_kernel_path(char path[PATH_MAX], const char *environment,
+                              const char *fixture)
 {
     const char *override = getenv(environment);
     if (override && *override) {
@@ -940,7 +941,8 @@ static cusparseStatus_t prepare_kernel(cusparseHandle_t handle, int index)
     if (kernel->function)
         return CUSPARSE_STATUS_SUCCESS;
     char path[PATH_MAX];
-    if (!kernel_path(path, metadata[index].environment, metadata[index].fixture))
+    if (!nvk_cusparse_kernel_path(path, metadata[index].environment,
+                                  metadata[index].fixture))
         return CUSPARSE_STATUS_NOT_SUPPORTED;
     SparseKernel loaded = {0};
     CUresult result = cuModuleLoad(&loaded.module, path);

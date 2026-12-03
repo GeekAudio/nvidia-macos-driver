@@ -2,17 +2,13 @@
 #include "cuda_subset.h"
 #include "cusparse_internal.h"
 
-#include <dlfcn.h>
 #include <limits.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
 
 enum { BSRMM_EXPANSION_THREADS = 256, BSRMM_VALUE_THREADS = 128 };
 
@@ -80,32 +76,6 @@ static bool bsrmm_read_host_scalar(const void *pointer, size_t width)
         copied == width;
 }
 
-static bool bsrmm_kernel_path(char path[PATH_MAX])
-{
-    const char *override = getenv("NVK_CUSPARSE_BSRMM_CUBIN");
-    if (override && *override) {
-        if (strlen(override) >= PATH_MAX || access(override, R_OK) != 0)
-            return false;
-        memcpy(path, override, strlen(override) + 1);
-        return true;
-    }
-    Dl_info info;
-    if (!dladdr((const void *)(uintptr_t)cusparseSbsrmm, &info) || !info.dli_fname)
-        return false;
-    const char *slash = strrchr(info.dli_fname, '/');
-    if (!slash || slash - info.dli_fname >= PATH_MAX)
-        return false;
-    const char *const prefixes[] = {"../kernels/cusparse", "kernels/cusparse"};
-    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
-        const int written = snprintf(path, PATH_MAX, "%.*s/%s/%s",
-            (int)(slash - info.dli_fname), info.dli_fname, prefixes[i],
-            "bsrmm_expand.sm_86.cubin");
-        if (written > 0 && written < PATH_MAX && access(path, R_OK) == 0)
-            return true;
-    }
-    return false;
-}
-
 static cusparseStatus_t bsrmm_get_kernels(BsrmmKernelSet **out)
 {
     CUcontext context = NULL;
@@ -143,7 +113,8 @@ static cusparseStatus_t bsrmm_get_kernels(BsrmmKernelSet **out)
         return CUSPARSE_STATUS_ALLOC_FAILED;
     }
     char path[PATH_MAX];
-    if (!bsrmm_kernel_path(path)) {
+    if (!nvk_cusparse_kernel_path(path, "NVK_CUSPARSE_BSRMM_CUBIN",
+                                  "bsrmm_expand.sm_86.cubin")) {
         free(set);
         pthread_mutex_unlock(&bsrmm_kernel_lock);
         return CUSPARSE_STATUS_NOT_SUPPORTED;

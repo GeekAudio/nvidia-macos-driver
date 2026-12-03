@@ -27,10 +27,10 @@ fi
 )
 
 remote=hackintosh-cude
-url=https://github.com/GeekAudio/Hackintosh-cude.git
+url=https://github.com/GeekAudio/Hackintosh-cuda.git
 [[ $(git -C "$repo" remote get-url --all "$remote") == "$url" &&
    $(git -C "$repo" remote get-url --push --all "$remote") == "$url" ]] ||
-  fail 'The hackintosh-cude remote must point to GeekAudio/Hackintosh-cude.'
+  fail 'The hackintosh-cude remote must point to GeekAudio/Hackintosh-cuda.'
 branch=refs/heads/main
 remote_ref=$(git -C "$repo" ls-remote --exit-code "$remote" "$branch")
 parent=${remote_ref%%$'\t'*}
@@ -60,7 +60,7 @@ if [[ $tree == "$(git -C "$repo" rev-parse "$parent^{tree}")" && $previous == "$
   publication=$parent
 else
   publication=$(git -C "$repo" commit-tree "$tree" -p "$parent" \
-    -m "Publish Hackintosh-cude source ${commit:0:12}" \
+    -m "Publish Hackintosh-cuda source ${commit:0:12}" \
     -m "CUDA-Source-Commit: $commit")
 fi
 git -C "$repo" -c credential.helper= -c 'credential.helper=!gh auth git-credential' \

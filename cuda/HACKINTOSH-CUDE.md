@@ -21,8 +21,8 @@ Experimental CUDA and cuDNN compatibility SDK for Intel macOS with NVIDIA `sm_86
 需要 Intel x86-64 macOS、Xcode 命令行工具、Python 3 和 Khronos Vulkan-Headers。GPU 测试需要支持 `VK_NVX_binary_import` 的 NVK 驱动与兼容的 NVIDIA GPU。仓库附带 `sm_86` 测试内核。
 
 ```sh
-git clone https://github.com/GeekAudio/Hackintosh-cude.git
-cd Hackintosh-cude
+git clone https://github.com/GeekAudio/Hackintosh-cuda.git
+cd Hackintosh-cuda
 git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git cuda/build/Vulkan-Headers
 export VULKAN_HEADERS="$PWD/cuda/build/Vulkan-Headers/include"
 make -C cuda

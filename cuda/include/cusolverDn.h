@@ -13,6 +13,7 @@ extern "C" {
 
 typedef struct cusolverDnContext *cusolverDnHandle_t;
 typedef struct cusolverDnParams *cusolverDnParams_t;
+typedef struct syevjInfo *syevjInfo_t;
 
 typedef enum {
     CUSOLVERDN_GETRF = 0,
@@ -133,6 +134,66 @@ cusolverStatus_t CUSOLVERAPI cusolverDnZheevd(
     cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo,
     int n, cuDoubleComplex *a, int lda, double *w, cuDoubleComplex *work,
     int lwork, int *devInfo);
+
+cusolverStatus_t CUSOLVERAPI cusolverDnCreateSyevjInfo(syevjInfo_t *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnDestroySyevjInfo(syevjInfo_t info);
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjSetTolerance(syevjInfo_t info,
+                                                           double tolerance);
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjSetMaxSweeps(syevjInfo_t info,
+                                                           int max_sweeps);
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjSetSortEig(syevjInfo_t info,
+                                                        int sort_eig);
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjGetResidual(
+    cusolverDnHandle_t handle, syevjInfo_t info, double *residual);
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjGetSweeps(
+    cusolverDnHandle_t handle, syevjInfo_t info, int *executed_sweeps);
+
+#define NVK_CUSOLVER_DECLARE_SYEVJ(prefix, scalar, real_scalar) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##_bufferSize( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo, \
+    int n, const scalar *a, int lda, const real_scalar *w, int *lwork, \
+    syevjInfo_t params); \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo, \
+    int n, scalar *a, int lda, real_scalar *w, scalar *work, int lwork, \
+    int *info, syevjInfo_t params)
+
+NVK_CUSOLVER_DECLARE_SYEVJ(Ssyevj, float, float);
+NVK_CUSOLVER_DECLARE_SYEVJ(Dsyevj, double, double);
+NVK_CUSOLVER_DECLARE_SYEVJ(Cheevj, cuComplex, float);
+NVK_CUSOLVER_DECLARE_SYEVJ(Zheevj, cuDoubleComplex, double);
+#undef NVK_CUSOLVER_DECLARE_SYEVJ
+
+#define NVK_CUSOLVER_DECLARE_SYEVJ_BATCHED(prefix, scalar, real_scalar) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##_bufferSize( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo, \
+    int n, const scalar *a, int lda, const real_scalar *w, int *lwork, \
+    syevjInfo_t params, int batchSize); \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo, \
+    int n, scalar *a, int lda, real_scalar *w, scalar *work, int lwork, \
+    int *info, syevjInfo_t params, int batchSize)
+
+NVK_CUSOLVER_DECLARE_SYEVJ_BATCHED(SsyevjBatched, float, float);
+NVK_CUSOLVER_DECLARE_SYEVJ_BATCHED(DsyevjBatched, double, double);
+NVK_CUSOLVER_DECLARE_SYEVJ_BATCHED(CheevjBatched, cuComplex, float);
+NVK_CUSOLVER_DECLARE_SYEVJ_BATCHED(ZheevjBatched, cuDoubleComplex, double);
+#undef NVK_CUSOLVER_DECLARE_SYEVJ_BATCHED
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevBatched_bufferSize(
+    cusolverDnHandle_t handle, cusolverDnParams_t params,
+    cusolverEigMode_t jobz, cublasFillMode_t uplo, int64_t n,
+    cudaDataType dataTypeA, const void *a, int64_t lda,
+    cudaDataType dataTypeW, const void *w, cudaDataType computeType,
+    size_t *workspaceInBytesOnDevice, size_t *workspaceInBytesOnHost,
+    int64_t batchSize);
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevBatched(
+    cusolverDnHandle_t handle, cusolverDnParams_t params,
+    cusolverEigMode_t jobz, cublasFillMode_t uplo, int64_t n,
+    cudaDataType dataTypeA, void *a, int64_t lda, cudaDataType dataTypeW,
+    void *w, cudaDataType computeType, void *bufferOnDevice,
+    size_t workspaceInBytesOnDevice, void *bufferOnHost,
+    size_t workspaceInBytesOnHost, int *info, int64_t batchSize);
 
 
 cusolverStatus_t CUSOLVERAPI cusolverDnXsyevd_bufferSize(

@@ -178,15 +178,35 @@ NVK_DEVICE void eigen_barrier() {
     asm volatile("bar.sync 0;" ::: "memory");
 }
 
+template <typename R>
+NVK_DEVICE void eigen_lassq_add(R value, R *scale, R *sum_squares) {
+    if (value == R(0))
+        return;
+    if (*scale < value) {
+        const R ratio = *scale == R(0) ? R(0) : *scale / value;
+        *sum_squares = R(1) + *sum_squares * ratio * ratio;
+        *scale = value;
+    } else {
+        const R ratio = value / *scale;
+        *sum_squares += ratio * ratio;
+    }
+}
+
 template <typename S>
 NVK_DEVICE void eigen_jacobi(const nvk_cusolver_eigen_params &p) {
     typedef typename eigen_traits<S>::real_type R;
-    if (blockIdx.x != 0 || blockDim.x != NVK_CUSOLVER_EIGEN_THREADS)
+    const bool syevj = (p.flags & NVK_CUSOLVER_EIGEN_FLAG_SYEVJ) != 0;
+    const uint32_t batch_size = syevj && p.batch_size ? p.batch_size : 1;
+    if (blockIdx.x >= batch_size || blockDim.x != NVK_CUSOLVER_EIGEN_THREADS)
         return;
 
-    S *a = (S *)p.a;
-    R *w = (R *)p.w;
-    S *work = (S *)p.work;
+    const uint32_t batch_index = syevj ? blockIdx.x : 0;
+    const uint64_t matrix_stride = (uint64_t)p.n * p.lda;
+    const uint64_t work_stride = p.jobz ? (uint64_t)p.n * p.n : 0;
+    S *a = (S *)(p.a + (uint64_t)batch_index * matrix_stride * sizeof(S));
+    R *w = (R *)(p.w + (uint64_t)batch_index * p.n * sizeof(R));
+    S *work = (S *)(p.work + (uint64_t)batch_index * work_stride * sizeof(S));
+    int32_t *info = (int32_t *)(p.info + (uint64_t)batch_index * sizeof(int32_t));
     __shared__ R rotation[3];
     __shared__ S phase;
     __shared__ uint32_t active;
@@ -194,15 +214,69 @@ NVK_DEVICE void eigen_jacobi(const nvk_cusolver_eigen_params &p) {
     __shared__ uint32_t converged;
     __shared__ uint32_t unconverged;
     __shared__ uint32_t sort_index;
+    __shared__ uint32_t executed_sweeps;
+    __shared__ R matrix_scale;
+    __shared__ R matrix_sum_squares;
+    __shared__ R residual_scale;
+    __shared__ R residual_sum_squares;
+    __shared__ R tolerance;
 
     if (threadIdx.x == 0) {
-        *((int32_t *)p.info) = 0;
+        *info = 0;
         converged = 1;
         unconverged = 0;
+        executed_sweeps = 0;
+        residual_scale = residual_sum_squares = R(0);
+        tolerance = syevj ? (R)p.tolerance : eigen_traits<S>::epsilon();
+        if (syevj) {
+            matrix_scale = matrix_sum_squares = R(0);
+            residual_scale = residual_sum_squares = R(0);
+            for (uint32_t column = 0; column < p.n; ++column) {
+                for (uint32_t row = 0; row < p.n; ++row) {
+                    S element = eigen_symmetric_get(a, p.lda, p.uplo,
+                                                    row, column);
+                    if (row == column)
+                        element = eigen_traits<S>::from_real(
+                            eigen_traits<S>::real(element));
+                    const R magnitude = eigen_traits<S>::magnitude(element);
+                    eigen_lassq_add(magnitude, &matrix_scale,
+                                    &matrix_sum_squares);
+                }
+            }
+            for (uint32_t row = 0; row < p.n; ++row) {
+                for (uint32_t column = row + 1; column < p.n; ++column) {
+                    const R magnitude = eigen_traits<S>::magnitude(
+                        eigen_symmetric_get(a, p.lda, p.uplo, row, column));
+                    eigen_lassq_add(magnitude, &residual_scale,
+                                    &residual_sum_squares);
+                    eigen_lassq_add(magnitude, &residual_scale,
+                                    &residual_sum_squares);
+                }
+            }
+            if (matrix_scale == R(0)) {
+                converged = residual_scale == R(0);
+            } else if (residual_scale == R(0)) {
+                converged = 1;
+            } else {
+                const R relative_residual =
+                    (residual_scale / matrix_scale) *
+                    eigen_traits<S>::sqrt(residual_sum_squares /
+                                          matrix_sum_squares);
+                converged = tolerance == R(0) ? residual_scale == R(0) :
+                    relative_residual <= tolerance;
+            }
+        }
     }
     eigen_barrier<S>();
-    if (p.n == 0)
+    if (p.n == 0) {
+        if (threadIdx.x == 0) {
+            if (p.residual)
+                *((double *)p.residual) = 0.0;
+            if (p.sweeps)
+                *((int32_t *)p.sweeps) = 0;
+        }
         return;
+    }
 
     if (p.jobz) {
         const uint64_t elements = (uint64_t)p.n * p.n;
@@ -216,7 +290,9 @@ NVK_DEVICE void eigen_jacobi(const nvk_cusolver_eigen_params &p) {
         eigen_barrier<S>();
     }
 
-    for (uint32_t sweep = 0; sweep < 64; ++sweep) {
+    const uint32_t max_sweeps = syevj ? p.max_sweeps : 64;
+    for (uint32_t sweep = 0; sweep < max_sweeps &&
+         (!syevj || !converged); ++sweep) {
         if (threadIdx.x == 0)
             active = sweep_changed = 0;
         eigen_barrier<S>();
@@ -239,7 +315,8 @@ NVK_DEVICE void eigen_jacobi(const nvk_cusolver_eigen_params &p) {
                     const R scaled_magnitude =
                         scale == R(0) ? R(0) : magnitude / scale;
                     if (scale > R(0) &&
-                        scaled_magnitude > eigen_traits<S>::epsilon()) {
+                        (syevj ? magnitude > R(0) && scaled_magnitude > R(0) :
+                         scaled_magnitude > eigen_traits<S>::epsilon())) {
                         const R tau = ((aqq / scale) - (app / scale)) /
                                       (R(2) * scaled_magnitude);
                         const R abs_tau = tau < R(0) ? -tau : tau;
@@ -331,17 +408,44 @@ NVK_DEVICE void eigen_jacobi(const nvk_cusolver_eigen_params &p) {
             }
         }
 
-        if (threadIdx.x == 0 && sweep_changed == 0)
-            converged = 1;
-        else if (threadIdx.x == 0)
-            converged = 0;
+        if (threadIdx.x == 0) {
+            executed_sweeps = sweep + 1;
+            if (syevj) {
+                residual_scale = residual_sum_squares = R(0);
+                for (uint32_t row = 0; row < p.n; ++row) {
+                    for (uint32_t column = row + 1; column < p.n; ++column) {
+                        const R magnitude = eigen_traits<S>::magnitude(
+                            eigen_symmetric_get(a, p.lda, p.uplo,
+                                                row, column));
+                        eigen_lassq_add(magnitude, &residual_scale,
+                                        &residual_sum_squares);
+                        eigen_lassq_add(magnitude, &residual_scale,
+                                        &residual_sum_squares);
+                    }
+                }
+                if (matrix_scale == R(0)) {
+                    converged = residual_scale == R(0);
+                } else if (residual_scale == R(0)) {
+                    converged = 1;
+                } else {
+                    const R relative_residual =
+                        (residual_scale / matrix_scale) *
+                        eigen_traits<S>::sqrt(residual_sum_squares /
+                                              matrix_sum_squares);
+                    converged = tolerance == R(0) ? residual_scale == R(0) :
+                        relative_residual <= tolerance;
+                }
+            } else {
+                converged = sweep_changed == 0;
+            }
+        }
         eigen_barrier<S>();
         if (converged)
             break;
     }
 
     /* Count residual off-diagonals after the bounded cyclic iteration. */
-    if (threadIdx.x == 0) {
+    if (threadIdx.x == 0 && !syevj) {
         uint32_t remaining = 0;
         for (uint32_t row = 0; row < p.n; ++row) {
             const R diagonal = eigen_traits<S>::magnitude(
@@ -365,8 +469,10 @@ NVK_DEVICE void eigen_jacobi(const nvk_cusolver_eigen_params &p) {
     }
     eigen_barrier<S>();
 
-    /* Selection-sort the diagonal, swapping eigenvector columns in work. */
-    for (uint32_t column = 0; column < p.n; ++column) {
+    /* Single-matrix syevj is always ordered; batched ordering is configurable. */
+    const bool sort_eigenvalues = !syevj ||
+        !(p.flags & NVK_CUSOLVER_EIGEN_FLAG_BATCHED) || p.sort_eig;
+    for (uint32_t column = 0; sort_eigenvalues && column < p.n; ++column) {
         if (threadIdx.x == 0) {
             uint32_t best = column;
             R minimum = eigen_traits<S>::real(eigen_symmetric_get(
@@ -407,7 +513,18 @@ NVK_DEVICE void eigen_jacobi(const nvk_cusolver_eigen_params &p) {
                 a, p.lda, p.uplo, index, index));
             w[index] = value;
         }
-        *((int32_t *)p.info) = converged ? 0 : (int32_t)unconverged;
+        if (syevj) {
+            const R residual = residual_scale == R(0) ? R(0) :
+                residual_scale * eigen_traits<S>::sqrt(residual_sum_squares);
+            unconverged = converged ? 0 : p.n + 1;
+            *info = (int32_t)unconverged;
+            if (p.residual)
+                *((double *)p.residual) = (double)residual;
+            if (p.sweeps)
+                *((int32_t *)p.sweeps) = (int32_t)executed_sweeps;
+        } else {
+            *info = converged ? 0 : (int32_t)unconverged;
+        }
     }
 
     if (p.jobz) {
@@ -436,4 +553,12 @@ extern "C" __attribute__((global)) void nvk_cusolver_dsyevd(
 extern "C" __attribute__((global)) void nvk_cusolver_cheevd(
     nvk_cusolver_eigen_params p) { eigen_jacobi<cuComplex>(p); }
 extern "C" __attribute__((global)) void nvk_cusolver_zheevd(
+    nvk_cusolver_eigen_params p) { eigen_jacobi<cuDoubleComplex>(p); }
+extern "C" __attribute__((global)) void nvk_cusolver_ssyevj(
+    nvk_cusolver_eigen_params p) { eigen_jacobi<float>(p); }
+extern "C" __attribute__((global)) void nvk_cusolver_dsyevj(
+    nvk_cusolver_eigen_params p) { eigen_jacobi<double>(p); }
+extern "C" __attribute__((global)) void nvk_cusolver_cheevj(
+    nvk_cusolver_eigen_params p) { eigen_jacobi<cuComplex>(p); }
+extern "C" __attribute__((global)) void nvk_cusolver_zheevj(
     nvk_cusolver_eigen_params p) { eigen_jacobi<cuDoubleComplex>(p); }

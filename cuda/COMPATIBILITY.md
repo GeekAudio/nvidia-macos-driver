@@ -636,6 +636,16 @@ still need hardware validation.
 
 [GPU fixture](tests/cusolver_eigen_gpu.c) · [Workspace and kernel details](kernels/cusolver/README.md)
 
+The typed Jacobi interfaces `syevj` and `heevj` ran all four scalar types on
+the RTX 3080. The FP32 fixtures also exercised the typed and generic batched
+interfaces, two independent matrices per call, sorted and unsorted output,
+and insufficient workspace. Residual and sweep getters are available for
+the typed single-matrix operations. Cross-context reuse of a Jacobi info
+object currently returns an error. Larger batches still need hardware
+coverage.
+
+[Jacobi hardware fixture](tests/cusolver_syevj_gpu.c)
+
 ### cuBLAS triangular solves
 
 Direct TRSM covers S/D/C/Z. The batched variants take device-resident arrays
@@ -1301,10 +1311,10 @@ PyTorch CUDA objects and the Darwin linker for executables, dylibs and
 bundles. The ABI probe matches five `TensorBase::const_data_ptr` references
 against an Apple Clang C++ object. The patched PyTorch discovery probe loads
 the CUDA Runtime and cuDNN and verifies a 513-element GPU vector result.
-The link comparison over 348 fixed CUDA objects now has 82 unresolved
-symbols. The latest two changes resolved ten cuSOLVER eigenpair references,
-four cuBLAS batched least-squares references and six complex cuSPARSE
-BSRsv2 references. The full `libtorch_cuda` link is pending.
+The link comparison over 348 fixed CUDA objects now has 62 unresolved
+symbols. The latest change resolved 20 cuSOLVER references covering
+Jacobi eigensolvers, batched eigensolvers and their info objects. The
+full `libtorch_cuda` link is pending.
 [Build and test](tests/pytorch-toolchain/README.md)
 
 ### PyTorch ATen Hardshrink

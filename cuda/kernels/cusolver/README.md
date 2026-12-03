@@ -141,9 +141,16 @@ types and real eigenvalues. Invalid arguments use the generic API's
 `info` positions.
 
 Run `./cuda/kernels/cusolver/rebuild-eigen.sh` to regenerate and statically
-verify the four 48-byte launch entries. `make -C cuda test-cusolver-eigen-static`
+verify the eight 88-byte launch entries. `make -C cuda test-cusolver-eigen-static`
 checks the NVIDIA typed and generic ABI, local declarations, CPU oracle, host API source,
 and generated image without launching a GPU. `make -C cuda test-cusolver-eigen`
 is the numerical GPU fixture; it checks both triangles, vector/no-vector
 modes, sorted eigenvalues, residuals, orthogonality, and padding for all four
-precisions. The static and CPU checks do not prove runtime GPU behavior.
+precisions.
+
+The typed `syevj` and `heevj` and their batched variants expose tolerance,
+maximum sweeps, and batch sorting through an `syevjInfo` object. The single
+matrix variants also report residual and sweep count. `XsyevBatched` uses
+the generic typed byte-workspace interface and always sorts the results.
+`make -C cuda test-cusolver-syevj` checks the four typed single matrix calls
+and FP32 typed and generic batches.

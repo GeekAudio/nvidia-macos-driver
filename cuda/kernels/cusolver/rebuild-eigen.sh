@@ -37,9 +37,11 @@ fi
 
 "$PTXJIT" "$NVJITLINK" "$TEMP_DIR/eigen.ptx" "$TEMP_DIR/eigen.sm_86.cubin"
 for entry in nvk_cusolver_ssyevd nvk_cusolver_dsyevd \
-             nvk_cusolver_cheevd nvk_cusolver_zheevd; do
+             nvk_cusolver_cheevd nvk_cusolver_zheevd \
+             nvk_cusolver_ssyevj nvk_cusolver_dsyevj \
+             nvk_cusolver_cheevj nvk_cusolver_zheevj; do
     python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
-        --entry "$entry" --parameter-size 48 \
+        --entry "$entry" --parameter-size 88 \
         --ptx "$TEMP_DIR/eigen.ptx" --cubin "$TEMP_DIR/eigen.sm_86.cubin"
 done
 

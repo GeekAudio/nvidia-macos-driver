@@ -513,6 +513,7 @@ required_build_files=(
     cusolver_complex_unmqr_gpu
     cusolver_eigen_gpu
     cusolver_eigen_oracle_test
+    cusolver_syevj_gpu
     cusolver_orgqr
     cusolver_ormqr
     make_nvfatbin
@@ -980,6 +981,7 @@ copy_source cuda/tests/cusolver_complex_lu_oracle.c tests/cusolver_complex_lu_or
 copy_source cuda/tests/cusolver_complex_lu_oracle.h tests/cusolver_complex_lu_oracle.h
 copy_source cuda/tests/cusolver_complex_lu_oracle_test.c tests/cusolver_complex_lu_oracle_test.c
 for file in cusolver_eigen_gpu.c cusolver_eigen_official_abi.c \
+    cusolver_syevj_gpu.c cusolver_syevj_official_abi.c cusolver_syevj_oracle_test.py \
     cusolver_eigen_oracle.c cusolver_eigen_oracle.h \
     cusolver_eigen_oracle_test.c cusolver_eigen_fixture.h; do
     copy_source "cuda/tests/$file" "tests/$file"
@@ -1715,13 +1717,15 @@ verify_nvptx_fixture() {
 }
 
 eigen_fixture="$REPO_ROOT/cuda/kernels/cusolver/eigen"
-verify_sha256 "$eigen_fixture.ptx" a01679bd6d0ede6717a07310036dba2471707a74a99326111b7ed1c68a4222b7
-verify_sha256 "$eigen_fixture.sm_86.cubin" f5342375efea27f8233fff2e3d8303fe7e1ef6694f151ff1ca0393e193128114
+verify_sha256 "$eigen_fixture.ptx" 4eef2e3e86305e7cddc976619f0b8833750d077851e9eeae5062216a536a21e6
+verify_sha256 "$eigen_fixture.sm_86.cubin" 20391e9c766c5d6ab555727cd6a31498dd52589549ae8d9543d5b9de3594ae07
 for entry in nvk_cusolver_ssyevd nvk_cusolver_dsyevd \
-             nvk_cusolver_cheevd nvk_cusolver_zheevd; do
+             nvk_cusolver_cheevd nvk_cusolver_zheevd \
+             nvk_cusolver_ssyevj nvk_cusolver_dsyevj \
+             nvk_cusolver_cheevj nvk_cusolver_zheevj; do
     verify_nvptx_fixture "$eigen_fixture.ptx" "$entry" 8
     python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
-        --entry "$entry" --parameter-size 48 \
+        --entry "$entry" --parameter-size 88 \
         --ptx "$eigen_fixture.ptx" --cubin "$eigen_fixture.sm_86.cubin" ||
         fail "cuSOLVER eigen PTX/cubin ABI verification failed: $entry"
 done

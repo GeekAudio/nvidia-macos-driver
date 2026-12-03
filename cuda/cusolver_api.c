@@ -13,6 +13,7 @@
 
 #include <dlfcn.h>
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -33,6 +34,8 @@ enum solver_kernel {
     QR_COPY_C32, QR_COPY_C64, QR_UNGQR_C32, QR_UNGQR_C64,
     QR_UNMQR_C32, QR_UNMQR_C64,
     EIGEN_S32, EIGEN_S64, EIGEN_C32, EIGEN_C64,
+    EIGEN_JACOBI_S32, EIGEN_JACOBI_S64,
+    EIGEN_JACOBI_C32, EIGEN_JACOBI_C64,
     SOLVER_KERNEL_COUNT
 };
 
@@ -143,7 +146,11 @@ static const struct {
             [EIGEN_S32] = "nvk_cusolver_ssyevd",
             [EIGEN_S64] = "nvk_cusolver_dsyevd",
             [EIGEN_C32] = "nvk_cusolver_cheevd",
-            [EIGEN_C64] = "nvk_cusolver_zheevd"
+            [EIGEN_C64] = "nvk_cusolver_zheevd",
+            [EIGEN_JACOBI_S32] = "nvk_cusolver_ssyevj",
+            [EIGEN_JACOBI_S64] = "nvk_cusolver_dsyevj",
+            [EIGEN_JACOBI_C32] = "nvk_cusolver_cheevj",
+            [EIGEN_JACOBI_C64] = "nvk_cusolver_zheevj"
         }
     }
 };
@@ -165,9 +172,24 @@ struct cusolverDnParams {
     struct cusolverDnParams *next;
 };
 
+struct syevjInfo {
+    struct syevjInfo *next;
+    double tolerance;
+    int tolerance_set;
+    int max_sweeps;
+    int sort_eig;
+    CUcontext device_context;
+    unsigned long long device_context_id;
+    CUdeviceptr device_residual;
+    CUdeviceptr device_sweeps;
+    int last_was_batched;
+};
+
 static cusolverDnHandle_t handles;
 static cusolverDnParams_t parameters;
 static pthread_mutex_t parameters_lock = PTHREAD_MUTEX_INITIALIZER;
+static syevjInfo_t syevj_infos;
+static pthread_mutex_t syevj_infos_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static cusolverStatus_t from_driver(CUresult result)
 {
@@ -1177,6 +1199,585 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXsyevd(
                        device_workspace_bytes, variant->matrix_width,
                        variant->eigenvalue_width, variant->kernel,
                        &generic_eigen_arguments, info);
+}
+
+static syevjInfo_t *syevj_info_link(syevjInfo_t candidate)
+{
+    syevjInfo_t *link = &syevj_infos;
+    while (*link && *link != candidate)
+        link = &(*link)->next;
+    return link;
+}
+
+static bool valid_syevj_info(syevjInfo_t info)
+{
+    pthread_mutex_lock(&syevj_infos_lock);
+    const bool valid = *syevj_info_link(info) != NULL;
+    pthread_mutex_unlock(&syevj_infos_lock);
+    return valid;
+}
+
+static cusolverStatus_t ensure_syevj_outputs(cusolverDnHandle_t handle,
+                                              syevjInfo_t info)
+{
+    CUcontext current;
+    unsigned long long context_id;
+    if (cuCtxGetCurrent(&current) != CUDA_SUCCESS || !current ||
+        cuCtxGetId(current, &context_id) != CUDA_SUCCESS)
+        return CUSOLVER_STATUS_NOT_INITIALIZED;
+    if (current != handle->context || context_id != handle->context_id)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    if (info->device_context &&
+        (info->device_context != current ||
+         info->device_context_id != context_id))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    CUdeviceptr residual = info->device_residual;
+    CUdeviceptr sweeps = info->device_sweeps;
+    const bool allocate_residual = !residual;
+    const bool allocate_sweeps = !sweeps;
+    if (!residual) {
+        CUresult result = cuMemAlloc_v2(&residual, sizeof(double));
+        if (result != CUDA_SUCCESS)
+            return from_driver(result);
+    }
+    if (!sweeps) {
+        CUresult result = cuMemAlloc_v2(&sweeps, sizeof(int32_t));
+        if (result != CUDA_SUCCESS) {
+            if (!info->device_residual)
+                (void)cuMemFree_v2(residual);
+            return from_driver(result);
+        }
+    }
+    if (allocate_residual) {
+        const double zero = 0.0;
+        CUresult result = cuMemcpyHtoD_v2(residual, &zero, sizeof(zero));
+        if (result != CUDA_SUCCESS) {
+            if (allocate_sweeps)
+                (void)cuMemFree_v2(sweeps);
+            (void)cuMemFree_v2(residual);
+            return from_driver(result);
+        }
+    }
+    if (allocate_sweeps) {
+        const int32_t zero = 0;
+        CUresult result = cuMemcpyHtoD_v2(sweeps, &zero, sizeof(zero));
+        if (result != CUDA_SUCCESS) {
+            if (allocate_residual)
+                (void)cuMemFree_v2(residual);
+            (void)cuMemFree_v2(sweeps);
+            return from_driver(result);
+        }
+    }
+    info->device_context = current;
+    info->device_context_id = context_id;
+    info->device_residual = residual;
+    info->device_sweeps = sweeps;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnCreateSyevjInfo(syevjInfo_t *out)
+{
+    if (!out)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    *out = NULL;
+    syevjInfo_t info = calloc(1, sizeof(*info));
+    if (!info)
+        return CUSOLVER_STATUS_ALLOC_FAILED;
+    info->max_sweeps = 100;
+    info->sort_eig = 1;
+    pthread_mutex_lock(&syevj_infos_lock);
+    info->next = syevj_infos;
+    syevj_infos = info;
+    pthread_mutex_unlock(&syevj_infos_lock);
+    *out = info;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnDestroySyevjInfo(syevjInfo_t info)
+{
+    pthread_mutex_lock(&syevj_infos_lock);
+    syevjInfo_t *link = syevj_info_link(info);
+    syevjInfo_t found = *link;
+    if (!found) {
+        pthread_mutex_unlock(&syevj_infos_lock);
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    }
+    if (found->device_context) {
+        CUcontext current;
+        unsigned long long context_id;
+        if (cuCtxGetCurrent(&current) != CUDA_SUCCESS ||
+            current != found->device_context ||
+            cuCtxGetId(current, &context_id) != CUDA_SUCCESS ||
+            context_id != found->device_context_id) {
+            pthread_mutex_unlock(&syevj_infos_lock);
+            return CUSOLVER_STATUS_INVALID_VALUE;
+        }
+        if (found->device_residual) {
+            CUresult result = cuMemFree_v2(found->device_residual);
+            if (result != CUDA_SUCCESS) {
+                pthread_mutex_unlock(&syevj_infos_lock);
+                return from_driver(result);
+            }
+            found->device_residual = 0;
+        }
+        if (found->device_sweeps) {
+            CUresult result = cuMemFree_v2(found->device_sweeps);
+            if (result != CUDA_SUCCESS) {
+                pthread_mutex_unlock(&syevj_infos_lock);
+                return from_driver(result);
+            }
+            found->device_sweeps = 0;
+        }
+    }
+    *link = found->next;
+    pthread_mutex_unlock(&syevj_infos_lock);
+    free(found);
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjSetTolerance(syevjInfo_t info,
+                                                           double tolerance)
+{
+    if (!isfinite(tolerance) || tolerance < 0.0)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    pthread_mutex_lock(&syevj_infos_lock);
+    if (!*syevj_info_link(info)) {
+        pthread_mutex_unlock(&syevj_infos_lock);
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    }
+    info->tolerance = tolerance;
+    info->tolerance_set = 1;
+    pthread_mutex_unlock(&syevj_infos_lock);
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjSetMaxSweeps(syevjInfo_t info,
+                                                           int max_sweeps)
+{
+    if (max_sweeps < 0)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    pthread_mutex_lock(&syevj_infos_lock);
+    if (!*syevj_info_link(info)) {
+        pthread_mutex_unlock(&syevj_infos_lock);
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    }
+    info->max_sweeps = max_sweeps;
+    pthread_mutex_unlock(&syevj_infos_lock);
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjSetSortEig(syevjInfo_t info,
+                                                        int sort_eig)
+{
+    if (sort_eig != 0 && sort_eig != 1)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    pthread_mutex_lock(&syevj_infos_lock);
+    if (!*syevj_info_link(info)) {
+        pthread_mutex_unlock(&syevj_infos_lock);
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    }
+    info->sort_eig = sort_eig;
+    pthread_mutex_unlock(&syevj_infos_lock);
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+static cusolverStatus_t syevj_get_output(cusolverDnHandle_t handle,
+                                         syevjInfo_t info, void *out,
+                                         bool residual)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (!out)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    pthread_mutex_lock(&syevj_infos_lock);
+    if (!*syevj_info_link(info)) {
+        pthread_mutex_unlock(&syevj_infos_lock);
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    }
+    if (info->last_was_batched) {
+        pthread_mutex_unlock(&syevj_infos_lock);
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    }
+    if (!info->device_context) {
+        if (residual)
+            *(double *)out = 0.0;
+        else
+            *(int *)out = 0;
+        pthread_mutex_unlock(&syevj_infos_lock);
+        return CUSOLVER_STATUS_SUCCESS;
+    }
+    if (handle->context != info->device_context ||
+        handle->context_id != info->device_context_id) {
+        pthread_mutex_unlock(&syevj_infos_lock);
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    }
+    CUresult result = cuStreamSynchronize(handle->stream);
+    if (result == CUDA_SUCCESS) {
+        result = residual ?
+            cuMemcpyDtoH(out, info->device_residual, sizeof(double)) :
+            cuMemcpyDtoH(out, info->device_sweeps, sizeof(int32_t));
+    }
+    pthread_mutex_unlock(&syevj_infos_lock);
+    return from_driver(result);
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjGetResidual(
+    cusolverDnHandle_t handle, syevjInfo_t info, double *residual)
+{
+    return syevj_get_output(handle, info, residual, true);
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevjGetSweeps(
+    cusolverDnHandle_t handle, syevjInfo_t info, int *executed_sweeps)
+{
+    return syevj_get_output(handle, info, executed_sweeps, false);
+}
+
+struct syevj_config {
+    double tolerance;
+    int tolerance_set;
+    int max_sweeps;
+    int sort_eig;
+    CUdeviceptr residual;
+    CUdeviceptr sweeps;
+};
+
+static cusolverStatus_t syevj_snapshot(cusolverDnHandle_t handle,
+                                       syevjInfo_t info, bool need_outputs,
+                                       struct syevj_config *config)
+{
+    pthread_mutex_lock(&syevj_infos_lock);
+    if (!*syevj_info_link(info)) {
+        pthread_mutex_unlock(&syevj_infos_lock);
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    }
+    cusolverStatus_t status = CUSOLVER_STATUS_SUCCESS;
+    if (need_outputs)
+        status = ensure_syevj_outputs(handle, info);
+    if (status == CUSOLVER_STATUS_SUCCESS) {
+        config->tolerance = info->tolerance;
+        config->tolerance_set = info->tolerance_set;
+        config->max_sweeps = info->max_sweeps;
+        config->sort_eig = info->sort_eig;
+        config->residual = need_outputs ? info->device_residual : 0;
+        config->sweeps = need_outputs ? info->device_sweeps : 0;
+    }
+    pthread_mutex_unlock(&syevj_infos_lock);
+    return status;
+}
+
+static bool jacobi_workspace_elements(int64_t n, int64_t batch_size,
+                                      cusolverEigMode_t jobz,
+                                      size_t *elements)
+{
+    if (n < 0 || batch_size < 1 || batch_size > UINT32_MAX ||
+        (jobz != CUSOLVER_EIG_MODE_NOVECTOR &&
+         jobz != CUSOLVER_EIG_MODE_VECTOR))
+        return false;
+    if (jobz == CUSOLVER_EIG_MODE_NOVECTOR || n == 0) {
+        *elements = 1;
+        return true;
+    }
+    if ((uint64_t)n > SIZE_MAX / (size_t)n)
+        return false;
+    const size_t matrix_elements = (size_t)n * (size_t)n;
+    if ((uint64_t)batch_size > SIZE_MAX / matrix_elements)
+        return false;
+    *elements = matrix_elements * (size_t)batch_size;
+    return *elements <= INT_MAX;
+}
+
+static cusolverStatus_t syevj_buffer_size(cusolverDnHandle_t handle,
+                                           cusolverEigMode_t jobz,
+                                           cublasFillMode_t uplo, int64_t n,
+                                           int64_t lda, int64_t batch_size,
+                                           syevjInfo_t info, int *lwork)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (!lwork || !valid_syevj_info(info) ||
+        (jobz != CUSOLVER_EIG_MODE_NOVECTOR &&
+         jobz != CUSOLVER_EIG_MODE_VECTOR) || !valid_uplo(uplo) ||
+        n < 0 || n > 32768 || lda < (n ? n : 1) || batch_size < 1 ||
+        batch_size > INT_MAX)
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    size_t elements;
+    if ((uint64_t)lda > UINT32_MAX ||
+        !jacobi_workspace_elements(n, batch_size, jobz, &elements))
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    *lwork = (int)elements;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+static bool jacobi_batch_bytes(int64_t n, int64_t lda, int64_t batch_size,
+                               size_t width, size_t *bytes)
+{
+    if (n == 0) {
+        *bytes = 0;
+        return true;
+    }
+    const uint64_t items = (uint64_t)n * (uint64_t)lda;
+    if (batch_size < 1 || items > SIZE_MAX / (size_t)batch_size)
+        return false;
+    const size_t count = (size_t)items * (size_t)batch_size;
+    if (count > SIZE_MAX / width)
+        return false;
+    *bytes = count * width;
+    return true;
+}
+
+static cusolverStatus_t syevj_solve(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo,
+    int64_t n, void *a, int64_t lda, void *w, void *work, int64_t lwork,
+    size_t a_width, size_t w_width, enum solver_kernel kernel,
+    int *dev_info, syevjInfo_t info, int64_t batch_size,
+    int generic_call, int batched_api,
+    const struct syevj_config *generic_config)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (info && !valid_syevj_info(info))
+        return invalid_argument(handle, dev_info, generic_call ? 1 : 10,
+                                a, w, work);
+    if (!generic_config && !info)
+        return invalid_argument(handle, dev_info, generic_call ? 1 : 10,
+                                a, w, work);
+    const struct eigen_argument_positions *args = generic_call ?
+        &generic_eigen_arguments : &legacy_eigen_arguments;
+    const int batch_arg = generic_call ? 16 : 11;
+    if (jobz != CUSOLVER_EIG_MODE_NOVECTOR &&
+        jobz != CUSOLVER_EIG_MODE_VECTOR)
+        return invalid_argument(handle, dev_info, args->jobz, a, w, work);
+    if (!valid_uplo(uplo))
+        return invalid_argument(handle, dev_info, args->uplo, a, w, work);
+    if (n < 0 || n > 32768)
+        return invalid_argument(handle, dev_info, args->n, a, w, work);
+    if (lda < (n ? n : 1) || (uint64_t)lda > UINT32_MAX)
+        return invalid_argument(handle, dev_info, args->lda, a, w, work);
+    if (batch_size < 1 || batch_size > INT_MAX)
+        return invalid_argument(handle, dev_info, batch_arg, a, w, work);
+
+    size_t required_elements;
+    size_t required_a_bytes;
+    if (!a_width || !w_width ||
+        !jacobi_workspace_elements(n, batch_size, jobz,
+                                   &required_elements) ||
+        required_elements > SIZE_MAX / a_width ||
+        !jacobi_batch_bytes(n, lda, batch_size, a_width,
+                            &required_a_bytes))
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    const size_t workspace_bytes = required_elements * a_width;
+    if (lwork < 0 || (uint64_t)lwork * a_width < workspace_bytes)
+        return invalid_argument(handle, dev_info, args->workspace_size, a, w, work);
+
+    size_t eigenvalue_bytes = 0;
+    if ((size_t)n > SIZE_MAX / w_width ||
+        (size_t)n * w_width > SIZE_MAX / (size_t)batch_size)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    eigenvalue_bytes = (size_t)n * w_width * (size_t)batch_size;
+    const size_t actual_work_bytes = (size_t)lwork * a_width;
+    const size_t info_bytes = (size_t)batch_size * sizeof(int);
+    if (!device_span(dev_info, info_bytes, _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    if (required_a_bytes && !device_span(a, required_a_bytes, a_width))
+        return invalid_argument(handle, dev_info, args->matrix, a, w, work);
+    if (!device_span(w, eigenvalue_bytes, w_width))
+        return invalid_argument(handle, dev_info, args->eigenvalues, a, w, work);
+    if (!device_span(work, actual_work_bytes, a_width))
+        return invalid_argument(handle, dev_info, args->workspace, a, w, work);
+    if (overlaps(a, required_a_bytes, w, eigenvalue_bytes) ||
+        overlaps(a, required_a_bytes, work, actual_work_bytes) ||
+        overlaps(w, eigenvalue_bytes, work, actual_work_bytes) ||
+        overlaps(dev_info, info_bytes, a, required_a_bytes) ||
+        overlaps(dev_info, info_bytes, w, eigenvalue_bytes) ||
+        overlaps(dev_info, info_bytes, work, actual_work_bytes))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    struct syevj_config config;
+    if (generic_config) {
+        config = *generic_config;
+    } else {
+        status = syevj_snapshot(handle, info, !batched_api, &config);
+        if (status != CUSOLVER_STATUS_SUCCESS)
+            return status;
+        pthread_mutex_lock(&syevj_infos_lock);
+        info->last_was_batched = batched_api;
+        pthread_mutex_unlock(&syevj_infos_lock);
+    }
+    if (!config.tolerance_set)
+        config.tolerance = w_width == sizeof(float) ?
+            1.1920928955078125e-7 : 2.2204460492503131e-16;
+
+    nvk_cusolver_eigen_params params = {
+        .a = (uintptr_t)a,
+        .w = (uintptr_t)w,
+        .work = (uintptr_t)work,
+        .info = (uintptr_t)dev_info,
+        .n = (uint32_t)n,
+        .lda = (uint32_t)lda,
+        .uplo = uplo == CUBLAS_FILL_MODE_UPPER,
+        .jobz = jobz == CUSOLVER_EIG_MODE_VECTOR,
+        .residual = config.residual,
+        .sweeps = config.sweeps,
+        .tolerance = config.tolerance,
+        .max_sweeps = (uint32_t)config.max_sweeps,
+        .batch_size = (uint32_t)batch_size,
+        .flags = NVK_CUSOLVER_EIGEN_FLAG_SYEVJ |
+            (batched_api ? NVK_CUSOLVER_EIGEN_FLAG_BATCHED : 0),
+        .sort_eig = (uint32_t)config.sort_eig
+    };
+    return launch(handle, EIGEN_IMAGE, kernel, (unsigned int)batch_size,
+                  &params);
+}
+
+#define DEFINE_SYEVJ(prefix, scalar, real_scalar, width, real_width, kernel) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##_bufferSize( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo, \
+    int n, const scalar *a, int lda, const real_scalar *w, int *lwork, \
+    syevjInfo_t params) \
+{ \
+    (void)a; (void)w; \
+    return syevj_buffer_size(handle, jobz, uplo, n, lda, 1, params, lwork); \
+} \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo, \
+    int n, scalar *a, int lda, real_scalar *w, scalar *work, int lwork, \
+    int *info, syevjInfo_t params) \
+{ \
+    return syevj_solve(handle, jobz, uplo, n, a, lda, w, work, lwork, \
+                       width, real_width, kernel, info, params, 1, 0, 0, NULL); \
+}
+
+DEFINE_SYEVJ(Ssyevj, float, float, sizeof(float), sizeof(float), EIGEN_JACOBI_S32)
+DEFINE_SYEVJ(Dsyevj, double, double, sizeof(double), sizeof(double), EIGEN_JACOBI_S64)
+DEFINE_SYEVJ(Cheevj, cuComplex, float, sizeof(cuComplex), sizeof(float), EIGEN_JACOBI_C32)
+DEFINE_SYEVJ(Zheevj, cuDoubleComplex, double, sizeof(cuDoubleComplex), \
+             sizeof(double), EIGEN_JACOBI_C64)
+#undef DEFINE_SYEVJ
+
+#define DEFINE_SYEVJ_BATCHED(prefix, scalar, real_scalar, width, real_width, kernel) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##_bufferSize( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo, \
+    int n, const scalar *a, int lda, const real_scalar *w, int *lwork, \
+    syevjInfo_t params, int batchSize) \
+{ \
+    (void)a; (void)w; \
+    return syevj_buffer_size(handle, jobz, uplo, n, lda, batchSize, params, lwork); \
+} \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo, \
+    int n, scalar *a, int lda, real_scalar *w, scalar *work, int lwork, \
+    int *info, syevjInfo_t params, int batchSize) \
+{ \
+    return syevj_solve(handle, jobz, uplo, n, a, lda, w, work, lwork, \
+                       width, real_width, kernel, info, params, batchSize, \
+                       0, 1, NULL); \
+}
+
+DEFINE_SYEVJ_BATCHED(SsyevjBatched, float, float, sizeof(float), sizeof(float), EIGEN_JACOBI_S32)
+DEFINE_SYEVJ_BATCHED(DsyevjBatched, double, double, sizeof(double), sizeof(double), EIGEN_JACOBI_S64)
+DEFINE_SYEVJ_BATCHED(CheevjBatched, cuComplex, float, sizeof(cuComplex), sizeof(float), EIGEN_JACOBI_C32)
+DEFINE_SYEVJ_BATCHED(ZheevjBatched, cuDoubleComplex, double, sizeof(cuDoubleComplex), \
+                     sizeof(double), EIGEN_JACOBI_C64)
+#undef DEFINE_SYEVJ_BATCHED
+
+static enum solver_kernel jacobi_kernel_for(enum solver_kernel kernel)
+{
+    switch (kernel) {
+    case EIGEN_S32: return EIGEN_JACOBI_S32;
+    case EIGEN_S64: return EIGEN_JACOBI_S64;
+    case EIGEN_C32: return EIGEN_JACOBI_C32;
+    case EIGEN_C64: return EIGEN_JACOBI_C64;
+    default: return SOLVER_KERNEL_COUNT;
+    }
+}
+
+static bool generic_batched_shape(cusolverEigMode_t jobz,
+                                  cublasFillMode_t uplo, int64_t n,
+                                  int64_t lda, int64_t batch_size,
+                                  size_t a_width, size_t *workspace_elements)
+{
+    if ((jobz != CUSOLVER_EIG_MODE_NOVECTOR &&
+         jobz != CUSOLVER_EIG_MODE_VECTOR) || !valid_uplo(uplo) || n < 0 ||
+        n > 32768 || lda < (n ? n : 1) || batch_size < 1 ||
+        batch_size > INT_MAX || (uint64_t)lda > UINT32_MAX)
+        return false;
+    uint64_t elements = (uint64_t)n * (uint64_t)lda;
+    if (batch_size && elements > (uint64_t)INT32_MAX / (uint64_t)batch_size)
+        return false;
+    return jacobi_workspace_elements(n, batch_size, jobz, workspace_elements) &&
+           *workspace_elements <= SIZE_MAX / a_width;
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevBatched_bufferSize(
+    cusolverDnHandle_t handle, cusolverDnParams_t params,
+    cusolverEigMode_t jobz, cublasFillMode_t uplo, int64_t n,
+    cudaDataType data_type_a, const void *a, int64_t lda,
+    cudaDataType data_type_w, const void *w, cudaDataType compute_type,
+    size_t *device_workspace_bytes, size_t *host_workspace_bytes,
+    int64_t batch_size)
+{
+    (void)a;
+    (void)w;
+    if (!device_workspace_bytes || !host_workspace_bytes || !valid_params(params))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    const struct eigen_type_variant *variant = generic_eigen_variant(
+        data_type_a, data_type_w, compute_type);
+    if (!variant)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    size_t elements;
+    if (!generic_batched_shape(jobz, uplo, n, lda, batch_size,
+                               variant->matrix_width, &elements))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    *device_workspace_bytes = elements * variant->matrix_width;
+    *host_workspace_bytes = 0;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevBatched(
+    cusolverDnHandle_t handle, cusolverDnParams_t params,
+    cusolverEigMode_t jobz, cublasFillMode_t uplo, int64_t n,
+    cudaDataType data_type_a, void *a, int64_t lda,
+    cudaDataType data_type_w, void *w, cudaDataType compute_type,
+    void *device_workspace, size_t device_workspace_bytes,
+    void *host_workspace, size_t host_workspace_bytes, int *info,
+    int64_t batch_size)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (!valid_params(params))
+        return invalid_argument(handle, info, 1, a, w, device_workspace);
+    (void)host_workspace;
+    if (host_workspace_bytes)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    const struct eigen_type_variant *variant = generic_eigen_variant(
+        data_type_a, data_type_w, compute_type);
+    if (!variant)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    const enum solver_kernel kernel = jacobi_kernel_for(variant->kernel);
+    const struct syevj_config config = {
+        .tolerance = 0.0,
+        .tolerance_set = 0,
+        .max_sweeps = 100,
+        .sort_eig = 1,
+        .residual = 0,
+        .sweeps = 0
+    };
+    size_t lwork_elements = device_workspace_bytes / variant->matrix_width;
+    if (lwork_elements > INT_MAX)
+        lwork_elements = INT_MAX;
+    return syevj_solve(handle, jobz, uplo, n, a, lda, w, device_workspace,
+                       (int64_t)lwork_elements,
+                       variant->matrix_width, variant->eigenvalue_width,
+                       kernel, info, NULL, batch_size, 1, 1, &config);
 }
 
 cusolverStatus_t CUSOLVERAPI cusolverDnXpotrf_bufferSize(

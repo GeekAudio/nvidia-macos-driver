@@ -29,7 +29,9 @@ Environment:
   NVK_SAVE_COMPILE_TEMPS   Optional directory for host IR, device PTX/cubin and fatbin
 
 Flags such as -I, -D, -U, -include, -isystem, -std= and -O are forwarded to
-both Clang passes. Clang's CUDA runtime wrapper unconditionally includes
+both Clang passes. The -MD/-MMD, -MF, -MT and -MQ options emit a single
+dependency file that includes headers from both passes.
+Clang's CUDA runtime wrapper unconditionally includes
 curand_mtgp32_kernel.h, so CURAND_INCLUDE is required. cuBLAS headers are not
 a global dependency; pass their include directory with -I when needed.
 EOF
@@ -152,6 +154,9 @@ fi
 COMMON_FLAGS=()
 SOURCE_ARG=""
 OUTPUT_ARG=""
+DEP_MODE=""
+DEP_FILE=""
+DEP_TARGETS=()
 END_OPTIONS=0
 
 while (($#)); do
@@ -200,7 +205,29 @@ while (($#)); do
             OUTPUT_ARG="${arg#--output=}"
             [[ -n "$OUTPUT_ARG" ]] || fail "--output path is empty"
             ;;
-        -I|-D|-U|-isystem|-iquote|-idirafter|-include|-imacros|-Xclang|-Xpreprocessor|-Xassembler|-mllvm|-std)
+        -MD|-MMD)
+            DEP_MODE="$arg"
+            ;;
+        -MF|-MT|-MQ)
+            (($#)) || fail "$arg requires an argument"
+            if [[ "$arg" == -MF ]]; then
+                DEP_FILE="$1"
+            else
+                DEP_TARGETS+=("$arg" "$1")
+            fi
+            shift
+            ;;
+        --cuda-gpu-arch=sm_86)
+            ;;
+        --cuda-gpu-arch=*)
+            fail "this SDK compiler builds CUDA device code for sm_86: $arg"
+            ;;
+        -x)
+            (($#)) || fail "$arg requires an argument"
+            [[ "$1" == cuda ]] || fail "expected -x cuda, got -x $1"
+            shift
+            ;;
+        -I|-D|-U|-isystem|-iquote|-idirafter|-include|-imacros|-Xclang|-Xpreprocessor|-Xassembler|-mllvm|-std|-arch|-isysroot)
             (($#)) || fail "$arg requires an argument"
             if [[ "$arg" == -Xclang && ( "$1" == -fgpu-rdc || "$1" == -fcuda-rdc ) ]]; then
                 fail "relocatable device code is not supported by this single-translation-unit tool: -Xclang $1"
@@ -258,6 +285,26 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+DEVICE_DEP_FLAGS=()
+HOST_DEP_FLAGS=()
+if [[ -n "$DEP_MODE" ]]; then
+    DEP_FILE="${DEP_FILE:-$OUTPUT_DIR/${OUTPUT_BASE%.*}.d}"
+    DEP_DIR="$(cd -- "$(dirname -- "$DEP_FILE")" && pwd -P)" ||
+        fail "dependency file directory does not exist: $DEP_FILE"
+    DEP_FILE="$DEP_DIR/$(basename -- "$DEP_FILE")"
+    if [[ "$DEP_FILE" == "$OUTPUT_PATH" || "$DEP_FILE" == "$SOURCE_PATH" ||
+          ( -e "$DEP_FILE" && ( "$DEP_FILE" -ef "$OUTPUT_PATH" || "$DEP_FILE" -ef "$SOURCE_PATH" ) ) ]]; then
+        fail "dependency file would replace the input source or output object: $DEP_FILE"
+    fi
+    if ((${#DEP_TARGETS[@]} == 0)); then
+        DEP_TARGETS=(-MQ "$OUTPUT_ARG")
+    fi
+    DEVICE_DEP_FLAGS=("$DEP_MODE" -MF "$WORK_DIR/device.d" "${DEP_TARGETS[@]}")
+    HOST_DEP_FLAGS=("$DEP_MODE" -MF "$WORK_DIR/host.d" "${DEP_TARGETS[@]}")
+elif [[ -n "$DEP_FILE" ]] || ((${#DEP_TARGETS[@]})); then
+    fail "dependency file options require -MD or -MMD"
+fi
+
 DEVICE_PRELUDE="$WORK_DIR/device-prelude.h"
 HOST_PRELUDE="$WORK_DIR/host-prelude.h"
 cat > "$DEVICE_PRELUDE" <<'EOF'
@@ -311,7 +358,7 @@ printf 'macOS SDK: %s\nCUDA runtime: %s\nCUDA CRT: %s\nCCCL: %s\n' \
 printf 'Clang CUDA wrapper: %s\nWrapper-required cuRAND headers: %s\n' \
     "$CLANG_CUDA_RUNTIME_WRAPPER" "$CURAND_INCLUDE"
 
-"$CLANG" "${DEVICE_FLAGS[@]}" -S -emit-llvm "$SOURCE_PATH" -o "$WORK_DIR/device.ll"
+"$CLANG" "${DEVICE_FLAGS[@]}" "${DEVICE_DEP_FLAGS[@]}" -S -emit-llvm "$SOURCE_PATH" -o "$WORK_DIR/device.ll"
 "$LLC" -march=nvptx64 -mcpu=sm_86 -mattr=+ptx70 -O=2 \
     -o "$WORK_DIR/device.ptx" "$WORK_DIR/device.ll"
 grep -Fqx '.target sm_86' "$WORK_DIR/device.ptx" ||
@@ -365,7 +412,7 @@ else
     printf 'No PTX .entry found; emitting a host-only object without an embedded GPU image.\n'
 fi
 
-"$CLANG" "${HOST_FLAGS[@]}" -S -emit-llvm "$SOURCE_PATH" -o "$WORK_DIR/host.ll"
+"$CLANG" "${HOST_FLAGS[@]}" "${HOST_DEP_FLAGS[@]}" -S -emit-llvm "$SOURCE_PATH" -o "$WORK_DIR/host.ll"
 
 if ((HAS_DEVICE_ENTRY)); then
     python3 "$ENTRY_CHECKER" --host-ir "$WORK_DIR/host.ll" \
@@ -393,6 +440,38 @@ if [[ -n "${NVK_SAVE_COMPILE_TEMPS:-}" ]]; then
         cp -- "$WORK_DIR/device.sm_86.cubin" "$NVK_SAVE_COMPILE_TEMPS/device.sm_86.cubin"
         cp -- "$WORK_DIR/device.fatbin" "$NVK_SAVE_COMPILE_TEMPS/device.fatbin"
     fi
+fi
+
+if [[ -n "$DEP_MODE" ]]; then
+    python3 - "$WORK_DIR" "$DEVICE_PRELUDE" "$HOST_PRELUDE" <<'PY'
+import os
+import re
+import sys
+from pathlib import Path
+
+work_dir = Path(sys.argv[1])
+
+def escape_prerequisite(path):
+    return re.sub(rb"[ #\t]", lambda match: b"\\" + match[0], os.fsencode(path).replace(b"$", b"$$"))
+
+# Clang emits escaped Make prerequisites, potentially continued on new lines.
+# Preserve their spelling and omit the two headers regenerated on every compile.
+generated = {escape_prerequisite(path) for path in sys.argv[2:]}
+dependencies = {}
+target = None
+for filename in ("device.d", "host.d"):
+    rule = (work_dir / filename).read_bytes().replace(b"\\\n", b" ")
+    dependency_target, colon, inputs = rule.partition(b": ")
+    if not colon or (target is not None and dependency_target != target):
+        sys.exit("compile-cu-object: inconsistent Clang dependency targets")
+    target = dependency_target
+    for path in re.findall(rb"(?:\\.|[^\\\s])+", inputs):
+        if path not in generated:
+            dependencies[path] = None
+
+(work_dir / "dependencies.d").write_bytes(target + b": " + b" ".join(dependencies) + b"\n")
+PY
+    mv -f -- "$WORK_DIR/dependencies.d" "$DEP_FILE"
 fi
 
 mv -f -- "$WORK_DIR/translation-unit.o" "$OUTPUT_PATH"

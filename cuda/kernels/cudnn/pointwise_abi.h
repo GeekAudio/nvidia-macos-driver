@@ -7,7 +7,11 @@
 typedef enum nvk_cudnn_pointwise_kind {
     NVK_CUDNN_POINTWISE_ADD,
     NVK_CUDNN_POINTWISE_MUL,
-    NVK_CUDNN_POINTWISE_RELU_FWD
+    NVK_CUDNN_POINTWISE_RELU_FWD,
+    NVK_CUDNN_POINTWISE_SUB,
+    NVK_CUDNN_POINTWISE_DIV,
+    NVK_CUDNN_POINTWISE_EXP,
+    NVK_CUDNN_POINTWISE_LOG
 } nvk_cudnn_pointwise_kind;
 
 typedef struct nvk_cudnn_pointwise_params {

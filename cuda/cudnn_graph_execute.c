@@ -1029,6 +1029,19 @@ static uint32_t pointwise_storage(cudnnDataType_t type)
   }
 }
 
+static bool pointwise_mode_uses_b(cudnnPointwiseMode_t mode)
+{
+  switch (mode) {
+  case CUDNN_POINTWISE_ADD:
+  case CUDNN_POINTWISE_MUL:
+  case CUDNN_POINTWISE_SUB:
+  case CUDNN_POINTWISE_DIV:
+    return true;
+  default:
+    return false;
+  }
+}
+
 static cudnnStatus_t make_pointwise_arguments(
     const nvk_cudnn_graph_node_view *node, pointwise_arguments *arguments)
 {
@@ -1044,10 +1057,23 @@ static cudnnStatus_t make_pointwise_arguments(
   case CUDNN_POINTWISE_RELU_FWD:
     p->kind = NVK_CUDNN_POINTWISE_RELU_FWD;
     break;
+  case CUDNN_POINTWISE_SUB:
+    p->kind = NVK_CUDNN_POINTWISE_SUB;
+    break;
+  case CUDNN_POINTWISE_DIV:
+    p->kind = NVK_CUDNN_POINTWISE_DIV;
+    break;
+  case CUDNN_POINTWISE_EXP:
+    p->kind = NVK_CUDNN_POINTWISE_EXP;
+    break;
+  case CUDNN_POINTWISE_LOG:
+    p->kind = NVK_CUDNN_POINTWISE_LOG;
+    break;
   default:
     return CUDNN_STATUS_NOT_SUPPORTED;
   }
-  const bool binary = p->kind != NVK_CUDNN_POINTWISE_RELU_FWD;
+  const bool binary = pointwise_mode_uses_b(
+      (cudnnPointwiseMode_t)node->pointwise_mode);
   const int rank = node->y.rank;
   if (rank < 3 || rank > 5 || !node->x.present || !node->y.present ||
       node->x.rank != rank || binary != node->b.present ||
@@ -1058,9 +1084,11 @@ static cudnnStatus_t make_pointwise_arguments(
   p->z_type = pointwise_storage(node->y.data_type);
   if (p->x_type == UINT32_MAX || p->b_type == UINT32_MAX || p->z_type == UINT32_MAX)
     return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
-  if (!binary && (node->nan_propagation != 0 && node->nan_propagation != 1))
+  if (p->kind == NVK_CUDNN_POINTWISE_RELU_FWD &&
+      (node->nan_propagation != 0 && node->nan_propagation != 1))
     return CUDNN_STATUS_NOT_SUPPORTED;
-  if (!binary && (isnan(node->relu_lower) || isnan(node->relu_upper) ||
+  if (p->kind == NVK_CUDNN_POINTWISE_RELU_FWD &&
+      (isnan(node->relu_lower) || isnan(node->relu_upper) ||
                   node->relu_lower > node->relu_upper || !isfinite(node->relu_lower_slope)))
     return CUDNN_STATUS_BAD_PARAM;
 

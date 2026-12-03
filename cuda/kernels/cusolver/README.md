@@ -79,3 +79,13 @@ and statically verify the sm_86 image with
 `./cuda/kernels/cusolver/rebuild-geqrf.sh`. The host-side cubin/ABI check does
 not run the kernel; the numerical GPU test is `make -C cuda test-cusolver-qr`
 once its build target is integrated.
+
+## Apply real Householder reflectors
+
+The `Sormqr` and `Dormqr` kernels apply the `geqrf` reflectors to an existing
+matrix from either side, with optional transpose. The kernels preserve the
+destination's column padding. The real conjugate-transpose case uses the
+same reflector order as transpose. Both typed workspace queries return
+zero. Rebuild and verify the sm_86 fixture with
+`./cuda/kernels/cusolver/rebuild-ormqr.sh`. The hardware test compares the
+result against an explicitly formed CPU Q.

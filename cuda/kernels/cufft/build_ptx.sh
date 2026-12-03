@@ -9,4 +9,5 @@ NVPTX_ISA=71 "$REPO_ROOT/cuda/kernels/compile-cu-sm86-ptx.sh" \
     "$SCRIPT_DIR/fft_kernels.cu" "$OUTPUT" \
     -I "$SCRIPT_DIR" \
     -D__device__='__attribute__((device))' \
-    -include __clang_cuda_builtin_vars.h
+    -include __clang_cuda_builtin_vars.h \
+    -Xclang -target-feature -Xclang +ptx71

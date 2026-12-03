@@ -78,6 +78,10 @@ cufftResult CUFFTAPI cufftPlan1d(cufftHandle *plan,
                                  int nx,
                                  cufftType type,
                                  int batch);
+cufftResult CUFFTAPI cufftPlan2d(cufftHandle *plan,
+                                 int nx,
+                                 int ny,
+                                 cufftType type);
 cufftResult CUFFTAPI cufftCreate(cufftHandle *plan);
 cufftResult CUFFTAPI cufftPlanMany(cufftHandle *plan,
                                    int rank,

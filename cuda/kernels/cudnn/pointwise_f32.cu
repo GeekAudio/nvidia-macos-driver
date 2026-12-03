@@ -11,6 +11,13 @@ NVK_DEVICE_INLINE float pointwise_relu(float x, float lower, float upper,
     return x > upper ? upper : x;
 }
 
+NVK_DEVICE_INLINE float pointwise_log(float x)
+{
+    float log2_x;
+    asm volatile("lg2.approx.f32 %0, %1;" : "=f"(log2_x) : "f"(x));
+    return log2_x * 0.6931471805599453f;
+}
+
 extern "C" __global__ void nvk_cudnn_pointwise_f32(
     const float *x,
     const float *b,
@@ -63,12 +70,34 @@ extern "C" __global__ void nvk_cudnn_pointwise_f32(
         return;
     }
 
-    if (mode == NVK_CUDNN_POINTWISE_MUL) {
+    if (mode == NVK_CUDNN_POINTWISE_MUL ||
+        mode == NVK_CUDNN_POINTWISE_SUB ||
+        mode == NVK_CUDNN_POINTWISE_DIV) {
         const uint32_t b_index = coordinate_n * b_stride_n +
                                  coordinate_c * b_stride_c +
                                  coordinate_h * b_stride_h +
                                  coordinate_w * b_stride_w;
-        z[index] = x_value * (alpha2 * b[b_index]);
+        const float b_value = alpha2 * b[b_index];
+        if (mode == NVK_CUDNN_POINTWISE_MUL)
+            z[index] = x_value * b_value;
+        else if (mode == NVK_CUDNN_POINTWISE_SUB)
+            z[index] = nvk_gemm_fma(-alpha2, b[b_index], x_value);
+        else {
+            float quotient;
+            asm volatile("div.rn.f32 %0, %1, %2;"
+                         : "=f"(quotient) : "f"(x_value), "f"(b_value));
+            z[index] = quotient;
+        }
+        return;
+    }
+
+    if (mode == NVK_CUDNN_POINTWISE_EXP) {
+        z[index] = nvk_gemm_exp(x_value);
+        return;
+    }
+
+    if (mode == NVK_CUDNN_POINTWISE_LOG) {
+        z[index] = pointwise_log(x_value);
         return;
     }
 
@@ -98,10 +127,28 @@ extern "C" __global__ void nvk_cudnn_pointwise_strided_v2(
     if (p.kind == NVK_CUDNN_POINTWISE_RELU_FWD) {
         value = pointwise_relu(x, p.relu_lower, p.relu_upper,
                                p.relu_slope, p.propagate_nan);
-    } else {
+    } else if (p.kind == NVK_CUDNN_POINTWISE_ADD ||
+               p.kind == NVK_CUDNN_POINTWISE_MUL ||
+               p.kind == NVK_CUDNN_POINTWISE_SUB ||
+               p.kind == NVK_CUDNN_POINTWISE_DIV) {
         const float b = nvk_gemm_load(p.b, b_offset, p.b_type);
-        value = p.kind == NVK_CUDNN_POINTWISE_ADD
-            ? nvk_gemm_fma(p.alpha2, b, x) : x * (p.alpha2 * b);
+        const float scaled_b = p.alpha2 * b;
+        if (p.kind == NVK_CUDNN_POINTWISE_ADD)
+            value = nvk_gemm_fma(p.alpha2, b, x);
+        else if (p.kind == NVK_CUDNN_POINTWISE_MUL)
+            value = x * scaled_b;
+        else if (p.kind == NVK_CUDNN_POINTWISE_SUB)
+            value = nvk_gemm_fma(-p.alpha2, b, x);
+        else {
+            asm volatile("div.rn.f32 %0, %1, %2;"
+                         : "=f"(value) : "f"(x), "f"(scaled_b));
+        }
+    } else if (p.kind == NVK_CUDNN_POINTWISE_EXP) {
+        value = nvk_gemm_exp(x);
+    } else if (p.kind == NVK_CUDNN_POINTWISE_LOG) {
+        value = pointwise_log(x);
+    } else {
+        value = x;
     }
     nvk_gemm_store(p.z, z_offset, p.z_type, value);
 }

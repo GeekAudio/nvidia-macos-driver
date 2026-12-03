@@ -38,7 +38,7 @@
 	mov.b32 	%r27, 0;
 	mov.b32 	%r28, %r27;
 	@%p2 bra 	$L__BB0_4;
-// %bb.2:                               // %.preheader2
+// %bb.2:                               // %.preheader
 	mov.b32 	%r28, 0;
 	mov.b32 	%r29, %r4;
 $L__BB0_3:                              // =>This Inner Loop Header: Depth=1
@@ -56,7 +56,7 @@ $L__BB0_4:
 	setp.lt.u32 	%p5, %r28, 4;
 	mov.b32 	%r27, 0;
 	mov.b32 	%r25, %r2;
-	@%p5 bra 	$L__BB0_8;
+	@%p5 bra 	$L__BB0_9;
 // %bb.6:
 	and.b32 	%r24, %r28, -4;
 	mov.b32 	%r27, 0;
@@ -77,7 +77,7 @@ $L__BB0_7:                              // =>This Inner Loop Header: Depth=1
 	add.s32 	%r24, %r24, -4;
 	setp.ne.b32 	%p6, %r24, 0;
 	@%p6 bra 	$L__BB0_7;
-$L__BB0_8:
+// %bb.8:
 	setp.eq.b32 	%p7, %r26, 0;
 	@%p7 bra 	$L__BB0_10;
 $L__BB0_9:                              // =>This Inner Loop Header: Depth=1
@@ -475,7 +475,7 @@ $L__BB6_2:
 	mov.b32 	%r27, 0;
 	mov.b32 	%r28, %r27;
 	@%p2 bra 	$L__BB7_4;
-// %bb.2:                               // %.preheader2
+// %bb.2:                               // %.preheader
 	mov.b32 	%r28, 0;
 	mov.b32 	%r29, %r4;
 $L__BB7_3:                              // =>This Inner Loop Header: Depth=1
@@ -493,7 +493,7 @@ $L__BB7_4:
 	setp.lt.u32 	%p5, %r28, 4;
 	mov.b32 	%r27, 0;
 	mov.b32 	%r25, %r2;
-	@%p5 bra 	$L__BB7_8;
+	@%p5 bra 	$L__BB7_9;
 // %bb.6:
 	and.b32 	%r24, %r28, -4;
 	mov.b32 	%r27, 0;
@@ -514,7 +514,7 @@ $L__BB7_7:                              // =>This Inner Loop Header: Depth=1
 	add.s32 	%r24, %r24, -4;
 	setp.ne.b32 	%p6, %r24, 0;
 	@%p6 bra 	$L__BB7_7;
-$L__BB7_8:
+// %bb.8:
 	setp.eq.b32 	%p7, %r26, 0;
 	@%p7 bra 	$L__BB7_10;
 $L__BB7_9:                              // =>This Inner Loop Header: Depth=1
@@ -860,6 +860,104 @@ $L__BB12_2:
 	ld.global.b64 	%rd9, [%rd2];
 	st.global.b64 	[%rd1], %rd9;
 $L__BB13_2:
+	ret;
+                                        // -- End function
+}
+	// .globl	nvk_cufft_transpose     // -- Begin function nvk_cufft_transpose
+.visible .entry nvk_cufft_transpose(
+	.param .u64 .ptr .align 1 nvk_cufft_transpose_param_0,
+	.param .u64 .ptr .align 1 nvk_cufft_transpose_param_1,
+	.param .u32 nvk_cufft_transpose_param_2,
+	.param .u32 nvk_cufft_transpose_param_3,
+	.param .u32 nvk_cufft_transpose_param_4
+)                                       // @nvk_cufft_transpose
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<17>;
+	.reg .b64 	%rd<11>;
+
+// %bb.0:
+	ld.param.b32 	%r4, [nvk_cufft_transpose_param_3];
+	ld.param.b32 	%r3, [nvk_cufft_transpose_param_2];
+	ld.param.b64 	%rd3, [nvk_cufft_transpose_param_0];
+	cvta.to.global.u64 	%rd1, %rd3;
+	ld.param.b64 	%rd4, [nvk_cufft_transpose_param_1];
+	cvta.to.global.u64 	%rd2, %rd4;
+	mov.u32 	%r5, %ctaid.x;
+	ld.param.b32 	%r6, [nvk_cufft_transpose_param_4];
+	mov.u32 	%r7, %ntid.x;
+	mov.u32 	%r8, %tid.x;
+	mad.lo.s32 	%r1, %r5, %r7, %r8;
+	mul.lo.s32 	%r2, %r4, %r3;
+	mul.lo.s32 	%r9, %r2, %r6;
+	setp.ge.u32 	%p1, %r1, %r9;
+	@%p1 bra 	$L__BB14_2;
+// %bb.1:
+	rem.u32 	%r10, %r1, %r2;
+	div.u32 	%r11, %r10, %r4;
+	mul.lo.s32 	%r12, %r11, %r4;
+	sub.s32 	%r13, %r10, %r12;
+	mul.wide.u32 	%rd5, %r1, 8;
+	add.s64 	%rd6, %rd1, %rd5;
+	sub.s32 	%r14, %r1, %r10;
+	add.s32 	%r15, %r14, %r11;
+	mad.lo.s32 	%r16, %r13, %r3, %r15;
+	mul.wide.u32 	%rd7, %r16, 8;
+	add.s64 	%rd8, %rd2, %rd7;
+	ld.global.b32 	%rd9, [%rd6];
+	ld.global.b32 	%rd10, [%rd6+4];
+	st.global.b32 	[%rd8+4], %rd10;
+	st.global.b32 	[%rd8], %rd9;
+$L__BB14_2:
+	ret;
+                                        // -- End function
+}
+	// .globl	nvk_cufft_transpose_z   // -- Begin function nvk_cufft_transpose_z
+.visible .entry nvk_cufft_transpose_z(
+	.param .u64 .ptr .align 1 nvk_cufft_transpose_z_param_0,
+	.param .u64 .ptr .align 1 nvk_cufft_transpose_z_param_1,
+	.param .u32 nvk_cufft_transpose_z_param_2,
+	.param .u32 nvk_cufft_transpose_z_param_3,
+	.param .u32 nvk_cufft_transpose_z_param_4
+)                                       // @nvk_cufft_transpose_z
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<17>;
+	.reg .b64 	%rd<11>;
+
+// %bb.0:
+	ld.param.b32 	%r4, [nvk_cufft_transpose_z_param_3];
+	ld.param.b32 	%r3, [nvk_cufft_transpose_z_param_2];
+	ld.param.b64 	%rd3, [nvk_cufft_transpose_z_param_0];
+	cvta.to.global.u64 	%rd1, %rd3;
+	ld.param.b64 	%rd4, [nvk_cufft_transpose_z_param_1];
+	cvta.to.global.u64 	%rd2, %rd4;
+	mov.u32 	%r5, %ctaid.x;
+	ld.param.b32 	%r6, [nvk_cufft_transpose_z_param_4];
+	mov.u32 	%r7, %ntid.x;
+	mov.u32 	%r8, %tid.x;
+	mad.lo.s32 	%r1, %r5, %r7, %r8;
+	mul.lo.s32 	%r2, %r4, %r3;
+	mul.lo.s32 	%r9, %r2, %r6;
+	setp.ge.u32 	%p1, %r1, %r9;
+	@%p1 bra 	$L__BB15_2;
+// %bb.1:
+	rem.u32 	%r10, %r1, %r2;
+	div.u32 	%r11, %r10, %r4;
+	mul.lo.s32 	%r12, %r11, %r4;
+	sub.s32 	%r13, %r10, %r12;
+	mul.wide.u32 	%rd5, %r1, 16;
+	add.s64 	%rd6, %rd1, %rd5;
+	sub.s32 	%r14, %r1, %r10;
+	add.s32 	%r15, %r14, %r11;
+	mad.lo.s32 	%r16, %r13, %r3, %r15;
+	mul.wide.u32 	%rd7, %r16, 16;
+	add.s64 	%rd8, %rd2, %rd7;
+	ld.global.b64 	%rd9, [%rd6+8];
+	st.global.b64 	[%rd8+8], %rd9;
+	ld.global.b64 	%rd10, [%rd6];
+	st.global.b64 	[%rd8], %rd10;
+$L__BB15_2:
 	ret;
                                         // -- End function
 }

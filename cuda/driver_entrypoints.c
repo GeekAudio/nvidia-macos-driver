@@ -338,6 +338,8 @@ static const Entry entries[] = {
     STREAM(cuMemcpyDtoHAsync, cuMemcpyDtoHAsync_v2, 3020, cuMemcpyDtoHAsync_v2_ptsz),
     STREAM(cuMemcpyHtoD, cuMemcpyHtoD_v2, 3020, cuMemcpyHtoD_v2_ptds),
     STREAM(cuMemcpyHtoDAsync, cuMemcpyHtoDAsync_v2, 3020, cuMemcpyHtoDAsync_v2_ptsz),
+    STREAM(cuMemcpy3D, cuMemcpy3D_v2, 3020, cuMemcpy3D_v2_ptds),
+    STREAM(cuMemcpy3DAsync, cuMemcpy3DAsync_v2, 3020, cuMemcpy3DAsync_v2_ptsz),
     STREAM(cuMemsetD8, cuMemsetD8_v2, 3020, cuMemsetD8_v2_ptds),
     STREAM(cuMemsetD8Async, cuMemsetD8Async, 3020, cuMemsetD8Async_ptsz),
     API(cuModuleGetFunction, 2000),

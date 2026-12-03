@@ -20,6 +20,7 @@ SPMM_COO_KERNEL = kernels/cusparse/spmm_coo.sm_86.cubin
 SOLVER = $(OUT)/libcusolver_nvk.dylib
 SOLVER_KERNEL = kernels/cusolver/cholesky.sm_86.cubin
 SOLVER_LU_KERNEL = kernels/cusolver/lu.sm_86.cubin
+SOLVER_ORMQR_KERNEL = kernels/cusolver/ormqr.sm_86.cubin
 SOLVER_ORGQR_KERNEL = kernels/cusolver/orgqr.sm_86.cubin
 SOLVER_QR_KERNEL = kernels/cusolver/geqrf.sm_86.cubin
 NVVM = $(OUT)/libnvvm_nvk.dylib
@@ -42,6 +43,7 @@ BLAS_KERNEL = kernels/macuda/gemm.sm_86.cubin
 BLASLT_KERNEL = kernels/cublaslt/gemm.sm_86.cubin
 BLAS_BATCHED_KERNEL = kernels/cublaslt/gemm_batched_ptrarray.sm_86.cubin
 BLAS_REDUCTIONS_KERNEL = kernels/cublas/reductions.sm_86.cubin
+BLAS_VECTORS_DOUBLE_KERNEL = kernels/cublas/vectors_double.sm_86.cubin
 BLAS_VECTORS_KERNEL = kernels/cublas/vectors.sm_86.cubin
 BLAS_STRSM_BATCHED_KERNEL = kernels/cublas/strsm_batched.sm_86.cubin
 DNN_KERNEL = kernels/cudnn/conv2d_f32.sm_86.cubin
@@ -66,7 +68,7 @@ DNN_SOURCES = cudnn_api.c cudnn_error.c cudnn_backend.c cudnn_graph_plan.c cudnn
 DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h include/library_types.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/pointwise_abi.h kernels/cudnn/batchnorm_inference_f32_abi.h kernels/cudnn/batchnorm_training_f32_abi.h kernels/cudnn/batchnorm_graph_f32_abi.h kernels/cudnn/norm_forward_abi.h kernels/cudnn/tensor_fill_f32_abi.h kernels/cudnn/tensor_update_f32_abi.h kernels/cudnn/op_tensor_f32_abi.h kernels/cudnn/sdpa_forward_abi.h kernels/cudnn/sdpa_backward_abi.h kernels/cudnn/norm_backward_abi.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
 WARNINGS = -Wall -Wextra -Werror
 LOCAL_LINK = -L"$(OUT)" -Wl,-rpath,@loader_path
-DRIVER_SOURCES = backend.c va_guard.c cuda_subset.c cuda_graph.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c driver_entrypoints.c
+DRIVER_SOURCES = backend.c va_guard.c cuda_subset.c cuda_graph.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c driver_entrypoints.c driver_copy3d.c
 RUNTIME_SOURCES = runtime_api.c runtime_entrypoints.c runtime_launch.c runtime_pci.c runtime_pitched_alloc.c runtime_copy2d.c runtime_capabilities.c runtime_host_register.c runtime_occupancy.c runtime_memory_pool.c fatbin_image.c
 ELF_HOST = ../dlss/elfhost.c ../dlss/lnxlibc.c
 ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
@@ -74,7 +76,7 @@ ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(O
 
 .PHONY: all test test-device-reset test-driver-proc-address test-cudnn-pooling test-cudnn-norm test-cudnn-norm-frontend test-cudnn-norm-backward test-cudnn-norm-backward-frontend test-cudnn-sdpa test-cudnn-sdpa-frontend test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-cusolver-lu test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 .PHONY: test-cusolver-qr test-nvrtc-extended
-all: $(OUT)/cusparse_spsv $(OUT)/fft_plan_many $(OUT)/cudnn_tensor_utilities $(OUT)/cublas_reductions $(OUT)/cusolver_orgqr $(OUT)/cublas_vectors $(OUT)/cusparse_coo $(OUT)/fft_double $(OUT)/cudnn_op_tensor $(OUT)/cusolver_qr $(OUT)/nvrtc_extended_abi $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds $(OUT)/curand_philox
+all: $(OUT)/cusolver_ormqr $(OUT)/driver_copy3d $(OUT)/driver_copy3d_ptds $(OUT)/cublas_vectors_double $(OUT)/cusparse_spsv $(OUT)/fft_plan_many $(OUT)/cudnn_tensor_utilities $(OUT)/cublas_reductions $(OUT)/cusolver_orgqr $(OUT)/cublas_vectors $(OUT)/cusparse_coo $(OUT)/fft_double $(OUT)/cudnn_op_tensor $(OUT)/cusolver_qr $(OUT)/nvrtc_extended_abi $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds $(OUT)/curand_philox
 all: $(OUT)/driver_vmm $(OUT)/runtime_graph_dependencies
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
@@ -103,7 +105,7 @@ $(RUNTIME): Makefile $(RUNTIME_SOURCES) runtime_internal.h cubin_elf.h fatbin_im
 	    '-Wl,-exported_symbol,_cuda[A-Z]*' '-Wl,-exported_symbol,___cuda*' \
 	    $(RUNTIME_SOURCES) $(LOCAL_LINK) -lcuda_nvk $(LDFLAGS) -o "$@"
 
-$(BLAS): Makefile cublas_api.c include/cublas_v2.h include/library_types.h include/cuda_runtime_api.h cuda_subset.h kernels/cublas/reductions_abi.h $(BLAS_REDUCTIONS_KERNEL) kernels/cublas/vectors_abi.h $(BLAS_VECTORS_KERNEL) kernels/cublas/strsm_batched_abi.h kernels/cublaslt/gemm_batched_ptrarray_abi.h kernels/cublaslt/gemm_type_codes.h $(BLAS_BATCHED_KERNEL) $(BLAS_STRSM_BATCHED_KERNEL) $(RUNTIME) $(LIB)
+$(BLAS): Makefile cublas_api.c include/cublas_v2.h include/library_types.h include/cuda_runtime_api.h cuda_subset.h kernels/cublas/reductions_abi.h $(BLAS_REDUCTIONS_KERNEL) kernels/cublas/vectors_abi.h $(BLAS_VECTORS_KERNEL) kernels/cublas/vectors_double_abi.h $(BLAS_VECTORS_DOUBLE_KERNEL) kernels/cublas/strsm_batched_abi.h kernels/cublaslt/gemm_batched_ptrarray_abi.h kernels/cublaslt/gemm_type_codes.h $(BLAS_BATCHED_KERNEL) $(BLAS_STRSM_BATCHED_KERNEL) $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcublas_nvk.dylib '-Wl,-exported_symbol,_cublas*' \
 	    cublas_api.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
@@ -158,7 +160,7 @@ $(OUT)/cusparse_spmm: kernels/cusparse/spmm.sm_86.cubin
 $(OUT)/cusparse_coo: $(SPMV_COO_KERNEL) $(SPMM_COO_KERNEL)
 $(OUT)/cusparse_spsv: $(SPSV_KERNEL)
 
-$(SOLVER): Makefile cusolver_api.c kernels/cusolver/cholesky_abi.h kernels/cusolver/cholesky.sm_86.cubin kernels/cusolver/lu_abi.h kernels/cusolver/lu.sm_86.cubin kernels/cusolver/geqrf_abi.h $(SOLVER_QR_KERNEL) kernels/cusolver/orgqr_abi.h $(SOLVER_ORGQR_KERNEL) include/cusolver_common.h include/cusolverDn.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
+$(SOLVER): Makefile cusolver_api.c kernels/cusolver/cholesky_abi.h kernels/cusolver/cholesky.sm_86.cubin kernels/cusolver/lu_abi.h kernels/cusolver/lu.sm_86.cubin kernels/cusolver/geqrf_abi.h $(SOLVER_QR_KERNEL) kernels/cusolver/orgqr_abi.h $(SOLVER_ORGQR_KERNEL) kernels/cusolver/ormqr_abi.h $(SOLVER_ORMQR_KERNEL) include/cusolver_common.h include/cusolverDn.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcusolver_nvk.dylib '-Wl,-exported_symbol,_cusolver*' \
 	    cusolver_api.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
@@ -189,6 +191,12 @@ $(OUT)/cusolver_orgqr: tests/cusolver_orgqr.c include/cusolver_common.h include/
 	    $(LOCAL_LINK) -lcusolver -lcudart $(LDFLAGS) -o "$@"
 
 $(OUT)/cusolver_orgqr: $(SOLVER_QR_KERNEL) $(SOLVER_ORGQR_KERNEL)
+
+$(OUT)/cusolver_ormqr: tests/cusolver_ormqr.c include/cusolver_common.h include/cusolverDn.h include/cuda_runtime_api.h $(OUT)/libcusolver.dylib $(OUT)/libcudart.dylib
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
+	    $(LOCAL_LINK) -lcusolver -lcudart $(LDFLAGS) -o "$@"
+
+$(OUT)/cusolver_ormqr: $(SOLVER_QR_KERNEL) $(SOLVER_ORMQR_KERNEL)
 
 $(NVVM): Makefile nvvm_api.c nvvm_transport.c $(NVVM_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -dynamiclib \
@@ -276,6 +284,11 @@ $(OUT)/driver_link: tests/driver_link.c cuda_subset.h $(OUT)/libcuda.dylib
 $(OUT)/driver_proc_address: tests/driver_proc_address.c cuda_subset.h include/cuda.h include/cuda_runtime_api.h $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcuda_nvk -lcudart_nvk $(LDFLAGS) -o "$@"
+
+$(OUT)/driver_copy3d_ptds: PTDS_FLAGS = -DCUDA_API_PER_THREAD_DEFAULT_STREAM
+$(OUT)/driver_copy3d $(OUT)/driver_copy3d_ptds: tests/driver_copy3d.c cuda_subset.h include/cuda.h $(OUT)/libcuda.dylib
+	$(CC) $(CPPFLAGS) $(PTDS_FLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcuda $(LDFLAGS) -o "$@"
 
 $(OUT)/pitched_copy3d_ptds: PTDS_FLAGS = -DCUDA_API_PER_THREAD_DEFAULT_STREAM
 $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds: tests/pitched_copy3d.c include/cuda_runtime_api.h $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib
@@ -393,6 +406,10 @@ $(OUT)/ggml_scale_driver: tests/llama-scale/scale_driver.c include/cuda.h cuda_s
 	    $(LOCAL_LINK) -lcuda $(LDFLAGS) -o "$@"
 
 $(OUT)/cublas_vectors: tests/cublas_vectors.c include/cublas_v2.h include/cuda_runtime_api.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib $(BLAS_VECTORS_KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcublas -lcudart $(LDFLAGS) -o "$@"
+
+$(OUT)/cublas_vectors_double: tests/cublas_vectors_double.c include/cublas_v2.h include/cuda_runtime_api.h $(OUT)/libcublas.dylib $(OUT)/libcudart.dylib $(BLAS_VECTORS_DOUBLE_KERNEL)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcublas -lcudart $(LDFLAGS) -o "$@"
 
@@ -525,6 +542,8 @@ probe: $(VECTOR)
 test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	"$(OUT)/device_reset" "$(KERNEL)"
 	"$(OUT)/driver_proc_address" "$(KERNEL)"
+	"$(OUT)/driver_copy3d"
+	"$(OUT)/driver_copy3d_ptds"
 	"$(OUT)/driver_vmm" "$(KERNEL)"
 	"$(OUT)/runtime_graph_dependencies" "$(KERNEL)"
 	"$(OUT)/device_va_guard"
@@ -555,6 +574,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUBLAS_GEMM_BATCHED_EX_CUBIN="$(abspath $(BLAS_BATCHED_KERNEL))" "$(OUT)/cublas_gemm_batched_ex"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUBLAS_STRSM_BATCHED_CUBIN="$(abspath $(BLAS_STRSM_BATCHED_KERNEL))" "$(OUT)/cublas_strsm_batched"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUBLAS_VECTORS_CUBIN="$(abspath $(BLAS_VECTORS_KERNEL))" "$(OUT)/cublas_vectors"
+	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUBLAS_VECTORS_DOUBLE_CUBIN="$(abspath $(BLAS_VECTORS_DOUBLE_KERNEL))" "$(OUT)/cublas_vectors_double"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUBLAS_REDUCTIONS_CUBIN="$(abspath $(BLAS_REDUCTIONS_KERNEL))" "$(OUT)/cublas_reductions"
 	NVK_CUBLASLT_GEMM_CUBIN="$(abspath $(BLASLT_KERNEL))" "$(OUT)/cublaslt_matmul"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" "$(OUT)/cudnn_forward"
@@ -586,6 +606,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUSOLVER_LU_CUBIN="$(abspath $(SOLVER_LU_KERNEL))" "$(OUT)/cusolver_lu"
 	NVK_CUSOLVER_GEQRF_CUBIN="$(abspath $(SOLVER_QR_KERNEL))" "$(OUT)/cusolver_qr"
 	NVK_CUSOLVER_GEQRF_CUBIN="$(abspath $(SOLVER_QR_KERNEL))" NVK_CUSOLVER_ORGQR_CUBIN="$(abspath $(SOLVER_ORGQR_KERNEL))" "$(OUT)/cusolver_orgqr"
+	NVK_CUSOLVER_GEQRF_CUBIN="$(abspath $(SOLVER_QR_KERNEL))" NVK_CUSOLVER_ORMQR_CUBIN="$(abspath $(SOLVER_ORMQR_KERNEL))" "$(OUT)/cusolver_ormqr"
 	"$(OUT)/nvrtc_extended_abi"
 	NVK_CURAND_CUBIN="$(abspath $(CURAND_KERNEL))" "$(OUT)/curand_philox"
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/fft"

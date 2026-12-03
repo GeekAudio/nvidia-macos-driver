@@ -17,6 +17,12 @@ enum nvk_cudnn_activation_mode {
   NVK_ACT_CLIPPED_RELU = 3, NVK_ACT_ELU = 4, NVK_ACT_SWISH = 6
 };
 
+enum nvk_cudnn_activation_storage_type {
+  NVK_ACTIVATION_F32 = 0,
+  NVK_ACTIVATION_F16 = 1,
+  NVK_ACTIVATION_BF16 = 2
+};
+
 typedef struct nvk_cudnn_activation_params {
   uint64_t x;
   uint64_t y;
@@ -35,15 +41,16 @@ typedef struct nvk_cudnn_activation_params {
   float beta;
   uint32_t mode;
   float parameter; /* clipped ReLU ceiling, ELU alpha, or Swish beta */
+  uint32_t storage_type;
 } nvk_cudnn_activation_params;
 
 #if defined(__cplusplus)
-static_assert(sizeof(nvk_cudnn_activation_params) == 136,
+static_assert(sizeof(nvk_cudnn_activation_params) == 144,
               "cuDNN activation parameter ABI size");
 static_assert(alignof(nvk_cudnn_activation_params) == 8,
               "cuDNN activation parameter ABI alignment");
 #else
-_Static_assert(sizeof(nvk_cudnn_activation_params) == 136,
+_Static_assert(sizeof(nvk_cudnn_activation_params) == 144,
                "cuDNN activation parameter ABI size");
 _Static_assert(_Alignof(nvk_cudnn_activation_params) == 8,
                "cuDNN activation parameter ABI alignment");
@@ -68,5 +75,7 @@ _Static_assert(offsetof(nvk_cudnn_activation_params, mode) == 128,
                "cuDNN activation mode offset");
 _Static_assert(offsetof(nvk_cudnn_activation_params, parameter) == 132,
                "cuDNN activation coefficient offset");
+_Static_assert(offsetof(nvk_cudnn_activation_params, storage_type) == 136,
+               "cuDNN activation storage type offset");
 
 #endif

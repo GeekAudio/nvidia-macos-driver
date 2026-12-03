@@ -382,3 +382,46 @@ extern "C" __global__ void nvk_cufft_extract_real_z(
         return;
     output[index] = input[index].x;
 }
+
+/* Transpose each row-major matrix independently. The output keeps the batch
+ * axis first and swaps the two matrix axes, so columns become contiguous for
+ * the second one-dimensional FFT pass. */
+extern "C" __global__ void nvk_cufft_transpose(
+    const nvk_cufft_complex *input,
+    nvk_cufft_complex *output,
+    uint32_t rows,
+    uint32_t columns,
+    uint32_t batch_count)
+{
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    const uint32_t matrix_size = rows * columns;
+    const uint32_t element_count = matrix_size * batch_count;
+    if (index >= element_count)
+        return;
+    const uint32_t batch = index / matrix_size;
+    const uint32_t local = index % matrix_size;
+    const uint32_t row = local / columns;
+    const uint32_t column = local % columns;
+    output[batch * matrix_size + column * rows + row] = input[index];
+}
+
+extern "C" __global__ void nvk_cufft_transpose_z(
+    const nvk_cufft_double_complex *input,
+    nvk_cufft_double_complex *output,
+    uint32_t rows,
+    uint32_t columns,
+    uint32_t batch_count)
+{
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    const uint32_t matrix_size = rows * columns;
+    const uint32_t element_count = matrix_size * batch_count;
+    if (index >= element_count)
+        return;
+    const uint32_t batch = index / matrix_size;
+    const uint32_t local = index % matrix_size;
+    const uint32_t row = local / columns;
+    const uint32_t column = local % columns;
+    output[batch * matrix_size + column * rows + row] = input[index];
+}

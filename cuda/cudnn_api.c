@@ -39,7 +39,7 @@
 #define CUDNN_KERNEL_ENV "NVK_CUDNN_CUBIN"
 #define CUDNN_SOFTMAX_KERNEL_NAME "nvk_cudnn_softmax_f32"
 #define CUDNN_SOFTMAX_KERNEL_ENV "NVK_CUDNN_SOFTMAX_CUBIN"
-#define CUDNN_ACTIVATION_KERNEL_NAME "nvk_cudnn_activation_f32_v2"
+#define CUDNN_ACTIVATION_KERNEL_NAME "nvk_cudnn_activation_v3"
 #define CUDNN_ACTIVATION_KERNEL_ENV "NVK_CUDNN_ACTIVATION_CUBIN"
 #define CUDNN_POOLING_KERNEL_NAME "nvk_cudnn_pooling_f32"
 #define CUDNN_POOLING_KERNEL_ENV "NVK_CUDNN_POOLING_CUBIN"
@@ -3730,6 +3730,15 @@ static cudnnStatus_t activation_launch(cudnnHandle_t handle,
   return map_driver_error(result);
 }
 
+static uint32_t activation_storage_type(cudnnDataType_t data_type) {
+  switch (data_type) {
+  case CUDNN_DATA_FLOAT: return NVK_ACTIVATION_F32;
+  case CUDNN_DATA_HALF: return NVK_ACTIVATION_F16;
+  case CUDNN_DATA_BFLOAT16: return NVK_ACTIVATION_BF16;
+  default: return UINT32_MAX;
+  }
+}
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationForward(
     cudnnHandle_t handle_candidate,
     cudnnActivationDescriptor_t activation_candidate, const void *alpha,
@@ -3757,8 +3766,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationForward(
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (xd->data_type != CUDNN_DATA_FLOAT) {
-    status = CUDNN_STATUS_NOT_SUPPORTED;
+  if (activation_storage_type(xd->data_type) == UINT32_MAX) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
     goto done;
   }
 
@@ -3805,6 +3814,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationForward(
       activation->nan_propagation == CUDNN_PROPAGATE_NAN;
   params.alpha = alpha_value;
   params.beta = beta_value;
+  params.storage_type = activation_storage_type(xd->data_type);
   status = activation_launch(handle, &params, elements, activation);
 done:
   nvk_cudnn_error_record(status, "cudnnActivationForward", NULL);
@@ -3852,8 +3862,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationBackward(
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (yd->data_type != CUDNN_DATA_FLOAT) {
-    status = CUDNN_STATUS_NOT_SUPPORTED;
+  if (activation_storage_type(yd->data_type) == UINT32_MAX) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
     goto done;
   }
 
@@ -3919,6 +3929,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationBackward(
       activation->nan_propagation == CUDNN_PROPAGATE_NAN;
   memcpy(&params.alpha, alpha, sizeof(params.alpha));
   memcpy(&params.beta, beta, sizeof(params.beta));
+  params.storage_type = activation_storage_type(yd->data_type);
   status = activation_launch(handle, &params, elements, activation);
 done:
   nvk_cudnn_error_record(status, "cudnnActivationBackward", NULL);

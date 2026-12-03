@@ -93,10 +93,10 @@ run_strided_complex(cudaStream_t stream)
     if (!check_cufft(cufftSetStream(plan, stream), "cufftSetStream before make"))
         goto cleanup;
     size_t unsupported_work_size = SIZE_MAX;
-    if (cufftMakePlanMany(plan, 2, n, NULL, 1, 1, NULL, 1, 1,
+    if (cufftMakePlanMany(plan, 3, n, NULL, 1, 1, NULL, 1, 1,
                           CUFFT_C2C, batches, &unsupported_work_size) !=
             CUFFT_NOT_SUPPORTED || unsupported_work_size != 0) {
-        fputs("multidimensional MakePlanMany was not rejected explicitly\n",
+        fputs("rank-3 MakePlanMany was not rejected explicitly\n",
               stderr);
         goto cleanup;
     }
@@ -159,12 +159,6 @@ run_strided_complex(cudaStream_t stream)
             fprintf(stderr, "strided C2C modified output gap %zu\n", index);
             goto cleanup;
         }
-    }
-    cufftHandle unsupported_plan = -1;
-    if (cufftPlanMany(&unsupported_plan, 2, n, NULL, 1, 1, NULL, 1, 1,
-                      CUFFT_C2C, 1) != CUFFT_NOT_SUPPORTED) {
-        fputs("multidimensional PlanMany was not rejected\n", stderr);
-        goto cleanup;
     }
     cufftHandle invalid_rank_plan = -1;
     if (cufftPlanMany(&invalid_rank_plan, 0, n, NULL, 1, 1, NULL, 1, 1,
@@ -402,6 +396,384 @@ cleanup:
     return passed;
 }
 
+static void
+reference_dft_2d(const cufftComplex *input,
+                 cufftComplex *output,
+                 int nx,
+                 int ny,
+                 int batches,
+                 int direction)
+{
+    const double sign = direction == CUFFT_FORWARD ? -1.0 : 1.0;
+    const double tau = 6.283185307179586476925286766559;
+    const size_t matrix_size = (size_t)nx * (size_t)ny;
+    for (int batch = 0; batch < batches; ++batch) {
+        const size_t base = (size_t)batch * matrix_size;
+        for (int kx = 0; kx < nx; ++kx) {
+            for (int ky = 0; ky < ny; ++ky) {
+                double real = 0.0;
+                double imaginary = 0.0;
+                for (int x = 0; x < nx; ++x) {
+                    for (int y = 0; y < ny; ++y) {
+                        const cufftComplex value =
+                            input[base + (size_t)x * (size_t)ny + (size_t)y];
+                        const double angle = sign * tau *
+                            ((double)kx * (double)x / (double)nx +
+                             (double)ky * (double)y / (double)ny);
+                        real += (double)value.x * cos(angle) -
+                                (double)value.y * sin(angle);
+                        imaginary += (double)value.x * sin(angle) +
+                                     (double)value.y * cos(angle);
+                    }
+                }
+                output[base + (size_t)kx * (size_t)ny + (size_t)ky] =
+                    (cufftComplex){(float)real, (float)imaginary};
+            }
+        }
+    }
+}
+
+static int
+run_rank2_c2c(int nx, int ny, int batches, int creator, cudaStream_t stream)
+{
+    enum { guard = 4 };
+    const size_t matrix_size = (size_t)nx * (size_t)ny;
+    const size_t count = matrix_size * (size_t)batches;
+    const size_t total = count + 2u * guard;
+    cufftComplex *host_input = malloc(total * sizeof(*host_input));
+    cufftComplex *host_output = malloc(total * sizeof(*host_output));
+    cufftComplex *expected = malloc(count * sizeof(*expected));
+    cufftComplex *original = malloc(count * sizeof(*original));
+    cufftComplex *device_input = NULL;
+    cufftComplex *device_output = NULL;
+    cufftHandle plan = 0;
+    int passed = 0;
+    if (!host_input || !host_output || !expected || !original)
+        goto cleanup;
+    for (size_t index = 0; index < total; ++index) {
+        host_input[index] = (cufftComplex){kSentinel, kSentinel};
+        host_output[index] = (cufftComplex){kSentinel, kSentinel};
+    }
+    for (int batch = 0; batch < batches; ++batch)
+        for (size_t index = 0; index < matrix_size; ++index)
+            host_input[guard + (size_t)batch * matrix_size + index] =
+                sample_complex(batch, (int)index);
+    memcpy(original, host_input + guard, count * sizeof(*original));
+    reference_dft_2d(host_input + guard, expected, nx, ny, batches,
+                     CUFFT_FORWARD);
+
+    if (!check_cuda(cudaMalloc((void **)&device_input,
+                               total * sizeof(*device_input)),
+                    "cudaMalloc rank-2 C2C input"))
+        goto cleanup;
+    if (creator == 2) {
+        device_output = device_input;
+    } else if (!check_cuda(cudaMalloc((void **)&device_output,
+                                      total * sizeof(*device_output)),
+                           "cudaMalloc rank-2 C2C output")) {
+        goto cleanup;
+    }
+    if (!check_cuda(cudaMemcpy(device_input, host_input,
+                               total * sizeof(*device_input),
+                               cudaMemcpyHostToDevice),
+                    "initialize rank-2 C2C input") ||
+        (!((creator == 2)) &&
+         !check_cuda(cudaMemcpy(device_output, host_output,
+                                total * sizeof(*device_output),
+                                cudaMemcpyHostToDevice),
+                     "initialize rank-2 C2C output")))
+        goto cleanup;
+
+    int dimensions[] = {nx, ny};
+    if (creator == 0) {
+        int inembed[] = {nx, ny};
+        int onembed[] = {nx, ny};
+        cufftHandle unsupported = -1;
+        if (cufftPlanMany(&unsupported, 2, dimensions, inembed, 2,
+                          nx * ny, onembed, 1, nx * ny, CUFFT_C2C,
+                          batches) != CUFFT_NOT_SUPPORTED || unsupported != 0) {
+            fputs("rank-2 non-contiguous PlanMany layout was accepted\n",
+                  stderr);
+            goto cleanup;
+        }
+        if (!check_cufft(cufftPlanMany(&plan, 2, dimensions, inembed, 1,
+                                       nx * ny, onembed, 1, nx * ny,
+                                       CUFFT_C2C, batches),
+                         "cufftPlanMany rank-2 C2C"))
+            goto cleanup;
+    } else if (creator == 1) {
+        size_t work_size = SIZE_MAX;
+        if (!check_cufft(cufftCreate(&plan), "cufftCreate rank-2 C2C") ||
+            !check_cufft(cufftSetStream(plan, stream),
+                         "cufftSetStream before rank-2 make") ||
+            !check_cufft(cufftMakePlanMany(plan, 2, dimensions, NULL, 1, 0,
+                                           NULL, 1, 0, CUFFT_C2C, batches,
+                                           &work_size),
+                         "cufftMakePlanMany rank-2 C2C") || work_size != 0) {
+            fputs("rank-2 C2C MakePlanMany did not use zero workspace\n",
+                  stderr);
+            goto cleanup;
+        }
+    } else {
+        if (!check_cufft(cufftPlan2d(&plan, nx, ny, CUFFT_C2C),
+                         "cufftPlan2d C2C"))
+            goto cleanup;
+    }
+    if (!check_cufft(cufftSetStream(plan, stream), "cufftSetStream rank-2") ||
+        cufftExecC2C(plan, device_input + guard, device_output + guard,
+                     CUFFT_FORWARD) != CUFFT_SUCCESS ||
+        !check_cuda(cudaStreamSynchronize(stream), "synchronize rank-2 C2C") ||
+        !check_cuda(cudaMemcpy(host_output, device_output,
+                               total * sizeof(*device_output),
+                               cudaMemcpyDeviceToHost),
+                    "read rank-2 C2C output"))
+        goto cleanup;
+    for (size_t index = 0; index < count; ++index) {
+        const cufftComplex actual = host_output[guard + index];
+        const cufftComplex reference = expected[index];
+        const float real_tolerance = 5.0e-4f + 5.0e-4f * fabsf(reference.x);
+        const float imag_tolerance = 5.0e-4f + 5.0e-4f * fabsf(reference.y);
+        if (!isfinite(actual.x) || !isfinite(actual.y) ||
+            fabsf(actual.x - reference.x) > real_tolerance ||
+            fabsf(actual.y - reference.y) > imag_tolerance) {
+            fprintf(stderr,
+                    "rank-2 C2C creator=%d [%zu] differs from CPU DFT\n",
+                    creator, index);
+            goto cleanup;
+        }
+    }
+    for (size_t index = 0; index < guard; ++index) {
+        const size_t tail = total - guard + index;
+        if (host_output[index].x != kSentinel ||
+            host_output[index].y != kSentinel ||
+            host_output[tail].x != kSentinel ||
+            host_output[tail].y != kSentinel) {
+            fputs("rank-2 C2C changed an output guard\n", stderr);
+            goto cleanup;
+        }
+    }
+
+    /* A second pass verifies CUFFT_INVERSE is unnormalized and tests both
+     * out-of-place and in-place execution. */
+    if (cufftExecC2C(plan, device_output + guard, device_input + guard,
+                     CUFFT_INVERSE) != CUFFT_SUCCESS ||
+        !check_cuda(cudaStreamSynchronize(stream),
+                    "synchronize rank-2 C2C inverse") ||
+        !check_cuda(cudaMemcpy(host_input, device_input,
+                               total * sizeof(*device_input),
+                               cudaMemcpyDeviceToHost),
+                    "read rank-2 C2C inverse"))
+        goto cleanup;
+    for (size_t index = 0; index < count; ++index) {
+        const cufftComplex actual = host_input[guard + index];
+        const float expected_real = original[index].x * (float)matrix_size;
+        const float expected_imaginary = original[index].y * (float)matrix_size;
+        if (fabsf(actual.x - expected_real) >
+                8.0e-4f + 8.0e-4f * fabsf(expected_real) ||
+            fabsf(actual.y - expected_imaginary) >
+                8.0e-4f + 8.0e-4f * fabsf(expected_imaginary)) {
+            fprintf(stderr, "rank-2 C2C inverse [%zu] was not unnormalized\n",
+                    index);
+            goto cleanup;
+        }
+    }
+    for (size_t index = 0; index < guard; ++index) {
+        const size_t tail = total - guard + index;
+        if (host_input[index].x != kSentinel ||
+            host_input[index].y != kSentinel ||
+            host_input[tail].x != kSentinel ||
+            host_input[tail].y != kSentinel) {
+            fputs("rank-2 C2C changed an input guard\n", stderr);
+            goto cleanup;
+        }
+    }
+    printf("PASS rank-2 C2C %dx%d batch=%d creator=%d%s\n", nx, ny,
+           batches, creator, creator == 2 ? " in-place" : "");
+    passed = 1;
+
+cleanup:
+    if (plan)
+        (void)cufftDestroy(plan);
+    if (device_input)
+        (void)cudaFree(device_input);
+    if (device_output && device_output != device_input)
+        (void)cudaFree(device_output);
+    free(host_input);
+    free(host_output);
+    free(expected);
+    free(original);
+    return passed;
+}
+
+static void
+reference_dft_2d_z(const cufftDoubleComplex *input,
+                   cufftDoubleComplex *output,
+                   int nx,
+                   int ny,
+                   int batches,
+                   int direction)
+{
+    const double sign = direction == CUFFT_FORWARD ? -1.0 : 1.0;
+    const double tau = 6.283185307179586476925286766559;
+    const size_t matrix_size = (size_t)nx * (size_t)ny;
+    for (int batch = 0; batch < batches; ++batch) {
+        const size_t base = (size_t)batch * matrix_size;
+        for (int kx = 0; kx < nx; ++kx) {
+            for (int ky = 0; ky < ny; ++ky) {
+                double real = 0.0;
+                double imaginary = 0.0;
+                for (int x = 0; x < nx; ++x) {
+                    for (int y = 0; y < ny; ++y) {
+                        const cufftDoubleComplex value =
+                            input[base + (size_t)x * (size_t)ny + (size_t)y];
+                        const double angle = sign * tau *
+                            ((double)kx * (double)x / (double)nx +
+                             (double)ky * (double)y / (double)ny);
+                        real += value.x * cos(angle) - value.y * sin(angle);
+                        imaginary += value.x * sin(angle) +
+                                     value.y * cos(angle);
+                    }
+                }
+                output[base + (size_t)kx * (size_t)ny + (size_t)ky] =
+                    (cufftDoubleComplex){real, imaginary};
+            }
+        }
+    }
+}
+
+static int
+run_rank2_z2z(int nx, int ny, int batches, cudaStream_t stream)
+{
+    enum { guard = 4 };
+    const size_t matrix_size = (size_t)nx * (size_t)ny;
+    const size_t count = matrix_size * (size_t)batches;
+    const size_t total = count + 2u * guard;
+    const cufftDoubleComplex sentinel = {kSentinel, -kSentinel};
+    cufftDoubleComplex *host_input = malloc(total * sizeof(*host_input));
+    cufftDoubleComplex *host_output = malloc(total * sizeof(*host_output));
+    cufftDoubleComplex *expected = malloc(count * sizeof(*expected));
+    cufftDoubleComplex *original = malloc(count * sizeof(*original));
+    cufftDoubleComplex *device_input = NULL;
+    cufftDoubleComplex *device_output = NULL;
+    cufftHandle plan = 0;
+    int passed = 0;
+    if (!host_input || !host_output || !expected || !original)
+        goto cleanup;
+    for (size_t index = 0; index < total; ++index) {
+        host_input[index] = sentinel;
+        host_output[index] = sentinel;
+    }
+    for (int batch = 0; batch < batches; ++batch)
+        for (size_t index = 0; index < matrix_size; ++index)
+            host_input[guard + (size_t)batch * matrix_size + index] =
+                (cufftDoubleComplex){
+                    (double)((int)((index * 5u + (size_t)batch * 3u) % 13u) - 6)
+                        * 0.125,
+                    (double)((int)((index * 7u + (size_t)batch * 2u) % 11u) - 5)
+                        * 0.0625};
+    memcpy(original, host_input + guard, count * sizeof(*original));
+    reference_dft_2d_z(host_input + guard, expected, nx, ny, batches,
+                       CUFFT_FORWARD);
+
+    if (!check_cuda(cudaMalloc((void **)&device_input,
+                               total * sizeof(*device_input)),
+                    "cudaMalloc rank-2 Z2Z input") ||
+        !check_cuda(cudaMalloc((void **)&device_output,
+                               total * sizeof(*device_output)),
+                    "cudaMalloc rank-2 Z2Z output") ||
+        !check_cuda(cudaMemcpy(device_input, host_input,
+                               total * sizeof(*device_input),
+                               cudaMemcpyHostToDevice),
+                    "initialize rank-2 Z2Z input") ||
+        !check_cuda(cudaMemcpy(device_output, host_output,
+                               total * sizeof(*device_output),
+                               cudaMemcpyHostToDevice),
+                    "initialize rank-2 Z2Z output"))
+        goto cleanup;
+
+    int dimensions[] = {nx, ny};
+    if (!check_cufft(cufftPlanMany(&plan, 2, dimensions, NULL, 1, 0, NULL, 1,
+                                   0, CUFFT_Z2Z, batches),
+                     "cufftPlanMany rank-2 Z2Z") ||
+        !check_cufft(cufftSetStream(plan, stream),
+                     "cufftSetStream rank-2 Z2Z") ||
+        cufftExecZ2Z(plan, device_input + guard, device_output + guard,
+                     CUFFT_FORWARD) != CUFFT_SUCCESS ||
+        !check_cuda(cudaStreamSynchronize(stream), "synchronize rank-2 Z2Z") ||
+        !check_cuda(cudaMemcpy(host_output, device_output,
+                               total * sizeof(*device_output),
+                               cudaMemcpyDeviceToHost),
+                    "read rank-2 Z2Z output"))
+        goto cleanup;
+    for (size_t index = 0; index < count; ++index) {
+        const cufftDoubleComplex actual = host_output[guard + index];
+        const cufftDoubleComplex reference = expected[index];
+        const double real_tolerance = 2.0e-9 + 2.0e-9 * fabs(reference.x);
+        const double imag_tolerance = 2.0e-9 + 2.0e-9 * fabs(reference.y);
+        if (!isfinite(actual.x) || !isfinite(actual.y) ||
+            fabs(actual.x - reference.x) > real_tolerance ||
+            fabs(actual.y - reference.y) > imag_tolerance) {
+            fprintf(stderr, "rank-2 Z2Z [%zu] differs from CPU DFT\n", index);
+            goto cleanup;
+        }
+    }
+    for (size_t index = 0; index < guard; ++index) {
+        const size_t tail = total - guard + index;
+        if (host_output[index].x != sentinel.x ||
+            host_output[index].y != sentinel.y ||
+            host_output[tail].x != sentinel.x ||
+            host_output[tail].y != sentinel.y) {
+            fputs("rank-2 Z2Z changed an output guard\n", stderr);
+            goto cleanup;
+        }
+    }
+    if (cufftExecZ2Z(plan, device_output + guard, device_input + guard,
+                     CUFFT_INVERSE) != CUFFT_SUCCESS ||
+        !check_cuda(cudaStreamSynchronize(stream),
+                    "synchronize rank-2 Z2Z inverse") ||
+        !check_cuda(cudaMemcpy(host_input, device_input,
+                               total * sizeof(*device_input),
+                               cudaMemcpyDeviceToHost),
+                    "read rank-2 Z2Z inverse"))
+        goto cleanup;
+    for (size_t index = 0; index < count; ++index) {
+        const cufftDoubleComplex actual = host_input[guard + index];
+        if (fabs(actual.x - original[index].x * (double)matrix_size) >
+                2.0e-9 + 2.0e-9 * fabs(original[index].x * (double)matrix_size) ||
+            fabs(actual.y - original[index].y * (double)matrix_size) >
+                2.0e-9 + 2.0e-9 * fabs(original[index].y * (double)matrix_size)) {
+            fprintf(stderr, "rank-2 Z2Z inverse [%zu] was not unnormalized\n",
+                    index);
+            goto cleanup;
+        }
+    }
+    for (size_t index = 0; index < guard; ++index) {
+        const size_t tail = total - guard + index;
+        if (host_input[index].x != sentinel.x ||
+            host_input[index].y != sentinel.y ||
+            host_input[tail].x != sentinel.x ||
+            host_input[tail].y != sentinel.y) {
+            fputs("rank-2 Z2Z changed an input guard\n", stderr);
+            goto cleanup;
+        }
+    }
+    puts("PASS rank-2 Z2Z PlanMany and CPU reference");
+    passed = 1;
+
+cleanup:
+    if (plan)
+        (void)cufftDestroy(plan);
+    if (device_input)
+        (void)cudaFree(device_input);
+    if (device_output)
+        (void)cudaFree(device_output);
+    free(host_input);
+    free(host_output);
+    free(expected);
+    free(original);
+    return passed;
+}
+
 int
 main(void)
 {
@@ -413,6 +785,14 @@ main(void)
     passed = run_strided_complex(stream);
     if (passed)
         passed = run_strided_real();
+    if (passed)
+        passed = run_rank2_c2c(3, 4, 2, 0, stream);
+    if (passed)
+        passed = run_rank2_c2c(2, 5, 2, 1, stream);
+    if (passed)
+        passed = run_rank2_c2c(4, 3, 1, 2, stream);
+    if (passed)
+        passed = run_rank2_z2z(3, 4, 2, stream);
 
 cleanup:
     if (stream)

@@ -4681,6 +4681,108 @@ static CUresult finish_async_copy(CUcontext context,
     return CUDA_SUCCESS;
 }
 
+CUresult nvkCuMemcpy3DPreflight(CUstream stream,
+                                CUdeviceptr device_source,
+                                const void *host_source,
+                                CUdeviceptr device_destination,
+                                void *host_destination,
+                                size_t bytes,
+                                int asynchronous)
+{
+    CUcontext context;
+    CudaCaptureStream *capture = NULL;
+    struct CudaAllocation *device_allocation = NULL;
+    struct CudaHostAllocation *host_allocation = NULL;
+    size_t offset = 0;
+    bool host_intersects = false;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = validate_stream_for_context(stream, context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (bytes == 0)
+        return CUDA_SUCCESS;
+
+    bool has_device_source = device_source != 0;
+    bool has_host_source = host_source != NULL;
+    bool has_device_destination = device_destination != 0;
+    bool has_host_destination = host_destination != NULL;
+    if (has_device_source == has_host_source ||
+        has_device_destination == has_host_destination)
+        return CUDA_ERROR_INVALID_VALUE;
+    if ((host_source && host_range_wraps(host_source, bytes)) ||
+        (host_destination && host_range_wraps(host_destination, bytes)))
+        return CUDA_ERROR_INVALID_VALUE;
+
+    result = nvk_graph_capture_target(context->handle, stream, &capture);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (capture && !asynchronous)
+        return nvk_graph_unsupported(capture);
+    CUgraph owner = nvk_graph_capture_owner(capture);
+
+    if (has_device_source) {
+        result = find_buffer_range_scoped(context, device_source, bytes,
+                                          &device_allocation, &offset,
+                                          owner, false);
+        if (result != CUDA_SUCCESS)
+            return result;
+    }
+    if (has_device_destination) {
+        result = find_buffer_range_scoped(context, device_destination, bytes,
+                                          &device_allocation, &offset,
+                                          owner, false);
+        if (result != CUDA_SUCCESS)
+            return result;
+    }
+
+    for (int endpoint = 0; endpoint < 2; ++endpoint) {
+        bool is_source = endpoint == 0;
+        const void *host_pointer = is_source ? host_source : host_destination;
+        if (!host_pointer)
+            continue;
+        if (host_pointer_intersects_device(context, host_pointer, bytes))
+            return CUDA_ERROR_INVALID_VALUE;
+        host_allocation = find_host_range(host_pointer, bytes, &host_intersects);
+        if (!host_allocation && host_intersects)
+            return CUDA_ERROR_INVALID_VALUE;
+        if (host_allocation &&
+            !host_allocation_context_matches(host_allocation, context))
+            return CUDA_ERROR_INVALID_CONTEXT;
+        if (is_source) {
+            if (!host_range_has_protection(host_pointer, bytes, VM_PROT_READ))
+                return CUDA_ERROR_INVALID_VALUE;
+        } else {
+            if (host_allocation && host_allocation->registered &&
+                (host_allocation->flags & CU_MEMHOSTREGISTER_READ_ONLY))
+                return CUDA_ERROR_INVALID_VALUE;
+            if (!host_range_has_protection(host_pointer, bytes, VM_PROT_WRITE))
+                return CUDA_ERROR_INVALID_VALUE;
+        }
+    }
+
+    CudaGraphReplayPhase phase = nvk_graph_replay_phase();
+    if (capture || phase != GRAPH_REPLAY_NONE) {
+        if (!has_device_source && !has_device_destination)
+            return capture ? nvk_graph_unsupported(capture) : CUDA_ERROR_INVALID_VALUE;
+        if (host_source) {
+            host_allocation = find_host_range(host_source, bytes, NULL);
+            if (!host_allocation || !host_allocation->vk)
+                return capture ? nvk_graph_unsupported(capture) : CUDA_ERROR_INVALID_VALUE;
+        }
+        if (host_destination) {
+            host_allocation = find_host_range(host_destination, bytes, NULL);
+            if (!host_allocation || !host_allocation->vk)
+                return capture ? nvk_graph_unsupported(capture) : CUDA_ERROR_INVALID_VALUE;
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
 static CUresult copy_host_to_device(CUdeviceptr destination,
                                     const void *source,
                                     size_t bytes,

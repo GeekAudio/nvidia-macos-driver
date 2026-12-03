@@ -1,4 +1,5 @@
 #include "activation_f32_abi.h"
+#include "../cublaslt/gemm_device_helpers.h"
 
 #include <stdint.h>
 
@@ -60,14 +61,13 @@ DEVICE_INLINE float activate(const nvk_cudnn_activation_params *p, float x) {
 
 DEVICE_INLINE float backward(const nvk_cudnn_activation_params *p,
                              float x, float dy, uint64_t y_offset) {
-  const float *y = (const float *)(uintptr_t)p->y;
   switch (p->mode) {
   case NVK_ACT_SIGMOID: {
-    const float v = y[y_offset];
+    const float v = nvk_gemm_load(p->y, y_offset, p->storage_type);
     return (v * (1.0f - v)) * dy;
   }
   case NVK_ACT_TANH: {
-    const float v = y[y_offset];
+    const float v = nvk_gemm_load(p->y, y_offset, p->storage_type);
     return ((1.0f - v) * (1.0f + v)) * dy;
   }
   case NVK_ACT_ELU:
@@ -91,7 +91,7 @@ DEVICE_INLINE float backward(const nvk_cudnn_activation_params *p,
 }
 
 extern "C" __global__ void
-nvk_cudnn_activation_f32_v2(nvk_cudnn_activation_params args) {
+nvk_cudnn_activation_v3(nvk_cudnn_activation_params args) {
   const nvk_cudnn_activation_params *params = &args;
   const uint64_t count = (uint64_t)params->dimensions[0] *
                          params->dimensions[1] * params->dimensions[2] *
@@ -120,32 +120,32 @@ nvk_cudnn_activation_f32_v2(nvk_cudnn_activation_params args) {
                               (uint64_t)c * params->dst_strides[1] +
                               (uint64_t)h * params->dst_strides[2] +
                               (uint64_t)w * params->dst_strides[3];
-  const float *x = (const float *)(uintptr_t)params->x;
-  float *dst = (float *)(uintptr_t)params->dst;
+  const uint32_t storage_type = params->storage_type;
   float result;
 
   if (params->direction == NVK_CUDNN_ACTIVATION_FORWARD) {
-    const float input = x[x_offset];
+    const float input = nvk_gemm_load(params->x, x_offset, storage_type);
     const float activated = activate(params, input);
     const float old_output = params->beta == 0.0f ? 0.0f
-                                                  : params->beta * dst[dst_offset];
+        : params->beta * nvk_gemm_load(params->dst, dst_offset, storage_type);
     result = params->alpha * activated + old_output;
+    nvk_gemm_store(params->dst, dst_offset, storage_type, result);
   } else {
     const uint64_t dy_offset = (uint64_t)n * params->dy_strides[0] +
                                (uint64_t)c * params->dy_strides[1] +
                                (uint64_t)h * params->dy_strides[2] +
                                (uint64_t)w * params->dy_strides[3];
-    const float input = x[x_offset];
-    const float *dy = (const float *)(uintptr_t)params->dy;
+    const float input = nvk_gemm_load(params->x, x_offset, storage_type);
     const uint64_t y_offset = (uint64_t)n * params->y_strides[0] +
                               (uint64_t)c * params->y_strides[1] +
                               (uint64_t)h * params->y_strides[2] +
                               (uint64_t)w * params->y_strides[3];
-    const float gradient = backward(params, input, dy[dy_offset], y_offset);
+    const float gradient = backward(
+        params, input, nvk_gemm_load(params->dy, dy_offset, storage_type),
+        y_offset);
     const float old_gradient = params->beta == 0.0f ? 0.0f
-                                                    : params->beta * dst[dst_offset];
+        : params->beta * nvk_gemm_load(params->dst, dst_offset, storage_type);
     result = params->alpha * gradient + old_gradient;
+    nvk_gemm_store(params->dst, dst_offset, storage_type, result);
   }
-
-  dst[dst_offset] = result;
 }

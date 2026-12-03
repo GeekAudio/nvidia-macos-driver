@@ -1,7 +1,8 @@
 # cuFFT kernel subset
 
-These CUDA ELF kernels provide the device work for the NVK-backed one-dimensional
-cuFFT subset. The sm_86 cubin contains the following contiguous-batch kernels:
+These CUDA ELF kernels provide the device work for the NVK-backed
+cuFFT subset for one-dimensional transforms and contiguous two-dimensional
+complex transforms. The sm_86 cubin contains the following contiguous-batch kernels:
 
 | Entry point | Purpose |
 | --- | --- |
@@ -12,6 +13,7 @@ cuFFT subset. The sm_86 cubin contains the following contiguous-batch kernels:
 | `nvk_cufft_pack_hermitian` / `nvk_cufft_pack_hermitian_z` | Store the first `N/2 + 1` complex bins after a real forward transform. |
 | `nvk_cufft_expand_hermitian` / `nvk_cufft_expand_hermitian_z` | Reconstruct a full spectrum from `N/2 + 1` bins, including odd lengths. |
 | `nvk_cufft_extract_real` / `nvk_cufft_extract_real_z` | Write the real component after an inverse real transform. |
+| `nvk_cufft_transpose` / `nvk_cufft_transpose_z` | Swap each matrix's two axes between the row and column passes of a rank-2 transform. |
 
 The unsuffixed entries operate on adjacent FP32 real/imaginary values. The
 `_z` entries use the FP64 layout in `fft64_abi.h`. The host builds matching
@@ -21,13 +23,12 @@ Forward and inverse transforms are unnormalized, matching cuFFT. Real transforms
 store `N/2 + 1` complex values for odd and even lengths. In-place real transforms
 use the padded row layout managed by the host API.
 
-The existing RTX 3080 runtime regressions cover the single-precision subset,
-including batched and in-place complex transforms, odd and even real transforms,
-stream selection, buffer guards and a 65,536-point impulse. The new double-
-precision regression source covers `Z2Z`, `D2Z` and `Z2D`, batches, in-place
-layouts and unnormalized round trips; it was compiled but has not yet been run on
-the GPU. That runtime check is still required before claiming working FP64
-execution on the target backend. Multidimensional cuFFT remains unsupported.
+RTX 3080 tests cover FP32 and FP64 real and complex one-dimensional
+transforms, odd and even lengths, batches, in-place layouts, stream selection,
+buffer guards, and a 65,536-point FP32 impulse. Rank-2 tests exercise packed
+batched C2C and Z2Z, forward and inverse, in-place execution, non-power-of-two
+axes and destination guards against CPU references. Rank-2 real and strided
+layouts and rank-3 transforms remain open.
 
 ## Rebuild
 

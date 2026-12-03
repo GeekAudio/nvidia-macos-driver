@@ -111,6 +111,126 @@ void run_convolution(Handle &handle) {
                 output.size(), static_cast<long long>(workspace_bytes));
 }
 
+void run_pointwise_arithmetic(Handle &handle) {
+    namespace fe = cudnn_frontend;
+    constexpr size_t element_count = 8;
+    const auto half = fe::DataType_t::HALF;
+    const auto bfloat16 = fe::DataType_t::BFLOAT16;
+    fe::graph::Graph graph;
+    graph.set_io_data_type(half)
+         .set_intermediate_data_type(fe::DataType_t::FLOAT)
+         .set_compute_data_type(fe::DataType_t::FLOAT);
+
+    const std::vector<int64_t> dimensions{1, 1, 2, 4};
+    const std::vector<int64_t> strides{8, 8, 4, 1};
+    auto x = graph.tensor(fe::graph::Tensor_attributes()
+        .set_name("pointwise_x").set_dim(dimensions).set_stride(strides));
+    auto b = graph.tensor(fe::graph::Tensor_attributes()
+        .set_name("pointwise_b").set_dim({1, 1, 1, 4}).set_stride({4, 4, 4, 1})
+        .set_data_type(bfloat16));
+    auto divisor = graph.tensor(fe::graph::Tensor_attributes()
+        .set_name("pointwise_divisor").set_dim(dimensions).set_stride(strides));
+    auto difference = graph.pointwise(x, b,
+        fe::graph::Pointwise_attributes().set_mode(fe::PointwiseMode_t::SUB));
+    difference->set_output(true).set_dim(dimensions).set_stride(strides)
+        .set_data_type(fe::DataType_t::FLOAT);
+    auto quotient = graph.pointwise(x, divisor,
+        fe::graph::Pointwise_attributes().set_mode(fe::PointwiseMode_t::DIV));
+    quotient->set_output(true).set_dim(dimensions).set_stride(strides)
+        .set_data_type(fe::DataType_t::FLOAT);
+    auto exponential = graph.pointwise(x,
+        fe::graph::Pointwise_attributes().set_mode(fe::PointwiseMode_t::EXP));
+    exponential->set_output(true).set_dim(dimensions).set_stride(strides)
+        .set_data_type(fe::DataType_t::FLOAT);
+    auto log_input = graph.tensor(fe::graph::Tensor_attributes()
+        .set_name("pointwise_log_input").set_dim(dimensions).set_stride(strides)
+        .set_data_type(half));
+    auto logarithm = graph.pointwise(log_input,
+        fe::graph::Pointwise_attributes().set_mode(fe::PointwiseMode_t::LOG));
+    logarithm->set_output(true).set_dim(dimensions).set_stride(strides)
+        .set_data_type(fe::DataType_t::FLOAT);
+    check(graph.validate());
+    check(graph.build_operation_graph(handle.value));
+    check(graph.create_execution_plans({fe::HeurMode_t::A}));
+    check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
+
+    int64_t workspace_bytes = 0;
+    check(graph.get_workspace_size(workspace_bytes));
+    if (workspace_bytes < 0)
+        throw std::runtime_error("negative workspace for pointwise graph");
+
+    const std::array<float, element_count> x_values{
+        -0.75f, -0.25f, 0.125f, 0.5f, 0.75f, -0.5f, 0.25f, 0.625f};
+    const std::array<float, 4> b_values{0.125f, -0.25f, 0.5f, -0.125f};
+    const std::array<float, element_count> divisor_values{
+        0.5f, 1.0f, 2.0f, 4.0f, 2.0f, 4.0f, 0.5f, 1.0f};
+    const std::array<float, element_count> log_values{
+        0.25f, 0.5f, 1.0f, 2.0f, 4.0f, 8.0f, 0.75f, 1.5f};
+    std::array<uint16_t, element_count> x_packed{}, divisor_packed{}, log_packed{};
+    std::array<uint16_t, 4> b_packed{};
+    for (size_t i = 0; i < element_count; ++i) {
+        x_packed[i] = cudnn_test_encode16(CUDNN_DATA_HALF, x_values[i]);
+        divisor_packed[i] = cudnn_test_encode16(CUDNN_DATA_HALF, divisor_values[i]);
+        log_packed[i] = cudnn_test_encode16(CUDNN_DATA_HALF, log_values[i]);
+    }
+    for (size_t i = 0; i < b_values.size(); ++i)
+        b_packed[i] = cudnn_test_encode16(CUDNN_DATA_BFLOAT16, b_values[i]);
+    Buffer x_device(sizeof(x_packed)), b_device(sizeof(b_packed));
+    Buffer divisor_device(sizeof(divisor_packed));
+    Buffer log_input_device(sizeof(log_packed));
+    Buffer difference_device(element_count * sizeof(float));
+    Buffer quotient_device(element_count * sizeof(float));
+    Buffer exponential_device(element_count * sizeof(float));
+    Buffer logarithm_device(element_count * sizeof(float));
+    Buffer workspace(static_cast<size_t>(workspace_bytes));
+    check(cudaMemcpy(x_device.ptr, x_packed.data(), sizeof(x_packed), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(b_device.ptr, b_packed.data(), sizeof(b_packed), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(divisor_device.ptr, divisor_packed.data(), sizeof(divisor_packed), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(log_input_device.ptr, log_packed.data(), sizeof(log_packed), cudaMemcpyHostToDevice));
+
+    std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void *> bindings{
+        {x, x_device.ptr}, {b, b_device.ptr}, {divisor, divisor_device.ptr},
+        {log_input, log_input_device.ptr}, {difference, difference_device.ptr},
+        {quotient, quotient_device.ptr}, {exponential, exponential_device.ptr},
+        {logarithm, logarithm_device.ptr}};
+    check(graph.execute(handle.value, bindings, workspace.ptr));
+    std::array<float, element_count> actual_difference{}, actual_quotient{};
+    std::array<float, element_count> actual_exponential{}, actual_logarithm{};
+    check(cudaMemcpy(actual_difference.data(), difference_device.ptr,
+                     sizeof(actual_difference), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(actual_quotient.data(), quotient_device.ptr,
+                     sizeof(actual_quotient), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(actual_exponential.data(), exponential_device.ptr,
+                     sizeof(actual_exponential), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(actual_logarithm.data(), logarithm_device.ptr,
+                     sizeof(actual_logarithm), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < element_count; ++i) {
+        const float x_value = cudnn_test_decode16(CUDNN_DATA_HALF, x_packed[i]);
+        const float b_value = cudnn_test_decode16(CUDNN_DATA_BFLOAT16, b_packed[i % 4]);
+        const float divisor_value = cudnn_test_decode16(CUDNN_DATA_HALF, divisor_packed[i]);
+        const float log_value = cudnn_test_decode16(CUDNN_DATA_HALF, log_packed[i]);
+        const std::array<float, 4> actual{
+            actual_difference[i], actual_quotient[i],
+            actual_exponential[i], actual_logarithm[i]};
+        const std::array<float, 4> expected{
+            x_value - b_value, x_value / divisor_value,
+            std::exp(x_value), std::log(log_value)};
+        for (size_t operation = 0; operation < actual.size(); ++operation) {
+            const float tolerance = 2.0e-5f + 2.0e-5f * std::fabs(expected[operation]);
+            if (!std::isfinite(actual[operation]) ||
+                std::fabs(actual[operation] - expected[operation]) > tolerance) {
+                std::fprintf(stderr,
+                    "pointwise arithmetic op %zu output[%zu] = %.9g, expected %.9g\n",
+                    operation, i, actual[operation], expected[operation]);
+                throw std::runtime_error("cuDNN Frontend pointwise arithmetic mismatch");
+            }
+        }
+    }
+    std::printf("PASS NVIDIA cuDNN Frontend pointwise SUB/DIV/EXP/LOG, "
+                "%zu values, FP16 X/divisor + BF16 broadcast B + FP32 Y\n",
+                element_count);
+}
+
 template <typename Destination = uint16_t>
 void run_convolution_gradients(Handle &handle, cudnnDataType_t type, bool volume = false) {
     namespace fe = cudnn_frontend;
@@ -1067,6 +1187,7 @@ void run() {
     open_libraries();
     Handle handle;
     run_convolution(handle);
+    run_pointwise_arithmetic(handle);
     run_convolution_gradients(handle, CUDNN_DATA_HALF);
     run_convolution_gradients(handle, CUDNN_DATA_BFLOAT16);
     run_convolution_gradients(handle, CUDNN_DATA_HALF, true);

@@ -22,10 +22,10 @@ mkdir -p "$(dirname "$OUTPUT")"
 "$CLANG" --cuda-device-only --cuda-gpu-arch=sm_86 -nocudainc -nocudalib \
     '-D__global__=__attribute__((global))' \
     -include __clang_cuda_builtin_vars.h -I "$SCRIPT_DIR" \
-    -O2 -S -emit-llvm "$SOURCE" -o "$TEMP_DIR/device.ll"
+    -O2 -ffp-contract=off -S -emit-llvm "$SOURCE" -o "$TEMP_DIR/device.ll"
 "$LLC" -march=nvptx64 -mcpu=sm_86 -mattr=+ptx71 -O=2 \
     "$TEMP_DIR/device.ll" -o "$OUTPUT"
 grep -Fqx '.target sm_86' "$OUTPUT"
-grep -Eq '^[[:space:]]*\.visible[[:space:]]+\.entry[[:space:]]+nvk_cudnn_activation_f32_v2' "$OUTPUT"
-grep -Eq '\.param[[:space:]]+\.align[[:space:]]+8[[:space:]]+\.b8[[:space:]]+[[:alnum:]_]+\[136\]' "$OUTPUT"
+grep -Eq '^[[:space:]]*\.visible[[:space:]]+\.entry[[:space:]]+nvk_cudnn_activation_v3' "$OUTPUT"
+grep -Eq '\.param[[:space:]]+\.align[[:space:]]+8[[:space:]]+\.b8[[:space:]]+[[:alnum:]_]+\[144\]' "$OUTPUT"
 shasum -a 256 "$OUTPUT"

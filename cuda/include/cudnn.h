@@ -318,6 +318,8 @@ cudnnSetActivationDescriptorSwishBeta(cudnnActivationDescriptor_t activation_des
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnGetActivationDescriptorSwishBeta(cudnnActivationDescriptor_t activation_desc,
                                       double *swish_beta);
+/* The NVK legacy activation path accepts FP32, FP16 and BF16 rank-4 tensors.
+ * It computes and blends alpha/beta in FP32, then rounds to the tensor type. */
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnActivationForward(cudnnHandle_t handle,
                        cudnnActivationDescriptor_t activation_desc,

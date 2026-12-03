@@ -231,7 +231,9 @@ static double reference_activation(cudnnActivationMode_t mode, double x,
   switch (mode) {
   case CUDNN_ACTIVATION_SIGMOID: return 1.0 / (1.0 + exp(-x));
   case CUDNN_ACTIVATION_TANH: return tanh(x);
-  case CUDNN_ACTIVATION_CLIPPED_RELU: return fmin(fmax(x, 0.0), parameter);
+  case CUDNN_ACTIVATION_RELU: return isnan(x) ? NAN : fmax(x, 0.0);
+  case CUDNN_ACTIVATION_CLIPPED_RELU:
+    return isnan(x) ? NAN : fmin(fmax(x, 0.0), parameter);
   case CUDNN_ACTIVATION_ELU: return x >= 0.0 ? x : parameter * expm1(x);
   case CUDNN_ACTIVATION_SWISH: return x / (1.0 + exp(-parameter * x));
   default: return NAN;
@@ -312,6 +314,413 @@ static int check_activation_modes(
          compare_tensor(dy, grad, kNchwStrides, "preserved dy");
 cleanup:
   return 0;
+}
+
+typedef struct DeviceTensor16 {
+  uint16_t *device;
+  uint16_t storage[kElements + 2 * kGuardCount];
+} DeviceTensor16;
+
+static uint16_t float_to_half_bits(float value) {
+  uint32_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  const uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
+  const uint32_t exponent = (bits >> 23) & 0xffu;
+  const uint32_t fraction = bits & 0x7fffffu;
+  if (exponent == 0xffu)
+    return (uint16_t)(sign | (fraction ? 0x7e00u : 0x7c00u));
+
+  int half_exponent = (int)exponent - 112;
+  if (half_exponent >= 31)
+    return (uint16_t)(sign | 0x7c00u);
+  if (half_exponent <= 0) {
+    if (half_exponent < -10)
+      return sign;
+    const uint32_t significand = fraction | 0x800000u;
+    const unsigned shift = (unsigned)(14 - half_exponent);
+    uint32_t rounded = significand >> shift;
+    const uint32_t remainder = significand & ((1u << shift) - 1u);
+    const uint32_t halfway = 1u << (shift - 1u);
+    if (remainder > halfway ||
+        (remainder == halfway && (rounded & 1u)))
+      ++rounded;
+    return (uint16_t)(sign | rounded);
+  }
+
+  uint32_t rounded_fraction = fraction + 0xfffu + ((fraction >> 13) & 1u);
+  if (rounded_fraction & 0x800000u) {
+    rounded_fraction = 0;
+    ++half_exponent;
+    if (half_exponent >= 31)
+      return (uint16_t)(sign | 0x7c00u);
+  }
+  return (uint16_t)(sign | ((uint32_t)half_exponent << 10) |
+                    (rounded_fraction >> 13));
+}
+
+static float half_bits_to_float(uint16_t bits) {
+  const uint32_t sign = (uint32_t)(bits & 0x8000u) << 16;
+  const uint32_t exponent = (bits >> 10) & 0x1fu;
+  const uint32_t fraction = bits & 0x03ffu;
+  uint32_t result;
+  if (exponent == 0x1fu) {
+    result = sign | 0x7f800000u | (fraction << 13);
+  } else if (exponent == 0) {
+    float value = (float)fraction * 0x1p-24f;
+    return sign ? -value : value;
+  } else {
+    result = sign | ((exponent + 112u) << 23) | (fraction << 13);
+  }
+  float value;
+  memcpy(&value, &result, sizeof(value));
+  return value;
+}
+
+static uint16_t float_to_bfloat16_bits(float value) {
+  uint32_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  const uint32_t exponent = bits & 0x7f800000u;
+  const uint32_t fraction = bits & 0x007fffffu;
+  if (exponent == 0x7f800000u && fraction)
+    return (uint16_t)((bits >> 16) | 0x0040u);
+  bits += 0x7fffu + ((bits >> 16) & 1u);
+  return (uint16_t)(bits >> 16);
+}
+
+static float bfloat16_bits_to_float(uint16_t bits) {
+  const uint32_t value_bits = (uint32_t)bits << 16;
+  float value;
+  memcpy(&value, &value_bits, sizeof(value));
+  return value;
+}
+
+static uint16_t float_to_storage_bits(cudnnDataType_t type, float value) {
+  return type == CUDNN_DATA_HALF ? float_to_half_bits(value)
+                                 : float_to_bfloat16_bits(value);
+}
+
+static float storage_bits_to_float(cudnnDataType_t type, uint16_t bits) {
+  return type == CUDNN_DATA_HALF ? half_bits_to_float(bits)
+                                 : bfloat16_bits_to_float(bits);
+}
+
+static void fill_tensor16(DeviceTensor16 *tensor, cudnnDataType_t type,
+                          const float *logical, const int strides[4]) {
+  const uint16_t guard = float_to_storage_bits(type, 0.333251953125f);
+  tensor->storage[0] = guard;
+  tensor->storage[kElements + 1] = guard;
+  for (size_t i = 0; i < kElements; ++i)
+    tensor->storage[kGuardCount + i] = float_to_storage_bits(type, -777.0f);
+  for (int n = 0; n < kN; ++n)
+    for (int c = 0; c < kC; ++c)
+      for (int h = 0; h < kH; ++h)
+        for (int w = 0; w < kW; ++w) {
+          const size_t logical_index = (size_t)(((n * kC + c) * kH + h) * kW + w);
+          const size_t physical_index = offset4d(strides, n, c, h, w);
+          tensor->storage[kGuardCount + physical_index] =
+              float_to_storage_bits(type, logical[logical_index]);
+        }
+}
+
+static int allocate_tensor16(DeviceTensor16 *tensor) {
+  return cudaMalloc((void **)&tensor->device, sizeof(tensor->storage)) == cudaSuccess &&
+         cudaMemcpy(tensor->device, tensor->storage, sizeof(tensor->storage),
+                    cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+static int upload_tensor16(DeviceTensor16 *tensor, cudnnDataType_t type,
+                           const float *logical, const int strides[4]) {
+  fill_tensor16(tensor, type, logical, strides);
+  return cudaMemcpy(tensor->device, tensor->storage, sizeof(tensor->storage),
+                    cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+static int read_tensor16(DeviceTensor16 *tensor) {
+  return cudaMemcpy(tensor->storage, tensor->device, sizeof(tensor->storage),
+                    cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+static float tensor16_value(const DeviceTensor16 *tensor, cudnnDataType_t type,
+                            const int strides[4], size_t logical_index) {
+  const int w = (int)(logical_index % kW);
+  const int h = (int)((logical_index / kW) % kH);
+  const int c = (int)((logical_index / (kW * kH)) % kC);
+  const int n = (int)(logical_index / (kW * kH * kC));
+  const size_t physical_index = offset4d(strides, n, c, h, w);
+  return storage_bits_to_float(type, tensor->storage[kGuardCount + physical_index]);
+}
+
+static int check_tensor16_guards(const DeviceTensor16 *tensor,
+                                 cudnnDataType_t type, const char *name) {
+  const uint16_t expected = float_to_storage_bits(type, 0.333251953125f);
+  if (tensor->storage[0] != expected || tensor->storage[kElements + 1] != expected) {
+    fprintf(stderr, "%s: 16-bit allocation guard changed\n", name);
+    return 0;
+  }
+  return 1;
+}
+
+static int compare_tensor16(const DeviceTensor16 *actual, cudnnDataType_t type,
+                            const float expected[kElements], const int strides[4],
+                            float absolute_tolerance, const char *name) {
+  double maximum_error = 0.0;
+  for (size_t index = 0; index < kElements; ++index) {
+    const float value = tensor16_value(actual, type, strides, index);
+    if (isnan(expected[index]) ? !isnan(value) : isnan(value)) {
+      fprintf(stderr, "%s: NaN mismatch at %zu: %g vs %g\n", name,
+              index, value, expected[index]);
+      return 0;
+    }
+    if (!isnan(expected[index])) {
+      const double error = fabs((double)value - expected[index]);
+      if (error > maximum_error)
+        maximum_error = error;
+      if (error > absolute_tolerance) {
+        fprintf(stderr, "%s: mismatch at %zu: %.9g vs %.9g (tol %.3g)\n",
+                name, index, value, expected[index], absolute_tolerance);
+        return 0;
+      }
+    }
+  }
+  printf("PASS %s max_abs_error=%.9g\n", name, maximum_error);
+  return 1;
+}
+
+static cudnnStatus_t make_tensor_typed(cudnnTensorDescriptor_t *descriptor,
+                                       cudnnDataType_t type,
+                                       const int strides[4]) {
+  cudnnStatus_t status = cudnnCreateTensorDescriptor(descriptor);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  return cudnnSetTensor4dDescriptorEx(*descriptor, type, kN, kC, kH, kW,
+                                      strides[0], strides[1], strides[2],
+                                      strides[3]);
+}
+
+static double reference_activation_derivative(cudnnActivationMode_t mode,
+                                              double x, double y,
+                                              double parameter) {
+  switch (mode) {
+  case CUDNN_ACTIVATION_SIGMOID: return y * (1.0 - y);
+  case CUDNN_ACTIVATION_TANH: return (1.0 - y) * (1.0 + y);
+  case CUDNN_ACTIVATION_RELU: return isnan(x) ? NAN : (x <= 0.0 ? 0.0 : 1.0);
+  case CUDNN_ACTIVATION_CLIPPED_RELU:
+    return isnan(x) ? NAN :
+           (x <= 0.0 || x >= parameter ? 0.0 : 1.0);
+  case CUDNN_ACTIVATION_ELU: return x >= 0.0 ? 1.0 : parameter * exp(x);
+  case CUDNN_ACTIVATION_SWISH: {
+    if (parameter == 0.0)
+      return 0.5;
+    const double z = parameter * x;
+    const double value = 1.0 / (1.0 + exp(-z));
+    return value + z * value * (1.0 - value);
+  }
+  default: return NAN;
+  }
+}
+
+static int check_low_precision_activation(cudnnHandle_t handle,
+                                          cudnnActivationDescriptor_t activation,
+                                          cudaStream_t stream,
+                                          cudnnDataType_t type) {
+  cudnnTensorDescriptor_t xd = NULL, yd = NULL, dyd = NULL, dxd = NULL;
+  DeviceTensor16 x = {0}, y = {0}, dy = {0}, dx = {0};
+  const float input[kElements] = {-3.0f, -1.0f, -0.0f, 0.0f, 0.25f, 2.0f,
+                                  -4.0f, 1.5f, -0.5f, 0.75f, NAN, 3.0f};
+  const float grad[kElements] = {1.0f, -2.0f, 3.0f, -4.0f, 0.5f, 2.5f,
+                                 -0.75f, 1.25f, -3.0f, 4.0f, 1.5f, -0.5f};
+  float old_dx[kElements], x_decoded[kElements], dy_decoded[kElements];
+  float expected[kElements], y_decoded[kElements];
+  float alpha = 1.0f, beta = 0.0f;
+  const float tolerance = type == CUDNN_DATA_HALF ? 0.003f : 0.02f;
+  const struct {
+    cudnnActivationMode_t mode;
+    double parameter;
+    const char *name;
+  } cases[] = {
+      {CUDNN_ACTIVATION_SIGMOID, 0.0, "sigmoid"},
+      {CUDNN_ACTIVATION_TANH, 0.0, "tanh"},
+      {CUDNN_ACTIVATION_RELU, 0.0, "ReLU"},
+      {CUDNN_ACTIVATION_CLIPPED_RELU, 2.0, "clipped ReLU"},
+      {CUDNN_ACTIVATION_ELU, 1.75, "ELU"},
+      {CUDNN_ACTIVATION_SWISH, 0.0, "Swish beta=0"},
+      {CUDNN_ACTIVATION_SWISH, 1.0, "Swish"},
+      {CUDNN_ACTIVATION_SWISH, -0.75, "Swish negative beta"}};
+  char label[128];
+  int passed = 0;
+  const char *type_name = type == CUDNN_DATA_HALF ? "FP16" : "BF16";
+
+  for (size_t i = 0; i < kElements; ++i) {
+    x_decoded[i] = storage_bits_to_float(type, float_to_storage_bits(type, input[i]));
+    dy_decoded[i] = storage_bits_to_float(type, float_to_storage_bits(type, grad[i]));
+    old_dx[i] = (float)((int)i - 5) * 0.125f;
+  }
+  CHECK_CUDNN(make_tensor_typed(&xd, type, kNchwStrides));
+  CHECK_CUDNN(make_tensor_typed(&yd, type, kNhwcStrides));
+  CHECK_CUDNN(make_tensor_typed(&dyd, type, kNchwStrides));
+  CHECK_CUDNN(make_tensor_typed(&dxd, type, kNhwcStrides));
+  fill_tensor16(&x, type, input, kNchwStrides);
+  fill_tensor16(&y, type, input, kNhwcStrides);
+  fill_tensor16(&dy, type, grad, kNchwStrides);
+  fill_tensor16(&dx, type, old_dx, kNhwcStrides);
+  if (!allocate_tensor16(&x) || !allocate_tensor16(&y) ||
+      !allocate_tensor16(&dy) || !allocate_tensor16(&dx)) {
+    fprintf(stderr, "%s activation device allocation failed\n", type_name);
+    goto cleanup;
+  }
+
+  for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+    const cudnnActivationMode_t mode = cases[k].mode;
+    const double parameter = cases[k].parameter;
+    CHECK_CUDNN(cudnnSetActivationDescriptor(
+        activation, mode, CUDNN_PROPAGATE_NAN,
+        mode == CUDNN_ACTIVATION_SWISH ? 99.0 : parameter));
+    if (mode == CUDNN_ACTIVATION_SWISH)
+      CHECK_CUDNN(cudnnSetActivationDescriptorSwishBeta(activation, parameter));
+    if (!upload_tensor16(&y, type, input, kNhwcStrides) ||
+        !upload_tensor16(&dx, type, old_dx, kNhwcStrides))
+      goto cleanup;
+    alpha = 1.0f;
+    beta = 0.0f;
+    CHECK_CUDNN(cudnnActivationForward(handle, activation, &alpha, xd,
+                                       x.device + kGuardCount, &beta, yd,
+                                       y.device + kGuardCount));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    if (!read_tensor16(&y) || !check_tensor16_guards(&y, type, "activation y"))
+      goto cleanup;
+    for (size_t i = 0; i < kElements; ++i)
+      expected[i] = (float)reference_activation(mode, x_decoded[i], parameter);
+    snprintf(label, sizeof(label), "%s %s forward", type_name, cases[k].name);
+    if (!compare_tensor16(&y, type, expected, kNhwcStrides, tolerance, label))
+      goto cleanup;
+
+    for (size_t i = 0; i < kElements; ++i)
+      y_decoded[i] = tensor16_value(&y, type, kNhwcStrides, i);
+    alpha = -0.75f;
+    beta = 0.25f;
+    CHECK_CUDNN(cudnnActivationBackward(
+        handle, activation, &alpha, yd, y.device + kGuardCount, dyd,
+        dy.device + kGuardCount, xd, x.device + kGuardCount, &beta, dxd,
+        dx.device + kGuardCount));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    if (!read_tensor16(&dx) || !check_tensor16_guards(&dx, type, "activation dx"))
+      goto cleanup;
+    for (size_t i = 0; i < kElements; ++i) {
+      const double derivative = reference_activation_derivative(
+          mode, x_decoded[i], y_decoded[i], parameter);
+      expected[i] = (float)(alpha * derivative * dy_decoded[i] + beta * old_dx[i]);
+    }
+    snprintf(label, sizeof(label), "%s %s backward", type_name, cases[k].name);
+    if (!compare_tensor16(&dx, type, expected, kNhwcStrides, tolerance, label))
+      goto cleanup;
+  }
+
+  CHECK_CUDNN(cudnnSetActivationDescriptor(activation, CUDNN_ACTIVATION_RELU,
+                                           CUDNN_NOT_PROPAGATE_NAN, 0.0));
+  if (!upload_tensor16(&y, type, input, kNhwcStrides) ||
+      !upload_tensor16(&dx, type, old_dx, kNhwcStrides))
+    goto cleanup;
+  alpha = 1.0f;
+  beta = 0.0f;
+  CHECK_CUDNN(cudnnActivationForward(handle, activation, &alpha, xd,
+                                     x.device + kGuardCount, &beta, yd,
+                                     y.device + kGuardCount));
+  CHECK_CUDA(cudaStreamSynchronize(stream));
+  if (!read_tensor16(&y) || isnan(tensor16_value(&y, type, kNhwcStrides, 10)) ||
+      tensor16_value(&y, type, kNhwcStrides, 10) != 0.0f ||
+      signbit(tensor16_value(&y, type, kNhwcStrides, 2)) ||
+      signbit(tensor16_value(&y, type, kNhwcStrides, 3))) {
+    fprintf(stderr, "%s ReLU non-propagate NaN or zero handling failed\n", type_name);
+    goto cleanup;
+  }
+  CHECK_CUDNN(cudnnActivationBackward(
+      handle, activation, &alpha, yd, y.device + kGuardCount, dyd,
+      dy.device + kGuardCount, xd, x.device + kGuardCount, &beta, dxd,
+      dx.device + kGuardCount));
+  CHECK_CUDA(cudaStreamSynchronize(stream));
+  if (!read_tensor16(&dx) || isnan(tensor16_value(&dx, type, kNhwcStrides, 10)) ||
+      tensor16_value(&dx, type, kNhwcStrides, 10) != 0.0f) {
+    fprintf(stderr, "%s ReLU backward non-propagate NaN handling failed\n", type_name);
+    goto cleanup;
+  }
+
+  CHECK_CUDNN(cudnnSetActivationDescriptor(activation, CUDNN_ACTIVATION_RELU,
+                                           CUDNN_PROPAGATE_NAN, 0.0));
+  CHECK_CUDNN(cudnnActivationForward(handle, activation, &alpha, xd,
+                                     x.device + kGuardCount, &beta, yd,
+                                     y.device + kGuardCount));
+  CHECK_CUDA(cudaStreamSynchronize(stream));
+  if (!read_tensor16(&y) || !isnan(tensor16_value(&y, type, kNhwcStrides, 10))) {
+    fprintf(stderr, "%s ReLU forward propagation failed\n", type_name);
+    goto cleanup;
+  }
+  CHECK_CUDNN(cudnnActivationBackward(
+      handle, activation, &alpha, yd, y.device + kGuardCount, dyd,
+      dy.device + kGuardCount, xd, x.device + kGuardCount, &beta, dxd,
+      dx.device + kGuardCount));
+  CHECK_CUDA(cudaStreamSynchronize(stream));
+  if (!read_tensor16(&dx) || !isnan(tensor16_value(&dx, type, kNhwcStrides, 10))) {
+    fprintf(stderr, "%s ReLU backward propagation failed\n", type_name);
+    goto cleanup;
+  }
+
+  /* Input 1.0 multiplied by FP32 midpoints checks ties-to-even at store. */
+  float ones[kElements];
+  for (size_t i = 0; i < kElements; ++i)
+    ones[i] = 1.0f;
+  if (!upload_tensor16(&x, type, ones, kNchwStrides) ||
+      !upload_tensor16(&dy, type, ones, kNchwStrides) ||
+      !upload_tensor16(&y, type, ones, kNhwcStrides) ||
+      !upload_tensor16(&dx, type, ones, kNhwcStrides))
+    goto cleanup;
+  const float lower_even_midpoint = type == CUDNN_DATA_HALF
+      ? 1.00048828125f : 1.00390625f;
+  const float upper_even_midpoint = type == CUDNN_DATA_HALF
+      ? 1.00146484375f : 1.01171875f;
+  const uint16_t lower_even = type == CUDNN_DATA_HALF ? 0x3c00u : 0x3f80u;
+  const uint16_t upper_even = type == CUDNN_DATA_HALF ? 0x3c02u : 0x3f82u;
+  const float midpoints[] = {lower_even_midpoint, upper_even_midpoint};
+  const uint16_t expected_bits[] = {lower_even, upper_even};
+  for (size_t i = 0; i < 2; ++i) {
+    alpha = midpoints[i];
+    beta = 0.0f;
+    CHECK_CUDNN(cudnnActivationForward(handle, activation, &alpha, xd,
+                                       x.device + kGuardCount, &beta, yd,
+                                       y.device + kGuardCount));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    if (!read_tensor16(&y) ||
+        y.storage[kGuardCount + offset4d(kNhwcStrides, 0, 0, 0, 0)] !=
+            expected_bits[i]) {
+      fprintf(stderr, "%s forward ties-to-even rounding failed at case %zu\n",
+              type_name, i);
+      goto cleanup;
+    }
+    CHECK_CUDNN(cudnnActivationBackward(
+        handle, activation, &alpha, yd, y.device + kGuardCount, dyd,
+        dy.device + kGuardCount, xd, x.device + kGuardCount, &beta, dxd,
+        dx.device + kGuardCount));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    if (!read_tensor16(&dx) ||
+        dx.storage[kGuardCount + offset4d(kNhwcStrides, 0, 0, 0, 0)] !=
+            expected_bits[i]) {
+      fprintf(stderr, "%s backward ties-to-even rounding failed at case %zu\n",
+              type_name, i);
+      goto cleanup;
+    }
+  }
+  printf("PASS cuDNN %s activation forward/backward modes, NaN policy, strides, "
+         "alpha/beta and ties-to-even storage conversion\n", type_name);
+  passed = 1;
+cleanup:
+  if (dx.device) (void)cudaFree(dx.device);
+  if (dy.device) (void)cudaFree(dy.device);
+  if (y.device) (void)cudaFree(y.device);
+  if (x.device) (void)cudaFree(x.device);
+  if (dxd) (void)cudnnDestroyTensorDescriptor(dxd);
+  if (dyd) (void)cudnnDestroyTensorDescriptor(dyd);
+  if (yd) (void)cudnnDestroyTensorDescriptor(yd);
+  if (xd) (void)cudnnDestroyTensorDescriptor(xd);
+  return passed;
 }
 
 int main(void) {
@@ -603,6 +1012,10 @@ int main(void) {
        "alpha/beta, mask, NaN policies, +/-0, beta-zero NaN target, guards");
   if (!check_activation_modes(handle, activation, stream, x_desc, y_desc,
                               &x_device, &y_device, &dy_device, &dx_device))
+    goto cleanup;
+  if (!check_low_precision_activation(handle, activation, stream, CUDNN_DATA_HALF) ||
+      !check_low_precision_activation(handle, activation, stream,
+                                      CUDNN_DATA_BFLOAT16))
     goto cleanup;
   passed = 1;
 cleanup:

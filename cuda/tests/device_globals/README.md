@@ -1,0 +1,42 @@
+# Device global symbol regression
+
+`device_globals_probe.ptx` is a minimal native `sm_86` module with an
+initialized writable `.global`, an initialized `.const`, and a kernel that
+reads and updates them. From the unpacked SDK directory, build its cubin with the SDK's `ptxjit`
+helper and an x86-64 CUDA 12.9 `libnvJitLink.so.12`:
+
+```sh
+PTXJIT=/path/to/sdk/bin/ptxjit \
+NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 \
+  ./tests/device_globals/build_probe.sh /tmp/device_globals.sm_86.cubin
+```
+
+The build checks the PTX-to-cubin path only. Loading the cubin and observing
+its device globals requires an NVIDIA GPU and a renderer with module-global
+relocation support.
+
+`driver_device_globals.c` imports that cubin directly through the existing
+Driver API, resolves `device_globals_probe`, and launches it twice. The kernel
+reports the writable and constant initial values, then increments the
+writable value. Build the host probe against the SDK and run it with the cubin:
+
+```sh
+CUDA_SDK_BIN=/path/to/sdk/bin
+./tests/device_globals/build_driver_probe.sh \
+  "$CUDA_SDK_BIN" /tmp/driver_device_globals
+/tmp/driver_device_globals /tmp/device_globals.sm_86.cubin
+```
+
+The RTX 3080 returned `{7, 5, 8}` on the first launch and `{8, 5, 9}` on
+the second. This isolates module import, global/constant use, and persistent
+device mutation from the CUDA Runtime symbol APIs.
+
+The repository's `runtime_device_globals.cu` is a separate Runtime regression for when the
+Runtime symbol APIs are implemented. It exercises compiler-generated host
+registration, symbol addresses and sizes, synchronous and asynchronous copies
+with nonzero offsets, stream ordering, and kernel access. It is not part of a
+normal test target yet. A successful run prints:
+
+```text
+PASS device globals: symbol addresses, sizes, sync/async copies, and kernel access
+```

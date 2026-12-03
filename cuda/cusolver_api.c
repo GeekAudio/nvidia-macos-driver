@@ -6,6 +6,7 @@
 #include "kernels/cusolver/geqrf_abi.h"
 #include "kernels/cusolver/lu_abi.h"
 #include "kernels/cusolver/orgqr_abi.h"
+#include "kernels/cusolver/ormqr_abi.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -20,11 +21,13 @@
 enum solver_kernel {
     FACTOR_F32, FACTOR_F64, SOLVE_F32, SOLVE_F64, QR_F32, QR_F64,
     QR_COPY_F32, QR_COPY_F64, QR_ORGQR_F32, QR_ORGQR_F64,
+    QR_ORMQR_F32, QR_ORMQR_F64,
     SOLVER_KERNEL_COUNT
 };
 
 enum solver_image {
-    CHOLESKY_IMAGE, LU_IMAGE, QR_IMAGE, ORGQR_IMAGE, SOLVER_IMAGE_COUNT
+    CHOLESKY_IMAGE, LU_IMAGE, QR_IMAGE, ORGQR_IMAGE, ORMQR_IMAGE,
+    SOLVER_IMAGE_COUNT
 };
 
 static const struct {
@@ -52,6 +55,11 @@ static const struct {
         {NULL, NULL, NULL, NULL, NULL, NULL,
          "nvk_cusolver_sorgqr_copy", "nvk_cusolver_dorgqr_copy",
          "nvk_cusolver_sorgqr", "nvk_cusolver_dorgqr"}
+    },
+    [ORMQR_IMAGE] = {
+        "NVK_CUSOLVER_ORMQR_CUBIN", "ormqr.sm_86.cubin", NVK_CUSOLVER_ORMQR_THREADS,
+        {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+         "nvk_cusolver_sormqr", "nvk_cusolver_dormqr"}
     }
 };
 
@@ -1104,3 +1112,173 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##orgqr( \
 DEFINE_REAL_ORGQR(S, float, CUDA_R_32F)
 DEFINE_REAL_ORGQR(D, double, CUDA_R_64F)
 #undef DEFINE_REAL_ORGQR
+
+static int ormqr_shape_error(cublasSideMode_t side, cublasOperation_t trans,
+                             int m, int n, int k, int lda, int ldc)
+{
+    if (side != CUBLAS_SIDE_LEFT && side != CUBLAS_SIDE_RIGHT)
+        return 2;
+    if (trans != CUBLAS_OP_N && trans != CUBLAS_OP_T && trans != CUBLAS_OP_C)
+        return 3;
+    if (m < 0)
+        return 4;
+    if (n < 0)
+        return 5;
+    const int nq = side == CUBLAS_SIDE_LEFT ? m : n;
+    if (k < 0 || k > nq)
+        return 6;
+    if (lda < (nq ? nq : 1))
+        return 8;
+    if (ldc < (m ? m : 1))
+        return 11;
+    return 0;
+}
+
+static bool ormqr_separate_info(int *info, const void *a, const void *tau,
+                                const void *c, const void *workspace)
+{
+    CUdeviceptr base;
+    size_t size;
+    if (!device_span(info, sizeof(*info), _Alignof(int)) ||
+        cuMemGetAddressRange_v2(&base, &size, (uintptr_t)info) != CUDA_SUCCESS)
+        return false;
+    const void *inputs[] = {a, tau, c, workspace};
+    for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
+        if (inputs[i] && overlaps((void *)(uintptr_t)base, size, inputs[i], 1))
+            return false;
+    }
+    return true;
+}
+
+static cusolverStatus_t ormqr_invalid_argument(cusolverDnHandle_t handle,
+                                               int *info, int position,
+                                               const void *a, const void *tau,
+                                               const void *c, const void *workspace,
+                                               cudaDataType type)
+{
+    if (ormqr_separate_info(info, a, tau, c, workspace)) {
+        cusolverStatus_t status;
+        nvk_cusolver_ormqr_params info_params = {
+            .info = (uintptr_t)info,
+            .info_value = (uint32_t)-position
+        };
+        const enum solver_kernel kernel = type == CUDA_R_32F
+            ? QR_ORMQR_F32 : QR_ORMQR_F64;
+        status = launch(handle, ORMQR_IMAGE, kernel, 1, &info_params);
+        if (status != CUSOLVER_STATUS_SUCCESS)
+            (void)write_info(handle, info, -position);
+    }
+    return CUSOLVER_STATUS_INVALID_VALUE;
+}
+
+static cusolverStatus_t ormqr_buffer_size(cusolverDnHandle_t handle,
+                                          cublasSideMode_t side,
+                                          cublasOperation_t trans,
+                                          int m, int n, int k, int lda, int ldc,
+                                          int *lwork)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (ormqr_shape_error(side, trans, m, n, k, lda, ldc))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    *lwork = 0;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+static cusolverStatus_t ormqr(cusolverDnHandle_t handle,
+                              cublasSideMode_t side, cublasOperation_t trans,
+                              int m, int n, int k,
+                              const void *a, int lda, const void *tau,
+                              void *c, int ldc, void *workspace, int lwork,
+                              cudaDataType type, int *info)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    const int argument = ormqr_shape_error(side, trans, m, n, k, lda, ldc);
+    if (argument)
+        return ormqr_invalid_argument(handle, info, argument, a, tau, c, workspace, type);
+    if (lwork < 0)
+        return ormqr_invalid_argument(handle, info, 13, a, tau, c, workspace, type);
+
+    const size_t width = scalar_width(type);
+    if (!width)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    if (!device_span(info, sizeof(*info), _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    size_t a_bytes = 0;
+    size_t tau_bytes = 0;
+    size_t c_bytes = 0;
+    const int nq = side == CUBLAS_SIDE_LEFT ? m : n;
+    const bool quick_return = m == 0 || n == 0 || k == 0;
+    if (m && n && !matrix_span(c, m, n, ldc, width, &c_bytes))
+        return ormqr_invalid_argument(handle, info, 10, a, tau, c, workspace, type);
+    if (!quick_return) {
+        if (!matrix_span(a, nq, k, lda, width, &a_bytes))
+            return ormqr_invalid_argument(handle, info, 7, a, tau, c, workspace, type);
+        tau_bytes = (size_t)k * width;
+        if (!device_span(tau, tau_bytes, width))
+            return ormqr_invalid_argument(handle, info, 9, a, tau, c, workspace, type);
+    }
+    const size_t workspace_bytes = (size_t)lwork * width;
+    if (!device_span(workspace, workspace_bytes, width))
+        return ormqr_invalid_argument(handle, info, 12, a, tau, c, workspace, type);
+    if (overlaps(a, a_bytes, tau, tau_bytes) ||
+        overlaps(a, a_bytes, c, c_bytes) ||
+        overlaps(tau, tau_bytes, c, c_bytes) ||
+        overlaps(info, sizeof(*info), a, a_bytes) ||
+        overlaps(info, sizeof(*info), tau, tau_bytes) ||
+        overlaps(info, sizeof(*info), c, c_bytes) ||
+        overlaps(info, sizeof(*info), workspace, workspace_bytes) ||
+        overlaps(workspace, workspace_bytes, a, a_bytes) ||
+        overlaps(workspace, workspace_bytes, tau, tau_bytes) ||
+        overlaps(workspace, workspace_bytes, c, c_bytes))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    nvk_cusolver_ormqr_params launch_params = {
+        .a = (uintptr_t)a,
+        .tau = (uintptr_t)tau,
+        .c = (uintptr_t)c,
+        .info = (uintptr_t)info,
+        .m = (uint32_t)m,
+        .n = (uint32_t)n,
+        .k = (uint32_t)k,
+        .lda = (uint32_t)lda,
+        .ldc = (uint32_t)ldc,
+        .side = (uint32_t)side,
+        .trans = (uint32_t)trans
+    };
+    const unsigned int vector_count = side == CUBLAS_SIDE_LEFT
+        ? (n ? (unsigned int)n : 1u) : (m ? (unsigned int)m : 1u);
+    return launch(handle, ORMQR_IMAGE,
+                  type == CUDA_R_32F ? QR_ORMQR_F32 : QR_ORMQR_F64,
+                  vector_count, &launch_params);
+}
+
+#define DEFINE_REAL_ORMQR(prefix, scalar, type) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##ormqr_bufferSize( \
+    cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans, \
+    int m, int n, int k, const scalar *a, int lda, const scalar *tau, \
+    const scalar *c, int ldc, int *lwork) \
+{ \
+    (void)a; \
+    (void)tau; \
+    (void)c; \
+    if (!lwork) \
+        return CUSOLVER_STATUS_INVALID_VALUE; \
+    return ormqr_buffer_size(handle, side, trans, m, n, k, lda, ldc, lwork); \
+} \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##ormqr( \
+    cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans, \
+    int m, int n, int k, const scalar *a, int lda, const scalar *tau, \
+    scalar *c, int ldc, scalar *workspace, int lwork, int *info) \
+{ \
+    return ormqr(handle, side, trans, m, n, k, a, lda, tau, c, ldc, \
+                 workspace, lwork, type, info); \
+}
+
+DEFINE_REAL_ORMQR(S, float, CUDA_R_32F)
+DEFINE_REAL_ORMQR(D, double, CUDA_R_64F)
+#undef DEFINE_REAL_ORMQR

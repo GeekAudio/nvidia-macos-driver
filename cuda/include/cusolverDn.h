@@ -112,6 +112,23 @@ cusolverStatus_t CUSOLVERAPI cusolverDnDorgqr(
     cusolverDnHandle_t handle, int m, int n, int k, double *a, int lda,
     const double *tau, double *workspace, int lwork, int *info);
 
+cusolverStatus_t CUSOLVERAPI cusolverDnSormqr_bufferSize(
+    cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans,
+    int m, int n, int k, const float *a, int lda, const float *tau,
+    const float *c, int ldc, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnDormqr_bufferSize(
+    cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans,
+    int m, int n, int k, const double *a, int lda, const double *tau,
+    const double *c, int ldc, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnSormqr(
+    cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans,
+    int m, int n, int k, const float *a, int lda, const float *tau,
+    float *c, int ldc, float *workspace, int lwork, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnDormqr(
+    cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans,
+    int m, int n, int k, const double *a, int lda, const double *tau,
+    double *c, int ldc, double *workspace, int lwork, int *info);
+
 cusolverStatus_t CUSOLVERAPI cusolverDnXgetrf_bufferSize(
     cusolverDnHandle_t handle, cusolverDnParams_t params, int64_t m, int64_t n,
     cudaDataType type_a, const void *a, int64_t lda, cudaDataType compute_type,

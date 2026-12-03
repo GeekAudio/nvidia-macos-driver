@@ -1,0 +1,137 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <cuda.h>
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static int report_cuda_error(CUresult result, const char *operation)
+{
+    if (result == CUDA_SUCCESS)
+        return 1;
+
+    const char *name = NULL;
+    const char *description = NULL;
+    (void)cuGetErrorName(result, &name);
+    (void)cuGetErrorString(result, &description);
+    fprintf(stderr, "%s failed: %s (%s), status=%d\n", operation,
+            name ? name : "unknown", description ? description : "no description",
+            (int)result);
+    return 0;
+}
+
+#define DRIVER_CHECK(expression) do { \
+    if (!report_cuda_error((expression), #expression)) \
+        goto cleanup; \
+} while (0)
+
+static int read_cubin(const char *path, uint8_t **bytes, size_t *size)
+{
+    FILE *input = fopen(path, "rb");
+    if (!input) {
+        perror("fopen cubin");
+        return 0;
+    }
+
+    if (fseek(input, 0, SEEK_END) != 0) {
+        perror("fseek cubin");
+        fclose(input);
+        return 0;
+    }
+    long end = ftell(input);
+    if (end <= 0 || fseek(input, 0, SEEK_SET) != 0) {
+        fprintf(stderr, "invalid cubin size\n");
+        fclose(input);
+        return 0;
+    }
+
+    uint8_t *contents = malloc((size_t)end);
+    if (!contents) {
+        fprintf(stderr, "out of memory reading cubin\n");
+        fclose(input);
+        return 0;
+    }
+    size_t count = fread(contents, 1, (size_t)end, input);
+    if (count != (size_t)end || ferror(input)) {
+        fprintf(stderr, "could not read complete cubin\n");
+        free(contents);
+        fclose(input);
+        return 0;
+    }
+    fclose(input);
+    *bytes = contents;
+    *size = count;
+    return 1;
+}
+
+static int check_values(const unsigned int *actual, unsigned int writable,
+                        unsigned int constant, unsigned int updated,
+                        unsigned int launch)
+{
+    const unsigned int expected[3] = {writable, constant, updated};
+    for (size_t index = 0; index < 3; ++index) {
+        if (actual[index] == expected[index])
+            continue;
+        fprintf(stderr,
+                "launch %u output[%zu]: expected %u, got %u\n",
+                launch, index, expected[index], actual[index]);
+        return 0;
+    }
+    return 1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 2) {
+        fprintf(stderr, "usage: driver_device_globals <device_globals.sm_86.cubin>\n");
+        return 2;
+    }
+
+    uint8_t *cubin = NULL;
+    size_t cubin_size = 0;
+    CUdevice device = 0;
+    CUcontext context = NULL;
+    CUmodule module = NULL;
+    CUfunction function = NULL;
+    CUdeviceptr device_output = 0;
+    int exit_status = EXIT_FAILURE;
+
+    if (!read_cubin(argv[1], &cubin, &cubin_size))
+        goto cleanup;
+
+    DRIVER_CHECK(cuInit(0));
+    DRIVER_CHECK(cuDeviceGet(&device, 0));
+    DRIVER_CHECK(cuCtxCreate_v2(&context, 0, device));
+    DRIVER_CHECK(cuModuleLoadData(&module, cubin));
+    DRIVER_CHECK(cuModuleGetFunction(&function, module, "device_globals_probe"));
+    DRIVER_CHECK(cuMemAlloc_v2(&device_output, 3 * sizeof(unsigned int)));
+
+    void *arguments[] = {&device_output};
+    for (unsigned int launch = 0; launch < 2; ++launch) {
+        DRIVER_CHECK(cuLaunchKernel(function, 1, 1, 1, 1, 1, 1, 0,
+                                    NULL, arguments, NULL));
+        DRIVER_CHECK(cuCtxSynchronize());
+
+        unsigned int output[3] = {0, 0, 0};
+        DRIVER_CHECK(cuMemcpyDtoH_v2(output, device_output, sizeof(output)));
+        if (!check_values(output, 7 + launch, 5, 8 + launch, launch))
+            goto cleanup;
+    }
+
+    puts("PASS Driver cubin globals: initial data and persistent mutation across two launches");
+    exit_status = EXIT_SUCCESS;
+
+cleanup:
+    if (device_output &&
+        !report_cuda_error(cuMemFree_v2(device_output), "cuMemFree_v2"))
+        exit_status = EXIT_FAILURE;
+    if (module &&
+        !report_cuda_error(cuModuleUnload(module), "cuModuleUnload"))
+        exit_status = EXIT_FAILURE;
+    if (context &&
+        !report_cuda_error(cuCtxDestroy_v2(context), "cuCtxDestroy_v2"))
+        exit_status = EXIT_FAILURE;
+    free(cubin);
+    return exit_status;
+}

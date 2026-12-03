@@ -98,8 +98,9 @@ CLANG=/usr/bin/clang LLC=/path/to/llvm-22/bin/llc ./cuda/kernels/cudnn/build_sof
 
 ## Pointwise forward
 
-The ADD, MUL and ReLU kernels use FP32 arithmetic. ADD computes
-`alpha1 * X + alpha2 * B`. MUL computes `(alpha1 * X) * (alpha2 * B)`.
+The pointwise kernels use FP32 arithmetic. ADD, SUB, MUL and DIV operate
+on `alpha1 * X` and `alpha2 * B`. EXP and LOG apply their function to the
+scaled X input. The unary operations have no B input.
 ReLU applies the scale, lower and upper clips, lower slope and NaN policy.
 A zero lower slope returns the lower clip even for negative infinity.
 
@@ -120,24 +121,26 @@ CLANG=clang LLC=llc ./cuda/kernels/cudnn/build_pointwise_ptx.sh
 
 | File | SHA-256 |
 | --- | --- |
-| `pointwise_f32.cu` | `d12997fc199176563739a9e190e2a73da9a5017f29a90f4159cf3145b460cc09` |
-| `pointwise_abi.h` | `474b29d55a81a78f03a1f840ba6f0a2ffcd489e5aa51ec2ad7ca5183a6b71306` |
-| `pointwise_f32.ptx` | `9aac96e2dddc6af2e70be528ea8e5106240e05b3d1addbb9c3dc8e6b990ecde2` |
-| `pointwise_f32.sm_86.cubin` | `7f54fb1ac501ed345db7261539184901f88d84cb09b59de0f262bbd6a7d5f1a6` |
+| `pointwise_f32.cu` | `b2102825e51491db808be524f9bf1f2b073c92e42672482db6a76375938ccb28` |
+| `pointwise_abi.h` | `70a0089ff43f86aafa975377449ee56a59de031507c0e4598e10c22d05e22866` |
+| `pointwise_f32.ptx` | `7770e016414dd48928710a0a7a050925f97685a360a8dd879f3a69a5d2161594` |
+| `pointwise_f32.sm_86.cubin` | `3b916a3aea4ae26501f9fa6057e12eb5d9a6308f96b670d6f53cc43a79e4df66` |
 
 ## Legacy activation forward and backward
 
-`cudnnActivationForward` and `cudnnActivationBackward` execute FP32 sigmoid,
+`cudnnActivationForward` and `cudnnActivationBackward` execute sigmoid,
 ReLU, tanh, clipped ReLU, ELU and Swish on positive-stride rank-4 tensors.
+FP32, FP16 and BF16 tensors use FP32 arithmetic, with round-to-nearest-even
+when writing FP16 or BF16.
 Clipped ReLU uses the descriptor's ceiling, ELU uses its alpha, and Swish
 uses its separate beta parameter (default 1). The two ReLU modes respect
 the descriptor's NaN policy. Both calls support alpha/beta accumulation.
 Zero beta skips the destination read. In-place forward and in-place
 backward (dy = dx) require matching descriptor metadata. The clipped ReLU
 mask uses the open interval (0, ceiling). ELU uses the positive-side
-derivative at zero. Standalone IDENTITY and other data types are unsupported.
+derivative at zero. Standalone IDENTITY remains unsupported.
 
-The `nvk_cudnn_activation_f32_v2` entry takes one 136-byte parameter block by
+The `nvk_cudnn_activation_v3` entry takes one 144-byte parameter block by
 value, uses a flat 128-thread launch, and computes offsets from the four
 descriptor strides. Rebuild its sm_86 image with the NVPTX backend and
 nvJitLink:
@@ -153,10 +156,10 @@ numerical validation is recorded separately in the compatibility report.
 
 SHA-256:
 
-- Activation CUDA C: `2e459a46930edb38c94733d4c1323c4f4d3cdee6ef038ef8f3a38b2c0af295c7`
-- Activation PTX: `791cf0b7e6d37c964a3980284671261680b78dabd50028bdd6c517a8143345ba`
-- Activation sm_86 cubin: `faaa173c5ed72bdedcf2ec52b978b4798e565cf7b0fe9d5782cd7382c6595bcf`
-- Activation ABI header: `2aa4234125a5c64d495f5f2a407a3e9d4e13684a8b8bbb90a16721756a7a141c`
+- Activation CUDA C: `1e178675d9ecd8ad772a0e2b4f872699e0ae060ed46a12bb2c47c08082d45149`
+- Activation PTX: `773b199c3414c468477a264db267eecd5f77d3efff9f0aae14077307962274a9`
+- Activation sm_86 cubin: `37e1a22d852310427656965f095fb7c76029d07b380241919c683dc5335f6e02`
+- Activation ABI header: `0e533c739ad007b57c91c7aa813976b29db6d9cca99f090f6c40f134b0793ec0`
 
 ## Legacy batch normalization inference
 

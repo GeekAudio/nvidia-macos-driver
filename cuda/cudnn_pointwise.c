@@ -52,6 +52,14 @@ static cudnnStatus_t map_driver_error(CUresult result)
   }
 }
 
+static bool pointwise_kind_uses_b(uint32_t kind)
+{
+  return kind == NVK_CUDNN_POINTWISE_ADD ||
+         kind == NVK_CUDNN_POINTWISE_MUL ||
+         kind == NVK_CUDNN_POINTWISE_SUB ||
+         kind == NVK_CUDNN_POINTWISE_DIV;
+}
+
 static bool find_kernel_path(char *path, size_t capacity)
 {
   const char *override = getenv(POINTWISE_KERNEL_ENV);
@@ -228,7 +236,7 @@ cudnnStatus_t nvk_cudnn_pointwise_prepare(bool strided)
 cudnnStatus_t nvk_cudnn_pointwise_execute(nvk_cudnn_pointwise_params *p,
                                         bool strided, cudaStream_t stream)
 {
-  if (!p->x || !p->z || (p->kind != NVK_CUDNN_POINTWISE_RELU_FWD && !p->b))
+  if (!p->x || !p->z || (pointwise_kind_uses_b(p->kind) && !p->b))
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
   struct PointwiseModuleCache *entry = NULL;
   cudnnStatus_t status = ensure_kernel(&entry);

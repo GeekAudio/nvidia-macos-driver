@@ -1,24 +1,28 @@
 # Hackintosh-cuda
 
-面向 Intel x86-64 macOS 的实验性 CUDA／cuDNN 兼容 SDK。原生 macOS 应用通过 Mach-O 动态库调用 CUDA 兼容接口，`sm_86` 内核通过 NVK 在 NVIDIA GPU 上执行。当前硬件验收使用 RTX 3080（GA102）。
+[English](#english) · [简体中文](#简体中文)
 
-Experimental CUDA and cuDNN compatibility SDK for Intel macOS with NVIDIA `sm_86` GPUs. GPU kernels run through the NVK renderer.
+## English
 
-## 当前兼容范围
+Hackintosh-cuda is an experimental CUDA and cuDNN compatibility SDK for Intel x86-64 macOS. Native macOS applications call CUDA-compatible APIs through Mach-O libraries, and NVK executes compatible `sm_86` kernels on NVIDIA hardware. The verified GPU is the GeForce RTX 3080 (GA102).
 
-| 组件 | 已验证范围 |
+### Verified support
+
+| Component | Verified scope |
 | --- | --- |
-| CUDA Driver／Runtime | 显存、流、事件、CUDA 7／11 主上下文标志与释放接口、CUDA Graph 捕获／回放、图节点删除、可执行图的内核／内存节点启停及事件更新及同一上下文内的异签名内核替换、源图与可执行图的子图参数更新、子图嵌套、克隆与 DOT 导出、`sm_86` 内核加载、跨模块设备函数调用，以及 `__device__`／`__constant__` 符号查询和拷贝。符号回归覆盖传统默认流与每线程默认流。 |
-| cuDNN 9.28.1 | 公开 C API 导出 **237 / 239**，剩余 DivNorm 前向与反向。RTX 3080 已验证 FP32 折叠卷积描述符和二维 FFT 反向卷积、FP32／FP64／FP16／BF16 FFT 因果一维卷积前向和 FP32 反向、FP32 长 FFT 前后向、传统 FusedOps 的 FP32 BN 推理统计合成、传统 MHA 的 FP32 推理及单 beam 下带 Q/K/V 投影的训练，以及 FP32 TANH RNN 和 LSTM 推理与训练、动态编译的 FP32 TANH 推理、GNN、CTC 和二维 Spatial Transformer 的部分配置。具体范围见兼容性矩阵。 |
-| CUDA 数学库与编译接口 | 已验证 cuBLAS FP64 与 C32／C64 GEMM、跨步批处理、复数点积和 GEMV、实数与复数 TRSM，以及四种精度的批量 LU、QR 和最小二乘，cuSOLVER 实数和复数 QR（含通用接口、显式 Q 构造以及应用 Q）、LU、Cholesky（含批量接口）和四种精度的对称／厄米特征分解（含 `Xsyevd`、Jacobi 和批量接口），以及四种精度的 `gesvd`、`gesvdj`（含批处理）、`gesvdaStridedBatched`、`sytrf` 与 `Xsytrs`，cuFFT Xt 单设备 FP32／FP64 变换，以及 cuSPARSE CSRGEAM2、四种精度的 BSRMM 与 BSRMV、四种精度的 BSRsv2 与 BSRSM2、SDDMM、SpSM、CSR／COO 稳定排序和 COO 转 CSR 行偏移。另有 cuBLASLt、cuRAND、NVRTC、NVVM 和 nvJitLink 的部分接口。 |
-| llama.cpp | Qwen3-8B Q4_K_M 的 **37 / 37 层**在 RTX 3080 上运行。中文和英文测试分别完成 81 和 69 次 CUDA Graph 启动，生成文本与各自关闭 CUDA Graph 的对照一致。 |
-| PyTorch 2.8 | Apple Clang 与 CUDA 宿主对象的 `TensorBase` ABI 已比对通过。CMake 可构建 Mach-O CUDA 可执行文件、动态库和 bundle，cuDNN 探针在 RTX 3080 上通过。已验证部分 ATen 前向和反向运算。固定 348 个目标文件的最后 21 个 `gesvdj` 符号缺口已关闭。Xcode 默认链接器出现崩溃，经典链接器用同一批对象生成了 x86-64 Mach-O `libtorch_cuda`。完整 Python 构建与 `torch.cuda` 验收仍在推进。当前跨宿主线程的 CUDA 调用会返回 801。 |
+| CUDA Driver and Runtime | Device memory, streams, events, CUDA Graph capture and replay, graph updates, `sm_86` module loading, cross-module device calls, and queries and copies for `__device__` and `__constant__` symbols. |
+| CUDA libraries and compilation | Selected cuBLAS, cuBLASLt, cuFFT, cuRAND, cuSOLVER and cuSPARSE APIs. NVRTC, nvJitLink and NVVM can compile or link GPU code for execution on the RTX 3080. |
+| cuDNN 9.28.1 compatibility | Selected legacy and Backend C operations, including convolution, normalization, pooling, attention, recurrent networks and CTC. Check supported operations, data types and layouts in the compatibility matrix. |
+| llama.cpp | Qwen3-8B Q4_K_M offloads all 37 layers to the RTX 3080 through the CUDA backend. With CUDA Graphs enabled, the test runs produced the same generated text as their graph-disabled controls in English and Chinese. |
+| PyTorch 2.8 | Selected ATen CUDA operations execute on the RTX 3080. The audited CUDA objects link into an x86-64 Mach-O `libtorch_cuda` with Xcode's classic linker. Python `torch.cuda` has no end-to-end validation. |
 
-[兼容性矩阵与硬件证据](cuda/COMPATIBILITY.md) · [设备符号测试](cuda/tests/device_globals/README.md) · [llama.cpp 构建与验证](cuda/tests/ggml-graph/README.md)
+Stateful CUDA calls are limited to the initializing host thread. The cuDNN divisive-normalization forward and backward APIs are unsupported.
 
-## 构建与验证
+[Compatibility matrix and hardware evidence](cuda/COMPATIBILITY.md) · [llama.cpp build and GPU test](cuda/tests/ggml-graph/README.md)
 
-需要 Intel x86-64 macOS、Xcode 命令行工具、Python 3 和 Khronos Vulkan-Headers。GPU 测试需要支持 `VK_NVX_binary_import` 的 NVK 驱动与兼容的 NVIDIA GPU。仓库附带 `sm_86` 测试内核。
+### Build and test
+
+Use Intel x86-64 macOS, Xcode Command Line Tools and Khronos Vulkan-Headers. GPU tests also require an NVK driver exposing `VK_NVX_binary_import` and compatible NVIDIA hardware. The repository includes prebuilt `sm_86` test kernels.
 
 ```sh
 git clone https://github.com/GeekAudio/Hackintosh-cuda.git
@@ -30,12 +34,54 @@ make -C cuda probe
 make -C cuda test
 ```
 
-设备全局符号需要应用本仓库补丁构建的 NVK 渲染器。通过 `CUDA_VK_ICD_LIBRARY` 指定其动态库的绝对路径。安装驱动、构建渲染器和打包 SDK 的步骤见下列文档。
+The module-global symbol tests require the patched NVK renderer. Point `CUDA_VK_ICD_LIBRARY` to the absolute path of the renderer dylib.
 
-[NVK 驱动](https://github.com/GeekAudio/nvidia-macos-driver) · [NVK 渲染器补丁](cuda/renderer/nvk-module-globals.patch) · [CUDA SDK 指南](cuda/README.md)
+[SDK guide](cuda/README.md) · [NVK driver](https://github.com/GeekAudio/nvidia-macos-driver) · [Renderer patch](cuda/renderer/nvk-module-globals.patch) · [Device-symbol tests](cuda/tests/device_globals/README.md)
 
-## 源码与许可
+### Source and licensing
 
-`cuda/` 包含兼容库源码、头文件、设备内核、必要的测试镜像和回归测试。`dlss/` 中的 ELF 加载与 libc 适配代码供 CUDA 编译器适配器使用。已验证跨 ELF 模块的线程局部存储和 Linux pthread 属性布局，以及 NVRTC、nvJitLink 与 Numba 的 RTX 回归。原厂 cuDNN 9.28.1 的 LRN 描述符已通过创建、设置和销毁，原厂 Runtime 的设备枚举仍在推进。公开 `main` 在每轮本机部署和硬件验收通过后同步，提交中的 `CUDA-Source-Commit` 记录验收所用的源码版本。
+`cuda/` contains the compatibility libraries, headers, device images and regression tests. `dlss/` contains the ELF loader and Linux C library adapters used by the CUDA compiler workers.
+
+[License](LICENSE) · [Third-party notices](NOTICE)
+
+## 简体中文
+
+Hackintosh-cuda 是面向 Intel x86-64 macOS 的实验性 CUDA 和 cuDNN 兼容 SDK。macOS 原生应用通过 Mach-O 动态库调用 CUDA 兼容接口，NVK 负责在 NVIDIA 显卡上执行兼容的 `sm_86` 内核。真机验收使用 GeForce RTX 3080（GA102）。
+
+### 已验证范围
+
+| 组件 | 已验证范围 |
+| --- | --- |
+| CUDA Driver 和 Runtime | 显存、流、事件、CUDA Graph 捕获和回放、图更新、`sm_86` 模块加载、跨模块设备函数调用，以及 `__device__` 和 `__constant__` 符号查询和拷贝。 |
+| CUDA 计算库与编译 | 支持部分 cuBLAS、cuBLASLt、cuFFT、cuRAND、cuSOLVER 和 cuSPARSE 接口。NVRTC、nvJitLink 和 NVVM 可编译或链接 GPU 代码，并在 RTX 3080 上执行产物。 |
+| cuDNN 9.28.1 兼容接口 | 支持部分传统和 Backend C 运算，包括卷积、归一化、池化、注意力、循环神经网络和 CTC。具体运算、数据类型和布局见兼容性矩阵。 |
+| llama.cpp | Qwen3-8B Q4_K_M 通过 CUDA 后端将全部 37 层卸载到 RTX 3080。中文和英文用例开启 CUDA Graph 后，生成文本与各自关闭 CUDA Graph 时一致。 |
+| PyTorch 2.8 | 部分 ATen CUDA 运算已在 RTX 3080 上执行。经过验收的 CUDA 目标文件可通过 Xcode 经典链接器生成 x86-64 Mach-O `libtorch_cuda`。Python `torch.cuda` 尚无端到端验证。 |
+
+有状态的 CUDA 调用限于执行初始化的宿主线程。cuDNN 的除法归一化前向和反向接口暂不支持。
+
+[兼容性矩阵与真机证据](cuda/COMPATIBILITY.md) · [llama.cpp 构建与显卡验证](cuda/tests/ggml-graph/README.md)
+
+### 构建与测试
+
+需要 Intel x86-64 macOS、Xcode 命令行工具和 Khronos Vulkan-Headers。显卡测试还需要提供 `VK_NVX_binary_import` 的 NVK 驱动和兼容的 NVIDIA 显卡。仓库附带预编译的 `sm_86` 测试内核。
+
+```sh
+git clone https://github.com/GeekAudio/Hackintosh-cuda.git
+cd Hackintosh-cuda
+git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git cuda/build/Vulkan-Headers
+export VULKAN_HEADERS="$PWD/cuda/build/Vulkan-Headers/include"
+make -C cuda
+make -C cuda probe
+make -C cuda test
+```
+
+设备模块全局符号测试需要应用补丁构建的 NVK 渲染器。通过 `CUDA_VK_ICD_LIBRARY` 指定渲染器动态库的绝对路径。
+
+[SDK 指南](cuda/README.md) · [NVK 驱动](https://github.com/GeekAudio/nvidia-macos-driver) · [渲染器补丁](cuda/renderer/nvk-module-globals.patch) · [设备符号测试](cuda/tests/device_globals/README.md)
+
+### 源码与许可
+
+`cuda/` 包含兼容库、头文件、设备镜像和回归测试。`dlss/` 包含 CUDA 编译服务使用的 ELF 加载器和 Linux C 库适配代码。
 
 [项目许可](LICENSE) · [第三方声明](NOTICE)

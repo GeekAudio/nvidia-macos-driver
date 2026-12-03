@@ -4,10 +4,12 @@ This experimental SDK lets native x86-64 macOS programs call a limited CUDA-comp
 
 See [COMPATIBILITY.md](COMPATIBILITY.md) for the implemented API ranges, hardware evidence, and current validation limits.
 
-The current fixtures cover CUDA Graph node removal and executable child
-replacement, real and complex Cholesky, and PyTorch CUDA compiler and cuDNN
-discovery. The cuDNN export audit covers 236 of 239 public C entry points
-in the 9.28.1 component headers. Full PyTorch CUDA linking is still in progress.
+The fixtures cover CUDA Graph node removal and executable child replacement,
+real and complex Cholesky, and PyTorch CUDA compiler and cuDNN discovery.
+The cuDNN 9.28.1 compatibility library covers selected legacy and Backend C
+operations. Audited PyTorch 2.8 CUDA objects link into an x86-64 Mach-O
+`libtorch_cuda` with Xcode's classic linker. Python `torch.cuda` has no
+end-to-end validation.
 
 ## Requirements
 

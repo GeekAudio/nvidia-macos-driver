@@ -112,6 +112,8 @@ static CUresult clone_graph_node(const GraphNode *source, unsigned depth,
 static CUresult get_graph_node(CUgraphNode handle, GraphNode **out);
 static CUresult locate_graph_node(CUgraphNode handle, CUgraph *graph_out,
                                   size_t *index_out, GraphNode **node_out);
+static CUresult retain_cloned_node_owner(const GraphNode *source, GraphNode *clone);
+static GraphNode **find_node_slot(CUcontext context, CUgraphNode handle);
 
 static void *grow_array(void *current, size_t *capacity, size_t length, size_t width)
 {
@@ -1239,6 +1241,106 @@ CUresult cuGraphChildGraphNodeGetGraph(CUgraphNode handle, CUgraph *child_graph)
         return CUDA_ERROR_INVALID_VALUE;
     *child_graph = node->child_graph->handle;
     return CUDA_SUCCESS;
+}
+
+static CUresult replace_node_child_graph(GraphNode **slot, CUgraph candidate,
+                                         unsigned depth)
+{
+    if (!slot || !*slot || (*slot)->type != CU_GRAPH_NODE_TYPE_GRAPH ||
+        !candidate)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    GraphNode *original = *slot;
+    CUgraph replacement = NULL;
+    CUresult result = clone_graph_object(candidate, true, depth, &replacement);
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    if (original->references == 1) {
+        CUgraph previous = original->child_graph;
+        original->child_graph = replacement;
+        if (previous)
+            delete_graph(previous);
+        return CUDA_SUCCESS;
+    }
+
+    /* Executables retain immutable node snapshots. Replace the source graph's
+     * node object while preserving its public token; old executables continue
+     * to own and execute their original child graph. */
+    GraphNode *copy = new_node(CU_GRAPH_NODE_TYPE_GRAPH);
+    if (!copy) {
+        delete_graph(replacement);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    copy->handle = original->handle;
+    copy->cloned_from = original->cloned_from;
+    copy->child_graph = replacement;
+    result = retain_cloned_node_owner(original, copy);
+    if (result != CUDA_SUCCESS) {
+        free_node(copy);
+        return result;
+    }
+    *slot = copy;
+    free_node(original);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphNodeSetParams(CUgraphNode handle, CUgraphNodeParams *node_params)
+{
+    if (!node_params)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    CUgraph graph = NULL;
+    GraphNode *node = NULL;
+    result = locate_graph_node(handle, &graph, NULL, &node);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!graph || !node)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (graph->streams)
+        return CUDA_ERROR_ILLEGAL_STATE;
+    if (graph->invalidated)
+        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+
+    /* Copy the complete public ABI before inspecting it. CUDA requires every
+     * reserved and padding byte to be zero, including padding inside graph. */
+    CUgraphNodeParams params;
+    memcpy(&params, node_params, sizeof(params));
+    if (params.type != node->type)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (params.type == CU_GRAPH_NODE_TYPE_MEM_ALLOC ||
+        params.type == CU_GRAPH_NODE_TYPE_MEM_FREE)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (params.type != CU_GRAPH_NODE_TYPE_GRAPH)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    CUgraphNodeParams expected;
+    memset(&expected, 0, sizeof(expected));
+    expected.type = CU_GRAPH_NODE_TYPE_GRAPH;
+    expected.graph.graph = params.graph.graph;
+    expected.graph.ownership = params.graph.ownership;
+    if (memcmp(&params, &expected, sizeof(params)) != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (params.graph.ownership == CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (params.graph.ownership != CU_GRAPH_CHILD_GRAPH_OWNERSHIP_CLONE)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    CUgraph candidate = find_graph(context, params.graph.graph);
+    if (!candidate || candidate->streams)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (candidate->invalidated)
+        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+
+    GraphNode **slot = find_node_slot(context, handle);
+    if (!slot || *slot != node)
+        return CUDA_ERROR_INVALID_VALUE;
+    return replace_node_child_graph(slot, candidate, graph->depth + 1);
 }
 
 static bool same_cudnn_kernel_shape(const GraphNode *left,

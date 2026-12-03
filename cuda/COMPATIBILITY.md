@@ -125,6 +125,12 @@ source graph is edited and destroyed. Whole-executable update with child
 nodes remains open.
 [Graph mutation regression](tests/cuda_graph_mutation.c) · [CUDA 12.9 Runtime Graph APIs](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-runtime-api/group__CUDART__GRAPH.html)
 
+The generic Driver and Runtime node setters can replace a source child
+graph under clone ownership. Previously instantiated executables retain
+their snapshots. The RTX 3080 test checks nested launch output before and
+after re-instantiation and the handling of reserved parameter bytes.
+[Source child node update test](tests/cuda_graph_node_set_params.c)
+
 The Driver and Runtime also expose explicit record and wait nodes and capture them
 through the external event flags on a capturing stream. A record node
 refreshes the event's timestamp on each replay. A wait node uses the latest
@@ -358,6 +364,13 @@ matrix value updates and output guards. The current kernel handles the
 solve serially and reports zero external workspace.
 [Hardware test](tests/cusparse_spsv.c)
 
+Real FP32/FP64 SpSM solves square CSR systems with multiple right-hand
+sides and row- or column-major dense descriptors. Strided columns use
+GPU copies and caller-provided workspace on the handle stream.
+RTX 3080 tests cover transposition, both index bases, host and device
+scalars, and in-place operation when B and C share the same layout.
+[SpSM regression](tests/cusparse_spsm_gpu.c) · [NVIDIA cuSPARSE SpSM](https://docs.nvidia.com/cuda/archive/12.9.0/cusparse/index.html#cusparsespsm)
+
 ### cuSPARSE SDDMM and legacy conversion
 
 SDDMM supports real FP32/FP64 CSR or COO, 32- or 64-bit indices, both index
@@ -381,6 +394,12 @@ uses the official cuSPARSE headers and checks both orders, duplicate keys,
 signed coordinates, and rejected misaligned and short buffers. The caller
 provides the workspace returned by the buffer-size query.
 [COO sort regression](tests/cusparse_legacy_sort_gpu.c)
+
+CSR sort reorders column indices within each row, preserving duplicate
+order and optionally updating the permutation. It shares the COO sort
+device module. Tests on the RTX 3080 cover zero- and one-based indices,
+empty rows, and misaligned workspace rejection.
+[CSR sort regression](tests/cusparse_legacy_csr_sort_gpu.c)
 
 ### cuSPARSE CSR SpGEMM
 
@@ -514,13 +533,17 @@ column-major matrices on the handle stream. They write R and the Householder
 reflectors to A and write the coefficients and status to device storage.
 The workspace queries return zero. RTX 3080 tests verified tall, wide and
 empty FP32 and FP64 matrices against CPU reconstruction and orthogonality.
+The generic `cusolverDnXgeqrf` interfaces dispatch to those kernels for
+matching FP32 or FP64 A, tau, and compute types, with zero host and device
+workspace. The 64-bit interface validates dimensions against the device
+kernel's 32-bit indexing limit.
 S/D ORGQR forms Q from the stored reflectors. The RTX 3080 tests factor
 tall and wide inputs, reconstruct the source from the GPU-produced Q and R,
 and verify Q orthogonality, leading dimension padding and workspace guards.
 S/D ORMQR applies the stored reflectors to a padded C with left/right and
 N/T/C choices. All 12 RTX 3080 combinations passed against explicit CPU Q.
 The largest errors were 3.90e-7 (FP32) and 8.89e-16 (FP64).
-[GEQRF test](tests/cusolver_qr.c) · [ORGQR test](tests/cusolver_orgqr.c) · [ORMQR test](tests/cusolver_ormqr.c)
+[GEQRF test](tests/cusolver_qr.c) · [Xgeqrf test](tests/cusolver_xgeqrf_generic_gpu.c) · [ORGQR test](tests/cusolver_orgqr.c) · [ORMQR test](tests/cusolver_ormqr.c)
 
 ### cuDNN LayerNorm and RMSNorm forward
 
@@ -668,7 +691,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 212 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. GAT and GATv2 backward, broader RNN configurations and more subquadratic operations remain open. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 213 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. GAT and GATv2 backward, broader RNN configurations and more subquadratic operations remain open. [Export audit](tests/audit-cudnn-exports.py)
 
 `cudnnBackendPopulateCudaGraph` records a finalized plan into an empty CUDA
 graph. `cudnnBackendUpdateCudaGraph` replaces captured pointers for the same
@@ -742,11 +765,22 @@ forward results and input, weight and bias gradients to a CPU reference.
 It uses two explicit streams and checks guard values and rejected calls.
 [NHW regression](tests/cudnn_causal_conv1d_gpu_regression.c) · [NWH regression](tests/cudnn_causal_conv1d_nwh_gpu_regression.c)
 
+B2B FP32 causal convolution writes the mixer-plus-skip intermediate and
+the final gated output. The RTX 3080 fixture compares both with an
+independent CPU reference on two streams. Backward remains open.
+[B2B forward regression](tests/cudnn_b2b_causal_conv1d_gpu.c) · [NVIDIA causal Conv1d](https://docs.nvidia.com/cudnn/operations/CausalConv1d/)
+
 Legacy RNN descriptor creation, configuration, clip settings and queries
 support host-side metadata for FP16, FP32 and FP64 data descriptors.
 Rank-three tensor descriptors round-trip dimensions and strides, including
 the time-major shape used by ATen CTC.
 [RNN descriptor regression](tests/cudnn_rnn_descriptor.c) · [Tensor metadata regression](tests/cudnn_metadata.c)
+
+FP32 vanilla TANH RNN inference supports one layer, one direction, double
+bias and sequence-major unpacked data. Tests check input and recurrent
+weight queries, padded and zero-length sequences, and final hidden states
+against a CPU reference.
+[TANH RNN regression](tests/cudnn_rnn_tanh_f32_cuda.c)
 
 LSTM inference and training support FP32, one layer, one direction, double
 bias, no projection, and sequence-major unpacked data. For variable lengths,

@@ -1310,6 +1310,131 @@ DEFINE_REAL_GEQRF(S, float, CUDA_R_32F)
 DEFINE_REAL_GEQRF(D, double, CUDA_R_64F)
 #undef DEFINE_REAL_GEQRF
 
+static int xgeqrf_shape_error(int64_t m, int64_t n, int64_t lda)
+{
+    if (m < 0)
+        return 2;
+    if (n < 0)
+        return 3;
+    if (lda < (m ? m : 1))
+        return 6;
+    return 0;
+}
+
+static bool xgeqrf_supported_types(cudaDataType data_type_a,
+                                  cudaDataType data_type_tau,
+                                  cudaDataType compute_type)
+{
+    return (data_type_a == CUDA_R_32F && data_type_tau == CUDA_R_32F &&
+            compute_type == CUDA_R_32F) ||
+           (data_type_a == CUDA_R_64F && data_type_tau == CUDA_R_64F &&
+            compute_type == CUDA_R_64F);
+}
+
+static bool xgeqrf_dimensions_supported(int64_t m, int64_t n, int64_t lda)
+{
+    /* The verified native QR launch ABI carries dimensions as uint32_t. */
+    return (uint64_t)m <= UINT32_MAX && (uint64_t)n <= UINT32_MAX &&
+           (uint64_t)lda <= UINT32_MAX;
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXgeqrf_bufferSize(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int64_t m,
+    int64_t n, cudaDataType data_type_a, const void *a, int64_t lda,
+    cudaDataType data_type_tau, const void *tau, cudaDataType compute_type,
+    size_t *device_workspace_bytes, size_t *host_workspace_bytes)
+{
+    (void)a;
+    (void)tau;
+    if (!device_workspace_bytes || !host_workspace_bytes ||
+        !valid_params(params))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (xgeqrf_shape_error(m, n, lda))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    if (!xgeqrf_supported_types(data_type_a, data_type_tau, compute_type))
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    if (!xgeqrf_dimensions_supported(m, n, lda))
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+
+    /* The shared-memory native QR kernel needs no external workspace. */
+    *device_workspace_bytes = 0;
+    *host_workspace_bytes = 0;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXgeqrf(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int64_t m,
+    int64_t n, cudaDataType data_type_a, void *a, int64_t lda,
+    cudaDataType data_type_tau, void *tau, cudaDataType compute_type,
+    void *device_workspace, size_t device_workspace_bytes,
+    void *host_workspace, size_t host_workspace_bytes, int *info)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (!valid_params(params))
+        return invalid_argument(handle, info, 1, a, tau, device_workspace);
+
+    const int argument = xgeqrf_shape_error(m, n, lda);
+    if (argument)
+        return invalid_argument(handle, info, argument, a, tau,
+                                device_workspace);
+    if (!xgeqrf_supported_types(data_type_a, data_type_tau, compute_type))
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    if (!xgeqrf_dimensions_supported(m, n, lda))
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    if (host_workspace_bytes && !host_workspace)
+        return invalid_argument(handle, info, 12, a, tau,
+                                device_workspace);
+
+    const size_t width = scalar_width(data_type_a);
+    if (!device_span(info, sizeof(*info), _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    const int64_t steps = m < n ? m : n;
+    size_t matrix_bytes = 0;
+    size_t tau_bytes = 0;
+    if (m && n && !matrix_span(a, m, n, lda, width, &matrix_bytes))
+        return invalid_argument(handle, info, 5, a, tau,
+                                device_workspace);
+    if (steps) {
+        if ((uint64_t)steps > SIZE_MAX / width)
+            return CUSOLVER_STATUS_NOT_SUPPORTED;
+        tau_bytes = (size_t)steps * width;
+        if (!device_span(tau, tau_bytes, width))
+            return invalid_argument(handle, info, 8, a, tau,
+                                    device_workspace);
+    }
+    if (!device_span(device_workspace, device_workspace_bytes, 1))
+        return invalid_argument(handle, info, 10, a, tau,
+                                device_workspace);
+    if (overlaps(a, matrix_bytes, tau, tau_bytes) ||
+        overlaps(info, sizeof(*info), a, matrix_bytes) ||
+        overlaps(info, sizeof(*info), tau, tau_bytes) ||
+        overlaps(info, sizeof(*info), device_workspace,
+                 device_workspace_bytes) ||
+        overlaps(device_workspace, device_workspace_bytes, a, matrix_bytes) ||
+        overlaps(device_workspace, device_workspace_bytes, tau, tau_bytes))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    /* Public generic sizes are bytes; the existing QR kernel uses none. */
+    nvk_cusolver_geqrf_params launch_params = {
+        .a = (uintptr_t)a,
+        .tau = (uintptr_t)tau,
+        .info = (uintptr_t)info,
+        .m = (uint32_t)m,
+        .n = (uint32_t)n,
+        .lda = (uint32_t)lda
+    };
+    return launch(handle, QR_IMAGE,
+                  data_type_a == CUDA_R_32F ? QR_F32 : QR_F64,
+                  1, &launch_params);
+}
+
 static int orgqr_shape_error(int m, int n, int k, int lda)
 {
     if (m < 0)

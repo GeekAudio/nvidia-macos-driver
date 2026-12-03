@@ -147,6 +147,12 @@ typedef const struct cusparseDnVecDescr *cusparseConstDnVecDescr_t;
 typedef struct cusparseDnMatDescr *cusparseDnMatDescr_t;
 typedef const struct cusparseDnMatDescr *cusparseConstDnMatDescr_t;
 typedef struct cusparseSpSVDescr *cusparseSpSVDescr_t;
+
+typedef enum {
+    CUSPARSE_SPSM_ALG_DEFAULT = 0
+} cusparseSpSMAlg_t;
+
+typedef struct cusparseSpSMDescr *cusparseSpSMDescr_t;
 typedef struct cusparseSpGEMMDescr *cusparseSpGEMMDescr_t;
 
 cusparseStatus_t CUSPARSEAPI cusparseCreate(cusparseHandle_t *handle);
@@ -191,6 +197,13 @@ cusparseStatus_t CUSPARSEAPI cusparseXcoosortByRow(
 cusparseStatus_t CUSPARSEAPI cusparseXcoosortByColumn(
     cusparseHandle_t handle, int m, int n, int nnz, int *cooRows,
     int *cooCols, int *P, void *pBuffer);
+cusparseStatus_t CUSPARSEAPI cusparseXcsrsort_bufferSizeExt(
+    cusparseHandle_t handle, int m, int n, int nnz, const int *csrRowPtr,
+    const int *csrColInd, size_t *pBufferSizeInBytes);
+cusparseStatus_t CUSPARSEAPI cusparseXcsrsort(
+    cusparseHandle_t handle, int m, int n, int nnz,
+    const cusparseMatDescr_t descrA, const int *csrRowPtr,
+    int *csrColInd, int *P, void *pBuffer);
 
 cusparseStatus_t CUSPARSEAPI cusparseCreateCsr(
     cusparseSpMatDescr_t *matrix, int64_t rows, int64_t cols, int64_t nnz,
@@ -408,6 +421,27 @@ cusparseStatus_t CUSPARSEAPI cusparseSpSV_solve(
 cusparseStatus_t CUSPARSEAPI cusparseSpSV_updateMatrix(
     cusparseHandle_t handle, cusparseSpSVDescr_t descriptor, void *new_values,
     cusparseSpSVUpdate_t update_part);
+
+cusparseStatus_t CUSPARSEAPI cusparseSpSM_createDescr(cusparseSpSMDescr_t *descr);
+cusparseStatus_t CUSPARSEAPI cusparseSpSM_destroyDescr(cusparseSpSMDescr_t descr);
+cusparseStatus_t CUSPARSEAPI cusparseSpSM_bufferSize(
+    cusparseHandle_t handle, cusparseOperation_t op_a, cusparseOperation_t op_b,
+    const void *alpha, cusparseConstSpMatDescr_t matrix_a,
+    cusparseConstDnMatDescr_t matrix_b, cusparseDnMatDescr_t matrix_c,
+    cudaDataType compute_type, cusparseSpSMAlg_t algorithm,
+    cusparseSpSMDescr_t descriptor, size_t *buffer_size);
+cusparseStatus_t CUSPARSEAPI cusparseSpSM_analysis(
+    cusparseHandle_t handle, cusparseOperation_t op_a, cusparseOperation_t op_b,
+    const void *alpha, cusparseConstSpMatDescr_t matrix_a,
+    cusparseConstDnMatDescr_t matrix_b, cusparseDnMatDescr_t matrix_c,
+    cudaDataType compute_type, cusparseSpSMAlg_t algorithm,
+    cusparseSpSMDescr_t descriptor, void *external_buffer);
+cusparseStatus_t CUSPARSEAPI cusparseSpSM_solve(
+    cusparseHandle_t handle, cusparseOperation_t op_a, cusparseOperation_t op_b,
+    const void *alpha, cusparseConstSpMatDescr_t matrix_a,
+    cusparseConstDnMatDescr_t matrix_b, cusparseDnMatDescr_t matrix_c,
+    cudaDataType compute_type, cusparseSpSMAlg_t algorithm,
+    cusparseSpSMDescr_t descriptor);
 
 #ifdef __cplusplus
 }

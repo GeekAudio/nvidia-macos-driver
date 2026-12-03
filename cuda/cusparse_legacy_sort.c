@@ -13,13 +13,15 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { COO_SORT_THREADS = 256, COO_SORT_BUFFER_BYTES_PER_ENTRY = 16 };
+enum { COO_SORT_THREADS = 256, COO_SORT_BUFFER_BYTES_PER_ENTRY = 16,
+       CSR_SORT_BUFFER_BYTES_PER_ENTRY = 16 };
 
 typedef struct CooSortKernelSet {
     CUcontext context;
     unsigned long long context_id;
     CUmodule module;
     CUfunction merge_pass;
+    CUfunction csr_merge_pass;
     struct CooSortKernelSet *next;
 } CooSortKernelSet;
 
@@ -130,6 +132,26 @@ static cusparseStatus_t coo_sort_stream(cusparseHandle_t handle, cudaStream_t *s
     if (!handle || !stream)
         return CUSPARSE_STATUS_INVALID_VALUE;
     return cusparseGetStream(handle, stream);
+}
+
+static cusparseStatus_t prepare_csr_sort_kernel(CooSortKernelSet **output)
+{
+    cusparseStatus_t status = prepare_coo_sort_kernel(output);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+
+    pthread_mutex_lock(&coo_sort_lock);
+    CooSortKernelSet *kernels = *output;
+    if (!kernels->csr_merge_pass) {
+        CUresult result = cuModuleGetFunction(&kernels->csr_merge_pass,
+            kernels->module, "nvk_cusparse_csrsort_merge_pass");
+        if (result != CUDA_SUCCESS) {
+            pthread_mutex_unlock(&coo_sort_lock);
+            return CUSPARSE_STATUS_NOT_SUPPORTED;
+        }
+    }
+    pthread_mutex_unlock(&coo_sort_lock);
+    return CUSPARSE_STATUS_SUCCESS;
 }
 
 static bool valid_coo_sort_workspace(int nnz, const int *rows, const int *cols,
@@ -281,4 +303,177 @@ cusparseStatus_t CUSPARSEAPI cusparseXcoosortByColumn(
     int *cooCols, int *P, void *pBuffer)
 {
     return coo_sort(handle, m, n, nnz, cooRows, cooCols, P, pBuffer, 1);
+}
+
+static bool valid_csr_sort_inputs(int rows, int columns, int nnz,
+                                  const int *row_offsets,
+                                  const int *column_indices,
+                                  size_t *row_bytes, size_t *column_bytes)
+{
+    if (!row_bytes || !column_bytes || rows < 0 || columns < 0 || nnz < 0 ||
+        !row_offsets ||
+        (nnz > 0 && (!column_indices || rows == 0 || columns == 0)))
+        return false;
+
+    uint64_t row_count = (uint64_t)(uint32_t)rows + 1u;
+    if (!nvk_cusparse_device_span(row_offsets, row_count,
+                                  sizeof(*row_offsets), row_bytes) ||
+        !nvk_cusparse_device_span(column_indices, (uint64_t)(uint32_t)nnz,
+                                  sizeof(*column_indices), column_bytes))
+        return false;
+    return !nvk_cusparse_overlaps(row_offsets, *row_bytes,
+                                  column_indices, *column_bytes);
+}
+
+static bool valid_csr_sort_workspace(int rows, int columns, int nnz,
+                                     const int *row_offsets,
+                                     const int *column_indices,
+                                     const int *permutation,
+                                     const void *workspace)
+{
+    size_t row_bytes = 0, column_bytes = 0;
+    if (!valid_csr_sort_inputs(rows, columns, nnz, row_offsets, column_indices,
+                               &row_bytes, &column_bytes))
+        return false;
+    if (nnz <= 1)
+        return true;
+    if (!workspace || ((uintptr_t)workspace & 127u) != 0)
+        return false;
+
+    const uint64_t elements = (uint64_t)(uint32_t)nnz;
+    size_t permutation_bytes = 0, workspace_bytes = 0;
+    if ((permutation && !nvk_cusparse_device_span(
+                            permutation, elements, sizeof(*permutation),
+                            &permutation_bytes)) ||
+        !nvk_cusparse_device_span(workspace, elements,
+                                  CSR_SORT_BUFFER_BYTES_PER_ENTRY,
+                                  &workspace_bytes))
+        return false;
+
+    return !nvk_cusparse_overlaps(row_offsets, row_bytes,
+                                  permutation, permutation_bytes) &&
+           !nvk_cusparse_overlaps(column_indices, column_bytes,
+                                  permutation, permutation_bytes) &&
+           !nvk_cusparse_overlaps(workspace, workspace_bytes,
+                                  row_offsets, row_bytes) &&
+           !nvk_cusparse_overlaps(workspace, workspace_bytes,
+                                  column_indices, column_bytes) &&
+           !nvk_cusparse_overlaps(workspace, workspace_bytes,
+                                  permutation, permutation_bytes);
+}
+
+static cusparseStatus_t launch_csr_sort_pass(
+    CUfunction function, CUstream stream,
+    const nvk_cusparse_csrsort_pass_params *params)
+{
+    uint64_t blocks64 = ((uint64_t)(uint32_t)params->nnz + COO_SORT_THREADS - 1) /
+                        COO_SORT_THREADS;
+    void *arguments[] = {(void *)params};
+    return sort_status_from_driver(cuLaunchKernel(function, (unsigned int)blocks64,
+        1, 1, COO_SORT_THREADS, 1, 1, 0, stream, arguments, NULL));
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseXcsrsort_bufferSizeExt(
+    cusparseHandle_t handle, int m, int n, int nnz, const int *csrRowPtr,
+    const int *csrColInd, size_t *pBufferSizeInBytes)
+{
+    size_t row_bytes = 0, column_bytes = 0;
+    if (!pBufferSizeInBytes ||
+        !valid_csr_sort_inputs(m, n, nnz, csrRowPtr, csrColInd,
+                               &row_bytes, &column_bytes))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+
+    cudaStream_t stream = NULL;
+    cusparseStatus_t status = coo_sort_stream(handle, &stream);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    if (nnz <= 1) {
+        *pBufferSizeInBytes = 0;
+        return CUSPARSE_STATUS_SUCCESS;
+    }
+
+    size_t entries = (size_t)nnz;
+    if (entries > (SIZE_MAX - 127u) / CSR_SORT_BUFFER_BYTES_PER_ENTRY)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    size_t needed = entries * CSR_SORT_BUFFER_BYTES_PER_ENTRY;
+    *pBufferSizeInBytes = (needed + 127u) & ~(size_t)127u;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseXcsrsort(
+    cusparseHandle_t handle, int m, int n, int nnz,
+    const cusparseMatDescr_t descrA, const int *csrRowPtr,
+    int *csrColInd, int *P, void *pBuffer)
+{
+    if (!descrA ||
+        !valid_csr_sort_workspace(m, n, nnz, csrRowPtr, csrColInd, P, pBuffer))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+
+    cusparseIndexBase_t index_base = cusparseGetMatIndexBase(descrA);
+    if (index_base != CUSPARSE_INDEX_BASE_ZERO &&
+        index_base != CUSPARSE_INDEX_BASE_ONE)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+
+    cudaStream_t stream = NULL;
+    cusparseStatus_t status = coo_sort_stream(handle, &stream);
+    if (status != CUSPARSE_STATUS_SUCCESS || nnz <= 1)
+        return status;
+
+    CooSortKernelSet *kernels = NULL;
+    status = prepare_csr_sort_kernel(&kernels);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+
+    int *temporary_columns = (int *)pBuffer;
+    int *temporary_permutation = temporary_columns + nnz;
+    const int *source_columns = csrColInd;
+    const int *source_permutation = P;
+    bool source_is_original = true;
+
+    for (uint64_t width = 1; width < (uint64_t)nnz; width *= 2u) {
+        nvk_cusparse_csrsort_pass_params params = {
+            .row_offsets = csrRowPtr,
+            .input_columns = source_columns,
+            .input_permutation = source_permutation,
+            .output_columns = source_is_original ? temporary_columns : csrColInd,
+            .output_permutation = P
+                ? (source_is_original ? temporary_permutation : P)
+                : NULL,
+            .rows = m,
+            .nnz = nnz,
+            .run_width = (int32_t)width,
+            .index_base = (int32_t)index_base,
+            .has_permutation = P != NULL
+        };
+        status = launch_csr_sort_pass(kernels->csr_merge_pass,
+                                      (CUstream)stream, &params);
+        if (status != CUSPARSE_STATUS_SUCCESS)
+            return status;
+        source_is_original = !source_is_original;
+        if (source_is_original) {
+            source_columns = csrColInd;
+            source_permutation = P;
+        } else {
+            source_columns = temporary_columns;
+            source_permutation = P ? temporary_permutation : NULL;
+        }
+    }
+
+    if (!source_is_original) {
+        nvk_cusparse_csrsort_pass_params copy_params = {
+            .row_offsets = csrRowPtr,
+            .input_columns = source_columns,
+            .input_permutation = source_permutation,
+            .output_columns = csrColInd,
+            .output_permutation = P,
+            .rows = m,
+            .nnz = nnz,
+            .run_width = 0,
+            .index_base = (int32_t)index_base,
+            .has_permutation = P != NULL
+        };
+        status = launch_csr_sort_pass(kernels->csr_merge_pass,
+                                      (CUstream)stream, &copy_params);
+    }
+    return status;
 }

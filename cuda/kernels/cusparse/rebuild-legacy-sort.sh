@@ -22,5 +22,8 @@ fi
 python3 "$script_dir/../cublaslt/verify_cubin.py" \
     --entry nvk_cusparse_coosort_merge_pass --parameter-size 64 \
     --ptx "$tmp/legacy_sort.ptx" --cubin "$tmp/legacy_sort.sm_86.cubin"
+python3 "$script_dir/../cublaslt/verify_cubin.py" \
+    --entry nvk_cusparse_csrsort_merge_pass --parameter-size 64 \
+    --ptx "$tmp/legacy_sort.ptx" --cubin "$tmp/legacy_sort.sm_86.cubin"
 mkdir -p "$output_dir"
 cp "$tmp/legacy_sort.ptx" "$tmp/legacy_sort.sm_86.cubin" "$output_dir/"

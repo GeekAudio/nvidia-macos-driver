@@ -477,10 +477,11 @@ typedef enum {
   CUDNN_FWD_MODE_TRAINING = 1
 } cudnnForwardMode_t;
 
-/* Legacy RNN weight queries and inference execution. The current execution
+/* Legacy RNN weight queries and forward execution. The current execution
  * subset accepts FP32, one-layer, unidirectional, unprojected LSTM inference
- * with the standard algorithm and double bias. Unsupported configurations
- * return CUDNN_STATUS_NOT_SUPPORTED before writing device outputs. */
+ * and training, plus vanilla TANH inference, with the standard algorithm and
+ * double bias. Unsupported configurations return CUDNN_STATUS_NOT_SUPPORTED
+ * before writing device outputs. */
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnGetRNNWeightSpaceSize(cudnnHandle_t handle,
                            cudnnRNNDescriptor_t rnn_desc,

@@ -1522,6 +1522,12 @@ cudaError_t CUDARTAPI cudaGraphNodeGetType(cudaGraphNode_t node, enum cudaGraphN
     return remember_error(error);
 }
 
+cudaError_t CUDARTAPI cudaGraphNodeSetParams(cudaGraphNode_t node,
+                                              struct cudaGraphNodeParams *params)
+{
+    DRIVER_GRAPH_CALL(cuGraphNodeSetParams(node, (CUgraphNodeParams *)params));
+}
+
 cudaError_t CUDARTAPI cudaGraphKernelNodeGetAttribute(cudaGraphNode_t node, cudaKernelNodeAttrID attribute,
                                                       cudaKernelNodeAttrValue *value)
 {

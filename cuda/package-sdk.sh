@@ -518,6 +518,7 @@ required_build_files=(
     cusolver_syevj_gpu
     cusolver_gesvda_gpu
     cusolver_sytrs_gpu
+    cusolver_gesvdj_gpu
     cusolver_gesvda_oracle_test
     cusolver_orgqr
     cusolver_ormqr
@@ -1014,6 +1015,10 @@ done
 copy_source cuda/tests/run_cusolver_gesvda_static_fixtures.sh \
     tests/run_cusolver_gesvda_static_fixtures.sh 755
 copy_source cuda/tests/cusolver_sytrs_gpu.c tests/cusolver_sytrs_gpu.c
+copy_source cuda/tests/cusolver_gesvdj_gpu.c tests/cusolver_gesvdj_gpu.c
+copy_source cuda/tests/cusolver_gesvdj_official_abi.c tests/cusolver_gesvdj_official_abi.c
+copy_source cuda/tests/cusolver_gesvdj_oracle_test.py tests/cusolver_gesvdj_oracle_test.py
+copy_source cuda/tests/run_cusolver_gesvdj_static_fixtures.sh tests/run_cusolver_gesvdj_static_fixtures.sh 755
 copy_source cuda/tests/cusolver_sytrf_cpu_test.c tests/cusolver_sytrf_cpu_test.c
 copy_source cuda/tests/cusolver_sytrf_kernel_oracle.cpp tests/cusolver_sytrf_kernel_oracle.cpp
 copy_source cuda/tests/cusolver_sytrf_abi_fixture.c tests/cusolver_sytrf_abi_fixture.c
@@ -1049,6 +1054,7 @@ copy_source cuda/tests/run_cusolver_complex_ungqr_static_fixtures.sh tests/run_c
 copy_source cuda/tests/cusolver_orgqr.c tests/cusolver_orgqr.c
 copy_source cuda/tests/cusolver_ormqr.c tests/cusolver_ormqr.c
 copy_source cuda/cusolver_api.c cuda/cusolver_api.c
+copy_source cuda/cusolver_gesvdj_impl.inc cuda/cusolver_gesvdj_impl.inc
 copy_source cuda/tests/clang_host_compat.h tests/clang_host_compat.h
 copy_source cuda/tests/make_nvfatbin.c tests/make_nvfatbin.c
 
@@ -1475,6 +1481,11 @@ copy_source cuda/kernels/cusolver/sytrf_host.c cuda/kernels/cusolver/sytrf_host.
 copy_source cuda/kernels/cusolver/sytrf_host.h cuda/kernels/cusolver/sytrf_host.h
 copy_source cuda/kernels/cusolver/rebuild-sytrf.sh cuda/kernels/cusolver/rebuild-sytrf.sh 755
 copy_source cuda/kernels/cusolver/rebuild-sytrs.sh cuda/kernels/cusolver/rebuild-sytrs.sh 755
+copy_source cuda/kernels/cusolver/gesvdj.cu cuda/kernels/cusolver/gesvdj.cu
+copy_source cuda/kernels/cusolver/gesvdj_abi.h cuda/kernels/cusolver/gesvdj_abi.h
+copy_source cuda/kernels/cusolver/gesvdj.ptx cuda/kernels/cusolver/gesvdj.ptx
+copy_source cuda/kernels/cusolver/gesvdj.sm_86.cubin cuda/kernels/cusolver/gesvdj.sm_86.cubin
+copy_source cuda/kernels/cusolver/rebuild-gesvdj.sh cuda/kernels/cusolver/rebuild-gesvdj.sh 755
 for file in complex_geqrf.cu complex_geqrf.ptx complex_geqrf.sm_86.cubin; do
     copy_source "cuda/kernels/cusolver/$file" "cuda/kernels/cusolver/$file"
 done
@@ -1834,6 +1845,11 @@ verify_cusolver_image sytrs 56 \
     ceb0ecbbd0a9cba377cdcf45cc22f3f4705328b03611e58b00a19e1cd69790c2 \
     40edd51fbc881dc6dd4930417dd88430a621128f1407076da0f6975afddd7185 \
     nvk_cusolver_ssytrs nvk_cusolver_dsytrs nvk_cusolver_csytrs nvk_cusolver_zsytrs
+verify_cusolver_image gesvdj 160 \
+    b5193c2e6473463f283f05ca10f5e6e439cefddcb23ef477a959ad11e7d3abc2 \
+    c7a8a4539ed380e48fdfe112f32847cdedc63cdab8f07829389e4e515a604d56 \
+    nvk_cusolver_sgesvdj_compute nvk_cusolver_dgesvdj_compute nvk_cusolver_cgesvdj_compute nvk_cusolver_zgesvdj_compute \
+    nvk_cusolver_sgesvdj_finish nvk_cusolver_dgesvdj_finish nvk_cusolver_cgesvdj_finish nvk_cusolver_zgesvdj_finish
 
 verify_sha256 "$REPO_ROOT/cuda/kernels/vector_add.clang.ptx" \
     4c2b8926166d29acd648e3cc6ea9bff06a26d94edc2c400baec8db0fb80474e6
@@ -2981,6 +2997,7 @@ From this extracted directory, run:
   ./bin/cusolver_complex_unmqr_gpu
   ./bin/cusolver_complex_gesvd_gpu
   ./bin/cusolver_sytrs_gpu
+  ./bin/cusolver_gesvdj_gpu
   ./bin/cusolver_orgqr
   ./bin/cusolver_ormqr
   ./bin/curand_philox
@@ -3819,6 +3836,7 @@ for relative_file in \
     bin/cusolver_complex_gesvd_gpu \
     bin/cusolver_gesvda_gpu \
     bin/cusolver_sytrs_gpu \
+    bin/cusolver_gesvdj_gpu \
     bin/cusolver_gesvda_oracle_test \
     bin/cusolver_orgqr \
     bin/cusolver_ormqr \
@@ -3869,6 +3887,10 @@ for relative_file in \
     tests/cusolver_complex_geqrf_oracle_test.c \
     tests/cusolver_gesvda_gpu.c \
     tests/cusolver_sytrs_gpu.c \
+    tests/cusolver_gesvdj_gpu.c \
+    tests/cusolver_gesvdj_official_abi.c \
+    tests/cusolver_gesvdj_oracle_test.py \
+    tests/run_cusolver_gesvdj_static_fixtures.sh \
     tests/cusolver_sytrf_cpu_test.c \
     tests/cusolver_sytrf_kernel_oracle.cpp \
     tests/cusolver_sytrf_abi_fixture.c \
@@ -3884,6 +3906,7 @@ for relative_file in \
     tests/cusolver_gesvd_oracle.py \
     tests/run_cusolver_gesvd_static_fixtures.sh \
     cuda/cusolver_api.c \
+    cuda/cusolver_gesvdj_impl.inc \
     cuda/kernels/cusolver/cholesky.cu \
     cuda/kernels/cusolver/cholesky_abi.h \
     cuda/kernels/cusolver/cholesky.ptx \
@@ -3948,6 +3971,11 @@ for relative_file in \
     cuda/kernels/cusolver/sytrf_host.h \
     cuda/kernels/cusolver/rebuild-sytrf.sh \
     cuda/kernels/cusolver/rebuild-sytrs.sh \
+    cuda/kernels/cusolver/gesvdj.cu \
+    cuda/kernels/cusolver/gesvdj_abi.h \
+    cuda/kernels/cusolver/gesvdj.ptx \
+    cuda/kernels/cusolver/gesvdj.sm_86.cubin \
+    cuda/kernels/cusolver/rebuild-gesvdj.sh \
     cuda/kernels/cusolver/rebuild-complex-geqrf.sh \
     cuda/kernels/cusolver/orgqr_abi.h \
     cuda/kernels/cusolver/orgqr.cu \

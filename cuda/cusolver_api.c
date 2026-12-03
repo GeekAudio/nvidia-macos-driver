@@ -8,6 +8,7 @@
 #include "kernels/cusolver/eigen_abi.h"
 #include "kernels/cusolver/gesvd_abi.h"
 #include "kernels/cusolver/gesvda_abi.h"
+#include "kernels/cusolver/gesvdj_abi.h"
 #include "kernels/cusolver/geqrf_abi.h"
 #include "kernels/cusolver/lu_abi.h"
 #include "kernels/cusolver/orgqr_abi.h"
@@ -45,6 +46,10 @@ enum solver_kernel {
     GESVDA_S32, GESVDA_S64, GESVDA_C32, GESVDA_C64,
     SYTRS_S32, SYTRS_S64, SYTRS_C32, SYTRS_C64,
     SYTRF_S32, SYTRF_S64, SYTRF_C32, SYTRF_C64,
+    GESVDJ_S32_COMPUTE, GESVDJ_S64_COMPUTE,
+    GESVDJ_C32_COMPUTE, GESVDJ_C64_COMPUTE,
+    GESVDJ_S32_FINISH, GESVDJ_S64_FINISH,
+    GESVDJ_C32_FINISH, GESVDJ_C64_FINISH,
     SOLVER_KERNEL_COUNT
 };
 
@@ -57,6 +62,7 @@ enum solver_image {
     GESVDA_IMAGE,
     SYTRS_IMAGE,
     SYTRF_IMAGE,
+    GESVDJ_IMAGE,
     SOLVER_IMAGE_COUNT
 };
 
@@ -210,6 +216,20 @@ static const struct {
             [SYTRF_S64] = "nvk_cusolver_dsytrf",
             [SYTRF_C32] = "nvk_cusolver_csytrf",
             [SYTRF_C64] = "nvk_cusolver_zsytrf"
+        }
+    },
+    [GESVDJ_IMAGE] = {
+        "NVK_CUSOLVER_GESVDJ_CUBIN", "gesvdj.sm_86.cubin",
+        NVK_CUSOLVER_GESVDJ_THREADS,
+        .entries = {
+            [GESVDJ_S32_COMPUTE] = "nvk_cusolver_sgesvdj_compute",
+            [GESVDJ_S64_COMPUTE] = "nvk_cusolver_dgesvdj_compute",
+            [GESVDJ_C32_COMPUTE] = "nvk_cusolver_cgesvdj_compute",
+            [GESVDJ_C64_COMPUTE] = "nvk_cusolver_zgesvdj_compute",
+            [GESVDJ_S32_FINISH] = "nvk_cusolver_sgesvdj_finish",
+            [GESVDJ_S64_FINISH] = "nvk_cusolver_dgesvdj_finish",
+            [GESVDJ_C32_FINISH] = "nvk_cusolver_cgesvdj_finish",
+            [GESVDJ_C64_FINISH] = "nvk_cusolver_zgesvdj_finish"
         }
     }
 };
@@ -2015,6 +2035,8 @@ DEFINE_SYEVJ_BATCHED(CheevjBatched, cuComplex, float, sizeof(cuComplex), sizeof(
 DEFINE_SYEVJ_BATCHED(ZheevjBatched, cuDoubleComplex, double, sizeof(cuDoubleComplex), \
                      sizeof(double), EIGEN_JACOBI_C64)
 #undef DEFINE_SYEVJ_BATCHED
+
+#include "cusolver_gesvdj_impl.inc"
 
 static enum solver_kernel jacobi_kernel_for(enum solver_kernel kernel)
 {

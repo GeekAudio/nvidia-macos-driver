@@ -714,6 +714,18 @@ NVIDIA specifies the remaining bidiagonal superdiagonals for that output.
 
 [Real fixture](tests/cusolver_gesvd_gpu.c) · [Complex fixture](tests/cusolver_complex_gesvd_gpu.c)
 
+### cuSOLVER Jacobi SVD
+
+The S/D/C/Z Jacobi SVD routines and their batched variants run the
+one-sided iteration on sm_86. The batched entry points accept matrices
+up to 32 by 32 and support unsorted singular triplets. The RTX 3080
+fixture exercises all four types with full, economy and value-only
+single-matrix outputs, unsorted batches, reconstruction, padded leading
+dimensions, and the residual and sweep diagnostics. The CPU oracle
+covers wide and rank-deficient matrices as well.
+
+[GPU fixture](tests/cusolver_gesvdj_gpu.c) · [CPU oracle](tests/cusolver_gesvdj_oracle_test.py) · [CUDA 12.9.2 header ABI fixture](tests/cusolver_gesvdj_official_abi.c)
+
 ### cuSOLVER approximate tall-skinny SVD
 
 Typed `S/D/C/ZgesvdaStridedBatched` and their workspace queries are implemented
@@ -1394,10 +1406,13 @@ PyTorch CUDA objects and the Darwin linker for executables, dylibs and
 bundles. The ABI probe matches five `TensorBase::const_data_ptr` references
 against an Apple Clang C++ object. The patched PyTorch discovery probe loads
 the CUDA Runtime and cuDNN and verifies a 513-element GPU vector result.
-The link comparison over 348 fixed CUDA objects now has 21 unresolved
-cuSOLVER symbols, all in the `gesvdj` family. Typed SYTRF, Xsytrs and
-their workspace queries resolved 10 references. The full
-`libtorch_cuda` link and Python `torch.cuda` remain pending.
+Jacobi SVD resolved the final 21 symbols in the 348-object fixed
+link check. The default Xcode linker crashed after resolving the
+references. Xcode's classic linker (`-Wl,-ld_classic`) linked the same
+objects in the same order into an x86-64 Mach-O `libtorch_cuda` dylib.
+The full Python build and CUDA runtime checks remain pending. CUDA calls
+from a second host thread returned `CUDA_ERROR_NOT_SUPPORTED` after
+initialization on the main thread.
 [Build and test](tests/pytorch-toolchain/README.md)
 
 ### PyTorch ATen Hardshrink

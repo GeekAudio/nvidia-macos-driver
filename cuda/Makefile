@@ -41,6 +41,7 @@ SOLVER_COMPLEX_GESVD_KERNEL = kernels/cusolver/complex_gesvd.sm_86.cubin
 SOLVER_GESVDA_KERNEL = kernels/cusolver/gesvda.sm_86.cubin
 SOLVER_SYTRS_KERNEL = kernels/cusolver/sytrs.sm_86.cubin
 SOLVER_SYTRF_KERNEL = kernels/cusolver/sytrf.sm_86.cubin
+SOLVER_GESVDJ_KERNEL = kernels/cusolver/gesvdj.sm_86.cubin
 NVVM = $(OUT)/libnvvm_nvk.dylib
 NVVM_HEADERS = nvvm_compile_internal.h nvvm_wire.h include/nvvm.h
 NVRTC = $(OUT)/libnvrtc_nvk.dylib
@@ -175,6 +176,7 @@ ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(O
 .PHONY: test-cusolver-sytrf-cpu test-cusolver-sytrf-abi
 .PHONY: test-cusolver-sytrf-kernel-cpu test-cusolver-sytrf-gpu
 .PHONY: test-cusolver-sytrs-gpu
+.PHONY: test-cusolver-gesvdj test-cusolver-gesvdj-static
 all: $(OUT)/driver_copy2d $(OUT)/driver_copy2d_ptds $(OUT)/cusolver_potri $(OUT)/cublas_reductions_double $(OUT)/nvrtc_pch_artifact $(OUT)/cusolver_ormqr $(OUT)/driver_copy3d $(OUT)/driver_copy3d_ptds $(OUT)/cublas_vectors_double $(OUT)/cusparse_spsv $(OUT)/cusparse_spgemm $(OUT)/fft_plan_many $(OUT)/cudnn_tensor_utilities $(OUT)/cublas_reductions $(OUT)/cusolver_orgqr $(OUT)/cublas_vectors $(OUT)/cusparse_coo $(OUT)/fft_double $(OUT)/cudnn_op_tensor $(OUT)/cusolver_qr $(OUT)/nvrtc_extended_abi $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds $(OUT)/curand_philox
 all: $(OUT)/cusolver_gesvd_gpu
 all: $(OUT)/cusolver_complex_gesvd_gpu
@@ -204,6 +206,7 @@ all: $(OUT)/cusolver_complex_lu_gpu
 all: $(OUT)/cusolver_eigen_gpu $(OUT)/cusolver_eigen_oracle_test $(OUT)/cusolver_syevj_gpu
 all: $(OUT)/cusolver_gesvda_gpu $(OUT)/cusolver_gesvda_oracle_test
 all: $(OUT)/cusolver_sytrs_gpu
+all: $(OUT)/cusolver_gesvdj_gpu
 all: $(OUT)/cudnn_rnn_tanh_training_f32_cuda
 all: $(OUT)/cudnn_rnn_dynamic_f32_cuda
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
@@ -338,7 +341,7 @@ $(OUT)/cusparse_spsm_gpu: tests/cusparse_spsm_gpu.c tests/cusparse_spsm_oracle.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" tests/cusparse_spsm_oracle.c \
 	    $(LOCAL_LINK) -lcusparse -lcudart $(LDFLAGS) -o "$@"
 
-$(SOLVER): Makefile cusolver_api.c kernels/cusolver/cholesky_abi.h kernels/cusolver/cholesky.sm_86.cubin kernels/cusolver/lu_abi.h kernels/cusolver/lu.sm_86.cubin kernels/cusolver/geqrf_abi.h $(SOLVER_QR_KERNEL) kernels/cusolver/orgqr_abi.h $(SOLVER_ORGQR_KERNEL) kernels/cusolver/ormqr_abi.h $(SOLVER_ORMQR_KERNEL) kernels/cusolver/potri_abi.h $(SOLVER_POTRI_KERNEL) kernels/cusolver/gesvd_abi.h $(SOLVER_GESVD_KERNEL) include/cusolver_common.h include/cusolverDn.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB) kernels/cusolver/sytrf_abi.h $(SOLVER_SYTRF_KERNEL) kernels/cusolver/sytrs_abi.h $(SOLVER_SYTRS_KERNEL)
+$(SOLVER): Makefile cusolver_api.c cusolver_gesvdj_impl.inc kernels/cusolver/cholesky_abi.h kernels/cusolver/cholesky.sm_86.cubin kernels/cusolver/lu_abi.h kernels/cusolver/lu.sm_86.cubin kernels/cusolver/geqrf_abi.h $(SOLVER_QR_KERNEL) kernels/cusolver/orgqr_abi.h $(SOLVER_ORGQR_KERNEL) kernels/cusolver/ormqr_abi.h $(SOLVER_ORMQR_KERNEL) kernels/cusolver/potri_abi.h $(SOLVER_POTRI_KERNEL) kernels/cusolver/gesvd_abi.h $(SOLVER_GESVD_KERNEL) include/cusolver_common.h include/cusolverDn.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB) kernels/cusolver/sytrf_abi.h $(SOLVER_SYTRF_KERNEL) kernels/cusolver/sytrs_abi.h $(SOLVER_SYTRS_KERNEL)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcusolver_nvk.dylib '-Wl,-exported_symbol,_cusolver*' \
 	    cusolver_api.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
@@ -407,6 +410,11 @@ $(SOLVER): kernels/cusolver/complex_unmqr_abi.h $(SOLVER_COMPLEX_UNMQR_KERNEL)
 $(SOLVER): kernels/cusolver/eigen_abi.h $(SOLVER_EIGEN_KERNEL) kernels/cusolver/eigen.ptx
 $(SOLVER): kernels/cusolver/complex_gesvd_abi.h $(SOLVER_COMPLEX_GESVD_KERNEL) kernels/cusolver/complex_gesvd.ptx
 $(SOLVER): kernels/cusolver/gesvda_abi.h $(SOLVER_GESVDA_KERNEL) kernels/cusolver/gesvda.ptx
+$(SOLVER): kernels/cusolver/gesvdj_abi.h $(SOLVER_GESVDJ_KERNEL) kernels/cusolver/gesvdj.ptx
+
+$(SOLVER_GESVDJ_KERNEL) kernels/cusolver/gesvdj.ptx: kernels/cusolver/gesvdj.cu kernels/cusolver/gesvdj_abi.h kernels/cusolver/rebuild-gesvdj.sh include/cuComplex.h | $(OUT)/ptxjit
+	PTXJIT="$(abspath $(OUT)/ptxjit)" NVJITLINK="$(NVK_CUDA_NVJITLINK)" ./kernels/cusolver/rebuild-gesvdj.sh
+	@test -s "$(SOLVER_GESVDJ_KERNEL)" && test -s kernels/cusolver/gesvdj.ptx || { echo 'gesvdj fixture rebuild did not create the expected PTX and cubin' >&2; exit 1; }
 
 $(SOLVER_EIGEN_KERNEL) kernels/cusolver/eigen.ptx: kernels/cusolver/eigen.cu kernels/cusolver/eigen_abi.h kernels/cusolver/rebuild-eigen.sh | $(OUT)/ptxjit
 	PTXJIT="$(abspath $(OUT)/ptxjit)" NVJITLINK="$(NVK_CUDA_NVJITLINK)" ./kernels/cusolver/rebuild-eigen.sh
@@ -448,6 +456,10 @@ $(SOLVER): kernels/cusolver/gesvd_abi.h $(SOLVER_GESVD_KERNEL)
 
 $(SOLVER_GESVD_KERNEL): kernels/cusolver/gesvd.cu kernels/cusolver/gesvd_abi.h kernels/cusolver/rebuild-gesvd.sh
 	./kernels/cusolver/rebuild-gesvd.sh
+
+$(OUT)/cusolver_gesvdj_gpu: tests/cusolver_gesvdj_gpu.c include/cusolverDn.h include/cuda_runtime_api.h $(OUT)/libcusolver.dylib $(OUT)/libcudart.dylib $(SOLVER_GESVDJ_KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcusolver -lcudart -lm $(LDFLAGS) -o "$@"
 
 $(OUT)/cusolver_complex_cholesky_gpu: tests/cusolver_complex_cholesky_gpu.c tests/cusolver_complex_cholesky_oracle.c tests/cusolver_complex_cholesky_oracle.h include/cusolverDn.h include/cuda_runtime_api.h $(OUT)/libcusolver.dylib $(OUT)/libcudart.dylib $(SOLVER_COMPLEX_KERNEL)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" tests/cusolver_complex_cholesky_oracle.c \
@@ -1015,6 +1027,16 @@ test-cusolver-gesvda-static: $(OUT)/ptxjit
 	    "$(OFFICIAL_CUDA_RUNTIME_INCLUDE)" "$(OFFICIAL_CUDA_TOOLKIT_INCLUDE)" \
 	    "$(OFFICIAL_CUDA_CRT_INCLUDE)" "$(OFFICIAL_CUDA_CCCL_INCLUDE)"
 
+test-cusolver-gesvdj: $(OUT)/cusolver_gesvdj_gpu
+	NVK_CUSOLVER_GESVDJ_CUBIN="$(abspath $(SOLVER_GESVDJ_KERNEL))" "$(OUT)/cusolver_gesvdj_gpu"
+
+test-cusolver-gesvdj-static: $(OUT)/ptxjit
+	PTXJIT="$(abspath $(OUT)/ptxjit)" NVJITLINK="$(NVK_CUDA_NVJITLINK)" \
+	    ./tests/run_cusolver_gesvdj_static_fixtures.sh \
+	    "$(OFFICIAL_CUSOLVER_INCLUDE)" "$(OFFICIAL_CUBLAS_INCLUDE)" \
+	    "$(OFFICIAL_CUDA_RUNTIME_INCLUDE)" "$(OFFICIAL_CUDA_TOOLKIT_INCLUDE)" \
+	    "$(OFFICIAL_CUDA_CRT_INCLUDE)" "$(OFFICIAL_CUDA_CCCL_INCLUDE)"
+
 test-occupancy-oracle: $(OUT)/occupancy_kernel.o $(RUNTIME) $(LIB)
 	@test -f "$(OFFICIAL_CUDA_RUNTIME_INCLUDE)/cuda_occupancy.h" || \
 	    { echo 'set OFFICIAL_CUDA_RUNTIME_INCLUDE to the official CUDA 12.9 Runtime include directory' >&2; exit 1; }
@@ -1245,6 +1267,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	"$(OUT)/cusolver_gesvda_oracle_test"
 	NVK_CUSOLVER_GESVDA_CUBIN="$(abspath $(SOLVER_GESVDA_KERNEL))" "$(OUT)/cusolver_gesvda_gpu"
 	NVK_CUSOLVER_SYTRF_CUBIN="$(abspath $(SOLVER_SYTRF_KERNEL))" NVK_CUSOLVER_SYTRS_CUBIN="$(abspath $(SOLVER_SYTRS_KERNEL))" "$(OUT)/cusolver_sytrs_gpu"
+	NVK_CUSOLVER_GESVDJ_CUBIN="$(abspath $(SOLVER_GESVDJ_KERNEL))" "$(OUT)/cusolver_gesvdj_gpu"
 	NVK_CUSOLVER_CUBIN="$(abspath $(SOLVER_KERNEL))" NVK_CUSOLVER_POTRI_CUBIN="$(abspath $(SOLVER_POTRI_KERNEL))" "$(OUT)/cusolver_potri"
 	NVK_CUSOLVER_LU_CUBIN="$(abspath $(SOLVER_LU_KERNEL))" "$(OUT)/cusolver_lu"
 	NVK_CUSOLVER_LU_CUBIN="$(abspath $(SOLVER_LU_KERNEL))" "$(OUT)/cusolver_complex_lu_gpu"

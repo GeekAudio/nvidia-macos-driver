@@ -14,6 +14,7 @@ extern "C" {
 typedef struct cusolverDnContext *cusolverDnHandle_t;
 typedef struct cusolverDnParams *cusolverDnParams_t;
 typedef struct syevjInfo *syevjInfo_t;
+typedef struct gesvdjInfo *gesvdjInfo_t;
 
 typedef enum {
     CUSOLVERDN_GETRF = 0,
@@ -213,6 +214,51 @@ NVK_CUSOLVER_DECLARE_SYEVJ_BATCHED(DsyevjBatched, double, double);
 NVK_CUSOLVER_DECLARE_SYEVJ_BATCHED(CheevjBatched, cuComplex, float);
 NVK_CUSOLVER_DECLARE_SYEVJ_BATCHED(ZheevjBatched, cuDoubleComplex, double);
 #undef NVK_CUSOLVER_DECLARE_SYEVJ_BATCHED
+
+cusolverStatus_t CUSOLVERAPI cusolverDnCreateGesvdjInfo(gesvdjInfo_t *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnDestroyGesvdjInfo(gesvdjInfo_t info);
+cusolverStatus_t CUSOLVERAPI cusolverDnXgesvdjSetTolerance(gesvdjInfo_t info,
+                                                             double tolerance);
+cusolverStatus_t CUSOLVERAPI cusolverDnXgesvdjSetMaxSweeps(gesvdjInfo_t info,
+                                                            int max_sweeps);
+cusolverStatus_t CUSOLVERAPI cusolverDnXgesvdjSetSortEig(gesvdjInfo_t info,
+                                                          int sort_svd);
+cusolverStatus_t CUSOLVERAPI cusolverDnXgesvdjGetResidual(
+    cusolverDnHandle_t handle, gesvdjInfo_t info, double *residual);
+cusolverStatus_t CUSOLVERAPI cusolverDnXgesvdjGetSweeps(
+    cusolverDnHandle_t handle, gesvdjInfo_t info, int *executed_sweeps);
+
+#define NVK_CUSOLVER_DECLARE_GESVDJ(prefix, scalar, real_scalar) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##_bufferSize( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, int econ, int m, int n, \
+    const scalar *a, int lda, const real_scalar *s, const scalar *u, int ldu, \
+    const scalar *v, int ldv, int *lwork, gesvdjInfo_t params); \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, int econ, int m, int n, \
+    scalar *a, int lda, real_scalar *s, scalar *u, int ldu, scalar *v, int ldv, \
+    scalar *work, int lwork, int *info, gesvdjInfo_t params)
+
+NVK_CUSOLVER_DECLARE_GESVDJ(Sgesvdj, float, float);
+NVK_CUSOLVER_DECLARE_GESVDJ(Dgesvdj, double, double);
+NVK_CUSOLVER_DECLARE_GESVDJ(Cgesvdj, cuComplex, float);
+NVK_CUSOLVER_DECLARE_GESVDJ(Zgesvdj, cuDoubleComplex, double);
+#undef NVK_CUSOLVER_DECLARE_GESVDJ
+
+#define NVK_CUSOLVER_DECLARE_GESVDJ_BATCHED(prefix, scalar, real_scalar) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##_bufferSize( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, int m, int n, \
+    const scalar *a, int lda, const real_scalar *s, const scalar *u, int ldu, \
+    const scalar *v, int ldv, int *lwork, gesvdjInfo_t params, int batchSize); \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, int m, int n, \
+    scalar *a, int lda, real_scalar *s, scalar *u, int ldu, scalar *v, int ldv, \
+    scalar *work, int lwork, int *info, gesvdjInfo_t params, int batchSize)
+
+NVK_CUSOLVER_DECLARE_GESVDJ_BATCHED(SgesvdjBatched, float, float);
+NVK_CUSOLVER_DECLARE_GESVDJ_BATCHED(DgesvdjBatched, double, double);
+NVK_CUSOLVER_DECLARE_GESVDJ_BATCHED(CgesvdjBatched, cuComplex, float);
+NVK_CUSOLVER_DECLARE_GESVDJ_BATCHED(ZgesvdjBatched, cuDoubleComplex, double);
+#undef NVK_CUSOLVER_DECLARE_GESVDJ_BATCHED
 
 cusolverStatus_t CUSOLVERAPI cusolverDnXsyevBatched_bufferSize(
     cusolverDnHandle_t handle, cusolverDnParams_t params,

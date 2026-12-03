@@ -1775,7 +1775,7 @@ verify_sha256 "$geqrf_batched_fixture.sm_86.cubin" \
     0b3c2c0fc6430f7c1dfe335b5d96541777d931ad41400c4029c3c0ad0300aa8d
 for precision in s d c z; do
     entry="nvk_cublas_${precision}geqrf_batched"
-    verify_nvptx_fixture "$geqrf_batched_fixture.ptx" "$entry"
+    verify_nvptx_fixture "$geqrf_batched_fixture.ptx" "$entry" 8
     python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
         --entry "$entry" --parameter-size 32 \
         --ptx "$geqrf_batched_fixture.ptx" \

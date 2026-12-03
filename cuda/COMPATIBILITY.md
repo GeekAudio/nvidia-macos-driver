@@ -245,6 +245,21 @@ Frontend v1.33.0 graphs verified 144 more FP16 and BF16 outputs and gradients
 using an inferred forward shape, asymmetric depth padding, and NDHWC data.
 [Legacy and Backend tests](tests/cudnn_graph.c) · [Frontend test](tests/cudnn_frontend.cpp) · [NVIDIA Nd convolution API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.12.0/api/cudnn-cnn-library.html#cudnnsetconvolutionnddescriptor)
 
+### Folded convolution and 2D FFT backward data
+
+\`cudnnGetFoldedConvBackwardDataDescriptors\` builds folding and unfolding
+transforms for FP32, rank-four, two-dimensional cross-correlation with unit
+dilation. The RTX 3080 regression follows the returned descriptors through
+filter folding, dY padding, backward convolution, and gradient unfolding.
+
+The legacy FP32 \`FFT_TILING\` path uses cuFFT R2C and C2R transforms to
+accumulate 2D tiles in the supplied workspace on the handle stream. RTX 3080
+checks compare 17,226 gradients against direct convolution for NCHW and
+NHWC, including grouped convolution, stride, dilation, filter reversal,
+alpha/beta, and padding guards. Maximum absolute error is 1.79e-7. This
+path returns \`CUDNN_STATUS_NOT_SUPPORTED\` during CUDA Graph capture.
+[FFT hardware test](tests/cudnn_conv2d_backward_fft_gpu.c) · [Folding hardware test](tests/probes/cudnn_folded_conv_backward_data_probe.c)
+
 ### Legacy convolution algorithm queries, timed search and bias gradient
 
 The legacy algorithm max-count and v7 queries expose one runnable algorithm per
@@ -775,7 +790,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 236 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The three pending exports are the folded convolution descriptor helper and the two divisive normalization functions. The following sections describe operation, type and layout coverage. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 237 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The two pending exports are divisive normalization forward and backward. The following sections describe operation, type and layout coverage. [Export audit](tests/audit-cudnn-exports.py)
 
 The 12 legacy FusedOps entry points support the plan and parameter-pack
 lifecycle for `CUDNN_FUSED_BN_FINALIZE_STATISTICS_INFERENCE`. The RTX 3080

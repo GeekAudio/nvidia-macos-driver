@@ -447,6 +447,8 @@ required_build_files=(
     cudnn_transform_tensor
     cudnn_transform_tensor_ex
     cudnn_derive_filter_regression
+    cudnn_folded_conv_backward_data_probe
+    cudnn_conv2d_backward_fft_gpu
     cudnn_im2col
     cudnn_normalization
     cudnn_lrn_reference
@@ -794,6 +796,11 @@ copy_source cuda/tests/cudnn_error_callback.c tests/cudnn_error_callback.c
 copy_source cuda/tests/cudnn_transform_tensor.c tests/cudnn_transform_tensor.c
 copy_source cuda/tests/cudnn_transform_tensor_ex.c tests/cudnn_transform_tensor_ex.c
 copy_source cuda/tests/cudnn_derive_filter_regression.c tests/cudnn_derive_filter_regression.c
+copy_source cuda/tests/cudnn_conv2d_backward_fft_gpu.c tests/cudnn_conv2d_backward_fft_gpu.c
+copy_source cuda/tests/probes/cudnn_folded_conv_backward_data_probe.c tests/probes/cudnn_folded_conv_backward_data_probe.c
+copy_source cuda/tests/probes/cudnn_folded_conv_backward_data_official_abi.c tests/probes/cudnn_folded_conv_backward_data_official_abi.c
+copy_source cuda/tests/probes/cudnn_backward_data_polyphase_cpu_oracle.c tests/probes/cudnn_backward_data_polyphase_cpu_oracle.c
+copy_source cuda/tests/probes/cudnn_backward_data_polyphase_cpu_oracle.py tests/probes/cudnn_backward_data_polyphase_cpu_oracle.py
 copy_source cuda/tests/cudnn_im2col.c tests/cudnn_im2col.c
 copy_source cuda/tests/cudnn_normalization.c tests/cudnn_normalization.c
 copy_source cuda/tests/cudnn_lrn_reference.c tests/cudnn_lrn_reference.c
@@ -1098,6 +1105,11 @@ copy_source cuda/kernels/cudnn/conv2d_device.h cuda/kernels/cudnn/conv2d_device.
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.cu cuda/kernels/cudnn/conv2d_backward_f32.cu
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.ptx cuda/kernels/cudnn/conv2d_backward_f32.ptx
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin
+copy_source cuda/kernels/cudnn/conv2d_backward_fft_f32.cu cuda/kernels/cudnn/conv2d_backward_fft_f32.cu
+copy_source cuda/kernels/cudnn/conv2d_backward_fft_f32_abi.h cuda/kernels/cudnn/conv2d_backward_fft_f32_abi.h
+copy_source cuda/kernels/cudnn/conv2d_backward_fft_f32.ptx cuda/kernels/cudnn/conv2d_backward_fft_f32.ptx
+copy_source cuda/kernels/cudnn/conv2d_backward_fft_f32.sm_86.cubin cuda/kernels/cudnn/conv2d_backward_fft_f32.sm_86.cubin
+copy_source cuda/kernels/cudnn/rebuild-conv2d-backward-fft-f32.sh cuda/kernels/cudnn/rebuild-conv2d-backward-fft-f32.sh 755
 for im2col_file in im2col_f32.cu im2col_f32.ptx im2col_f32.sm_86.cubin im2col_f32_abi.h; do
     copy_source "cuda/kernels/cudnn/$im2col_file" "cuda/kernels/cudnn/$im2col_file"
 done
@@ -1842,6 +1854,13 @@ for kernel in c32:144 c64:160; do
 done
 
 conv_fixture="$REPO_ROOT/cuda/kernels/cudnn/conv2d_f32"
+verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/conv2d_backward_fft_f32.ptx" \
+    f3b695fb230758181fef3984ab7647d4efe63d5f493d1edeb9bc823e9aac3519
+verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/conv2d_backward_fft_f32.sm_86.cubin" \
+    271c1dbb5e2279db650df2c8bc17afc51f87e6a118844bc098661f427350a217
+sh "$REPO_ROOT/cuda/kernels/cudnn/rebuild-conv2d-backward-fft-f32.sh" --verify ||
+    fail 'cuDNN backward FFT PTX/cubin ABI verification failed'
+
 conv_backward_fixture="$REPO_ROOT/cuda/kernels/cudnn/conv2d_backward_f32"
 verify_sha256 "$conv_fixture.ptx" ddc2ebb52da6176afecd7cd6a28119d28f71fbca5ba2b862100d93153e3c938f
 verify_sha256 "$conv_fixture.sm_86.cubin" 35dedbe6d75a17faa6406f81b950ed94d95b99e650e172ef5e4cd8b569ddf310
@@ -2812,6 +2831,8 @@ From this extracted directory, run:
   ./bin/cudnn_transform_tensor
   ./bin/cudnn_transform_tensor_ex
   ./bin/cudnn_derive_filter_regression
+  ./bin/cudnn_folded_conv_backward_data_probe
+  ./bin/cudnn_conv2d_backward_fft_gpu
   ./bin/cudnn_im2col
   ./bin/cudnn_normalization
   ./bin/cudnn_lrn_reference
@@ -3732,6 +3753,8 @@ for relative_file in \
     bin/cudnn_transform_tensor \
     bin/cudnn_transform_tensor_ex \
     bin/cudnn_derive_filter_regression \
+    bin/cudnn_folded_conv_backward_data_probe \
+    bin/cudnn_conv2d_backward_fft_gpu \
     bin/cudnn_im2col \
     bin/cudnn_normalization \
     bin/cudnn_lrn_reference \
@@ -3987,6 +4010,11 @@ for relative_file in \
     tests/cudnn_transform_tensor.c \
     tests/cudnn_transform_tensor_ex.c \
     tests/cudnn_derive_filter_regression.c \
+    tests/cudnn_conv2d_backward_fft_gpu.c \
+    tests/probes/cudnn_folded_conv_backward_data_probe.c \
+    tests/probes/cudnn_folded_conv_backward_data_official_abi.c \
+    tests/probes/cudnn_backward_data_polyphase_cpu_oracle.c \
+    tests/probes/cudnn_backward_data_polyphase_cpu_oracle.py \
     tests/cudnn_im2col.c \
     tests/cudnn_normalization.c \
     tests/cudnn_lrn_reference.c \
@@ -4152,6 +4180,11 @@ for relative_file in \
     cuda/kernels/cudnn/conv2d_backward_f32.cu \
     cuda/kernels/cudnn/conv2d_backward_f32.ptx \
     cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin \
+    cuda/kernels/cudnn/conv2d_backward_fft_f32.cu \
+    cuda/kernels/cudnn/conv2d_backward_fft_f32_abi.h \
+    cuda/kernels/cudnn/conv2d_backward_fft_f32.ptx \
+    cuda/kernels/cudnn/conv2d_backward_fft_f32.sm_86.cubin \
+    cuda/kernels/cudnn/rebuild-conv2d-backward-fft-f32.sh \
     cuda/kernels/cudnn/softmax_f32.cu \
     cuda/kernels/cudnn/softmax_f32.ptx \
     cuda/kernels/cudnn/softmax_f32.sm_86.cubin \

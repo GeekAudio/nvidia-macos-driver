@@ -1,6 +1,7 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
 #include "include/cudnn.h"
+#include "include/cufft.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_graph_plan.h"
 #include "cudnn_matmul_internal.h"
@@ -22,6 +23,7 @@
 #include "kernels/cudnn/tensor_fill_f32_abi.h"
 #include "kernels/cudnn/tensor_update_f32_abi.h"
 #include "kernels/cudnn/transform_tensor_abi.h"
+#include "kernels/cudnn/conv2d_backward_fft_f32_abi.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -60,6 +62,12 @@ enum { NVK_CUDNN_VERSION_MAJOR = 9, NVK_CUDNN_VERSION_MINOR = 28,
 #define CUDNN_TENSOR_UPDATE_KERNEL_NAME "nvk_cudnn_tensor_update_f32"
 #define CUDNN_TRANSFORM_TENSOR_KERNEL_NAME "nvk_cudnn_transform_tensor_v1"
 #define CUDNN_TRANSFORM_TENSOR_KERNEL_ENV "NVK_CUDNN_TRANSFORM_TENSOR_CUBIN"
+#define CUDNN_BACKWARD_FFT_KERNEL_ENV "NVK_CUDNN_BACKWARD_FFT_CUBIN"
+#define CUDNN_BACKWARD_FFT_TILE_DIM 32u
+#define CUDNN_BACKWARD_FFT_WORKSPACE_ALIGNMENT 256u
+#define CUDNN_BACKWARD_FFT_WORKSPACE_BASE_ALIGNMENT _Alignof(cufftComplex)
+
+struct nvk_cudnn_backward_fft_plan;
 
 struct cudnnTensorStruct {
   int rank;
@@ -120,6 +128,37 @@ typedef struct cudnnRuntimeErrorStream {
   struct cudnnRuntimeErrorStream *next;
 } cudnnRuntimeErrorStream;
 
+struct nvk_cudnn_backward_fft_plan {
+  int fft_h;
+  int fft_w;
+  CUstream stream;
+  cufftHandle forward_plan;
+  cufftHandle inverse_plan;
+  bool forward_created;
+  bool inverse_created;
+  size_t forward_work_size;
+  size_t inverse_work_size;
+  struct nvk_cudnn_backward_fft_plan *next;
+};
+
+typedef struct nvk_cudnn_backward_fft_workspace_layout {
+  int fft_h;
+  int fft_w;
+  uint64_t fft_area;
+  uint64_t spectrum_count;
+  size_t fft_real_bytes;
+  size_t fft_complex_bytes;
+  size_t forward_work_offset;
+  size_t inverse_work_offset;
+  size_t dy_real_offset;
+  size_t filter_real_offset;
+  size_t inverse_real_offset;
+  size_t dy_spectrum_offset;
+  size_t filter_spectrum_offset;
+  size_t product_spectrum_offset;
+  size_t total_bytes;
+} nvk_cudnn_backward_fft_workspace_layout;
+
 struct cudnnContext {
   uint64_t magic;
   pthread_t owner;
@@ -130,6 +169,9 @@ struct cudnnContext {
   CUmodule backward_module;
   CUfunction backward_function;
   CUfunction strided_backward[5];
+  CUmodule backward_fft_module;
+  CUfunction backward_fft_functions[4];
+  struct nvk_cudnn_backward_fft_plan *backward_fft_plans;
   CUmodule volume_convolution_module;
   CUfunction volume_convolution_functions[3][5];
   CUmodule bias_gradient_module;
@@ -185,6 +227,7 @@ static cudnnOpTensorDescriptor_t g_op_tensors;
 
 static cudnnStatus_t unload_backward_state(cudnnHandle_t handle);
 static cudnnStatus_t ensure_backward_state(cudnnHandle_t handle);
+static cudnnStatus_t unload_backward_fft_state(cudnnHandle_t handle);
 static cudnnStatus_t ensure_volume_convolution(
     cudnnHandle_t handle, nvk_cudnn_convolution_direction direction,
     size_t type_index, CUfunction *function);
@@ -1262,6 +1305,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
     handle->matmul_handle = NULL;
   }
   cudnnStatus_t backward_cleanup_status = unload_backward_state(handle);
+  cudnnStatus_t backward_fft_cleanup_status =
+      unload_backward_fft_state(handle);
   cudnnStatus_t softmax_cleanup_status = unload_softmax_state(handle);
   cudnnStatus_t activation_cleanup_status = unload_activation_state(handle);
   cudnnStatus_t pooling_cleanup_status = unload_pooling_state(handle);
@@ -1303,6 +1348,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
   free(handle);
   if (backward_cleanup_status != CUDNN_STATUS_SUCCESS)
     return backward_cleanup_status;
+  if (backward_fft_cleanup_status != CUDNN_STATUS_SUCCESS)
+    return backward_fft_cleanup_status;
   if (softmax_cleanup_status != CUDNN_STATUS_SUCCESS)
     return softmax_cleanup_status;
   if (activation_cleanup_status != CUDNN_STATUS_SUCCESS)
@@ -5122,6 +5169,633 @@ static cudnnStatus_t unload_backward_state(cudnnHandle_t handle) {
   return map_driver_error(result);
 }
 
+static cudnnStatus_t nvk_cudnn_backward_fft_map_cufft(cufftResult result) {
+  switch (result) {
+  case CUFFT_SUCCESS:
+    return CUDNN_STATUS_SUCCESS;
+  case CUFFT_ALLOC_FAILED:
+    return CUDNN_STATUS_INTERNAL_ERROR_DEVICE_ALLOCATION_FAILED;
+  case CUFFT_INVALID_SIZE:
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  case CUFFT_NOT_SUPPORTED:
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  case CUFFT_INVALID_PLAN:
+  case CUFFT_INVALID_TYPE:
+  case CUFFT_INVALID_VALUE:
+  case CUFFT_INCOMPLETE_PARAMETER_LIST:
+    return CUDNN_STATUS_BAD_PARAM;
+  case CUFFT_EXEC_FAILED:
+    return CUDNN_STATUS_EXECUTION_FAILED;
+  default:
+    return CUDNN_STATUS_INTERNAL_ERROR;
+  }
+}
+
+static bool nvk_cudnn_backward_fft_append_workspace(
+    size_t *cursor, size_t bytes, size_t *offset) {
+  const size_t alignment = CUDNN_BACKWARD_FFT_WORKSPACE_ALIGNMENT;
+  if (!cursor || !offset || *cursor > SIZE_MAX - (alignment - 1u))
+    return false;
+  const size_t aligned = (*cursor + alignment - 1u) & ~(alignment - 1u);
+  if (bytes > SIZE_MAX - aligned)
+    return false;
+  *offset = aligned;
+  *cursor = aligned + bytes;
+  return true;
+}
+
+static cudnnStatus_t nvk_cudnn_backward_fft_make_shape(
+    const cudnnFilterDescriptor_t filter,
+    const cudnnTensorDescriptor_t dy,
+    const cudnnConvolutionDescriptor_t conv, int *fft_h_out,
+    int *fft_w_out) {
+  if (!filter || !dy || !conv || !fft_h_out || !fft_w_out ||
+      filter->rank != 4 || dy->rank != 4 || conv->spatial_rank != 2 ||
+      !conv->configured || !filter->configured || !dy->configured)
+    return CUDNN_STATUS_BAD_PARAM;
+  const uint32_t tile_h =
+      (uint32_t)(dy->h < (int)CUDNN_BACKWARD_FFT_TILE_DIM
+                     ? dy->h
+                     : (int)CUDNN_BACKWARD_FFT_TILE_DIM);
+  const uint32_t tile_w =
+      (uint32_t)(dy->w < (int)CUDNN_BACKWARD_FFT_TILE_DIM
+                     ? dy->w
+                     : (int)CUDNN_BACKWARD_FFT_TILE_DIM);
+  if (!tile_h || !tile_w || conv->stride[0] <= 0 || conv->stride[1] <= 0 ||
+      conv->dilation[0] <= 0 || conv->dilation[1] <= 0)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  const uint64_t support_h =
+      (uint64_t)(tile_h - 1u) * (uint32_t)conv->stride[0] +
+      (uint64_t)(filter->dimensions[2] - 1) *
+          (uint32_t)conv->dilation[0] +
+      1u;
+  const uint64_t support_w =
+      (uint64_t)(tile_w - 1u) * (uint32_t)conv->stride[1] +
+      (uint64_t)(filter->dimensions[3] - 1) *
+          (uint32_t)conv->dilation[1] +
+      1u;
+  if (!support_h || !support_w || support_h > INT_MAX ||
+      support_w > INT_MAX)
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+
+  uint64_t power_h = 1;
+  uint64_t power_w = 1;
+  while (power_h < support_h && power_h <= (uint64_t)INT_MAX / 2u)
+    power_h <<= 1;
+  while (power_w < support_w && power_w <= (uint64_t)INT_MAX / 2u)
+    power_w <<= 1;
+  if (power_h < support_h || power_w < support_w || power_h > INT_MAX ||
+      power_w > INT_MAX)
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  const uint64_t area = power_h * power_w;
+  const uint64_t spectrum_count = power_h * (power_w / 2u + 1u);
+  if (area > INT_MAX || spectrum_count > INT_MAX)
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  *fft_h_out = (int)power_h;
+  *fft_w_out = (int)power_w;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t nvk_cudnn_backward_fft_make_workspace_layout(
+    int fft_h, int fft_w, size_t forward_work_size,
+    size_t inverse_work_size,
+    nvk_cudnn_backward_fft_workspace_layout *layout) {
+  if (!layout || fft_h <= 0 || fft_w <= 0)
+    return CUDNN_STATUS_BAD_PARAM;
+  const uint64_t fft_area = (uint64_t)(uint32_t)fft_h * (uint32_t)fft_w;
+  const uint64_t spectrum_count =
+      (uint64_t)(uint32_t)fft_h * ((uint32_t)fft_w / 2u + 1u);
+  if (!fft_area || !spectrum_count || fft_area > INT_MAX ||
+      spectrum_count > INT_MAX || fft_area > SIZE_MAX / sizeof(float) ||
+      spectrum_count > SIZE_MAX / sizeof(cufftComplex))
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+
+  memset(layout, 0, sizeof(*layout));
+  layout->fft_h = fft_h;
+  layout->fft_w = fft_w;
+  layout->fft_area = fft_area;
+  layout->spectrum_count = spectrum_count;
+  layout->fft_real_bytes = (size_t)fft_area * sizeof(float);
+  layout->fft_complex_bytes = (size_t)spectrum_count * sizeof(cufftComplex);
+
+  size_t cursor = 0;
+  if (!nvk_cudnn_backward_fft_append_workspace(
+          &cursor, forward_work_size, &layout->forward_work_offset) ||
+      !nvk_cudnn_backward_fft_append_workspace(
+          &cursor, inverse_work_size, &layout->inverse_work_offset) ||
+      !nvk_cudnn_backward_fft_append_workspace(
+          &cursor, layout->fft_real_bytes, &layout->dy_real_offset) ||
+      !nvk_cudnn_backward_fft_append_workspace(
+          &cursor, layout->fft_real_bytes, &layout->filter_real_offset) ||
+      !nvk_cudnn_backward_fft_append_workspace(
+          &cursor, layout->fft_real_bytes, &layout->inverse_real_offset) ||
+      !nvk_cudnn_backward_fft_append_workspace(
+          &cursor, layout->fft_complex_bytes, &layout->dy_spectrum_offset) ||
+      !nvk_cudnn_backward_fft_append_workspace(
+          &cursor, layout->fft_complex_bytes,
+          &layout->filter_spectrum_offset) ||
+      !nvk_cudnn_backward_fft_append_workspace(
+          &cursor, layout->fft_complex_bytes,
+          &layout->product_spectrum_offset) ||
+      cursor > SIZE_MAX - (CUDNN_BACKWARD_FFT_WORKSPACE_ALIGNMENT - 1u))
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  layout->total_bytes =
+      (cursor + CUDNN_BACKWARD_FFT_WORKSPACE_ALIGNMENT - 1u) &
+      ~(CUDNN_BACKWARD_FFT_WORKSPACE_ALIGNMENT - 1u);
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t nvk_cudnn_backward_fft_create_plan(
+    cudnnHandle_t handle, int fft_h, int fft_w,
+    struct nvk_cudnn_backward_fft_plan **plan_out) {
+  if (!handle || !plan_out)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  *plan_out = NULL;
+  for (struct nvk_cudnn_backward_fft_plan *item =
+           handle->backward_fft_plans;
+       item; item = item->next) {
+    if (item->fft_h == fft_h && item->fft_w == fft_w &&
+        item->stream == (CUstream)handle->stream) {
+      *plan_out = item;
+      return CUDNN_STATUS_SUCCESS;
+    }
+  }
+
+  struct nvk_cudnn_backward_fft_plan *entry =
+      (struct nvk_cudnn_backward_fft_plan *)calloc(1, sizeof(*entry));
+  if (!entry)
+    return CUDNN_STATUS_INTERNAL_ERROR_HOST_ALLOCATION_FAILED;
+  entry->fft_h = fft_h;
+  entry->fft_w = fft_w;
+  entry->stream = (CUstream)handle->stream;
+
+  const int dimensions[2] = {fft_h, fft_w};
+  const int real_embed[2] = {fft_h, fft_w};
+  const int complex_embed[2] = {fft_h, fft_w / 2 + 1};
+  const int real_distance = fft_h * fft_w;
+  const int complex_distance = fft_h * (fft_w / 2 + 1);
+  cufftResult result = cufftCreate(&entry->forward_plan);
+  if (result == CUFFT_SUCCESS) {
+    entry->forward_created = true;
+    result = cufftSetAutoAllocation(entry->forward_plan, 0);
+  }
+  if (result == CUFFT_SUCCESS) {
+    int plan_dimensions[2] = {dimensions[0], dimensions[1]};
+    int input_embed[2] = {real_embed[0], real_embed[1]};
+    int output_embed[2] = {complex_embed[0], complex_embed[1]};
+    result = cufftMakePlanMany(
+        entry->forward_plan, 2, plan_dimensions, input_embed, 1,
+        real_distance, output_embed, 1, complex_distance, CUFFT_R2C, 1,
+        &entry->forward_work_size);
+  }
+  if (result == CUFFT_SUCCESS)
+    result = cufftSetStream(entry->forward_plan, handle->stream);
+  if (result == CUFFT_SUCCESS)
+    result = cufftCreate(&entry->inverse_plan);
+  if (result == CUFFT_SUCCESS) {
+    entry->inverse_created = true;
+    result = cufftSetAutoAllocation(entry->inverse_plan, 0);
+  }
+  if (result == CUFFT_SUCCESS) {
+    int plan_dimensions[2] = {dimensions[0], dimensions[1]};
+    int input_embed[2] = {complex_embed[0], complex_embed[1]};
+    int output_embed[2] = {real_embed[0], real_embed[1]};
+    result = cufftMakePlanMany(
+        entry->inverse_plan, 2, plan_dimensions, input_embed, 1,
+        complex_distance, output_embed, 1, real_distance, CUFFT_C2R, 1,
+        &entry->inverse_work_size);
+  }
+  if (result == CUFFT_SUCCESS)
+    result = cufftSetStream(entry->inverse_plan, handle->stream);
+  if (result != CUFFT_SUCCESS) {
+    if (entry->inverse_created)
+      (void)cufftDestroy(entry->inverse_plan);
+    if (entry->forward_created)
+      (void)cufftDestroy(entry->forward_plan);
+    free(entry);
+    return nvk_cudnn_backward_fft_map_cufft(result);
+  }
+
+  entry->next = handle->backward_fft_plans;
+  handle->backward_fft_plans = entry;
+  *plan_out = entry;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static bool find_backward_fft_kernel_path(char *path, size_t capacity) {
+  static const char *const candidates[] = {
+      "../kernels/cudnn/conv2d_backward_fft_f32.sm_86.cubin",
+      "../cuda/kernels/cudnn/conv2d_backward_fft_f32.sm_86.cubin",
+      "kernels/cudnn/conv2d_backward_fft_f32.sm_86.cubin",
+      "../share/nvk-cuda/kernels/cudnn/conv2d_backward_fft_f32.sm_86.cubin"};
+  return find_library_kernel_path(
+      path, capacity, CUDNN_BACKWARD_FFT_KERNEL_ENV, candidates,
+      sizeof(candidates) / sizeof(candidates[0]), true);
+}
+
+static cudnnStatus_t ensure_backward_fft_kernels(cudnnHandle_t handle) {
+  static const char *const names[4] = {
+      "nvk_cudnn_conv2d_backward_fft_prepare_dy_tile_f32_v1",
+      "nvk_cudnn_conv2d_backward_fft_prepare_filter_tile_f32_v1",
+      "nvk_cudnn_conv2d_backward_fft_accumulate_product_f32_v1",
+      "nvk_cudnn_conv2d_backward_fft_add_dx_tile_f32_v1"};
+  if (handle->backward_fft_module) {
+    for (size_t index = 0; index < 4; ++index) {
+      if (!handle->backward_fft_functions[index])
+        return CUDNN_STATUS_INTERNAL_ERROR;
+    }
+    return CUDNN_STATUS_SUCCESS;
+  }
+
+  char path[PATH_MAX];
+  if (!find_backward_fft_kernel_path(path, sizeof(path)))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  CUmodule module = NULL;
+  CUfunction functions[4] = {NULL, NULL, NULL, NULL};
+  CUresult result = cuModuleLoad(&module, path);
+  for (size_t index = 0; index < 4 && result == CUDA_SUCCESS; ++index)
+    result = load_single_parameter_kernel(
+        module, names[index], sizeof(nvk_cudnn_conv2d_backward_fft_params),
+        &functions[index]);
+  if (result != CUDA_SUCCESS) {
+    if (module)
+      (void)cuModuleUnload(module);
+    return result == CUDA_ERROR_NOT_FOUND || result == CUDA_ERROR_FILE_NOT_FOUND
+               ? CUDNN_STATUS_NOT_SUPPORTED
+               : map_driver_error(result);
+  }
+  handle->backward_fft_module = module;
+  memcpy(handle->backward_fft_functions, functions, sizeof(functions));
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t nvk_cudnn_backward_fft_launch(
+    cudnnHandle_t handle, CUfunction function,
+    nvk_cudnn_conv2d_backward_fft_params *params, uint64_t work_items) {
+  if (!handle || !function || !params || !work_items)
+    return CUDNN_STATUS_BAD_PARAM;
+  if (!convolution_count_fits(work_items))
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  const unsigned int grid = (unsigned int)((work_items + 127u) / 128u);
+  void *kernel_params[] = {params};
+  return map_driver_error(cuLaunchKernel(
+      function, grid, 1, 1, NVK_CUDNN_CONV2D_BACKWARD_FFT_BLOCK_SIZE, 1, 1,
+      0, (CUstream)handle->stream, kernel_params, NULL));
+}
+
+static cudnnStatus_t unload_backward_fft_state(cudnnHandle_t handle) {
+  if (!handle)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  cudnnStatus_t status = CUDNN_STATUS_SUCCESS;
+  struct nvk_cudnn_backward_fft_plan *entry = handle->backward_fft_plans;
+  handle->backward_fft_plans = NULL;
+  while (entry) {
+    struct nvk_cudnn_backward_fft_plan *next = entry->next;
+    if (entry->inverse_created) {
+      const cufftResult result = cufftDestroy(entry->inverse_plan);
+      if (status == CUDNN_STATUS_SUCCESS && result != CUFFT_SUCCESS)
+        status = nvk_cudnn_backward_fft_map_cufft(result);
+    }
+    if (entry->forward_created) {
+      const cufftResult result = cufftDestroy(entry->forward_plan);
+      if (status == CUDNN_STATUS_SUCCESS && result != CUFFT_SUCCESS)
+        status = nvk_cudnn_backward_fft_map_cufft(result);
+    }
+    free(entry);
+    entry = next;
+  }
+  if (handle->backward_fft_module) {
+    const CUresult result = cuModuleUnload(handle->backward_fft_module);
+    handle->backward_fft_module = NULL;
+    memset(handle->backward_fft_functions, 0,
+           sizeof(handle->backward_fft_functions));
+    if (status == CUDNN_STATUS_SUCCESS && result != CUDA_SUCCESS)
+      status = map_driver_error(result);
+  }
+  return status;
+}
+
+static cudnnStatus_t nvk_cudnn_backward_fft_get_layout(
+    cudnnHandle_t handle, cudnnTensorDescriptor_t dx,
+    cudnnFilterDescriptor_t filter, cudnnTensorDescriptor_t dy,
+    cudnnConvolutionDescriptor_t conv,
+    struct nvk_cudnn_backward_fft_plan **plan_out,
+    nvk_cudnn_backward_fft_workspace_layout *layout, size_t bytes[3]) {
+  if (!handle || !dx || !filter || !dy || !conv || !layout || !bytes)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  cudnnStatus_t status = validate_convolution_descriptors(
+      dx, filter, dy, conv, NVK_CUDNN_CONV_INPUT_GRADIENT, false, &bytes[0],
+      &bytes[1], &bytes[2]);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (dx->rank != 4 || dy->rank != 4 || filter->rank != 4 ||
+      conv->spatial_rank != 2)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (dx->data_type != CUDNN_DATA_FLOAT ||
+      dy->data_type != CUDNN_DATA_FLOAT ||
+      filter->data_type != CUDNN_DATA_FLOAT ||
+      conv->compute_type != CUDNN_DATA_FLOAT)
+    return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+  if ((dx->format != CUDNN_TENSOR_NCHW &&
+       dx->format != CUDNN_TENSOR_NHWC) ||
+      (dy->format != CUDNN_TENSOR_NCHW &&
+       dy->format != CUDNN_TENSOR_NHWC) ||
+      (filter->format != CUDNN_TENSOR_NCHW &&
+       filter->format != CUDNN_TENSOR_NHWC))
+    return CUDNN_STATUS_NOT_SUPPORTED_LAYOUT;
+  if (conv->mode != CUDNN_CROSS_CORRELATION &&
+      conv->mode != CUDNN_CONVOLUTION)
+    return CUDNN_STATUS_BAD_PARAM;
+  if (conv->group_count <= 0 || dx->c % conv->group_count != 0 ||
+      filter->dimensions[0] % conv->group_count != 0 ||
+      filter->dimensions[1] != dx->c / conv->group_count)
+    return CUDNN_STATUS_BAD_PARAM;
+  if (!convolution_count_fits(convolution_tensor_elements(dx)))
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+
+  bool capturing = false;
+  status = runtime_error_capture_status((CUstream)handle->stream, &capturing);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (capturing)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+
+  int fft_h = 0;
+  int fft_w = 0;
+  status = nvk_cudnn_backward_fft_make_shape(filter, dy, conv, &fft_h,
+                                              &fft_w);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  struct nvk_cudnn_backward_fft_plan *plan = NULL;
+  status = nvk_cudnn_backward_fft_create_plan(handle, fft_h, fft_w, &plan);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = nvk_cudnn_backward_fft_make_workspace_layout(
+      fft_h, fft_w, plan->forward_work_size, plan->inverse_work_size, layout);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (plan_out)
+    *plan_out = plan;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t nvk_cudnn_backward_fft_execute(
+    cudnnHandle_t handle, cudnnTensorDescriptor_t dx,
+    cudnnFilterDescriptor_t filter, cudnnTensorDescriptor_t dy,
+    cudnnConvolutionDescriptor_t conv, const void *alpha, const void *filter_data,
+    const void *dy_data, void *workspace, size_t workspace_size,
+    const void *beta, void *dx_data) {
+  if (!alpha || !beta || !filter_data || !dy_data || !dx_data)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+
+  struct nvk_cudnn_backward_fft_plan *plan = NULL;
+  nvk_cudnn_backward_fft_workspace_layout layout;
+  size_t bytes[3] = {0};
+  cudnnStatus_t status = nvk_cudnn_backward_fft_get_layout(
+      handle, dx, filter, dy, conv, &plan, &layout, bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!workspace || workspace_size < layout.total_bytes ||
+      (uintptr_t)workspace % CUDNN_BACKWARD_FFT_WORKSPACE_BASE_ALIGNMENT)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  const void *const pointers[3] = {dx_data, filter_data, dy_data};
+  const cudnnDataType_t storage[3] = {dx->data_type, filter->data_type,
+                                     dy->data_type};
+  status = validate_convolution_buffers(pointers, bytes, storage, 0);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = checked_span_for_device_pointer(workspace, layout.total_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (device_ranges_overlap(workspace, layout.total_bytes, dx_data, bytes[0]) ||
+      device_ranges_overlap(workspace, layout.total_bytes, filter_data,
+                            bytes[1]) ||
+      device_ranges_overlap(workspace, layout.total_bytes, dy_data, bytes[2]))
+    return CUDNN_STATUS_BAD_PARAM;
+
+  float alpha_value = 0.0f;
+  float beta_value = 0.0f;
+  memcpy(&alpha_value, alpha, sizeof(alpha_value));
+  memcpy(&beta_value, beta, sizeof(beta_value));
+  if (beta_value == 0.0f) {
+    const float zero = 0.0f;
+    status = cudnnSetTensor(handle, dx, dx_data, &zero);
+  } else if (beta_value != 1.0f) {
+    status = cudnnScaleTensor(handle, dx, dx_data, &beta_value);
+  }
+  if (status != CUDNN_STATUS_SUCCESS || alpha_value == 0.0f)
+    return status;
+
+  status = ensure_backward_fft_kernels(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  unsigned char *workspace_bytes = (unsigned char *)workspace;
+  if (plan->forward_work_size != 0u) {
+    status = nvk_cudnn_backward_fft_map_cufft(cufftSetWorkArea(
+        plan->forward_plan,
+        workspace_bytes + layout.forward_work_offset));
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+  }
+  if (plan->inverse_work_size != 0u) {
+    status = nvk_cudnn_backward_fft_map_cufft(cufftSetWorkArea(
+        plan->inverse_plan,
+        workspace_bytes + layout.inverse_work_offset));
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+  }
+
+  uint32_t convolution_mode = 0;
+  switch (conv->mode) {
+  case CUDNN_CROSS_CORRELATION:
+    convolution_mode =
+        NVK_CUDNN_CONV2D_BACKWARD_FFT_MODE_CROSS_CORRELATION;
+    break;
+  case CUDNN_CONVOLUTION:
+    convolution_mode = NVK_CUDNN_CONV2D_BACKWARD_FFT_MODE_CONVOLUTION;
+    break;
+  default:
+    return CUDNN_STATUS_BAD_PARAM;
+  }
+
+  float *dy_tile = (float *)(workspace_bytes + layout.dy_real_offset);
+  float *filter_tile = (float *)(workspace_bytes + layout.filter_real_offset);
+  float *inverse_tile =
+      (float *)(workspace_bytes + layout.inverse_real_offset);
+  cufftComplex *dy_spectrum =
+      (cufftComplex *)(workspace_bytes + layout.dy_spectrum_offset);
+  cufftComplex *filter_spectrum =
+      (cufftComplex *)(workspace_bytes + layout.filter_spectrum_offset);
+  cufftComplex *product_spectrum =
+      (cufftComplex *)(workspace_bytes + layout.product_spectrum_offset);
+
+  const uint64_t groups = (uint32_t)conv->group_count;
+  const uint64_t input_channels_per_group = (uint32_t)filter->dimensions[1];
+  const uint64_t output_channels_per_group =
+      (uint32_t)filter->dimensions[0] / groups;
+  const uint64_t n_stride_dx = (uint32_t)dx->n_stride;
+  const uint64_t c_stride_dx = (uint32_t)dx->c_stride;
+  const uint64_t n_stride_dy = (uint32_t)dy->n_stride;
+  const uint64_t c_stride_dy = (uint32_t)dy->c_stride;
+  const uint64_t filter_k_stride = filter->strides[0];
+  const uint64_t filter_c_stride = filter->strides[1];
+  /* Tile geometry is based on dY, independent of dX's spatial dimensions. */
+  const uint64_t active_tile_h =
+      dy->h < (int)CUDNN_BACKWARD_FFT_TILE_DIM
+          ? (uint32_t)dy->h
+          : CUDNN_BACKWARD_FFT_TILE_DIM;
+  const uint64_t active_tile_w =
+      dy->w < (int)CUDNN_BACKWARD_FFT_TILE_DIM
+          ? (uint32_t)dy->w
+          : CUDNN_BACKWARD_FFT_TILE_DIM;
+  const uint64_t spectrum_items = layout.spectrum_count;
+  const uint64_t fft_items = layout.fft_area;
+  const float scaled_alpha = alpha_value / (float)layout.fft_area;
+
+  for (uint64_t n = 0; n < (uint32_t)dx->n; ++n) {
+    for (uint64_t group = 0; group < groups; ++group) {
+      for (uint64_t input_channel = 0;
+           input_channel < input_channels_per_group; ++input_channel) {
+        const uint64_t global_input_channel =
+            group * input_channels_per_group + input_channel;
+        const uint64_t dx_plane_offset =
+            n * n_stride_dx + global_input_channel * c_stride_dx;
+        if (dx_plane_offset > UINTPTR_MAX / sizeof(float) ||
+            (uint64_t)(uintptr_t)dx_data >
+                UINTPTR_MAX - dx_plane_offset * sizeof(float))
+          return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+        float *dx_plane = (float *)((uintptr_t)dx_data +
+                                    dx_plane_offset * sizeof(float));
+
+        for (uint64_t tile_origin_h = 0; tile_origin_h < (uint32_t)dy->h;
+             tile_origin_h += active_tile_h) {
+          const uint64_t active_h =
+              (uint32_t)dy->h - tile_origin_h < active_tile_h
+                  ? (uint32_t)dy->h - tile_origin_h
+                  : active_tile_h;
+          for (uint64_t tile_origin_w = 0; tile_origin_w < (uint32_t)dy->w;
+               tile_origin_w += active_tile_w) {
+            const uint64_t active_w =
+                (uint32_t)dy->w - tile_origin_w < active_tile_w
+                    ? (uint32_t)dy->w - tile_origin_w
+                    : active_tile_w;
+
+            nvk_cudnn_conv2d_backward_fft_params params = {0};
+            params.dx = (uint64_t)(uintptr_t)dx_plane;
+            params.dy_tile = (uint64_t)(uintptr_t)dy_tile;
+            params.filter_tile = (uint64_t)(uintptr_t)filter_tile;
+            params.dy_spectrum = (uint64_t)(uintptr_t)dy_spectrum;
+            params.filter_spectrum = (uint64_t)(uintptr_t)filter_spectrum;
+            params.product_spectrum = (uint64_t)(uintptr_t)product_spectrum;
+            params.inverse_tile = (uint64_t)(uintptr_t)inverse_tile;
+            params.dy_stride_h = (uint32_t)dy->h_stride;
+            params.dy_stride_w = (uint32_t)dy->w_stride;
+            params.filter_stride_h = filter->strides[2];
+            params.filter_stride_w = filter->strides[3];
+            params.dx_stride_h = (uint32_t)dx->h_stride;
+            params.dx_stride_w = (uint32_t)dx->w_stride;
+            params.dx_h = (uint32_t)dx->h;
+            params.dx_w = (uint32_t)dx->w;
+            params.dy_h = (uint32_t)dy->h;
+            params.dy_w = (uint32_t)dy->w;
+            params.filter_h = (uint32_t)filter->dimensions[2];
+            params.filter_w = (uint32_t)filter->dimensions[3];
+            params.tile_dy_h = active_h;
+            params.tile_dy_w = active_w;
+            params.tile_origin_h = tile_origin_h;
+            params.tile_origin_w = tile_origin_w;
+            params.stride_h = (uint32_t)conv->stride[0];
+            params.stride_w = (uint32_t)conv->stride[1];
+            params.dilation_h = (uint32_t)conv->dilation[0];
+            params.dilation_w = (uint32_t)conv->dilation[1];
+            params.prepad_h = (uint32_t)conv->pre_padding[0];
+            params.prepad_w = (uint32_t)conv->pre_padding[1];
+            params.fft_h = (uint32_t)layout.fft_h;
+            params.fft_w = (uint32_t)layout.fft_w;
+            params.spectrum_pitch = (uint32_t)(layout.fft_w / 2 + 1);
+            params.convolution_mode = convolution_mode;
+            params.alpha = scaled_alpha;
+
+            for (uint64_t output_channel = 0;
+                 output_channel < output_channels_per_group;
+                 ++output_channel) {
+              const uint64_t global_k =
+                  group * output_channels_per_group + output_channel;
+              const uint64_t dy_plane_offset =
+                  n * n_stride_dy + global_k * c_stride_dy;
+              const uint64_t filter_plane_offset =
+                  global_k * filter_k_stride + input_channel * filter_c_stride;
+              if (dy_plane_offset > UINTPTR_MAX / sizeof(float) ||
+                  (uint64_t)(uintptr_t)dy_data >
+                      UINTPTR_MAX - dy_plane_offset * sizeof(float) ||
+                  filter_plane_offset > UINTPTR_MAX / sizeof(float) ||
+                  (uint64_t)(uintptr_t)filter_data >
+                      UINTPTR_MAX - filter_plane_offset * sizeof(float))
+                return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+              params.dy = (uint64_t)((uintptr_t)dy_data +
+                                     dy_plane_offset * sizeof(float));
+              params.filter = (uint64_t)((uintptr_t)filter_data +
+                                         filter_plane_offset * sizeof(float));
+              params.accumulate =
+                  output_channel == 0
+                      ? NVK_CUDNN_CONV2D_BACKWARD_FFT_OVERWRITE
+                      : NVK_CUDNN_CONV2D_BACKWARD_FFT_ACCUMULATE;
+
+              status = nvk_cudnn_backward_fft_launch(
+                  handle, handle->backward_fft_functions[0], &params,
+                  fft_items);
+              if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+              status = nvk_cudnn_backward_fft_map_cufft(cufftExecR2C(
+                  plan->forward_plan, dy_tile, dy_spectrum));
+              if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+              status = nvk_cudnn_backward_fft_launch(
+                  handle, handle->backward_fft_functions[1], &params,
+                  fft_items);
+              if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+              status = nvk_cudnn_backward_fft_map_cufft(cufftExecR2C(
+                  plan->forward_plan, filter_tile, filter_spectrum));
+              if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+              status = nvk_cudnn_backward_fft_launch(
+                  handle, handle->backward_fft_functions[2], &params,
+                  spectrum_items);
+              if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+            }
+
+            status = nvk_cudnn_backward_fft_map_cufft(cufftExecC2R(
+                plan->inverse_plan, product_spectrum, inverse_tile));
+            if (status != CUDNN_STATUS_SUCCESS)
+              return status;
+            const uint64_t support_h =
+                (active_h - 1u) * (uint32_t)conv->stride[0] +
+                ((uint32_t)filter->dimensions[2] - 1u) *
+                    (uint32_t)conv->dilation[0] +
+                1u;
+            const uint64_t support_w =
+                (active_w - 1u) * (uint32_t)conv->stride[1] +
+                ((uint32_t)filter->dimensions[3] - 1u) *
+                    (uint32_t)conv->dilation[1] +
+                1u;
+            status = nvk_cudnn_backward_fft_launch(
+                handle, handle->backward_fft_functions[3], &params,
+                support_h * support_w);
+            if (status != CUDNN_STATUS_SUCCESS)
+              return status;
+          }
+        }
+      }
+    }
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnGetConvolutionBackwardDataWorkspaceSize(
     cudnnHandle_t candidate, const cudnnFilterDescriptor_t w_desc,
@@ -5129,7 +5803,8 @@ cudnnGetConvolutionBackwardDataWorkspaceSize(
     const cudnnConvolutionDescriptor_t conv_desc,
     const cudnnTensorDescriptor_t dx_desc,
     cudnnConvolutionBwdDataAlgo_t algo, size_t *size_out) {
-  cudnnStatus_t status = validate_handle(candidate, NULL);
+  cudnnHandle_t handle = NULL;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   if (!size_out || !find_filter((cudnnFilterDescriptor_t)w_desc) ||
@@ -5137,24 +5812,289 @@ cudnnGetConvolutionBackwardDataWorkspaceSize(
       !find_convolution((cudnnConvolutionDescriptor_t)conv_desc) ||
       !find_tensor((cudnnTensorDescriptor_t)dx_desc))
     return CUDNN_STATUS_BAD_PARAM;
+  cudnnFilterDescriptor_t filter =
+      find_filter((cudnnFilterDescriptor_t)w_desc);
+  cudnnTensorDescriptor_t dy =
+      find_tensor((cudnnTensorDescriptor_t)dy_desc);
+  cudnnConvolutionDescriptor_t conv =
+      find_convolution((cudnnConvolutionDescriptor_t)conv_desc);
+  cudnnTensorDescriptor_t dx =
+      find_tensor((cudnnTensorDescriptor_t)dx_desc);
+  if (algo == CUDNN_CONVOLUTION_BWD_DATA_ALGO_FFT_TILING) {
+    nvk_cudnn_backward_fft_workspace_layout layout;
+    size_t bytes[3] = {0};
+    status = nvk_cudnn_backward_fft_get_layout(handle, dx, filter, dy, conv,
+                                                NULL, &layout, bytes);
+    if (status == CUDNN_STATUS_SUCCESS)
+      *size_out = layout.total_bytes;
+    return status;
+  }
   if (algo != CUDNN_CONVOLUTION_BWD_DATA_ALGO_1)
     return CUDNN_STATUS_NOT_SUPPORTED;
   size_t dx_bytes, w_bytes, dy_bytes;
   status = validate_convolution_descriptors(
-      find_tensor((cudnnTensorDescriptor_t)dx_desc),
-      find_filter((cudnnFilterDescriptor_t)w_desc),
-      find_tensor((cudnnTensorDescriptor_t)dy_desc),
-      find_convolution((cudnnConvolutionDescriptor_t)conv_desc),
-      NVK_CUDNN_CONV_INPUT_GRADIENT, false, &dx_bytes, &w_bytes, &dy_bytes);
+      dx, filter, dy, conv, NVK_CUDNN_CONV_INPUT_GRADIENT, false, &dx_bytes,
+      &w_bytes, &dy_bytes);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  cudnnTensorDescriptor_t dx =
-      find_tensor((cudnnTensorDescriptor_t)dx_desc);
   uint64_t outputs = convolution_tensor_elements(dx);
   if (!convolution_count_fits(outputs))
     return CUDNN_STATUS_NOT_SUPPORTED;
   *size_out = 0;
   return CUDNN_STATUS_SUCCESS;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetFoldedConvBackwardDataDescriptors(
+    const cudnnHandle_t candidate, const cudnnFilterDescriptor_t filter_desc,
+    const cudnnTensorDescriptor_t diff_desc,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnTensorDescriptor_t grad_desc,
+    const cudnnTensorFormat_t transform_format,
+    cudnnFilterDescriptor_t folded_filter_desc,
+    cudnnTensorDescriptor_t padded_diff_desc,
+    cudnnConvolutionDescriptor_t folded_conv_desc,
+    cudnnTensorDescriptor_t folded_grad_desc,
+    cudnnTensorTransformDescriptor_t filter_fold_transform_desc,
+    cudnnTensorTransformDescriptor_t diff_pad_transform_desc,
+    cudnnTensorTransformDescriptor_t grad_fold_transform_desc,
+    cudnnTensorTransformDescriptor_t grad_unfold_transform_desc) {
+  if (!candidate || !filter_desc || !diff_desc || !conv_desc || !grad_desc ||
+      !folded_filter_desc || !padded_diff_desc || !folded_conv_desc ||
+      !folded_grad_desc || !filter_fold_transform_desc ||
+      !diff_pad_transform_desc || !grad_fold_transform_desc ||
+      !grad_unfold_transform_desc) {
+    cudnnStatus_t null_status = CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+    nvk_cudnn_error_record(
+        null_status, "cudnnGetFoldedConvBackwardDataDescriptors", NULL);
+    return null_status;
+  }
+  cudnnStatus_t status = validate_handle(candidate, NULL);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+
+  cudnnFilterDescriptor_t filter = find_filter(
+      (cudnnFilterDescriptor_t)filter_desc);
+  cudnnTensorDescriptor_t diff = find_tensor(
+      (cudnnTensorDescriptor_t)diff_desc);
+  cudnnConvolutionDescriptor_t conv = find_convolution(
+      (cudnnConvolutionDescriptor_t)conv_desc);
+  cudnnTensorDescriptor_t grad = find_tensor(
+      (cudnnTensorDescriptor_t)grad_desc);
+  cudnnFilterDescriptor_t folded_filter = find_filter(folded_filter_desc);
+  cudnnTensorDescriptor_t padded_diff = find_tensor(padded_diff_desc);
+  cudnnConvolutionDescriptor_t folded_conv =
+      find_convolution(folded_conv_desc);
+  cudnnTensorDescriptor_t folded_grad = find_tensor(folded_grad_desc);
+  if (!filter || !diff || !conv || !grad || !folded_filter || !padded_diff ||
+      !folded_conv || !folded_grad || !filter_fold_transform_desc ||
+      !diff_pad_transform_desc || !grad_fold_transform_desc ||
+      !grad_unfold_transform_desc) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  if (filter_desc == folded_filter_desc || diff_desc == padded_diff_desc ||
+      diff_desc == folded_grad_desc || grad_desc == padded_diff_desc ||
+      grad_desc == folded_grad_desc ||
+      padded_diff_desc == folded_grad_desc || conv_desc == folded_conv_desc ||
+      filter_fold_transform_desc == diff_pad_transform_desc ||
+      filter_fold_transform_desc == grad_fold_transform_desc ||
+      filter_fold_transform_desc == grad_unfold_transform_desc ||
+      diff_pad_transform_desc == grad_fold_transform_desc ||
+      diff_pad_transform_desc == grad_unfold_transform_desc ||
+      grad_fold_transform_desc == grad_unfold_transform_desc) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  if (!filter->configured || !diff->configured || !conv->configured ||
+      !grad->configured) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  if (filter->rank != 4 || diff->rank != 4 || grad->rank != 4 ||
+      conv->spatial_rank != 2) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  if (transform_format != CUDNN_TENSOR_NCHW &&
+      transform_format != CUDNN_TENSOR_NHWC) {
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+  if (filter->data_type != CUDNN_DATA_FLOAT ||
+      diff->data_type != CUDNN_DATA_FLOAT ||
+      grad->data_type != CUDNN_DATA_FLOAT ||
+      conv->compute_type != CUDNN_DATA_FLOAT) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+    goto done;
+  }
+  if ((filter->format != CUDNN_TENSOR_NCHW &&
+       filter->format != CUDNN_TENSOR_NHWC) ||
+      (diff->format != CUDNN_TENSOR_NCHW &&
+       diff->format != CUDNN_TENSOR_NHWC) ||
+      (grad->format != CUDNN_TENSOR_NCHW &&
+       grad->format != CUDNN_TENSOR_NHWC)) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_LAYOUT;
+    goto done;
+  }
+  if (conv->mode != CUDNN_CROSS_CORRELATION || conv->dilation[0] != 1 ||
+      conv->dilation[1] != 1) {
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+
+  int expected_diff[5] = {0};
+  status = compute_output_dims(conv, grad, filter, expected_diff);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  int diff_dims[5], ignored_strides[5];
+  tensor_shape(diff, diff_dims, ignored_strides);
+  if (memcmp(expected_diff, diff_dims, sizeof(int) * 4u) != 0) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  if (conv->group_count <= 0 || grad->c % conv->group_count != 0 ||
+      filter->dimensions[0] % conv->group_count != 0) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+
+  const int stride_h = conv->stride[0];
+  const int stride_w = conv->stride[1];
+  if (stride_h <= 0 || stride_w <= 0) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  const int64_t phase_count = (int64_t)stride_h * stride_w;
+  if (grad->c <= 0 || filter->dimensions[1] <= 0 ||
+      phase_count > INT_MAX / grad->c ||
+      phase_count > INT_MAX / filter->dimensions[1]) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    goto done;
+  }
+  const int64_t folded_channels = (int64_t)grad->c * phase_count;
+  const int64_t folded_filter_channels =
+      (int64_t)filter->dimensions[1] * phase_count;
+  const int64_t padded_input_h = (int64_t)grad->h + conv->pre_padding[0] +
+                                 conv->post_padding[0];
+  const int64_t padded_input_w = (int64_t)grad->w + conv->pre_padding[1] +
+                                 conv->post_padding[1];
+  if (padded_input_h <= 0 || padded_input_w <= 0) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    goto done;
+  }
+
+  const int64_t folded_h = (padded_input_h + stride_h - 1) / stride_h;
+  const int64_t folded_w = (padded_input_w + stride_w - 1) / stride_w;
+  const int64_t folded_filter_h =
+      ((int64_t)filter->dimensions[2] + stride_h - 1) / stride_h;
+  const int64_t folded_filter_w =
+      ((int64_t)filter->dimensions[3] + stride_w - 1) / stride_w;
+  const int64_t padded_diff_h = folded_h - folded_filter_h + 1;
+  const int64_t padded_diff_w = folded_w - folded_filter_w + 1;
+  if (folded_h <= 0 || folded_w <= 0 || folded_filter_h <= 0 ||
+      folded_filter_w <= 0 || padded_diff_h < diff->h ||
+      padded_diff_w < diff->w || padded_diff_h > INT_MAX ||
+      padded_diff_w > INT_MAX || folded_h > INT_MAX || folded_w > INT_MAX) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    goto done;
+  }
+
+  const int tail_h = (int)(folded_h * stride_h - padded_input_h);
+  const int tail_w = (int)(folded_w * stride_w - padded_input_w);
+  const int diff_pad_h = (int)(padded_diff_h - diff->h);
+  const int diff_pad_w = (int)(padded_diff_w - diff->w);
+  const int64_t grad_after_h = (int64_t)conv->post_padding[0] + tail_h;
+  const int64_t grad_after_w = (int64_t)conv->post_padding[1] + tail_w;
+  if (grad_after_h > INT32_MAX || grad_after_w > INT32_MAX) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    goto done;
+  }
+
+  const int folded_filter_dims[4] = {
+      filter->dimensions[0], (int)folded_filter_channels,
+      (int)folded_filter_h, (int)folded_filter_w};
+  const int padded_diff_dims[4] = {
+      diff->n, diff->c, (int)padded_diff_h, (int)padded_diff_w};
+  const int folded_grad_dims[4] = {
+      grad->n, (int)folded_channels, (int)folded_h, (int)folded_w};
+  status = cudnnSetFilterNdDescriptor(
+      folded_filter, CUDNN_DATA_FLOAT, transform_format, 4,
+      folded_filter_dims);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = cudnnSetTensorNdDescriptorEx(
+      padded_diff, transform_format, CUDNN_DATA_FLOAT, 4, padded_diff_dims);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = cudnnSetTensorNdDescriptorEx(
+      folded_grad, transform_format, CUDNN_DATA_FLOAT, 4, folded_grad_dims);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+
+  {
+    const int zero_padding[2] = {0, 0};
+    const int unit_stride[2] = {1, 1};
+    const int unit_dilation[2] = {1, 1};
+    status = cudnnSetConvolutionNdDescriptor(
+        folded_conv, 2, zero_padding, unit_stride, unit_dilation,
+        CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+    status = cudnnSetConvolutionGroupCount(folded_conv,
+                                           conv->group_count);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+    status = cudnnSetConvolutionMathType(folded_conv, conv->math_type);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+  }
+
+  {
+    int32_t pad_before[4] = {0, 0, 0, 0};
+    int32_t pad_after[4] = {0, 0, 0, 0};
+    const uint32_t filter_fold[2] = {(uint32_t)stride_h,
+                                     (uint32_t)stride_w};
+    status = cudnnSetTensorTransformDescriptor(
+        filter_fold_transform_desc, 4, transform_format, pad_before,
+        pad_after, filter_fold, CUDNN_TRANSFORM_FOLD);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+
+    const uint32_t no_fold[2] = {1, 1};
+    pad_after[2] = diff_pad_h;
+    pad_after[3] = diff_pad_w;
+    status = cudnnSetTensorTransformDescriptor(
+        diff_pad_transform_desc, 4, transform_format, pad_before, pad_after,
+        no_fold, CUDNN_TRANSFORM_FOLD);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+
+    memset(pad_before, 0, sizeof(pad_before));
+    memset(pad_after, 0, sizeof(pad_after));
+    pad_before[2] = conv->pre_padding[0];
+    pad_before[3] = conv->pre_padding[1];
+    pad_after[2] = (int32_t)grad_after_h;
+    pad_after[3] = (int32_t)grad_after_w;
+    status = cudnnSetTensorTransformDescriptor(
+        grad_fold_transform_desc, 4, transform_format, pad_before, pad_after,
+        filter_fold, CUDNN_TRANSFORM_FOLD);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+
+    pad_before[2] = -conv->pre_padding[0];
+    pad_before[3] = -conv->pre_padding[1];
+    pad_after[2] = -(int32_t)grad_after_h;
+    pad_after[3] = -(int32_t)grad_after_w;
+    status = cudnnSetTensorTransformDescriptor(
+        grad_unfold_transform_desc, 4, grad->format, pad_before, pad_after,
+        filter_fold, CUDNN_TRANSFORM_UNFOLD);
+  }
+
+done:
+  nvk_cudnn_error_record(status,
+                         "cudnnGetFoldedConvBackwardDataDescriptors", NULL);
+  return status;
 }
 
 static cudnnStatus_t nvk_cudnn_convolution_backward_data_impl(
@@ -5171,7 +6111,8 @@ static cudnnStatus_t nvk_cudnn_convolution_backward_data_impl(
     return status;
   if (!alpha || !beta || !dx || !w || !dy)
     return CUDNN_STATUS_BAD_PARAM;
-  if (algo != CUDNN_CONVOLUTION_BWD_DATA_ALGO_1)
+  if (algo != CUDNN_CONVOLUTION_BWD_DATA_ALGO_1 &&
+      algo != CUDNN_CONVOLUTION_BWD_DATA_ALGO_FFT_TILING)
     return CUDNN_STATUS_NOT_SUPPORTED;
   if (workspace_size != 0 && !workspace)
     return CUDNN_STATUS_BAD_PARAM;
@@ -5181,6 +6122,10 @@ static cudnnStatus_t nvk_cudnn_convolution_backward_data_impl(
   cudnnFilterDescriptor_t wd = find_filter((cudnnFilterDescriptor_t)w_desc);
   cudnnConvolutionDescriptor_t conv =
       find_convolution((cudnnConvolutionDescriptor_t)conv_desc);
+  if (algo == CUDNN_CONVOLUTION_BWD_DATA_ALGO_FFT_TILING)
+    return nvk_cudnn_backward_fft_execute(
+        handle, dxd, wd, dyd, conv, alpha, w, dy, workspace, workspace_size,
+        beta, dx);
   return execute_convolution(handle, dxd, wd, dyd, conv, dx, w, dy, alpha, beta,
                              NVK_CUDNN_CONV_INPUT_GRADIENT, false);
 }

@@ -1430,6 +1430,25 @@ cudnnGetConvolutionBackwardDataWorkspaceSize(
     const cudnnConvolutionDescriptor_t conv_desc,
     const cudnnTensorDescriptor_t dx_desc,
     cudnnConvolutionBwdDataAlgo_t algo, size_t *size_in_bytes);
+/* Legacy cuDNN folding helper. This compatibility implementation currently
+ * computes FP32 rank-4 convolution descriptors for unit-dilation
+ * cross-correlation. transform_format selects the folded filter, diff and
+ * gradient layouts; the final gradient transform restores grad_desc's layout.
+ */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFoldedConvBackwardDataDescriptors(
+    const cudnnHandle_t handle, const cudnnFilterDescriptor_t filter_desc,
+    const cudnnTensorDescriptor_t diff_desc,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnTensorDescriptor_t grad_desc,
+    const cudnnTensorFormat_t transform_format,
+    cudnnFilterDescriptor_t folded_filter_desc,
+    cudnnTensorDescriptor_t padded_diff_desc,
+    cudnnConvolutionDescriptor_t folded_conv_desc,
+    cudnnTensorDescriptor_t folded_grad_desc,
+    cudnnTensorTransformDescriptor_t filter_fold_transform_desc,
+    cudnnTensorTransformDescriptor_t diff_pad_transform_desc,
+    cudnnTensorTransformDescriptor_t grad_fold_transform_desc,
+    cudnnTensorTransformDescriptor_t grad_unfold_transform_desc);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardData(
     cudnnHandle_t handle, const void *alpha,
     const cudnnFilterDescriptor_t w_desc, const void *w,

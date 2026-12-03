@@ -43,6 +43,16 @@ typedef enum {
 void *nvk_cuda_handle_token(void);
 bool nvk_graph_kernel_live(CUfunction function, const void *identity);
 const char *nvk_graph_kernel_name(CUfunction function, const void *identity);
+typedef CUresult (*CudaGraphOwnerRetainFn)(void *owner);
+typedef void (*CudaGraphOwnerReleaseFn)(void *owner);
+CUresult nvk_cuda_graph_replace(CUgraph target, CUgraph source,
+                                bool update_existing, const void *owner_key,
+                                void *owner,
+                                CudaGraphOwnerRetainFn retain_owner,
+                                CudaGraphOwnerReleaseFn release_owner);
+CUresult nvk_cuda_graph_validate_replace(CUgraph target,
+                                         bool update_existing,
+                                         const void *owner_key);
 CudaGraphReplayPhase nvk_graph_replay_phase(void);
 CUresult nvk_graph_capture_target(CUcontext context, CUstream stream,
                                   CudaCaptureStream **target);

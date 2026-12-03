@@ -407,6 +407,8 @@ required_build_files=(
     cudnn_softmax
     cudnn_activation
     cudnn_metadata
+    cudnn_rnn_descriptor
+    cudnn_graph_cuda
     cudnn_seq_data
     cudnn_error_callback
     cudnn_transform_tensor
@@ -579,6 +581,9 @@ copy_source cuda/tests/cudnn_sdpa.cpp tests/cudnn_sdpa.cpp
 copy_source cuda/tests/cudnn_softmax.c tests/cudnn_softmax.c
 copy_source cuda/tests/cudnn_activation.c tests/cudnn_activation.c
 copy_source cuda/tests/cudnn_metadata.c tests/cudnn_metadata.c
+copy_source cuda/tests/cudnn_rnn_descriptor.c tests/cudnn_rnn_descriptor.c
+copy_source cuda/tests/cudnn_graph_cuda.c tests/cudnn_graph_cuda.c
+copy_source cuda/cudnn_rnn_descriptor.c cuda/cudnn_rnn_descriptor.c
 copy_source cuda/tests/cudnn_seq_data.c tests/cudnn_seq_data.c
 copy_source cuda/tests/cudnn_error_callback.c tests/cudnn_error_callback.c
 copy_source cuda/tests/cudnn_transform_tensor.c tests/cudnn_transform_tensor.c
@@ -1865,6 +1870,8 @@ From this extracted directory, run:
   ./bin/cudnn_op_tensor
   ./bin/cudnn_tensor_utilities
   ./bin/cudnn_metadata
+  ./bin/cudnn_rnn_descriptor
+  ./bin/cudnn_graph_cuda
   ./bin/cudnn_seq_data
   ./bin/cudnn_error_callback
   ./bin/cudnn_transform_tensor
@@ -2591,6 +2598,8 @@ for relative_file in \
     bin/cudnn_softmax \
     bin/cudnn_activation \
     bin/cudnn_metadata \
+    bin/cudnn_rnn_descriptor \
+    bin/cudnn_graph_cuda \
     bin/cudnn_seq_data \
     bin/cudnn_error_callback \
     bin/cudnn_transform_tensor \
@@ -2658,6 +2667,8 @@ for relative_file in \
     tests/cudnn_softmax.c \
     tests/cudnn_activation.c \
     tests/cudnn_metadata.c \
+    tests/cudnn_rnn_descriptor.c \
+    tests/cudnn_graph_cuda.c \
     tests/cudnn_seq_data.c \
     tests/cudnn_error_callback.c \
     tests/cudnn_transform_tensor.c \

@@ -2,6 +2,7 @@
 #include "cudnn_graph_plan.h"
 #include "cudnn_backend_internal.h"
 #include "cudnn_error_internal.h"
+#include "cuda_graph_internal.h"
 #include "cudnn_matmul_internal.h"
 #include "cudnn_pointwise_internal.h"
 #include "cudnn_pooling_internal.h"
@@ -1915,7 +1916,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetExecutionPlanWorkspaceSize(
 
 static cudnnStatus_t nvk_cudnn_backend_execute_impl(
     cudnnHandle_t handle, cudnnBackendDescriptor_t execution_plan,
-    cudnnBackendDescriptor_t variant_pack)
+    cudnnBackendDescriptor_t variant_pack, bool modules_prepared,
+    cublasHandle_t prepared_blas)
 {
   nvk_cudnn_graph_plan_view view;
   cudnnStatus_t status = nvk_cudnn_plan_get_view(execution_plan, &view);
@@ -1977,10 +1979,12 @@ static cudnnStatus_t nvk_cudnn_backend_execute_impl(
     return CUDNN_STATUS_INTERNAL_ERROR_HOST_ALLOCATION_FAILED;
   }
 
-  cublasHandle_t blas = NULL;
-  status = prepare_graph_modules(execution_plan, &view, handle, &blas);
-  if (status != CUDNN_STATUS_SUCCESS)
-    goto cleanup;
+  cublasHandle_t blas = prepared_blas;
+  if (!modules_prepared) {
+    status = prepare_graph_modules(execution_plan, &view, handle, &blas);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto cleanup;
+  }
   for (size_t index = 0; index < view.node_count; ++index) {
     nvk_cudnn_graph_node_view node;
     status = nvk_cudnn_plan_get_node(execution_plan, index, &node);
@@ -2052,7 +2056,198 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBackendExecute(
     cudnnBackendDescriptor_t variant_pack)
 {
   cudnnStatus_t status = nvk_cudnn_backend_execute_impl(
-      handle, execution_plan, variant_pack);
+      handle, execution_plan, variant_pack, false, NULL);
   nvk_cudnn_error_record(status, "cudnnBackendExecute", NULL);
+  return status;
+}
+
+static cudnnStatus_t graph_driver_status(CUresult result)
+{
+  if (result == CUDA_SUCCESS)
+    return CUDNN_STATUS_SUCCESS;
+  if (result == CUDA_ERROR_OUT_OF_MEMORY)
+    return CUDNN_STATUS_ALLOC_FAILED;
+  if (result == CUDA_ERROR_NOT_SUPPORTED || result == CUDA_ERROR_STREAM_CAPTURE_IMPLICIT)
+    return CUDNN_STATUS_NOT_SUPPORTED_CUDA_GRAPH_NATIVE_API;
+  if (result == CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE)
+    return CUDNN_STATUS_BAD_PARAM_CUDA_GRAPH_MISMATCH;
+  if (result == CUDA_ERROR_INVALID_VALUE)
+    return CUDNN_STATUS_BAD_PARAM;
+  return CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER;
+}
+
+static CUresult retain_execution_plan(void *plan)
+{
+  cudnnStatus_t status = nvk_cudnn_backend_retain_internal(
+      (cudnnBackendDescriptor_t)plan,
+      CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
+  if (status == CUDNN_STATUS_SUCCESS)
+    return CUDA_SUCCESS;
+  if (status == CUDNN_STATUS_ALLOC_FAILED ||
+      status == CUDNN_STATUS_INTERNAL_ERROR_HOST_ALLOCATION_FAILED)
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  return CUDA_ERROR_INVALID_VALUE;
+}
+
+static void release_execution_plan(void *plan)
+{
+  nvk_cudnn_backend_release_internal(plan);
+}
+
+static cudnnStatus_t get_plan_graph_retention(
+    cudnnBackendDescriptor_t plan, cudnnCudaGraphRetention_t *retention)
+{
+  if (!retention)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  const void *values = NULL;
+  int64_t count = 0;
+  cudnnStatus_t status = nvk_cudnn_backend_get_attribute_data(
+      plan, CUDNN_ATTR_EXECUTION_PLAN_CUDA_GRAPH_RETENTION,
+      CUDNN_TYPE_CUDA_GRAPH_RETENTION, &values, &count);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!values || count != 1)
+    return CUDNN_STATUS_BAD_PARAM;
+  *retention = *(const cudnnCudaGraphRetention_t *)values;
+  if (*retention != CUDNN_CUDA_GRAPH_RETENTION_PER_GRAPH &&
+      *retention != CUDNN_CUDA_GRAPH_RETENTION_NONE)
+    return CUDNN_STATUS_BAD_PARAM;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t capture_graph_plan(
+    cudnnHandle_t handle, cudnnBackendDescriptor_t plan,
+    cudnnBackendDescriptor_t pack, const nvk_cudnn_graph_plan_view *view,
+    cudaStream_t stream, CUgraph *captured)
+{
+  CUstream temporary = NULL;
+  CUstream capture_stream = (CUstream)stream;
+  cudnnStatus_t status = CUDNN_STATUS_SUCCESS;
+  if (!capture_stream || capture_stream == CU_STREAM_LEGACY) {
+    CUresult result = cuStreamCreate(&temporary, CU_STREAM_NON_BLOCKING);
+    if (result != CUDA_SUCCESS)
+      return graph_driver_status(result);
+    capture_stream = temporary;
+    status = cudnnSetStream(handle, (cudaStream_t)capture_stream);
+    if (status != CUDNN_STATUS_SUCCESS) {
+      (void)cuStreamDestroy_v2(temporary);
+      return status;
+    }
+  }
+
+  /* Resolve modules before entering capture. The execution path validates
+   * the variant pack and all node arguments before recording work. */
+  cublasHandle_t blas = NULL;
+  status = prepare_graph_modules(plan, view, handle, &blas);
+  if (status == CUDNN_STATUS_SUCCESS) {
+    CUresult result = cuStreamBeginCapture_v2(capture_stream, CU_STREAM_CAPTURE_MODE_RELAXED);
+    status = graph_driver_status(result);
+    if (status == CUDNN_STATUS_SUCCESS) {
+      status = nvk_cudnn_backend_execute_impl(handle, plan, pack, true, blas);
+      result = cuStreamEndCapture(capture_stream, captured);
+      if (status == CUDNN_STATUS_SUCCESS)
+        status = graph_driver_status(result);
+    }
+  }
+
+  if (temporary) {
+    cudnnStatus_t restore = cudnnSetStream(handle, stream);
+    if (blas)
+      (void)cublasSetStream_v2(blas, stream);
+    CUresult release = cuStreamDestroy_v2(temporary);
+    if (status == CUDNN_STATUS_SUCCESS)
+      status = restore != CUDNN_STATUS_SUCCESS ? restore : graph_driver_status(release);
+  }
+  return status;
+}
+
+static cudnnStatus_t populate_or_update_cuda_graph(
+    cudnnHandle_t handle, cudnnBackendDescriptor_t execution_plan,
+    cudnnBackendDescriptor_t variant_pack, cudaGraph_t graph_handle,
+    bool update_existing)
+{
+  if (!graph_handle)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+
+  nvk_cudnn_graph_plan_view view;
+  cudnnStatus_t status = nvk_cudnn_plan_get_view(execution_plan, &view);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = nvk_cudnn_plan_validate_handle(execution_plan, handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  CUresult driver_result = nvk_cuda_graph_validate_replace(
+      (CUgraph)graph_handle, update_existing, execution_plan);
+  if (driver_result != CUDA_SUCCESS)
+    return graph_driver_status(driver_result);
+
+  cudaStream_t stream = NULL;
+  status = cudnnGetStream(handle, &stream);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  CUcontext current_context = NULL;
+  driver_result = cuCtxGetCurrent(&current_context);
+  if (driver_result != CUDA_SUCCESS || current_context != view.context)
+    return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+
+  CUstreamCaptureStatus capture_status = CU_STREAM_CAPTURE_STATUS_NONE;
+  driver_result = cuStreamGetCaptureInfo_v2(
+      (CUstream)stream, &capture_status, NULL, NULL, NULL, NULL);
+  if (driver_result != CUDA_SUCCESS)
+    return graph_driver_status(driver_result);
+  if (capture_status != CU_STREAM_CAPTURE_STATUS_NONE)
+    return CUDNN_STATUS_NOT_SUPPORTED_CUDA_GRAPH_NATIVE_API;
+
+  cudnnCudaGraphRetention_t retention;
+  status = get_plan_graph_retention(execution_plan, &retention);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  void *owner = retention == CUDNN_CUDA_GRAPH_RETENTION_PER_GRAPH
+                    ? (void *)execution_plan
+                    : NULL;
+
+  CUgraph captured = NULL;
+  status = capture_graph_plan(handle, execution_plan, variant_pack, &view, stream, &captured);
+  if (status != CUDNN_STATUS_SUCCESS) {
+    if (captured)
+      (void)cuGraphDestroy(captured);
+    return status;
+  }
+  if (!captured)
+    return CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER;
+
+  driver_result = nvk_cuda_graph_replace(
+      (CUgraph)graph_handle, captured, update_existing, execution_plan,
+      owner, owner ? retain_execution_plan : NULL,
+      owner ? release_execution_plan : NULL);
+  if (driver_result != CUDA_SUCCESS) {
+    (void)cuGraphDestroy(captured);
+    return graph_driver_status(driver_result);
+  }
+  /* Populate transfers the captured nodes; update leaves the temporary graph
+   * independent. In either case, destroying this now-empty/temporary graph
+   * cannot change the committed target. */
+  (void)cuGraphDestroy(captured);
+  return CUDNN_STATUS_SUCCESS;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBackendPopulateCudaGraph(
+    cudnnHandle_t handle, cudnnBackendDescriptor_t executionPlan,
+    cudnnBackendDescriptor_t variantPack, cudaGraph_t graph)
+{
+  cudnnStatus_t status = populate_or_update_cuda_graph(
+      handle, executionPlan, variantPack, graph, false);
+  nvk_cudnn_error_record(status, "cudnnBackendPopulateCudaGraph", NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBackendUpdateCudaGraph(
+    cudnnHandle_t handle, cudnnBackendDescriptor_t executionPlan,
+    cudnnBackendDescriptor_t variantPack, cudaGraph_t graph)
+{
+  cudnnStatus_t status = populate_or_update_cuda_graph(
+      handle, executionPlan, variantPack, graph, true);
+  nvk_cudnn_error_record(status, "cudnnBackendUpdateCudaGraph", NULL);
   return status;
 }

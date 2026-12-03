@@ -580,7 +580,22 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 152 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. The ADV exports manage sequence layout metadata. RNN, GNN and subquadratic execution remain outside this snapshot. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 166 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. The ADV exports manage sequence and RNN descriptors. RNN, GNN and subquadratic execution remain outside this snapshot. [Export audit](tests/audit-cudnn-exports.py)
+
+`cudnnBackendPopulateCudaGraph` records a finalized plan into an empty CUDA
+graph. `cudnnBackendUpdateCudaGraph` replaces captured pointers for the same
+plan and topology while preserving graph node handles. Pointwise engines
+advertise native CUDA Graph support. The RTX 3080 test built with the official
+headers replays FP32 add/ReLU, validates a rejected update, and replays with
+changed buffers after destroying the original graph and plan. Keep the
+cuDNN handle and the buffers alive through replay. Graph cloning and child
+graph embedding remain open. [Native graph regression](tests/cudnn_graph_cuda.c)
+
+Legacy RNN descriptor creation, configuration, clip settings and queries
+support host-side metadata for FP16, FP32 and FP64 data descriptors.
+Rank-three tensor descriptors round-trip dimensions and strides, including
+the time-major shape used by ATen CTC.
+[RNN descriptor regression](tests/cudnn_rnn_descriptor.c) · [Tensor metadata regression](tests/cudnn_metadata.c)
 
 `cudnnDeriveNormTensorDescriptor` derives one-group parameter shapes for
 rank-4/5 tensors and promotes FP16 parameters to FP32. `cudnnTransformFilter`

@@ -3718,6 +3718,49 @@ static cudnnStatus_t finalize_execution_plan(
         return status;
     }
 
+    cudnnCudaGraphRetention_t retention = CUDNN_CUDA_GRAPH_RETENTION_PER_GRAPH;
+    const void *retention_values = NULL;
+    int64_t retention_count = 0;
+    status = nvk_cudnn_backend_get_attribute_data(
+        descriptor, CUDNN_ATTR_EXECUTION_PLAN_CUDA_GRAPH_RETENTION,
+        CUDNN_TYPE_CUDA_GRAPH_RETENTION, &retention_values,
+        &retention_count);
+    if (status == CUDNN_STATUS_SUCCESS) {
+        if (!retention_values || retention_count != 1) {
+            free(plan->computed_uids);
+            free(plan);
+            return CUDNN_STATUS_BAD_PARAM;
+        }
+        retention = *(const cudnnCudaGraphRetention_t *)retention_values;
+    } else if (status == CUDNN_STATUS_NOT_SUPPORTED) {
+        const char *environment = getenv("CUDNN_CUDA_GRAPH_RETENTION");
+        if (environment && strcmp(environment, "none") == 0)
+            retention = CUDNN_CUDA_GRAPH_RETENTION_NONE;
+        else if (environment && strcmp(environment, "per_graph") != 0) {
+            free(plan->computed_uids);
+            free(plan);
+            return CUDNN_STATUS_BAD_PARAM;
+        }
+    } else {
+        free(plan->computed_uids);
+        free(plan);
+        return status;
+    }
+    if (retention != CUDNN_CUDA_GRAPH_RETENTION_PER_GRAPH &&
+        retention != CUDNN_CUDA_GRAPH_RETENTION_NONE) {
+        free(plan->computed_uids);
+        free(plan);
+        return CUDNN_STATUS_BAD_PARAM;
+    }
+    status = set_read_only(
+        descriptor, CUDNN_ATTR_EXECUTION_PLAN_CUDA_GRAPH_RETENTION,
+        CUDNN_TYPE_CUDA_GRAPH_RETENTION, 1, &retention);
+    if (status != CUDNN_STATUS_SUCCESS) {
+        free(plan->computed_uids);
+        free(plan);
+        return status;
+    }
+
     status = nvk_cudnn_backend_mark_finalized(descriptor);
     if (status != CUDNN_STATUS_SUCCESS) {
         free(plan->computed_uids);
@@ -3987,9 +4030,7 @@ cudnnStatus_t nvk_cudnn_graph_get_attribute(
         return CUDNN_STATUS_SUCCESS;
     }
 
-    /* Engine notes describe properties of the selected precompiled engine.
-     * This implementation has no additional numerical or behavior notes to
-     * report; an empty result is the truthful value for these attributes. */
+    /* Pointwise engines use only kernel nodes and support native recording. */
     if (attribute_name == CUDNN_ATTR_ENGINE_NUMERICAL_NOTE ||
         attribute_name == CUDNN_ATTR_ENGINE_BEHAVIOR_NOTE) {
         cudnnBackendAttributeType_t expected_type =
@@ -3998,14 +4039,23 @@ cudnnStatus_t nvk_cudnn_graph_get_attribute(
                 : CUDNN_TYPE_BEHAVIOR_NOTE;
         if (attribute_type != expected_type)
             return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
-        struct cudnnBackendDescriptorStruct *engine_entry = NULL;
-        cudnnStatus_t status = nvk_cudnn_backend_lookup(
-            descriptor, CUDNN_BACKEND_ENGINE_DESCRIPTOR, true,
-            &engine_entry);
+        nvk_compiled_graph *graph = NULL;
+        cudnnStatus_t status = get_engine_graph(descriptor, NULL, &graph);
         if (status != CUDNN_STATUS_SUCCESS)
             return status;
-        (void)engine_entry;
         *element_count = 0;
+        if (attribute_name == CUDNN_ATTR_ENGINE_NUMERICAL_NOTE || !graph->node_count)
+            return CUDNN_STATUS_SUCCESS;
+        for (size_t index = 0; index < graph->node_count; ++index)
+            if (graph->nodes[index].op_kind != NVK_CUDNN_GRAPH_POINTWISE)
+                return CUDNN_STATUS_SUCCESS;
+        if (requested_count) {
+            if (!array_of_elements)
+                return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+            *(cudnnBackendBehaviorNote_t *)array_of_elements =
+                CUDNN_BEHAVIOR_NOTE_SUPPORTS_CUDA_GRAPH_NATIVE_API;
+        }
+        *element_count = 1;
         return CUDNN_STATUS_SUCCESS;
     }
 
@@ -4125,8 +4175,8 @@ cudnnStatus_t nvk_cudnn_graph_destroy_descriptor(
     cudnnBackendDescriptor_t descriptor)
 {
     struct cudnnBackendDescriptorStruct *entry = NULL;
-    cudnnStatus_t status = nvk_cudnn_backend_lookup(
-        descriptor, (cudnnBackendDescriptorType_t)-1, false, &entry);
+    cudnnStatus_t status = nvk_cudnn_backend_lookup_for_release(
+        descriptor, &entry);
     if (status != CUDNN_STATUS_SUCCESS)
         return status;
     if (!entry->implementation_data)

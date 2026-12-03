@@ -375,6 +375,9 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   case CUDNN_ATTR_OPERATIONGRAPH_HANDLE:
     schema->type = CUDNN_TYPE_HANDLE;
     break;
+  case CUDNN_ATTR_EXECUTION_PLAN_CUDA_GRAPH_RETENTION:
+    schema->type = CUDNN_TYPE_CUDA_GRAPH_RETENTION;
+    break;
   case CUDNN_ATTR_TENSOR_DIMENSIONS:
   case CUDNN_ATTR_TENSOR_STRIDES:
     schema->type = CUDNN_TYPE_INT64;
@@ -574,6 +577,8 @@ static size_t attribute_type_size(cudnnBackendAttributeType_t type)
     return sizeof(cudnnBackendNumericalNote_t);
   case CUDNN_TYPE_BEHAVIOR_NOTE:
     return sizeof(cudnnBackendBehaviorNote_t);
+  case CUDNN_TYPE_CUDA_GRAPH_RETENTION:
+    return sizeof(cudnnCudaGraphRetention_t);
   default:
     return 0;
   }
@@ -682,6 +687,27 @@ cudnnStatus_t nvk_cudnn_backend_lookup(
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   *entry_out = entry;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+cudnnStatus_t nvk_cudnn_backend_lookup_for_release(
+    cudnnBackendDescriptor_t descriptor,
+    struct cudnnBackendDescriptorStruct **entry_out)
+{
+  if (!descriptor || !entry_out)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  *entry_out = NULL;
+  pthread_mutex_lock(&g_backend_registry_lock);
+  struct cudnnBackendDescriptorStruct *entry =
+      find_descriptor_unlocked(descriptor);
+  if (!entry || entry->magic != NVK_CUDNN_BACKEND_MAGIC ||
+      entry->dependent_count ||
+      (!entry->client_released && !entry->auto_destroy_when_unreferenced)) {
+    pthread_mutex_unlock(&g_backend_registry_lock);
+    return CUDNN_STATUS_BAD_PARAM;
+  }
+  *entry_out = entry;
+  pthread_mutex_unlock(&g_backend_registry_lock);
   return CUDNN_STATUS_SUCCESS;
 }
 
@@ -1381,8 +1407,7 @@ static cudnnStatus_t destroy_released_entry(
   pthread_mutex_lock(&g_backend_registry_lock);
   struct cudnnBackendDescriptorStruct *live =
       find_descriptor_unlocked((cudnnBackendDescriptor_t)entry);
-  if (live != entry || entry->magic != NVK_CUDNN_BACKEND_MAGIC ||
-      !pthread_equal(entry->owner, pthread_self())) {
+  if (live != entry || entry->magic != NVK_CUDNN_BACKEND_MAGIC) {
     pthread_mutex_unlock(&g_backend_registry_lock);
     return CUDNN_STATUS_BAD_PARAM;
   }
@@ -1452,6 +1477,45 @@ static cudnnStatus_t backend_destroy_descriptor_impl(
     pthread_mutex_unlock(&g_backend_registry_lock);
   }
   return status;
+}
+
+cudnnStatus_t nvk_cudnn_backend_retain_internal(
+    cudnnBackendDescriptor_t descriptor,
+    cudnnBackendDescriptorType_t expected_type)
+{
+  struct cudnnBackendDescriptorStruct *entry = NULL;
+  cudnnStatus_t status = nvk_cudnn_backend_lookup(
+      descriptor, expected_type, true, &entry);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  pthread_mutex_lock(&g_backend_registry_lock);
+  if (find_descriptor_unlocked(descriptor) != entry || entry->client_released ||
+      entry->dependent_count == SIZE_MAX) {
+    pthread_mutex_unlock(&g_backend_registry_lock);
+    return CUDNN_STATUS_BAD_PARAM;
+  }
+  ++entry->dependent_count;
+  pthread_mutex_unlock(&g_backend_registry_lock);
+  return CUDNN_STATUS_SUCCESS;
+}
+
+void nvk_cudnn_backend_release_internal(void *descriptor)
+{
+  if (!descriptor)
+    return;
+  pthread_mutex_lock(&g_backend_registry_lock);
+  struct cudnnBackendDescriptorStruct *entry =
+      find_descriptor_unlocked((cudnnBackendDescriptor_t)descriptor);
+  bool should_destroy = false;
+  if (entry && entry->dependent_count) {
+    --entry->dependent_count;
+    should_destroy = (entry->client_released ||
+                      entry->auto_destroy_when_unreferenced) &&
+                     !entry->dependent_count;
+  }
+  pthread_mutex_unlock(&g_backend_registry_lock);
+  if (should_destroy)
+    (void)destroy_released_entry(entry);
 }
 
 static cudnnStatus_t backend_set_attribute_impl(

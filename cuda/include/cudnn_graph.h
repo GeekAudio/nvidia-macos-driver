@@ -171,6 +171,12 @@ typedef enum {
   CUDNN_TYPE_CUDA_GRAPH_RETENTION = 33
 } cudnnBackendAttributeType_t;
 
+/* cuDNN 9.28.1 execution-plan CUDA Graph lifetime policy. */
+typedef enum {
+  CUDNN_CUDA_GRAPH_RETENTION_PER_GRAPH = 0,
+  CUDNN_CUDA_GRAPH_RETENTION_NONE = 1
+} cudnnCudaGraphRetention_t;
+
 typedef enum {
   CUDNN_RESHAPE_VIEW_ONLY = 0,
   CUDNN_RESHAPE_LOGICAL = 1
@@ -550,6 +556,13 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBackendGetAttribute(
     cudnnBackendAttributeType_t attributeType,
     int64_t requestedElementCount, int64_t *elementCount,
     void *arrayOfElements);
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBackendPopulateCudaGraph(
+    cudnnHandle_t handle, cudnnBackendDescriptor_t executionPlan,
+    cudnnBackendDescriptor_t variantPack, cudaGraph_t graph);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBackendUpdateCudaGraph(
+    cudnnHandle_t handle, cudnnBackendDescriptor_t executionPlan,
+    cudnnBackendDescriptor_t variantPack, cudaGraph_t graph);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnBackendFinalize(cudnnBackendDescriptor_t descriptor);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI

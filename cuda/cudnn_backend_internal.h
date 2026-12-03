@@ -41,6 +41,9 @@ cudnnStatus_t nvk_cudnn_backend_lookup(
     cudnnBackendDescriptor_t descriptor,
     cudnnBackendDescriptorType_t expected_type, bool require_finalized,
     struct cudnnBackendDescriptorStruct **entry_out);
+cudnnStatus_t nvk_cudnn_backend_lookup_for_release(
+    cudnnBackendDescriptor_t descriptor,
+    struct cudnnBackendDescriptorStruct **entry_out);
 cudnnStatus_t nvk_cudnn_backend_get_attribute_data(
     cudnnBackendDescriptor_t descriptor,
     cudnnBackendAttributeName_t attribute_name,
@@ -59,6 +62,10 @@ cudnnStatus_t nvk_cudnn_backend_set_internal(
     const void *array_of_elements);
 cudnnStatus_t nvk_cudnn_backend_mark_finalized(
     cudnnBackendDescriptor_t descriptor);
+cudnnStatus_t nvk_cudnn_backend_retain_internal(
+    cudnnBackendDescriptor_t descriptor,
+    cudnnBackendDescriptorType_t expected_type);
+void nvk_cudnn_backend_release_internal(void *descriptor);
 
 /* Implemented by cudnn_graph_plan.c. Graph-specific validation may add
  * read-only attributes with the internal setter before marking finalization. */

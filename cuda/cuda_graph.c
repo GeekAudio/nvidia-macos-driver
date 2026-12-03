@@ -26,6 +26,10 @@ typedef struct GraphNode {
     } command;
     CudaGraphAllocation *allocation;
     void **arguments;
+    size_t *argument_sizes;
+    size_t argument_bytes;
+    void *retained_owner;
+    CudaGraphOwnerReleaseFn release_owner;
 } GraphNode;
 
 typedef struct {
@@ -61,6 +65,7 @@ struct CUgraph_st {
     CUstreamCaptureMode mode;
     bool invalidated;
     bool memory_nodes;
+    const void *owner_key;
     CapturedEvent *events;
     CUgraph next;
 };
@@ -332,6 +337,9 @@ static void free_node(GraphNode *node)
     if (node->allocation)
         nvk_graph_release_allocation(node->allocation, node->type == CU_GRAPH_NODE_TYPE_MEM_FREE);
     free(node->arguments);
+    free(node->argument_sizes);
+    if (node->release_owner)
+        node->release_owner(node->retained_owner);
     free(node);
 }
 
@@ -649,6 +657,10 @@ CUresult nvk_graph_capture_memory(CudaCaptureStream *target, const CudaGraphMemo
 CUresult nvk_graph_capture_kernel(CudaCaptureStream *target, const CudaGraphKernel *kernel,
                                   const size_t *sizes, void **arguments)
 {
+    if (!kernel || (kernel->parameter_count && (!sizes || !arguments)) ||
+        kernel->parameter_count > SIZE_MAX / sizeof(void *) ||
+        kernel->parameter_count > SIZE_MAX / sizeof(size_t))
+        return nvk_graph_unsupported(target);
     size_t bytes = kernel->parameter_count * sizeof(void *);
     for (size_t i = 0; i < kernel->parameter_count; ++i) {
         if (!sizes[i])
@@ -663,7 +675,8 @@ CUresult nvk_graph_capture_kernel(CudaCaptureStream *target, const CudaGraphKern
     node->command.kernel = *kernel;
     if (bytes) {
         node->arguments = malloc(bytes);
-        if (!node->arguments) {
+        node->argument_sizes = malloc(kernel->parameter_count * sizeof(size_t));
+        if (!node->arguments || !node->argument_sizes) {
             free_node(node);
             return capture_node(target, NULL);
         }
@@ -671,8 +684,10 @@ CUresult nvk_graph_capture_kernel(CudaCaptureStream *target, const CudaGraphKern
         for (size_t i = 0; i < kernel->parameter_count; ++i) {
             memcpy(data, arguments[i], sizes[i]);
             node->arguments[i] = data;
+            node->argument_sizes[i] = sizes[i];
             data += sizes[i];
         }
+        node->argument_bytes = bytes;
     }
     return capture_node(target, node);
 }
@@ -1047,6 +1062,233 @@ CUresult cuGraphDestroy(CUgraph handle)
     if (graph->streams)
         return CUDA_ERROR_ILLEGAL_STATE;
     delete_graph(graph);
+    return CUDA_SUCCESS;
+}
+
+static bool same_cudnn_kernel_shape(const GraphNode *left,
+                                   const GraphNode *right)
+{
+    const CudaGraphKernel *a = &left->command.kernel;
+    const CudaGraphKernel *b = &right->command.kernel;
+    return left->type == CU_GRAPH_NODE_TYPE_KERNEL &&
+           right->type == CU_GRAPH_NODE_TYPE_KERNEL &&
+           a->function == b->function && a->identity == b->identity &&
+           a->parameter_count == b->parameter_count &&
+           a->grid[0] == b->grid[0] && a->grid[1] == b->grid[1] &&
+           a->grid[2] == b->grid[2] && a->block[0] == b->block[0] &&
+           a->block[1] == b->block[1] && a->block[2] == b->block[2] &&
+           a->shared == b->shared &&
+           left->argument_bytes == right->argument_bytes;
+}
+
+static CUresult clone_kernel_node(const GraphNode *source, CUgraphNode handle,
+                                  void *owner,
+                                  CudaGraphOwnerRetainFn retain_owner,
+                                  CudaGraphOwnerReleaseFn release_owner,
+                                  GraphNode **out)
+{
+    if (!source || !out || source->type != CU_GRAPH_NODE_TYPE_KERNEL)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    *out = NULL;
+    GraphNode *clone = new_node(source->type);
+    if (!clone)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    clone->handle = handle;
+    clone->command.kernel = source->command.kernel;
+    clone->argument_bytes = source->argument_bytes;
+
+    const size_t count = source->command.kernel.parameter_count;
+    if (count) {
+        if (!source->arguments || !source->argument_sizes ||
+            count > SIZE_MAX / sizeof(void *) ||
+            count > SIZE_MAX / sizeof(size_t) ||
+            source->argument_bytes < count * sizeof(void *)) {
+            free_node(clone);
+            return CUDA_ERROR_NOT_SUPPORTED;
+        }
+        clone->arguments = malloc(source->argument_bytes);
+        clone->argument_sizes = malloc(count * sizeof(size_t));
+        if (!clone->arguments || !clone->argument_sizes) {
+            free_node(clone);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        size_t total = count * sizeof(void *);
+        for (size_t i = 0; i < count; ++i) {
+            const size_t bytes = source->argument_sizes[i];
+            if (!bytes || !source->arguments[i] || bytes > SIZE_MAX - total) {
+                free_node(clone);
+                return CUDA_ERROR_NOT_SUPPORTED;
+            }
+            total += bytes;
+        }
+        if (total != source->argument_bytes) {
+            free_node(clone);
+            return CUDA_ERROR_NOT_SUPPORTED;
+        }
+        char *data = (char *)(clone->arguments + count);
+        for (size_t i = 0; i < count; ++i) {
+            const size_t bytes = source->argument_sizes[i];
+            memcpy(data, source->arguments[i], bytes);
+            clone->arguments[i] = data;
+            clone->argument_sizes[i] = bytes;
+            data += bytes;
+        }
+    } else if (source->argument_bytes) {
+        free_node(clone);
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+
+    if (owner) {
+        CUresult result = retain_owner ? retain_owner(owner)
+                                       : CUDA_ERROR_INVALID_VALUE;
+        if (result != CUDA_SUCCESS) {
+            free_node(clone);
+            return result;
+        }
+        clone->retained_owner = owner;
+        clone->release_owner = release_owner;
+    }
+    *out = clone;
+    return CUDA_SUCCESS;
+}
+
+static void clear_graph_owner(GraphNode *node)
+{
+    if (!node || !node->release_owner)
+        return;
+    CudaGraphOwnerReleaseFn release = node->release_owner;
+    void *owner = node->retained_owner;
+    node->release_owner = NULL;
+    node->retained_owner = NULL;
+    release(owner);
+}
+
+CUresult nvk_cuda_graph_validate_replace(CUgraph target_handle,
+                                         bool update_existing,
+                                         const void *owner_key)
+{
+    if (!owner_key)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph target = find_graph(context, target_handle);
+    if (!target || target->streams)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (target->invalidated)
+        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    if (update_existing) {
+        if (!target->count || target->owner_key != owner_key ||
+            target->memory_nodes)
+            return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
+    } else if (target->count || target->edge_count || target->owner_key) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult nvk_cuda_graph_replace(CUgraph target_handle, CUgraph source_handle,
+                                bool update_existing, const void *owner_key,
+                                void *owner,
+                                CudaGraphOwnerRetainFn retain_owner,
+                                CudaGraphOwnerReleaseFn release_owner)
+{
+    if (!owner_key || (owner && (!retain_owner || !release_owner)) ||
+        (!owner && (retain_owner || release_owner)))
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph target = find_graph(context, target_handle);
+    CUgraph source = find_graph(context, source_handle);
+    if (!target || !source || target == source || target->streams ||
+        source->streams)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (target->invalidated || source->invalidated)
+        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    if (target->memory_nodes || source->memory_nodes || source->count == 0)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    for (size_t i = 0; i < source->count; ++i)
+        if (source->nodes[i]->type != CU_GRAPH_NODE_TYPE_KERNEL)
+            return CUDA_ERROR_NOT_SUPPORTED;
+
+    if (!update_existing) {
+        if (target->count || target->edge_count || target->owner_key)
+            return CUDA_ERROR_INVALID_VALUE;
+        size_t retained = 0;
+        if (owner) {
+            for (; retained < source->count; ++retained) {
+                result = retain_owner(owner);
+                if (result != CUDA_SUCCESS)
+                    break;
+                source->nodes[retained]->retained_owner = owner;
+                source->nodes[retained]->release_owner = release_owner;
+            }
+            if (result != CUDA_SUCCESS) {
+                while (retained)
+                    clear_graph_owner(source->nodes[--retained]);
+                return result;
+            }
+        }
+        target->nodes = source->nodes;
+        target->count = source->count;
+        target->capacity = source->capacity;
+        target->edges = source->edges;
+        target->edge_count = source->edge_count;
+        target->edge_capacity = source->edge_capacity;
+        target->memory_nodes = source->memory_nodes;
+        target->owner_key = owner_key;
+        source->nodes = NULL;
+        source->count = 0;
+        source->capacity = 0;
+        source->edges = NULL;
+        source->edge_count = 0;
+        source->edge_capacity = 0;
+        source->memory_nodes = false;
+        return CUDA_SUCCESS;
+    }
+
+    if (!target->count || target->owner_key != owner_key ||
+        target->count != source->count ||
+        target->edge_count != source->edge_count ||
+        target->memory_nodes)
+        return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
+    for (size_t i = 0; i < target->edge_count; ++i) {
+        const GraphEdge *old = &target->edges[i];
+        const GraphEdge *next = &source->edges[i];
+        if (old->from != next->from || old->to != next->to ||
+            !same_edge_data(&old->data, &next->data))
+            return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
+    }
+    for (size_t i = 0; i < target->count; ++i) {
+        if (!same_cudnn_kernel_shape(target->nodes[i], source->nodes[i]) ||
+            !nvk_graph_kernel_live(source->nodes[i]->command.kernel.function,
+                                   source->nodes[i]->command.kernel.identity))
+            return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
+    }
+
+    GraphNode **replacements = calloc(source->count, sizeof(*replacements));
+    if (!replacements)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    for (size_t i = 0; i < source->count; ++i) {
+        result = clone_kernel_node(source->nodes[i], target->nodes[i]->handle,
+                                   owner, retain_owner, release_owner,
+                                   &replacements[i]);
+        if (result != CUDA_SUCCESS) {
+            for (size_t j = 0; j < i; ++j)
+                free_node(replacements[j]);
+            free(replacements);
+            return result;
+        }
+    }
+    for (size_t i = 0; i < target->count; ++i) {
+        GraphNode *old = target->nodes[i];
+        target->nodes[i] = replacements[i];
+        free_node(old);
+    }
+    free(replacements);
     return CUDA_SUCCESS;
 }
 

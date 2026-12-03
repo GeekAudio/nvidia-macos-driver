@@ -590,6 +590,40 @@ CUBLASAPI const char *CUBLASWINAPI cublasGetStatusString(cublasStatus_t status);
 #define cublasSetWorkspace cublasSetWorkspace_v2
 #endif
 
+/* NVIDIA-compatible batched LU entry points. */
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasSgetrfBatched(cublasHandle_t handle, int n, float *const Aarray[],
+                    int lda, int *PivotArray, int *infoArray, int batchSize);
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasDgetrfBatched(cublasHandle_t handle, int n, double *const Aarray[],
+                    int lda, int *PivotArray, int *infoArray, int batchSize);
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasCgetrfBatched(cublasHandle_t handle, int n, cuComplex *const Aarray[],
+                    int lda, int *PivotArray, int *infoArray, int batchSize);
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasZgetrfBatched(cublasHandle_t handle, int n, cuDoubleComplex *const Aarray[],
+                    int lda, int *PivotArray, int *infoArray, int batchSize);
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasSgetrsBatched(cublasHandle_t handle, cublasOperation_t trans, int n,
+                    int nrhs, const float *const Aarray[], int lda,
+                    const int *devIpiv, float *const Barray[], int ldb,
+                    int *info, int batchSize);
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasDgetrsBatched(cublasHandle_t handle, cublasOperation_t trans, int n,
+                    int nrhs, const double *const Aarray[], int lda,
+                    const int *devIpiv, double *const Barray[], int ldb,
+                    int *info, int batchSize);
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasCgetrsBatched(cublasHandle_t handle, cublasOperation_t trans, int n,
+                    int nrhs, const cuComplex *const Aarray[], int lda,
+                    const int *devIpiv, cuComplex *const Barray[], int ldb,
+                    int *info, int batchSize);
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasZgetrsBatched(cublasHandle_t handle, cublasOperation_t trans, int n,
+                    int nrhs, const cuDoubleComplex *const Aarray[], int lda,
+                    const int *devIpiv, cuDoubleComplex *const Barray[], int ldb,
+                    int *info, int batchSize);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2672,6 +2672,69 @@ static CUresult validate_child_graph_replacement(CUgraphExec previous,
 #undef cuGraphExecKernelNodeSetParams
 #endif
 
+static CUresult copy_kernel_arguments(CUfunction function,
+                                      uint32_t parameter_count,
+                                      void **kernel_params,
+                                      void ***arguments_out,
+                                      size_t **argument_sizes_out,
+                                      size_t *argument_bytes_out)
+{
+    *arguments_out = NULL;
+    *argument_sizes_out = NULL;
+    *argument_bytes_out = 0;
+    if (!parameter_count)
+        return CUDA_SUCCESS;
+    if (!kernel_params)
+        return CUDA_ERROR_INVALID_VALUE;
+    if ((size_t)parameter_count > SIZE_MAX / sizeof(void *) ||
+        (size_t)parameter_count > SIZE_MAX / sizeof(size_t))
+        return CUDA_ERROR_OUT_OF_MEMORY;
+
+    size_t *argument_sizes = malloc((size_t)parameter_count * sizeof(*argument_sizes));
+    if (!argument_sizes)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    size_t argument_bytes = (size_t)parameter_count * sizeof(void *);
+    for (uint32_t i = 0; i < parameter_count; ++i) {
+        if (!kernel_params[i]) {
+            free(argument_sizes);
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        uint32_t offset = 0, size = 0;
+        CUresult result = nvkCuFunctionGetParameterInfo(function, i, &offset, &size);
+        if (result != CUDA_SUCCESS) {
+            free(argument_sizes);
+            return result;
+        }
+        if (!size) {
+            free(argument_sizes);
+            return CUDA_ERROR_NOT_SUPPORTED;
+        }
+        if ((size_t)size > SIZE_MAX - argument_bytes) {
+            free(argument_sizes);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        argument_sizes[i] = size;
+        argument_bytes += size;
+    }
+
+    void **arguments = malloc(argument_bytes);
+    if (!arguments) {
+        free(argument_sizes);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    char *data = (char *)(arguments + parameter_count);
+    for (uint32_t i = 0; i < parameter_count; ++i) {
+        const size_t size = argument_sizes[i];
+        memcpy(data, kernel_params[i], size);
+        arguments[i] = data;
+        data += size;
+    }
+    *arguments_out = arguments;
+    *argument_sizes_out = argument_sizes;
+    *argument_bytes_out = argument_bytes;
+    return CUDA_SUCCESS;
+}
+
 static CUresult graph_exec_kernel_node_set_params(
     CUgraphExec exec_handle, CUgraphNode node_handle,
     CUfunction function, unsigned int grid_x, unsigned int grid_y,
@@ -2712,42 +2775,17 @@ static CUresult graph_exec_kernel_node_set_params(
     const CudaGraphKernel *old_kernel = &old->command.kernel;
     if (!function)
         return CUDA_ERROR_INVALID_VALUE;
-    /* Function switching needs CUDA's cross-function graph-update rules and
-     * a fresh cubin owner reference. Keep this setter within the original
-     * CUfunction until that path is implemented. */
-    if (function != old_kernel->function)
-        return CUDA_ERROR_NOT_SUPPORTED;
     if (!nvk_graph_kernel_live(old_kernel->function, old_kernel->identity))
         return CUDA_ERROR_INVALID_HANDLE;
 
+    const void *function_identity = NULL;
+    result = nvk_graph_kernel_get_identity(context, function, &function_identity);
+    if (result != CUDA_SUCCESS)
+        return result;
     uint32_t parameter_count = 0;
     result = nvkCuFunctionGetParameterCount(function, &parameter_count);
     if (result != CUDA_SUCCESS)
         return result;
-    if ((size_t)parameter_count != old_kernel->parameter_count)
-        return CUDA_ERROR_NOT_SUPPORTED;
-    if (parameter_count && (!kernel_params || !old->arguments || !old->argument_sizes))
-        return CUDA_ERROR_INVALID_VALUE;
-    if ((size_t)parameter_count > SIZE_MAX / sizeof(void *) ||
-        (size_t)parameter_count > SIZE_MAX / sizeof(size_t))
-        return CUDA_ERROR_OUT_OF_MEMORY;
-
-    size_t expected_bytes = (size_t)parameter_count * sizeof(void *);
-    for (uint32_t i = 0; i < parameter_count; ++i) {
-        if (!kernel_params[i])
-            return CUDA_ERROR_INVALID_VALUE;
-        uint32_t offset = 0, size = 0;
-        result = nvkCuFunctionGetParameterInfo(function, i, &offset, &size);
-        if (result != CUDA_SUCCESS)
-            return result;
-        if (!size || old->argument_sizes[i] != size ||
-            !old->arguments[i] || size > SIZE_MAX - expected_bytes)
-            return CUDA_ERROR_NOT_SUPPORTED;
-        expected_bytes += size;
-    }
-    if (expected_bytes != old->argument_bytes ||
-        (!parameter_count && old->argument_bytes))
-        return CUDA_ERROR_NOT_SUPPORTED;
 
     /* Match cuLaunchKernel's known shared-memory bound check. If this
      * backend could not read the limit from the cubin, launch-time validation
@@ -2764,16 +2802,37 @@ static CUresult graph_exec_kernel_node_set_params(
             return result;
     }
 
-    GraphNode *replacement = NULL;
-    result = clone_kernel_node(old, old->handle, NULL, NULL, NULL, &replacement);
+    void **arguments = NULL;
+    size_t *argument_sizes = NULL;
+    size_t argument_bytes = 0;
+    result = copy_kernel_arguments(function, parameter_count, kernel_params,
+                                   &arguments, &argument_sizes, &argument_bytes);
     if (result != CUDA_SUCCESS)
         return result;
+
+    GraphNode *replacement = NULL;
+    result = clone_kernel_node(old, old->handle, NULL, NULL, NULL, &replacement);
+    if (result != CUDA_SUCCESS) {
+        free(arguments);
+        free(argument_sizes);
+        return result;
+    }
     result = retain_cloned_node_owner(old, replacement);
     if (result != CUDA_SUCCESS) {
         free_node(replacement);
+        free(arguments);
+        free(argument_sizes);
         return result;
     }
     replacement->cloned_from = old->cloned_from;
+    free(replacement->arguments);
+    free(replacement->argument_sizes);
+    replacement->arguments = arguments;
+    replacement->argument_sizes = argument_sizes;
+    replacement->argument_bytes = argument_bytes;
+    replacement->command.kernel.function = function;
+    replacement->command.kernel.identity = function_identity;
+    replacement->command.kernel.parameter_count = parameter_count;
     replacement->command.kernel.grid[0] = grid_x;
     replacement->command.kernel.grid[1] = grid_y;
     replacement->command.kernel.grid[2] = grid_z;
@@ -2781,9 +2840,6 @@ static CUresult graph_exec_kernel_node_set_params(
     replacement->command.kernel.block[1] = block_y;
     replacement->command.kernel.block[2] = block_z;
     replacement->command.kernel.shared = shared_memory_bytes;
-    for (uint32_t i = 0; i < parameter_count; ++i)
-        memcpy(replacement->arguments[i], kernel_params[i],
-               replacement->argument_sizes[i]);
 
     /* NVK consumes pParams synchronously while recording vkCmdCuLaunchKernelNVX:
      * it copies each value into command-buffer-owned upload memory before the

@@ -3,6 +3,7 @@
 #include "include/cuda_runtime_api.h"
 #include "include/cusolverDn.h"
 #include "kernels/cusolver/cholesky_abi.h"
+#include "kernels/cusolver/complex_unmqr_abi.h"
 #include "kernels/cusolver/geqrf_abi.h"
 #include "kernels/cusolver/lu_abi.h"
 #include "kernels/cusolver/orgqr_abi.h"
@@ -29,13 +30,14 @@ enum solver_kernel {
     FACTOR_BATCH_C32, FACTOR_BATCH_C64, SOLVE_BATCH_C32, SOLVE_BATCH_C64,
     QR_C32, QR_C64,
     QR_COPY_C32, QR_COPY_C64, QR_UNGQR_C32, QR_UNGQR_C64,
+    QR_UNMQR_C32, QR_UNMQR_C64,
     SOLVER_KERNEL_COUNT
 };
 
 enum solver_image {
     CHOLESKY_IMAGE, LU_IMAGE, QR_IMAGE, ORGQR_IMAGE, ORMQR_IMAGE,
     POTRI_IMAGE, COMPLEX_CHOLESKY_IMAGE, COMPLEX_QR_IMAGE,
-    COMPLEX_ORGQR_IMAGE,
+    COMPLEX_ORGQR_IMAGE, COMPLEX_UNMQR_IMAGE,
     SOLVER_IMAGE_COUNT
 };
 
@@ -88,6 +90,14 @@ static const struct {
             [QR_COPY_C64] = "nvk_cusolver_zungqr_copy",
             [QR_UNGQR_C32] = "nvk_cusolver_cungqr",
             [QR_UNGQR_C64] = "nvk_cusolver_zungqr"
+        }
+    },
+    [COMPLEX_UNMQR_IMAGE] = {
+        "NVK_CUSOLVER_COMPLEX_UNMQR_CUBIN", "complex_unmqr.sm_86.cubin",
+        NVK_CUSOLVER_COMPLEX_UNMQR_THREADS,
+        .entries = {
+            [QR_UNMQR_C32] = "nvk_cusolver_cunmqr",
+            [QR_UNMQR_C64] = "nvk_cusolver_zunmqr"
         }
     },
     [LU_IMAGE] = {
@@ -1974,3 +1984,134 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##ormqr( \
 DEFINE_REAL_ORMQR(S, float, CUDA_R_32F)
 DEFINE_REAL_ORMQR(D, double, CUDA_R_64F)
 #undef DEFINE_REAL_ORMQR
+
+static cusolverStatus_t complex_unmqr_invalid_argument(
+    cusolverDnHandle_t handle, int *info, int position,
+    const void *a, const void *tau, const void *c, const void *workspace,
+    enum solver_kernel kernel)
+{
+    if (ormqr_separate_info(info, a, tau, c, workspace)) {
+        nvk_cusolver_complex_unmqr_params info_params = {
+            .info = (uintptr_t)info,
+            .info_value = (uint32_t)-position
+        };
+        cusolverStatus_t status = launch(handle, COMPLEX_UNMQR_IMAGE,
+                                         kernel, 1, &info_params);
+        if (status != CUSOLVER_STATUS_SUCCESS)
+            (void)write_info(handle, info, -position);
+    }
+    return CUSOLVER_STATUS_INVALID_VALUE;
+}
+
+static cusolverStatus_t complex_unmqr_buffer_size(
+    cusolverDnHandle_t handle, cublasSideMode_t side,
+    cublasOperation_t trans, int m, int n, int k,
+    int lda, int ldc, int *lwork)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (ormqr_shape_error(side, trans, m, n, k, lda, ldc))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    *lwork = 0;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+static cusolverStatus_t complex_unmqr(
+    cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans,
+    int m, int n, int k, const void *a, int lda, const void *tau,
+    void *c, int ldc, void *workspace, int lwork, size_t width,
+    enum solver_kernel kernel, int *info)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    const int argument = ormqr_shape_error(side, trans, m, n, k, lda, ldc);
+    if (argument)
+        return complex_unmqr_invalid_argument(handle, info, argument,
+            a, tau, c, workspace, kernel);
+    if (lwork < 0)
+        return complex_unmqr_invalid_argument(handle, info, 13,
+            a, tau, c, workspace, kernel);
+    if (!width)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    if (!device_span(info, sizeof(*info), _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    size_t a_bytes = 0;
+    size_t tau_bytes = 0;
+    size_t c_bytes = 0;
+    const int nq = side == CUBLAS_SIDE_LEFT ? m : n;
+    const bool quick_return = m == 0 || n == 0 || k == 0;
+    if (m && n && !matrix_span(c, m, n, ldc, width, &c_bytes))
+        return complex_unmqr_invalid_argument(handle, info, 10,
+            a, tau, c, workspace, kernel);
+    if (!quick_return) {
+        if (!matrix_span(a, nq, k, lda, width, &a_bytes))
+            return complex_unmqr_invalid_argument(handle, info, 7,
+                a, tau, c, workspace, kernel);
+        tau_bytes = (size_t)k * width;
+        if (!device_span(tau, tau_bytes, width))
+            return complex_unmqr_invalid_argument(handle, info, 9,
+                a, tau, c, workspace, kernel);
+    }
+
+    const size_t workspace_bytes = (size_t)lwork * width;
+    if (!device_span(workspace, workspace_bytes, width))
+        return complex_unmqr_invalid_argument(handle, info, 12,
+            a, tau, c, workspace, kernel);
+    if (overlaps(a, a_bytes, tau, tau_bytes) ||
+        overlaps(a, a_bytes, c, c_bytes) ||
+        overlaps(tau, tau_bytes, c, c_bytes) ||
+        overlaps(info, sizeof(*info), a, a_bytes) ||
+        overlaps(info, sizeof(*info), tau, tau_bytes) ||
+        overlaps(info, sizeof(*info), c, c_bytes) ||
+        overlaps(info, sizeof(*info), workspace, workspace_bytes) ||
+        overlaps(workspace, workspace_bytes, a, a_bytes) ||
+        overlaps(workspace, workspace_bytes, tau, tau_bytes) ||
+        overlaps(workspace, workspace_bytes, c, c_bytes))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    nvk_cusolver_complex_unmqr_params params = {
+        .a = (uintptr_t)a,
+        .tau = (uintptr_t)tau,
+        .c = (uintptr_t)c,
+        .info = (uintptr_t)info,
+        .m = (uint32_t)m,
+        .n = (uint32_t)n,
+        .k = (uint32_t)k,
+        .lda = (uint32_t)lda,
+        .ldc = (uint32_t)ldc,
+        .side = (uint32_t)side,
+        .trans = (uint32_t)trans
+    };
+    const unsigned int vector_count = side == CUBLAS_SIDE_LEFT
+        ? (n ? (unsigned int)n : 1u) : (m ? (unsigned int)m : 1u);
+    return launch(handle, COMPLEX_UNMQR_IMAGE, kernel, vector_count, &params);
+}
+
+#define DEFINE_COMPLEX_UNMQR(prefix, scalar, width, kernel) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##unmqr_bufferSize( \
+    cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans, \
+    int m, int n, int k, const scalar *a, int lda, const scalar *tau, \
+    const scalar *c, int ldc, int *lwork) \
+{ \
+    (void)a; \
+    (void)tau; \
+    (void)c; \
+    if (!lwork) \
+        return CUSOLVER_STATUS_INVALID_VALUE; \
+    return complex_unmqr_buffer_size(handle, side, trans, m, n, k, lda, ldc, lwork); \
+} \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##unmqr( \
+    cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans, \
+    int m, int n, int k, const scalar *a, int lda, const scalar *tau, \
+    scalar *c, int ldc, scalar *workspace, int lwork, int *info) \
+{ \
+    return complex_unmqr(handle, side, trans, m, n, k, a, lda, tau, c, ldc, \
+        workspace, lwork, width, kernel, info); \
+}
+
+DEFINE_COMPLEX_UNMQR(C, cuComplex, sizeof(cuComplex), QR_UNMQR_C32)
+DEFINE_COMPLEX_UNMQR(Z, cuDoubleComplex, sizeof(cuDoubleComplex), QR_UNMQR_C64)
+#undef DEFINE_COMPLEX_UNMQR

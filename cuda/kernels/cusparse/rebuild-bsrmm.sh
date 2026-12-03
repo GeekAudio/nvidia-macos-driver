@@ -27,5 +27,10 @@ for spec in validate_row_offsets:8,8,4,4,4 expand_row_offsets:8,8,8,4,4,4,4 \
         --entry "nvk_cusparse_bsrmm_${spec%:*}" --scalar-widths "${spec#*:}" \
         --ptx "$fixture.ptx" --cubin "$fixture.cubin"
 done
+for precision in f32 f64 c32 c64; do
+    python3 "$script_dir/../cublaslt/verify_cubin.py" \
+        --entry "nvk_cusparse_bsr_product_$precision" --parameter-size 128 \
+        --ptx "$fixture.ptx" --cubin "$fixture.cubin"
+done
 mkdir -p "$output_dir"
 cp "$fixture.ptx" "$fixture.cubin" "$output_dir/"

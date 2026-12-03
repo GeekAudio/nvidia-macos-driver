@@ -27,17 +27,24 @@ struct fft_causal_module_cache {
   CUfunction prepare_tiles;
   CUfunction multiply;
   CUfunction combine;
+  CUfunction prepare_filter_f64;
+  CUfunction prepare_tiles_f64;
+  CUfunction multiply_f64;
+  CUfunction combine_f64;
+  bool has_f64_kernels;
   uint32_t max_grid_x;
   struct fft_causal_module_cache *next;
 };
 
 /* cuFFT destroy currently frees plan roots/workspace through a synchronizing
  * path, and this cuDNN ABI has no plan-destroy point. Retain at most one
- * batch-1 pair per 2K FFT length until its owning context is destroyed. */
+ * batch-1 pair per 2K FFT length and transform precision until its context is
+ * destroyed. FP16/BF16 reuse the single-precision pair after conversion. */
 struct fft_causal_plan_cache {
   CUcontext context;
   unsigned long long context_id;
   int fft_len;
+  bool double_precision;
   cufftHandle input_plan;
   cufftHandle inverse_plan;
   struct fft_causal_plan_cache *next;
@@ -149,6 +156,37 @@ static cudnnStatus_t fft_causal_validate_kernel_abi(CUfunction function) {
   return CUDNN_STATUS_SUCCESS;
 }
 
+static cudnnStatus_t fft_causal_load_f64_kernels(
+    struct fft_causal_module_cache *entry) {
+  if (!entry || !entry->module)
+    return CUDNN_STATUS_BAD_PARAM;
+  if (entry->has_f64_kernels)
+    return CUDNN_STATUS_SUCCESS;
+#define FFT_CAUSAL_GET_F64(field, name)                                        \
+  do {                                                                         \
+    CUresult result = cuModuleGetFunction(&entry->field, entry->module, name);  \
+    if (result == CUDA_ERROR_NOT_FOUND)                                        \
+      return CUDNN_STATUS_NOT_SUPPORTED;                                       \
+    if (result != CUDA_SUCCESS)                                                \
+      return fft_causal_map_driver_error(result);                              \
+    const cudnnStatus_t abi_status = fft_causal_validate_kernel_abi(           \
+        entry->field);                                                         \
+    if (abi_status != CUDNN_STATUS_SUCCESS)                                    \
+      return abi_status;                                                       \
+  } while (0)
+  FFT_CAUSAL_GET_F64(prepare_filter_f64,
+      "nvk_cudnn_fft_causal_conv1d_prepare_filter_f64_v1");
+  FFT_CAUSAL_GET_F64(prepare_tiles_f64,
+      "nvk_cudnn_fft_causal_conv1d_prepare_tiles_f64_v1");
+  FFT_CAUSAL_GET_F64(multiply_f64,
+      "nvk_cudnn_fft_causal_conv1d_multiply_f64_v1");
+  FFT_CAUSAL_GET_F64(combine_f64,
+      "nvk_cudnn_fft_causal_conv1d_combine_f64_v1");
+#undef FFT_CAUSAL_GET_F64
+  entry->has_f64_kernels = true;
+  return CUDNN_STATUS_SUCCESS;
+}
+
 static void fft_causal_discard_destroyed_contexts(void) {
   struct fft_causal_module_cache **link = &g_fft_causal_modules;
   while (*link) {
@@ -167,7 +205,8 @@ static void fft_causal_discard_destroyed_contexts(void) {
 }
 
 static cudnnStatus_t fft_causal_get_module(
-    bool allow_load, struct fft_causal_module_cache **cache_out) {
+    bool allow_load, bool require_f64,
+    struct fft_causal_module_cache **cache_out) {
   if (!cache_out)
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
   *cache_out = NULL;
@@ -187,6 +226,17 @@ static cudnnStatus_t fft_causal_get_module(
   for (struct fft_causal_module_cache *entry = g_fft_causal_modules; entry;
        entry = entry->next) {
     if (entry->context == context && entry->context_id == context_id) {
+      if (require_f64 && !entry->has_f64_kernels) {
+        if (!allow_load) {
+          pthread_mutex_unlock(&g_fft_causal_modules_lock);
+          return CUDNN_STATUS_NOT_SUPPORTED;
+        }
+        const cudnnStatus_t status = fft_causal_load_f64_kernels(entry);
+        if (status != CUDNN_STATUS_SUCCESS) {
+          pthread_mutex_unlock(&g_fft_causal_modules_lock);
+          return status;
+        }
+      }
       *cache_out = entry;
       pthread_mutex_unlock(&g_fft_causal_modules_lock);
       return CUDNN_STATUS_SUCCESS;
@@ -254,6 +304,15 @@ static cudnnStatus_t fft_causal_get_module(
   FFT_CAUSAL_GET_FUNCTION(combine,
                           "nvk_cudnn_fft_causal_conv1d_combine_f32_v1");
 #undef FFT_CAUSAL_GET_FUNCTION
+  if (require_f64) {
+    const cudnnStatus_t f64_status = fft_causal_load_f64_kernels(entry);
+    if (f64_status != CUDNN_STATUS_SUCCESS) {
+      (void)cuModuleUnload(entry->module);
+      free(entry);
+      pthread_mutex_unlock(&g_fft_causal_modules_lock);
+      return f64_status;
+    }
+  }
 
   entry->context = context;
   entry->context_id = context_id;
@@ -307,15 +366,36 @@ static bool fft_causal_ranges_overlap(const void *left, size_t left_bytes,
                                                    right_bytes);
 }
 
+static size_t fft_causal_storage_element_size(cudnnDataType_t type) {
+  switch (type) {
+  case CUDNN_DATA_FLOAT:
+    return sizeof(float);
+  case CUDNN_DATA_DOUBLE:
+    return sizeof(double);
+  case CUDNN_DATA_HALF:
+  case CUDNN_DATA_BFLOAT16:
+    return sizeof(uint16_t);
+  default:
+    return 0;
+  }
+}
+
 static cudnnStatus_t fft_causal_validate_shape(
     int batch, int dim, int seq_len, int kernel_size, cudnnDataType_t type,
     uint64_t *element_count, uint64_t *filter_count,
     uint64_t *batch_tile_count) {
-  if (type != CUDNN_DATA_FLOAT)
+  if (type != CUDNN_DATA_FLOAT && type != CUDNN_DATA_DOUBLE &&
+      type != CUDNN_DATA_HALF && type != CUDNN_DATA_BFLOAT16)
     return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
   if (batch <= 0 || dim <= 0 || seq_len <= 0)
     return CUDNN_STATUS_BAD_PARAM;
-  if (kernel_size < 128 || kernel_size > 16384 ||
+  /* cuDNN's SM_86 medium FFT limits are K<=4096 for FP64 and K<=8192
+   * for FP16/BF16. Keep this implementation's validated FP32 K=16384 case. */
+  const int max_kernel_size =
+      type == CUDNN_DATA_DOUBLE ? 4096
+      : (type == CUDNN_DATA_HALF || type == CUDNN_DATA_BFLOAT16) ? 8192
+                                                                   : 16384;
+  if (kernel_size < 128 || kernel_size > max_kernel_size ||
       (kernel_size & (kernel_size - 1)) != 0 || seq_len < kernel_size ||
       seq_len % kernel_size != 0)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
@@ -355,7 +435,7 @@ static void fft_causal_discard_destroyed_plan_contexts(void) {
 
 static cudnnStatus_t fft_causal_get_plans(
     CUcontext context, unsigned long long context_id, int fft_len,
-    cudaStream_t stream, bool allow_create,
+    bool double_precision, cudaStream_t stream, bool allow_create,
     struct fft_causal_plan_cache **cache_out) {
   if (!cache_out)
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
@@ -366,7 +446,8 @@ static cudnnStatus_t fft_causal_get_plans(
        candidate; candidate = candidate->next) {
     if (candidate->context == context &&
         candidate->context_id == context_id &&
-        candidate->fft_len == fft_len) {
+        candidate->fft_len == fft_len &&
+        candidate->double_precision == double_precision) {
       entry = candidate;
       break;
     }
@@ -380,6 +461,7 @@ static cudnnStatus_t fft_causal_get_plans(
     entry->context = context;
     entry->context_id = context_id;
     entry->fft_len = fft_len;
+    entry->double_precision = double_precision;
     entry->next = g_fft_causal_plans;
     g_fft_causal_plans = entry;
   }
@@ -388,14 +470,17 @@ static cudnnStatus_t fft_causal_get_plans(
     return CUDNN_STATUS_NOT_SUPPORTED;
 
   /* Each transform is submitted as batch 1, so plan/workspace size depends
-   * only on K. Eight power-of-two kernel widths are supported per context. */
+   * only on K and precision. Eight power-of-two widths are cached per context
+   * for single and double precision independently. */
+  const cufftType forward_type = double_precision ? CUFFT_D2Z : CUFFT_R2C;
+  const cufftType inverse_type = double_precision ? CUFFT_Z2D : CUFFT_C2R;
   cufftResult cufft_result = CUFFT_SUCCESS;
   if (!entry->input_plan)
-    cufft_result = cufftPlan1d(&entry->input_plan, fft_len, CUFFT_R2C, 1);
+    cufft_result = cufftPlan1d(&entry->input_plan, fft_len, forward_type, 1);
   if (cufft_result == CUFFT_SUCCESS && entry->input_plan)
     cufft_result = cufftSetStream(entry->input_plan, stream);
   if (cufft_result == CUFFT_SUCCESS && !entry->inverse_plan)
-    cufft_result = cufftPlan1d(&entry->inverse_plan, fft_len, CUFFT_C2R, 1);
+    cufft_result = cufftPlan1d(&entry->inverse_plan, fft_len, inverse_type, 1);
   if (cufft_result == CUFFT_SUCCESS && entry->inverse_plan)
     cufft_result = cufftSetStream(entry->inverse_plan, stream);
   if (cufft_result != CUFFT_SUCCESS)
@@ -429,6 +514,13 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFFTCausalConv1dForward(
     goto done;
   }
 
+  const size_t storage_element_bytes =
+      fft_causal_storage_element_size(data_type);
+  const bool double_precision = data_type == CUDNN_DATA_DOUBLE;
+  const size_t fft_real_bytes =
+      double_precision ? sizeof(cufftDoubleReal) : sizeof(cufftReal);
+  const size_t fft_complex_bytes =
+      double_precision ? sizeof(cufftDoubleComplex) : sizeof(cufftComplex);
   uint64_t element_count = 0, filter_count = 0, batch_tile_count = 0;
   status = fft_causal_validate_shape(batch, dim, seq_len, kernel_size,
                                      data_type, &element_count, &filter_count,
@@ -451,21 +543,26 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFFTCausalConv1dForward(
     status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
     goto done;
   }
-  if (input_tile_elements > SIZE_MAX / sizeof(float) ||
-      spectrum_elements > SIZE_MAX / sizeof(cufftComplex) ||
-      filter_count > SIZE_MAX / sizeof(float)) {
+  if (storage_element_bytes == 0 ||
+      element_count > SIZE_MAX / storage_element_bytes ||
+      filter_count > SIZE_MAX / storage_element_bytes ||
+      input_tile_elements > SIZE_MAX / fft_real_bytes ||
+      spectrum_elements > SIZE_MAX / fft_complex_bytes) {
     status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
     goto done;
   }
 
-  const size_t element_bytes = (size_t)element_count * sizeof(float);
-  const size_t filter_bytes = (size_t)filter_count * sizeof(float);
-  const size_t input_tiles_bytes = (size_t)input_tile_elements * sizeof(float);
+  const size_t element_bytes =
+      (size_t)element_count * storage_element_bytes;
+  const size_t filter_bytes =
+      (size_t)filter_count * storage_element_bytes;
+  const size_t input_tiles_bytes =
+      (size_t)input_tile_elements * fft_real_bytes;
   const size_t input_spectrum_bytes =
-      (size_t)spectrum_elements * sizeof(cufftComplex);
+      (size_t)spectrum_elements * fft_complex_bytes;
   const size_t convolution_tiles_bytes =
       (size_t)(input_tile_elements - (uint64_t)(uint32_t)kernel_size * 2u) *
-      sizeof(float);
+      fft_real_bytes;
 
   status = fft_causal_validate_pointer(x, element_bytes);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -530,7 +627,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFFTCausalConv1dForward(
   const bool capturing = capture_status == CU_STREAM_CAPTURE_STATUS_ACTIVE;
 
   struct fft_causal_module_cache *module = NULL;
-  status = fft_causal_get_module(!capturing, &module);
+  status = fft_causal_get_module(!capturing, double_precision, &module);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
 
@@ -541,8 +638,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFFTCausalConv1dForward(
   const int fft_len = kernel_size * 2;
   pthread_mutex_lock(&g_fft_causal_call_lock);
   cufft_lock_held = true;
-  status = fft_causal_get_plans(context, context_id, fft_len, stream,
-                                !capturing, &plans);
+  status = fft_causal_get_plans(context, context_id, fft_len,
+                                double_precision, stream, !capturing, &plans);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
 
@@ -569,11 +666,11 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFFTCausalConv1dForward(
     params.input_tiles = (uint64_t)input_tiles;
     params.input_spectrum = (uint64_t)input_spectrum;
     params.filter_padded = (uint64_t)(
-        input_tiles + batch_tile_count * (uint64_t)fft_len * sizeof(float));
+        input_tiles + batch_tile_count * (uint64_t)fft_len * fft_real_bytes);
     params.filter_spectrum =
         (uint64_t)(input_spectrum +
                    batch_tile_count * ((uint64_t)kernel_size + 1u) *
-                       sizeof(cufftComplex));
+                       fft_complex_bytes);
     params.convolution_tiles = (uint64_t)convolution_tiles;
     params.batch = (uint32_t)batch;
     params.dim = (uint32_t)dim;
@@ -582,27 +679,40 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFFTCausalConv1dForward(
     params.tile_count = (uint32_t)(seq_len / kernel_size);
     params.fft_len = (uint32_t)fft_len;
     params.channel = (uint32_t)channel;
+    params.data_type = (uint32_t)data_type;
 
-    status = fft_causal_launch(module, module->prepare_filter, &params,
+    CUfunction prepare_filter = double_precision
+        ? module->prepare_filter_f64 : module->prepare_filter;
+    CUfunction prepare_tiles = double_precision
+        ? module->prepare_tiles_f64 : module->prepare_tiles;
+    CUfunction multiply = double_precision
+        ? module->multiply_f64 : module->multiply;
+    CUfunction combine = double_precision
+        ? module->combine_f64 : module->combine;
+    status = fft_causal_launch(module, prepare_filter, &params,
                                (uint64_t)(uint32_t)fft_len, stream);
     if (status == CUDNN_STATUS_SUCCESS)
-      status = fft_causal_launch(module, module->prepare_tiles, &params,
+      status = fft_causal_launch(module, prepare_tiles, &params,
                                  (uint64_t)batch_tile_count *
                                      (uint64_t)(uint32_t)fft_len,
                                  stream);
     const uint64_t tile_input_stride_bytes =
-        (uint64_t)(uint32_t)fft_len * sizeof(float);
+        (uint64_t)(uint32_t)fft_len * fft_real_bytes;
     const uint64_t tile_spectrum_stride_bytes =
-        ((uint64_t)(uint32_t)kernel_size + 1u) * sizeof(cufftComplex);
+        ((uint64_t)(uint32_t)kernel_size + 1u) * fft_complex_bytes;
     for (uint64_t tile = 0;
          tile < batch_tile_count && status == CUDNN_STATUS_SUCCESS; ++tile) {
       const CUdeviceptr tile_input =
           input_tiles + tile * tile_input_stride_bytes;
       const CUdeviceptr tile_spectrum =
           input_spectrum + tile * tile_spectrum_stride_bytes;
-      cufft_result = cufftExecR2C(
-          plans->input_plan, (cufftReal *)(uintptr_t)tile_input,
-          (cufftComplex *)(uintptr_t)tile_spectrum);
+      cufft_result = double_precision
+          ? cufftExecD2Z(plans->input_plan,
+                         (cufftDoubleReal *)(uintptr_t)tile_input,
+                         (cufftDoubleComplex *)(uintptr_t)tile_spectrum)
+          : cufftExecR2C(plans->input_plan,
+                         (cufftReal *)(uintptr_t)tile_input,
+                         (cufftComplex *)(uintptr_t)tile_spectrum);
       if (cufft_result != CUFFT_SUCCESS)
         status = fft_causal_map_cufft_error(cufft_result);
     }
@@ -611,15 +721,19 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFFTCausalConv1dForward(
           input_tiles + batch_tile_count * tile_input_stride_bytes;
       const CUdeviceptr filter_spectrum =
           input_spectrum + batch_tile_count * tile_spectrum_stride_bytes;
-      cufft_result = cufftExecR2C(
-          plans->input_plan, (cufftReal *)(uintptr_t)filter_input,
-          (cufftComplex *)(uintptr_t)filter_spectrum);
+      cufft_result = double_precision
+          ? cufftExecD2Z(plans->input_plan,
+                         (cufftDoubleReal *)(uintptr_t)filter_input,
+                         (cufftDoubleComplex *)(uintptr_t)filter_spectrum)
+          : cufftExecR2C(plans->input_plan,
+                         (cufftReal *)(uintptr_t)filter_input,
+                         (cufftComplex *)(uintptr_t)filter_spectrum);
       if (cufft_result != CUFFT_SUCCESS)
         status = fft_causal_map_cufft_error(cufft_result);
     }
 
     if (status == CUDNN_STATUS_SUCCESS)
-      status = fft_causal_launch(module, module->multiply, &params,
+      status = fft_causal_launch(module, multiply, &params,
                                  data_spectrum_elements, stream);
     for (uint64_t tile = 0;
          tile < batch_tile_count && status == CUDNN_STATUS_SUCCESS; ++tile) {
@@ -627,15 +741,19 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFFTCausalConv1dForward(
           input_spectrum + tile * tile_spectrum_stride_bytes;
       const CUdeviceptr tile_convolution =
           convolution_tiles + tile * tile_input_stride_bytes;
-      cufft_result = cufftExecC2R(
-          plans->inverse_plan, (cufftComplex *)(uintptr_t)tile_spectrum,
-          (cufftReal *)(uintptr_t)tile_convolution);
+      cufft_result = double_precision
+          ? cufftExecZ2D(plans->inverse_plan,
+                         (cufftDoubleComplex *)(uintptr_t)tile_spectrum,
+                         (cufftDoubleReal *)(uintptr_t)tile_convolution)
+          : cufftExecC2R(plans->inverse_plan,
+                         (cufftComplex *)(uintptr_t)tile_spectrum,
+                         (cufftReal *)(uintptr_t)tile_convolution);
       if (cufft_result != CUFFT_SUCCESS)
         status = fft_causal_map_cufft_error(cufft_result);
     }
 
     if (status == CUDNN_STATUS_SUCCESS)
-      status = fft_causal_launch(module, module->combine, &params,
+      status = fft_causal_launch(module, combine, &params,
                                  (uint64_t)(uint32_t)batch *
                                      (uint64_t)(uint32_t)seq_len,
                                  stream);

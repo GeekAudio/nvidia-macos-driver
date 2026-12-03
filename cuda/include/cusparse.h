@@ -172,7 +172,7 @@ cusparseStatus_t CUSPARSEAPI cusparseGetStream(cusparseHandle_t handle, cudaStre
 cusparseStatus_t CUSPARSEAPI cusparseSetPointerMode(cusparseHandle_t handle, cusparsePointerMode_t mode);
 cusparseStatus_t CUSPARSEAPI cusparseGetPointerMode(cusparseHandle_t handle, cusparsePointerMode_t *mode);
 
-/* Legacy BSR multiplication for FP32 and FP64 on the handle stream. */
+/* Legacy BSR matrix multiplication on the handle stream. */
 cusparseStatus_t CUSPARSEAPI cusparseSbsrmm(
     cusparseHandle_t handle, cusparseDirection_t direction,
     cusparseOperation_t operation_a, cusparseOperation_t operation_b,
@@ -190,6 +190,56 @@ cusparseStatus_t CUSPARSEAPI cusparseDbsrmm(
     const int *row_offsets, const int *column_indices, int block_dim,
     const double *matrix_b, int leading_dimension_b,
     const double *beta, double *matrix_c, int leading_dimension_c);
+
+cusparseStatus_t CUSPARSEAPI cusparseCbsrmm(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation_a, cusparseOperation_t operation_b,
+    int mb, int n, int kb, int nnzb, const cuComplex *alpha,
+    const cusparseMatDescr_t matrix_a, const cuComplex *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    const cuComplex *matrix_b, int leading_dimension_b,
+    const cuComplex *beta, cuComplex *matrix_c, int leading_dimension_c);
+
+cusparseStatus_t CUSPARSEAPI cusparseZbsrmm(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation_a, cusparseOperation_t operation_b,
+    int mb, int n, int kb, int nnzb, const cuDoubleComplex *alpha,
+    const cusparseMatDescr_t matrix_a, const cuDoubleComplex *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    const cuDoubleComplex *matrix_b, int leading_dimension_b,
+    const cuDoubleComplex *beta, cuDoubleComplex *matrix_c, int leading_dimension_c);
+
+cusparseStatus_t CUSPARSEAPI cusparseSbsrmv(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int kb, int nnzb,
+    const float *alpha, const cusparseMatDescr_t matrix_a,
+    const float *block_values, const int *row_offsets,
+    const int *column_indices, int block_dim, const float *x,
+    const float *beta, float *y);
+
+cusparseStatus_t CUSPARSEAPI cusparseDbsrmv(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int kb, int nnzb,
+    const double *alpha, const cusparseMatDescr_t matrix_a,
+    const double *block_values, const int *row_offsets,
+    const int *column_indices, int block_dim, const double *x,
+    const double *beta, double *y);
+
+cusparseStatus_t CUSPARSEAPI cusparseCbsrmv(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int kb, int nnzb,
+    const cuComplex *alpha, const cusparseMatDescr_t matrix_a,
+    const cuComplex *block_values, const int *row_offsets,
+    const int *column_indices, int block_dim, const cuComplex *x,
+    const cuComplex *beta, cuComplex *y);
+
+cusparseStatus_t CUSPARSEAPI cusparseZbsrmv(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int kb, int nnzb,
+    const cuDoubleComplex *alpha, const cusparseMatDescr_t matrix_a,
+    const cuDoubleComplex *block_values, const int *row_offsets,
+    const int *column_indices, int block_dim, const cuDoubleComplex *x,
+    const cuDoubleComplex *beta, cuDoubleComplex *y);
 
 /* Legacy matrix-descriptor metadata used by the deprecated sparse routines. */
 cusparseStatus_t CUSPARSEAPI cusparseCreateMatDescr(cusparseMatDescr_t *descrA);

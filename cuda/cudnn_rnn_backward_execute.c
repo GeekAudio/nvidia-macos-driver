@@ -4,6 +4,7 @@
 #include "cudnn_error_internal.h"
 #include "cudnn_pooling_internal.h"
 #include "kernels/cudnn/rnn_lstm_backward_f32_abi.h"
+#include "cudnn_rnn_tanh_training_internal.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -137,7 +138,7 @@ static cudnnStatus_t rnn_bwd_validate_configuration(
     return status;
 
   if (info->algo != CUDNN_RNN_ALGO_STANDARD ||
-      info->cell_mode != CUDNN_LSTM ||
+      (info->cell_mode != CUDNN_LSTM && info->cell_mode != CUDNN_RNN_TANH) ||
       info->bias_mode != CUDNN_RNN_DOUBLE_BIAS ||
       info->direction_mode != CUDNN_UNIDIRECTIONAL ||
       info->input_mode != CUDNN_LINEAR_INPUT ||
@@ -206,7 +207,7 @@ static cudnnStatus_t rnn_bwd_validate_data_pair(
   for (int batch = 0; batch < x->batch_size; ++batch) {
     if (x->sequence_lengths[batch] != y->sequence_lengths[batch])
       return CUDNN_STATUS_BAD_PARAM;
-    if (!device_sequence_lengths &&
+    if (rnn->cell_mode != CUDNN_RNN_TANH && !device_sequence_lengths &&
         x->sequence_lengths[batch] != x->max_sequence_length)
       return CUDNN_STATUS_BAD_PARAM;
   }
@@ -592,6 +593,15 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnRNNBackwardData_v8(
       &stream, &x_ready, &y_ready);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
+  if (rnn.cell_mode == CUDNN_RNN_TANH) {
+    status = nvk_cudnn_rnn_tanh_backward_data_v8(
+        handle, rnn_desc, device_sequence_lengths, y_desc, y_pointer,
+        dy_pointer, x_desc, dx_pointer, h_desc, hx_pointer, dhy_pointer,
+        dhx_pointer, c_desc, cx_pointer, dcy_pointer, dcx_pointer,
+        weight_space_size, weight_space, work_space_size, work_space,
+        reserve_space_size, reserve_space);
+    goto done;
+  }
   status = rnn_bwd_read_state_info(h_desc, x.batch_size, rnn.hidden_size,
                                   &h_state);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -866,6 +876,14 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnRNNBackwardWeights_v8(
       &stream, &x_ready, &y_ready);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
+  if (rnn.cell_mode == CUDNN_RNN_TANH) {
+    status = nvk_cudnn_rnn_tanh_backward_weights_v8(
+        handle, rnn_desc, add_grad, device_sequence_lengths, x_desc,
+        x_pointer, h_desc, hx_pointer, y_desc, y_pointer,
+        weight_space_size, dweight_space, work_space_size, work_space,
+        reserve_space_size, reserve_space);
+    goto done;
+  }
   status = rnn_bwd_read_state_info(h_desc, x.batch_size, rnn.hidden_size,
                                   &h_state);
   if (status != CUDNN_STATUS_SUCCESS)

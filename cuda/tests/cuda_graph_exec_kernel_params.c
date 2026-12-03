@@ -9,6 +9,11 @@
 #undef cuGraphExecKernelNodeSetParams
 #endif
 
+/* CUDA 12.9 redirects the unversioned source name to v2 and does not declare
+ * the legacy export by its unversioned name. This fixture checks that export. */
+extern CUresult cuGraphExecKernelNodeSetParams(
+    CUgraphExec, CUgraphNode, const CUDA_KERNEL_NODE_PARAMS_v1 *);
+
 #define CHECK_DRIVER(call, expected) do { \
     CUresult actual_ = (call); \
     if (actual_ != (expected)) { \
@@ -37,10 +42,297 @@
 
 enum { Threads = 64 };
 
+typedef struct {
+    CUdeviceptr output;
+    uint8_t enabled;
+    uint16_t bias;
+    uint8_t three_bytes[3];
+    uint8_t five_bytes[5];
+    uint32_t count;
+    void *parameters[6];
+} LegacyKernelArguments;
+
+static void set_legacy_arguments(LegacyKernelArguments *arguments,
+                                 CUdeviceptr output)
+{
+    arguments->output = output;
+    arguments->enabled = 1;
+    arguments->bias = 23;
+    const uint8_t three_bytes[3] = {2, 3, 4};
+    const uint8_t five_bytes[5] = {5, 6, 7, 8, 9};
+    for (size_t i = 0; i < sizeof(three_bytes); ++i)
+        arguments->three_bytes[i] = three_bytes[i];
+    for (size_t i = 0; i < sizeof(five_bytes); ++i)
+        arguments->five_bytes[i] = five_bytes[i];
+    arguments->count = 1;
+    arguments->parameters[0] = &arguments->output;
+    arguments->parameters[1] = &arguments->enabled;
+    arguments->parameters[2] = &arguments->bias;
+    arguments->parameters[3] = arguments->three_bytes;
+    arguments->parameters[4] = arguments->five_bytes;
+    arguments->parameters[5] = &arguments->count;
+}
+
+static void invalidate_legacy_arguments(LegacyKernelArguments *arguments)
+{
+    arguments->output = 0;
+    arguments->enabled = 0;
+    arguments->bias = 0;
+    for (size_t i = 0; i < sizeof(arguments->three_bytes); ++i)
+        arguments->three_bytes[i] = 0;
+    for (size_t i = 0; i < sizeof(arguments->five_bytes); ++i)
+        arguments->five_bytes[i] = 0;
+    arguments->count = 0;
+}
+
+static void test_function_replacement(const char *vector_cubin,
+                                     const char *legacy_cubin)
+{
+    const uint32_t a = 3, b = 4;
+    const unsigned int length = 1;
+    uint32_t *device_a = NULL, *device_b = NULL;
+    uint32_t *device_source = NULL, *device_old_driver = NULL;
+    uint32_t *device_new_driver = NULL, *device_old_runtime = NULL;
+    uint32_t *device_new_runtime = NULL;
+    CUmodule vector_module = NULL, legacy_module = NULL, cross_module = NULL;
+    CUfunction vector_function = NULL, legacy_function = NULL;
+    CUfunction cross_context_function = NULL;
+    cudaStream_t stream = NULL;
+    cudaGraph_t graph = NULL;
+    cudaGraphExec_t driver_exec = NULL, runtime_exec = NULL, source_exec = NULL;
+    cudaGraphNode_t node = NULL;
+    CUcontext primary = NULL, explicit_context = NULL, popped = NULL;
+    CUcontext current = NULL;
+    CUdevice device = 0;
+
+    CHECK_RUNTIME(cudaMalloc((void **)&device_a, sizeof(a)));
+    CHECK_RUNTIME(cudaMalloc((void **)&device_b, sizeof(b)));
+    CHECK_RUNTIME(cudaMalloc((void **)&device_source, sizeof(uint32_t)));
+    CHECK_RUNTIME(cudaMalloc((void **)&device_old_driver, sizeof(uint32_t)));
+    CHECK_RUNTIME(cudaMalloc((void **)&device_new_driver, sizeof(uint32_t)));
+    CHECK_RUNTIME(cudaMalloc((void **)&device_old_runtime, sizeof(uint32_t)));
+    CHECK_RUNTIME(cudaMalloc((void **)&device_new_runtime, sizeof(uint32_t)));
+    CHECK_RUNTIME(cudaMemcpy(device_a, &a, sizeof(a), cudaMemcpyHostToDevice));
+    CHECK_RUNTIME(cudaMemcpy(device_b, &b, sizeof(b), cudaMemcpyHostToDevice));
+    CHECK_RUNTIME(cudaMemset(device_source, 0, sizeof(uint32_t)));
+    CHECK_RUNTIME(cudaMemset(device_old_driver, 0, sizeof(uint32_t)));
+    CHECK_RUNTIME(cudaMemset(device_new_driver, 0, sizeof(uint32_t)));
+    CHECK_RUNTIME(cudaMemset(device_old_runtime, 0, sizeof(uint32_t)));
+    CHECK_RUNTIME(cudaMemset(device_new_runtime, 0, sizeof(uint32_t)));
+
+    CHECK_DRIVER(cuCtxGetCurrent(&primary), CUDA_SUCCESS);
+    CHECK_DRIVER(cuModuleLoad(&vector_module, vector_cubin), CUDA_SUCCESS);
+    CHECK_DRIVER(cuModuleGetFunction(&vector_function, vector_module,
+                                     "vector_add"), CUDA_SUCCESS);
+    CHECK_DRIVER(cuModuleLoad(&legacy_module, legacy_cubin), CUDA_SUCCESS);
+    CHECK_DRIVER(cuModuleGetFunction(&legacy_function, legacy_module,
+                                     "legacy_argument_sizes_kernel"), CUDA_SUCCESS);
+    CHECK_RUNTIME(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+
+    CUdeviceptr a_address = (CUdeviceptr)(uintptr_t)device_a;
+    CUdeviceptr b_address = (CUdeviceptr)(uintptr_t)device_b;
+    CUdeviceptr source_address = (CUdeviceptr)(uintptr_t)device_source;
+    void *source_arguments[] = {
+        &a_address, &b_address, &source_address, (void *)&length
+    };
+    CHECK_RUNTIME(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    CHECK_DRIVER(cuLaunchKernel(vector_function, 1, 1, 1, Threads, 1, 1, 0,
+                                (CUstream)stream, source_arguments, NULL),
+                 CUDA_SUCCESS);
+    CHECK_RUNTIME(cudaStreamEndCapture(stream, &graph));
+    size_t node_count = 0;
+    CHECK_RUNTIME(cudaGraphGetNodes(graph, NULL, &node_count));
+    ASSERT(node_count == 1);
+    CHECK_RUNTIME(cudaGraphGetNodes(graph, &node, &node_count));
+    ASSERT(node_count == 1 && node);
+    CHECK_RUNTIME(cudaGraphInstantiateWithFlags(&driver_exec, graph, 0));
+    CHECK_RUNTIME(cudaGraphInstantiateWithFlags(&runtime_exec, graph, 0));
+
+    CUdeviceptr old_driver_address = (CUdeviceptr)(uintptr_t)device_old_driver;
+    void *old_driver_arguments[] = {
+        &a_address, &b_address, &old_driver_address, (void *)&length
+    };
+    const CUDA_KERNEL_NODE_PARAMS_v2 old_driver_params = {
+        .func = vector_function,
+        .gridDimX = 1, .gridDimY = 1, .gridDimZ = 1,
+        .blockDimX = Threads, .blockDimY = 1, .blockDimZ = 1,
+        .sharedMemBytes = 0,
+        .kernelParams = old_driver_arguments,
+        .extra = NULL,
+        .kern = NULL,
+        .ctx = NULL
+    };
+    CHECK_DRIVER(cuGraphExecKernelNodeSetParams_v2(
+                     (CUgraphExec)driver_exec, (CUgraphNode)node,
+                     &old_driver_params), CUDA_SUCCESS);
+    CHECK_RUNTIME(cudaGraphLaunch(driver_exec, stream));
+
+    LegacyKernelArguments invalid_arguments;
+    set_legacy_arguments(&invalid_arguments,
+                         (CUdeviceptr)(uintptr_t)device_new_driver);
+    invalid_arguments.parameters[4] = NULL;
+    const CUDA_KERNEL_NODE_PARAMS_v2 invalid_function_params = {
+        .func = legacy_function,
+        .gridDimX = 1, .gridDimY = 1, .gridDimZ = 1,
+        .blockDimX = 32, .blockDimY = 1, .blockDimZ = 1,
+        .sharedMemBytes = 0,
+        .kernelParams = invalid_arguments.parameters,
+        .extra = NULL,
+        .kern = NULL,
+        .ctx = NULL
+    };
+    CHECK_DRIVER(cuGraphExecKernelNodeSetParams_v2(
+                     (CUgraphExec)driver_exec, (CUgraphNode)node,
+                     &invalid_function_params), CUDA_ERROR_INVALID_VALUE);
+
+    LegacyKernelArguments driver_arguments;
+    set_legacy_arguments(&driver_arguments,
+                         (CUdeviceptr)(uintptr_t)device_new_driver);
+    const CUDA_KERNEL_NODE_PARAMS_v2 driver_params = {
+        .func = legacy_function,
+        .gridDimX = 1, .gridDimY = 1, .gridDimZ = 1,
+        .blockDimX = 32, .blockDimY = 1, .blockDimZ = 1,
+        .sharedMemBytes = 0,
+        .kernelParams = driver_arguments.parameters,
+        .extra = NULL,
+        .kern = NULL,
+        .ctx = NULL
+    };
+    CHECK_DRIVER(cuGraphExecKernelNodeSetParams_v2(
+                     (CUgraphExec)driver_exec, (CUgraphNode)node,
+                     &driver_params), CUDA_SUCCESS);
+    invalidate_legacy_arguments(&driver_arguments);
+    CHECK_RUNTIME(cudaGraphLaunch(driver_exec, stream));
+
+    CUdeviceptr old_runtime_address = (CUdeviceptr)(uintptr_t)device_old_runtime;
+    void *old_runtime_arguments[] = {
+        &a_address, &b_address, &old_runtime_address, (void *)&length
+    };
+    const struct cudaKernelNodeParams old_runtime_params = {
+        .func = (void *)vector_function,
+        .gridDim = {1, 1, 1},
+        .blockDim = {Threads, 1, 1},
+        .sharedMemBytes = 0,
+        .kernelParams = old_runtime_arguments,
+        .extra = NULL
+    };
+    CHECK_RUNTIME(cudaGraphExecKernelNodeSetParams(
+        runtime_exec, node, &old_runtime_params));
+    CHECK_RUNTIME(cudaGraphLaunch(runtime_exec, stream));
+
+    LegacyKernelArguments runtime_arguments;
+    set_legacy_arguments(&runtime_arguments,
+                         (CUdeviceptr)(uintptr_t)device_new_runtime);
+    const struct cudaKernelNodeParams runtime_params = {
+        .func = (void *)legacy_function,
+        .gridDim = {1, 1, 1},
+        .blockDim = {32, 1, 1},
+        .sharedMemBytes = 0,
+        .kernelParams = runtime_arguments.parameters,
+        .extra = NULL
+    };
+    CHECK_RUNTIME(cudaGraphExecKernelNodeSetParams(
+        runtime_exec, node, &runtime_params));
+    invalidate_legacy_arguments(&runtime_arguments);
+    CHECK_RUNTIME(cudaGraphLaunch(runtime_exec, stream));
+    CHECK_RUNTIME(cudaStreamSynchronize(stream));
+
+    CHECK_DRIVER(cuDeviceGet(&device, 0), CUDA_SUCCESS);
+    CHECK_DRIVER(cuCtxCreate_v2(&explicit_context, 0, device), CUDA_SUCCESS);
+    CHECK_DRIVER(cuModuleLoad(&cross_module, legacy_cubin), CUDA_SUCCESS);
+    CHECK_DRIVER(cuModuleGetFunction(&cross_context_function, cross_module,
+                                     "legacy_argument_sizes_kernel"),
+                 CUDA_SUCCESS);
+    CHECK_DRIVER(cuCtxPopCurrent_v2(&popped), CUDA_SUCCESS);
+    ASSERT(popped == explicit_context);
+    CHECK_DRIVER(cuCtxGetCurrent(&current), CUDA_SUCCESS);
+    ASSERT(current == primary);
+
+    CHECK_RUNTIME(cudaMemset(device_new_driver, 0, sizeof(uint32_t)));
+    LegacyKernelArguments cross_arguments;
+    set_legacy_arguments(&cross_arguments,
+                         (CUdeviceptr)(uintptr_t)device_new_driver);
+    const CUDA_KERNEL_NODE_PARAMS_v2 cross_context_params = {
+        .func = cross_context_function,
+        .gridDimX = 1, .gridDimY = 1, .gridDimZ = 1,
+        .blockDimX = 32, .blockDimY = 1, .blockDimZ = 1,
+        .sharedMemBytes = 0,
+        .kernelParams = cross_arguments.parameters,
+        .extra = NULL,
+        .kern = NULL,
+        .ctx = NULL
+    };
+    CHECK_DRIVER(cuGraphExecKernelNodeSetParams_v2(
+                     (CUgraphExec)driver_exec, (CUgraphNode)node,
+                     &cross_context_params), CUDA_ERROR_INVALID_CONTEXT);
+
+    CHECK_DRIVER(cuCtxPushCurrent_v2(explicit_context), CUDA_SUCCESS);
+    CHECK_DRIVER(cuModuleUnload(cross_module), CUDA_SUCCESS);
+    CHECK_DRIVER(cuCtxDestroy_v2(explicit_context), CUDA_SUCCESS);
+    explicit_context = NULL;
+    CHECK_DRIVER(cuCtxGetCurrent(&current), CUDA_SUCCESS);
+    ASSERT(current == primary);
+
+    CHECK_RUNTIME(cudaGraphInstantiateWithFlags(&source_exec, graph, 0));
+    CHECK_RUNTIME(cudaGraphLaunch(driver_exec, stream));
+    CHECK_RUNTIME(cudaGraphLaunch(source_exec, stream));
+    CHECK_RUNTIME(cudaStreamSynchronize(stream));
+
+    uint32_t actual_source = 0, actual_old_driver = 0, actual_new_driver = 0;
+    uint32_t actual_old_runtime = 0, actual_new_runtime = 0;
+    CHECK_RUNTIME(cudaMemcpy(&actual_source, device_source, sizeof(actual_source),
+                             cudaMemcpyDeviceToHost));
+    CHECK_RUNTIME(cudaMemcpy(&actual_old_driver, device_old_driver,
+                             sizeof(actual_old_driver), cudaMemcpyDeviceToHost));
+    CHECK_RUNTIME(cudaMemcpy(&actual_new_driver, device_new_driver,
+                             sizeof(actual_new_driver), cudaMemcpyDeviceToHost));
+    CHECK_RUNTIME(cudaMemcpy(&actual_old_runtime, device_old_runtime,
+                             sizeof(actual_old_runtime), cudaMemcpyDeviceToHost));
+    CHECK_RUNTIME(cudaMemcpy(&actual_new_runtime, device_new_runtime,
+                             sizeof(actual_new_runtime), cudaMemcpyDeviceToHost));
+    const uint32_t expected_legacy = 1000u + 23u + 2u * 3u + 3u * 5u + 4u * 7u +
+        5u * 11u + 6u * 12u + 7u * 13u + 8u * 14u + 9u * 15u;
+    ASSERT(actual_source == 7);
+    ASSERT(actual_old_driver == 7);
+    ASSERT(actual_new_driver == expected_legacy);
+    ASSERT(actual_old_runtime == 7);
+    ASSERT(actual_new_runtime == expected_legacy);
+    puts("PASS exec kernel function replacement validates signatures and context, preserves queued launches");
+
+    if (source_exec)
+        cudaGraphExecDestroy(source_exec);
+    if (runtime_exec)
+        cudaGraphExecDestroy(runtime_exec);
+    if (driver_exec)
+        cudaGraphExecDestroy(driver_exec);
+    if (graph)
+        cudaGraphDestroy(graph);
+    if (stream)
+        cudaStreamDestroy(stream);
+    if (legacy_module)
+        cuModuleUnload(legacy_module);
+    if (vector_module)
+        cuModuleUnload(vector_module);
+    if (device_new_runtime)
+        cudaFree(device_new_runtime);
+    if (device_old_runtime)
+        cudaFree(device_old_runtime);
+    if (device_new_driver)
+        cudaFree(device_new_driver);
+    if (device_old_driver)
+        cudaFree(device_old_driver);
+    if (device_source)
+        cudaFree(device_source);
+    if (device_b)
+        cudaFree(device_b);
+    if (device_a)
+        cudaFree(device_a);
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 2) {
-        fprintf(stderr, "usage: cuda_graph_exec_kernel_params vector_add.cubin\n");
+    if (argc != 3) {
+        fprintf(stderr, "usage: cuda_graph_exec_kernel_params vector_add.cubin legacy_argument_sizes.cubin\n");
         return 2;
     }
 
@@ -264,5 +556,7 @@ int main(int argc, char **argv)
         cudaFree(device_b1);
     if (device_a)
         cudaFree(device_a);
+    if (passed)
+        test_function_replacement(argv[1], argv[2]);
     return passed ? 0 : 1;
 }

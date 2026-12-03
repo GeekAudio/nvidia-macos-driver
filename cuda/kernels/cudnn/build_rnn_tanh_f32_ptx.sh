@@ -25,8 +25,25 @@ python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_rnn_tanh_init_f32_v1 --parameter-size 48 --ptx "$OUTPUT"
 python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_rnn_tanh_step_f32_v1 --parameter-size 80 --ptx "$OUTPUT"
+python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_rnn_tanh_training_init_f32_v1 --parameter-size 56 --ptx "$OUTPUT"
+python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_rnn_tanh_training_lengths_f32_v1 --parameter-size 32 --ptx "$OUTPUT"
+python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_rnn_tanh_training_lengths_full_f32_v1 --parameter-size 32 --ptx "$OUTPUT"
+python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_rnn_tanh_training_step_f32_v1 --parameter-size 88 --ptx "$OUTPUT"
+python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_rnn_tanh_backward_delta_f32_v1 --parameter-size 80 --ptx "$OUTPUT"
+python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_rnn_tanh_backward_dx_f32_v1 --parameter-size 48 --ptx "$OUTPUT"
+python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_rnn_tanh_backward_dhx_f32_v1 --parameter-size 64 --ptx "$OUTPUT"
+python3 "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_rnn_tanh_backward_weights_f32_v1 --parameter-size 64 --ptx "$OUTPUT"
 if grep -Eq '(^|[[:space:]])\.local([[:space:]]|$)|%SP' "$OUTPUT"; then
     echo "RNN TANH PTX unexpectedly uses local stack storage" >&2
     exit 1
 fi
+python3 "$SCRIPT_DIR/verify_rnn_tanh_f32_cubin.py" --ptx "$OUTPUT"
 shasum -a 256 "$OUTPUT"

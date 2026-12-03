@@ -13,6 +13,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static const float kNoWriteSentinel = -71.25f;
 
@@ -135,7 +136,7 @@ static void run_regression(void) {
   check_unchanged(no_write, X_COUNT);
   expect_cudnn(cudnnFFTCausalConv1dForward(
                    stream0, device_x, device_weight, device_no_write, BATCH,
-                   DIM, SEQ_LEN, KERNEL_SIZE, CUDNN_DATA_HALF),
+                   DIM, SEQ_LEN, KERNEL_SIZE, CUDNN_DATA_INT8),
                CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE,
                "unsupported data type");
   copy_from_device(no_write, device_no_write, X_COUNT);
@@ -188,6 +189,247 @@ static void run_regression(void) {
          BATCH, DIM, SEQ_LEN, KERNEL_SIZE, max_error);
 }
 
+static double compare_arrays_f64(const double *actual, const double *expected,
+                                 size_t count) {
+  double max_error = 0.0;
+  for (size_t index = 0; index < count; ++index) {
+    const double error = fabs(actual[index] - expected[index]);
+    if (!isfinite(actual[index]) ||
+        error > 2.0e-11 * (1.0 + fabs(expected[index]))) {
+      fprintf(stderr,
+              "FP64 output[%zu]: got %.17g, expected %.17g, error %.6g\n",
+              index, actual[index], expected[index], error);
+      exit(EXIT_FAILURE);
+    }
+    if (error > max_error)
+      max_error = error;
+  }
+  return max_error;
+}
+
+static void run_f64_regression(void) {
+  double x[X_COUNT], weight[WEIGHT_COUNT], expected[X_COUNT];
+  double actual[X_COUNT];
+  fill_fixture_f64(x, weight);
+  forward_reference_f64(x, weight, expected);
+  double *device_x = NULL, *device_weight = NULL, *device_y = NULL;
+  double *device_graph_y = NULL;
+  CUDA(cudaMalloc((void **)&device_x, sizeof(x)));
+  CUDA(cudaMalloc((void **)&device_weight, sizeof(weight)));
+  CUDA(cudaMalloc((void **)&device_y, sizeof(actual)));
+  CUDA(cudaMalloc((void **)&device_graph_y, sizeof(actual)));
+  CUDA(cudaMemcpy(device_x, x, sizeof(x), cudaMemcpyHostToDevice));
+  CUDA(cudaMemcpy(device_weight, weight, sizeof(weight), cudaMemcpyHostToDevice));
+  cudaStream_t stream = NULL;
+  CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  CUDNN(cudnnFFTCausalConv1dForward(stream, device_x, device_weight, device_y,
+                                    BATCH, DIM, SEQ_LEN, KERNEL_SIZE,
+                                    CUDNN_DATA_DOUBLE));
+  CUDA(cudaStreamSynchronize(stream));
+  CUDA(cudaMemcpy(actual, device_y, sizeof(actual), cudaMemcpyDeviceToHost));
+  const double max_error = compare_arrays_f64(actual, expected, X_COUNT);
+
+  cudaGraph_t graph = NULL;
+  cudaGraphExec_t executable = NULL;
+  CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+  CUDNN(cudnnFFTCausalConv1dForward(stream, device_x, device_weight,
+                                    device_graph_y, BATCH, DIM, SEQ_LEN,
+                                    KERNEL_SIZE, CUDNN_DATA_DOUBLE));
+  CUDA(cudaStreamEndCapture(stream, &graph));
+  CUDA(cudaGraphInstantiate(&executable, graph, 0));
+  CUDA(cudaGraphLaunch(executable, stream));
+  CUDA(cudaStreamSynchronize(stream));
+  CUDA(cudaMemcpy(actual, device_graph_y, sizeof(actual),
+                  cudaMemcpyDeviceToHost));
+  (void)compare_arrays_f64(actual, expected, X_COUNT);
+  CUDA(cudaGraphExecDestroy(executable));
+  CUDA(cudaGraphDestroy(graph));
+  CUDA(cudaStreamDestroy(stream));
+  CUDA(cudaFree(device_graph_y));
+  CUDA(cudaFree(device_y));
+  CUDA(cudaFree(device_weight));
+  CUDA(cudaFree(device_x));
+  printf("PASS cuDNN FFT causal Conv1d FP64 K=%d, max abs error=%.3g\n",
+         KERNEL_SIZE, max_error);
+}
+
+static void compare_arrays_low_precision(const uint16_t *actual,
+                                         const float *expected, size_t count,
+                                         int data_type, const char *name) {
+  const float relative_tolerance = data_type == 2 ? 3.0e-3f : 1.5e-2f;
+  for (size_t index = 0; index < count; ++index) {
+    const float value =
+        fft_oracle_decode_low_precision(actual[index], data_type);
+    const float error = fabsf(value - expected[index]);
+    const float tolerance =
+        relative_tolerance * (1.0f + fabsf(expected[index]));
+    if (!isfinite(value) || error > tolerance) {
+      fprintf(stderr,
+              "%s output[%zu]: got %.9g, expected %.9g, error %.6g (tol %.6g)\n",
+              name, index, value, expected[index], error, tolerance);
+      exit(EXIT_FAILURE);
+    }
+  }
+}
+
+static void run_low_precision_regression(cudnnDataType_t cudnn_type,
+                                         int oracle_type,
+                                         const char *name) {
+  uint16_t x[X_COUNT], weight[WEIGHT_COUNT], actual[X_COUNT];
+  float expected[X_COUNT];
+  fill_fixture_low_precision(x, weight, oracle_type);
+  forward_reference_low_precision(x, weight, expected, oracle_type);
+  uint16_t *device_x = NULL, *device_weight = NULL, *device_y = NULL;
+  uint16_t *device_graph_y = NULL;
+  CUDA(cudaMalloc((void **)&device_x, sizeof(x)));
+  CUDA(cudaMalloc((void **)&device_weight, sizeof(weight)));
+  CUDA(cudaMalloc((void **)&device_y, sizeof(actual)));
+  CUDA(cudaMalloc((void **)&device_graph_y, sizeof(actual)));
+  CUDA(cudaMemcpy(device_x, x, sizeof(x), cudaMemcpyHostToDevice));
+  CUDA(cudaMemcpy(device_weight, weight, sizeof(weight), cudaMemcpyHostToDevice));
+  cudaStream_t stream = NULL;
+  CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  CUDNN(cudnnFFTCausalConv1dForward(stream, device_x, device_weight, device_y,
+                                    BATCH, DIM, SEQ_LEN, KERNEL_SIZE,
+                                    cudnn_type));
+  CUDA(cudaStreamSynchronize(stream));
+  CUDA(cudaMemcpy(actual, device_y, sizeof(actual), cudaMemcpyDeviceToHost));
+  compare_arrays_low_precision(actual, expected, X_COUNT, oracle_type, name);
+
+  cudaGraph_t graph = NULL;
+  cudaGraphExec_t executable = NULL;
+  CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+  CUDNN(cudnnFFTCausalConv1dForward(stream, device_x, device_weight,
+                                    device_graph_y, BATCH, DIM, SEQ_LEN,
+                                    KERNEL_SIZE, cudnn_type));
+  CUDA(cudaStreamEndCapture(stream, &graph));
+  CUDA(cudaGraphInstantiate(&executable, graph, 0));
+  CUDA(cudaGraphLaunch(executable, stream));
+  CUDA(cudaStreamSynchronize(stream));
+  CUDA(cudaMemcpy(actual, device_graph_y, sizeof(actual),
+                  cudaMemcpyDeviceToHost));
+  compare_arrays_low_precision(actual, expected, X_COUNT, oracle_type, name);
+  CUDA(cudaGraphExecDestroy(executable));
+  CUDA(cudaGraphDestroy(graph));
+  CUDA(cudaStreamDestroy(stream));
+  CUDA(cudaFree(device_graph_y));
+  CUDA(cudaFree(device_y));
+  CUDA(cudaFree(device_weight));
+  CUDA(cudaFree(device_x));
+  printf("PASS cuDNN FFT causal Conv1d %s K=%d, warm graph capture\n",
+         name, KERNEL_SIZE);
+}
+
+static void run_boundary_impulse(int kernel_size, cudnnDataType_t type,
+                                 int oracle_type, const char *name) {
+  const int length = kernel_size;
+  if (type == CUDNN_DATA_DOUBLE) {
+    double *x = calloc((size_t)length, sizeof(*x));
+    double *weight = calloc((size_t)kernel_size, sizeof(*weight));
+    double *actual = calloc((size_t)length, sizeof(*actual));
+    double *expected = calloc((size_t)length, sizeof(*expected));
+    if (!x || !weight || !actual || !expected)
+      fail("allocate FP64 boundary fixture", "out of memory");
+    x[0] = 1.25;
+    for (int j = 0; j < kernel_size; ++j) {
+      weight[j] = (double)(j % 17 - 8) * 0.03125;
+      expected[j] = x[0] * weight[j];
+    }
+    double *device_x = NULL, *device_weight = NULL, *device_y = NULL;
+    CUDA(cudaMalloc((void **)&device_x, (size_t)length * sizeof(double)));
+    CUDA(cudaMalloc((void **)&device_weight,
+                    (size_t)kernel_size * sizeof(double)));
+    CUDA(cudaMalloc((void **)&device_y, (size_t)length * sizeof(double)));
+    CUDA(cudaMemcpy(device_x, x, (size_t)length * sizeof(double),
+                    cudaMemcpyHostToDevice));
+    CUDA(cudaMemcpy(device_weight, weight,
+                    (size_t)kernel_size * sizeof(double),
+                    cudaMemcpyHostToDevice));
+    cudaStream_t stream = NULL;
+    CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CUDNN(cudnnFFTCausalConv1dForward(stream, device_x, device_weight,
+                                      device_y, 1, 1, length, kernel_size,
+                                      type));
+    CUDA(cudaStreamSynchronize(stream));
+    CUDA(cudaMemcpy(actual, device_y, (size_t)length * sizeof(double),
+                    cudaMemcpyDeviceToHost));
+    (void)compare_arrays_f64(actual, expected, (size_t)length);
+    CUDA(cudaStreamDestroy(stream));
+    CUDA(cudaFree(device_y));
+    CUDA(cudaFree(device_weight));
+    CUDA(cudaFree(device_x));
+    free(expected);
+    free(actual);
+    free(weight);
+    free(x);
+  } else {
+    uint16_t *x = calloc((size_t)length, sizeof(*x));
+    uint16_t *weight = calloc((size_t)kernel_size, sizeof(*weight));
+    uint16_t *actual = calloc((size_t)length, sizeof(*actual));
+    float *expected = calloc((size_t)length, sizeof(*expected));
+    if (!x || !weight || !actual || !expected)
+      fail("allocate low precision boundary fixture", "out of memory");
+    x[0] = fft_oracle_encode_low_precision(1.0f, oracle_type);
+    for (int j = 0; j < kernel_size; ++j) {
+      const float value = (float)(j % 17 - 8) * 0.03125f;
+      weight[j] = fft_oracle_encode_low_precision(value, oracle_type);
+      expected[j] = fft_oracle_decode_low_precision(weight[j], oracle_type);
+    }
+    uint16_t *device_x = NULL, *device_weight = NULL, *device_y = NULL;
+    CUDA(cudaMalloc((void **)&device_x, (size_t)length * sizeof(uint16_t)));
+    CUDA(cudaMalloc((void **)&device_weight,
+                    (size_t)kernel_size * sizeof(uint16_t)));
+    CUDA(cudaMalloc((void **)&device_y, (size_t)length * sizeof(uint16_t)));
+    CUDA(cudaMemcpy(device_x, x, (size_t)length * sizeof(uint16_t),
+                    cudaMemcpyHostToDevice));
+    CUDA(cudaMemcpy(device_weight, weight,
+                    (size_t)kernel_size * sizeof(uint16_t),
+                    cudaMemcpyHostToDevice));
+    cudaStream_t stream = NULL;
+    CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CUDNN(cudnnFFTCausalConv1dForward(stream, device_x, device_weight,
+                                      device_y, 1, 1, length, kernel_size,
+                                      type));
+    CUDA(cudaStreamSynchronize(stream));
+    CUDA(cudaMemcpy(actual, device_y, (size_t)length * sizeof(uint16_t),
+                    cudaMemcpyDeviceToHost));
+    compare_arrays_low_precision(actual, expected, (size_t)length,
+                                 oracle_type, name);
+    CUDA(cudaStreamDestroy(stream));
+    CUDA(cudaFree(device_y));
+    CUDA(cudaFree(device_weight));
+    CUDA(cudaFree(device_x));
+    free(expected);
+    free(actual);
+    free(weight);
+    free(x);
+  }
+  printf("PASS cuDNN FFT causal Conv1d %s official medium K boundary=%d\n",
+         name, kernel_size);
+}
+
+static void run_over_limit_no_write(cudnnDataType_t type, int bad_kernel_size,
+                                    const char *name) {
+  void *device_x = NULL, *device_weight = NULL, *device_y = NULL;
+  unsigned char before[32] = {0}, after[32] = {0};
+  memset(before, 0xa5, sizeof(before));
+  CUDA(cudaMalloc(&device_x, sizeof(before)));
+  CUDA(cudaMalloc(&device_weight, sizeof(before)));
+  CUDA(cudaMalloc(&device_y, sizeof(before)));
+  CUDA(cudaMemcpy(device_y, before, sizeof(before), cudaMemcpyHostToDevice));
+  const int bad_length = bad_kernel_size;
+  expect_cudnn(cudnnFFTCausalConv1dForward(
+                   NULL, device_x, device_weight, device_y, 1, 1, bad_length,
+                   bad_kernel_size, type),
+               CUDNN_STATUS_NOT_SUPPORTED_SHAPE, name);
+  CUDA(cudaMemcpy(after, device_y, sizeof(after), cudaMemcpyDeviceToHost));
+  if (memcmp(before, after, sizeof(before)) != 0)
+    fail(name, "output storage changed after rejected over-limit shape");
+  CUDA(cudaFree(device_y));
+  CUDA(cudaFree(device_weight));
+  CUDA(cudaFree(device_x));
+}
+
 static void run_impulse_widths(void) {
   cudaStream_t stream = NULL;
   CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -230,6 +472,18 @@ static void run_impulse_widths(void) {
 
 int main(void) {
   run_regression();
+  run_f64_regression();
+  run_low_precision_regression(CUDNN_DATA_HALF, 2, "FP16");
+  run_low_precision_regression(CUDNN_DATA_BFLOAT16, 9, "BF16");
+  run_boundary_impulse(4096, CUDNN_DATA_DOUBLE, 1, "FP64");
+  run_boundary_impulse(8192, CUDNN_DATA_HALF, 2, "FP16");
+  run_boundary_impulse(8192, CUDNN_DATA_BFLOAT16, 9, "BF16");
+  run_over_limit_no_write(CUDNN_DATA_DOUBLE, 8192,
+                          "FP64 K above medium FFT limit");
+  run_over_limit_no_write(CUDNN_DATA_HALF, 16384,
+                          "FP16 K above medium FFT limit");
+  run_over_limit_no_write(CUDNN_DATA_BFLOAT16, 16384,
+                          "BF16 K above medium FFT limit");
   run_impulse_widths();
   return EXIT_SUCCESS;
 }

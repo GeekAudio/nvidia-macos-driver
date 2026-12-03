@@ -5573,6 +5573,23 @@ bool nvk_graph_kernel_live(CUfunction function, const void *identity)
     return nvk_graph_kernel_name(function, identity) != NULL;
 }
 
+CUresult nvk_graph_kernel_get_identity(CUcontext context, CUfunction function,
+                                       const void **identity)
+{
+    if (!identity)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUfunction live_function = find_live_function(function);
+    if (!live_function || !live_function->module->live)
+        return CUDA_ERROR_INVALID_HANDLE;
+    if (live_function->module->context->handle != context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    *identity = live_function->graph_identity;
+    return CUDA_SUCCESS;
+}
+
 const char *nvk_graph_kernel_name(CUfunction function, const void *identity)
 {
     const CUfunction current = find_live_function(function);

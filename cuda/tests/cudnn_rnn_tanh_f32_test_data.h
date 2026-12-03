@@ -39,4 +39,14 @@ static const float nvk_rnn_tanh_fixture_expected_hy[
     NVK_RNN_TANH_FIXTURE_BATCH * NVK_RNN_TANH_FIXTURE_HIDDEN] = {
     -0.08581340977f, 0.1779621392f, -0.02499479297f, 0.1925653986f};
 
+static const float nvk_rnn_tanh_fixture_dy[
+    NVK_RNN_TANH_FIXTURE_TIME * NVK_RNN_TANH_FIXTURE_BATCH *
+    NVK_RNN_TANH_FIXTURE_HIDDEN] = {
+    0.30f, -0.20f, 0.10f, 0.40f,
+    -0.70f, 0.50f, 0.60f, -0.30f,
+    0.20f, 0.90f, -0.10f, 0.80f};
+static const float nvk_rnn_tanh_fixture_dhy[
+    NVK_RNN_TANH_FIXTURE_BATCH * NVK_RNN_TANH_FIXTURE_HIDDEN] = {
+    0.20f, -0.40f, 0.60f, 0.10f};
+
 #endif

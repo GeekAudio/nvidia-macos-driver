@@ -37,21 +37,20 @@ CUDA_CRT_INCLUDE=${3:-"$CUDA_DIR/build/official-headers/nvidia-cuda-nvcc-cu12-12
     "$CUDA_DIR/cudnn_rnn_execute.c"
 "$CC" -std=c11 -fsyntax-only -Wall -Wextra -Werror \
     -I "$CUDA_DIR/include" -I "$SOURCE_INCLUDE/include" \
+    -I "$SCRIPT_DIR" -I "$SOURCE_INCLUDE" \
+    "$CUDA_DIR/cudnn_rnn_backward_execute.c"
+"$CC" -std=c11 -fsyntax-only -Wall -Wextra -Werror \
+    -I "$CUDA_DIR/include" -I "$SOURCE_INCLUDE/include" \
     -I "$SCRIPT_DIR" \
     "$SCRIPT_DIR/cudnn_rnn_tanh_f32_cuda.c"
+"$CC" -std=c11 -O2 -c -Wall -Wextra -Werror \
+    -I "$OFFICIAL_INCLUDE" -I "$CUDA_RUNTIME_INCLUDE" \
+    -I "$CUDA_CRT_INCLUDE" -I "$SCRIPT_DIR" \
+    "$SCRIPT_DIR/cudnn_rnn_tanh_training_f32_cuda.c" \
+    -o "$BUILD_DIR/rnn-tanh-training-gpu-fixture.o"
 
-python3 "$CUDA_DIR/kernels/cublaslt/verify_cubin.py" \
-    --entry nvk_cudnn_rnn_tanh_init_f32_v1 --parameter-size 48 \
+python3 "$CUDA_DIR/kernels/cudnn/verify_rnn_tanh_f32_cubin.py" \
     --ptx "$CUDA_DIR/kernels/cudnn/rnn_tanh_f32.ptx" \
     --cubin "$CUDA_DIR/kernels/cudnn/rnn_tanh_f32.sm_86.cubin"
-python3 "$CUDA_DIR/kernels/cublaslt/verify_cubin.py" \
-    --entry nvk_cudnn_rnn_tanh_step_f32_v1 --parameter-size 80 \
-    --ptx "$CUDA_DIR/kernels/cudnn/rnn_tanh_f32.ptx" \
-    --cubin "$CUDA_DIR/kernels/cudnn/rnn_tanh_f32.sm_86.cubin"
-if grep -Eq '(^|[[:space:]])\.local([[:space:]]|$)|%SP' \
-    "$CUDA_DIR/kernels/cudnn/rnn_tanh_f32.ptx"; then
-    echo "RNN TANH PTX unexpectedly uses local stack storage" >&2
-    exit 1
-fi
 
 echo "RNN vanilla TANH FP32 official ABI, host source, CPU oracle, PTX and cubin fixtures passed"

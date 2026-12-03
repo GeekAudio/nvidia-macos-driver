@@ -1,6 +1,8 @@
 #include "cusparse_test_util.h"
 #include "cusparse_bsrmm_oracle.h"
 
+#include <complex.h>
+
 enum { MB = 2, KB = 3, BLOCK = 2, NNZB = 4, M = MB * BLOCK,
        K = KB * BLOCK, N = 2,
        B_REFERENCE_COUNT = ((K + 1) * N > (N + 1) * K)
@@ -212,6 +214,194 @@ static void run_case(cusparseHandle_t handle, cudaStream_t stream,
     SPARSE(cusparseSetPointerMode(handle, CUSPARSE_POINTER_MODE_HOST));
 }
 
+typedef struct {
+    const char *name;
+    cudaDataType type;
+    bool matrix, column_blocks, transpose_b, device_scalars, graph, zero_beta;
+    int base;
+} DirectBsrCase;
+
+static size_t scalar_width(cudaDataType type)
+{
+    switch (type) {
+    case CUDA_R_32F: return sizeof(float);
+    case CUDA_R_64F: return sizeof(double);
+    case CUDA_C_32F: return sizeof(cuComplex);
+    case CUDA_C_64F: return sizeof(cuDoubleComplex);
+    default: abort();
+    }
+}
+
+static void write_value(void *storage, int i, cudaDataType type, double complex value)
+{
+    if (type == CUDA_C_32F)
+        ((cuComplex *)storage)[i] = (cuComplex){(float)creal(value), (float)cimag(value)};
+    else if (type == CUDA_C_64F)
+        ((cuDoubleComplex *)storage)[i] = (cuDoubleComplex){creal(value), cimag(value)};
+    else
+        write_scalar(storage, i, type == CUDA_R_64F, creal(value));
+}
+
+static double complex read_value(const void *storage, int i, cudaDataType type)
+{
+    if (type == CUDA_C_32F) {
+        const cuComplex value = ((const cuComplex *)storage)[i];
+        return value.x + I * value.y;
+    }
+    if (type == CUDA_C_64F) {
+        const cuDoubleComplex value = ((const cuDoubleComplex *)storage)[i];
+        return value.x + I * value.y;
+    }
+    return read_scalar(storage, i, type == CUDA_R_64F);
+}
+
+static void run_direct_case(cusparseHandle_t handle, cudaStream_t stream,
+                            const DirectBsrCase *test)
+{
+    const cusparseDirection_t direction = test->column_blocks
+        ? CUSPARSE_DIRECTION_COLUMN : CUSPARSE_DIRECTION_ROW;
+    const cusparseOperation_t operation_b = test->transpose_b
+        ? CUSPARSE_OPERATION_TRANSPOSE : CUSPARSE_OPERATION_NON_TRANSPOSE;
+    const bool complex_values = test->type == CUDA_C_32F || test->type == CUDA_C_64F;
+    const int columns = test->matrix ? N : 1;
+    const int input_rows = test->transpose_b ? columns : K;
+    const int input_columns = test->transpose_b ? K : columns;
+    const int ldb = input_rows + test->matrix, ldc = M + 1;
+    const size_t width = scalar_width(test->type);
+    const int row_offsets[] = {test->base, test->base + 2, test->base + 4};
+    const int block_columns[] = {
+        test->base, test->base + 2, test->base + 1, test->base + 2
+    };
+    const double complex alpha = complex_values ? 0.75 - 0.5 * I : 0.75;
+    const double complex beta = test->zero_beta ? 0 :
+        (complex_values ? -0.25 + 0.125 * I : -0.25);
+    const double complex guard = complex_values ? -731.5 + 28 * I : -731.5;
+    double complex dense_a[M][K] = {0}, input[K][N] = {0};
+
+    void *host_blocks = calloc(NNZB * BLOCK * BLOCK, width);
+    void *host_input = calloc((size_t)ldb * input_columns, width);
+    void *host_output = calloc((size_t)ldc * columns, width);
+    void *host_scalars = calloc(2, width);
+    CHECK(host_blocks && host_input && host_output && host_scalars);
+    for (int row = 0; row < MB; ++row) {
+        for (int entry = row_offsets[row] - test->base;
+             entry < row_offsets[row + 1] - test->base; ++entry) {
+            for (int i = 0; i < BLOCK; ++i) {
+                for (int j = 0; j < BLOCK; ++j) {
+                    const int logical = entry * BLOCK * BLOCK + i * BLOCK + j;
+                    const int stored = entry * BLOCK * BLOCK +
+                        (test->column_blocks ? j * BLOCK + i : i * BLOCK + j);
+                    const double complex value = block_values_row_major[logical] +
+                        (complex_values ? ((logical * 3 % 7) - 4) * 0.125 * I : 0);
+                    const int column = block_columns[entry] - test->base;
+                    dense_a[row * BLOCK + i][column * BLOCK + j] = value;
+                    write_value(host_blocks, stored, test->type, value);
+                }
+            }
+        }
+    }
+    for (int row = 0; row < K; ++row) {
+        for (int column = 0; column < columns; ++column) {
+            const double complex value = (row - 2 * column - 3) * 0.25 +
+                (complex_values ? (row * 2 + column - 4) * 0.125 * I : 0);
+            input[row][column] = value;
+            const int stored = test->transpose_b ? column + row * ldb : row + column * ldb;
+            write_value(host_input, stored, test->type, value);
+        }
+    }
+    for (int i = 0; i < ldc * columns; ++i)
+        write_value(host_output, i, test->type,
+                    i % ldc == M ? guard : (test->zero_beta ? NAN : (i + 1) * 0.5));
+    write_value(host_scalars, 0, test->type, alpha);
+    write_value(host_scalars, 1, test->type, beta);
+
+    void *device_rows = upload(row_offsets, sizeof(row_offsets));
+    void *device_columns = upload(block_columns, sizeof(block_columns));
+    void *device_blocks = upload(host_blocks, NNZB * BLOCK * BLOCK * width);
+    void *device_input = upload(host_input, (size_t)ldb * input_columns * width);
+    void *device_output = upload(host_output, (size_t)ldc * columns * width);
+    void *device_scalars = test->device_scalars ? upload(host_scalars, 2 * width) : NULL;
+    const void *a = device_scalars ? device_scalars : host_scalars;
+    const void *b = (const char *)a + width;
+    cusparseMatDescr_t desc = NULL;
+    SPARSE(cusparseCreateMatDescr(&desc));
+    SPARSE(cusparseSetMatIndexBase(desc,
+        test->base ? CUSPARSE_INDEX_BASE_ONE : CUSPARSE_INDEX_BASE_ZERO));
+    SPARSE(cusparseSetPointerMode(handle, test->device_scalars
+        ? CUSPARSE_POINTER_MODE_DEVICE : CUSPARSE_POINTER_MODE_HOST));
+    if (test->graph)
+        CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+
+#define RUN_MV(function) SPARSE(function(handle, direction, \
+    CUSPARSE_OPERATION_NON_TRANSPOSE, MB, KB, NNZB, a, desc, device_blocks, \
+    device_rows, device_columns, BLOCK, device_input, b, device_output))
+#define RUN_MM(function) SPARSE(function(handle, direction, \
+    CUSPARSE_OPERATION_NON_TRANSPOSE, operation_b, MB, columns, KB, NNZB, \
+    a, desc, device_blocks, device_rows, device_columns, BLOCK, \
+    device_input, ldb, b, device_output, ldc))
+
+    if (test->matrix) {
+        if (test->type == CUDA_C_32F)
+            RUN_MM(cusparseCbsrmm);
+        else
+            RUN_MM(cusparseZbsrmm);
+    } else {
+        switch (test->type) {
+        case CUDA_R_32F: RUN_MV(cusparseSbsrmv); break;
+        case CUDA_R_64F: RUN_MV(cusparseDbsrmv); break;
+        case CUDA_C_32F: RUN_MV(cusparseCbsrmv); break;
+        case CUDA_C_64F: RUN_MV(cusparseZbsrmv); break;
+        default: abort();
+        }
+    }
+#undef RUN_MM
+#undef RUN_MV
+
+    cudaGraph_t graph = NULL;
+    cudaGraphExec_t graph_exec = NULL;
+    if (test->graph) {
+        CUDA(cudaStreamEndCapture(stream, &graph));
+        CUDA(cudaGraphInstantiate(&graph_exec, graph, 0));
+        CUDA(cudaGraphLaunch(graph_exec, stream));
+    }
+    CUDA(cudaStreamSynchronize(stream));
+    CUDA(cudaMemcpy(host_output, device_output, (size_t)ldc * columns * width,
+                    cudaMemcpyDeviceToHost));
+    const double tolerance = test->type == CUDA_R_32F || test->type == CUDA_C_32F
+        ? 2e-5 : 2e-13;
+    for (int column = 0; column < columns; ++column) {
+        for (int row = 0; row <= M; ++row) {
+            const int i = row + column * ldc;
+            double complex expected = guard;
+            if (row < M) {
+                double complex dot = 0;
+                for (int j = 0; j < K; ++j)
+                    dot += dense_a[row][j] * input[j][column];
+                expected = alpha * dot + beta * ((i + 1) * 0.5);
+            }
+            const double complex actual = read_value(host_output, i, test->type);
+            if (!(cabs(actual - expected) <= tolerance * (1 + cabs(expected)))) {
+                fprintf(stderr, "%s [%d,%d] got (%g,%g), expected (%g,%g)\n",
+                        test->name, row, column, creal(actual), cimag(actual),
+                        creal(expected), cimag(expected));
+                exit(EXIT_FAILURE);
+            }
+        }
+    }
+    if (graph_exec)
+        CUDA(cudaGraphExecDestroy(graph_exec));
+    if (graph)
+        CUDA(cudaGraphDestroy(graph));
+    SPARSE(cusparseDestroyMatDescr(desc));
+    CUDA(cudaFree(device_rows)); CUDA(cudaFree(device_columns));
+    CUDA(cudaFree(device_blocks)); CUDA(cudaFree(device_input));
+    CUDA(cudaFree(device_output));
+    if (device_scalars)
+        CUDA(cudaFree(device_scalars));
+    free(host_blocks); free(host_input); free(host_output); free(host_scalars);
+    printf("PASS cuSPARSE %s\n", test->name);
+}
+
 int main(void)
 {
     const BsrmmCase cases[] = {
@@ -229,6 +419,22 @@ int main(void)
     SPARSE(cusparseSetStream(handle, stream));
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
         run_case(handle, stream, &cases[i]);
+    const DirectBsrCase direct_cases[] = {
+        {.name = "Sbsrmv row/base0 host", .type = CUDA_R_32F},
+        {.name = "Dbsrmv column/base1 device", .type = CUDA_R_64F,
+         .column_blocks = true, .device_scalars = true, .base = 1},
+        {.name = "Cbsrmv column/base1 host", .type = CUDA_C_32F,
+         .column_blocks = true, .base = 1},
+        {.name = "Zbsrmv row/base0 device graph", .type = CUDA_C_64F,
+         .device_scalars = true, .graph = true},
+        {.name = "Cbsrmm row/base0 N,N host beta0", .type = CUDA_C_32F,
+         .matrix = true, .zero_beta = true},
+        {.name = "Zbsrmm column/base1 N,T device graph", .type = CUDA_C_64F,
+         .matrix = true, .column_blocks = true, .transpose_b = true,
+         .device_scalars = true, .graph = true, .base = 1},
+    };
+    for (size_t i = 0; i < sizeof(direct_cases) / sizeof(direct_cases[0]); ++i)
+        run_direct_case(handle, stream, &direct_cases[i]);
     SPARSE(cusparseDestroy(handle));
     CUDA(cudaStreamDestroy(stream));
     puts("cuSPARSE BSRMM GPU fixture: PASS");

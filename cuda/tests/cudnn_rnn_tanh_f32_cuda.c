@@ -234,21 +234,22 @@ int main(void) {
     fputs("vanilla TANH forward accepted undersized workspace\n", stderr);
     goto cleanup;
   }
+  if (cudnnRNNForward(
+          handle, rnn_desc, CUDNN_FWD_MODE_TRAINING, device_lengths,
+          x_desc, device_x, y_desc, device_y, h_desc, device_hx, device_hy,
+          NULL, NULL, NULL, weight_space_size, device_weight_space,
+          workspace_size, device_workspace, 0, NULL) !=
+      CUDNN_STATUS_BAD_PARAM_SIZE_INSUFFICIENT) {
+    fputs("vanilla TANH training accepted inference-only workspace and reserve\n",
+          stderr);
+    goto cleanup;
+  }
   CHECK_CUDA(cudaMemcpy(host_y, device_y, sizeof(host_y), cudaMemcpyDeviceToHost));
   for (size_t index = 0; index < sizeof(host_y) / sizeof(host_y[0]); ++index) {
     if (host_y[index] != -99.0f) {
       fputs("rejected vanilla TANH call modified output memory\n", stderr);
       goto cleanup;
     }
-  }
-
-  if (cudnnRNNForward(
-          handle, rnn_desc, CUDNN_FWD_MODE_TRAINING, device_lengths,
-          x_desc, device_x, y_desc, device_y, h_desc, device_hx, device_hy,
-          NULL, NULL, NULL, weight_space_size, device_weight_space,
-          workspace_size, device_workspace, 0, NULL) != CUDNN_STATUS_NOT_SUPPORTED) {
-    fputs("vanilla TANH forward accepted unsupported training mode\n", stderr);
-    goto cleanup;
   }
   CHECK_CUDNN(cudnnRNNForward(
       handle, rnn_desc, CUDNN_FWD_MODE_INFERENCE, device_lengths, x_desc,

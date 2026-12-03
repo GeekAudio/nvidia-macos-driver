@@ -132,10 +132,12 @@ after re-instantiation and the handling of reserved parameter bytes.
 [Source child node update test](tests/cuda_graph_node_set_params.c)
 
 The versioned Driver kernel parameter setters and the Runtime setter update
-future launches of an executable graph. RTX 3080 tests cover already queued
-launches, repeated updates, caller-side parameter changes and the source
-graph's independent parameters. The same loaded function is required.
-Parameter arrays use `kernelParams`.
+future launches of an executable graph. They accept a different kernel in
+the same CUDA context and copy parameters according to its cubin signature.
+RTX 3080 tests built with official headers cover replacing a function with
+a different parameter count and sizes, cross-context rejection, already
+queued launches, caller-side parameter changes and source-graph independence.
+Parameter arrays use `kernelParams`. Dynamic parallelism remains open.
 [Executable kernel parameter test](tests/cuda_graph_exec_kernel_params.c)
 
 The Driver and Runtime also expose explicit record and wait nodes and capture them
@@ -427,13 +429,17 @@ optional nonzero count. The numeric stage merges columns and evaluates
 structural stage on the handle stream before returning it.
 [CSRGEAM2 regression](tests/cusparse_csrgeam2_gpu.c)
 
-Legacy S/D BSRMM multiplies a general block-sparse matrix by a column-major
-dense matrix. Both block layouts and index bases are supported for block
-widths greater than one. The GPU expands BSR to temporary CSR and runs SpMM
-on the handle stream. RTX 3080 tests cover FP32 host scalars with no transpose
-and FP64 device scalars with transposed operands, with padding guards.
-Complex BSRMM remains open.
-[BSRMM regression](tests/cusparse_bsrmm_gpu.c)
+Legacy S/D/C/Z BSRMM and BSRMV accept general blocks of width greater
+than one, with row-major or column-major blocks and zero- or one-based
+indices. BSRMM uses column-major dense operands. The S/D matrix path
+expands BSR to temporary CSR and runs SpMM on the handle stream. C/Z
+matrix multiplication accepts a non-transposed sparse operand and a
+non-transposed or transposed dense operand. BSRMV accepts a non-transposed
+sparse operand for all four types. These direct paths use no temporary
+device storage. RTX 3080 tests built with the official headers cover
+host and device scalars, output padding, zero beta with NaN destinations,
+and graph replay.
+[BSR regression](tests/cusparse_bsrmm_gpu.c)
 
 ### cuSPARSE CSR SpGEMM
 
@@ -581,7 +587,10 @@ reflectors, padding and rejection of short workspace.
 S/D ORMQR applies the stored reflectors to a padded C with left/right and
 N/T/C choices. All 12 RTX 3080 combinations passed against explicit CPU Q.
 The largest errors were 3.90e-7 (FP32) and 8.89e-16 (FP64).
-[GEQRF test](tests/cusolver_qr.c) · [Xgeqrf test](tests/cusolver_xgeqrf_generic_gpu.c) · [Complex QR test](tests/cusolver_complex_geqrf_gpu.c) · [ORGQR test](tests/cusolver_orgqr.c) · [UNGQR test](tests/cusolver_complex_ungqr_gpu.c) · [ORMQR test](tests/cusolver_ormqr.c)
+C/Z UNMQR covers both sides and all three operations. A fixture built with
+the official headers passed 12 RTX 3080 cases against explicit complex Q.
+Maximum absolute errors were 3.63e-7 (C32) and 4.97e-16 (C64).
+[GEQRF test](tests/cusolver_qr.c) · [Xgeqrf test](tests/cusolver_xgeqrf_generic_gpu.c) · [Complex QR test](tests/cusolver_complex_geqrf_gpu.c) · [ORGQR test](tests/cusolver_orgqr.c) · [UNGQR test](tests/cusolver_complex_ungqr_gpu.c) · [ORMQR test](tests/cusolver_ormqr.c) · [UNMQR test](tests/cusolver_complex_unmqr_gpu.c)
 
 ### cuBLAS triangular solves
 
@@ -591,6 +600,13 @@ left/right, lower/upper, N/T/C, unit/non-unit and host/device alpha.
 Solutions are written to B. Guard checks cover leading-dimension padding
 and batch gaps.
 [Typed TRSM tests](tests/cublas_trsm_typed_gpu.c)
+
+S/D/C/Z batched LU factorization and solve use device arrays of device
+matrix pointers. The RTX 3080 fixture checks pivoted and unpivoted
+factorization, per-batch singularity, in-place solves, and complex
+conjugate-transpose solves using the official header declarations. The
+complex regressions include pivoting and division at large and small scales.
+[Batched LU regression](tests/cublas_lu_batched_gpu.c)
 
 ### cuDNN LayerNorm and RMSNorm forward
 
@@ -854,14 +870,18 @@ a CPU reference, including a two-stream event dependency and two CUDA Graph
 replays.
 [B2B forward and backward regression](tests/cudnn_b2b_causal_conv1d_gpu.c) · [NVIDIA causal Conv1d](https://docs.nvidia.com/cudnn/operations/CausalConv1d/)
 
-The medium FFT causal Conv1d forward uses FP32 cuFFT overlap-add. It accepts
-contiguous batch-channel-time inputs, filter widths from 128 through 16,384
-in powers of two and sequence lengths divisible by the filter width.
+The medium FFT causal Conv1d forward uses cuFFT overlap-add with FP64
+arithmetic for FP64, and FP32 arithmetic for FP32, FP16 and BF16.
+It accepts contiguous batch-channel-time inputs. Filter widths are powers
+of two starting at 128, with limits of 4,096 for FP64, 8,192 for FP16/BF16
+and 16,384 for the SDK's FP32 path on sm_86. Sequence lengths must be
+divisible by the filter width.
 Filters use the FFT convention with tap zero at the current sample.
-RTX 3080 tests checked all eight widths, a multichannel two-stream case,
-and CUDA Graph replay after module and plan initialization. Initialize the
-module and required plan outside capture. Scratch is allocated and released
-in stream order.
+The RTX 3080 tests cover all eight FP32 widths, maximum sizes for the
+other inputs, rejection above those limits, multichannel inputs and CUDA
+Graph replay. Initialize the module and required plan outside capture.
+Scratch is allocated and released in stream order.
+
 The medium FP32 backward overwrites both the input and filter gradients.
 The RTX 3080 fixture built with the official headers checks a multichannel
 case against a CPU oracle, all seven filter widths from 128 through 8,192,
@@ -874,11 +894,14 @@ Rank-three tensor descriptors round-trip dimensions and strides, including
 the time-major shape used by ATen CTC.
 [RNN descriptor regression](tests/cudnn_rnn_descriptor.c) · [Tensor metadata regression](tests/cudnn_metadata.c)
 
-FP32 vanilla TANH RNN inference supports one layer, one direction, double
-bias and sequence-major unpacked data. Tests check input and recurrent
-weight queries, padded and zero-length sequences, and final hidden states
-against a CPU reference.
-[TANH RNN regression](tests/cudnn_rnn_tanh_f32_cuda.c)
+FP32 vanilla TANH RNN inference and training support the standard algorithm,
+one layer, one direction, double bias and sequence-major unpacked data.
+The official-header training fixture checks sequence outputs, hidden states,
+input and hidden-state gradients, and weight gradients in ADD and SET modes.
+It exercises explicit device lengths, lengths from the descriptor, and full
+lengths supplied by default. The reference tests include zero-length and
+padded sequences.
+[TANH inference](tests/cudnn_rnn_tanh_f32_cuda.c) · [TANH training](tests/cudnn_rnn_tanh_training_f32_cuda.c)
 
 LSTM inference and training support FP32, one layer, one direction, double
 bias, no projection, and sequence-major unpacked data. For variable lengths,
@@ -1194,8 +1217,9 @@ PyTorch CUDA objects and the Darwin linker for executables, dylibs and
 bundles. The ABI probe matches five `TensorBase::const_data_ptr` references
 against an Apple Clang C++ object. The patched PyTorch discovery probe loads
 the CUDA Runtime and cuDNN and verifies a 513-element GPU vector result.
-The full `libtorch_cuda` link still requires additional cuSOLVER, cuSPARSE
-and cuBLAS APIs.
+The link comparison over 348 fixed CUDA objects resolves 18 additional
+cuBLAS, cuSOLVER and cuSPARSE references. The full `libtorch_cuda` link
+still has 121 unresolved symbols in that comparison.
 [Build and test](tests/pytorch-toolchain/README.md)
 
 ### PyTorch ATen Hardshrink

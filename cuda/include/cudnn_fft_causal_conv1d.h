@@ -8,7 +8,8 @@
 extern "C" {
 #endif
 
-/* Official cuDNN 9.28.1 medium FFT causal-convolution forward ABI. */
+/* cuDNN 9.28.1 medium FFT causal-convolution forward ABI. Supported storage
+ * types are FP32, FP64, FP16, and BF16; FP16/BF16 convert through FP32 FFTs. */
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFFTCausalConv1dForward(
     cudaStream_t stream, const void *x, const void *weight, void *y,
     int batch, int dim, int seqLen, int kernelSize,

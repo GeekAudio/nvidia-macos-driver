@@ -227,6 +227,23 @@ cusolverStatus_t CUSOLVERAPI cusolverDnDormqr(
     cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans,
     int m, int n, int k, const double *a, int lda, const double *tau,
     double *c, int ldc, double *workspace, int lwork, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnCunmqr_bufferSize(
+    cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans,
+    int m, int n, int k, const cuComplex *a, int lda, const cuComplex *tau,
+    const cuComplex *c, int ldc, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnZunmqr_bufferSize(
+    cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans,
+    int m, int n, int k, const cuDoubleComplex *a, int lda,
+    const cuDoubleComplex *tau, const cuDoubleComplex *c, int ldc, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnCunmqr(
+    cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans,
+    int m, int n, int k, const cuComplex *a, int lda, const cuComplex *tau,
+    cuComplex *c, int ldc, cuComplex *workspace, int lwork, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnZunmqr(
+    cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans,
+    int m, int n, int k, const cuDoubleComplex *a, int lda,
+    const cuDoubleComplex *tau, cuDoubleComplex *c, int ldc,
+    cuDoubleComplex *workspace, int lwork, int *info);
 
 cusolverStatus_t CUSOLVERAPI cusolverDnXgetrf_bufferSize(
     cusolverDnHandle_t handle, cusolverDnParams_t params, int64_t m, int64_t n,

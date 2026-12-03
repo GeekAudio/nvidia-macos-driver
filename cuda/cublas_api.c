@@ -5,6 +5,7 @@
 
 #include "cuda_subset.h"
 #include "kernels/cublas/strsm_batched_abi.h"
+#include "kernels/cublas/lu_batched_abi.h"
 #include "kernels/cublas/trsm_typed_abi.h"
 #include "kernels/cublas/reductions_abi.h"
 #include "kernels/cublas/reductions_double_abi.h"
@@ -38,6 +39,15 @@
 #define CUBLAS_BATCHED_GEMM_KERNEL_NAME "nvk_cublas_gemm_batched_ptrarray"
 #define CUBLAS_STRSM_BATCHED_CUBIN_ENV "NVK_CUBLAS_STRSM_BATCHED_CUBIN"
 #define CUBLAS_STRSM_BATCHED_KERNEL_NAME "nvk_cublas_strsm_batched"
+#define CUBLAS_LU_BATCHED_CUBIN_ENV "NVK_CUBLAS_LU_BATCHED_CUBIN"
+#define CUBLAS_SGETRF_BATCHED_KERNEL_NAME "nvk_cublas_sgetrf_batched"
+#define CUBLAS_DGETRF_BATCHED_KERNEL_NAME "nvk_cublas_dgetrf_batched"
+#define CUBLAS_CGETRF_BATCHED_KERNEL_NAME "nvk_cublas_cgetrf_batched"
+#define CUBLAS_ZGETRF_BATCHED_KERNEL_NAME "nvk_cublas_zgetrf_batched"
+#define CUBLAS_SGETRS_BATCHED_KERNEL_NAME "nvk_cublas_sgetrs_batched"
+#define CUBLAS_DGETRS_BATCHED_KERNEL_NAME "nvk_cublas_dgetrs_batched"
+#define CUBLAS_CGETRS_BATCHED_KERNEL_NAME "nvk_cublas_cgetrs_batched"
+#define CUBLAS_ZGETRS_BATCHED_KERNEL_NAME "nvk_cublas_zgetrs_batched"
 #define CUBLAS_TRSM_TYPED_CUBIN_ENV "NVK_CUBLAS_TRSM_TYPED_CUBIN"
 #define CUBLAS_TRSM_S32_KERNEL_NAME "nvk_cublas_trsm_s32"
 #define CUBLAS_TRSM_D64_KERNEL_NAME "nvk_cublas_trsm_d64"
@@ -82,6 +92,15 @@ struct cublasContext {
     CUfunction batched_gemm;
     CUmodule strsm_module;
     CUfunction strsm_batched;
+    CUmodule lu_batched_module;
+    CUfunction sgetrf_batched;
+    CUfunction dgetrf_batched;
+    CUfunction cgetrf_batched;
+    CUfunction zgetrf_batched;
+    CUfunction sgetrs_batched;
+    CUfunction dgetrs_batched;
+    CUfunction cgetrs_batched;
+    CUfunction zgetrs_batched;
     CUmodule trsm_typed_module;
     CUfunction trsm_s32;
     CUfunction trsm_d64;
@@ -908,6 +927,94 @@ ensure_gemv_complex_kernels(cublasHandle_t handle)
     return CUBLAS_STATUS_SUCCESS;
 }
 
+static bool
+find_lu_batched_cubin(char *path, size_t capacity)
+{
+    static const char *const relatives[] = {
+        "../cuda/kernels/cublas/lu_batched.sm_86.cubin",
+        "../kernels/cublas/lu_batched.sm_86.cubin",
+        "kernels/cublas/lu_batched.sm_86.cubin",
+        "../share/nvk-cuda/kernels/cublas/lu_batched.sm_86.cubin"
+    };
+    const char *override = getenv(CUBLAS_LU_BATCHED_CUBIN_ENV);
+    Dl_info library_info;
+    char library_path[PATH_MAX];
+    char *slash;
+
+    if (override && override[0] != '\0') {
+        if (strlen(override) >= capacity)
+            return false;
+        memcpy(path, override, strlen(override) + 1);
+        return access(path, R_OK) == 0;
+    }
+    if (dladdr((const void *)(uintptr_t)cublasCreate_v2, &library_info) == 0 ||
+        !library_info.dli_fname || strlen(library_info.dli_fname) >= sizeof(library_path))
+        return false;
+    memcpy(library_path, library_info.dli_fname, strlen(library_info.dli_fname) + 1);
+    slash = strrchr(library_path, '/');
+    if (!slash)
+        return false;
+    *slash = '\0';
+    for (size_t index = 0; index < sizeof(relatives) / sizeof(relatives[0]); ++index) {
+        int length = snprintf(path, capacity, "%s/%s", library_path, relatives[index]);
+        if (length < 0 || (size_t)length >= capacity)
+            continue;
+        if (access(path, R_OK) == 0)
+            return true;
+    }
+    return false;
+}
+
+static cublasStatus_t
+ensure_lu_batched_kernels(cublasHandle_t handle)
+{
+    char cubin_path[PATH_MAX];
+    CUmodule module = NULL;
+    CUfunction sgetrf = NULL, dgetrf = NULL, cgetrf = NULL, zgetrf = NULL;
+    CUfunction sgetrs = NULL, dgetrs = NULL, cgetrs = NULL, zgetrs = NULL;
+    CUresult result;
+
+    if (handle->sgetrf_batched && handle->dgetrf_batched &&
+        handle->cgetrf_batched && handle->zgetrf_batched &&
+        handle->sgetrs_batched && handle->dgetrs_batched &&
+        handle->cgetrs_batched && handle->zgetrs_batched)
+        return CUBLAS_STATUS_SUCCESS;
+    if (!find_lu_batched_cubin(cubin_path, sizeof(cubin_path)))
+        return CUBLAS_STATUS_NOT_INITIALIZED;
+    result = cuModuleLoad(&module, cubin_path);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&sgetrf, module, CUBLAS_SGETRF_BATCHED_KERNEL_NAME);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&dgetrf, module, CUBLAS_DGETRF_BATCHED_KERNEL_NAME);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&cgetrf, module, CUBLAS_CGETRF_BATCHED_KERNEL_NAME);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&zgetrf, module, CUBLAS_ZGETRF_BATCHED_KERNEL_NAME);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&sgetrs, module, CUBLAS_SGETRS_BATCHED_KERNEL_NAME);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&dgetrs, module, CUBLAS_DGETRS_BATCHED_KERNEL_NAME);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&cgetrs, module, CUBLAS_CGETRS_BATCHED_KERNEL_NAME);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&zgetrs, module, CUBLAS_ZGETRS_BATCHED_KERNEL_NAME);
+    if (result != CUDA_SUCCESS) {
+        if (module)
+            (void)cuModuleUnload(module);
+        return map_driver_error(result);
+    }
+    handle->lu_batched_module = module;
+    handle->sgetrf_batched = sgetrf;
+    handle->dgetrf_batched = dgetrf;
+    handle->cgetrf_batched = cgetrf;
+    handle->zgetrf_batched = zgetrf;
+    handle->sgetrs_batched = sgetrs;
+    handle->dgetrs_batched = dgetrs;
+    handle->cgetrs_batched = cgetrs;
+    handle->zgetrs_batched = zgetrs;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
 static cublasStatus_t
 ensure_strsm_batched_kernel(cublasHandle_t handle)
 {
@@ -1304,6 +1411,21 @@ cublasDestroy_v2(cublasHandle_t candidate)
             return map_driver_error(result);
         handle->strsm_module = NULL;
         handle->strsm_batched = NULL;
+    }
+
+    if (handle->lu_batched_module) {
+        CUresult result = cuModuleUnload(handle->lu_batched_module);
+        if (result != CUDA_SUCCESS)
+            return map_driver_error(result);
+        handle->lu_batched_module = NULL;
+        handle->sgetrf_batched = NULL;
+        handle->dgetrf_batched = NULL;
+        handle->cgetrf_batched = NULL;
+        handle->zgetrf_batched = NULL;
+        handle->sgetrs_batched = NULL;
+        handle->dgetrs_batched = NULL;
+        handle->cgetrs_batched = NULL;
+        handle->zgetrs_batched = NULL;
     }
 
     if (handle->trsm_typed_module) {
@@ -4696,6 +4818,279 @@ cublasZtrsmBatched(cublasHandle_t handle,
     return cublas_trsm_typed_impl(handle, side, uplo, trans, diag, m, n,
                                   alpha, a_array, lda, b_array, ldb,
                                   batch_count, true, true, true);
+}
+
+static cublasStatus_t
+cublas_getrf_batched_common(cublasHandle_t candidate, int n, const void *a_array,
+                            int lda, int *pivot_array, int *info_array,
+                            int batch_size, bool double_precision,
+                            bool complex_data)
+{
+    cublasHandle_t handle;
+    cublasStatus_t status = validate_handle(candidate, &handle);
+    const size_t element_size = complex_data
+        ? (double_precision ? sizeof(cuDoubleComplex) : sizeof(cuComplex))
+        : (double_precision ? sizeof(double) : sizeof(float));
+    const CUdeviceptr a_address = (CUdeviceptr)(uintptr_t)a_array;
+    const CUdeviceptr pivot_address = (CUdeviceptr)(uintptr_t)pivot_array;
+    const CUdeviceptr info_address = (CUdeviceptr)(uintptr_t)info_array;
+    size_t pointer_bytes, pivot_bytes, info_bytes, matrix_bytes;
+    size_t grid_blocks;
+    int max_grid_x = 0;
+    CUdevice device = 0;
+    CUfunction function;
+    CUresult driver_result;
+    nvk_cublas_lu_batched_params parameters;
+    void *kernel_parameters[1];
+
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    if (n < 0 || batch_size < 0 || lda < (n > 0 ? n : 1))
+        return CUBLAS_STATUS_INVALID_VALUE;
+    if (batch_size == 0)
+        return CUBLAS_STATUS_SUCCESS;
+    if (!info_array || ((uintptr_t)info_array & 3u) != 0 ||
+        !size_multiply((size_t)batch_size, sizeof(int32_t), &info_bytes) ||
+        !device_range_contains(info_address, info_bytes))
+        return CUBLAS_STATUS_INVALID_VALUE;
+    if (n > 0) {
+        if (!a_array || ((uintptr_t)a_array & 7u) != 0 ||
+            !size_multiply((size_t)batch_size, sizeof(CUdeviceptr), &pointer_bytes) ||
+            !device_range_contains(a_address, pointer_bytes) ||
+            !matrix_span(n, n, lda, element_size, &matrix_bytes))
+            return CUBLAS_STATUS_INVALID_VALUE;
+        if (pivot_array &&
+            (!size_multiply((size_t)n, (size_t)batch_size, &pivot_bytes) ||
+             !size_multiply(pivot_bytes, sizeof(int32_t), &pivot_bytes) ||
+             ((uintptr_t)pivot_array & 3u) != 0 ||
+             !device_range_contains(pivot_address, pivot_bytes)))
+            return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    grid_blocks = (size_t)batch_size;
+    driver_result = cuCtxGetDevice(&device);
+    if (driver_result != CUDA_SUCCESS)
+        return map_driver_error(driver_result);
+    driver_result = cuDeviceGetAttribute(&max_grid_x,
+                                         CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X, device);
+    if (driver_result != CUDA_SUCCESS)
+        return map_driver_error(driver_result);
+    if (max_grid_x <= 0 || grid_blocks > (size_t)max_grid_x)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    status = ensure_lu_batched_kernels(handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    function = complex_data
+        ? (double_precision ? handle->zgetrf_batched : handle->cgetrf_batched)
+        : (double_precision ? handle->dgetrf_batched : handle->sgetrf_batched);
+    memset(&parameters, 0, sizeof(parameters));
+    parameters.a_array = (uint64_t)a_address;
+    parameters.pivots = (uint64_t)pivot_address;
+    parameters.info_array = (uint64_t)info_address;
+    parameters.n = (uint32_t)n;
+    parameters.batch_size = (uint32_t)batch_size;
+    parameters.lda = (uint32_t)lda;
+    kernel_parameters[0] = &parameters;
+    driver_result = cuLaunchKernel(function, (unsigned int)grid_blocks, 1, 1,
+                                   NVK_CUBLAS_LU_THREADS, 1, 1, 0,
+                                   (CUstream)handle->stream, kernel_parameters, NULL);
+    return map_driver_error(driver_result);
+}
+
+static cublasStatus_t
+cublas_getrs_batched_common(cublasHandle_t candidate, cublasOperation_t trans,
+                            int n, int nrhs, const void *a_array, int lda,
+                            const int *pivot_array, const void *b_array, int ldb,
+                            int *info, int batch_size, bool double_precision,
+                            bool complex_data)
+{
+    cublasHandle_t handle;
+    cublasStatus_t status;
+    const size_t element_size = complex_data
+        ? (double_precision ? sizeof(cuDoubleComplex) : sizeof(cuComplex))
+        : (double_precision ? sizeof(double) : sizeof(float));
+    const CUdeviceptr a_address = (CUdeviceptr)(uintptr_t)a_array;
+    const CUdeviceptr b_address = (CUdeviceptr)(uintptr_t)b_array;
+    const CUdeviceptr pivot_address = (CUdeviceptr)(uintptr_t)pivot_array;
+    size_t pointer_bytes, pivot_bytes, a_matrix_bytes, b_matrix_bytes, work_items;
+    size_t grid_blocks;
+    int max_grid_x = 0;
+    CUdevice device = 0;
+    CUfunction function;
+    CUresult driver_result;
+    nvk_cublas_lu_batched_params parameters;
+    void *kernel_parameters[1];
+
+    if (info)
+        *info = 0;
+    if (!info)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    status = validate_handle(candidate, &handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    if (trans != CUBLAS_OP_N && trans != CUBLAS_OP_T && trans != CUBLAS_OP_C) {
+        *info = -2;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (n < 0) { *info = -3; return CUBLAS_STATUS_INVALID_VALUE; }
+    if (nrhs < 0) { *info = -4; return CUBLAS_STATUS_INVALID_VALUE; }
+    if (batch_size < 0) { *info = -11; return CUBLAS_STATUS_INVALID_VALUE; }
+    if (lda < (n > 0 ? n : 1)) { *info = -6; return CUBLAS_STATUS_INVALID_VALUE; }
+    if (ldb < (n > 0 ? n : 1)) { *info = -9; return CUBLAS_STATUS_INVALID_VALUE; }
+    if (batch_size == 0 || n == 0 || nrhs == 0)
+        return CUBLAS_STATUS_SUCCESS;
+    if (!a_array || ((uintptr_t)a_array & 7u) != 0) {
+        *info = -5;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (!b_array || ((uintptr_t)b_array & 7u) != 0) {
+        *info = -8;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (!size_multiply((size_t)batch_size, sizeof(CUdeviceptr), &pointer_bytes) ||
+        !device_range_contains(a_address, pointer_bytes)) {
+        *info = -5;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (!device_range_contains(b_address, pointer_bytes)) {
+        *info = -8;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (!matrix_span(n, n, lda, element_size, &a_matrix_bytes)) {
+        *info = -6;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (!matrix_span(n, nrhs, ldb, element_size, &b_matrix_bytes)) {
+        *info = -9;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (pivot_array &&
+        (!size_multiply((size_t)n, (size_t)batch_size, &pivot_bytes) ||
+         !size_multiply(pivot_bytes, sizeof(int32_t), &pivot_bytes) ||
+         ((uintptr_t)pivot_array & 3u) != 0 ||
+         !device_range_contains(pivot_address, pivot_bytes))) {
+        *info = -7;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (!size_multiply((size_t)batch_size, (size_t)nrhs, &work_items) ||
+        work_items == 0) {
+        *info = -11;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    grid_blocks = work_items / NVK_CUBLAS_LU_THREADS +
+                  (work_items % NVK_CUBLAS_LU_THREADS != 0);
+    if (grid_blocks > UINT_MAX) {
+        *info = -11;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    driver_result = cuCtxGetDevice(&device);
+    if (driver_result != CUDA_SUCCESS)
+        return map_driver_error(driver_result);
+    driver_result = cuDeviceGetAttribute(&max_grid_x,
+                                         CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X, device);
+    if (driver_result != CUDA_SUCCESS)
+        return map_driver_error(driver_result);
+    if (max_grid_x <= 0 || grid_blocks > (size_t)max_grid_x) {
+        *info = -11;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    status = ensure_lu_batched_kernels(handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    function = complex_data
+        ? (double_precision ? handle->zgetrs_batched : handle->cgetrs_batched)
+        : (double_precision ? handle->dgetrs_batched : handle->sgetrs_batched);
+    memset(&parameters, 0, sizeof(parameters));
+    parameters.a_array = (uint64_t)a_address;
+    parameters.b_array = (uint64_t)b_address;
+    parameters.pivots = (uint64_t)pivot_address;
+    parameters.n = (uint32_t)n;
+    parameters.nrhs = (uint32_t)nrhs;
+    parameters.batch_size = (uint32_t)batch_size;
+    parameters.lda = (uint32_t)lda;
+    parameters.ldb = (uint32_t)ldb;
+    parameters.trans = (uint32_t)trans;
+    kernel_parameters[0] = &parameters;
+    driver_result = cuLaunchKernel(function, (unsigned int)grid_blocks, 1, 1,
+                                   NVK_CUBLAS_LU_THREADS, 1, 1, 0,
+                                   (CUstream)handle->stream, kernel_parameters, NULL);
+    return map_driver_error(driver_result);
+}
+
+cublasStatus_t
+cublasSgetrfBatched(cublasHandle_t handle, int n, float *const a_array[],
+                    int lda, int *pivot_array, int *info_array, int batch_size)
+{
+    return cublas_getrf_batched_common(handle, n, a_array, lda, pivot_array,
+                                       info_array, batch_size, false, false);
+}
+
+cublasStatus_t
+cublasDgetrfBatched(cublasHandle_t handle, int n, double *const a_array[],
+                    int lda, int *pivot_array, int *info_array, int batch_size)
+{
+    return cublas_getrf_batched_common(handle, n, a_array, lda, pivot_array,
+                                       info_array, batch_size, true, false);
+}
+
+cublasStatus_t
+cublasSgetrsBatched(cublasHandle_t handle, cublasOperation_t trans, int n,
+                    int nrhs, const float *const a_array[], int lda,
+                    const int *pivot_array, float *const b_array[], int ldb,
+                    int *info, int batch_size)
+{
+    return cublas_getrs_batched_common(handle, trans, n, nrhs, a_array, lda,
+                                       pivot_array, b_array, ldb, info,
+                                       batch_size, false, false);
+}
+
+cublasStatus_t
+cublasDgetrsBatched(cublasHandle_t handle, cublasOperation_t trans, int n,
+                    int nrhs, const double *const a_array[], int lda,
+                    const int *pivot_array, double *const b_array[], int ldb,
+                    int *info, int batch_size)
+{
+    return cublas_getrs_batched_common(handle, trans, n, nrhs, a_array, lda,
+                                       pivot_array, b_array, ldb, info,
+                                       batch_size, true, false);
+}
+
+
+cublasStatus_t
+cublasCgetrfBatched(cublasHandle_t handle, int n, cuComplex *const a_array[],
+                    int lda, int *pivot_array, int *info_array, int batch_size)
+{
+    return cublas_getrf_batched_common(handle, n, a_array, lda, pivot_array,
+                                       info_array, batch_size, false, true);
+}
+
+cublasStatus_t
+cublasZgetrfBatched(cublasHandle_t handle, int n, cuDoubleComplex *const a_array[],
+                    int lda, int *pivot_array, int *info_array, int batch_size)
+{
+    return cublas_getrf_batched_common(handle, n, a_array, lda, pivot_array,
+                                       info_array, batch_size, true, true);
+}
+
+cublasStatus_t
+cublasCgetrsBatched(cublasHandle_t handle, cublasOperation_t trans, int n,
+                    int nrhs, const cuComplex *const a_array[], int lda,
+                    const int *pivot_array, cuComplex *const b_array[], int ldb,
+                    int *info, int batch_size)
+{
+    return cublas_getrs_batched_common(handle, trans, n, nrhs, a_array, lda,
+                                       pivot_array, b_array, ldb, info,
+                                       batch_size, false, true);
+}
+
+cublasStatus_t
+cublasZgetrsBatched(cublasHandle_t handle, cublasOperation_t trans, int n,
+                    int nrhs, const cuDoubleComplex *const a_array[], int lda,
+                    const int *pivot_array, cuDoubleComplex *const b_array[], int ldb,
+                    int *info, int batch_size)
+{
+    return cublas_getrs_batched_common(handle, trans, n, nrhs, a_array, lda,
+                                       pivot_array, b_array, ldb, info,
+                                       batch_size, true, true);
 }
 
 const char *

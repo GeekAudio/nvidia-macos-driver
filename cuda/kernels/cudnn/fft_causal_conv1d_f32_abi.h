@@ -6,6 +6,14 @@
 
 #define NVK_CUDNN_FFT_CAUSAL_CONV1D_BLOCK_SIZE 128u
 
+/* cuDNN 9.28.1 cudnnDataType_t ABI values used by this private kernel ABI. */
+enum {
+  NVK_FFT_CUDNN_DATA_FLOAT = 0,
+  NVK_FFT_CUDNN_DATA_DOUBLE = 1,
+  NVK_FFT_CUDNN_DATA_HALF = 2,
+  NVK_FFT_CUDNN_DATA_BFLOAT16 = 9
+};
+
 typedef struct nvk_cudnn_fft_causal_complex_f32 {
   float x;
   float y;
@@ -27,7 +35,7 @@ typedef struct nvk_cudnn_fft_causal_conv1d_params {
   uint32_t tile_count;
   uint32_t fft_len;
   uint32_t channel;
-  uint32_t reserved;
+  uint32_t data_type;
 } nvk_cudnn_fft_causal_conv1d_params;
 
 #if defined(__cplusplus)
@@ -43,8 +51,8 @@ _Static_assert(_Alignof(nvk_cudnn_fft_causal_conv1d_params) == 8,
 #endif
 _Static_assert(offsetof(nvk_cudnn_fft_causal_conv1d_params, batch) == 64,
                "FFT causal convolution kernel pointer offsets");
-_Static_assert(offsetof(nvk_cudnn_fft_causal_conv1d_params, reserved) == 92,
-               "FFT causal convolution kernel scalar offsets");
+_Static_assert(offsetof(nvk_cudnn_fft_causal_conv1d_params, data_type) == 92,
+               "FFT causal convolution kernel dtype offset");
 _Static_assert(sizeof(nvk_cudnn_fft_causal_complex_f32) == 8,
                "cuFFT single-precision complex element layout");
 

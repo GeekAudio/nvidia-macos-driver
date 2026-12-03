@@ -43,3 +43,28 @@ Rebuild the typed kernel artifacts with:
 ```sh
 cuda/kernels/cublas/build_trsm_typed.sh
 ```
+
+## Batched LU factorization and solve
+
+The batched LU kernel family implements `cublasS/D/C/ZgetrfBatched` and
+`cublasS/D/C/ZgetrsBatched` for sm_86. It keeps `Aarray` and `Barray` as
+GPU-resident arrays of device pointers. The contiguous `PivotArray` and
+`devIpiv` buffers contain `n * batchSize` one-based pivots; a null pivot
+pointer requests a no-pivot factorization or solve. `getrfBatched` writes a
+device `infoArray[batch]`; `getrsBatched` reports argument status through the
+single host `info` output. Complex solves support N/T/C, including conjugate
+transpose.
+
+Rebuild and verify the S/D/C/Z kernel entries with:
+
+```sh
+cuda/kernels/cublas/rebuild_lu_batched.sh
+```
+
+The script verifies all eight PTX/cubin entries and their 56-byte parameter
+blocks. The GPU comparison fixture is `cuda/tests/cublas_lu_batched_gpu.c`; it
+covers pivoted factorization, per-batch singular info, solves, complex
+conjugate-transpose and null pivots. Build its host objects and the official
+cuBLAS ABI assertions with
+`cuda/tests/build_cublas_lu_batched_host_fixtures.sh` after setting the
+official CUDA 12.9 include-directory overrides described by that script.

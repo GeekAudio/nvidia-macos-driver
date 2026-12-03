@@ -17,6 +17,10 @@ ENTRIES = (
     "nvk_cudnn_fft_causal_conv1d_prepare_tiles_f32_v1",
     "nvk_cudnn_fft_causal_conv1d_multiply_f32_v1",
     "nvk_cudnn_fft_causal_conv1d_combine_f32_v1",
+    "nvk_cudnn_fft_causal_conv1d_prepare_filter_f64_v1",
+    "nvk_cudnn_fft_causal_conv1d_prepare_tiles_f64_v1",
+    "nvk_cudnn_fft_causal_conv1d_multiply_f64_v1",
+    "nvk_cudnn_fft_causal_conv1d_combine_f64_v1",
 )
 
 
@@ -106,7 +110,7 @@ def verify_no_stack_cubin(path):
         if cursor != len(info) or param_records != [(0, 0, PARAM_SIZE)]:
             fail(f"bad parameter ABI metadata for {entry}: {param_records}")
         verify_cubin(path, entry, PARAM_SIZE)
-    print("ELF: sm_86 kernel ABI verified for all four entries")
+    print("ELF: sm_86 kernel ABI verified for all eight entries")
     print("ELF: no local-memory sections or nonzero frame/stack metadata")
 
 

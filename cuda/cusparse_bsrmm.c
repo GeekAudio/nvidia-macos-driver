@@ -1,6 +1,7 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
 #include "cusparse_internal.h"
+#include "kernels/cusparse/bsr_product_abi.h"
 
 #include <limits.h>
 #include <mach/mach.h>
@@ -65,14 +66,14 @@ static bool bsrmm_mul_size(uint64_t left, uint64_t right, size_t *bytes)
     return true;
 }
 
-static bool bsrmm_read_host_scalar(const void *pointer, size_t width)
+static bool bsrmm_copy_host_scalar(const void *pointer, size_t width,
+                                  NvkBsrScalar *value)
 {
-    uint64_t value = 0;
     mach_vm_size_t copied = 0;
-    return pointer && width <= sizeof(value) &&
+    return pointer && width <= sizeof(*value) &&
         mach_vm_read_overwrite(mach_task_self(),
             (mach_vm_address_t)(uintptr_t)pointer, width,
-            (mach_vm_address_t)(uintptr_t)&value, &copied) == KERN_SUCCESS &&
+            (mach_vm_address_t)(uintptr_t)value, &copied) == KERN_SUCCESS &&
         copied == width;
 }
 
@@ -274,8 +275,9 @@ static cusparseStatus_t bsrmm_run(cusparseHandle_t handle,
             nvk_cusparse_overlaps(beta, beta_bytes, matrix_c, c_bytes))
             return CUSPARSE_STATUS_INVALID_VALUE;
     } else if (pointer_mode == CUSPARSE_POINTER_MODE_HOST) {
-        if (!bsrmm_read_host_scalar(alpha, width) ||
-            !bsrmm_read_host_scalar(beta, width))
+        NvkBsrScalar value;
+        if (!bsrmm_copy_host_scalar(alpha, width, &value) ||
+            !bsrmm_copy_host_scalar(beta, width, &value))
             return CUSPARSE_STATUS_INVALID_VALUE;
     } else {
         return CUSPARSE_STATUS_INVALID_VALUE;
@@ -428,6 +430,156 @@ cleanup:
     return status;
 }
 
+static uint64_t bsr_dense_count(uint32_t rows, uint32_t columns, uint32_t ld)
+{
+    if (!rows || !columns)
+        return 0;
+    return (uint64_t)(columns - 1) * ld + rows;
+}
+
+static cusparseStatus_t bsr_product_run(cusparseHandle_t handle,
+    cusparseDirection_t direction, cusparseOperation_t operation_a,
+    cusparseOperation_t operation_b, int mb, int n, int kb, int nnzb,
+    const void *alpha, const cusparseMatDescr_t matrix_a,
+    const void *block_values, const int *row_offsets,
+    const int *column_indices, int block_dim, const void *input,
+    int input_ld, const void *beta, void *output, int output_ld,
+    size_t width, const char *kernel_name)
+{
+    if (!alpha || !beta || mb < 0 || n < 0 || kb < 0 || nnzb < 0 ||
+        block_dim <= 0 ||
+        (direction != CUSPARSE_DIRECTION_ROW &&
+         direction != CUSPARSE_DIRECTION_COLUMN) ||
+        operation_a < CUSPARSE_OPERATION_NON_TRANSPOSE ||
+        operation_a > CUSPARSE_OPERATION_CONJUGATE_TRANSPOSE ||
+        operation_b < CUSPARSE_OPERATION_NON_TRANSPOSE ||
+        operation_b > CUSPARSE_OPERATION_CONJUGATE_TRANSPOSE)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (block_dim == 1 || operation_a != CUSPARSE_OPERATION_NON_TRANSPOSE ||
+        operation_b == CUSPARSE_OPERATION_CONJUGATE_TRANSPOSE)
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+
+    cudaStream_t stream = NULL;
+    cusparseStatus_t status = cusparseGetStream(handle, &stream);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    cusparseIndexBase_t base;
+    status = nvk_cusparse_legacy_general_base(matrix_a, &base);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    const uint64_t rows = (uint64_t)mb * block_dim;
+    const uint64_t inner = (uint64_t)kb * block_dim;
+    const uint64_t block_area = (uint64_t)block_dim * block_dim;
+    const bool transpose_dense = operation_b == CUSPARSE_OPERATION_TRANSPOSE;
+    const uint64_t input_rows = transpose_dense ? (uint64_t)n : inner;
+    const uint64_t input_columns = transpose_dense ? inner : (uint64_t)n;
+    if (rows > INT_MAX || inner > INT_MAX || ((!mb || !kb) && nnzb) ||
+        nnzb > INT_MAX - (int)base || (uint64_t)nnzb > UINT64_MAX / block_area ||
+        input_ld < (int)(input_rows ? input_rows : 1) ||
+        output_ld < (int)(rows ? rows : 1))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (!rows || !n)
+        return CUSPARSE_STATUS_SUCCESS;
+
+    size_t row_bytes, column_bytes, block_bytes, input_bytes, output_bytes;
+    const uint64_t input_count = bsr_dense_count(
+        (uint32_t)input_rows, (uint32_t)input_columns, (uint32_t)input_ld);
+    const uint64_t output_count = bsr_dense_count(
+        (uint32_t)rows, (uint32_t)n, (uint32_t)output_ld);
+    if (!nvk_cusparse_device_span(row_offsets, (uint64_t)mb + 1,
+                                 sizeof(*row_offsets), &row_bytes) ||
+        !nvk_cusparse_device_span(column_indices, (uint64_t)nnzb,
+                                 sizeof(*column_indices), &column_bytes) ||
+        !nvk_cusparse_device_span(block_values, (uint64_t)nnzb * block_area,
+                                 width, &block_bytes) ||
+        !nvk_cusparse_device_span(input, input_count, width, &input_bytes) ||
+        !nvk_cusparse_device_span(output, output_count, width, &output_bytes) ||
+        nvk_cusparse_overlaps(output, output_bytes, row_offsets, row_bytes) ||
+        nvk_cusparse_overlaps(output, output_bytes, column_indices, column_bytes) ||
+        nvk_cusparse_overlaps(output, output_bytes, block_values, block_bytes) ||
+        nvk_cusparse_overlaps(output, output_bytes, input, input_bytes))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+
+    NvkBsrProduct parameters = {
+        .row_offsets = (uintptr_t)row_offsets,
+        .column_indices = (uintptr_t)column_indices,
+        .blocks = (uintptr_t)block_values,
+        .input = (uintptr_t)input,
+        .output = (uintptr_t)output,
+        .block_rows = (uint32_t)mb,
+        .block_columns = (uint32_t)kb,
+        .block_size = (uint32_t)block_dim,
+        .block_nnz = (uint32_t)nnzb,
+        .index_base = (uint32_t)base,
+        .output_columns = (uint32_t)n,
+        .ld_input = (uint32_t)input_ld,
+        .ld_output = (uint32_t)output_ld,
+        .flags = (direction == CUSPARSE_DIRECTION_COLUMN ? NVK_BSR_COLUMN_BLOCKS : 0) |
+                 (transpose_dense ? NVK_BSR_TRANSPOSE_DENSE : 0),
+    };
+    cusparsePointerMode_t mode;
+    status = cusparseGetPointerMode(handle, &mode);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    if (mode == CUSPARSE_POINTER_MODE_DEVICE) {
+        size_t alpha_bytes, beta_bytes;
+        if (!nvk_cusparse_device_span(alpha, 1, width, &alpha_bytes) ||
+            !nvk_cusparse_device_span(beta, 1, width, &beta_bytes) ||
+            nvk_cusparse_overlaps(output, output_bytes, alpha, alpha_bytes) ||
+            nvk_cusparse_overlaps(output, output_bytes, beta, beta_bytes))
+            return CUSPARSE_STATUS_INVALID_VALUE;
+        parameters.alpha_device = (uintptr_t)alpha;
+        parameters.beta_device = (uintptr_t)beta;
+    } else if (!bsrmm_copy_host_scalar(alpha, width, &parameters.alpha) ||
+               !bsrmm_copy_host_scalar(beta, width, &parameters.beta)) {
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    }
+
+    BsrmmKernelSet *kernels = NULL;
+    status = bsrmm_get_kernels(&kernels);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    CUfunction function = NULL;
+    CUresult result = cuModuleGetFunction(&function, kernels->module, kernel_name);
+    if (result != CUDA_SUCCESS)
+        return bsrmm_from_driver(result);
+    size_t offset = 0, parameter_size = 0;
+    result = cuFuncGetParamInfo(function, 0, &offset, &parameter_size);
+    if (result != CUDA_SUCCESS)
+        return bsrmm_from_driver(result);
+    if (offset || parameter_size != sizeof(parameters))
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+
+    const uint64_t tasks = rows * (uint64_t)n;
+    const uint64_t blocks = (tasks + NVK_BSR_PRODUCT_THREADS - 1) /
+                            NVK_BSR_PRODUCT_THREADS;
+    const unsigned int grid = (unsigned int)(blocks < 65535 ? blocks : 65535);
+    void *arguments[] = {&parameters};
+    result = cuLaunchKernel(function, grid, 1, 1,
+        NVK_BSR_PRODUCT_THREADS, 1, 1, 0, (CUstream)stream, arguments, NULL);
+    return bsrmm_from_driver(result);
+}
+
+static cusparseStatus_t bsrmv_run(cusparseHandle_t handle,
+    cusparseDirection_t direction, cusparseOperation_t operation, int mb,
+    int kb, int nnzb, const void *alpha, const cusparseMatDescr_t matrix_a,
+    const void *block_values, const int *row_offsets,
+    const int *column_indices, int block_dim, const void *x,
+    const void *beta, void *y, size_t width, const char *kernel_name)
+{
+    if (mb < 0 || kb < 0 || block_dim <= 0)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    const uint64_t rows = (uint64_t)mb * block_dim;
+    const uint64_t columns = (uint64_t)kb * block_dim;
+    if (rows > INT_MAX || columns > INT_MAX)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    return bsr_product_run(handle, direction, operation,
+        CUSPARSE_OPERATION_NON_TRANSPOSE, mb, 1, kb, nnzb, alpha, matrix_a,
+        block_values, row_offsets, column_indices, block_dim, x,
+        columns ? (int)columns : 1, beta, y, rows ? (int)rows : 1,
+        width, kernel_name);
+}
+
 cusparseStatus_t CUSPARSEAPI cusparseSbsrmm(cusparseHandle_t handle,
     cusparseDirection_t direction, cusparseOperation_t operation_a,
     cusparseOperation_t operation_b, int mb, int n, int kb, int nnzb,
@@ -456,4 +608,88 @@ cusparseStatus_t CUSPARSEAPI cusparseDbsrmm(cusparseHandle_t handle,
         nnzb, alpha, matrix_a, block_values, row_offsets, column_indices,
         block_dim, matrix_b, leading_dimension_b, beta, matrix_c,
         leading_dimension_c, CUDA_R_64F);
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseCbsrmm(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation_a, cusparseOperation_t operation_b,
+    int mb, int n, int kb, int nnzb, const cuComplex *alpha,
+    const cusparseMatDescr_t matrix_a, const cuComplex *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    const cuComplex *matrix_b, int leading_dimension_b,
+    const cuComplex *beta, cuComplex *matrix_c, int leading_dimension_c)
+{
+    return bsr_product_run(handle, direction, operation_a, operation_b,
+        mb, n, kb, nnzb, alpha, matrix_a, block_values, row_offsets,
+        column_indices, block_dim, matrix_b, leading_dimension_b, beta,
+        matrix_c, leading_dimension_c, sizeof(*alpha),
+        "nvk_cusparse_bsr_product_c32");
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseZbsrmm(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation_a, cusparseOperation_t operation_b,
+    int mb, int n, int kb, int nnzb, const cuDoubleComplex *alpha,
+    const cusparseMatDescr_t matrix_a, const cuDoubleComplex *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    const cuDoubleComplex *matrix_b, int leading_dimension_b,
+    const cuDoubleComplex *beta, cuDoubleComplex *matrix_c, int leading_dimension_c)
+{
+    return bsr_product_run(handle, direction, operation_a, operation_b,
+        mb, n, kb, nnzb, alpha, matrix_a, block_values, row_offsets,
+        column_indices, block_dim, matrix_b, leading_dimension_b, beta,
+        matrix_c, leading_dimension_c, sizeof(*alpha),
+        "nvk_cusparse_bsr_product_c64");
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSbsrmv(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int kb, int nnzb,
+    const float *alpha, const cusparseMatDescr_t matrix_a,
+    const float *block_values, const int *row_offsets,
+    const int *column_indices, int block_dim, const float *x,
+    const float *beta, float *y)
+{
+    return bsrmv_run(handle, direction, operation, mb, kb, nnzb, alpha,
+        matrix_a, block_values, row_offsets, column_indices, block_dim,
+        x, beta, y, sizeof(*alpha), "nvk_cusparse_bsr_product_f32");
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseDbsrmv(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int kb, int nnzb,
+    const double *alpha, const cusparseMatDescr_t matrix_a,
+    const double *block_values, const int *row_offsets,
+    const int *column_indices, int block_dim, const double *x,
+    const double *beta, double *y)
+{
+    return bsrmv_run(handle, direction, operation, mb, kb, nnzb, alpha,
+        matrix_a, block_values, row_offsets, column_indices, block_dim,
+        x, beta, y, sizeof(*alpha), "nvk_cusparse_bsr_product_f64");
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseCbsrmv(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int kb, int nnzb,
+    const cuComplex *alpha, const cusparseMatDescr_t matrix_a,
+    const cuComplex *block_values, const int *row_offsets,
+    const int *column_indices, int block_dim, const cuComplex *x,
+    const cuComplex *beta, cuComplex *y)
+{
+    return bsrmv_run(handle, direction, operation, mb, kb, nnzb, alpha,
+        matrix_a, block_values, row_offsets, column_indices, block_dim,
+        x, beta, y, sizeof(*alpha), "nvk_cusparse_bsr_product_c32");
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseZbsrmv(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int kb, int nnzb,
+    const cuDoubleComplex *alpha, const cusparseMatDescr_t matrix_a,
+    const cuDoubleComplex *block_values, const int *row_offsets,
+    const int *column_indices, int block_dim, const cuDoubleComplex *x,
+    const cuDoubleComplex *beta, cuDoubleComplex *y)
+{
+    return bsrmv_run(handle, direction, operation, mb, kb, nnzb, alpha,
+        matrix_a, block_values, row_offsets, column_indices, block_dim,
+        x, beta, y, sizeof(*alpha), "nvk_cusparse_bsr_product_c64");
 }

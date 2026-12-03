@@ -2,6 +2,7 @@
 
 #include "backend.h"
 #include "cubin_elf.h"
+#include "cuda_graph_internal.h"
 #include "driver_link_internal.h"
 #include "ptx_loader.h"
 
@@ -71,6 +72,7 @@ struct CudaKernelParameter {
 struct CUfunc_st {
     CUmodule module;
     CudaVkFunction *vk;
+    const void *graph_identity;
     uint32_t parameter_count;
     struct CudaKernelParameter parameters[CUDA_KERNEL_MAX_PARAMETERS];
     int resource_values[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES + 1];
@@ -195,7 +197,7 @@ static CUcontext find_context_by_handle(CUcontext handle)
     return NULL;
 }
 
-static void *allocate_handle_token(void)
+void *nvk_cuda_handle_token(void)
 {
     if (g_next_handle_token == UINTPTR_MAX)
         return NULL;
@@ -1856,7 +1858,7 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *context, CUdevice device)
     CUcontext created = calloc(1, sizeof(*created));
     if (!created)
         return CUDA_ERROR_OUT_OF_MEMORY;
-    created->handle = allocate_handle_token();
+    created->handle = nvk_cuda_handle_token();
     if (!created->handle) {
         free(created);
         return CUDA_ERROR_OUT_OF_MEMORY;
@@ -2067,7 +2069,7 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
     created = calloc(1, sizeof(*created));
     if (!created)
         return CUDA_ERROR_OUT_OF_MEMORY;
-    created->handle = allocate_handle_token();
+    created->handle = nvk_cuda_handle_token();
     if (!created->handle) {
         free(created);
         return CUDA_ERROR_OUT_OF_MEMORY;
@@ -2319,6 +2321,9 @@ CUresult cuCtxSynchronize(void)
         return owner_result;
     if (current_context(&context) != CUDA_SUCCESS)
         return g_initialized ? CUDA_ERROR_INVALID_CONTEXT : CUDA_ERROR_NOT_INITIALIZED;
+    CUresult result = nvk_graph_check_context(context->handle, true);
+    if (result != CUDA_SUCCESS)
+        return result;
     if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0)
         return CUDA_ERROR_UNKNOWN;
     return CUDA_SUCCESS;
@@ -2355,7 +2360,7 @@ CUresult cuStreamCreateWithPriority(CUstream *stream,
     created->context = context;
     created->flags = flags;
     created->priority = 0;
-    created->handle = allocate_handle_token();
+    created->handle = nvk_cuda_handle_token();
     if (!created->handle) {
         free(created);
         return CUDA_ERROR_OUT_OF_MEMORY;
@@ -2388,6 +2393,7 @@ CUresult cuStreamDestroy_v2(CUstream candidate)
         return CUDA_ERROR_INVALID_CONTEXT;
     /* Vulkan retains submitted command buffers independently of this handle.
      * Destroy therefore invalidates the host token without waiting. */
+    nvk_graph_destroy_stream(context->handle, candidate);
     *link = stream->next;
     free(stream);
     return CUDA_SUCCESS;
@@ -2406,6 +2412,9 @@ CUresult cuStreamQuery(CUstream candidate)
     result = stream_get_last_submission(candidate, context, &serial);
     if (result != CUDA_SUCCESS)
         return result;
+    result = nvk_graph_check_stream(context->handle, candidate);
+    if (result != CUDA_SUCCESS)
+        return result;
     return query_submission(context, serial);
 }
 
@@ -2420,6 +2429,9 @@ CUresult cuStreamSynchronize(CUstream candidate)
     if (result != CUDA_SUCCESS)
         return result;
     result = stream_get_last_submission(candidate, context, &serial);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = nvk_graph_check_stream(context->handle, candidate);
     if (result != CUDA_SUCCESS)
         return result;
     return wait_for_submission(context, serial);
@@ -2528,6 +2540,11 @@ CUresult cuStreamWaitEvent(CUstream stream_candidate,
         return result;
     if (flags != 0)
         return CUDA_ERROR_INVALID_VALUE;
+    bool captured;
+    result = nvk_graph_wait_event(context->handle, stream_candidate, event_candidate,
+                                  event->recorded, &captured);
+    if (result != CUDA_SUCCESS || captured)
+        return result;
     if (event->recorded)
         record_stream_operation(context, stream_candidate, event->submission);
     return CUDA_SUCCESS;
@@ -2561,7 +2578,7 @@ CUresult cuEventCreate(CUevent *event_out, unsigned int flags)
         return CUDA_ERROR_OUT_OF_MEMORY;
     created->context = context;
     created->flags = flags;
-    created->handle = allocate_handle_token();
+    created->handle = nvk_cuda_handle_token();
     if (!created->handle) {
         free(created);
         return CUDA_ERROR_OUT_OF_MEMORY;
@@ -2589,6 +2606,7 @@ CUresult cuEventDestroy_v2(CUevent candidate)
     CUevent event = *link;
     if (event->context != context)
         return CUDA_ERROR_INVALID_CONTEXT;
+    nvk_graph_destroy_event(context->handle, candidate);
     *link = event->next;
     free(event);
     return CUDA_SUCCESS;
@@ -2610,6 +2628,10 @@ CUresult cuEventRecord(CUevent candidate, CUstream stream_candidate)
     result = validate_event_for_context(candidate, context, &event);
     if (result != CUDA_SUCCESS)
         return result;
+    bool captured;
+    result = nvk_graph_record_event(context->handle, stream_candidate, candidate, &captured);
+    if (result != CUDA_SUCCESS || captured)
+        return result;
     event->submission = record_stream_operation(context, stream_candidate, 0);
     event->recorded = true;
     return CUDA_SUCCESS;
@@ -2628,6 +2650,9 @@ CUresult cuEventQuery(CUevent candidate)
     result = validate_event_for_context(candidate, context, &event);
     if (result != CUDA_SUCCESS)
         return result;
+    result = nvk_graph_check_event(context->handle, candidate);
+    if (result != CUDA_SUCCESS)
+        return result;
     return event->recorded ? query_submission(context, event->submission)
                            : CUDA_SUCCESS;
 }
@@ -2643,6 +2668,9 @@ CUresult cuEventSynchronize(CUevent candidate)
     if (result != CUDA_SUCCESS)
         return result;
     result = validate_event_for_context(candidate, context, &event);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = nvk_graph_check_event(context->handle, candidate);
     if (result != CUDA_SUCCESS)
         return result;
     if (!event->recorded)
@@ -2676,6 +2704,11 @@ CUresult cuEventElapsedTime(float *milliseconds,
     if (result != CUDA_SUCCESS)
         return result;
     result = validate_event_for_context(end_candidate, context, &end);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = nvk_graph_check_event(context->handle, start_candidate);
+    if (result == CUDA_SUCCESS)
+        result = nvk_graph_check_event(context->handle, end_candidate);
     if (result != CUDA_SUCCESS)
         return result;
     (void)start;
@@ -2766,6 +2799,9 @@ CUresult cuMemAlloc_v2(CUdeviceptr *device_pointer, size_t bytes)
 
     if (result != CUDA_SUCCESS)
         return result;
+    result = nvk_graph_check_context(context->handle, false);
+    if (result != CUDA_SUCCESS)
+        return result;
     if (!device_pointer || bytes == 0)
         return CUDA_ERROR_INVALID_VALUE;
 
@@ -2809,6 +2845,9 @@ CUresult cuMemHostAlloc(void **pointer, size_t bytes, unsigned int flags)
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = nvk_graph_check_context(context->handle, false);
     if (result != CUDA_SUCCESS)
         return result;
     if ((flags & ~(unsigned int)(CU_MEMHOSTALLOC_PORTABLE |
@@ -2859,6 +2898,9 @@ CUresult cuMemFreeHost(void *pointer)
     result = current_context(&context);
     if (result != CUDA_SUCCESS)
         return result;
+    result = nvk_graph_check_context(context->handle, false);
+    if (result != CUDA_SUCCESS)
+        return result;
     if (!pointer)
         return CUDA_ERROR_INVALID_VALUE;
 
@@ -2893,6 +2935,9 @@ CUresult cuMemHostRegister_v2(void *pointer, size_t bytes, unsigned int flags)
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = nvk_graph_check_context(context->handle, false);
     if (result != CUDA_SUCCESS)
         return result;
     if (!pointer || !bytes || host_range_wraps(pointer, bytes))
@@ -2948,6 +2993,9 @@ CUresult cuMemHostUnregister(void *pointer)
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = nvk_graph_check_context(context->handle, false);
     if (result != CUDA_SUCCESS)
         return result;
     if (!pointer)
@@ -3106,6 +3154,9 @@ CUresult cuMemFree_v2(CUdeviceptr device_pointer)
 
     if (result != CUDA_SUCCESS)
         return result;
+    result = nvk_graph_check_context(context->handle, false);
+    if (result != CUDA_SUCCESS)
+        return result;
     if (!device_pointer)
         return CUDA_ERROR_INVALID_VALUE;
 
@@ -3135,6 +3186,12 @@ CUresult cuMemcpyHtoD_v2(CUdeviceptr destination, const void *source, size_t byt
     if (owner_result != CUDA_SUCCESS)
         return owner_result;
     CUresult result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = nvk_graph_check_context(context->handle, false);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = nvk_graph_check_stream(context->handle, CU_STREAM_LEGACY);
     if (result != CUDA_SUCCESS)
         return result;
     if (!source || !destination)
@@ -3168,6 +3225,12 @@ CUresult cuMemcpyDtoH_v2(void *destination, CUdeviceptr source, size_t bytes)
     if (owner_result != CUDA_SUCCESS)
         return owner_result;
     CUresult result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = nvk_graph_check_context(context->handle, false);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = nvk_graph_check_stream(context->handle, CU_STREAM_LEGACY);
     if (result != CUDA_SUCCESS)
         return result;
     if (!destination || !source)
@@ -3204,6 +3267,12 @@ CUresult cuMemcpyDtoD_v2(CUdeviceptr destination, CUdeviceptr source, size_t byt
         return owner_result;
 
     CUresult result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = nvk_graph_check_context(context->handle, false);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = nvk_graph_check_stream(context->handle, CU_STREAM_LEGACY);
     if (result != CUDA_SUCCESS)
         return result;
     if (!destination || !source)
@@ -3287,6 +3356,19 @@ CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination,
     if (host_allocation)
         host_offset = (uintptr_t)source - (uintptr_t)host_allocation->pointer;
 
+    CudaCaptureStream *capture;
+    result = nvk_graph_capture_target(context->handle, stream, &capture);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CudaGraphReplayPhase phase = nvk_graph_replay_phase();
+    if ((capture || phase != GRAPH_REPLAY_NONE) && (!host_allocation || !host_allocation->vk))
+        return capture ? nvk_graph_unsupported(capture) : CUDA_ERROR_INVALID_VALUE;
+    if (capture)
+        return nvk_graph_capture_memory(capture, &(CudaGraphMemory){
+            .operation = GRAPH_COPY_H_TO_D, .destination = destination, .host_source = source, .bytes = bytes});
+    if (phase == GRAPH_REPLAY_VALIDATE)
+        return CUDA_SUCCESS;
+
     int backend_result = host_allocation && host_allocation->vk
         ? cuda_vk_buffer_upload_from_host_async(
               device_allocation->vk, device_offset, host_allocation->vk,
@@ -3345,6 +3427,19 @@ CUresult cuMemcpyDtoHAsync_v2(void *destination,
         if (!host_range_has_protection(destination, bytes, VM_PROT_WRITE))
             return CUDA_ERROR_INVALID_VALUE;
     }
+    CudaCaptureStream *capture;
+    result = nvk_graph_capture_target(context->handle, stream, &capture);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CudaGraphReplayPhase phase = nvk_graph_replay_phase();
+    if ((capture || phase != GRAPH_REPLAY_NONE) && (!host_allocation || !host_allocation->vk))
+        return capture ? nvk_graph_unsupported(capture) : CUDA_ERROR_INVALID_VALUE;
+    if (capture)
+        return nvk_graph_capture_memory(capture, &(CudaGraphMemory){
+            .operation = GRAPH_COPY_D_TO_H, .host_destination = destination, .source = source, .bytes = bytes});
+    if (phase == GRAPH_REPLAY_VALIDATE)
+        return CUDA_SUCCESS;
+
     if (host_allocation && host_allocation->vk) {
         host_offset = (uintptr_t)destination -
                       (uintptr_t)host_allocation->pointer;
@@ -3409,6 +3504,17 @@ CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr destination,
         source_offset < destination_offset + bytes)
         return CUDA_ERROR_INVALID_VALUE;
 
+    CudaCaptureStream *capture;
+    result = nvk_graph_capture_target(context->handle, stream, &capture);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CudaGraphReplayPhase phase = nvk_graph_replay_phase();
+    if (capture)
+        return nvk_graph_capture_memory(capture, &(CudaGraphMemory){
+            .operation = GRAPH_COPY_D_TO_D, .destination = destination, .source = source, .bytes = bytes});
+    if (phase == GRAPH_REPLAY_VALIDATE)
+        return CUDA_SUCCESS;
+
     int backend_result = cuda_vk_buffer_copy_async(
         destination_allocation->vk, destination_offset,
         source_allocation->vk, source_offset, bytes, &serial,
@@ -3444,6 +3550,17 @@ CUresult cuMemsetD8Async(CUdeviceptr destination,
     if (result != CUDA_SUCCESS)
         return result;
 
+    CudaCaptureStream *capture;
+    result = nvk_graph_capture_target(context->handle, stream, &capture);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CudaGraphReplayPhase phase = nvk_graph_replay_phase();
+    if (capture)
+        return nvk_graph_capture_memory(capture, &(CudaGraphMemory){
+            .operation = GRAPH_FILL, .destination = destination, .bytes = bytes, .value = value});
+    if (phase == GRAPH_REPLAY_VALIDATE)
+        return CUDA_SUCCESS;
+
     int backend_result = cuda_vk_buffer_fill_async(
         allocation->vk, offset, value, bytes, &serial, error, sizeof(error));
     return finish_async_copy(context, stream, serial, backend_result,
@@ -3459,6 +3576,12 @@ static CUresult memset_device_range(CUdeviceptr destination,
     size_t offset;
     char error[512] = {0};
     CUresult result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = nvk_graph_check_context(context->handle, false);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = nvk_graph_check_stream(context->handle, CU_STREAM_LEGACY);
     if (result != CUDA_SUCCESS)
         return result;
     if (!destination)
@@ -3695,6 +3818,12 @@ CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *
         free(created);
         return CUDA_ERROR_NOT_FOUND;
     }
+    created->graph_identity = nvk_cuda_handle_token();
+    if (!created->graph_identity) {
+        cuda_vk_function_destroy(created->vk);
+        free(created);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     created->module = live_module;
     created->live = true;
     created->next = g_functions;
@@ -3832,6 +3961,12 @@ CUresult nvkCuFunctionGetParameterInfo(CUfunction function,
     return CUDA_SUCCESS;
 }
 
+bool nvk_graph_kernel_live(CUfunction function, const void *identity)
+{
+    const CUfunction current = find_live_function(function);
+    return current && current->graph_identity == identity;
+}
+
 CUresult cuLaunchKernel(CUfunction function,
                         unsigned int grid_x, unsigned int grid_y, unsigned int grid_z,
                         unsigned int block_x, unsigned int block_y, unsigned int block_z,
@@ -3871,6 +4006,25 @@ CUresult cuLaunchKernel(CUfunction function,
         if (!kernel_parameters[index])
             return CUDA_ERROR_INVALID_VALUE;
 
+    CudaCaptureStream *capture;
+    result = nvk_graph_capture_target(context->handle, stream, &capture);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CudaGraphReplayPhase phase = nvk_graph_replay_phase();
+    if (capture) {
+        size_t sizes[CUDA_KERNEL_MAX_PARAMETERS];
+        for (uint32_t i = 0; i < live_function->parameter_count; ++i)
+            sizes[i] = live_function->parameters[i].size;
+        const CudaGraphKernel kernel = {
+            .function = function, .identity = live_function->graph_identity,
+            .grid = {grid_x, grid_y, grid_z}, .block = {block_x, block_y, block_z},
+            .shared = shared_memory_bytes, .parameter_count = live_function->parameter_count
+        };
+        return nvk_graph_capture_kernel(capture, &kernel, sizes, kernel_parameters);
+    }
+    if (phase == GRAPH_REPLAY_VALIDATE)
+        return CUDA_SUCCESS;
+
     if (cuda_vk_launch_async(live_function->vk,
                              grid_x, grid_y, grid_z,
                              block_x, block_y, block_z,
@@ -3886,7 +4040,7 @@ CUresult cuLaunchKernel(CUfunction function,
     /* Preserve the existing synchronous behavior for NULL/legacy. The
      * per-thread default stream has an independent stream serial and returns
      * asynchronously like an ordinary stream. */
-    return stream && stream != CU_STREAM_LEGACY
+    return phase == GRAPH_REPLAY_ENQUEUE || (stream && stream != CU_STREAM_LEGACY)
                ? CUDA_SUCCESS : wait_for_submission(context, serial);
 }
 
@@ -3917,6 +4071,9 @@ CUresult cuModuleUnload(CUmodule module)
     if (owner_result != CUDA_SUCCESS)
         return owner_result;
     CUresult result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = nvk_graph_check_context(context->handle, false);
     if (result != CUDA_SUCCESS)
         return result;
 
@@ -3974,6 +4131,7 @@ static CUresult destroy_context_resources(CUcontext context)
         free(allocation);
     }
 
+    nvk_graph_destroy_context(context->handle);
     nvk_driver_link_context_destroy(context->handle);
 
     /* A destroyed context may have appeared more than once in the stack.
@@ -4084,6 +4242,16 @@ static const char *error_name(CUresult error)
     case CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED: return "CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED";
     case CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED: return "CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED";
     case CUDA_ERROR_NOT_SUPPORTED: return "CUDA_ERROR_NOT_SUPPORTED";
+    case CUDA_ERROR_ILLEGAL_STATE: return "CUDA_ERROR_ILLEGAL_STATE";
+    case CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED: return "CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED";
+    case CUDA_ERROR_STREAM_CAPTURE_INVALIDATED: return "CUDA_ERROR_STREAM_CAPTURE_INVALIDATED";
+    case CUDA_ERROR_STREAM_CAPTURE_MERGE: return "CUDA_ERROR_STREAM_CAPTURE_MERGE";
+    case CUDA_ERROR_STREAM_CAPTURE_UNMATCHED: return "CUDA_ERROR_STREAM_CAPTURE_UNMATCHED";
+    case CUDA_ERROR_STREAM_CAPTURE_UNJOINED: return "CUDA_ERROR_STREAM_CAPTURE_UNJOINED";
+    case CUDA_ERROR_STREAM_CAPTURE_ISOLATION: return "CUDA_ERROR_STREAM_CAPTURE_ISOLATION";
+    case CUDA_ERROR_STREAM_CAPTURE_IMPLICIT: return "CUDA_ERROR_STREAM_CAPTURE_IMPLICIT";
+    case CUDA_ERROR_CAPTURED_EVENT: return "CUDA_ERROR_CAPTURED_EVENT";
+    case CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE: return "CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE";
     case CUDA_ERROR_UNKNOWN: return "CUDA_ERROR_UNKNOWN";
     default: return NULL;
     }
@@ -4110,6 +4278,16 @@ static const char *error_description(CUresult error)
     case CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED: return "the host memory range overlaps a host allocation or a registered host range";
     case CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED: return "the host pointer is not the base of a registered host range";
     case CUDA_ERROR_NOT_SUPPORTED: return "the requested CUDA Driver API operation is outside the implemented subset";
+    case CUDA_ERROR_ILLEGAL_STATE: return "the operation is not valid in the current state";
+    case CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED: return "the operation is unsupported during stream capture";
+    case CUDA_ERROR_STREAM_CAPTURE_INVALIDATED: return "an error invalidated the active stream capture";
+    case CUDA_ERROR_STREAM_CAPTURE_MERGE: return "the dependency would merge different stream captures";
+    case CUDA_ERROR_STREAM_CAPTURE_UNMATCHED: return "stream capture must end on the origin stream";
+    case CUDA_ERROR_STREAM_CAPTURE_UNJOINED: return "at least one captured stream did not rejoin the origin";
+    case CUDA_ERROR_STREAM_CAPTURE_ISOLATION: return "the operation would connect captured and submitted work";
+    case CUDA_ERROR_STREAM_CAPTURE_IMPLICIT: return "the legacy stream has an implicit dependency on a captured stream";
+    case CUDA_ERROR_CAPTURED_EVENT: return "the event represents graph work being captured";
+    case CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE: return "the executable graph could not be updated";
     case CUDA_ERROR_UNKNOWN: return "the NVK Vulkan backend reported an error";
     default: return "unknown CUDA subset error";
     }

@@ -71,6 +71,26 @@ static cudaError_t from_driver(CUresult result)
         return cudaErrorNotReady;
     case CUDA_ERROR_NOT_SUPPORTED:
         return cudaErrorNotSupported;
+    case CUDA_ERROR_ILLEGAL_STATE:
+        return cudaErrorIllegalState;
+    case CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED:
+        return cudaErrorStreamCaptureUnsupported;
+    case CUDA_ERROR_STREAM_CAPTURE_INVALIDATED:
+        return cudaErrorStreamCaptureInvalidated;
+    case CUDA_ERROR_STREAM_CAPTURE_MERGE:
+        return cudaErrorStreamCaptureMerge;
+    case CUDA_ERROR_STREAM_CAPTURE_UNMATCHED:
+        return cudaErrorStreamCaptureUnmatched;
+    case CUDA_ERROR_STREAM_CAPTURE_UNJOINED:
+        return cudaErrorStreamCaptureUnjoined;
+    case CUDA_ERROR_STREAM_CAPTURE_ISOLATION:
+        return cudaErrorStreamCaptureIsolation;
+    case CUDA_ERROR_STREAM_CAPTURE_IMPLICIT:
+        return cudaErrorStreamCaptureImplicit;
+    case CUDA_ERROR_CAPTURED_EVENT:
+        return cudaErrorCapturedEvent;
+    case CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE:
+        return cudaErrorGraphExecUpdateFailure;
     default:
         return cudaErrorUnknown;
     }
@@ -868,17 +888,57 @@ cudaError_t CUDARTAPI cudaPointerGetAttributes(struct cudaPointerAttributes *att
     return cudaSuccess;
 }
 
-cudaError_t CUDARTAPI cudaStreamIsCapturing(cudaStream_t stream,
-                                           enum cudaStreamCaptureStatus *status)
+/* The Runtime and Driver use the same opaque graph and node handles. */
+#define DRIVER_GRAPH_CALL(call) do { \
+    cudaError_t initialized = cuda_runtime_ensure_context(); \
+    if (initialized != cudaSuccess) \
+        return initialized; \
+    return remember_error(from_driver(call)); \
+} while (0)
+
+cudaError_t CUDARTAPI cudaStreamBeginCapture(cudaStream_t stream, enum cudaStreamCaptureMode mode)
+{
+    DRIVER_GRAPH_CALL(cuStreamBeginCapture_v2(stream, (CUstreamCaptureMode)mode));
+}
+
+cudaError_t CUDARTAPI cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t *graph)
+{
+    DRIVER_GRAPH_CALL(cuStreamEndCapture(stream, graph));
+}
+
+cudaError_t CUDARTAPI cudaThreadExchangeStreamCaptureMode(enum cudaStreamCaptureMode *mode)
+{
+    if (!mode)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    CUstreamCaptureMode driver_mode = (CUstreamCaptureMode)*mode;
+    error = from_driver(cuThreadExchangeStreamCaptureMode(&driver_mode));
+    if (error == cudaSuccess)
+        *mode = (cudaStreamCaptureMode)driver_mode;
+    return remember_error(error);
+}
+
+cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v3(
+    cudaStream_t stream, enum cudaStreamCaptureStatus *status,
+    unsigned long long *id, cudaGraph_t *graph, const cudaGraphNode_t **dependencies,
+    const cudaGraphEdgeData **edge_data, size_t *dependency_count)
 {
     if (!status)
         return remember_error(cudaErrorInvalidValue);
-    unsigned int flags = 0;
-    /* CUDA uses handle 1 for the explicit legacy default stream. */
-    cudaError_t error = cudaStreamGetFlags((uintptr_t)stream == 1 ? NULL : stream, &flags);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    CUstreamCaptureStatus driver_status;
+    const CUgraphEdgeData *driver_edges;
+    error = from_driver(cuStreamGetCaptureInfo_v3(stream, &driver_status, id, graph, dependencies,
+                                                 edge_data ? &driver_edges : NULL, dependency_count));
+    if (error == cudaSuccess && edge_data && driver_status == CU_STREAM_CAPTURE_STATUS_ACTIVE)
+        *edge_data = (const cudaGraphEdgeData *)driver_edges;
     if (error == cudaSuccess)
-        *status = cudaStreamCaptureStatusNone;
-    return error;
+        *status = (cudaStreamCaptureStatus)driver_status;
+    return remember_error(error);
 }
 
 cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v2(
@@ -886,12 +946,138 @@ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v2(
     unsigned long long *id, cudaGraph_t *graph,
     const cudaGraphNode_t **dependencies, size_t *dependency_count)
 {
-    /* CUDA defines these additional outputs only during active capture. */
-    (void)id;
-    (void)graph;
-    (void)dependencies;
-    (void)dependency_count;
-    return cudaStreamIsCapturing(stream, status);
+    return cudaStreamGetCaptureInfo_v3(stream, status, id, graph, dependencies, NULL,
+                                       dependency_count);
+}
+
+cudaError_t CUDARTAPI cudaStreamIsCapturing(cudaStream_t stream, enum cudaStreamCaptureStatus *status)
+{
+    return cudaStreamGetCaptureInfo_v2(stream, status, NULL, NULL, NULL, NULL);
+}
+
+cudaError_t CUDARTAPI cudaGraphCreate(cudaGraph_t *graph, unsigned int flags)
+{
+    DRIVER_GRAPH_CALL(cuGraphCreate(graph, flags));
+}
+
+cudaError_t CUDARTAPI cudaGraphDestroy(cudaGraph_t graph)
+{
+    DRIVER_GRAPH_CALL(cuGraphDestroy(graph));
+}
+
+cudaError_t CUDARTAPI cudaGraphAddEmptyNode(cudaGraphNode_t *node, cudaGraph_t graph,
+                                            const cudaGraphNode_t *dependencies, size_t count)
+{
+    DRIVER_GRAPH_CALL(cuGraphAddEmptyNode(node, graph, dependencies, count));
+}
+
+cudaError_t CUDARTAPI cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t *nodes, size_t *count)
+{
+    DRIVER_GRAPH_CALL(cuGraphGetNodes(graph, nodes, count));
+}
+
+cudaError_t CUDARTAPI cudaGraphGetEdges(cudaGraph_t graph, cudaGraphNode_t *from,
+                                        cudaGraphNode_t *to, size_t *count)
+{
+    DRIVER_GRAPH_CALL(cuGraphGetEdges(graph, from, to, count));
+}
+
+cudaError_t CUDARTAPI cudaGraphGetEdges_v2(cudaGraph_t graph, cudaGraphNode_t *from,
+    cudaGraphNode_t *to, cudaGraphEdgeData *edge_data, size_t *count)
+{
+    DRIVER_GRAPH_CALL(cuGraphGetEdges_v2(graph, from, to, (CUgraphEdgeData *)edge_data, count));
+}
+
+cudaError_t CUDARTAPI cudaGraphNodeGetType(cudaGraphNode_t node, enum cudaGraphNodeType *type)
+{
+    if (!type)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    CUgraphNodeType driver_type;
+    error = from_driver(cuGraphNodeGetType(node, &driver_type));
+    if (error == cudaSuccess)
+        *type = (enum cudaGraphNodeType)driver_type;
+    return remember_error(error);
+}
+
+cudaError_t CUDARTAPI cudaGraphInstantiateWithFlags(cudaGraphExec_t *exec, cudaGraph_t graph,
+                                                    unsigned long long flags)
+{
+    DRIVER_GRAPH_CALL(cuGraphInstantiateWithFlags(exec, graph, flags));
+}
+
+cudaError_t CUDARTAPI cudaGraphInstantiate(cudaGraphExec_t *exec, cudaGraph_t graph,
+                                           unsigned long long flags)
+{
+    return cudaGraphInstantiateWithFlags(exec, graph, flags);
+}
+
+cudaError_t CUDARTAPI cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t stream)
+{
+    DRIVER_GRAPH_CALL(cuGraphLaunch(exec, stream));
+}
+
+cudaError_t CUDARTAPI cudaGraphExecDestroy(cudaGraphExec_t exec)
+{
+    DRIVER_GRAPH_CALL(cuGraphExecDestroy(exec));
+}
+cudaError_t CUDARTAPI cudaGraphExecUpdate(cudaGraphExec_t exec, cudaGraph_t graph,
+                                         cudaGraphExecUpdateResultInfo *info)
+{
+    if (!info)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    CUgraphExecUpdateResultInfo driver_info;
+    error = from_driver(cuGraphExecUpdate_v2(exec, graph, &driver_info));
+    *info = (cudaGraphExecUpdateResultInfo){
+        .result = (enum cudaGraphExecUpdateResult)driver_info.result,
+        .errorNode = driver_info.errorNode,
+        .errorFromNode = driver_info.errorFromNode
+    };
+    return remember_error(error);
+}
+#undef DRIVER_GRAPH_CALL
+
+cudaError_t CUDARTAPI cudaStreamBeginCapture_ptsz(cudaStream_t stream, enum cudaStreamCaptureMode mode)
+{
+    return cudaStreamBeginCapture(stream ? stream : cudaStreamPerThread, mode);
+}
+
+cudaError_t CUDARTAPI cudaStreamEndCapture_ptsz(cudaStream_t stream, cudaGraph_t *graph)
+{
+    return cudaStreamEndCapture(stream ? stream : cudaStreamPerThread, graph);
+}
+
+cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v2_ptsz(
+    cudaStream_t stream, enum cudaStreamCaptureStatus *status,
+    unsigned long long *id, cudaGraph_t *graph,
+    const cudaGraphNode_t **dependencies, size_t *dependency_count)
+{
+    return cudaStreamGetCaptureInfo_v2(stream ? stream : cudaStreamPerThread, status, id,
+                                       graph, dependencies, dependency_count);
+}
+
+cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v3_ptsz(
+    cudaStream_t stream, enum cudaStreamCaptureStatus *status,
+    unsigned long long *id, cudaGraph_t *graph, const cudaGraphNode_t **dependencies,
+    const cudaGraphEdgeData **edge_data, size_t *dependency_count)
+{
+    return cudaStreamGetCaptureInfo_v3(stream ? stream : cudaStreamPerThread, status, id,
+                                       graph, dependencies, edge_data, dependency_count);
+}
+
+cudaError_t CUDARTAPI cudaStreamIsCapturing_ptsz(cudaStream_t stream, enum cudaStreamCaptureStatus *status)
+{
+    return cudaStreamIsCapturing(stream ? stream : cudaStreamPerThread, status);
+}
+
+cudaError_t CUDARTAPI cudaGraphLaunch_ptsz(cudaGraphExec_t exec, cudaStream_t stream)
+{
+    return cudaGraphLaunch(exec, stream ? stream : cudaStreamPerThread);
 }
 
 cudaError_t CUDARTAPI cudaStreamGetFlags(cudaStream_t stream,
@@ -1023,6 +1209,16 @@ const char *CUDARTAPI cudaGetErrorName(cudaError_t error)
     case cudaErrorInvalidKernelImage: return "cudaErrorInvalidKernelImage";
     case cudaErrorInvalidResourceHandle: return "cudaErrorInvalidResourceHandle";
     case cudaErrorNotSupported: return "cudaErrorNotSupported";
+    case cudaErrorIllegalState: return "cudaErrorIllegalState";
+    case cudaErrorStreamCaptureUnsupported: return "cudaErrorStreamCaptureUnsupported";
+    case cudaErrorStreamCaptureInvalidated: return "cudaErrorStreamCaptureInvalidated";
+    case cudaErrorStreamCaptureMerge: return "cudaErrorStreamCaptureMerge";
+    case cudaErrorStreamCaptureUnmatched: return "cudaErrorStreamCaptureUnmatched";
+    case cudaErrorStreamCaptureUnjoined: return "cudaErrorStreamCaptureUnjoined";
+    case cudaErrorStreamCaptureIsolation: return "cudaErrorStreamCaptureIsolation";
+    case cudaErrorStreamCaptureImplicit: return "cudaErrorStreamCaptureImplicit";
+    case cudaErrorCapturedEvent: return "cudaErrorCapturedEvent";
+    case cudaErrorGraphExecUpdateFailure: return "cudaErrorGraphExecUpdateFailure";
     case cudaErrorUnknown: return "cudaErrorUnknown";
     default: return "unrecognized error code";
     }
@@ -1052,6 +1248,21 @@ const char *CUDARTAPI cudaGetErrorString(cudaError_t error)
     case cudaErrorInvalidKernelImage: return "the kernel image is not a supported cubin";
     case cudaErrorInvalidResourceHandle: return "a CUDA resource handle is invalid";
     case cudaErrorNotSupported: return "the requested CUDA Runtime API operation is not supported";
+    case cudaErrorIllegalState:
+    case cudaErrorStreamCaptureUnsupported:
+    case cudaErrorStreamCaptureInvalidated:
+    case cudaErrorStreamCaptureMerge:
+    case cudaErrorStreamCaptureUnmatched:
+    case cudaErrorStreamCaptureUnjoined:
+    case cudaErrorStreamCaptureIsolation:
+    case cudaErrorStreamCaptureImplicit:
+    case cudaErrorCapturedEvent:
+    case cudaErrorGraphExecUpdateFailure:
+    {
+        const char *description = NULL;
+        (void)cuGetErrorString((CUresult)error, &description);
+        return description;
+    }
     case cudaErrorUnknown: return "the NVK backend reported an unknown error";
     default: return "unrecognized error code";
     }

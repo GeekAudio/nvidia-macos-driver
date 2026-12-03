@@ -66,6 +66,9 @@ int main(void)
   cudaEvent_t convolution_finished = NULL;
   cublasHandle_t blas = NULL;
   cudnnHandle_t dnn = NULL;
+  cudnnActivationDescriptor_t activation = NULL;
+  cudaGraph_t graph = NULL;
+  cudaGraphExec_t graph_exec = NULL;
   cudnnTensorDescriptor_t input_desc = NULL;
   cudnnFilterDescriptor_t filter_desc = NULL;
   cudnnConvolutionDescriptor_t convolution_desc = NULL;
@@ -156,9 +159,39 @@ int main(void)
 
   printf("PASS two-stream event dependency: cuBLAS GEMM -> cuDNN forward "
          "on four guarded values\n");
+  CUDNN_REQUIRE(cudnnCreateActivationDescriptor(&activation));
+  CUDNN_REQUIRE(cudnnSetActivationDescriptor(
+      activation, CUDNN_ACTIVATION_RELU, CUDNN_PROPAGATE_NAN, 0.0));
+
+  CUDA_REQUIRE(cudaStreamBeginCapture(stream_gemm, cudaStreamCaptureModeGlobal));
+  CUBLAS_REQUIRE(cublasSgemm_v2(blas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                2, 2, 2, &alpha, device_left, 2,
+                                device_right, 2, &beta, device_gemm, 2));
+  CUDA_REQUIRE(cudaEventRecord(gemm_finished, stream_gemm));
+  CUDA_REQUIRE(cudaStreamWaitEvent(stream_conv, gemm_finished, 0));
+  CUDNN_REQUIRE(cudnnActivationForward(dnn, activation, &alpha, input_desc,
+                                        device_gemm, &beta, input_desc, device_output));
+  CUDA_REQUIRE(cudaEventRecord(convolution_finished, stream_conv));
+  CUDA_REQUIRE(cudaStreamWaitEvent(stream_gemm, convolution_finished, 0));
+  CUDA_REQUIRE(cudaStreamEndCapture(stream_gemm, &graph));
+  CUDA_REQUIRE(cudaGraphInstantiateWithFlags(&graph_exec, graph, 0));
+  CUDA_REQUIRE(cudaGraphLaunch(graph_exec, stream_conv));
+  CUDA_REQUIRE(cudaStreamSynchronize(stream_conv));
+  CUDA_REQUIRE(cudaMemcpy(output, device_output_allocation, sizeof(output),
+                           cudaMemcpyDeviceToHost));
+  REQUIRE(output[0] == guard && output[5] == guard, "CUDA Graph output guards");
+  for (size_t i = 0; i < 4; ++i)
+    REQUIRE(output[i + 1] == expected[i] * 0.5f, "CUDA Graph GEMM and activation result");
+  puts("PASS CUDA Graph replay: cuBLAS GEMM -> cuDNN ReLU on four guarded values");
   success = 1;
 
 cleanup:
+  if (graph_exec)
+    (void)cudaGraphExecDestroy(graph_exec);
+  if (graph)
+    (void)cudaGraphDestroy(graph);
+  if (activation)
+    (void)cudnnDestroyActivationDescriptor(activation);
   if (dnn)
     (void)cudnnDestroy(dnn);
   if (blas)

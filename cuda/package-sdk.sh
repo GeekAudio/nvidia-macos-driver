@@ -375,6 +375,7 @@ required_build_files=(
     runtime_launch_config
     legacy_argument_sizes
     stream_events
+    cuda_graph
     library_streams
     async_memory
     fft
@@ -522,6 +523,9 @@ copy_source cuda/kernels/legacy_argument_sizes.sm_86.cubin cuda/kernels/legacy_a
 copy_source cuda/kernels/legacy_argument_sizes.sm_86.nvfatbin cuda/kernels/legacy_argument_sizes.sm_86.nvfatbin
 copy_source cuda/kernels/rebuild-legacy-argument-sizes.sh cuda/kernels/rebuild-legacy-argument-sizes.sh 755
 copy_source cuda/tests/stream_events.cu tests/stream_events.cu
+copy_source cuda/tests/cuda_graph.c tests/cuda_graph.c
+copy_source cuda/cuda_graph.c cuda/cuda_graph.c
+copy_source cuda/cuda_graph_internal.h cuda/cuda_graph_internal.h
 copy_source cuda/tests/library_streams.c tests/library_streams.c
 copy_source cuda/tests/async_memory.cu tests/async_memory.cu
 copy_source cuda/tests/fft.c tests/fft.c
@@ -1096,6 +1100,8 @@ and strided-batch SpMM, cuFFT single-precision 1D transforms, a limited
 NVRTC-compatible compiler API, and cuDNN-compatible FP32 convolution, pooling,
 softmax and operation graphs. A limited nvJitLink API
 adapter supports PTX linking and device-LTO linking through an isolated worker.
+CUDA Graph supports selected kernel and memory nodes, event-linked stream
+capture, executable update and replay.
 It is for native x86_64 macOS host programs that load compatible NVIDIA sm_86 cubins. Its GPU
 backend is a native NVIDIA NVK Vulkan ICD. An SDK-local renderer may be a
 self-built NVK build or the separately identified official NullMoth v3.1
@@ -1161,6 +1167,7 @@ From this extracted directory, run:
   ./bin/cudnn_graph
   ./bin/clang_host_vector_add
   ./bin/stream_events
+  ./bin/cuda_graph ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/library_streams
   ./bin/async_memory
   ./bin/fft
@@ -1661,6 +1668,7 @@ for relative_file in \
     bin/nvvm_vector \
     bin/driver_link \
     bin/driver_proc_address \
+    bin/cuda_graph \
     bin/cudnn_batchnorm \
     bin/cudnn_pooling \
     bin/libcublasLt_nvk.dylib \
@@ -1740,6 +1748,9 @@ for relative_file in \
     tests/driver_link.c \
     cuda/driver_entrypoints.c \
     tests/driver_proc_address.c \
+    tests/cuda_graph.c \
+    cuda/cuda_graph.c \
+    cuda/cuda_graph_internal.h \
     cuda/nvrtc_api.c \
     cuda/nvrtc_transport.c \
     cuda/nvrtc_compile_internal.h \

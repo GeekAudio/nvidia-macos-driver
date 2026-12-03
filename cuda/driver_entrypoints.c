@@ -118,6 +118,75 @@ CUresult cuMemsetD8_v2_ptds(CUdeviceptr dst, unsigned char value, size_t bytes)
     return cuMemsetD8_v2(dst, value, bytes);
 }
 
+CUresult cuStreamBeginCapture(CUstream stream)
+{
+    return cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_GLOBAL);
+}
+CUresult cuStreamBeginCapture_ptsz(CUstream stream) { return cuStreamBeginCapture(per_thread(stream)); }
+CUresult cuStreamBeginCapture_v2_ptsz(CUstream stream, CUstreamCaptureMode mode)
+{
+    return cuStreamBeginCapture_v2(per_thread(stream), mode);
+}
+CUresult cuStreamEndCapture_ptsz(CUstream stream, CUgraph *graph)
+{
+    return cuStreamEndCapture(per_thread(stream), graph);
+}
+CUresult cuStreamIsCapturing_ptsz(CUstream stream, CUstreamCaptureStatus *status)
+{
+    return cuStreamIsCapturing(per_thread(stream), status);
+}
+CUresult cuStreamGetCaptureInfo(CUstream stream, CUstreamCaptureStatus *status, unsigned long long *id)
+{
+    return cuStreamGetCaptureInfo_v2(stream, status, id, NULL, NULL, NULL);
+}
+CUresult cuStreamGetCaptureInfo_ptsz(CUstream stream, CUstreamCaptureStatus *status, unsigned long long *id)
+{
+    return cuStreamGetCaptureInfo(per_thread(stream), status, id);
+}
+CUresult cuStreamGetCaptureInfo_v2_ptsz(CUstream stream, CUstreamCaptureStatus *status,
+    unsigned long long *id, CUgraph *graph, const CUgraphNode **dependencies, size_t *count)
+{
+    return cuStreamGetCaptureInfo_v2(per_thread(stream), status, id, graph, dependencies, count);
+}
+CUresult cuStreamGetCaptureInfo_v3_ptsz(CUstream stream, CUstreamCaptureStatus *status,
+    unsigned long long *id, CUgraph *graph, const CUgraphNode **dependencies,
+    const CUgraphEdgeData **edge_data, size_t *count)
+{
+    return cuStreamGetCaptureInfo_v3(per_thread(stream), status, id, graph, dependencies,
+                                     edge_data, count);
+}
+CUresult cuGraphLaunch_ptsz(CUgraphExec exec, CUstream stream)
+{
+    return cuGraphLaunch(exec, per_thread(stream));
+}
+CUresult cuGraphInstantiate_v2(CUgraphExec *exec, CUgraph graph, CUgraphNode *error_node,
+                               char *log, size_t bytes)
+{
+    if (error_node)
+        *error_node = NULL;
+    if (log && bytes)
+        log[0] = 0;
+    return cuGraphInstantiateWithFlags(exec, graph, 0);
+}
+CUresult cuGraphInstantiate(CUgraphExec *exec, CUgraph graph, CUgraphNode *error_node,
+                            char *log, size_t bytes)
+{
+    return cuGraphInstantiate_v2(exec, graph, error_node, log, bytes);
+}
+
+CUresult cuGraphExecUpdate(CUgraphExec exec, CUgraph graph, CUgraphNode *error_node,
+                           CUgraphExecUpdateResult *out)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUgraphExecUpdateResultInfo info;
+    CUresult status = cuGraphExecUpdate_v2(exec, graph, &info);
+    *out = info.result;
+    if (error_node)
+        *error_node = info.errorNode;
+    return status;
+}
+
 typedef struct {
     const char *base;
     const char *exported;
@@ -175,6 +244,20 @@ static const Entry entries[] = {
     API(cuGetErrorString, 6000),
     API(cuGetProcAddress, 11030),
     VERSIONED(cuGetProcAddress, cuGetProcAddress_v2, 12000),
+    API(cuGraphAddEmptyNode, 10000),
+    API(cuGraphCreate, 10000),
+    API(cuGraphDestroy, 10000),
+    API(cuGraphExecDestroy, 10000),
+    API(cuGraphExecUpdate, 10020),
+    VERSIONED(cuGraphExecUpdate, cuGraphExecUpdate_v2, 12000),
+    API(cuGraphGetEdges, 10000),
+    VERSIONED(cuGraphGetEdges, cuGraphGetEdges_v2, 12030),
+    API(cuGraphGetNodes, 10000),
+    API(cuGraphInstantiate, 10000),
+    VERSIONED(cuGraphInstantiate, cuGraphInstantiate_v2, 11000),
+    VERSIONED(cuGraphInstantiate, cuGraphInstantiateWithFlags, 11040),
+    STREAM(cuGraphLaunch, cuGraphLaunch, 10000, cuGraphLaunch_ptsz),
+    API(cuGraphNodeGetType, 10000),
     API(cuInit, 2000),
     STREAM(cuLaunchKernel, cuLaunchKernel, 4000, cuLaunchKernel_ptsz),
     VERSIONED(cuLinkAddData, cuLinkAddData_v2, 6050),
@@ -208,16 +291,24 @@ static const Entry entries[] = {
     API(cuModuleLoadDataEx, 2010),
     API(cuModuleUnload, 2000),
     API(cuPointerGetAttribute, 4000),
+    STREAM(cuStreamBeginCapture, cuStreamBeginCapture, 10000, cuStreamBeginCapture_ptsz),
+    STREAM(cuStreamBeginCapture, cuStreamBeginCapture_v2, 10010, cuStreamBeginCapture_v2_ptsz),
     API(cuStreamCreate, 2000),
     API(cuStreamCreateWithPriority, 5050),
     VERSIONED(cuStreamDestroy, cuStreamDestroy_v2, 4000),
+    STREAM(cuStreamEndCapture, cuStreamEndCapture, 10000, cuStreamEndCapture_ptsz),
+    STREAM(cuStreamGetCaptureInfo, cuStreamGetCaptureInfo, 10010, cuStreamGetCaptureInfo_ptsz),
+    STREAM(cuStreamGetCaptureInfo, cuStreamGetCaptureInfo_v2, 11030, cuStreamGetCaptureInfo_v2_ptsz),
+    STREAM(cuStreamGetCaptureInfo, cuStreamGetCaptureInfo_v3, 12030, cuStreamGetCaptureInfo_v3_ptsz),
     STREAM(cuStreamGetCtx, cuStreamGetCtx, 9020, cuStreamGetCtx_ptsz),
     STREAM(cuStreamGetCtx, cuStreamGetCtx_v2, 12050, cuStreamGetCtx_v2_ptsz),
     STREAM(cuStreamGetFlags, cuStreamGetFlags, 5050, cuStreamGetFlags_ptsz),
     STREAM(cuStreamGetPriority, cuStreamGetPriority, 5050, cuStreamGetPriority_ptsz),
+    STREAM(cuStreamIsCapturing, cuStreamIsCapturing, 10000, cuStreamIsCapturing_ptsz),
     STREAM(cuStreamQuery, cuStreamQuery, 2000, cuStreamQuery_ptsz),
     STREAM(cuStreamSynchronize, cuStreamSynchronize, 2000, cuStreamSynchronize_ptsz),
-    STREAM(cuStreamWaitEvent, cuStreamWaitEvent, 3020, cuStreamWaitEvent_ptsz)
+    STREAM(cuStreamWaitEvent, cuStreamWaitEvent, 3020, cuStreamWaitEvent_ptsz),
+    API(cuThreadExchangeStreamCaptureMode, 10010)
 };
 
 CUresult cuGetProcAddress_v2(const char *symbol, void **function, int version,

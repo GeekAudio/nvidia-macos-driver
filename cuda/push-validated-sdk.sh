@@ -59,9 +59,24 @@ tree=$(index_git write-tree)
 if [[ $tree == "$(git -C "$repo" rev-parse "$parent^{tree}")" && $previous == "$commit" ]]; then
   publication=$parent
 else
-  publication=$(git -C "$repo" commit-tree "$tree" -p "$parent" \
-    -m "Publish Hackintosh-cuda source ${commit:0:12}" \
-    -m "CUDA-Source-Commit: $commit")
+  subject=$(git -C "$repo" show -s --format=%s "$snapshot")
+  body=$(git -C "$repo" show -s --format=%b "$snapshot")
+  publication=$(
+    {
+      printf '%s\n\n' "$subject"
+      if [[ -n $body ]]; then
+        printf '%s\n\n' "$body"
+      else
+        printf 'Publish the source and verification fixtures for this validated SDK snapshot.\n\n'
+      fi
+      if [[ -n $previous && $previous != "$snapshot" ]]; then
+        printf 'Source changes\n\n'
+        git -C "$repo" log --first-parent --reverse --format='- %s' "$previous..$snapshot"
+        printf '\n'
+      fi
+      printf 'CUDA-Source-Commit: %s\n' "$commit"
+    } | git -C "$repo" commit-tree "$tree" -p "$parent"
+  )
 fi
 git -C "$repo" -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
   push "$remote" "$publication:$branch"

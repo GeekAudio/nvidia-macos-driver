@@ -14,12 +14,19 @@ extern "C" {
 typedef struct cusolverDnContext *cusolverDnHandle_t;
 typedef struct cusolverDnParams *cusolverDnParams_t;
 
+typedef enum {
+    CUSOLVERDN_GETRF = 0,
+    CUSOLVERDN_POTRF = 1
+} cusolverDnFunction_t;
+
 cusolverStatus_t CUSOLVERAPI cusolverDnCreate(cusolverDnHandle_t *handle);
 cusolverStatus_t CUSOLVERAPI cusolverDnDestroy(cusolverDnHandle_t handle);
 cusolverStatus_t CUSOLVERAPI cusolverDnSetStream(cusolverDnHandle_t handle, cudaStream_t stream);
 cusolverStatus_t CUSOLVERAPI cusolverDnGetStream(cusolverDnHandle_t handle, cudaStream_t *stream);
 cusolverStatus_t CUSOLVERAPI cusolverDnCreateParams(cusolverDnParams_t *params);
 cusolverStatus_t CUSOLVERAPI cusolverDnDestroyParams(cusolverDnParams_t params);
+cusolverStatus_t CUSOLVERAPI cusolverDnSetAdvOptions(
+    cusolverDnParams_t params, cusolverDnFunction_t function, cusolverAlgMode_t algorithm);
 
 cusolverStatus_t CUSOLVERAPI cusolverDnSpotrf_bufferSize(
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, float *a, int lda, int *lwork);
@@ -64,6 +71,50 @@ cusolverStatus_t CUSOLVERAPI cusolverDnPotrs(
     cusolverDnHandle_t handle, cusolverDnParams_t params, cublasFillMode_t uplo, int64_t n,
     int64_t nrhs, cudaDataType type_a, const void *a, int64_t lda, cudaDataType type_b,
     void *b, int64_t ldb, int *info);
+
+cusolverStatus_t CUSOLVERAPI cusolverDnSgetrf_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, float *a, int lda, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnDgetrf_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, double *a, int lda, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnSgetrf(
+    cusolverDnHandle_t handle, int m, int n, float *a, int lda,
+    float *workspace, int *pivots, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnDgetrf(
+    cusolverDnHandle_t handle, int m, int n, double *a, int lda,
+    double *workspace, int *pivots, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnSgetrs(
+    cusolverDnHandle_t handle, cublasOperation_t trans, int n, int nrhs,
+    const float *a, int lda, const int *pivots, float *b, int ldb, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnDgetrs(
+    cusolverDnHandle_t handle, cublasOperation_t trans, int n, int nrhs,
+    const double *a, int lda, const int *pivots, double *b, int ldb, int *info);
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXgetrf_bufferSize(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int64_t m, int64_t n,
+    cudaDataType type_a, const void *a, int64_t lda, cudaDataType compute_type,
+    size_t *device_workspace_bytes, size_t *host_workspace_bytes);
+cusolverStatus_t CUSOLVERAPI cusolverDnXgetrf(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int64_t m, int64_t n,
+    cudaDataType type_a, void *a, int64_t lda, int64_t *pivots, cudaDataType compute_type,
+    void *device_workspace, size_t device_workspace_bytes,
+    void *host_workspace, size_t host_workspace_bytes, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnXgetrs(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, cublasOperation_t trans,
+    int64_t n, int64_t nrhs, cudaDataType type_a, const void *a, int64_t lda,
+    const int64_t *pivots, cudaDataType type_b, void *b, int64_t ldb, int *info);
+
+cusolverStatus_t CUSOLVERAPI cusolverDnGetrf_bufferSize(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int64_t m, int64_t n,
+    cudaDataType type_a, const void *a, int64_t lda, cudaDataType compute_type,
+    size_t *workspace_bytes);
+cusolverStatus_t CUSOLVERAPI cusolverDnGetrf(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int64_t m, int64_t n,
+    cudaDataType type_a, void *a, int64_t lda, int64_t *pivots, cudaDataType compute_type,
+    void *workspace, size_t workspace_bytes, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnGetrs(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, cublasOperation_t trans,
+    int64_t n, int64_t nrhs, cudaDataType type_a, const void *a, int64_t lda,
+    const int64_t *pivots, cudaDataType type_b, void *b, int64_t ldb, int *info);
 
 #ifdef __cplusplus
 }

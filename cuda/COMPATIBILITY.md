@@ -21,7 +21,7 @@ NVIDIA identifies CUDA 10.2 as the final CUDA Toolkit release for macOS. Current
 | cuBLASLt-compatible library (`libcublasLt_nvk.dylib`) | 16 exported cuBLASLt entry points for handles, matrix layouts, matmul descriptors/preferences, one heuristic candidate, and matrix multiplication. The GEMM path uses a dedicated `sm_86` image. | A/B must share FP32, FP16, or BF16 type; C/D must share a type that matches A/B or is FP32. It supports FP32 compute/scale, row/column-major 2D layouts, transpose, strided batches and documented broadcasting, default epilogue, host scalar mode, and one zero-workspace algorithm. Other compute/scale modes, types, epilogues, pointer modes, batch modes, preferences, and algorithms are unsupported. |
 | cuDNN-compatible library (`libcudnn_nvk.dylib`) | Legacy cuDNN 9 C subset for FP32/FP16/BF16 convolution forward, backward-data, backward-filter and backward-bias, with v7 algorithm queries and timed Find and FindEx; FP32 Softmax forward/backward; FP32 rank-4 activations, FP32/FP16/BF16 2D and 3D pooling forward/backward, and FP32 batch normalization inference, training and backward. A limited Backend C graph path supports convolution, matmul, pointwise ADD/MUL/ReLU, 2D and 3D resample pooling, and batch normalization inference and training forward/backward. Convolution uses rank-4 or rank-5 data with positive nonoverlapping strides and packed OIHW/OHWI or OIDHW/ODHWI filters. Legacy descriptors use symmetric padding. Backend plans support distinct pre/post padding and infer groups from tensor shapes. Matmul supports FP32 ranks 2–4, row- or column-major final matrix axes with positive nonoverlapping strides and optional pitch, and broadcast leading batch axes. Pointwise ADD/MUL/ReLU supports rank-3 through rank-5 outputs with nonoverlapping strides, broadcast inputs and independent FP32, FP16 or BF16 storage. Heuristic A/INSTANT and engine index 0 produce plans with virtual intermediates, aligned workspace, and variant packs. | Backend C hardware checks covered a shuffled conv+bias+ReLU graph (90 outputs), standalone backward-data (32), backward-filter (54), rank-2 matmul (4), rank-3 broadcast/transposed/pitched matmul (8), rank-3 interleaved output batches (12), and rank-4 two-axis broadcast matmul+bias+ReLU (24). Mismatched shapes/types, nonzero matmul padding, undersized spans, aliasing, pointer-range errors, and colliding output batches were rejected. Legacy activation passed the RTX 3080 ReLU forward/backward tests for NCHW/NHWC strides, alpha/beta, NaN policies, signed zeros, zero-beta NaN targets, exact in-place aliases, and pre-write rejection; all CPU-reference values matched exactly. Sigmoid, tanh, clipped ReLU, ELU and Swish passed the forward and gradient cases below. Standalone IDENTITY, non-FP32 data, and layouts outside the positive-stride rank-4 subset are unsupported. The graph API remains FP32 for matmul and its documented layouts/zero-padding only; dynamic shapes, run-only intermediates, other engine indices, and the full cuDNN training ecosystem are not implemented or established. |
 | cuFFT-compatible library (`libcufft_nvk.dylib`) | FP32 `cufftPlan1d`, `cufftSetStream`, `cufftExecC2C`, `cufftExecR2C`, `cufftExecC2R`, and `cufftDestroy`. Supports contiguous batches, in-place and out-of-place transforms, radix-2 lengths, and direct DFT for non-power-of-two lengths through 512. | Tested lengths include 1, 7, 15, 16, 511, and 65,536. Radix-2 plan sizes are bounded by device allocation, grid, and 32-bit kernel indexing limits. One-dimensional single precision only. Double precision, multidimensional plans, other cuFFT APIs, and non-power-of-two lengths above 512 are unsupported. |
-| cuSOLVER-compatible library (`libcusolver_nvk.dylib`) | Dense real FP32/FP64 Cholesky factorization and solve via typed, X, and deprecated generic calls. Supports upper/lower factors, padded column-major arrays, multiple right-hand sides, and handle streams. | The version query identifies the cuSOLVER 11.7.5 reference ABI. The local kernels use zero external workspace and support a single dense matrix per call. Batched factorization, complex types, LU, QR, SVD, and eigensolvers remain open. |
+| cuSOLVER-compatible library (`libcusolver_nvk.dylib`) | Real FP32/FP64 Cholesky and LU via typed, X, and deprecated generic calls. LU covers rectangular factorization with optional partial pivoting and square solves in N/T/C modes. Both support padded column-major arrays, multiple right-hand sides, and handle streams. | The version query identifies the cuSOLVER 11.7.5 reference ABI. The local kernels use zero external workspace and support a single dense matrix per call. Batched factorization, complex types, QR, SVD, and eigensolvers remain open. |
 | cuSPARSE-compatible library (`libcusparse_nvk.dylib`) | Generic FP32 and FP64 CSR and CSC SpMV and SpMM. Each index array can use signed 32- or 64-bit storage. Supports zero- and one-based indices, host and device scalars, transpose (including real conjugate-transpose), and zero external workspace. SpMM accepts dense row- and column-major operands with optional padding, strided CSR and dense batches, and singleton input broadcast. | Native macOS clients built against NVIDIA cuSPARSE 12.5.10.65 and CUDA 12.9 headers. RTX 3080 tests cover numeric results, output guards, rejected short or overlapping outputs, and event-ordered device scalars. Scatter uses atomics and permits floating-point order variation. |
 
 ### CUDA application paths exercised on GA102
@@ -240,6 +240,39 @@ uses one thread block. Performance for large matrices is uncharacterized.
 The solver handle and its loaded module must stay live through graph
 replay.
 [Hardware test](tests/cusolver_cholesky.c) · [NVIDIA cuSOLVER 12.9.2](https://docs.nvidia.com/cuda/archive/12.9.2/cusolver/index.html)
+
+### cuSOLVER dense LU
+
+The typed `cusolverDn{S,D}getrf_bufferSize`, `getrf`, and `getrs` calls
+and their X and deprecated generic equivalents launch four native
+`sm_86` kernels. GETRF overwrites an M×N column-major array with L and U.
+It stores `min(M,N)` one-based row pivots in device memory, using 32-bit
+indices for the typed API and 64-bit indices for the generic APIs. Passing
+a null pivot array selects unpivoted factorization. A singular matrix
+reports the first zero pivot in `devInfo`.
+
+GETRS overwrites multiple right-hand sides using the supplied square LU
+factor. It supports N, T, and real C operations. The pivot input may be
+null for a factorization without row swaps. The GPU checks pivot ranges
+before any writes to B. Both operations preserve leading-dimension padding
+and route work to the handle stream. The workspace queries report zero.
+`cusolverDnSetAdvOptions` accepts `CUSOLVER_ALG_0`; alternate algorithms
+and complex data remain open.
+
+Clients compiled with the NVIDIA cuSOLVER 11.7.5.82 headers verified the
+typed, X, and deprecated APIs on the RTX 3080 against CPU references for
+P·A = L·U and known X. The tests used 5×7 and 7×5 factorization, and square
+solves with 131 right-hand sides, including an FP64 137×137 system and two
+CUDA Graph replays. They checked event-ordered transfers, pivot indexing,
+padding, the singular pivot, and malformed device pivot arrays with all
+right-hand sides preserved.
+[Hardware test](tests/cusolver_lu.c) · [NVIDIA XGETRF](https://docs.nvidia.com/cuda/archive/12.9.2/cusolver/index.html#cusolverdnxgetrf)
+
+The NVIDIA typed and X examples also ran with the expected solution.
+The typed example used no pivots. The X example used partial pivoting
+and returned `info = 0` and pivots `[3, 3, 3]`. The macOS builds
+removed the final `cudaDeviceReset()` call from both samples.
+[Typed example](https://github.com/NVIDIA/CUDALibrarySamples/blob/6b378d54ad7dad3ce79b84339189b2c403582fd9/cuSOLVER/getrf/cusolver_getrf_example.cu) · [X example](https://github.com/NVIDIA/CUDALibrarySamples/blob/6b378d54ad7dad3ce79b84339189b2c403582fd9/cuSOLVER/Xgetrf/cusolver_Xgetrf_example.cu)
 
 ### cuSPARSE SpMV hardware validation
 

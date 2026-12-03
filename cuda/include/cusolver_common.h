@@ -28,6 +28,12 @@ typedef enum {
     CUSOLVER_STATUS_INVALID_LICENSE = 11
 } cusolverStatus_t;
 
+typedef enum {
+    CUSOLVER_ALG_0 = 0,
+    CUSOLVER_ALG_1 = 1,
+    CUSOLVER_ALG_2 = 2
+} cusolverAlgMode_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif

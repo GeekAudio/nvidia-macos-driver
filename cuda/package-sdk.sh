@@ -385,6 +385,7 @@ required_build_files=(
     cusparse_spmv
     cusparse_spmm
     cusolver_cholesky
+    cusolver_lu
     make_nvfatbin
     host_register
 )
@@ -548,6 +549,7 @@ copy_source cuda/tests/cusparse_spmm.c tests/cusparse_spmm.c
 copy_source cuda/tests/cusparse_test_util.h tests/cusparse_test_util.h
 copy_source cuda/cusparse_api.c cuda/cusparse_api.c
 copy_source cuda/tests/cusolver_cholesky.c tests/cusolver_cholesky.c
+copy_source cuda/tests/cusolver_lu.c tests/cusolver_lu.c
 copy_source cuda/cusolver_api.c cuda/cusolver_api.c
 copy_source cuda/tests/clang_host_compat.h tests/clang_host_compat.h
 copy_source cuda/tests/make_nvfatbin.c tests/make_nvfatbin.c
@@ -669,6 +671,10 @@ for component in cholesky_abi.h cholesky.cu cholesky.ptx cholesky.sm_86.cubin RE
 done
 copy_source cuda/kernels/cusolver/rebuild-cholesky.sh \
     cuda/kernels/cusolver/rebuild-cholesky.sh 755
+for component in lu_abi.h lu.cu lu.ptx lu.sm_86.cubin; do
+    copy_source "cuda/kernels/cusolver/$component" "cuda/kernels/cusolver/$component"
+done
+copy_source cuda/kernels/cusolver/rebuild-lu.sh cuda/kernels/cusolver/rebuild-lu.sh 755
 copy_source dlss/elfhost.c dlss/elfhost.c
 copy_source dlss/elfhost.h dlss/elfhost.h
 copy_source dlss/lnxlibc.c dlss/lnxlibc.c
@@ -1162,6 +1168,21 @@ for precision in s d; do
         --ptx "$cusolver_fixture.ptx" --cubin "$cusolver_fixture.sm_86.cubin" ||
         fail "cuSOLVER ${precision}potrs PTX/cubin ABI verification failed"
 done
+lu_fixture="$REPO_ROOT/cuda/kernels/cusolver/lu"
+verify_sha256 "$lu_fixture.ptx" 80d25b9565b90605243894371a9eac5a640340fd80fbc17664719600531eb578
+verify_sha256 "$lu_fixture.sm_86.cubin" 213e849eaebf357b8193f726335b8e8d8ef4c0fd50e77114af416797527142eb
+for precision in s d; do
+    verify_nvptx_fixture "$lu_fixture.ptx" "nvk_cusolver_${precision}getrf" 8
+    verify_nvptx_fixture "$lu_fixture.ptx" "nvk_cusolver_${precision}getrs" 8
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "nvk_cusolver_${precision}getrf" --parameter-size 40 \
+        --ptx "$lu_fixture.ptx" --cubin "$lu_fixture.sm_86.cubin" ||
+        fail "cuSOLVER ${precision}getrf PTX/cubin ABI verification failed"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "nvk_cusolver_${precision}getrs" --parameter-size 56 \
+        --ptx "$lu_fixture.ptx" --cubin "$lu_fixture.sm_86.cubin" ||
+        fail "cuSOLVER ${precision}getrs PTX/cubin ABI verification failed"
+done
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cufft/fft_kernels.ptx" nvk_cufft_radix2_stage
 verify_sha256 "$REPO_ROOT/cuda/kernels/cufft/fft_kernels.sm_86.cubin" \
     35542b0494b8a64eb71912d033ddd3ea67e3b04ef95d179b7a744246d6b6bc4b
@@ -1292,14 +1313,16 @@ From this extracted directory, run:
   ./bin/cusparse_spmv
   ./bin/cusparse_spmm
   ./bin/cusolver_cholesky
+  ./bin/cusolver_lu
   ./bin/host_register ./cuda/kernels/vector_add.sm_86.cubin
 
 Each executable has an @loader_path runpath to the libraries in ./bin.
 The cuBLAS, cuDNN, cuFFT, cuSPARSE and cuSOLVER libraries find their default
 fixtures relative to the installed libraries. NVK_CUFFT_CUBIN,
-NVK_CUSPARSE_SPMV_CUBIN, NVK_CUSPARSE_SPMM_CUBIN and NVK_CUSOLVER_CUBIN
-override their respective image paths.
-Set NVK_CUSOLVER_CUBIN explicitly when running SDK workspace tests.
+NVK_CUSPARSE_SPMV_CUBIN, NVK_CUSPARSE_SPMM_CUBIN, NVK_CUSOLVER_CUBIN
+and NVK_CUSOLVER_LU_CUBIN override their respective image paths.
+Set NVK_CUSOLVER_CUBIN and NVK_CUSOLVER_LU_CUBIN explicitly when running SDK
+workspace tests.
 The driver library opens the NVK ICD directly. Selection priority is an
 explicit ICD path passed to context creation, CUDA_VK_ICD_LIBRARY, the SDK's
 ../renderer/libvulkan_nouveau.dylib when bundled, then
@@ -1837,9 +1860,11 @@ for relative_file in \
     bin/libcusolver_nvk.dylib \
     bin/libcusolver.dylib \
     bin/cusolver_cholesky \
+    bin/cusolver_lu \
     include/cusolver_common.h \
     include/cusolverDn.h \
     tests/cusolver_cholesky.c \
+    tests/cusolver_lu.c \
     cuda/cusolver_api.c \
     cuda/kernels/cusolver/cholesky.cu \
     cuda/kernels/cusolver/cholesky_abi.h \
@@ -1847,6 +1872,11 @@ for relative_file in \
     cuda/kernels/cusolver/cholesky.sm_86.cubin \
     cuda/kernels/cusolver/README.md \
     cuda/kernels/cusolver/rebuild-cholesky.sh \
+    cuda/kernels/cusolver/lu.cu \
+    cuda/kernels/cusolver/lu_abi.h \
+    cuda/kernels/cusolver/lu.ptx \
+    cuda/kernels/cusolver/lu.sm_86.cubin \
+    cuda/kernels/cusolver/rebuild-lu.sh \
     include/cublas_v2.h \
     cuda/kernels/cublaslt/README.md \
     cuda/kernels/cublaslt/gemm.cu \

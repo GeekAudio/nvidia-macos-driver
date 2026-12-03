@@ -1,4 +1,6 @@
-# cuSOLVER Cholesky device kernels
+# cuSOLVER device kernels
+
+## Cholesky
 
 This directory contains native GPU kernels for FP32/FP64 column-major
 Cholesky factorization (`potrf`) and solve (`potrs`). They are compiled for
@@ -39,3 +41,23 @@ Override `CLANG`, `LLC`, `PTXJIT`, `NVJITLINK`, `PTX_OUTPUT`, or
 `cholesky.ptx` and `cholesky.sm_86.cubin` and verifies each PTX entry and
 cubin parameter ABI. This host-side artifact check does not execute the
 kernels or establish numerical behavior on a GPU.
+
+## LU factorization and solve
+
+`lu_abi.h` defines the by-value arguments for `getrf` and `getrs`.
+GETRF uses one 128-thread block to select pivots, swap rows and update the
+trailing matrix. One thread per right-hand side performs the triangular
+solves and applies the pivots. Each solve block checks the factor diagonal
+and pivot indices before updating any right-hand side. Block zero writes
+the device info value.
+
+The factorization supports FP32 and FP64 matrices, rectangular extents,
+and both pivot index widths. Set the pivot address to zero to omit row
+swaps. The solve sets its transpose flag for both transposed and conjugate
+transposed real data. Logical matrix elements use column-major indexing;
+the GPU kernels preserve leading-dimension padding.
+
+Run `./cuda/kernels/cusolver/rebuild-lu.sh` with the toolchain above to
+rebuild and verify the LU fixture. As with Cholesky, this checks the
+generated images and parameter ABI. Run `make -C cuda test-cusolver-lu`
+with the NVK driver and RTX 3080 to validate the device results.

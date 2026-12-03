@@ -168,7 +168,7 @@ static cudnnStatus_t gatv2b_validate_context(cudaStream_t stream,
                                              CUcontext *context,
                                              CUdevice *device,
                                              bool *is_capturing) {
-  CUresult result = cuInit(0);
+  CUresult result = nvkCuRequireContextThread();
   if (result != CUDA_SUCCESS)
     return gatv2b_map_driver_error(result);
   CUcontext current = NULL;

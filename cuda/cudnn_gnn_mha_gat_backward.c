@@ -162,7 +162,7 @@ static cudnnStatus_t gatb_get_functions(
 static cudnnStatus_t gatb_validate_context(cudaStream_t stream,
                                            CUcontext *context,
                                            CUdevice *device) {
-  CUresult result = cuInit(0);
+  CUresult result = nvkCuRequireContextThread();
   if (result != CUDA_SUCCESS)
     return gatb_map_driver_error(result);
   CUcontext current = NULL;

@@ -215,9 +215,6 @@ struct cudnnContext {
   struct cudnnContext *next;
 };
 
-static pthread_mutex_t g_owner_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool g_owner_set;
-static pthread_t g_owner;
 static cudnnHandle_t g_handles;
 static cudnnTensorDescriptor_t g_tensors;
 static cudnnFilterDescriptor_t g_filters;
@@ -238,20 +235,11 @@ static cudnnStatus_t unload_activation_state(cudnnHandle_t handle);
 static cudnnStatus_t unload_pooling_state(cudnnHandle_t handle);
 
 static cudnnStatus_t require_owner(void) {
-  pthread_mutex_lock(&g_owner_lock);
-  if (!g_owner_set) {
-    CUresult result = cuInit(0);
-    if (result != CUDA_SUCCESS) {
-      pthread_mutex_unlock(&g_owner_lock);
-      return result == CUDA_ERROR_NOT_SUPPORTED ? CUDNN_STATUS_NOT_SUPPORTED
-                                                : CUDNN_STATUS_NOT_INITIALIZED;
-    }
-    g_owner = pthread_self();
-    g_owner_set = true;
-  }
-  bool is_owner = pthread_equal(g_owner, pthread_self()) != 0;
-  pthread_mutex_unlock(&g_owner_lock);
-  return is_owner ? CUDNN_STATUS_SUCCESS : CUDNN_STATUS_NOT_SUPPORTED;
+  CUresult result = nvkCuRequireContextThread();
+  if (result == CUDA_SUCCESS)
+    return CUDNN_STATUS_SUCCESS;
+  return result == CUDA_ERROR_NOT_SUPPORTED ? CUDNN_STATUS_NOT_SUPPORTED
+                                            : CUDNN_STATUS_NOT_INITIALIZED;
 }
 
 static cudnnStatus_t map_cuda_error(cudaError_t error) {

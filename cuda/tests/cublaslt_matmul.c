@@ -189,7 +189,7 @@ static int owner_thread_init_regression(void)
         return 0;
     if (!check_blas(cublasLtDestroy(owner_handle), "owner-thread cublasLtDestroy"))
         return 0;
-    puts("PASS cuBLASLt owner-thread order: cuInit on main, worker first call rejected, main create/destroy succeeds");
+    puts("PASS cuBLASLt owner-thread order: main context, worker first call rejected, main create/destroy succeeds");
     return 1;
 }
 
@@ -1158,11 +1158,8 @@ int main(void)
         },
     };
 
-    CUresult init_status = cuInit(0);
-    if (init_status != CUDA_SUCCESS) {
-        fprintf(stderr, "cuInit on main thread failed: %d\n", (int)init_status);
+    if (!check_cuda(cudaSetDevice(0), "initialize main CUDA context"))
         goto cleanup;
-    }
     if (!owner_thread_init_regression())
         goto cleanup;
     if (!check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create explicit stream") ||

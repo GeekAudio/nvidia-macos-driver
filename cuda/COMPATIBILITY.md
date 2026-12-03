@@ -11,7 +11,7 @@ NVIDIA identifies CUDA 10.2 as the final CUDA Toolkit release for macOS. Current
 | Component | Current scope | Limits |
 | --- | --- | --- |
 | GPU and device images | NVK imports compatible CUDA ELF cubins through `VK_NVX_binary_import`. Checked-in fixtures target `sm_86`. | Only the RTX 3080 `sm_86` path is hardware-tested. This Vulkan extension is not ratified, and cubin compatibility is specific to the image, NVK build, and GPU. |
-| CUDA Driver API (`libcuda_nvk.dylib`) | Device queries and UUID, one explicit context with supported scheduling flags plus the refcounted device primary context, current-context stack push/pop, `cuCtxGetId`, versioned Driver/Runtime lookup, ordinary context creation through three ABIs, both `cuStreamGetCtx` ABIs, metadata-backed `cuFuncGetAttribute`, module/function lookup, memory operations, and kernel launch using `kernelParams`. Explicit streams submit asynchronously; events track ordering and completion and can record GPU timestamps. The reported SM count comes from Vulkan `VK_NV_shader_sm_builtins` when available; PCI bus-ID lookup/roundtrip is supported. See [`cuda_subset.h`](cuda_subset.h). | Stateful Driver calls are restricted to the thread that first calls `cuInit`; only one explicit context can be live, though it can coexist with the primary context. Function attributes require supported cubin metadata and device-limit evidence; unavailable fields return `CUDA_ERROR_NOT_SUPPORTED`. If Vulkan cannot establish the SM count, the Driver attribute is unsupported and Runtime `multiProcessorCount` remains zero. `cuCtxDestroy_v2` destroys explicit contexts; Primary context flags and release support the CUDA 7 and CUDA 11 ABIs. The CUDA 7 flags call rejects an active context, and the last CUDA 7 release destroys the context even when it is current. The CUDA 11 release keeps a current context active until it is cleared or switched away. All streams share one hardware queue. Pinned-host allocation supports default and portable flags; mapped and write-combined modes are not implemented. This is not the complete Driver API. |
+| CUDA Driver API (`libcuda_nvk.dylib`) | Device queries and UUID, one explicit context with supported scheduling flags plus the refcounted device primary context, current-context stack push/pop, `cuCtxGetId`, versioned Driver/Runtime lookup, ordinary context creation through three ABIs, both `cuStreamGetCtx` ABIs, metadata-backed `cuFuncGetAttribute`, module/function lookup, memory operations, and kernel launch using `kernelParams`. Explicit streams submit asynchronously; events track ordering and completion and can record GPU timestamps. The reported SM count comes from Vulkan `VK_NV_shader_sm_builtins` when available; PCI bus-ID lookup/roundtrip is supported. See [`cuda_subset.h`](cuda_subset.h). | Initialization and physical device queries work from multiple host threads. Stateful Driver calls use a single owner thread. One explicit context can coexist with the primary context. Function attributes require supported cubin metadata and device-limit evidence; unavailable fields return `CUDA_ERROR_NOT_SUPPORTED`. If Vulkan cannot establish the SM count, the Driver attribute is unsupported and Runtime `multiProcessorCount` remains zero. `cuCtxDestroy_v2` destroys explicit contexts; Primary context flags and release support the CUDA 7 and CUDA 11 ABIs. The CUDA 7 flags call rejects an active context, and the last CUDA 7 release destroys the context even when it is current. The CUDA 11 release keeps a current context active until it is cleared or switched away. All streams share one hardware queue. Pinned-host allocation supports default and portable flags; mapped and write-combined modes are not implemented. This is not the complete Driver API. |
 | CUDA Runtime API (`libcudart_nvk.dylib`) | Basic device selection/query, device and pinned-host allocation/free, synchronous and asynchronous copies including 2D row copies, byte memset, synchronization, error queries, host launch stubs for registered prebuilt fatbins, `cudaLaunchKernelExC`, and `cudaFuncGetAttributes`. `cudaGetDeviceProperties_v2` uses the CUDA 12.9 x86-64 `cudaDeviceProp` ABI (1032 bytes, 8-byte alignment); selected fields are populated, including the Vulkan-reported SM count, and fields without an established value are zero. Selected `cudaDeviceGetAttribute` values, PCI bus-ID roundtrip, pointer classification, and CUDA Graph capture-state queries are available. `cudaMemGetInfo` queries live Vulkan heap budget/usage through `VK_EXT_memory_budget` on devices that expose the extension. | Lazy Runtime initialization retains and sets the primary context; its Runtime reference normally lasts for the process lifetime. The Runtime reuses the retained handle after `cuCtxSetCurrent(NULL)` and reacquires the primary context if an external release invalidates that handle. The entry-point resolver selects the two-argument `cuStreamGetCtx` ABI for requested CUDA API versions before 12.5 and the three-argument `cuStreamGetCtx_v2` ABI from 12.5 onward; green contexts are unsupported. `cudaLaunchKernelExC` accepts no attributes or `cudaLaunchAttributeIgnore`; other known launch attributes return `cudaErrorNotSupported`, and unknown IDs are invalid. Runtime function attributes aggregate metadata-backed Driver queries and may fail when a required field is unavailable. Explicit streams support kernels, device copies, byte fills, event recording, dependency waits and completion queries. Pageable HtoD uses backend staging; pageable DtoH completes before return. Pinned-host transfers are asynchronous. CUDA Graph captures kernels, supported asynchronous copies and fills, and dependencies recorded with CUDA events. `cudaMemGetInfo` is unavailable if the Vulkan memory-budget extension is missing. |
 | PTX and Clang | `cuModuleLoad` accepts PTX file paths; `cuModuleLoadDataEx` accepts in-memory PTX with zero options or the limited info/error log buffers and verbose option. Both use the sidecar `ptxjit` helper and a compatible x86-64 Linux `libnvJitLink.so.12`. Uncompressed `sm_86` cubin fatbins are also accepted. Clang can compile selected device sources to PTX and compile host-only `<<< >>>` stubs against an embedded cubin fatbin. | PTX JIT is optional and bounded (64 MiB PTX, 256 MiB output, 60 seconds); other JIT options are unsupported. Clang's NVPTX path is narrow and does not provide a macOS CUDA Toolkit or general `nvcc` replacement. Compressed and PTX-only fatbins remain unsupported. See [`kernels/README.md`](kernels/README.md). |
 | CUDA C++ / NVRTC | A native Mach-O client passes CUDA C++ source, headers, options and name expressions to NVIDIA NVRTC 12.9.86. It can query compiler architectures and retrieve PTX, CUBIN or device LTO IR, including through the deprecated NVVM getters. | Requires the matching NVIDIA compiler and builtins in the user cache. The compiler advertises 19 target architectures. Hardware execution has been tested on sm_86. The SDK exposes OptiX IR and PCH heap queries. Explicit PCH artifact creation and reuse are verified within one process. Flow callbacks and complete vendor PCH lifecycle parity remain open. |
@@ -78,6 +78,23 @@ passed CUDA C++ compilation through NVRTC and mixed-type and libdevice
 kernels through NVIDIA libNVVM. The original cuDNN 9.28.1 ELF passed its
 LRN descriptor lifecycle on the CPU. Original CUDA Runtime device enumeration
 and original cuDNN GPU execution have no passing result.
+
+### Host-thread device discovery
+
+A process can initialize CUDA from any host thread. The Driver publishes
+physical device metadata independently of the lifetime of its logical
+Vulkan context. Driver and Runtime device enumeration, architecture,
+UUID, PCI identity and allocation limits do not bind a context to the
+calling thread. An unbound thread receives a null handle from
+`cuCtxGetCurrent`.
+
+On the RTX 3080, a worker initialized CUDA and exited. The main thread
+then allocated device memory and verified a GPU write. Four other
+threads continued reading the same device properties while the main
+thread reset and recreated the primary context three times and verified
+GPU readback after each reset.
+[Hardware test](tests/cuda_device_discovery_threads.c) ·
+[NVIDIA context API](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-driver-api/group__CUDA__CTX.html)
 
 ### Device reset and context lifetimes
 
@@ -1454,13 +1471,10 @@ PyTorch CUDA objects and the Darwin linker for executables, dylibs and
 bundles. The ABI probe matches five `TensorBase::const_data_ptr` references
 against an Apple Clang C++ object. The patched PyTorch discovery probe loads
 the CUDA Runtime and cuDNN and verifies a 513-element GPU vector result.
-Jacobi SVD resolved the final 21 symbols in the 348-object fixed
-link check. The default Xcode linker crashed after resolving the
-references. Xcode's classic linker (`-Wl,-ld_classic`) linked the same
-objects in the same order into an x86-64 Mach-O `libtorch_cuda` dylib.
-The full Python build and CUDA runtime checks remain pending. CUDA calls
-from a second host thread returned `CUDA_ERROR_NOT_SUPPORTED` after
-initialization on the main thread.
+The audited PyTorch 2.8 CUDA objects link into an x86-64 Mach-O
+`libtorch_cuda` dylib with Xcode's classic linker (`-Wl,-ld_classic`).
+End-to-end Python CUDA behavior has no passing result. Cross-thread
+context and resource operations remain outside the supported scope.
 [Build and test](tests/pytorch-toolchain/README.md)
 
 ### PyTorch ATen Hardshrink

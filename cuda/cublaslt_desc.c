@@ -55,29 +55,17 @@ struct LtPreferenceState {
   struct LtPreferenceState *next;
 };
 
-static pthread_mutex_t g_owner_mutex = PTHREAD_MUTEX_INITIALIZER;
-static bool g_owner_initialized;
-static pthread_t g_owner;
 static struct cublasLtContext *g_handles;
 static struct LtLayoutState *g_layouts;
 static struct LtMatmulDescState *g_matmul_descs;
 static struct LtPreferenceState *g_preferences;
 
 static cublasStatus_t require_owner(void) {
-  pthread_mutex_lock(&g_owner_mutex);
-  if (!g_owner_initialized) {
-    CUresult result = cuInit(0);
-    if (result != CUDA_SUCCESS) {
-      pthread_mutex_unlock(&g_owner_mutex);
-      return result == CUDA_ERROR_NOT_SUPPORTED ? CUBLAS_STATUS_NOT_SUPPORTED
-                                                : CUBLAS_STATUS_NOT_INITIALIZED;
-    }
-    g_owner = pthread_self();
-    g_owner_initialized = true;
-  }
-  bool is_owner = pthread_equal(g_owner, pthread_self()) != 0;
-  pthread_mutex_unlock(&g_owner_mutex);
-  return is_owner ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_NOT_SUPPORTED;
+  CUresult result = nvkCuRequireContextThread();
+  if (result == CUDA_SUCCESS)
+    return CUBLAS_STATUS_SUCCESS;
+  return result == CUDA_ERROR_NOT_SUPPORTED ? CUBLAS_STATUS_NOT_SUPPORTED
+                                            : CUBLAS_STATUS_NOT_INITIALIZED;
 }
 
 static cublasStatus_t map_driver_error(CUresult result) {

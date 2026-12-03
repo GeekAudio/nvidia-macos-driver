@@ -515,7 +515,7 @@ cudaError_t CUDARTAPI cudaDeviceGetAttribute(int *value,
     if (device != 0)
         return remember_error(cudaErrorInvalidDevice);
 
-    cudaError_t error = cuda_runtime_ensure_context();
+    cudaError_t error = initialize_runtime();
     if (error != cudaSuccess)
         return error;
 
@@ -533,7 +533,7 @@ cudaError_t CUDARTAPI cudaGetDeviceProperties_v2(struct cudaDeviceProp *prop,
     if (device != 0)
         return remember_error(cudaErrorInvalidDevice);
 
-    cudaError_t error = cuda_runtime_ensure_context();
+    cudaError_t error = initialize_runtime();
     if (error != cudaSuccess)
         return error;
     return remember_error(nvkCuDeviceGetRuntimeProperties(prop, device));

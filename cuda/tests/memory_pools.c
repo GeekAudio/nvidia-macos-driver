@@ -76,6 +76,7 @@ int main(void)
     assert(!supported);
     RT(cudaDeviceGetAttribute(&supported, cudaDevAttrHostNumaMemoryPoolsSupported, 0));
     assert(!supported);
+    RT(cudaSetDevice(0));
     check_driver_lookup();
 
     cudaMemPool_t default_pool, pool, current;

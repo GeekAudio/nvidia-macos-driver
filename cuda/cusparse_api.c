@@ -157,7 +157,7 @@ static cusparseStatus_t from_driver(CUresult result)
 }
 
 #define REQUIRE_OWNER() do { \
-    CUresult result = cuInit(0); \
+    CUresult result = nvkCuRequireContextThread(); \
     if (result != CUDA_SUCCESS) return from_driver(result); \
 } while (0)
 

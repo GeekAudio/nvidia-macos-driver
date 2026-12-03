@@ -5,6 +5,7 @@
 #include "cuda_graph_internal.h"
 #include "context_local_storage.h"
 #include "driver_link_internal.h"
+#include "init_coordinator.h"
 #include "ptx_loader.h"
 
 #include <errno.h>
@@ -152,16 +153,29 @@ struct CudaHostAllocation {
     struct CudaHostAllocation *next;
 };
 
-static bool g_initialized;
+static atomic_bool g_initialized = ATOMIC_VAR_INIT(false);
+static CudaInitCoordinator g_init_coordinator =
+    CUDA_INIT_COORDINATOR_INITIALIZER;
 static pthread_once_t g_owner_once = PTHREAD_ONCE_INIT;
-static pthread_t g_owner_thread;
-static atomic_bool g_owner_established = ATOMIC_VAR_INIT(false);
+static _Thread_local bool g_is_context_owner;
+/* Device attributes describe the selected physical GPU. Publish them once,
+ * independently of the Vulkan context that is recreated on CUDA reset. */
+static struct {
+    VkPhysicalDeviceProperties properties;
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    VkPhysicalDeviceIDProperties identity;
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci;
+    int pci_available;
+    uint32_t sm_count;
+    size_t max_allocation;
+    bool sparse_vmm;
+} g_device;
 static CudaVkContext *g_vk_context;
 static CUcontext g_explicit_context;
 static CUcontext g_primary_context;
 static bool g_runtime_primary_retained;
 static unsigned int g_primary_context_flags;
-/* State is owned by the cuInit thread; entries are internal live context
+/* Context state is owned by the thread that first needs it. Entries are live
  * objects, and are removed before a context object is released. */
 static CUcontext *g_current_context_stack;
 static size_t g_current_context_stack_size;
@@ -193,6 +207,7 @@ static uint64_t record_stream_operation(CUcontext context,
                                        uint64_t dependency);
 static CUresult reap_memory_pools(CUmemoryPool trim_pool, uint64_t keep,
                                  bool apply_threshold, uint64_t *completed);
+static CUresult create_vulkan_context(void);
 static CUresult release_inactive_primary_context(void);
 static CUresult destroy_context_resources(CUcontext context,
                                            CUcontext replacement,
@@ -365,16 +380,16 @@ static CUresult wait_for_submission(CUcontext context, uint64_t serial)
 
 static void establish_owner_thread(void)
 {
-    g_owner_thread = pthread_self();
-    atomic_store_explicit(&g_owner_established, true, memory_order_release);
+    g_is_context_owner = true;
 }
 
 static CUresult require_owner_thread(void)
 {
-    if (!atomic_load_explicit(&g_owner_established, memory_order_acquire))
+    if (!atomic_load_explicit(&g_initialized, memory_order_acquire))
         return CUDA_ERROR_NOT_INITIALIZED;
-    return pthread_equal(g_owner_thread, pthread_self())
-               ? CUDA_SUCCESS : CUDA_ERROR_NOT_SUPPORTED;
+    if (pthread_once(&g_owner_once, establish_owner_thread) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    return g_is_context_owner ? CUDA_SUCCESS : CUDA_ERROR_NOT_SUPPORTED;
 }
 
 void nvk_graph_reap_completed_user_objects(CUcontext handle)
@@ -528,10 +543,15 @@ static void remove_context_from_current_stack(CUcontext context)
 
 static CUresult ensure_vulkan_context(void)
 {
+    if (!atomic_load_explicit(&g_initialized, memory_order_acquire))
+        return CUDA_ERROR_NOT_INITIALIZED;
+    return create_vulkan_context();
+}
+
+static CUresult create_vulkan_context(void)
+{
     char error[512] = {0};
 
-    if (!g_initialized)
-        return CUDA_ERROR_NOT_INITIALIZED;
     if (g_vk_context)
         return CUDA_SUCCESS;
 
@@ -1890,36 +1910,63 @@ static bool host_pointer_intersects_device(CUcontext context,
     return false;
 }
 
+static int initialize_cuda_driver(void *context)
+{
+    (void)context;
+    CUresult result = create_vulkan_context();
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    (void)cuda_vk_device_info(g_vk_context, &g_device.properties,
+                              &g_device.memory_properties);
+    (void)cuda_vk_device_identity(g_vk_context, &g_device.identity,
+                                  &g_device.pci, &g_device.pci_available);
+    (void)cuda_vk_context_sm_count(g_vk_context, &g_device.sm_count);
+    g_device.sparse_vmm = cuda_vk_sparse_vmm_supported(g_vk_context) != 0;
+
+    VkDeviceSize max_buffer_size, max_memory_allocation_size;
+    if (cuda_vk_device_allocation_limits(g_vk_context, &max_buffer_size,
+                                        &max_memory_allocation_size) == 0) {
+        VkDeviceSize limit = max_buffer_size < max_memory_allocation_size
+                                 ? max_buffer_size : max_memory_allocation_size;
+        g_device.max_allocation = limit > (VkDeviceSize)SIZE_MAX
+                                      ? SIZE_MAX : (size_t)limit;
+    }
+
+    atomic_store_explicit(&g_initialized, true, memory_order_release);
+    return CUDA_SUCCESS;
+}
+
+static CUresult wait_for_device(void)
+{
+    if (atomic_load_explicit(&g_initialized, memory_order_acquire))
+        return CUDA_SUCCESS;
+    return (CUresult)cuda_init_coordinator_wait_ready(
+        &g_init_coordinator, CUDA_ERROR_NOT_INITIALIZED, CUDA_ERROR_UNKNOWN);
+}
+
 CUresult cuInit(unsigned int flags)
 {
     if (flags != 0)
         return CUDA_ERROR_INVALID_VALUE;
+    if (atomic_load_explicit(&g_initialized, memory_order_acquire))
+        return CUDA_SUCCESS;
+    return (CUresult)cuda_init_coordinator_run(
+        &g_init_coordinator, initialize_cuda_driver, NULL, CUDA_ERROR_UNKNOWN);
+}
 
-    if (pthread_once(&g_owner_once, establish_owner_thread) != 0)
-        return CUDA_ERROR_UNKNOWN;
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
-    if (g_initialized)
-        return ensure_vulkan_context();
-
-    g_initialized = true;
-    CUresult result = ensure_vulkan_context();
-    if (result != CUDA_SUCCESS)
-        g_initialized = false;
-    return result;
+/* Companion libraries use this guard before touching their registries. */
+CUresult nvkCuRequireContextThread(void)
+{
+    CUresult result = cuInit(0);
+    return result == CUDA_SUCCESS ? require_owner_thread() : result;
 }
 
 CUresult cuDeviceGetCount(int *count)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
     if (!count)
         return CUDA_ERROR_INVALID_VALUE;
-    if (!g_initialized)
-        return CUDA_ERROR_NOT_INITIALIZED;
-    CUresult result = ensure_vulkan_context();
+    CUresult result = wait_for_device();
     if (result != CUDA_SUCCESS)
         return result;
     *count = 1;
@@ -1928,41 +1975,29 @@ CUresult cuDeviceGetCount(int *count)
 
 CUresult cuDeviceGet(CUdevice *device, int ordinal)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
     if (!device)
         return CUDA_ERROR_INVALID_VALUE;
-    if (!g_initialized)
-        return CUDA_ERROR_NOT_INITIALIZED;
-    if (ordinal != 0)
-        return CUDA_ERROR_INVALID_DEVICE;
-    CUresult result = ensure_vulkan_context();
+    CUresult result = wait_for_device();
     if (result != CUDA_SUCCESS)
         return result;
+    if (!valid_device(ordinal))
+        return CUDA_ERROR_INVALID_DEVICE;
     *device = 0;
     return CUDA_SUCCESS;
 }
 
 CUresult cuDeviceGetName(char *name, int length, CUdevice device)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
     if (!name || length <= 0)
         return CUDA_ERROR_INVALID_VALUE;
-    if (!g_initialized)
-        return CUDA_ERROR_NOT_INITIALIZED;
-    if (!valid_device(device))
-        return CUDA_ERROR_INVALID_DEVICE;
-    CUresult result = ensure_vulkan_context();
+    CUresult result = wait_for_device();
     if (result != CUDA_SUCCESS)
         return result;
-
-    const char *device_name = cuda_vk_context_device_name(g_vk_context);
-    if (!device_name)
-        device_name = "NVIDIA GPU via NVK";
-    snprintf(name, (size_t)length, "%s", device_name);
+    if (!valid_device(device))
+        return CUDA_ERROR_INVALID_DEVICE;
+    const char *device_name = g_device.properties.deviceName;
+    snprintf(name, (size_t)length, "%s",
+             *device_name ? device_name : "NVIDIA GPU via NVK");
     return CUDA_SUCCESS;
 }
 
@@ -2252,17 +2287,14 @@ CUresult cuDevicePrimaryCtxGetState(CUdevice device,
 CUresult nvkCuDeviceGetVulkanInfo(VkPhysicalDeviceProperties *properties,
                                   VkPhysicalDeviceMemoryProperties *memory_properties)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
-    if (!g_initialized)
-        return CUDA_ERROR_NOT_INITIALIZED;
-    CUresult result = ensure_vulkan_context();
+    CUresult result = wait_for_device();
     if (result != CUDA_SUCCESS)
         return result;
-    return cuda_vk_device_info(g_vk_context, properties, memory_properties) == 0
-               ? CUDA_SUCCESS
-               : CUDA_ERROR_UNKNOWN;
+    if (properties)
+        *properties = g_device.properties;
+    if (memory_properties)
+        *memory_properties = g_device.memory_properties;
+    return CUDA_SUCCESS;
 }
 
 CUresult
@@ -2270,51 +2302,28 @@ nvkCudaDeviceGetMaxAllocationSize(size_t *bytes, CUdevice device)
 {
     if (!bytes)
         return CUDA_ERROR_INVALID_VALUE;
-
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
-    if (!g_initialized)
-        return CUDA_ERROR_NOT_INITIALIZED;
-    if (!valid_device(device))
-        return CUDA_ERROR_INVALID_DEVICE;
-
-    CUresult result = ensure_vulkan_context();
+    CUresult result = wait_for_device();
     if (result != CUDA_SUCCESS)
         return result;
-
-    VkDeviceSize max_buffer_size = 0;
-    VkDeviceSize max_memory_allocation_size = 0;
-    if (cuda_vk_device_allocation_limits(g_vk_context, &max_buffer_size,
-                                        &max_memory_allocation_size) != 0)
+    if (!valid_device(device))
+        return CUDA_ERROR_INVALID_DEVICE;
+    if (!g_device.max_allocation)
         return CUDA_ERROR_NOT_SUPPORTED;
-
-    VkDeviceSize limit = max_buffer_size < max_memory_allocation_size
-                             ? max_buffer_size
-                             : max_memory_allocation_size;
-    if (limit == 0)
-        return CUDA_ERROR_NOT_SUPPORTED;
-    if (limit > (VkDeviceSize)SIZE_MAX)
-        limit = (VkDeviceSize)SIZE_MAX;
-
-    *bytes = (size_t)limit;
+    *bytes = g_device.max_allocation;
     return CUDA_SUCCESS;
 }
 
 int nvkCuDeviceSupportsSparseVmm(void)
 {
-    return nvkCuDeviceGetVulkanInfo(NULL, NULL) == CUDA_SUCCESS &&
-           cuda_vk_sparse_vmm_supported(g_vk_context);
+    return wait_for_device() == CUDA_SUCCESS && g_device.sparse_vmm;
 }
 
 int nvkCuDeviceGetShaderSMCount(uint32_t *sm_count)
 {
-    if (!sm_count)
+    if (!sm_count || wait_for_device() != CUDA_SUCCESS || !g_device.sm_count)
         return -1;
-    CUresult result = nvkCuDeviceGetVulkanInfo(NULL, NULL);
-    if (result != CUDA_SUCCESS)
-        return -1;
-    return cuda_vk_context_sm_count(g_vk_context, sm_count);
+    *sm_count = g_device.sm_count;
+    return 0;
 }
 
 CUresult nvkCuDeviceGetMemoryInfo(size_t *free_bytes, size_t *total_bytes)
@@ -2341,10 +2350,14 @@ int nvkCuGetDeviceIdentity(
     VkPhysicalDevicePCIBusInfoPropertiesEXT *pci_bus_info,
     int *pci_bus_info_available)
 {
-    if (ensure_vulkan_context() != CUDA_SUCCESS)
+    if (!id_properties || !pci_bus_info_available ||
+        wait_for_device() != CUDA_SUCCESS)
         return -1;
-    return cuda_vk_device_identity(g_vk_context, id_properties, pci_bus_info,
-                                   pci_bus_info_available);
+    *id_properties = g_device.identity;
+    *pci_bus_info_available = g_device.pci_available;
+    if (pci_bus_info)
+        *pci_bus_info = g_device.pci;
+    return 0;
 }
 
 CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
@@ -2404,13 +2417,16 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
 
 CUresult cuCtxGetCurrent(CUcontext *context)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
     if (!context)
         return CUDA_ERROR_INVALID_VALUE;
-    if (!g_initialized)
-        return CUDA_ERROR_NOT_INITIALIZED;
+    CUresult result = wait_for_device();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!g_is_context_owner) {
+        *context = NULL;
+        return CUDA_SUCCESS;
+    }
+
     CUcontext active = context_stack_top();
     *context = active ? active->handle : NULL;
     return CUDA_SUCCESS;

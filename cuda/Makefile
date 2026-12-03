@@ -213,6 +213,7 @@ all: $(OUT)/cusolver_gesvda_gpu $(OUT)/cusolver_gesvda_oracle_test
 all: $(OUT)/cusolver_sytrs_gpu
 all: $(OUT)/cusolver_gesvdj_gpu
 all: $(OUT)/cuda_profiler_control
+all: $(OUT)/cuda_device_discovery_threads
 all: $(OUT)/cudnn_rnn_tanh_training_f32_cuda
 all: $(OUT)/cudnn_rnn_dynamic_f32_cuda
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
@@ -223,7 +224,7 @@ all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmu
 $(OUT):
 	mkdir -p "$@"
 
-$(LIB): Makefile $(DRIVER_SOURCES) backend.h va_guard.h cuda_subset.h cuda_user_object.h cuda_graph_internal.h driver_link_internal.h cubin_elf.h ptx_loader.h fatbin_image.h runtime_internal.h include/cuda_runtime_api.h | $(OUT)
+$(LIB): Makefile $(DRIVER_SOURCES) backend.h va_guard.h cuda_subset.h cuda_user_object.h cuda_graph_internal.h driver_link_internal.h cubin_elf.h ptx_loader.h fatbin_image.h runtime_internal.h init_coordinator.h include/cuda_runtime_api.h | $(OUT)
 	$(CC) $(CPPFLAGS) -I"$(VULKAN_HEADERS)" $(CFLAGS) -std=c11 $(WARNINGS) \
 	    -dynamiclib -Wl,-install_name,@rpath/libcuda_nvk.dylib \
 	    '-Wl,-exported_symbol,_cu[A-Z]*' '-Wl,-exported_symbol,_nvkCuModuleLoadCubin' \
@@ -232,6 +233,7 @@ $(LIB): Makefile $(DRIVER_SOURCES) backend.h va_guard.h cuda_subset.h cuda_user_
 	    '-Wl,-exported_symbol,_nvkCudaDeviceGetMaxAllocationSize' \
 	    '-Wl,-exported_symbol,_nvkCuRuntimeSetDeviceFlags' \
 	    '-Wl,-exported_symbol,_nvkCuRuntimeEnsureMapHost' \
+	    '-Wl,-exported_symbol,_nvkCuRequireContextThread' \
 	    '-Wl,-exported_symbol,_nvkCuRuntimeReset' \
 	    '-Wl,-exported_symbol,_nvkCuRuntimeRetainPrimary' \
 	    '-Wl,-exported_symbol,_nvk_cuda_graph_validate_replace' \
@@ -692,6 +694,10 @@ $(OUT)/cuda_graph_exec_kernel_params: kernels/legacy_argument_sizes.sm_86.cubin
 
 $(OUT)/cuda_profiler_control: tests/cuda_profiler_control.c include/cuda_profiler_api.h $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcuda -lcudart $(LDFLAGS) -o "$@"
+
+$(OUT)/cuda_device_discovery_threads: tests/cuda_device_discovery_threads.c $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -pthread -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcuda -lcudart $(LDFLAGS) -o "$@"
 
 test-driver-proc-address: $(OUT)/driver_proc_address
@@ -1187,10 +1193,15 @@ $(OUT)/make_nvfatbin: tests/make_nvfatbin.c $(ELF_HOST) $(ELF_HEADERS) | $(OUT)
 probe: $(VECTOR)
 	"$(VECTOR)" --probe
 
-test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
+.PHONY: test-init-coordinator-host
+test-init-coordinator-host:
+	CC="$(CC)" sh tests/run_init_coordinator_host.sh
+
+test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap test-init-coordinator-host
 	"$(OUT)/device_reset" "$(KERNEL)"
 	"$(OUT)/driver_proc_address" "$(KERNEL)"
 	"$(OUT)/cuda_profiler_control"
+	"$(OUT)/cuda_device_discovery_threads"
 	"$(OUT)/driver_copy3d"
 	"$(OUT)/driver_copy3d_ptds"
 	"$(OUT)/driver_copy2d"

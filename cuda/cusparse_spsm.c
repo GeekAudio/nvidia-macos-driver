@@ -60,7 +60,7 @@ static cusparseSpSMDescr_t spsm_descriptors;
 
 static cusparseStatus_t spsm_require_owner(void)
 {
-    const CUresult result = cuInit(0);
+    const CUresult result = nvkCuRequireContextThread();
     if (result == CUDA_SUCCESS)
         return CUSPARSE_STATUS_SUCCESS;
     if (result == CUDA_ERROR_OUT_OF_MEMORY)

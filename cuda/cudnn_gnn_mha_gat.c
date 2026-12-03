@@ -139,7 +139,7 @@ static cudnnStatus_t gat_get_functions(CUcontext context, CUfunction *scores,
 static cudnnStatus_t gat_validate_context(cudaStream_t stream,
                                          CUcontext *context,
                                          CUdevice *device) {
-  CUresult result = cuInit(0);
+  CUresult result = nvkCuRequireContextThread();
   if (result != CUDA_SUCCESS)
     return gat_map_driver_error(result);
   CUcontext current = NULL;

@@ -598,6 +598,7 @@ CUresult cuDevicePrimaryCtxRelease_v2(CUdevice device);
 CUresult cuDevicePrimaryCtxGetState(CUdevice device,
                                     unsigned int *flags,
                                     int *active);
+CUresult nvkCuRequireContextThread(void);
 CUresult nvkCuRuntimeRetainPrimary(CUcontext *context, CUdevice device);
 CUresult nvkCuRuntimeReset(CUdevice device, CUcontext *reset_context,
                            int *primary_reset);

@@ -139,7 +139,7 @@ static cudnnStatus_t gatv2_get_functions(CUcontext context, CUfunction *scores,
 static cudnnStatus_t gatv2_validate_context(cudaStream_t stream,
                                          CUcontext *context,
                                          CUdevice *device) {
-  CUresult result = cuInit(0);
+  CUresult result = nvkCuRequireContextThread();
   if (result != CUDA_SUCCESS)
     return gatv2_map_driver_error(result);
   CUcontext current = NULL;

@@ -168,13 +168,10 @@ validate_handle(cublasHandle_t candidate, cublasHandle_t *handle_out)
 {
     cublasHandle_t handle;
     CUcontext current = NULL;
-    CUresult result = cuCtxGetCurrent(&current);
-
-    /* The driver API rejects foreign threads before touching its mutable
-     * context state. Do the same before traversing this handle registry. */
+    CUresult result = nvkCuRequireContextThread();
     if (result == CUDA_ERROR_NOT_SUPPORTED)
         return CUBLAS_STATUS_NOT_SUPPORTED;
-    if (result != CUDA_SUCCESS)
+    if (result != CUDA_SUCCESS || cuCtxGetCurrent(&current) != CUDA_SUCCESS)
         return CUBLAS_STATUS_NOT_INITIALIZED;
     handle = find_handle(candidate);
     if (!handle)

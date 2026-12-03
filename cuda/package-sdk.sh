@@ -477,6 +477,7 @@ required_build_files=(
     cuda_graph_exec_event_setters
     cuda_graph_node_enabled
     cuda_profiler_control
+    cuda_device_discovery_threads
     graph_dot
     library_streams
     async_memory
@@ -925,6 +926,7 @@ copy_source cuda/cuda_user_object.h cuda/cuda_user_object.h
 copy_source cuda/runtime_user_object.c cuda/runtime_user_object.c
 copy_source cuda/context_local_storage.c cuda/context_local_storage.c
 copy_source cuda/context_local_storage.h cuda/context_local_storage.h
+copy_source cuda/init_coordinator.h cuda/init_coordinator.h
 copy_source cuda/tests/cuda_user_object_host.c tests/cuda_user_object_host.c
 copy_source cuda/tests/cuda_graph_user_object_host.c tests/cuda_graph_user_object_host.c
 copy_source cuda/tests/cuda_user_object_abi.c tests/cuda_user_object_abi.c
@@ -932,6 +934,9 @@ copy_source cuda/tests/cuda_user_object_runtime_abi.c tests/cuda_user_object_run
 copy_source cuda/tests/cuda_user_object_runtime_local_abi.cpp tests/cuda_user_object_runtime_local_abi.cpp
 copy_source cuda/tests/context_local_storage_cpu.c tests/context_local_storage_cpu.c
 copy_source cuda/tests/cuda_profiler_control.c tests/cuda_profiler_control.c
+copy_source cuda/tests/cuda_device_discovery_threads.c tests/cuda_device_discovery_threads.c
+copy_source cuda/tests/init_coordinator_host.c tests/init_coordinator_host.c
+copy_source cuda/tests/run_init_coordinator_host.sh tests/run_init_coordinator_host.sh 755
 copy_source cuda/tests/library_streams.c tests/library_streams.c
 copy_source cuda/tests/async_memory.cu tests/async_memory.cu
 copy_source cuda/tests/memory_pools.c tests/memory_pools.c
@@ -2991,6 +2996,8 @@ From this extracted directory, run:
   ./bin/cuda_graph_exec_event_setters
   ./bin/cuda_graph_node_enabled ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_profiler_control
+  ./bin/cuda_device_discovery_threads
+  sh ./tests/run_init_coordinator_host.sh
   ./bin/graph_dot ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/library_streams
   ./bin/async_memory
@@ -3628,6 +3635,7 @@ for relative_file in \
     bin/cuda_graph_exec_event_setters \
     bin/cuda_graph_node_enabled \
     bin/cuda_profiler_control \
+    bin/cuda_device_discovery_threads \
     bin/graph_dot \
     bin/memory_pools \
     tests/memory_pools.c \
@@ -4156,6 +4164,7 @@ for relative_file in \
     cuda/runtime_user_object.c \
     cuda/context_local_storage.c \
     cuda/context_local_storage.h \
+    cuda/init_coordinator.h \
     tests/cuda_user_object_host.c \
     tests/cuda_graph_user_object_host.c \
     tests/cuda_user_object_abi.c \
@@ -4163,6 +4172,9 @@ for relative_file in \
     tests/cuda_user_object_runtime_local_abi.cpp \
     tests/context_local_storage_cpu.c \
     tests/cuda_profiler_control.c \
+    tests/cuda_device_discovery_threads.c \
+    tests/init_coordinator_host.c \
+    tests/run_init_coordinator_host.sh \
     cuda/nvrtc_api.c \
     cuda/nvrtc_transport.c \
     cuda/nvrtc_compile_internal.h \

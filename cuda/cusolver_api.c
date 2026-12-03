@@ -296,7 +296,7 @@ static cusolverDnHandle_t *handle_link(cusolverDnHandle_t candidate)
 
 static cusolverStatus_t validate_handle(cusolverDnHandle_t handle)
 {
-    CUresult result = cuInit(0);
+    CUresult result = nvkCuRequireContextThread();
     if (result != CUDA_SUCCESS)
         return from_driver(result);
     if (!*handle_link(handle))
@@ -356,7 +356,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnCreate(cusolverDnHandle_t *out)
 
 cusolverStatus_t CUSOLVERAPI cusolverDnDestroy(cusolverDnHandle_t handle)
 {
-    CUresult result = cuInit(0);
+    CUresult result = nvkCuRequireContextThread();
     if (result != CUDA_SUCCESS)
         return from_driver(result);
     cusolverDnHandle_t *link = handle_link(handle);

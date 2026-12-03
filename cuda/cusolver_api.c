@@ -4,6 +4,7 @@
 #include "include/cusolverDn.h"
 #include "kernels/cusolver/cholesky_abi.h"
 #include "kernels/cusolver/complex_unmqr_abi.h"
+#include "kernels/cusolver/eigen_abi.h"
 #include "kernels/cusolver/geqrf_abi.h"
 #include "kernels/cusolver/lu_abi.h"
 #include "kernels/cusolver/orgqr_abi.h"
@@ -31,6 +32,7 @@ enum solver_kernel {
     QR_C32, QR_C64,
     QR_COPY_C32, QR_COPY_C64, QR_UNGQR_C32, QR_UNGQR_C64,
     QR_UNMQR_C32, QR_UNMQR_C64,
+    EIGEN_S32, EIGEN_S64, EIGEN_C32, EIGEN_C64,
     SOLVER_KERNEL_COUNT
 };
 
@@ -38,6 +40,7 @@ enum solver_image {
     CHOLESKY_IMAGE, LU_IMAGE, QR_IMAGE, ORGQR_IMAGE, ORMQR_IMAGE,
     POTRI_IMAGE, COMPLEX_CHOLESKY_IMAGE, COMPLEX_QR_IMAGE,
     COMPLEX_ORGQR_IMAGE, COMPLEX_UNMQR_IMAGE,
+    EIGEN_IMAGE,
     SOLVER_IMAGE_COUNT
 };
 
@@ -132,6 +135,16 @@ static const struct {
         "NVK_CUSOLVER_POTRI_CUBIN", "potri.sm_86.cubin", NVK_CUSOLVER_POTRI_THREADS,
         {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
          "nvk_cusolver_spotri", "nvk_cusolver_dpotri"}
+    },
+    [EIGEN_IMAGE] = {
+        "NVK_CUSOLVER_EIGEN_CUBIN", "eigen.sm_86.cubin",
+        NVK_CUSOLVER_EIGEN_THREADS,
+        .entries = {
+            [EIGEN_S32] = "nvk_cusolver_ssyevd",
+            [EIGEN_S64] = "nvk_cusolver_dsyevd",
+            [EIGEN_C32] = "nvk_cusolver_cheevd",
+            [EIGEN_C64] = "nvk_cusolver_zheevd"
+        }
     }
 };
 
@@ -945,6 +958,226 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potri( \
 DEFINE_REAL_POTRI(S, float, CUDA_R_32F)
 DEFINE_REAL_POTRI(D, double, CUDA_R_64F)
 #undef DEFINE_REAL_POTRI
+
+static bool eigen_workspace_elements(int64_t n, cusolverEigMode_t jobz,
+                                     size_t *elements)
+{
+    if (n < 0 || (jobz != CUSOLVER_EIG_MODE_NOVECTOR &&
+                  jobz != CUSOLVER_EIG_MODE_VECTOR))
+        return false;
+    if (jobz == CUSOLVER_EIG_MODE_VECTOR && n) {
+        if ((size_t)n > SIZE_MAX / (size_t)n)
+            return false;
+        *elements = (size_t)n * (size_t)n;
+    } else {
+        *elements = 1;
+    }
+    return *elements <= INT_MAX;
+}
+
+static cusolverStatus_t eigen_buffer_size(cusolverDnHandle_t handle,
+                                           cusolverEigMode_t jobz,
+                                           cublasFillMode_t uplo, int64_t n,
+                                           int64_t lda, int *lwork)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (!lwork || (jobz != CUSOLVER_EIG_MODE_NOVECTOR &&
+                   jobz != CUSOLVER_EIG_MODE_VECTOR) ||
+        !valid_uplo(uplo) || n < 0 || n > 32768 || lda < (n ? n : 1))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    size_t elements;
+    if ((uint64_t)lda > UINT32_MAX ||
+        !eigen_workspace_elements(n, jobz, &elements))
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    *lwork = (int)elements;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+struct eigen_argument_positions {
+    int jobz, uplo, n, matrix, lda, eigenvalues, workspace, workspace_size;
+};
+
+static const struct eigen_argument_positions legacy_eigen_arguments = {
+    .jobz = 1, .uplo = 2, .n = 3, .matrix = 4, .lda = 5,
+    .eigenvalues = 6, .workspace = 7, .workspace_size = 8
+};
+static const struct eigen_argument_positions generic_eigen_arguments = {
+    .jobz = 2, .uplo = 3, .n = 4, .matrix = 6, .lda = 7,
+    .eigenvalues = 9, .workspace = 11, .workspace_size = 12
+};
+
+static cusolverStatus_t eigen_solve(cusolverDnHandle_t handle,
+                                    cusolverEigMode_t jobz,
+                                    cublasFillMode_t uplo, int64_t n, void *a,
+                                    int64_t lda, void *w, void *work,
+                                    size_t work_bytes, size_t a_width,
+                                    size_t w_width, enum solver_kernel kernel,
+                                    const struct eigen_argument_positions *args,
+                                    int *info)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (jobz != CUSOLVER_EIG_MODE_NOVECTOR &&
+        jobz != CUSOLVER_EIG_MODE_VECTOR)
+        return invalid_argument(handle, info, args->jobz, a, w, work);
+    if (!valid_uplo(uplo))
+        return invalid_argument(handle, info, args->uplo, a, w, work);
+    if (n < 0 || n > 32768)
+        return invalid_argument(handle, info, args->n, a, w, work);
+    if (lda < (n ? n : 1))
+        return invalid_argument(handle, info, args->lda, a, w, work);
+
+    size_t required_elements;
+    if ((uint64_t)lda > UINT32_MAX || !a_width || !w_width ||
+        !eigen_workspace_elements(n, jobz, &required_elements) ||
+        required_elements > SIZE_MAX / a_width)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    if (work_bytes < required_elements * a_width)
+        return invalid_argument(handle, info, args->workspace_size, a, w, work);
+    if (!device_span(info, sizeof(*info), _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    size_t a_bytes = 0;
+    if (n && !matrix_span(a, n, n, lda, a_width, &a_bytes))
+        return invalid_argument(handle, info, args->matrix, a, w, work);
+    if ((size_t)n > SIZE_MAX / w_width)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    const size_t w_bytes = (size_t)n * w_width;
+    if (!device_span(w, w_bytes, w_width))
+        return invalid_argument(handle, info, args->eigenvalues, a, w, work);
+    if (!device_span(work, work_bytes, a_width))
+        return invalid_argument(handle, info, args->workspace, a, w, work);
+
+    if (overlaps(a, a_bytes, w, w_bytes) ||
+        overlaps(a, a_bytes, work, work_bytes) ||
+        overlaps(w, w_bytes, work, work_bytes) ||
+        overlaps(info, sizeof(*info), a, a_bytes) ||
+        overlaps(info, sizeof(*info), w, w_bytes) ||
+        overlaps(info, sizeof(*info), work, work_bytes))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    nvk_cusolver_eigen_params params = {
+        .a = (uintptr_t)a,
+        .w = (uintptr_t)w,
+        .work = (uintptr_t)work,
+        .info = (uintptr_t)info,
+        .n = (uint32_t)n,
+        .lda = (uint32_t)lda,
+        .uplo = uplo == CUBLAS_FILL_MODE_UPPER,
+        .jobz = jobz == CUSOLVER_EIG_MODE_VECTOR
+    };
+    return launch(handle, EIGEN_IMAGE, kernel, 1, &params);
+}
+
+#define DEFINE_EIGEN(prefix, scalar, real_scalar, scalar_width, real_width, kernel) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##_bufferSize( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo, \
+    int n, const scalar *a, int lda, const real_scalar *w, int *lwork) \
+{ \
+    (void)a; \
+    (void)w; \
+    return eigen_buffer_size(handle, jobz, uplo, n, lda, lwork); \
+} \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix( \
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo, \
+    int n, scalar *a, int lda, real_scalar *w, scalar *work, int lwork, \
+    int *info) \
+{ \
+    const size_t work_bytes = lwork < 0 ? 0 : (size_t)lwork * scalar_width; \
+    return eigen_solve(handle, jobz, uplo, n, a, lda, w, work, work_bytes, \
+                       scalar_width, real_width, kernel, \
+                       &legacy_eigen_arguments, info); \
+}
+
+DEFINE_EIGEN(Ssyevd, float, float, sizeof(float), sizeof(float), EIGEN_S32)
+DEFINE_EIGEN(Dsyevd, double, double, sizeof(double), sizeof(double), EIGEN_S64)
+DEFINE_EIGEN(Cheevd, cuComplex, float, sizeof(cuComplex), sizeof(float), EIGEN_C32)
+DEFINE_EIGEN(Zheevd, cuDoubleComplex, double, sizeof(cuDoubleComplex),
+             sizeof(double), EIGEN_C64)
+#undef DEFINE_EIGEN
+
+struct eigen_type_variant {
+    cudaDataType matrix_type;
+    cudaDataType eigenvalue_type;
+    size_t matrix_width;
+    size_t eigenvalue_width;
+    enum solver_kernel kernel;
+};
+
+static const struct eigen_type_variant *generic_eigen_variant(
+    cudaDataType matrix_type, cudaDataType eigenvalue_type, cudaDataType compute_type)
+{
+    static const struct eigen_type_variant variants[] = {
+        {CUDA_R_32F, CUDA_R_32F, sizeof(float), sizeof(float), EIGEN_S32},
+        {CUDA_R_64F, CUDA_R_64F, sizeof(double), sizeof(double), EIGEN_S64},
+        {CUDA_C_32F, CUDA_R_32F, sizeof(cuComplex), sizeof(float), EIGEN_C32},
+        {CUDA_C_64F, CUDA_R_64F, sizeof(cuDoubleComplex), sizeof(double), EIGEN_C64},
+    };
+
+    if (compute_type != matrix_type)
+        return NULL;
+    for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); ++i) {
+        if (matrix_type == variants[i].matrix_type &&
+            eigenvalue_type == variants[i].eigenvalue_type)
+            return &variants[i];
+    }
+    return NULL;
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevd_bufferSize(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, cusolverEigMode_t jobz,
+    cublasFillMode_t uplo, int64_t n, cudaDataType matrix_type, const void *a,
+    int64_t lda, cudaDataType eigenvalue_type, const void *w,
+    cudaDataType compute_type, size_t *device_workspace_bytes,
+    size_t *host_workspace_bytes)
+{
+    (void)a;
+    (void)w;
+    if (!device_workspace_bytes || !host_workspace_bytes || !valid_params(params))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    int workspace_elements;
+    cusolverStatus_t status = eigen_buffer_size(handle, jobz, uplo, n, lda,
+                                                &workspace_elements);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    const struct eigen_type_variant *variant = generic_eigen_variant(
+        matrix_type, eigenvalue_type, compute_type);
+    if (!variant || (size_t)workspace_elements > SIZE_MAX / variant->matrix_width)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+
+    *device_workspace_bytes = (size_t)workspace_elements * variant->matrix_width;
+    *host_workspace_bytes = 0;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevd(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, cusolverEigMode_t jobz,
+    cublasFillMode_t uplo, int64_t n, cudaDataType matrix_type, void *a,
+    int64_t lda, cudaDataType eigenvalue_type, void *w, cudaDataType compute_type,
+    void *device_workspace, size_t device_workspace_bytes,
+    void *host_workspace, size_t host_workspace_bytes, int *info)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (!valid_params(params))
+        return invalid_argument(handle, info, 1, a, w, device_workspace);
+    if (host_workspace_bytes && !host_workspace)
+        return invalid_argument(handle, info, 13, a, w, device_workspace);
+
+    const struct eigen_type_variant *variant = generic_eigen_variant(
+        matrix_type, eigenvalue_type, compute_type);
+    if (!variant)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+
+    return eigen_solve(handle, jobz, uplo, n, a, lda, w, device_workspace,
+                       device_workspace_bytes, variant->matrix_width,
+                       variant->eigenvalue_width, variant->kernel,
+                       &generic_eigen_arguments, info);
+}
 
 cusolverStatus_t CUSOLVERAPI cusolverDnXpotrf_bufferSize(
     cusolverDnHandle_t handle, cusolverDnParams_t params, cublasFillMode_t uplo, int64_t n,

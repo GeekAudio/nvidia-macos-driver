@@ -29,6 +29,11 @@ typedef enum {
 } cusolverStatus_t;
 
 typedef enum {
+    CUSOLVER_EIG_MODE_NOVECTOR = 0,
+    CUSOLVER_EIG_MODE_VECTOR = 1
+} cusolverEigMode_t;
+
+typedef enum {
     CUSOLVER_ALG_0 = 0,
     CUSOLVER_ALG_1 = 1,
     CUSOLVER_ALG_2 = 2

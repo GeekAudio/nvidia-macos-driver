@@ -509,6 +509,8 @@ required_build_files=(
     cusolver_complex_geqrf_gpu
     cusolver_complex_ungqr_gpu
     cusolver_complex_unmqr_gpu
+    cusolver_eigen_gpu
+    cusolver_eigen_oracle_test
     cusolver_orgqr
     cusolver_ormqr
     make_nvfatbin
@@ -970,6 +972,13 @@ copy_source cuda/tests/cusolver_complex_lu_official_abi.c tests/cusolver_complex
 copy_source cuda/tests/cusolver_complex_lu_oracle.c tests/cusolver_complex_lu_oracle.c
 copy_source cuda/tests/cusolver_complex_lu_oracle.h tests/cusolver_complex_lu_oracle.h
 copy_source cuda/tests/cusolver_complex_lu_oracle_test.c tests/cusolver_complex_lu_oracle_test.c
+for file in cusolver_eigen_gpu.c cusolver_eigen_official_abi.c \
+    cusolver_eigen_oracle.c cusolver_eigen_oracle.h \
+    cusolver_eigen_oracle_test.c cusolver_eigen_fixture.h; do
+    copy_source "cuda/tests/$file" "tests/$file"
+done
+copy_source cuda/tests/run_cusolver_eigen_static_fixtures.sh \
+    tests/run_cusolver_eigen_static_fixtures.sh 755
 copy_source cuda/tests/cusolver_qr.c tests/cusolver_qr.c
 for file in cusolver_xgeqrf_generic_gpu.c cusolver_xgeqrf_generic_official_abi.c \
     cusolver_xgeqrf_generic_oracle.c cusolver_xgeqrf_generic_oracle.h \
@@ -1375,6 +1384,11 @@ for file in complex_unmqr_abi.h complex_unmqr.cu complex_unmqr.ptx \
 done
 copy_source cuda/kernels/cusolver/rebuild-complex-unmqr.sh \
     cuda/kernels/cusolver/rebuild-complex-unmqr.sh 755
+for component in eigen_abi.h eigen.cu eigen.ptx eigen.sm_86.cubin; do
+    copy_source "cuda/kernels/cusolver/$component" "cuda/kernels/cusolver/$component"
+done
+copy_source cuda/kernels/cusolver/rebuild-eigen.sh \
+    cuda/kernels/cusolver/rebuild-eigen.sh 755
 for file in complex_geqrf.cu complex_geqrf.ptx complex_geqrf.sm_86.cubin; do
     copy_source "cuda/kernels/cusolver/$file" "cuda/kernels/cusolver/$file"
 done
@@ -1682,6 +1696,18 @@ verify_nvptx_fixture() {
     grep -Eq "^\.version ${3:-7}\.[0-9]+$" "$path" || fail "fixture has no supported PTX version: $path"
     grep -Fq ".visible .entry $kernel(" "$path" || fail "fixture is missing kernel entry $kernel: $path"
 }
+
+eigen_fixture="$REPO_ROOT/cuda/kernels/cusolver/eigen"
+verify_sha256 "$eigen_fixture.ptx" a01679bd6d0ede6717a07310036dba2471707a74a99326111b7ed1c68a4222b7
+verify_sha256 "$eigen_fixture.sm_86.cubin" f5342375efea27f8233fff2e3d8303fe7e1ef6694f151ff1ca0393e193128114
+for entry in nvk_cusolver_ssyevd nvk_cusolver_dsyevd \
+             nvk_cusolver_cheevd nvk_cusolver_zheevd; do
+    verify_nvptx_fixture "$eigen_fixture.ptx" "$entry" 8
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 48 \
+        --ptx "$eigen_fixture.ptx" --cubin "$eigen_fixture.sm_86.cubin" ||
+        fail "cuSOLVER eigen PTX/cubin ABI verification failed: $entry"
+done
 
 verify_sha256 "$REPO_ROOT/cuda/kernels/vector_add.clang.ptx" \
     4c2b8926166d29acd648e3cc6ea9bff06a26d94edc2c400baec8db0fb80474e6
@@ -2644,7 +2670,8 @@ NVK CUDA Compatibility SDK for Intel macOS
 
 This experimental SDK provides limited CUDA Driver and Runtime APIs, cuBLAS,
 descriptor-based cuBLASLt matrix multiplication, cuSPARSE real CSR/CSC/COO
-SpMV and strided-batch SpMM, cuSOLVER FP32/FP64 Cholesky, LU and QR,
+SpMV and strided-batch SpMM, cuSOLVER Cholesky, LU, QR and real or complex
+symmetric and Hermitian eigenpairs,
 cuFFT FP32 and FP64 1D transforms, cuRAND Philox, a limited
 NVRTC-compatible compiler API, and cuDNN-compatible convolution, pooling,
 softmax and operation graphs. A limited nvJitLink API
@@ -3669,6 +3696,11 @@ for relative_file in \
     cuda/kernels/cusolver/complex_unmqr.ptx \
     cuda/kernels/cusolver/complex_unmqr.sm_86.cubin \
     cuda/kernels/cusolver/rebuild-complex-unmqr.sh \
+    cuda/kernels/cusolver/eigen_abi.h \
+    cuda/kernels/cusolver/eigen.cu \
+    cuda/kernels/cusolver/eigen.ptx \
+    cuda/kernels/cusolver/eigen.sm_86.cubin \
+    cuda/kernels/cusolver/rebuild-eigen.sh \
     cuda/kernels/cusolver/rebuild-complex-geqrf.sh \
     cuda/kernels/cusolver/orgqr_abi.h \
     cuda/kernels/cusolver/orgqr.cu \

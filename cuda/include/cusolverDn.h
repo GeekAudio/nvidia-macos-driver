@@ -107,6 +107,47 @@ cusolverStatus_t CUSOLVERAPI cusolverDnDpotri(
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
     double *a, int lda, double *workspace, int lwork, int *info);
 
+cusolverStatus_t CUSOLVERAPI cusolverDnSsyevd_bufferSize(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo,
+    int n, const float *a, int lda, const float *w, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnDsyevd_bufferSize(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo,
+    int n, const double *a, int lda, const double *w, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnCheevd_bufferSize(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo,
+    int n, const cuComplex *a, int lda, const float *w, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnZheevd_bufferSize(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo,
+    int n, const cuDoubleComplex *a, int lda, const double *w, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnSsyevd(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo,
+    int n, float *a, int lda, float *w, float *work, int lwork, int *devInfo);
+cusolverStatus_t CUSOLVERAPI cusolverDnDsyevd(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo,
+    int n, double *a, int lda, double *w, double *work, int lwork, int *devInfo);
+cusolverStatus_t CUSOLVERAPI cusolverDnCheevd(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo,
+    int n, cuComplex *a, int lda, float *w, cuComplex *work, int lwork,
+    int *devInfo);
+cusolverStatus_t CUSOLVERAPI cusolverDnZheevd(
+    cusolverDnHandle_t handle, cusolverEigMode_t jobz, cublasFillMode_t uplo,
+    int n, cuDoubleComplex *a, int lda, double *w, cuDoubleComplex *work,
+    int lwork, int *devInfo);
+
+
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevd_bufferSize(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, cusolverEigMode_t jobz,
+    cublasFillMode_t uplo, int64_t n, cudaDataType matrix_type, const void *a,
+    int64_t lda, cudaDataType eigenvalue_type, const void *w,
+    cudaDataType compute_type, size_t *device_workspace_bytes,
+    size_t *host_workspace_bytes);
+cusolverStatus_t CUSOLVERAPI cusolverDnXsyevd(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, cusolverEigMode_t jobz,
+    cublasFillMode_t uplo, int64_t n, cudaDataType matrix_type, void *a,
+    int64_t lda, cudaDataType eigenvalue_type, void *w, cudaDataType compute_type,
+    void *device_workspace, size_t device_workspace_bytes,
+    void *host_workspace, size_t host_workspace_bytes, int *info);
+
 cusolverStatus_t CUSOLVERAPI cusolverDnXpotrf_bufferSize(
     cusolverDnHandle_t handle, cusolverDnParams_t params, cublasFillMode_t uplo, int64_t n,
     cudaDataType type_a, const void *a, int64_t lda, cudaDataType compute_type,

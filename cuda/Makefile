@@ -33,6 +33,7 @@ SOLVER_QR_KERNEL = kernels/cusolver/geqrf.sm_86.cubin
 SOLVER_COMPLEX_QR_KERNEL = kernels/cusolver/complex_geqrf.sm_86.cubin
 SOLVER_COMPLEX_UNGQR_KERNEL = kernels/cusolver/complex_ungqr.sm_86.cubin
 SOLVER_COMPLEX_UNMQR_KERNEL = kernels/cusolver/complex_unmqr.sm_86.cubin
+SOLVER_EIGEN_KERNEL = kernels/cusolver/eigen.sm_86.cubin
 NVVM = $(OUT)/libnvvm_nvk.dylib
 NVVM_HEADERS = nvvm_compile_internal.h nvvm_wire.h include/nvvm.h
 NVRTC = $(OUT)/libnvrtc_nvk.dylib
@@ -160,6 +161,7 @@ ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(O
 .PHONY: all test test-device-reset test-driver-proc-address test-cudnn-pooling test-cudnn-norm test-cudnn-norm-frontend test-cudnn-norm-backward test-cudnn-norm-backward-frontend test-cudnn-sdpa test-cudnn-sdpa-frontend test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-cublas-geqrf-batched test-cusolver-lu test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 .PHONY: test-cusparse-bsrsv2 test-cusparse-bsrsv2-static
 .PHONY: test-cusolver-qr test-nvrtc-extended test-nvrtc-pch-artifact
+.PHONY: test-cusolver-eigen test-cusolver-eigen-static
 all: $(OUT)/driver_copy2d $(OUT)/driver_copy2d_ptds $(OUT)/cusolver_potri $(OUT)/cublas_reductions_double $(OUT)/nvrtc_pch_artifact $(OUT)/cusolver_ormqr $(OUT)/driver_copy3d $(OUT)/driver_copy3d_ptds $(OUT)/cublas_vectors_double $(OUT)/cusparse_spsv $(OUT)/cusparse_spgemm $(OUT)/fft_plan_many $(OUT)/cudnn_tensor_utilities $(OUT)/cublas_reductions $(OUT)/cusolver_orgqr $(OUT)/cublas_vectors $(OUT)/cusparse_coo $(OUT)/fft_double $(OUT)/cudnn_op_tensor $(OUT)/cusolver_qr $(OUT)/nvrtc_extended_abi $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds $(OUT)/curand_philox
 all: $(OUT)/driver_vmm $(OUT)/runtime_graph_dependencies $(OUT)/graph_dot $(OUT)/fft_xt_workarea
 all: $(DNN_LEGACY_TESTS)
@@ -183,6 +185,7 @@ all: $(OUT)/cudnn_mha_training_projected_f32_gpu_regression
 all: $(OUT)/cublas_lu_batched_gpu
 all: $(OUT)/cusolver_complex_unmqr_gpu
 all: $(OUT)/cusolver_complex_lu_gpu
+all: $(OUT)/cusolver_eigen_gpu $(OUT)/cusolver_eigen_oracle_test
 all: $(OUT)/cudnn_rnn_tanh_training_f32_cuda
 all: $(OUT)/cudnn_rnn_dynamic_f32_cuda
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
@@ -322,6 +325,18 @@ $(SOLVER): $(SOLVER_COMPLEX_KERNEL)
 $(SOLVER): $(SOLVER_COMPLEX_QR_KERNEL)
 $(SOLVER): $(SOLVER_COMPLEX_UNGQR_KERNEL)
 $(SOLVER): kernels/cusolver/complex_unmqr_abi.h $(SOLVER_COMPLEX_UNMQR_KERNEL)
+$(SOLVER): kernels/cusolver/eigen_abi.h $(SOLVER_EIGEN_KERNEL) kernels/cusolver/eigen.ptx
+
+$(SOLVER_EIGEN_KERNEL) kernels/cusolver/eigen.ptx: kernels/cusolver/eigen.cu kernels/cusolver/eigen_abi.h kernels/cusolver/rebuild-eigen.sh | $(OUT)/ptxjit
+	PTXJIT="$(abspath $(OUT)/ptxjit)" NVJITLINK="$(NVK_CUDA_NVJITLINK)" ./kernels/cusolver/rebuild-eigen.sh
+	@test -s "$(SOLVER_EIGEN_KERNEL)" && test -s kernels/cusolver/eigen.ptx || { echo 'eigen fixture rebuild did not create the expected PTX and cubin' >&2; exit 1; }
+
+$(OUT)/cusolver_eigen_oracle_test: tests/cusolver_eigen_oracle_test.c tests/cusolver_eigen_oracle.c tests/cusolver_eigen_oracle.h tests/cusolver_eigen_fixture.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" tests/cusolver_eigen_oracle.c -lm $(LDFLAGS) -o "$@"
+
+$(OUT)/cusolver_eigen_gpu: tests/cusolver_eigen_gpu.c tests/cusolver_eigen_oracle.c tests/cusolver_eigen_oracle.h tests/cusolver_eigen_fixture.h include/cusolverDn.h include/cuda_runtime_api.h $(OUT)/libcusolver.dylib $(OUT)/libcudart.dylib $(SOLVER_EIGEN_KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" tests/cusolver_eigen_oracle.c \
+	    $(LOCAL_LINK) -lcusolver -lcudart -lm $(LDFLAGS) -o "$@"
 
 $(OUT)/cusolver_complex_cholesky_gpu: tests/cusolver_complex_cholesky_gpu.c tests/cusolver_complex_cholesky_oracle.c tests/cusolver_complex_cholesky_oracle.h include/cusolverDn.h include/cuda_runtime_api.h $(OUT)/libcusolver.dylib $(OUT)/libcudart.dylib $(SOLVER_COMPLEX_KERNEL)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" tests/cusolver_complex_cholesky_oracle.c \
@@ -835,6 +850,20 @@ CUDA_TOOLKIT_INCLUDE ?= $(OFFICIAL_CUDA_RUNTIME_INCLUDE)
 CUDA_LLVM_TOOLCHAIN_BIN ?= $(HOME)/Library/Application Support/GeekAudio/CUDA-LLVM-Toolchain/prefix/bin
 PTXJIT ?= $(abspath $(OUT)/ptxjit)
 LLC ?= $(CUDA_LLVM_TOOLCHAIN_BIN)/llc
+
+OFFICIAL_CUSOLVER_INCLUDE ?= build/official-headers/cusolver-12.9.2/include
+OFFICIAL_CUBLAS_INCLUDE ?= build/official-headers/nvidia-cublas-cu12-12.9.1.4/nvidia/cublas
+OFFICIAL_CUDA_CCCL_INCLUDE ?= build/official-headers/cudnn/cccl-12.9.27/usr/local/cuda-12.9/targets/x86_64-linux/include
+test-cusolver-eigen: $(OUT)/cusolver_eigen_gpu
+	NVK_CUSOLVER_EIGEN_CUBIN="$(abspath $(SOLVER_EIGEN_KERNEL))" "$(OUT)/cusolver_eigen_gpu"
+
+test-cusolver-eigen-static: $(OUT)/ptxjit
+	PTXJIT="$(abspath $(OUT)/ptxjit)" NVJITLINK="$(NVK_CUDA_NVJITLINK)" \
+	    ./tests/run_cusolver_eigen_static_fixtures.sh \
+	    "$(OFFICIAL_CUSOLVER_INCLUDE)" "$(OFFICIAL_CUBLAS_INCLUDE)" \
+	    "$(OFFICIAL_CUDA_RUNTIME_INCLUDE)" "$(OFFICIAL_CUDA_RUNTIME_INCLUDE)" \
+	    "$(OFFICIAL_CUDA_CRT_INCLUDE)" "$(OFFICIAL_CUDA_CCCL_INCLUDE)"
+
 test-occupancy-oracle: $(OUT)/occupancy_kernel.o $(RUNTIME) $(LIB)
 	@test -f "$(OFFICIAL_CUDA_RUNTIME_INCLUDE)/cuda_occupancy.h" || \
 	    { echo 'set OFFICIAL_CUDA_RUNTIME_INCLUDE to the official CUDA 12.9 Runtime include directory' >&2; exit 1; }
@@ -1027,6 +1056,8 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUSOLVER_CUBIN="$(abspath $(SOLVER_KERNEL))" "$(OUT)/cusolver_cholesky"
 	NVK_CUSOLVER_CUBIN="$(abspath $(SOLVER_KERNEL))" "$(OUT)/cusolver_cholesky_batched_gpu"
 	NVK_CUSOLVER_COMPLEX_CUBIN="$(abspath $(SOLVER_COMPLEX_KERNEL))" "$(OUT)/cusolver_complex_cholesky_gpu"
+	"$(OUT)/cusolver_eigen_oracle_test"
+	NVK_CUSOLVER_EIGEN_CUBIN="$(abspath $(SOLVER_EIGEN_KERNEL))" "$(OUT)/cusolver_eigen_gpu"
 	NVK_CUSOLVER_CUBIN="$(abspath $(SOLVER_KERNEL))" NVK_CUSOLVER_POTRI_CUBIN="$(abspath $(SOLVER_POTRI_KERNEL))" "$(OUT)/cusolver_potri"
 	NVK_CUSOLVER_LU_CUBIN="$(abspath $(SOLVER_LU_KERNEL))" "$(OUT)/cusolver_lu"
 	NVK_CUSOLVER_LU_CUBIN="$(abspath $(SOLVER_LU_KERNEL))" "$(OUT)/cusolver_complex_lu_gpu"

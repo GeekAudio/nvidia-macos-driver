@@ -114,3 +114,36 @@ They preserve the other triangle and leading-dimension padding, and
 write the first zero diagonal to device `info` as a 1-based index.
 Rebuild the 40-byte launch ABI fixture with
 `./cuda/kernels/cusolver/rebuild-potri.sh`.
+
+## Symmetric and Hermitian eigenpairs
+
+`Ssyevd` and `Dsyevd` solve real symmetric matrices; `Cheevd` and `Zheevd`
+solve complex Hermitian matrices. Each entry uses a native 128-thread sm_86
+CTA with cyclic Jacobi rotations. It reads only the selected `uplo` triangle,
+returns real eigenvalues in ascending order, and preserves `lda` padding.
+With `jobz == CUSOLVER_EIG_MODE_VECTOR`, `A` is overwritten by the
+orthonormal eigenvectors in columns. With `jobz == CUSOLVER_EIG_MODE_NOVECTOR`,
+`A` is destroyed.
+
+The legacy typed workspace query reports scalar elements: one element for
+`NOVECTOR`, or `n*n` elements for `VECTOR`. `work` uses the matrix scalar type
+(including complex storage for C/Z), while `W` uses the corresponding real
+type. The solve requires `lwork` to meet the queried size. Device `devInfo` is
+zero on convergence, negative for an invalid argument position excluding the
+handle, or positive with the number of off-diagonal entries remaining after
+64 sweeps. This single-CTA Jacobi implementation targets small and medium
+dense matrices.
+
+The generic `Xsyevd` pair uses the same device kernels. The workspace query
+reports device storage in bytes and returns zero host workspace. It supports
+FP32, FP64, complex FP32, and complex FP64 matrices with matching compute
+types and real eigenvalues. Invalid arguments use the generic API's
+`info` positions.
+
+Run `./cuda/kernels/cusolver/rebuild-eigen.sh` to regenerate and statically
+verify the four 48-byte launch entries. `make -C cuda test-cusolver-eigen-static`
+checks the NVIDIA typed and generic ABI, local declarations, CPU oracle, host API source,
+and generated image without launching a GPU. `make -C cuda test-cusolver-eigen`
+is the numerical GPU fixture; it checks both triangles, vector/no-vector
+modes, sorted eigenvalues, residuals, orthogonality, and padding for all four
+precisions. The static and CPU checks do not prove runtime GPU behavior.

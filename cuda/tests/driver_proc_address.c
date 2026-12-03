@@ -48,6 +48,73 @@ static void check_missing(const char *name, int version, CUdriverProcAddressQuer
     __typeof__(&declaration) local = (__typeof__(&declaration))resolve(base, version, flags)
 #define OK(expr) check((expr) == CUDA_SUCCESS, #expr)
 
+static void check_graph_event_entrypoints(CUdevice device)
+{
+    const struct {
+        const char *name;
+        void *symbol;
+    } entries[] = {
+        { "cuGraphAddEventRecordNode", (void *)cuGraphAddEventRecordNode },
+        { "cuGraphAddEventWaitNode", (void *)cuGraphAddEventWaitNode },
+        { "cuGraphEventRecordNodeGetEvent", (void *)cuGraphEventRecordNodeGetEvent },
+        { "cuGraphEventRecordNodeSetEvent", (void *)cuGraphEventRecordNodeSetEvent },
+        { "cuGraphEventWaitNodeGetEvent", (void *)cuGraphEventWaitNodeGetEvent },
+        { "cuGraphEventWaitNodeSetEvent", (void *)cuGraphEventWaitNodeSetEvent },
+        { "cuGraphExecEventRecordNodeSetEvent", (void *)cuGraphExecEventRecordNodeSetEvent },
+        { "cuGraphExecEventWaitNodeSetEvent", (void *)cuGraphExecEventWaitNodeSetEvent },
+    };
+    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
+        check_missing(entries[i].name, 11000, CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);
+        check(resolve(entries[i].name, 11010, 0) == entries[i].symbol, entries[i].name);
+    }
+    check_missing("cuEventRecordWithFlags", 11000, CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);
+    check(resolve("cuEventRecordWithFlags", 11010, CU_GET_PROC_ADDRESS_LEGACY_STREAM) !=
+          resolve("cuEventRecordWithFlags", 11010, CU_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM),
+          "flagged event record legacy and per-thread entry points");
+
+    BIND(add_wait, cuGraphAddEventWaitNode, "cuGraphAddEventWaitNode", 11010, 0);
+    CUcontext primary, popped;
+    CUstream producer, consumer;
+    CUgraph graph;
+    CUgraphNode node;
+    CUgraphExec exec;
+    CUevent ready;
+    CUdeviceptr buffer;
+    const size_t bytes = 32u * 1024 * 1024;
+    OK(cuDevicePrimaryCtxRetain(&primary, device));
+    OK(cuCtxPushCurrent(primary));
+    OK(cuStreamCreate(&producer, CU_STREAM_NON_BLOCKING));
+    OK(cuEventCreate(&ready, CU_EVENT_DISABLE_TIMING));
+    OK(cuMemAlloc(&buffer, bytes));
+    for (unsigned i = 0; i < 4; ++i)
+        OK(cuMemsetD8Async(buffer, (unsigned char)i, bytes, producer));
+    OK(cuEventRecord(ready, producer));
+    CUresult pending = cuEventQuery(ready);
+    check(pending == CUDA_ERROR_NOT_READY || pending == CUDA_SUCCESS, "producer event status");
+    OK(cuCtxPopCurrent(&popped));
+    check(popped == primary, "restore explicit graph context");
+    OK(cuGraphCreate(&graph, 0));
+    check(cuGraphAddEventRecordNode(&node, graph, NULL, 0, ready) == CUDA_ERROR_INVALID_VALUE,
+          "foreign events are usable for waits");
+    OK(add_wait(&node, graph, NULL, 0, ready));
+    OK(cuGraphInstantiateWithFlags(&exec, graph, 0));
+    OK(cuStreamCreate(&consumer, CU_STREAM_NON_BLOCKING));
+    OK(cuGraphLaunch(exec, consumer));
+    OK(cuStreamSynchronize(consumer));
+    OK(cuGraphExecDestroy(exec));
+    OK(cuGraphDestroy(graph));
+    OK(cuStreamDestroy(consumer));
+    OK(cuCtxPushCurrent(primary));
+    OK(cuEventQuery(ready));
+    OK(cuEventDestroy(ready));
+    OK(cuMemFree(buffer));
+    OK(cuStreamDestroy(producer));
+    OK(cuCtxPopCurrent(&popped));
+    OK(cuDevicePrimaryCtxRelease(device));
+    printf("PASS CUDA Driver graph event ABI, primary-to-explicit context wait, producer %s\n",
+           pending == CUDA_ERROR_NOT_READY ? "pending before launch" : "already complete");
+}
+
 static void check_event_timing(CUevent disabled)
 {
     BIND(elapsed, cuEventElapsedTime, "cuEventElapsedTime", 12070, 0);
@@ -243,6 +310,7 @@ int main(int argc, char **argv)
         check(actual[i + 1] == left[i] + right[i], "resolved launch result");
     check(actual[0] == 0xa5a5a5a5u && actual[N + 1] == 0xa5a5a5a5u, "output guards");
     check_event_timing(event);
+    check_graph_event_entrypoints(device);
     OK(destroy_event(event));
     OK(unload(module));
     OK(release(output));

@@ -995,6 +995,56 @@ cudaError_t CUDARTAPI cudaGraphAddEmptyNode(cudaGraphNode_t *node, cudaGraph_t g
     DRIVER_GRAPH_CALL(cuGraphAddEmptyNode(node, graph, dependencies, count));
 }
 
+cudaError_t CUDARTAPI cudaGraphAddEventRecordNode(
+    cudaGraphNode_t *out, cudaGraph_t graph, const cudaGraphNode_t *dependencies,
+    size_t count, cudaEvent_t event)
+{
+    DRIVER_GRAPH_CALL(cuGraphAddEventRecordNode(out, graph, dependencies, count, event));
+}
+
+cudaError_t CUDARTAPI cudaGraphAddEventWaitNode(
+    cudaGraphNode_t *out, cudaGraph_t graph, const cudaGraphNode_t *dependencies,
+    size_t count, cudaEvent_t event)
+{
+    DRIVER_GRAPH_CALL(cuGraphAddEventWaitNode(out, graph, dependencies, count, event));
+}
+
+cudaError_t CUDARTAPI cudaGraphEventRecordNodeGetEvent(
+    cudaGraphNode_t node, cudaEvent_t *event)
+{
+    DRIVER_GRAPH_CALL(cuGraphEventRecordNodeGetEvent(node, event));
+}
+
+cudaError_t CUDARTAPI cudaGraphEventRecordNodeSetEvent(
+    cudaGraphNode_t node, cudaEvent_t event)
+{
+    DRIVER_GRAPH_CALL(cuGraphEventRecordNodeSetEvent(node, event));
+}
+
+cudaError_t CUDARTAPI cudaGraphExecEventRecordNodeSetEvent(
+    cudaGraphExec_t exec, cudaGraphNode_t node, cudaEvent_t event)
+{
+    DRIVER_GRAPH_CALL(cuGraphExecEventRecordNodeSetEvent(exec, node, event));
+}
+
+cudaError_t CUDARTAPI cudaGraphEventWaitNodeGetEvent(
+    cudaGraphNode_t node, cudaEvent_t *event)
+{
+    DRIVER_GRAPH_CALL(cuGraphEventWaitNodeGetEvent(node, event));
+}
+
+cudaError_t CUDARTAPI cudaGraphEventWaitNodeSetEvent(
+    cudaGraphNode_t node, cudaEvent_t event)
+{
+    DRIVER_GRAPH_CALL(cuGraphEventWaitNodeSetEvent(node, event));
+}
+
+cudaError_t CUDARTAPI cudaGraphExecEventWaitNodeSetEvent(
+    cudaGraphExec_t exec, cudaGraphNode_t node, cudaEvent_t event)
+{
+    DRIVER_GRAPH_CALL(cuGraphExecEventWaitNodeSetEvent(exec, node, event));
+}
+
 cudaError_t CUDARTAPI cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t *nodes, size_t *count)
 {
     DRIVER_GRAPH_CALL(cuGraphGetNodes(graph, nodes, count));
@@ -1104,6 +1154,12 @@ cudaError_t CUDARTAPI cudaEventRecord_ptsz(cudaEvent_t event, cudaStream_t strea
     return cudaEventRecord(event, stream ? stream : cudaStreamPerThread);
 }
 
+cudaError_t CUDARTAPI cudaEventRecordWithFlags_ptsz(cudaEvent_t event, cudaStream_t stream,
+                                                    unsigned int flags)
+{
+    return cudaEventRecordWithFlags(event, stream ? stream : cudaStreamPerThread, flags);
+}
+
 cudaError_t CUDARTAPI cudaStreamWaitEvent_ptsz(cudaStream_t stream, cudaEvent_t event,
                                                unsigned int flags)
 {
@@ -1203,10 +1259,16 @@ cudaError_t CUDARTAPI cudaEventDestroy(cudaEvent_t event)
 
 cudaError_t CUDARTAPI cudaEventRecord(cudaEvent_t event, cudaStream_t stream)
 {
+    return cudaEventRecordWithFlags(event, stream, cudaEventRecordDefault);
+}
+
+cudaError_t CUDARTAPI cudaEventRecordWithFlags(cudaEvent_t event, cudaStream_t stream,
+                                               unsigned int flags)
+{
     cudaError_t error = cuda_runtime_ensure_context();
     if (error != cudaSuccess)
         return error;
-    return remember_error(from_driver(cuEventRecord(event, stream)));
+    return remember_error(from_driver(cuEventRecordWithFlags(event, stream, flags)));
 }
 
 cudaError_t CUDARTAPI cudaEventQuery(cudaEvent_t event)

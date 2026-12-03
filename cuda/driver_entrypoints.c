@@ -109,6 +109,11 @@ CUresult cuEventRecord_ptsz(CUevent event, CUstream stream)
     return cuEventRecord(event, per_thread(stream));
 }
 
+CUresult cuEventRecordWithFlags_ptsz(CUevent event, CUstream stream, unsigned int flags)
+{
+    return cuEventRecordWithFlags(event, per_thread(stream), flags);
+}
+
 CUresult cuStreamWaitEvent_ptsz(CUstream stream, CUevent event, unsigned flags)
 {
     return cuStreamWaitEvent(per_thread(stream), event, flags);
@@ -261,6 +266,7 @@ static const Entry entries[] = {
     VERSIONED(cuEventElapsedTime, cuEventElapsedTime_v2, 12080),
     API(cuEventQuery, 2000),
     STREAM(cuEventRecord, cuEventRecord, 2000, cuEventRecord_ptsz),
+    STREAM(cuEventRecordWithFlags, cuEventRecordWithFlags, 11010, cuEventRecordWithFlags_ptsz),
     API(cuEventSynchronize, 2000),
     API(cuFuncGetAttribute, 2020),
     API(cuFuncGetParamInfo, 12040),
@@ -270,6 +276,14 @@ static const Entry entries[] = {
     API(cuGetProcAddress, 11030),
     VERSIONED(cuGetProcAddress, cuGetProcAddress_v2, 12000),
     API(cuGraphAddEmptyNode, 10000),
+    API(cuGraphAddEventRecordNode, 11010),
+    API(cuGraphAddEventWaitNode, 11010),
+    API(cuGraphEventRecordNodeGetEvent, 11010),
+    API(cuGraphEventRecordNodeSetEvent, 11010),
+    API(cuGraphExecEventRecordNodeSetEvent, 11010),
+    API(cuGraphEventWaitNodeGetEvent, 11010),
+    API(cuGraphEventWaitNodeSetEvent, 11010),
+    API(cuGraphExecEventWaitNodeSetEvent, 11010),
     API(cuGraphCreate, 10000),
     API(cuGraphDestroy, 10000),
     API(cuGraphExecDestroy, 10000),

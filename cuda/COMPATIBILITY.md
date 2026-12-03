@@ -54,7 +54,14 @@ can capture cubin kernels, byte fills, device copies and asynchronous copies
 to or from SDK-allocated pinned host buffers. Captured standard events carry
 dependencies for forks and joins. Graph inspection reports node types,
 dependencies and the default edge annotations. Kernel node queries report
-the supported cluster, cooperative launch and priority attributes.
+the supported cluster, cooperative launch and priority attributes. The Driver
+and Runtime also expose explicit record and wait nodes and capture them
+through the external event flags on a capturing stream. A record node
+refreshes the event's timestamp on each replay. A wait node uses the latest
+record submission on the shared device queue, including events from the other
+CUDA context on that device. Graph-node and executable-node event setters
+update their own snapshots for future launches. Keep events referenced by
+nodes alive for launches that use them.
 Instantiation with flags zero
 retains captured kernel arguments independently of the graph handle. Replay
 validates copy and fill ranges and kernel handles before submitting the graph
@@ -67,15 +74,21 @@ captured a seven-node DAG with seven edges across two streams. Capture left
 the destination untouched. Two replays tested 258 integer results and guard
 words, including changed pinned input data and captured by-value arguments.
 Additional checks covered invalidation, an unjoined stream, a freed copy
-destination, executable update and the per-thread Driver lookup ABI. A
-second client captured cuBLAS FP32 GEMM followed by cuDNN ReLU across two
+destination, executable update and the per-thread Driver lookup ABI. Graph
+event tests timed two replays, verified results and guards across a producer
+stream and a consumer graph, and checked independent graph and executable
+event updates. Destroyed events were rejected before any node was submitted.
+Replacing the event recovered the executable. A Driver test waited in the
+explicit context on a pending event from the primary context.
+Another client captured cuBLAS FP32 GEMM followed by cuDNN ReLU across two
 streams. Replay produced all four expected results and preserved both guards.
 [Graph test](tests/cuda_graph.c) · [Cross-library test](tests/library_streams.c) · [NVIDIA graph APIs](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-runtime-api/group__CUDART__GRAPH.html)
 
 The capture path covers one host thread and one context per graph. Captured
-host buffers must be SDK-allocated and pinned. Pageable transfers, external
-event nodes, device-side graph launch, node parameter setters and graph
-allocation nodes remain open.
+host buffers must be SDK-allocated and pinned. Pageable transfers, device-side
+graph launch, cross-device event waits, external semaphores and setters for
+other node types remain open.
+[Graph memory nodes](#cuda-graph-memory-nodes) have separate coverage.
 
 ### cuDNN convolution captured into CUDA Graph
 
@@ -269,7 +282,7 @@ The standalone legacy activation calls support FP32 sigmoid, ReLU, tanh, clipped
 
 ### Versioned Driver lookup
 
-The two Driver entry-point ABIs and the Runtime query share 126 versioned entries for 114 base names. The version thresholds match the published CUDA 12.9 function-pointer typedefs. For every entry, the resolved legacy and per-thread function pointers matched the exported symbols. The tested CUDA 12.9 client resolves the correct regular context and stream query signatures across version boundaries, launches a kernel using the per-thread default stream and checks 65 values and two guard words. The same client passed with the bundled and NVIDIA headers, each compiled for legacy and per-thread default streams. Queries for unavailable features and newer API versions return a null function pointer. From API version 12.4, `cuFuncGetParamInfo` reports parameter offsets and sizes from the loaded cubin. The Driver supports offset-only queries. The matching Runtime call resolves registered host functions. RTX 3080 checks read the vector kernel’s four parameters, the 1-, 2-, 3-, 4-, 5- and 8-byte arguments of the legacy launch fixture, and the pooling kernel’s 168-byte argument.
+The two Driver entry-point ABIs and the Runtime query share 137 versioned entries for 124 base names. The version thresholds match the published CUDA 12.9 function-pointer typedefs. For every entry, the resolved legacy and per-thread function pointers matched the exported symbols. The tested CUDA 12.9 client resolves the correct regular context and stream query signatures across version boundaries, launches a kernel using the per-thread default stream and checks 65 values and two guard words. The same client passed with the bundled and NVIDIA headers, each compiled for legacy and per-thread default streams. Queries for unavailable features and newer API versions return a null function pointer. From API version 12.4, `cuFuncGetParamInfo` reports parameter offsets and sizes from the loaded cubin. The Driver supports offset-only queries. The matching Runtime call resolves registered host functions. RTX 3080 checks read the vector kernel’s four parameters, the 1-, 2-, 3-, 4-, 5- and 8-byte arguments of the legacy launch fixture, and the pooling kernel’s 168-byte argument.
 
 ### CUDA event timing
 
@@ -288,7 +301,7 @@ events and observed `CUDA_ERROR_NOT_READY` during queued memory fills.
 Re-record and destruction tests covered pending queries. The Runtime tests
 timed a kernel and a two-stream producer and consumer sequence, then compared
 the output values and guard words. A queue needs Vulkan timestamp support.
-Interprocess events and timed CUDA Graph event nodes remain open. [CUDA Driver Event API](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-driver-api/group__CUDA__EVENT.html) · [Vulkan timestamp queries](https://docs.vulkan.org/spec/latest/chapters/queries.html#queries-timestamps) · [Driver regression](tests/driver_proc_address.c)
+Interprocess events remain open. [CUDA Driver Event API](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-driver-api/group__CUDA__EVENT.html) · [Vulkan timestamp queries](https://docs.vulkan.org/spec/latest/chapters/queries.html#queries-timestamps) · [Driver regression](tests/driver_proc_address.c)
 
 ### Stream-ordered memory pools
 
@@ -359,7 +372,7 @@ output. ATen CUDA operators and Python torch.cuda remain open.
 
 ## Features outside this scope
 
-Open compatibility areas include native macOS `nvcc`, the rest of NVRTC, additional CUDA Graph node types and graph management APIs, timed Graph event nodes, compressed and PTX-only fatbins, additional CUDA Driver and Runtime APIs, and broader cuBLAS and cuDNN coverage. Further cuSPARSE SpMM formats and algorithms, SpGEMM and triangular solvers, cuSOLVER and a CUDA-enabled PyTorch backend also remain open. Framework evidence below identifies the tested backend, operations and model configuration.
+Open compatibility areas include native macOS `nvcc`, the rest of NVRTC, additional CUDA Graph node types and graph management APIs, compressed and PTX-only fatbins, additional CUDA Driver and Runtime APIs, and broader cuBLAS and cuDNN coverage. Further cuSPARSE SpMM formats and algorithms, SpGEMM and triangular solvers, cuSOLVER and a CUDA-enabled PyTorch backend also remain open. Framework evidence below identifies the tested backend, operations and model configuration.
 
 `VK_NVX_binary_import` is registered by Vulkan but marked **not ratified** by Khronos. NVIDIA's cubin compatibility guarantees are tied to NVIDIA-produced binaries. Treat results as specific to the tested NVK library, cubin, architecture, and workload. [Vulkan extension reference](https://docs.vulkan.org/refpages/latest/refpages/source/VK_NVX_binary_import.html) · [CUDA binary compatibility](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/cuda-platform.html#binary-compatibility)
 

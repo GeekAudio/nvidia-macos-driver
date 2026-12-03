@@ -1183,8 +1183,9 @@ and strided-batch SpMM, cuFFT single-precision 1D transforms, a limited
 NVRTC-compatible compiler API, and cuDNN-compatible convolution, pooling,
 softmax and operation graphs. A limited nvJitLink API
 adapter supports PTX linking and device-LTO linking through an isolated worker.
-CUDA Graph supports selected kernel and memory nodes, event-linked stream
-capture, executable update and replay.
+CUDA Graph supports selected kernel and memory nodes, event wait and record
+nodes, event-linked stream capture, executable update and replay. Its event
+record nodes update CUDA events using GPU timestamps when timing is enabled.
 It is for native x86_64 macOS host programs that load compatible NVIDIA sm_86 cubins. Its GPU
 backend is a native NVIDIA NVK Vulkan ICD. An SDK-local renderer may be a
 self-built NVK build or the separately identified official NullMoth v3.1

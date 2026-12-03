@@ -282,6 +282,20 @@ static CUresult validate_event_for_context(CUevent candidate, CUcontext context,
     return CUDA_SUCCESS;
 }
 
+static CUresult validate_wait_event(CUevent candidate, CUcontext context, CUevent *out)
+{
+    CUevent event = find_live_event(candidate);
+    if (!event)
+        return CUDA_ERROR_INVALID_HANDLE;
+    /* The primary and explicit contexts share submission serials on the
+     * device queue. A wait can consume an event from either context. */
+    if (event->context->vk != context->vk)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    if (out)
+        *out = event;
+    return CUDA_SUCCESS;
+}
+
 static CUresult query_submission(CUcontext context, uint64_t serial)
 {
     char error[512] = {0};
@@ -2588,6 +2602,16 @@ CUresult cuStreamGetCtx_v2(CUstream candidate,
     return cuStreamGetCtx(candidate, context);
 }
 
+CUresult nvk_graph_validate_event(CUevent candidate, bool wait)
+{
+    CUcontext context;
+    CUresult result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    return wait ? validate_wait_event(candidate, context, NULL)
+                : validate_event_for_context(candidate, context, NULL);
+}
+
 CUresult cuStreamWaitEvent(CUstream stream_candidate,
                            CUevent event_candidate,
                            unsigned int flags)
@@ -2603,14 +2627,14 @@ CUresult cuStreamWaitEvent(CUstream stream_candidate,
     result = validate_stream_for_context(stream_candidate, context);
     if (result != CUDA_SUCCESS)
         return result;
-    result = validate_event_for_context(event_candidate, context, &event);
+    result = validate_wait_event(event_candidate, context, &event);
     if (result != CUDA_SUCCESS)
         return result;
-    if (flags != 0)
+    if (flags != CU_EVENT_WAIT_DEFAULT && flags != CU_EVENT_WAIT_EXTERNAL)
         return CUDA_ERROR_INVALID_VALUE;
     bool captured;
     result = nvk_graph_wait_event(context->handle, stream_candidate, event_candidate,
-                                  event->recorded, &captured);
+                                  event->recorded, flags == CU_EVENT_WAIT_EXTERNAL, &captured);
     if (result != CUDA_SUCCESS || captured)
         return result;
     if (event->recorded)
@@ -2683,6 +2707,12 @@ CUresult cuEventDestroy_v2(CUevent candidate)
 
 CUresult cuEventRecord(CUevent candidate, CUstream stream_candidate)
 {
+    return cuEventRecordWithFlags(candidate, stream_candidate, CU_EVENT_RECORD_DEFAULT);
+}
+
+CUresult cuEventRecordWithFlags(CUevent candidate, CUstream stream_candidate,
+                                 unsigned int flags)
+{
     CUcontext context;
     CUevent event;
     CUresult result = require_owner_thread();
@@ -2697,8 +2727,11 @@ CUresult cuEventRecord(CUevent candidate, CUstream stream_candidate)
     result = validate_event_for_context(candidate, context, &event);
     if (result != CUDA_SUCCESS)
         return result;
+    if (flags != CU_EVENT_RECORD_DEFAULT && flags != CU_EVENT_RECORD_EXTERNAL)
+        return CUDA_ERROR_INVALID_VALUE;
     bool captured;
-    result = nvk_graph_record_event(context->handle, stream_candidate, candidate, &captured);
+    result = nvk_graph_record_event(context->handle, stream_candidate, candidate,
+                                    flags == CU_EVENT_RECORD_EXTERNAL, &captured);
     if (result != CUDA_SUCCESS || captured)
         return result;
     uint64_t serial = 0;

@@ -65,10 +65,11 @@ CUresult nvk_graph_capture_kernel(CudaCaptureStream *target,
                                   const CudaGraphKernel *kernel,
                                   const size_t *sizes, void **arguments);
 CUresult nvk_graph_unsupported(CudaCaptureStream *target);
+CUresult nvk_graph_validate_event(CUevent event, bool wait);
 CUresult nvk_graph_record_event(CUcontext context, CUstream stream, CUevent event,
-                                bool *captured);
+                                bool external, bool *captured);
 CUresult nvk_graph_wait_event(CUcontext context, CUstream stream, CUevent event,
-                              bool previously_recorded, bool *captured);
+                              bool previously_recorded, bool external, bool *captured);
 CUresult nvk_graph_check_event(CUcontext context, CUevent event);
 CUresult nvk_graph_check_stream(CUcontext context, CUstream stream);
 CUresult nvk_graph_check_context(CUcontext context, bool includes_all_streams);

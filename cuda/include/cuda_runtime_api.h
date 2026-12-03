@@ -437,6 +437,8 @@ typedef enum cudaGraphNodeType {
     cudaGraphNodeTypeMemcpy = 1,
     cudaGraphNodeTypeMemset = 2,
     cudaGraphNodeTypeEmpty = 5,
+    cudaGraphNodeTypeWaitEvent = 6,
+    cudaGraphNodeTypeEventRecord = 7,
     cudaGraphNodeTypeMemAlloc = 10,
     cudaGraphNodeTypeMemFree = 11
 } cudaGraphNodeType;
@@ -620,6 +622,11 @@ enum cudaEventFlags {
     cudaEventInterprocess = 0x04
 };
 
+#define cudaEventRecordDefault  0x00
+#define cudaEventRecordExternal 0x01
+#define cudaEventWaitDefault    0x00
+#define cudaEventWaitExternal   0x01
+
 cudaError_t CUDARTAPI cudaGetDeviceCount(int *count);
 cudaError_t CUDARTAPI cudaDriverGetVersion(int *version);
 cudaError_t CUDARTAPI cudaRuntimeGetVersion(int *version);
@@ -752,6 +759,24 @@ cudaError_t CUDARTAPI cudaDeviceGetGraphMemAttribute(int device, enum cudaGraphM
                                                      void *value);
 cudaError_t CUDARTAPI cudaDeviceSetGraphMemAttribute(int device, enum cudaGraphMemAttributeType attr,
                                                      void *value);
+cudaError_t CUDARTAPI cudaGraphAddEventRecordNode(
+    cudaGraphNode_t *out, cudaGraph_t graph, const cudaGraphNode_t *dependencies,
+    size_t count, cudaEvent_t event);
+cudaError_t CUDARTAPI cudaGraphAddEventWaitNode(
+    cudaGraphNode_t *out, cudaGraph_t graph, const cudaGraphNode_t *dependencies,
+    size_t count, cudaEvent_t event);
+cudaError_t CUDARTAPI cudaGraphEventRecordNodeGetEvent(
+    cudaGraphNode_t node, cudaEvent_t *event);
+cudaError_t CUDARTAPI cudaGraphEventRecordNodeSetEvent(
+    cudaGraphNode_t node, cudaEvent_t event);
+cudaError_t CUDARTAPI cudaGraphExecEventRecordNodeSetEvent(
+    cudaGraphExec_t exec, cudaGraphNode_t node, cudaEvent_t event);
+cudaError_t CUDARTAPI cudaGraphEventWaitNodeGetEvent(
+    cudaGraphNode_t node, cudaEvent_t *event);
+cudaError_t CUDARTAPI cudaGraphEventWaitNodeSetEvent(
+    cudaGraphNode_t node, cudaEvent_t event);
+cudaError_t CUDARTAPI cudaGraphExecEventWaitNodeSetEvent(
+    cudaGraphExec_t exec, cudaGraphNode_t node, cudaEvent_t event);
 cudaError_t CUDARTAPI cudaGraphNodeGetType(cudaGraphNode_t node, enum cudaGraphNodeType *type);
 cudaError_t CUDARTAPI cudaGraphKernelNodeGetAttribute(cudaGraphNode_t node, cudaKernelNodeAttrID attribute,
                                                       cudaKernelNodeAttrValue *value);
@@ -787,6 +812,9 @@ cudaError_t CUDARTAPI cudaEventCreateWithFlags(cudaEvent_t *event,
 cudaError_t CUDARTAPI cudaEventDestroy(cudaEvent_t event);
 cudaError_t CUDARTAPI cudaEventRecord(cudaEvent_t event,
                                       cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaEventRecordWithFlags(cudaEvent_t event,
+                                               cudaStream_t stream NVK_CUDART_DEFAULT_STREAM,
+                                               unsigned int flags NVK_CUDART_DEFAULT_FLAGS);
 #undef NVK_CUDART_DEFAULT_FLAGS
 #undef NVK_CUDART_DEFAULT_STREAM
 cudaError_t CUDARTAPI cudaEventQuery(cudaEvent_t event);

@@ -17,6 +17,7 @@ typedef struct GraphNode {
     union {
         CudaGraphKernel kernel;
         CudaGraphMemory memory;
+        CUevent event;
         struct {
             CUDA_MEM_ALLOC_NODE_PARAMS params;
             CUmemAccessDesc access;
@@ -356,6 +357,19 @@ static GraphNode *new_node(CUgraphNodeType type)
     return node;
 }
 
+static GraphNode *new_event_node(CUgraphNodeType type, CUevent event)
+{
+    GraphNode *node = new_node(type);
+    if (node)
+        node->command.event = event;
+    return node;
+}
+
+static bool event_node_type(CUgraphNodeType type)
+{
+    return type == CU_GRAPH_NODE_TYPE_EVENT_RECORD || type == CU_GRAPH_NODE_TYPE_WAIT_EVENT;
+}
+
 static CUresult capture_node(CudaCaptureStream *target, GraphNode *node)
 {
     CUresult result = CUDA_ERROR_OUT_OF_MEMORY;
@@ -523,7 +537,7 @@ static CapturedEvent *find_captured_event(CUcontext context, CUevent token, CUgr
     if (!active_captures)
         return NULL;
     for (CUgraph g = graphs; g; g = g->next) {
-        if (g->context != context)
+        if (context && g->context != context)
             continue;
         for (CapturedEvent *e = g->events; e; e = e->next) {
             if (e->event == token) {
@@ -536,7 +550,7 @@ static CapturedEvent *find_captured_event(CUcontext context, CUevent token, CUgr
 }
 
 CUresult nvk_graph_record_event(CUcontext context, CUstream stream, CUevent token,
-                                bool *captured)
+                                bool external, bool *captured)
 {
     CudaCaptureStream *target;
     CUresult result = nvk_graph_capture_target(context, stream, &target);
@@ -545,6 +559,8 @@ CUresult nvk_graph_record_event(CUcontext context, CUstream stream, CUevent toke
     *captured = target != NULL;
     CUgraph other = NULL;
     CapturedEvent *event = find_captured_event(context, token, &other);
+    if (!target && external)
+        return CUDA_ERROR_INVALID_VALUE;
     if (!target)
         return event ? CUDA_ERROR_CAPTURED_EVENT : CUDA_SUCCESS;
     CUgraph graph = target->graph;
@@ -552,6 +568,11 @@ CUresult nvk_graph_record_event(CUcontext context, CUstream stream, CUevent toke
         graph->invalidated = true;
         other->invalidated = true;
         return CUDA_ERROR_STREAM_CAPTURE_MERGE;
+    }
+    if (external) {
+        result = capture_node(target, new_event_node(CU_GRAPH_NODE_TYPE_EVENT_RECORD, token));
+        if (result != CUDA_SUCCESS)
+            return result;
     }
     if (!event) {
         event = calloc(1, sizeof(*event));
@@ -575,15 +596,21 @@ CUresult nvk_graph_record_event(CUcontext context, CUstream stream, CUevent toke
 }
 
 CUresult nvk_graph_wait_event(CUcontext context, CUstream stream, CUevent token,
-                              bool previously_recorded, bool *captured)
+                              bool previously_recorded, bool external, bool *captured)
 {
     CudaCaptureStream *target;
     CUresult result = nvk_graph_capture_target(context, stream, &target);
     if (result != CUDA_SUCCESS)
         return result;
     CUgraph owner = NULL;
-    CapturedEvent *event = find_captured_event(context, token, &owner);
+    CapturedEvent *event = find_captured_event(NULL, token, &owner);
     *captured = target || event;
+    if (external) {
+        if (!target)
+            return CUDA_ERROR_INVALID_VALUE;
+        if (target->graph != owner)
+            return capture_node(target, new_event_node(CU_GRAPH_NODE_TYPE_WAIT_EVENT, token));
+    }
     if (!event) {
         if (target && previously_recorded) {
             target->graph->invalidated = true;
@@ -593,6 +620,8 @@ CUresult nvk_graph_wait_event(CUcontext context, CUstream stream, CUevent token,
     }
     if (owner->invalidated)
         return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    if (owner->context != context)
+        return CUDA_ERROR_STREAM_CAPTURE_ISOLATION;
     if (target && target->graph != owner) {
         target->graph->invalidated = true;
         owner->invalidated = true;
@@ -625,7 +654,8 @@ CUresult nvk_graph_wait_event(CUcontext context, CUstream stream, CUevent token,
         if (j == pending->count)
             pending->nodes[pending->count++] = dependency;
     }
-    return CUDA_SUCCESS;
+    return external ? capture_node(target, new_event_node(CU_GRAPH_NODE_TYPE_WAIT_EVENT, token))
+                    : CUDA_SUCCESS;
 }
 
 CUresult nvk_graph_check_event(CUcontext context, CUevent token)
@@ -950,6 +980,18 @@ CUresult cuGraphGetEdges(CUgraph handle, CUgraphNode *from, CUgraphNode *to, siz
     return cuGraphGetEdges_v2(handle, from, to, NULL, count);
 }
 
+static GraphNode **find_node_slot(CUcontext context, CUgraphNode handle)
+{
+    for (CUgraph graph = graphs; graph; graph = graph->next) {
+        if (graph->context != context)
+            continue;
+        size_t index = node_index(graph, handle);
+        if (index != SIZE_MAX)
+            return &graph->nodes[index];
+    }
+    return NULL;
+}
+
 static CUresult get_graph_node(CUgraphNode handle, GraphNode **out)
 {
     if (!handle)
@@ -958,16 +1000,153 @@ static CUresult get_graph_node(CUgraphNode handle, GraphNode **out)
     CUresult result = graph_context(&context);
     if (result != CUDA_SUCCESS)
         return result;
-    for (CUgraph graph = graphs; graph; graph = graph->next) {
-        if (graph->context != context)
-            continue;
-        size_t index = node_index(graph, handle);
-        if (index != SIZE_MAX) {
-            *out = graph->nodes[index];
-            return CUDA_SUCCESS;
-        }
+    GraphNode **slot = find_node_slot(context, handle);
+    if (!slot)
+        return CUDA_ERROR_INVALID_VALUE;
+    *out = *slot;
+    return CUDA_SUCCESS;
+}
+
+static CUresult add_event_node(CUgraphNode *out, CUgraph graph_handle,
+                               const CUgraphNode *dependencies, size_t count,
+                               CUevent event, CUgraphNodeType type)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph graph = find_graph(context, graph_handle);
+    if (!graph)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (graph->invalidated)
+        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    if (nvk_graph_validate_event(event, type == CU_GRAPH_NODE_TYPE_WAIT_EVENT) != CUDA_SUCCESS)
+        return CUDA_ERROR_INVALID_VALUE;
+    GraphNode *node = new_event_node(type, event);
+    if (!node)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    result = append_node(graph, node, dependencies, count);
+    if (result == CUDA_SUCCESS)
+        *out = node->handle;
+    else
+        free_node(node);
+    return result;
+}
+
+static CUresult get_node_event(CUgraphNode handle, CUgraphNodeType type, CUevent *out)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    GraphNode *node;
+    CUresult result = get_graph_node(handle, &node);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (node->type != type)
+        return CUDA_ERROR_INVALID_VALUE;
+    *out = node->command.event;
+    return CUDA_SUCCESS;
+}
+
+static CUresult replace_node_event(GraphNode **slot, CUevent event)
+{
+    GraphNode *original = *slot;
+    if (original->command.event == event)
+        return CUDA_SUCCESS;
+    if (original->references == 1) {
+        original->command.event = event;
+        return CUDA_SUCCESS;
     }
-    return CUDA_ERROR_INVALID_VALUE;
+
+    /* Graphs and executables share immutable nodes until either is edited. */
+    GraphNode *copy = new_event_node(original->type, event);
+    if (!copy)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    copy->handle = original->handle;
+    copy->dependency_count = original->dependency_count;
+    if (copy->dependency_count) {
+        const size_t bytes = copy->dependency_count * sizeof(*copy->dependencies);
+        copy->dependencies = malloc(bytes);
+        if (!copy->dependencies) {
+            free_node(copy);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        memcpy(copy->dependencies, original->dependencies, bytes);
+    }
+    *slot = copy;
+    free_node(original);
+    return CUDA_SUCCESS;
+}
+
+static CUresult set_node_event(CUgraphExec exec_handle, CUgraphNode handle,
+                               CUgraphNodeType type, CUevent event)
+{
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    GraphNode **slot;
+    if (exec_handle) {
+        CUgraphExec exec = find_exec(context, exec_handle);
+        CUgraph source = exec ? find_graph(context, exec->source_graph) : NULL;
+        size_t index = source ? node_index(source, handle) : SIZE_MAX;
+        if (index == SIZE_MAX || index >= exec->count)
+            return CUDA_ERROR_INVALID_VALUE;
+        slot = &exec->nodes[index];
+    } else {
+        slot = find_node_slot(context, handle);
+    }
+    if (!slot || (*slot)->type != type ||
+        nvk_graph_validate_event(event, type == CU_GRAPH_NODE_TYPE_WAIT_EVENT) != CUDA_SUCCESS)
+        return CUDA_ERROR_INVALID_VALUE;
+    return replace_node_event(slot, event);
+}
+
+CUresult cuGraphAddEventRecordNode(CUgraphNode *out, CUgraph graph,
+                                   const CUgraphNode *dependencies, size_t count, CUevent event)
+{
+    return add_event_node(out, graph, dependencies, count, event, CU_GRAPH_NODE_TYPE_EVENT_RECORD);
+}
+
+CUresult cuGraphEventRecordNodeGetEvent(CUgraphNode node, CUevent *event)
+{
+    return get_node_event(node, CU_GRAPH_NODE_TYPE_EVENT_RECORD, event);
+}
+
+CUresult cuGraphEventRecordNodeSetEvent(CUgraphNode node, CUevent event)
+{
+    return set_node_event(NULL, node, CU_GRAPH_NODE_TYPE_EVENT_RECORD, event);
+}
+
+CUresult cuGraphExecEventRecordNodeSetEvent(CUgraphExec exec, CUgraphNode node, CUevent event)
+{
+    if (!exec)
+        return CUDA_ERROR_INVALID_VALUE;
+    return set_node_event(exec, node, CU_GRAPH_NODE_TYPE_EVENT_RECORD, event);
+}
+
+CUresult cuGraphAddEventWaitNode(CUgraphNode *out, CUgraph graph,
+                                   const CUgraphNode *dependencies, size_t count, CUevent event)
+{
+    return add_event_node(out, graph, dependencies, count, event, CU_GRAPH_NODE_TYPE_WAIT_EVENT);
+}
+
+CUresult cuGraphEventWaitNodeGetEvent(CUgraphNode node, CUevent *event)
+{
+    return get_node_event(node, CU_GRAPH_NODE_TYPE_WAIT_EVENT, event);
+}
+
+CUresult cuGraphEventWaitNodeSetEvent(CUgraphNode node, CUevent event)
+{
+    return set_node_event(NULL, node, CU_GRAPH_NODE_TYPE_WAIT_EVENT, event);
+}
+
+CUresult cuGraphExecEventWaitNodeSetEvent(CUgraphExec exec, CUgraphNode node, CUevent event)
+{
+    if (!exec)
+        return CUDA_ERROR_INVALID_VALUE;
+    return set_node_event(exec, node, CU_GRAPH_NODE_TYPE_WAIT_EVENT, event);
 }
 
 CUresult cuGraphNodeGetType(CUgraphNode handle, CUgraphNodeType *type)
@@ -1151,6 +1330,18 @@ CudaGraphReplayPhase nvk_graph_replay_phase(void)
 
 static CUresult replay_node(const GraphNode *node, CUstream stream, bool auto_free)
 {
+    if (event_node_type(node->type)) {
+        const bool wait = node->type == CU_GRAPH_NODE_TYPE_WAIT_EVENT;
+        CUevent event = node->command.event;
+        if (replay_phase == GRAPH_REPLAY_VALIDATE) {
+            CUgraph capturing = NULL;
+            if (find_captured_event(NULL, event, &capturing))
+                return CUDA_ERROR_CAPTURED_EVENT;
+            return nvk_graph_validate_event(event, wait);
+        }
+        return wait ? cuStreamWaitEvent(stream, event, CU_EVENT_WAIT_DEFAULT)
+                    : cuEventRecord(event, stream);
+    }
     if (node->type == CU_GRAPH_NODE_TYPE_MEM_ALLOC)
         return nvk_graph_allocate_on_launch(node->allocation, stream, auto_free);
     if (node->type == CU_GRAPH_NODE_TYPE_MEM_FREE)
@@ -1274,6 +1465,13 @@ CUresult cuGraphExecUpdate_v2(CUgraphExec exec_handle, CUgraph graph_handle,
         if (node->type == CU_GRAPH_NODE_TYPE_KERNEL &&
             !nvk_graph_kernel_live(node->command.kernel.function, node->command.kernel.identity)) {
             info->result = CU_GRAPH_EXEC_UPDATE_ERROR_UNSUPPORTED_FUNCTION_CHANGE;
+            info->errorNode = node->handle;
+            return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
+        }
+        if (event_node_type(node->type) &&
+            nvk_graph_validate_event(node->command.event,
+                node->type == CU_GRAPH_NODE_TYPE_WAIT_EVENT) != CUDA_SUCCESS) {
+            info->result = CU_GRAPH_EXEC_UPDATE_ERROR_PARAMETERS_CHANGED;
             info->errorNode = node->handle;
             return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
         }

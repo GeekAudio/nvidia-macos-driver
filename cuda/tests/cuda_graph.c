@@ -170,6 +170,215 @@ static void check_update(cudaStream_t stream, uint32_t *device)
     puts("PASS graph update replaces captured values and preserves the executable after a mismatch");
 }
 
+static void check_explicit_event_nodes(cudaStream_t stream)
+{
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    cudaEvent_t start, source, graph_event, exec_event;
+    cudaGraphNode_t start_node, record_node, wait_node;
+    RT(cudaGraphCreate(&graph, 0));
+    RT(cudaEventCreate(&start));
+    RT(cudaEventCreate(&source));
+    RT(cudaEventCreate(&graph_event));
+    RT(cudaEventCreate(&exec_event));
+
+    RT(cudaGraphAddEventRecordNode(&start_node, graph, NULL, 0, start));
+    RT(cudaGraphAddEventRecordNode(&record_node, graph, &start_node, 1, source));
+    RT(cudaGraphAddEventWaitNode(&wait_node, graph, &record_node, 1, source));
+    cudaGraphNode_t nodes[] = {start_node, record_node, wait_node};
+    const enum cudaGraphNodeType types[] = {
+        cudaGraphNodeTypeEventRecord, cudaGraphNodeTypeEventRecord,
+        cudaGraphNodeTypeWaitEvent
+    };
+    for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); ++i) {
+        enum cudaGraphNodeType type;
+        RT(cudaGraphNodeGetType(nodes[i], &type));
+        ASSERT(type == types[i]);
+    }
+
+    cudaEvent_t observed = NULL;
+    RT(cudaGraphEventRecordNodeGetEvent(record_node, &observed));
+    ASSERT(observed == source);
+    RT(cudaGraphEventWaitNodeGetEvent(wait_node, &observed));
+    ASSERT(observed == source);
+    observed = (cudaEvent_t)(uintptr_t)1;
+    ASSERT(cudaGraphEventRecordNodeGetEvent(wait_node, &observed) == cudaErrorInvalidValue);
+    ASSERT(observed == (cudaEvent_t)(uintptr_t)1);
+
+    RT(cudaGraphEventRecordNodeSetEvent(record_node, graph_event));
+    RT(cudaGraphEventWaitNodeSetEvent(wait_node, graph_event));
+    RT(cudaGraphEventRecordNodeGetEvent(record_node, &observed));
+    ASSERT(observed == graph_event);
+    RT(cudaGraphEventWaitNodeGetEvent(wait_node, &observed));
+    ASSERT(observed == graph_event);
+    RT(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+
+    /* Updating source nodes after instantiation leaves the executable's
+     * event selection unchanged. */
+    RT(cudaGraphEventRecordNodeSetEvent(record_node, source));
+    RT(cudaGraphEventWaitNodeSetEvent(wait_node, source));
+    RT(cudaGraphLaunch(exec, stream));
+    RT(cudaEventSynchronize(graph_event));
+    float elapsed = -1.0f;
+    RT(cudaEventElapsedTime(&elapsed, start, graph_event));
+    ASSERT(elapsed > 0.0f);
+    ASSERT(cudaEventElapsedTime(&elapsed, start, source) == cudaErrorInvalidResourceHandle);
+
+    RT(cudaGraphExecEventRecordNodeSetEvent(exec, record_node, exec_event));
+    RT(cudaGraphExecEventWaitNodeSetEvent(exec, wait_node, exec_event));
+    RT(cudaGraphLaunch(exec, stream));
+    RT(cudaEventSynchronize(exec_event));
+    RT(cudaEventElapsedTime(&elapsed, start, exec_event));
+    ASSERT(elapsed > 0.0f);
+    RT(cudaGraphEventRecordNodeGetEvent(record_node, &observed));
+    ASSERT(observed == source);
+
+    RT(cudaGraphExecDestroy(exec));
+    RT(cudaGraphDestroy(graph));
+    RT(cudaEventDestroy(exec_event));
+    RT(cudaEventDestroy(graph_event));
+    RT(cudaEventDestroy(source));
+    RT(cudaEventDestroy(start));
+    puts("PASS CUDA Graph event record/wait nodes, typed accessors, source snapshot and executable event updates");
+}
+
+static void check_external_event_capture(cudaStream_t stream)
+{
+    uint32_t *device;
+    uint32_t *actual;
+    cudaStream_t producer;
+    RT(cudaStreamCreateWithFlags(&producer, cudaStreamNonBlocking));
+    RT(cudaMalloc((void **)&device, 3 * sizeof(*device)));
+    RT(cudaMallocHost((void **)&actual, 3 * sizeof(*actual)));
+    RT(cudaMemset(device, 0x6d, 3 * sizeof(*device)));
+    cudaEvent_t ready, start, event;
+    RT(cudaEventCreate(&ready));
+    RT(cudaEventCreate(&start));
+    RT(cudaEventCreate(&event));
+
+    ASSERT(cudaEventRecordWithFlags(event, stream, cudaEventRecordExternal) ==
+           cudaErrorInvalidValue);
+    ASSERT(cudaStreamWaitEvent(stream, event, cudaEventWaitExternal) ==
+           cudaErrorInvalidValue);
+    (void)cudaGetLastError();
+
+    RT(cudaStreamBeginCapture(producer, cudaStreamCaptureModeThreadLocal));
+    RT(cudaEventRecordWithFlags(ready, producer, cudaEventRecordExternal));
+    RT(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    RT(cudaStreamWaitEvent(stream, ready, cudaEventWaitExternal));
+    RT(cudaEventRecordWithFlags(start, stream, cudaEventRecordExternal));
+    RT(cudaMemcpyAsync(device + 1, device, sizeof(*device), cudaMemcpyDeviceToDevice, stream));
+    RT(cudaEventRecordWithFlags(event, stream, cudaEventRecordExternal));
+    cudaGraph_t graph, producer_graph;
+    RT(cudaStreamEndCapture(stream, &graph));
+    RT(cudaStreamEndCapture(producer, &producer_graph));
+    size_t producer_nodes = 0;
+    RT(cudaGraphGetNodes(producer_graph, NULL, &producer_nodes));
+    ASSERT(producer_nodes == 1);
+
+    cudaGraphNode_t nodes[4];
+    size_t count = 0;
+    RT(cudaGraphGetNodes(graph, NULL, &count));
+    ASSERT(count == 4);
+    RT(cudaGraphGetNodes(graph, nodes, &count));
+    const enum cudaGraphNodeType expected[] = {
+        cudaGraphNodeTypeWaitEvent, cudaGraphNodeTypeEventRecord,
+        cudaGraphNodeTypeMemcpy, cudaGraphNodeTypeEventRecord
+    };
+    cudaEvent_t observed;
+    RT(cudaGraphEventWaitNodeGetEvent(nodes[0], &observed));
+    ASSERT(observed == ready);
+    RT(cudaGraphEventRecordNodeGetEvent(nodes[3], &observed));
+    ASSERT(observed == event);
+    for (size_t i = 0; i < count; ++i) {
+        enum cudaGraphNodeType type;
+        RT(cudaGraphNodeGetType(nodes[i], &type));
+        ASSERT(type == expected[i]);
+    }
+
+    cudaGraphExec_t exec, producer_exec;
+    RT(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+    RT(cudaGraphInstantiateWithFlags(&producer_exec, producer_graph, 0));
+    RT(cudaGraphDestroy(graph));
+    RT(cudaGraphDestroy(producer_graph));
+    float elapsed[2];
+    const unsigned char patterns[] = {0x3c, 0x56};
+    for (size_t pass = 0; pass < sizeof(patterns); ++pass) {
+        RT(cudaMemsetAsync(device, patterns[pass], sizeof(*device), producer));
+        if (pass == 0)
+            RT(cudaEventRecord(ready, producer));
+        else
+            RT(cudaGraphLaunch(producer_exec, producer));
+        RT(cudaGraphLaunch(exec, stream));
+        RT(cudaStreamWaitEvent(producer, event, 0));
+        RT(cudaMemcpyAsync(actual, device, 3 * sizeof(*actual), cudaMemcpyDeviceToHost, producer));
+        RT(cudaStreamSynchronize(producer));
+        const uint32_t expected_value = UINT32_C(0x01010101) * patterns[pass];
+        ASSERT(actual[0] == expected_value && actual[1] == expected_value &&
+               actual[2] == 0x6d6d6d6du);
+
+        float since_ready;
+        RT(cudaEventElapsedTime(&since_ready, ready, start));
+        RT(cudaEventElapsedTime(&elapsed[pass], start, event));
+        ASSERT(since_ready > 0.0f && elapsed[pass] > 0.0f);
+    }
+    RT(cudaGraphExecDestroy(exec));
+    RT(cudaGraphExecDestroy(producer_exec));
+    RT(cudaEventDestroy(event));
+    RT(cudaEventDestroy(start));
+    RT(cudaEventDestroy(ready));
+    RT(cudaFreeHost(actual));
+    RT(cudaFree(device));
+    RT(cudaStreamDestroy(producer));
+    printf("PASS CUDA external event record/wait capture, cross-stream results and guards, "
+           "two replay GPU intervals %.6f / %.6f ms\n", elapsed[0], elapsed[1]);
+}
+
+static void check_stale_event_preflight(cudaStream_t stream)
+{
+    uint32_t *device;
+    RT(cudaMalloc((void **)&device, sizeof(*device)));
+    RT(cudaMemset(device, 0x6d, sizeof(*device)));
+    cudaEvent_t event;
+    RT(cudaEventCreate(&event));
+    RT(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    RT(cudaMemsetAsync(device, 0x77, sizeof(*device), stream));
+    RT(cudaEventRecordWithFlags(event, stream, cudaEventRecordExternal));
+    RT(cudaMemsetAsync(device, 0x11, sizeof(*device), stream));
+    cudaGraph_t graph;
+    RT(cudaStreamEndCapture(stream, &graph));
+    cudaGraphExec_t exec;
+    RT(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+    cudaGraphNode_t nodes[3];
+    size_t count = 3;
+    RT(cudaGraphGetNodes(graph, nodes, &count));
+    ASSERT(count == 3);
+    RT(cudaEventDestroy(event));
+
+    cudaGraphExecUpdateResultInfo update;
+    ASSERT(cudaGraphExecUpdate(exec, graph, &update) == cudaErrorGraphExecUpdateFailure);
+    ASSERT(update.result == cudaGraphExecUpdateErrorParametersChanged && update.errorNode == nodes[1]);
+    ASSERT(cudaGraphLaunch(exec, stream) == cudaErrorInvalidResourceHandle);
+    uint32_t actual;
+    RT(cudaMemcpy(&actual, device, sizeof(actual), cudaMemcpyDeviceToHost));
+    ASSERT(actual == 0x6d6d6d6du);
+
+    RT(cudaEventCreate(&event));
+    RT(cudaGraphEventRecordNodeSetEvent(nodes[1], event));
+    RT(cudaGraphExecUpdate(exec, graph, &update));
+    ASSERT(update.result == cudaGraphExecUpdateSuccess);
+    RT(cudaGraphLaunch(exec, stream));
+    RT(cudaStreamSynchronize(stream));
+    RT(cudaMemcpy(&actual, device, sizeof(actual), cudaMemcpyDeviceToHost));
+    ASSERT(actual == 0x11111111u);
+    RT(cudaGraphExecDestroy(exec));
+    RT(cudaGraphDestroy(graph));
+    RT(cudaEventDestroy(event));
+    RT(cudaFree(device));
+    (void)cudaGetLastError();
+    puts("PASS CUDA Graph stale event rejected before submitting any nodes, event replacement recovers");
+}
+
 typedef CUresult (*BeginCapture)(CUstream, CUstreamCaptureMode);
 typedef CUresult (*CaptureInfo)(CUstream, CUstreamCaptureStatus *, unsigned long long *,
                                 CUgraph *, const CUgraphNode **, const CUgraphEdgeData **, size_t *);
@@ -324,6 +533,9 @@ int main(int argc, char **argv)
     RT(cudaGraphExecDestroy(exec));
     ASSERT(cudaGraphLaunch(exec, branch) == cudaErrorInvalidValue);
     check_capture_errors(origin, branch, replay_done, d_a);
+    check_explicit_event_nodes(origin);
+    check_external_event_capture(origin);
+    check_stale_event_preflight(origin);
     check_driver_ptds(d_a);
     check_update(origin, d_a);
 

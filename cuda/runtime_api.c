@@ -1686,6 +1686,23 @@ cudaError_t CUDARTAPI cudaStreamSynchronize_ptsz(cudaStream_t stream)
     return cudaStreamSynchronize(stream ? stream : cudaStreamPerThread);
 }
 
+cudaError_t CUDARTAPI cudaLaunchHostFunc(cudaStream_t stream, cudaHostFn_t function,
+                                        void *data)
+{
+    if (!function)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    return remember_error(from_driver(cuLaunchHostFunc(stream, function, data)));
+}
+
+cudaError_t CUDARTAPI cudaLaunchHostFunc_ptsz(cudaStream_t stream, cudaHostFn_t function,
+                                             void *data)
+{
+    return cudaLaunchHostFunc(stream ? stream : cudaStreamPerThread, function, data);
+}
+
 cudaError_t CUDARTAPI cudaStreamQuery_ptsz(cudaStream_t stream)
 {
     return cudaStreamQuery(stream ? stream : cudaStreamPerThread);
@@ -1807,6 +1824,35 @@ cudaError_t CUDARTAPI cudaEventDestroy(cudaEvent_t event)
     if (error != cudaSuccess)
         return error;
     return remember_error(from_driver(cuEventDestroy(event)));
+}
+
+cudaError_t CUDARTAPI cudaIpcGetEventHandle(cudaIpcEventHandle_t *handle,
+                                           cudaEvent_t event)
+{
+    if (!handle)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    CUipcEventHandle driver_handle;
+    _Static_assert(sizeof(*handle) == sizeof(driver_handle), "CUDA IPC event handle ABI");
+    CUresult result = cuIpcGetEventHandle(&driver_handle, event);
+    if (result == CUDA_SUCCESS)
+        memcpy(handle, &driver_handle, sizeof(driver_handle));
+    return remember_error(from_driver(result));
+}
+
+cudaError_t CUDARTAPI cudaIpcOpenEventHandle(cudaEvent_t *event,
+                                            cudaIpcEventHandle_t handle)
+{
+    if (!event)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    CUipcEventHandle driver_handle;
+    memcpy(&driver_handle, &handle, sizeof(driver_handle));
+    return remember_error(from_driver(cuIpcOpenEventHandle(event, driver_handle)));
 }
 
 cudaError_t CUDARTAPI cudaEventRecord(cudaEvent_t event, cudaStream_t stream)

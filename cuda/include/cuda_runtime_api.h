@@ -238,6 +238,7 @@ typedef enum cudaDeviceAttr {
     cudaDevAttrManagedMemory = 83,
     cudaDevAttrMemoryPoolsSupported = 115,
     cudaDevAttrMemoryPoolSupportedHandleTypes = 119,
+    cudaDevAttrIpcEventSupport = 125,
     cudaDevAttrHostNumaMemoryPoolsSupported = 142,
     cudaDevAttrPciBusId = 33,
     cudaDevAttrPciDeviceId = 34,
@@ -485,6 +486,9 @@ typedef struct CUgraph_st *cudaGraph_t;
 typedef struct CUgraphExec_st *cudaGraphExec_t;
 typedef struct CUuserObject_st *cudaUserObject_t;
 typedef void (CUDART_CB *cudaHostFn_t)(void *userData);
+typedef struct cudaIpcEventHandle_st {
+    char reserved[64];
+} cudaIpcEventHandle_t;
 
 enum cudaUserObjectFlags {
     cudaUserObjectNoDestructorSync = 0x1
@@ -1142,6 +1146,10 @@ cudaError_t CUDARTAPI cudaEventRecordWithFlags_ptsz(cudaEvent_t event,
 #undef NVK_CUDART_DEFAULT_FLAGS
 #undef NVK_CUDART_DEFAULT_STREAM
 cudaError_t CUDARTAPI cudaEventQuery(cudaEvent_t event);
+cudaError_t CUDARTAPI cudaLaunchHostFunc(cudaStream_t stream, cudaHostFn_t fn, void *userData);
+cudaError_t CUDARTAPI cudaLaunchHostFunc_ptsz(cudaStream_t stream, cudaHostFn_t fn, void *userData);
+cudaError_t CUDARTAPI cudaIpcGetEventHandle(cudaIpcEventHandle_t *handle, cudaEvent_t event);
+cudaError_t CUDARTAPI cudaIpcOpenEventHandle(cudaEvent_t *event, cudaIpcEventHandle_t handle);
 cudaError_t CUDARTAPI cudaEventSynchronize(cudaEvent_t event);
 cudaError_t CUDARTAPI cudaEventElapsedTime(float *milliseconds,
                                            cudaEvent_t start,
@@ -1228,6 +1236,7 @@ cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion_ptsz(
 #define cudaEventRecordWithFlags cudaEventRecordWithFlags_ptsz
 #define cudaGraphLaunch cudaGraphLaunch_ptsz
 #define cudaLaunchKernelExC cudaLaunchKernelExC_ptsz
+#define cudaLaunchHostFunc cudaLaunchHostFunc_ptsz
 #define cudaLaunchCooperativeKernel cudaLaunchCooperativeKernel_ptsz
 #define cudaGetDriverEntryPoint cudaGetDriverEntryPoint_ptsz
 #define cudaGetDriverEntryPointByVersion cudaGetDriverEntryPointByVersion_ptsz

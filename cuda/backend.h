@@ -126,6 +126,10 @@ int cuda_vk_wait_serial_with_mode(CudaVkContext *context,
                                   char *error,
                                   size_t error_capacity);
 
+int cuda_vk_supports_host_functions(const CudaVkContext *context);
+int cuda_vk_launch_host(CudaVkContext *context, void (*function)(void *), void *data,
+                        uint64_t *serial, char *error, size_t error_capacity);
+
 /* Timed events use timestamp queries on the same queue as CUDA work. The
  * record owns its query until both the event and all submissions release it. */
 int cuda_vk_supports_timestamps(const CudaVkContext *context);

@@ -7,9 +7,9 @@ See [COMPATIBILITY.md](COMPATIBILITY.md) for the implemented API ranges, hardwar
 The fixtures cover CUDA Graph node removal and executable child replacement,
 real and complex Cholesky, and PyTorch CUDA compiler and cuDNN discovery.
 The cuDNN 9.28.1 compatibility library covers selected legacy and Backend C
-operations. Audited PyTorch 2.8 CUDA objects link into an x86-64 Mach-O
-`libtorch_cuda` with Xcode's classic linker. Python `torch.cuda` has no
-end-to-end validation.
+operations. A native PyTorch 2.8 Python extension initializes the RTX 3080 and
+executes CUDA vector arithmetic, cross-stream event tests, graph replay and
+selected SVD paths. Use the compatibility matrix to check framework coverage.
 
 ## Requirements
 

@@ -14,7 +14,7 @@ Hackintosh-cuda is an experimental CUDA and cuDNN compatibility SDK for Intel x8
 | CUDA libraries and compilation | Selected cuBLAS, cuBLASLt, cuFFT, cuRAND, cuSOLVER and cuSPARSE APIs. NVRTC, nvJitLink and NVVM can compile or link GPU code for execution on the RTX 3080. |
 | cuDNN 9.28.1 compatibility | Selected legacy and Backend C operations, including convolution, normalization, pooling, attention, recurrent networks and CTC. FP32 divisive normalization supports forward evaluation and both input and mean gradients. Check supported operations, data types and layouts in the compatibility matrix. |
 | llama.cpp | Qwen3-8B Q4_K_M offloads all 37 layers to the RTX 3080 through the CUDA backend. With CUDA Graphs enabled, the test runs produced the same generated text as their graph-disabled controls in English and Chinese. |
-| PyTorch 2.8 | Selected ATen CUDA operations execute on the RTX 3080. The audited CUDA objects link into an x86-64 Mach-O `libtorch_cuda` with Xcode's classic linker. Python `torch.cuda` has no end-to-end validation. |
+| PyTorch 2.8 | Python `torch.cuda` initializes the RTX 3080 and runs vector arithmetic, cross-stream events, CUDA Graph replay and selected SVD operations. See the compatibility matrix for framework coverage. |
 
 Applications can initialize CUDA and query GPU properties from multiple host threads. Context and resource operations use a single owner thread.
 
@@ -56,7 +56,7 @@ Hackintosh-cuda 是面向 Intel x86-64 macOS 的实验性 CUDA 和 cuDNN 兼容 
 | CUDA 计算库与编译 | 支持部分 cuBLAS、cuBLASLt、cuFFT、cuRAND、cuSOLVER 和 cuSPARSE 接口。NVRTC、nvJitLink 和 NVVM 可编译或链接 GPU 代码，并在 RTX 3080 上执行产物。 |
 | cuDNN 9.28.1 兼容接口 | 支持部分传统和 Backend C 运算，包括卷积、归一化、池化、注意力、循环神经网络和 CTC。FP32 除法归一化支持前向计算、输入梯度和均值梯度。具体运算、数据类型和布局见兼容性矩阵。 |
 | llama.cpp | Qwen3-8B Q4_K_M 通过 CUDA 后端将全部 37 层卸载到 RTX 3080。中文和英文用例开启 CUDA Graph 后，生成文本与各自关闭 CUDA Graph 时一致。 |
-| PyTorch 2.8 | 部分 ATen CUDA 运算已在 RTX 3080 上执行。经过验收的 CUDA 目标文件可通过 Xcode 经典链接器生成 x86-64 Mach-O `libtorch_cuda`。Python `torch.cuda` 尚无端到端验证。 |
+| PyTorch 2.8 | Python `torch.cuda` 可在 RTX 3080 上初始化并执行向量运算、跨流事件、CUDA Graph 回放和部分 SVD 运算。框架支持范围见兼容性矩阵。 |
 
 应用可在多个宿主线程上初始化 CUDA 和查询显卡属性。上下文与资源操作由单一宿主线程负责。
 

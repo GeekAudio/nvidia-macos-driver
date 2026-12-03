@@ -478,6 +478,7 @@ required_build_files=(
     cuda_graph_node_enabled
     cuda_profiler_control
     cuda_device_discovery_threads
+    cuda_host_function
     graph_dot
     library_streams
     async_memory
@@ -912,7 +913,7 @@ for script in build-kernel.sh build-host-slice.sh build-jiterator.sh; do
     copy_source "cuda/tests/pytorch-aten/$script" "tests/pytorch-aten/$script" 755
 done
 for file in README.md CMakeLists.txt link_probe.cpp vector_add.cu stage-toolkit.py \
-    nvk-cuda-toolkit.cmake nvk-clang-cuda-rules.cmake \
+    nvk-cuda-toolkit.cmake nvk-clang-cuda-rules.cmake pytorch_python_smoke.py \
     cmake-4.5.1-darwin-cuda.patch pytorch-v2.8.0-darwin-cuda.patch \
     pytorch_tensorbase_abi_probe.cu cutlass-ad7b2f5-darwin-libcxx.patch \
     pytorch-v2.8.0-nvk-sm86-only.patch; do
@@ -935,6 +936,7 @@ copy_source cuda/tests/cuda_user_object_runtime_local_abi.cpp tests/cuda_user_ob
 copy_source cuda/tests/context_local_storage_cpu.c tests/context_local_storage_cpu.c
 copy_source cuda/tests/cuda_profiler_control.c tests/cuda_profiler_control.c
 copy_source cuda/tests/cuda_device_discovery_threads.c tests/cuda_device_discovery_threads.c
+copy_source cuda/tests/cuda_host_function.c tests/cuda_host_function.c
 copy_source cuda/tests/init_coordinator_host.c tests/init_coordinator_host.c
 copy_source cuda/tests/run_init_coordinator_host.sh tests/run_init_coordinator_host.sh 755
 copy_source cuda/tests/library_streams.c tests/library_streams.c
@@ -2997,6 +2999,7 @@ From this extracted directory, run:
   ./bin/cuda_graph_node_enabled ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_profiler_control
   ./bin/cuda_device_discovery_threads
+  ./bin/cuda_host_function
   sh ./tests/run_init_coordinator_host.sh
   ./bin/graph_dot ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/library_streams
@@ -3636,6 +3639,7 @@ for relative_file in \
     bin/cuda_graph_node_enabled \
     bin/cuda_profiler_control \
     bin/cuda_device_discovery_threads \
+    bin/cuda_host_function \
     bin/graph_dot \
     bin/memory_pools \
     tests/memory_pools.c \
@@ -4173,6 +4177,7 @@ for relative_file in \
     tests/context_local_storage_cpu.c \
     tests/cuda_profiler_control.c \
     tests/cuda_device_discovery_threads.c \
+    tests/cuda_host_function.c \
     tests/init_coordinator_host.c \
     tests/run_init_coordinator_host.sh \
     cuda/nvrtc_api.c \
@@ -4492,6 +4497,7 @@ for relative_file in \
     tests/pytorch-toolchain/stage-toolkit.py \
     tests/pytorch-toolchain/nvk-cuda-toolkit.cmake \
     tests/pytorch-toolchain/nvk-clang-cuda-rules.cmake \
+    tests/pytorch-toolchain/pytorch_python_smoke.py \
     tests/pytorch-toolchain/cmake-4.5.1-darwin-cuda.patch \
     tests/pytorch-toolchain/pytorch-v2.8.0-darwin-cuda.patch \
     tests/pytorch-toolchain/pytorch_tensorbase_abi_probe.cu \

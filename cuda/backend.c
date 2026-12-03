@@ -5,6 +5,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -49,6 +50,10 @@ struct CudaVkFunctions {
     PFN_vkWaitForFences WaitForFences;
     PFN_vkGetFenceStatus GetFenceStatus;
     PFN_vkQueueSubmit QueueSubmit;
+    PFN_vkCreateSemaphore CreateSemaphore;
+    PFN_vkDestroySemaphore DestroySemaphore;
+    PFN_vkWaitSemaphores WaitSemaphores;
+    PFN_vkSignalSemaphore SignalSemaphore;
     PFN_vkQueueBindSparse QueueBindSparse;
     PFN_vkCreateQueryPool CreateQueryPool;
     PFN_vkDestroyQueryPool DestroyQueryPool;
@@ -97,6 +102,7 @@ struct CudaVkContext {
     int shader_sm_count_available;
     VkPhysicalDeviceFeatures2 features;
     VkPhysicalDeviceBufferDeviceAddressFeatures address_features;
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline_features;
     struct CudaVkFunctions vk;
     struct CudaVkSubmission *submission_head;
     struct CudaVkSubmission *submission_tail;
@@ -109,6 +115,7 @@ struct CudaVkContext {
     int destroy_requested;
     int wait_mode;
     size_t child_count;
+    struct CudaVkHostQueue *host_queue;
     nvkCudaVaGuard va_guard;
 };
 
@@ -162,6 +169,25 @@ struct CudaVkSubmission {
     uint64_t serial;
     CudaVkBuffer *retained_buffer;
     CudaVkTimestamp *retained_timestamp;
+    struct CudaVkHostTask *host_task;
+};
+
+struct CudaVkHostTask {
+    struct CudaVkHostTask *next;
+    VkSemaphore timeline;
+    void (*function)(void *);
+    void *data;
+};
+
+struct CudaVkHostQueue {
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    pthread_t worker;
+    bool closing;
+    struct CudaVkHostTask *head, *tail;
+    VkDevice device;
+    PFN_vkWaitSemaphores wait;
+    PFN_vkSignalSemaphore signal;
 };
 
 static int
@@ -317,6 +343,12 @@ load_device_dispatch(CudaVkContext *context, char *error, size_t capacity)
     D(WaitForFences, PFN_vkWaitForFences, "vkWaitForFences");
     D(GetFenceStatus, PFN_vkGetFenceStatus, "vkGetFenceStatus");
     D(QueueSubmit, PFN_vkQueueSubmit, "vkQueueSubmit");
+    if (context->timeline_features.timelineSemaphore) {
+        D(CreateSemaphore, PFN_vkCreateSemaphore, "vkCreateSemaphore");
+        D(DestroySemaphore, PFN_vkDestroySemaphore, "vkDestroySemaphore");
+        D(WaitSemaphores, PFN_vkWaitSemaphores, "vkWaitSemaphores");
+        D(SignalSemaphore, PFN_vkSignalSemaphore, "vkSignalSemaphore");
+    }
     if (context->timestamp_valid_bits) {
         D(CreateQueryPool, PFN_vkCreateQueryPool, "vkCreateQueryPool");
         D(DestroyQueryPool, PFN_vkDestroyQueryPool, "vkDestroyQueryPool");
@@ -468,6 +500,8 @@ select_physical_device(CudaVkContext *context, char *error, size_t capacity)
 
     context->features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     context->address_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+    context->timeline_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+    context->address_features.pNext = &context->timeline_features;
     context->features.pNext = &context->address_features;
     context->vk.GetPhysicalDeviceFeatures2(context->physical_device, &context->features);
     if (!context->address_features.bufferDeviceAddress)
@@ -712,6 +746,214 @@ append_submission(CudaVkContext *context,
         function->live_submissions++;
 }
 
+static void *
+run_host_functions(void *data)
+{
+    struct CudaVkHostQueue *queue = data;
+    pthread_mutex_lock(&queue->lock);
+    while (!queue->closing) {
+        if (!queue->head) {
+            pthread_cond_wait(&queue->ready, &queue->lock);
+            continue;
+        }
+        struct CudaVkHostTask *task = queue->head;
+        queue->head = task->next;
+        if (!queue->head)
+            queue->tail = NULL;
+        pthread_mutex_unlock(&queue->lock);
+
+        const uint64_t ready_value = 1;
+        VkSemaphoreWaitInfo wait = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .semaphoreCount = 1,
+            .pSemaphores = &task->timeline,
+            .pValues = &ready_value,
+        };
+        VkResult result;
+        do {
+            result = queue->wait(queue->device, &wait, 100000000);
+            if (result == VK_TIMEOUT) {
+                pthread_mutex_lock(&queue->lock);
+                bool closing = queue->closing;
+                pthread_mutex_unlock(&queue->lock);
+                if (closing)
+                    break;
+            }
+        } while (result == VK_TIMEOUT);
+        if (result == VK_SUCCESS)
+            task->function(task->data);
+
+        pthread_mutex_lock(&queue->lock);
+        if (result == VK_SUCCESS && !queue->closing) {
+            VkSemaphoreSignalInfo signal = {
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+                .semaphore = task->timeline,
+                .value = 2,
+            };
+            result = queue->signal(queue->device, &signal);
+        }
+        if (result != VK_SUCCESS && !queue->closing)
+            fprintf(stderr, "cuda_backend: host function semaphore failed (%d)\n",
+                    (int)result);
+        /* A completed fence allows the owner to retire this task. It takes
+         * the same lock before destroying the semaphore to finish host use. */
+    }
+    pthread_mutex_unlock(&queue->lock);
+    return NULL;
+}
+
+static struct CudaVkHostQueue *
+create_host_queue(CudaVkContext *context)
+{
+    struct CudaVkHostQueue *queue = calloc(1, sizeof(*queue));
+    if (!queue)
+        return NULL;
+    queue->device = context->device;
+    queue->wait = context->vk.WaitSemaphores;
+    queue->signal = context->vk.SignalSemaphore;
+    if (pthread_mutex_init(&queue->lock, NULL) != 0)
+        goto free_queue;
+    if (pthread_cond_init(&queue->ready, NULL) != 0)
+        goto destroy_lock;
+    if (pthread_create(&queue->worker, NULL, run_host_functions, queue) == 0)
+        return queue;
+    pthread_cond_destroy(&queue->ready);
+destroy_lock:
+    pthread_mutex_destroy(&queue->lock);
+free_queue:
+    free(queue);
+    return NULL;
+}
+
+static void
+close_host_queue(CudaVkContext *context)
+{
+    struct CudaVkHostQueue *queue = context->host_queue;
+    if (!queue)
+        return;
+    pthread_mutex_lock(&queue->lock);
+    queue->closing = true;
+    pthread_cond_signal(&queue->ready);
+    pthread_mutex_unlock(&queue->lock);
+    if (context->poisoned) {
+        /* Quarantine the worker and its device objects along with the ICD.
+         * A host function may still be running after a device failure. */
+        pthread_detach(queue->worker);
+        return;
+    }
+    pthread_join(queue->worker, NULL);
+    pthread_cond_destroy(&queue->ready);
+    pthread_mutex_destroy(&queue->lock);
+    free(queue);
+}
+
+int
+cuda_vk_supports_host_functions(const CudaVkContext *context)
+{
+    return context && context->timeline_features.timelineSemaphore;
+}
+
+int
+cuda_vk_launch_host(CudaVkContext *context, void (*function)(void *), void *data,
+                    uint64_t *serial, char *error, size_t error_capacity)
+{
+    if (!function || !serial || !cuda_vk_supports_host_functions(context))
+        return set_error(error, error_capacity, "host functions require a timeline semaphore");
+    if (prepare_submission_slot(context, error, error_capacity) != 0)
+        return -1;
+    if (!context->host_queue)
+        context->host_queue = create_host_queue(context);
+    if (!context->host_queue)
+        return set_error(error, error_capacity, "could not start the CUDA host worker");
+
+    struct CudaVkSubmission *submission = calloc(1, sizeof(*submission));
+    struct CudaVkHostTask *task = calloc(1, sizeof(*task));
+    if (!submission || !task) {
+        free(submission);
+        free(task);
+        return set_error(error, error_capacity, "out of memory tracking host function");
+    }
+    task->function = function;
+    task->data = data;
+    VkSemaphoreTypeCreateInfo type_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+    };
+    VkSemaphoreCreateInfo semaphore_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = &type_info,
+    };
+    VkResult result = context->vk.CreateSemaphore(context->device, &semaphore_info,
+                                                   NULL, &task->timeline);
+    if (result != VK_SUCCESS)
+        goto cleanup;
+    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    result = context->vk.CreateFence(context->device, &fence_info, NULL,
+                                     &submission->fence);
+    if (result != VK_SUCCESS)
+        goto cleanup;
+
+    const uint64_t ready_value = 1, complete_value = 2;
+    const VkPipelineStageFlags all_commands = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    const VkTimelineSemaphoreSubmitInfo signal_info = {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .signalSemaphoreValueCount = 1,
+        .pSignalSemaphoreValues = &ready_value,
+    };
+    const VkTimelineSemaphoreSubmitInfo wait_info = {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .waitSemaphoreValueCount = 1,
+        .pWaitSemaphoreValues = &complete_value,
+    };
+    /* Vulkan queue order places the function after prior GPU work and
+     * before later work. The post-function fence is a CUDA stream marker. */
+    const VkSubmitInfo submits[] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .pNext = &signal_info,
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = &task->timeline,
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .pNext = &wait_info,
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &task->timeline,
+            .pWaitDstStageMask = &all_commands,
+        },
+    };
+    result = context->vk.QueueSubmit(context->queue, 2, submits, submission->fence);
+    if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
+        goto cleanup;
+
+    submission->host_task = task;
+    append_submission(context, submission, NULL);
+    if (result == VK_ERROR_DEVICE_LOST) {
+        context->poisoned = 1;
+        return vk_error(error, error_capacity, "host function queue submit", result);
+    }
+    *serial = submission->serial;
+    struct CudaVkHostQueue *queue = context->host_queue;
+    pthread_mutex_lock(&queue->lock);
+    if (queue->tail)
+        queue->tail->next = task;
+    else
+        queue->head = task;
+    queue->tail = task;
+    pthread_cond_signal(&queue->ready);
+    pthread_mutex_unlock(&queue->lock);
+    return 0;
+
+cleanup:
+    if (submission->fence)
+        context->vk.DestroyFence(context->device, submission->fence, NULL);
+    if (task->timeline)
+        context->vk.DestroySemaphore(context->device, task->timeline, NULL);
+    free(submission);
+    free(task);
+    return vk_error(error, error_capacity, "host function queue submit", result);
+}
+
 /* Takes ownership of the command buffer and retained resources on every path. A
  * device-lost submit is kept in the queue and quarantined with its resources. */
 static int
@@ -923,6 +1165,7 @@ context_finalize(CudaVkContext *context)
                             NULL, 0) != 0)
             context->poisoned = 1;
     }
+    close_host_queue(context);
     if (!context->poisoned) {
         if (context->device != VK_NULL_HANDLE && context->command_pool != VK_NULL_HANDLE)
             context->vk.DestroyCommandPool(context->device, context->command_pool, NULL);
@@ -981,8 +1224,15 @@ retire_submission(CudaVkContext *context)
     context->pending_submission_count--;
     context->completed_serial = submission->serial;
     context->vk.DestroyFence(context->device, submission->fence, NULL);
-    context->vk.FreeCommandBuffers(context->device, context->command_pool, 1,
-                                   &submission->command_buffer);
+    if (submission->command_buffer)
+        context->vk.FreeCommandBuffers(context->device, context->command_pool, 1,
+                                       &submission->command_buffer);
+    if (submission->host_task) {
+        pthread_mutex_lock(&context->host_queue->lock);
+        context->vk.DestroySemaphore(context->device, submission->host_task->timeline, NULL);
+        free(submission->host_task);
+        pthread_mutex_unlock(&context->host_queue->lock);
+    }
     CudaVkBuffer *retained_buffer = submission->retained_buffer;
     CudaVkTimestamp *retained_timestamp = submission->retained_timestamp;
     free(submission);
@@ -1215,6 +1465,8 @@ cuda_vk_context_create(CudaVkContext **out,
     }
     context->address_features = (VkPhysicalDeviceBufferDeviceAddressFeatures) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+        .pNext = context->timeline_features.timelineSemaphore
+                     ? &context->timeline_features : NULL,
         .bufferDeviceAddress = VK_TRUE,
     };
     VkPhysicalDeviceFeatures enabled = {

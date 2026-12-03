@@ -2883,6 +2883,34 @@ CUresult cuStreamGetCtx_v2(CUstream candidate,
     return cuStreamGetCtx(candidate, context);
 }
 
+CUresult cuLaunchHostFunc(CUstream stream, CUhostFn function, void *data)
+{
+    if (!function)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext context;
+    CUresult result = require_owner_thread();
+    if (result == CUDA_SUCCESS)
+        result = current_context(&context);
+    if (result == CUDA_SUCCESS)
+        result = validate_stream_for_context(stream, context);
+    if (result == CUDA_SUCCESS)
+        result = nvk_graph_check_stream(context->handle, stream);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!cuda_vk_supports_host_functions(context->vk))
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    uint64_t serial = 0;
+    char error[256] = {0};
+    if (cuda_vk_launch_host(context->vk, function, data, &serial,
+                            error, sizeof(error)) != 0) {
+        fprintf(stderr, "cuda_subset: host function enqueue failed: %s\n", error);
+        return CUDA_ERROR_UNKNOWN;
+    }
+    record_stream_operation(context, stream, serial);
+    return CUDA_SUCCESS;
+}
+
 CUresult nvk_graph_validate_event(CUevent candidate, bool wait)
 {
     CUcontext context;
@@ -6076,6 +6104,30 @@ CUresult cuIpcOpenMemHandle_v2(CUdeviceptr *pointer, CUipcMemHandle handle,
     if (!pointer || flags != CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS)
         return CUDA_ERROR_INVALID_VALUE;
     return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult cuIpcGetEventHandle(CUipcEventHandle *handle, CUevent event)
+{
+    if (!handle)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext context;
+    CUresult result = require_owner_thread();
+    if (result == CUDA_SUCCESS)
+        result = current_context(&context);
+    if (result == CUDA_SUCCESS)
+        result = validate_event_for_context(event, context, NULL);
+    return result == CUDA_SUCCESS ? CUDA_ERROR_NOT_SUPPORTED : result;
+}
+
+CUresult cuIpcOpenEventHandle(CUevent *event, CUipcEventHandle handle)
+{
+    (void)handle;
+    if (!event)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult result = require_owner_thread();
+    if (result == CUDA_SUCCESS)
+        result = current_context(NULL);
+    return result == CUDA_SUCCESS ? CUDA_ERROR_NOT_SUPPORTED : result;
 }
 
 CUresult cuGetErrorName(CUresult error, const char **name)

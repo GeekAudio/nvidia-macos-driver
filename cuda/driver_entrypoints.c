@@ -37,6 +37,11 @@ static CUstream per_thread(CUstream stream)
     return stream ? stream : CU_STREAM_PER_THREAD;
 }
 
+CUresult cuLaunchHostFunc_ptsz(CUstream stream, CUhostFn function, void *data)
+{
+    return cuLaunchHostFunc(per_thread(stream), function, data);
+}
+
 CUresult cuLaunchKernel_ptsz(CUfunction function, unsigned gx, unsigned gy, unsigned gz,
                             unsigned bx, unsigned by, unsigned bz, unsigned shared,
                             CUstream stream, void **parameters, void **extra)
@@ -315,6 +320,9 @@ static const Entry entries[] = {
     API(cuUserObjectRetain, 11030),
     API(cuUserObjectRelease, 11030),
     API(cuInit, 2000),
+    API(cuIpcGetEventHandle, 4010),
+    API(cuIpcOpenEventHandle, 4010),
+    STREAM(cuLaunchHostFunc, cuLaunchHostFunc, 10000, cuLaunchHostFunc_ptsz),
     STREAM(cuLaunchKernel, cuLaunchKernel, 4000, cuLaunchKernel_ptsz),
     VERSIONED(cuLinkAddData, cuLinkAddData_v2, 6050),
     VERSIONED(cuLinkAddFile, cuLinkAddFile_v2, 6050),

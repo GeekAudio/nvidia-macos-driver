@@ -79,6 +79,18 @@ kernels through NVIDIA libNVVM. The original cuDNN 9.28.1 ELF passed its
 LRN descriptor lifecycle on the CPU. Original CUDA Runtime device enumeration
 and original cuDNN GPU execution have no passing result.
 
+### Stream host functions
+
+Driver and Runtime host functions wait for prior GPU work and run on a host
+worker. Later work on the current Vulkan queue waits for callback completion.
+The RTX 3080 fixture checked a pinned GPU readback before the callback, an
+uncompleted event while the callback was blocked, and another GPU result after
+it returned. It also covered versioned per-thread lookup and stream destruction.
+IPC event capability is reported as unavailable and event handle import and
+export return `NOT_SUPPORTED`. Graph capture of host functions is outside
+this scope.
+[Hardware test](tests/cuda_host_function.c) · [CUDA host function API](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-runtime-api/group__CUDART__EXECUTION.html)
+
 ### Host-thread device discovery
 
 A process can initialize CUDA from any host thread. The Driver publishes
@@ -1309,7 +1321,6 @@ Python enabled. The upstream `torch_cuda` targets compiled the Hardshrink
 and Softshrink translation units and embedded 28 and 56 sm_86 kernels.
 Those exact Mach-O objects passed the ATen Hardshrink forward and backward
 tests on the RTX 3080 after linking into the existing C10/ATen host harness.
-A full framework link and Python CUDA execution remain open.
 [CMake toolchain probe](tests/pytorch-toolchain/README.md)
 
 ### CUDA device globals inside cubins
@@ -1471,10 +1482,16 @@ PyTorch CUDA objects and the Darwin linker for executables, dylibs and
 bundles. The ABI probe matches five `TensorBase::const_data_ptr` references
 against an Apple Clang C++ object. The patched PyTorch discovery probe loads
 the CUDA Runtime and cuDNN and verifies a 513-element GPU vector result.
-The audited PyTorch 2.8 CUDA objects link into an x86-64 Mach-O
-`libtorch_cuda` dylib with Xcode's classic linker (`-Wl,-ld_classic`).
-End-to-end Python CUDA behavior has no passing result. Cross-thread
-context and resource operations remain outside the supported scope.
+The PyTorch 2.8 CUDA objects link into an x86-64 Mach-O `libtorch_cuda`
+dylib with Xcode's classic linker (`-Wl,-ld_classic`) and classic Mach-O
+rebases (`-Wl,-no_fixup_chains`). A native Python 3.12 extension
+initialized the RTX 3080 and matched 513 vector results. It verified
+cross-stream events and CUDA Graph replay, including changed inputs,
+and all four scalar types with `gesvd`, `gesvdj` and `gesvda`.
+The PyTorch cuDNN convolution training probe receives
+`CUDNN_STATUS_NOT_SUPPORTED` at Backend engine heuristic finalization.
+Cross-thread context and resource operations remain outside the
+supported scope.
 [Build and test](tests/pytorch-toolchain/README.md)
 
 ### PyTorch ATen Hardshrink
@@ -1484,8 +1501,8 @@ the generated CUDA dispatcher, the upstream ATen implementation and its
 TensorIterator CUDA kernel. The test used preallocated CUDA tensors and
 verified 1,025 contiguous and 129 strided FP32 outputs, plus guards. The
 public `at::hardshrink_backward_out` dispatcher passed the same shapes,
-including threshold and non-finite cases. The allocating operator, autograd
-and Python CUDA support remain open.
+including threshold and non-finite cases. The harness exercises the
+preallocated output variants directly.
 [Build and GPU test](tests/pytorch-aten/README.md)
 
 ### PyTorch ATen Jiterator

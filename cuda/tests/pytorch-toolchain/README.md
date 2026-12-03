@@ -167,7 +167,20 @@ and `BUILD_PYTHON` enabled. The native `torch_cuda` target compiled both
 Hardshrink and Softshrink CUDA objects. Linking those objects into the
 [ATen host harness](../pytorch-aten/README.md) passed the forward and
 backward Hardshrink tests for 1,025 contiguous and 129 strided values.
-The full framework link and Python CUDA execution remain open.
+The Darwin CUDA link rules use `-Wl,-no_fixup_chains` to rebase
+Clang's fatbin wrapper pointers. For the complete `torch_cuda` link,
+also use Xcode's `-Wl,-ld_classic`. A native Python 3.12 extension
+verified CUDA initialization, vector arithmetic, cross-stream events,
+graph replay and SVD on the RTX 3080.
+[Framework coverage](../../COMPATIBILITY.md#pytorch-cuda-toolchain-on-intel-macos)
+
+Run the Python GPU fixture against an existing local PyTorch install by
+passing the directory that contains its `torch/` package.
+
+```sh
+PYTHONPATH="$TORCH_PYTHON_ROOT" python3 \
+  tests/pytorch-toolchain/pytorch_python_smoke.py "$TORCH_PYTHON_ROOT"
+```
 
 The PyTorch CUDA rules set `NVK_CUDA_HOST_ABI_COMPAT_VERSION=17` by default
 to match the C++ ABI of the Apple Clang compiler used by the PyTorch CXX

@@ -1,0 +1,134 @@
+import argparse
+import pathlib
+
+import torch
+
+
+def check_runtime(expected_prefix, cudnn_version):
+    origin = pathlib.Path(torch._C.__file__).resolve()
+    if expected_prefix.resolve() not in origin.parents:
+        raise RuntimeError(f"Unexpected PyTorch C extension at {origin}")
+    if not torch.cuda.is_available():
+        raise RuntimeError("Python torch.cuda reports no device")
+    torch.cuda.init()
+    device = torch.cuda.get_device_properties(0)
+    if (device.major, device.minor) != (8, 6):
+        raise RuntimeError(f"Unexpected CUDA device {device.name}")
+    if not torch.backends.cudnn.is_available() or torch.backends.cudnn.version() != cudnn_version:
+        raise RuntimeError("Unexpected cuDNN provider/version")
+    print(f"PASS Python torch.cuda initializes {device.name}, cuDNN {cudnn_version}")
+
+
+def check_vectors():
+    expected = torch.arange(513, dtype=torch.float32) * 2 + 3
+    actual = torch.arange(513, dtype=torch.float32, device="cuda") * 2 + 3
+    if not actual.is_cuda:
+        raise RuntimeError("Expected a CUDA tensor")
+    torch.testing.assert_close(actual.cpu(), expected)
+    print("PASS 513 upstream PyTorch CUDA vector results")
+
+
+def check_streams_and_graph():
+    x_cpu = torch.arange(513, dtype=torch.float32)
+    x = x_cpu.to("cuda")
+    producer, consumer = torch.cuda.Stream(), torch.cuda.Stream()
+    start = torch.cuda.Event()
+    start.record(torch.cuda.current_stream())
+    ready = torch.cuda.Event()
+    with torch.cuda.stream(producer):
+        producer.wait_event(start)
+        produced = x.mul(2.0)
+        ready.record()
+    with torch.cuda.stream(consumer):
+        consumer.wait_event(ready)
+        result = produced.add(3.0)
+    consumer.synchronize()
+    torch.testing.assert_close(result.cpu(), x_cpu.mul(2.0).add(3.0))
+    print("PASS Python CUDA cross-stream event and numerical result")
+
+    graph = torch.cuda.CUDAGraph()
+    consumer.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(consumer):
+        x.sin().add(2.0)
+    consumer.synchronize()
+    with torch.cuda.graph(graph, stream=consumer):
+        replayed = x.sin().add(2.0)
+    x.copy_(x_cpu.mul(0.25))
+    for _ in range(2):
+        graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(replayed.cpu(), x_cpu.mul(0.25).sin().add(2.0),
+                               atol=2e-6, rtol=2e-6)
+    print("PASS Python CUDA Graph capture, replay and updated inputs")
+
+
+def convolution(training_in, weights, output_gradient, *, use_cudnn=False):
+    if use_cudnn:
+        y = torch.ops.aten.cudnn_convolution.default(training_in, weights,
+                                                    [1, 1], [1, 1], [1, 1], 1,
+                                                    False, False, False)
+    else:
+        y = torch.nn.functional.conv2d(training_in, weights, padding=1)
+    grad = torch.autograd.grad(y, (training_in, weights), output_gradient)
+    return y.detach(), *grad
+
+
+def check_cudnn():
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    x = torch.rand(2, 3, 9, 7, generator=torch.Generator().manual_seed(17)) - 0.5
+    w = torch.linspace(-0.2, 0.3, 4 * 3 * 3 * 3).reshape(4, 3, 3, 3)
+    dy = torch.linspace(0.0, 1.0, 2 * 4 * 9 * 7).reshape(2, 4, 9, 7)
+    if not torch.backends.cudnn.is_acceptable(x.to("cuda")):
+        raise RuntimeError("CUDA tensor is not accepted by cuDNN")
+    expected = convolution(x.clone().requires_grad_(), w.clone().requires_grad_(), dy)
+    actual = convolution(x.to("cuda").requires_grad_(), w.to("cuda").requires_grad_(),
+                         dy.to("cuda"), use_cudnn=True)
+    for got, want in zip(actual, expected):
+        if not got.is_cuda:
+            raise RuntimeError("Convolution output or gradient is not CUDA storage")
+        torch.testing.assert_close(got.cpu(), want, atol=3e-5, rtol=3e-5)
+    print("PASS Python cuDNN convolution forward and two gradients")
+
+
+def check_svd():
+    a = torch.tensor([[2., 0., 1.], [-1., 3., 0.], [0., 1., 1.],
+                      [2., 0., -1.], [0., 2., 3.], [1., -2., 0.]])
+    batch = torch.stack((a, a.flip(0) * 1.25))
+    for dtype in (torch.float32, torch.float64, torch.complex64, torch.complex128):
+        source = batch.to(dtype)
+        if dtype.is_complex:
+            source += batch.flip(2) * 0.25j
+        expected = torch.linalg.svdvals(source)
+        for driver in ("gesvd", "gesvdj", "gesvda"):
+            u, values, vh = torch.linalg.svd(source.to("cuda"), full_matrices=False,
+                                             driver=driver)
+            if not all(x.is_cuda for x in (u, values, vh)):
+                raise RuntimeError(f"{driver} returned a non-CUDA result")
+            tol = 3e-4 if dtype in (torch.float32, torch.complex64) else 1e-8
+            torch.testing.assert_close(values.cpu(), expected, atol=tol, rtol=tol)
+            reconstruction = (u * values.unsqueeze(-2)) @ vh
+            torch.testing.assert_close(reconstruction.cpu(), source, atol=tol, rtol=tol)
+            print(f"PASS Python CUDA SVD {driver}, {dtype}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("torch_prefix", type=pathlib.Path)
+    parser.add_argument("--cudnn-version", type=int, default=92801)
+    checks = {
+        "vectors": check_vectors,
+        "streams": check_streams_and_graph,
+        "svd": check_svd,
+        "cudnn-convolution": check_cudnn,
+    }
+    parser.add_argument("--case", choices=checks, action="append",
+                        help="Select a case. Repeat to run several cases.")
+    args = parser.parse_args()
+    check_runtime(args.torch_prefix, args.cudnn_version)
+    for name in args.case or ("vectors", "streams", "svd"):
+        checks[name]()
+
+
+if __name__ == "__main__":
+    main()

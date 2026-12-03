@@ -214,6 +214,7 @@ all: $(OUT)/cusolver_sytrs_gpu
 all: $(OUT)/cusolver_gesvdj_gpu
 all: $(OUT)/cuda_profiler_control
 all: $(OUT)/cuda_device_discovery_threads
+all: $(OUT)/cuda_host_function
 all: $(OUT)/cudnn_rnn_tanh_training_f32_cuda
 all: $(OUT)/cudnn_rnn_dynamic_f32_cuda
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
@@ -697,6 +698,10 @@ $(OUT)/cuda_profiler_control: tests/cuda_profiler_control.c include/cuda_profile
 	    $(LOCAL_LINK) -lcuda -lcudart $(LDFLAGS) -o "$@"
 
 $(OUT)/cuda_device_discovery_threads: tests/cuda_device_discovery_threads.c $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -pthread -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcuda -lcudart $(LDFLAGS) -o "$@"
+
+$(OUT)/cuda_host_function: tests/cuda_host_function.c cuda_subset.h include/cuda_runtime_api.h $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -pthread -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcuda -lcudart $(LDFLAGS) -o "$@"
 
@@ -1202,6 +1207,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap test-init-coordinator-ho
 	"$(OUT)/driver_proc_address" "$(KERNEL)"
 	"$(OUT)/cuda_profiler_control"
 	"$(OUT)/cuda_device_discovery_threads"
+	"$(OUT)/cuda_host_function"
 	"$(OUT)/driver_copy3d"
 	"$(OUT)/driver_copy3d_ptds"
 	"$(OUT)/driver_copy2d"

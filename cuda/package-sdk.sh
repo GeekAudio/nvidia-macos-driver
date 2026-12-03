@@ -329,6 +329,7 @@ required_build_files=(
     libcudnn_nvk.dylib
     libcufft_nvk.dylib
     libcusparse_nvk.dylib
+    libcusolver_nvk.dylib
     libnvvm_nvk.dylib
     libnvrtc_nvk.dylib
     libnvJitLink_nvk.dylib
@@ -383,6 +384,7 @@ required_build_files=(
     fft
     cusparse_spmv
     cusparse_spmm
+    cusolver_cholesky
     make_nvfatbin
     host_register
 )
@@ -414,6 +416,7 @@ mkdir -p \
     "$package_root/cuda/kernels/macuda" \
     "$package_root/cuda/kernels/cudnn" \
     "$package_root/cuda/kernels/cufft" \
+    "$package_root/cuda/kernels/cusolver" \
     "$package_root/licenses/macuda"
 
 copy_built() {
@@ -435,7 +438,7 @@ for name in "${required_build_files[@]}"; do
     copy_built "$name"
 done
 
-for link in libcuda libcudart libcublas libcublasLt libcudnn libcufft libcusparse libnvvm libnvrtc libnvJitLink; do
+for link in libcuda libcudart libcublas libcublasLt libcudnn libcufft libcusparse libcusolver libnvvm libnvrtc libnvJitLink; do
     ln -s "${link}_nvk.dylib" "$package_root/bin/$link.dylib"
     [[ $(readlink "$package_root/bin/$link.dylib") == "${link}_nvk.dylib" &&
         -e $package_root/bin/$link.dylib ]] || fail "invalid compatibility symlink: $link.dylib"
@@ -448,6 +451,8 @@ copy_source cuda/include/cuda_runtime_api.h include/cuda_runtime_api.h
 copy_source cuda/include/cublas_v2.h include/cublas_v2.h
 copy_source cuda/include/library_types.h include/library_types.h
 copy_source cuda/include/cusparse.h include/cusparse.h
+copy_source cuda/include/cusolver_common.h include/cusolver_common.h
+copy_source cuda/include/cusolverDn.h include/cusolverDn.h
 copy_source cuda/include/cublasLt.h include/cublasLt.h
 copy_source cuda/include/cudnn.h include/cudnn.h
 copy_source cuda/include/cudnn_graph.h include/cudnn_graph.h
@@ -542,6 +547,8 @@ copy_source cuda/tests/cusparse_spmv.c tests/cusparse_spmv.c
 copy_source cuda/tests/cusparse_spmm.c tests/cusparse_spmm.c
 copy_source cuda/tests/cusparse_test_util.h tests/cusparse_test_util.h
 copy_source cuda/cusparse_api.c cuda/cusparse_api.c
+copy_source cuda/tests/cusolver_cholesky.c tests/cusolver_cholesky.c
+copy_source cuda/cusolver_api.c cuda/cusolver_api.c
 copy_source cuda/tests/clang_host_compat.h tests/clang_host_compat.h
 copy_source cuda/tests/make_nvfatbin.c tests/make_nvfatbin.c
 
@@ -657,6 +664,11 @@ for file in spmv.cu spmv_abi.h spmv.ptx spmv.sm_86.cubin \
     copy_source "cuda/kernels/cusparse/$file" "cuda/kernels/cusparse/$file"
 done
 copy_source cuda/kernels/cusparse/rebuild-spmv.sh cuda/kernels/cusparse/rebuild-spmv.sh 755
+for component in cholesky_abi.h cholesky.cu cholesky.ptx cholesky.sm_86.cubin README.md; do
+    copy_source "cuda/kernels/cusolver/$component" "cuda/kernels/cusolver/$component"
+done
+copy_source cuda/kernels/cusolver/rebuild-cholesky.sh \
+    cuda/kernels/cusolver/rebuild-cholesky.sh 755
 copy_source dlss/elfhost.c dlss/elfhost.c
 copy_source dlss/elfhost.h dlss/elfhost.h
 copy_source dlss/lnxlibc.c dlss/lnxlibc.c
@@ -1135,6 +1147,21 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cusparse_spmm --parameter-size 200 \
     --ptx "$spmm_fixture.ptx" --cubin "$spmm_fixture.sm_86.cubin" ||
     fail 'cuSPARSE SpMM PTX/cubin ABI verification failed'
+cusolver_fixture="$REPO_ROOT/cuda/kernels/cusolver/cholesky"
+verify_sha256 "$cusolver_fixture.ptx" 449892547c2ec557aa76dcffcf611b0cf06fc34ee2df2d09fa5430853cbd03ef
+verify_sha256 "$cusolver_fixture.sm_86.cubin" 2803bfe5225bbb7a920e338e1ccefbef66e38f473705cedd014d01e59bf155ef
+for precision in s d; do
+    verify_nvptx_fixture "$cusolver_fixture.ptx" "nvk_cusolver_${precision}potrf" 8
+    verify_nvptx_fixture "$cusolver_fixture.ptx" "nvk_cusolver_${precision}potrs" 8
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "nvk_cusolver_${precision}potrf" --parameter-size 32 \
+        --ptx "$cusolver_fixture.ptx" --cubin "$cusolver_fixture.sm_86.cubin" ||
+        fail "cuSOLVER ${precision}potrf PTX/cubin ABI verification failed"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "nvk_cusolver_${precision}potrs" --parameter-size 48 \
+        --ptx "$cusolver_fixture.ptx" --cubin "$cusolver_fixture.sm_86.cubin" ||
+        fail "cuSOLVER ${precision}potrs PTX/cubin ABI verification failed"
+done
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cufft/fft_kernels.ptx" nvk_cufft_radix2_stage
 verify_sha256 "$REPO_ROOT/cuda/kernels/cufft/fft_kernels.sm_86.cubin" \
     35542b0494b8a64eb71912d033ddd3ea67e3b04ef95d179b7a744246d6b6bc4b
@@ -1152,6 +1179,7 @@ sdk_inputs=$tree_state
 architecture=x86_64
 target_gpu=RTX 3080 sm_86
 cusparse_abi=12.5.10.65
+cusolver_abi=11.7.5.82
 EOF
 if [[ -n $RENDERER_ARCHIVE ]]; then
     cat >> "$package_root/VERSION" <<EOF
@@ -1179,7 +1207,8 @@ NVK CUDA Compatibility SDK for Intel macOS
 
 This experimental SDK provides limited CUDA Driver and Runtime APIs, cuBLAS,
 descriptor-based cuBLASLt matrix multiplication, cuSPARSE real CSR/CSC SpMV
-and strided-batch SpMM, cuFFT single-precision 1D transforms, a limited
+and strided-batch SpMM, cuSOLVER FP32/FP64 Cholesky factorization and solve,
+cuFFT single-precision 1D transforms, a limited
 NVRTC-compatible compiler API, and cuDNN-compatible convolution, pooling,
 softmax and operation graphs. A limited nvJitLink API
 adapter supports PTX linking and device-LTO linking through an isolated worker.
@@ -1262,12 +1291,15 @@ From this extracted directory, run:
   ./bin/fft
   ./bin/cusparse_spmv
   ./bin/cusparse_spmm
+  ./bin/cusolver_cholesky
   ./bin/host_register ./cuda/kernels/vector_add.sm_86.cubin
 
 Each executable has an @loader_path runpath to the libraries in ./bin.
-The cuBLAS, cuDNN, cuFFT and cuSPARSE libraries find their default fixtures
-relative to the installed libraries. NVK_CUFFT_CUBIN, NVK_CUSPARSE_SPMV_CUBIN
-and NVK_CUSPARSE_SPMM_CUBIN override their respective image paths.
+The cuBLAS, cuDNN, cuFFT, cuSPARSE and cuSOLVER libraries find their default
+fixtures relative to the installed libraries. NVK_CUFFT_CUBIN,
+NVK_CUSPARSE_SPMV_CUBIN, NVK_CUSPARSE_SPMM_CUBIN and NVK_CUSOLVER_CUBIN
+override their respective image paths.
+Set NVK_CUSOLVER_CUBIN explicitly when running SDK workspace tests.
 The driver library opens the NVK ICD directly. Selection priority is an
 explicit ICD path passed to context creation, CUDA_VK_ICD_LIBRARY, the SDK's
 ../renderer/libvulkan_nouveau.dylib when bundled, then
@@ -1802,6 +1834,19 @@ for relative_file in \
     cuda/kernels/cusparse/sparse_device.cuh \
     cuda/kernels/cusparse/README.md \
     cuda/kernels/cusparse/rebuild-spmv.sh \
+    bin/libcusolver_nvk.dylib \
+    bin/libcusolver.dylib \
+    bin/cusolver_cholesky \
+    include/cusolver_common.h \
+    include/cusolverDn.h \
+    tests/cusolver_cholesky.c \
+    cuda/cusolver_api.c \
+    cuda/kernels/cusolver/cholesky.cu \
+    cuda/kernels/cusolver/cholesky_abi.h \
+    cuda/kernels/cusolver/cholesky.ptx \
+    cuda/kernels/cusolver/cholesky.sm_86.cubin \
+    cuda/kernels/cusolver/README.md \
+    cuda/kernels/cusolver/rebuild-cholesky.sh \
     include/cublas_v2.h \
     cuda/kernels/cublaslt/README.md \
     cuda/kernels/cublaslt/gemm.cu \

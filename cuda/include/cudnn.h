@@ -5,6 +5,7 @@
  * cuDNN 9.28.1 public headers. This compatibility library is not NVIDIA
  * cuDNN and intentionally does not define vendor CUDNN_VERSION macros. */
 #include <cuda_runtime_api.h>
+#include "library_types.h"
 #include <stddef.h>
 
 #if defined(_WIN32)
@@ -158,6 +159,30 @@ typedef enum {
 } cudnnPoolingMode_t;
 
 typedef enum {
+  CUDNN_REDUCE_TENSOR_ADD = 0,
+  CUDNN_REDUCE_TENSOR_MUL = 1,
+  CUDNN_REDUCE_TENSOR_MIN = 2,
+  CUDNN_REDUCE_TENSOR_MAX = 3,
+  CUDNN_REDUCE_TENSOR_AMAX = 4,
+  CUDNN_REDUCE_TENSOR_AVG = 5,
+  CUDNN_REDUCE_TENSOR_NORM1 = 6,
+  CUDNN_REDUCE_TENSOR_NORM2 = 7,
+  CUDNN_REDUCE_TENSOR_MUL_NO_ZEROS = 8
+} cudnnReduceTensorOp_t;
+
+typedef enum {
+  CUDNN_REDUCE_TENSOR_NO_INDICES = 0,
+  CUDNN_REDUCE_TENSOR_FLATTENED_INDICES = 1
+} cudnnReduceTensorIndices_t;
+
+typedef enum {
+  CUDNN_32BIT_INDICES = 0,
+  CUDNN_64BIT_INDICES = 1,
+  CUDNN_16BIT_INDICES = 2,
+  CUDNN_8BIT_INDICES = 3
+} cudnnIndicesType_t;
+
+typedef enum {
   CUDNN_ACTIVATION_SIGMOID = 0,
   CUDNN_ACTIVATION_RELU = 1,
   CUDNN_ACTIVATION_TANH = 2,
@@ -191,6 +216,12 @@ typedef enum {
   CUDNN_DETERMINISTIC = 1
 } cudnnDeterminism_t;
 
+/* Deprecated cuDNN 9 convolution filter-reordering mode. */
+typedef enum {
+  CUDNN_DEFAULT_REORDER = 0,
+  CUDNN_NO_REORDER = 1
+} cudnnReorderType_t;
+
 typedef struct cudnnConvolutionFwdAlgoPerfStruct {
   cudnnConvolutionFwdAlgo_t algo;
   cudnnStatus_t status;
@@ -204,10 +235,21 @@ typedef struct cudnnConvolutionFwdAlgoPerfStruct {
 typedef struct cudnnContext *cudnnHandle_t;
 typedef struct cudnnActivationStruct *cudnnActivationDescriptor_t;
 typedef struct cudnnPoolingStruct *cudnnPoolingDescriptor_t;
+typedef struct cudnnReduceTensorStruct *cudnnReduceTensorDescriptor_t;
 typedef struct cudnnTensorStruct *cudnnTensorDescriptor_t;
 typedef struct cudnnOpTensorStruct *cudnnOpTensorDescriptor_t;
 typedef struct cudnnFilterStruct *cudnnFilterDescriptor_t;
 typedef struct cudnnConvolutionStruct *cudnnConvolutionDescriptor_t;
+typedef struct cudnnLRNStruct *cudnnLRNDescriptor_t;
+
+#define CUDNN_LRN_MIN_N 1
+#define CUDNN_LRN_MAX_N 16
+#define CUDNN_LRN_MIN_K 1e-5
+#define CUDNN_LRN_MIN_BETA 0.01
+
+typedef enum {
+  CUDNN_LRN_CROSS_CHANNEL_DIM1 = 0
+} cudnnLRNMode_t;
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreate(cudnnHandle_t *handle);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t handle);
@@ -217,7 +259,13 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetStream(cudnnHandle_t handle,
                                                  cudaStream_t *stream_id);
 /* Version of the public cuDNN ABI targeted by this compatibility subset. */
 CUDNNAPI size_t CUDNNWINAPI cudnnGetVersion(void);
+CUDNNAPI size_t CUDNNWINAPI cudnnGetMaxDeviceVersion(void);
 CUDNNAPI size_t CUDNNWINAPI cudnnGetCudartVersion(void);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetProperty(
+    libraryPropertyType type, int *value);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGraphVersionCheck(void);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCnnVersionCheck(void);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnOpsVersionCheck(void);
 CUDNNAPI const char *CUDNNWINAPI cudnnGetErrorString(cudnnStatus_t status);
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
@@ -241,6 +289,13 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensorNdDescriptor(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensorNdDescriptorEx(
     cudnnTensorDescriptor_t tensor_desc, cudnnTensorFormat_t format,
     cudnnDataType_t data_type, int rank, const int dimensions[]);
+/* Legacy transform subset: rank-4 FP32/FP16/BF16 tensors with matching
+ * dimensions and data type. Source/destination strides may differ, but their
+ * device-memory ranges must not overlap. Scaling parameters are host floats. */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensor(
+    cudnnHandle_t handle, const void *alpha,
+    const cudnnTensorDescriptor_t xDesc, const void *x, const void *beta,
+    const cudnnTensorDescriptor_t yDesc, void *y);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnAddTensor(
     cudnnHandle_t handle, const void *alpha,
     const cudnnTensorDescriptor_t a_desc, const void *a,
@@ -335,6 +390,33 @@ cudnnActivationBackward(
     const cudnnTensorDescriptor_t x_desc, const void *x, const void *beta,
     const cudnnTensorDescriptor_t dx_desc, void *dx);
 
+/* Legacy cross-channel LRN (cuDNN 9.28.1 ABI). The NVK implementation
+ * currently accepts FP32 rank-4 descriptors with independent strides. */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnCreateLRNDescriptor(cudnnLRNDescriptor_t *norm_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnSetLRNDescriptor(cudnnLRNDescriptor_t norm_desc, unsigned lrn_n,
+                      double lrn_alpha, double lrn_beta, double lrn_k);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetLRNDescriptor(cudnnLRNDescriptor_t norm_desc, unsigned *lrn_n,
+                      double *lrn_alpha, double *lrn_beta, double *lrn_k);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnDestroyLRNDescriptor(cudnnLRNDescriptor_t norm_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnLRNCrossChannelForward(
+    cudnnHandle_t handle, cudnnLRNDescriptor_t norm_desc,
+    cudnnLRNMode_t lrn_mode, const void *alpha,
+    const cudnnTensorDescriptor_t x_desc, const void *x, const void *beta,
+    const cudnnTensorDescriptor_t y_desc, void *y);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnLRNCrossChannelBackward(
+    cudnnHandle_t handle, cudnnLRNDescriptor_t norm_desc,
+    cudnnLRNMode_t lrn_mode, const void *alpha,
+    const cudnnTensorDescriptor_t y_desc, const void *y,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy,
+    const cudnnTensorDescriptor_t x_desc, const void *x, const void *beta,
+    const cudnnTensorDescriptor_t dx_desc, void *dx);
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreatePoolingDescriptor(cudnnPoolingDescriptor_t *pooling_desc);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
@@ -386,6 +468,49 @@ cudnnPoolingBackward(cudnnHandle_t handle,
                      const cudnnTensorDescriptor_t dx_desc, void *dx);
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnCreateReduceTensorDescriptor(
+    cudnnReduceTensorDescriptor_t *reduce_tensor_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnDestroyReduceTensorDescriptor(
+    cudnnReduceTensorDescriptor_t reduce_tensor_desc);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnSetReduceTensorDescriptor(
+    cudnnReduceTensorDescriptor_t reduce_tensor_desc,
+    cudnnReduceTensorOp_t reduce_tensor_op,
+    cudnnDataType_t reduce_tensor_compute_type,
+    cudnnNanPropagation_t reduce_tensor_nan_opt,
+    cudnnReduceTensorIndices_t reduce_tensor_indices,
+    cudnnIndicesType_t reduce_tensor_indices_type);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetReduceTensorDescriptor(
+    const cudnnReduceTensorDescriptor_t reduce_tensor_desc,
+    cudnnReduceTensorOp_t *reduce_tensor_op,
+    cudnnDataType_t *reduce_tensor_compute_type,
+    cudnnNanPropagation_t *reduce_tensor_nan_opt,
+    cudnnReduceTensorIndices_t *reduce_tensor_indices,
+    cudnnIndicesType_t *reduce_tensor_indices_type);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetReductionWorkspaceSize(
+    cudnnHandle_t handle,
+    const cudnnReduceTensorDescriptor_t reduce_desc,
+    const cudnnTensorDescriptor_t a_desc,
+    const cudnnTensorDescriptor_t c_desc, size_t *size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetReductionIndicesSize(
+    cudnnHandle_t handle,
+    const cudnnReduceTensorDescriptor_t reduce_desc,
+    const cudnnTensorDescriptor_t a_desc,
+    const cudnnTensorDescriptor_t c_desc, size_t *size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnReduceTensor(
+    cudnnHandle_t handle,
+    const cudnnReduceTensorDescriptor_t reduce_tensor_desc,
+    void *indices, size_t indices_size_in_bytes, void *workspace,
+    size_t workspace_size_in_bytes, const void *alpha,
+    const cudnnTensorDescriptor_t a_desc, const void *a, const void *beta,
+    const cudnnTensorDescriptor_t c_desc, void *c);
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateFilterDescriptor(cudnnFilterDescriptor_t *filter_desc);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnDestroyFilterDescriptor(cudnnFilterDescriptor_t filter_desc);
@@ -429,6 +554,10 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionGroupCount(
     cudnnConvolutionDescriptor_t conv_desc, int group_count);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionGroupCount(
     cudnnConvolutionDescriptor_t conv_desc, int *group_count);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionReorderType(
+    cudnnConvolutionDescriptor_t conv_desc, cudnnReorderType_t reorder_type);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionReorderType(
+    cudnnConvolutionDescriptor_t conv_desc, cudnnReorderType_t *reorder_type);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionMathType(
     cudnnConvolutionDescriptor_t conv_desc, cudnnMathType_t math_type);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionMathType(
@@ -475,6 +604,19 @@ cudnnConvolutionForward(cudnnHandle_t handle, const void *alpha,
                         cudnnConvolutionFwdAlgo_t algo, void *workspace,
                         size_t workspace_size_in_bytes, const void *beta,
                         const cudnnTensorDescriptor_t y_desc, void *y);
+/* This legacy fused path currently supports FP32 rank-4, IMPLICIT_GEMM,
+ * ReLU with NOT_PROPAGATE_NAN; z and y may be the same device buffer. */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBiasActivationForward(
+    cudnnHandle_t handle, const void *alpha1,
+    const cudnnTensorDescriptor_t x_desc, const void *x,
+    const cudnnFilterDescriptor_t w_desc, const void *w,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    cudnnConvolutionFwdAlgo_t algo, void *workspace,
+    size_t workspace_size_in_bytes, const void *alpha2,
+    const cudnnTensorDescriptor_t z_desc, const void *z,
+    const cudnnTensorDescriptor_t bias_desc, const void *bias,
+    const cudnnActivationDescriptor_t activation_desc,
+    const cudnnTensorDescriptor_t y_desc, void *y);
 
 /* Official cuDNN 9.28.1 softmax selectors. */
 typedef enum {

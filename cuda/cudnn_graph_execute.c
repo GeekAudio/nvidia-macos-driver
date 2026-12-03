@@ -1095,6 +1095,18 @@ static cudnnStatus_t make_pointwise_arguments(
   case CUDNN_POINTWISE_MAX:
     p->kind = NVK_CUDNN_POINTWISE_MAX;
     break;
+  case CUDNN_POINTWISE_TANH_FWD:
+    p->kind = NVK_CUDNN_POINTWISE_TANH_FWD;
+    break;
+  case CUDNN_POINTWISE_SIGMOID_FWD:
+    p->kind = NVK_CUDNN_POINTWISE_SIGMOID_FWD;
+    break;
+  case CUDNN_POINTWISE_ELU_FWD:
+    p->kind = NVK_CUDNN_POINTWISE_ELU_FWD;
+    break;
+  case CUDNN_POINTWISE_SWISH_FWD:
+    p->kind = NVK_CUDNN_POINTWISE_SWISH_FWD;
+    break;
   default:
     return CUDNN_STATUS_NOT_SUPPORTED;
   }
@@ -1152,6 +1164,8 @@ static cudnnStatus_t make_pointwise_arguments(
   p->relu_lower = node->relu_lower;
   p->relu_upper = node->relu_upper;
   p->relu_slope = node->relu_lower_slope;
+  p->elu_alpha = node->elu_alpha;
+  p->swish_beta = node->swish_beta;
   p->propagate_nan = (uint32_t)node->nan_propagation;
   arguments->strided = !dense;
 

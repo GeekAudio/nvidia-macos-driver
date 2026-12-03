@@ -386,6 +386,11 @@ required_build_files=(
     cudnn_graph
     cudnn_softmax
     cudnn_activation
+    cudnn_metadata
+    cudnn_transform_tensor
+    cudnn_lrn_reference
+    cudnn_reduce
+    cudnn_convolution_bias_activation
     cudnn_pooling
     cudnn_batchnorm
     cudnn_norm
@@ -541,6 +546,12 @@ copy_source cuda/tests/cudnn_norm_backward.c tests/cudnn_norm_backward.c
 copy_source cuda/tests/cudnn_sdpa.cpp tests/cudnn_sdpa.cpp
 copy_source cuda/tests/cudnn_softmax.c tests/cudnn_softmax.c
 copy_source cuda/tests/cudnn_activation.c tests/cudnn_activation.c
+copy_source cuda/tests/cudnn_metadata.c tests/cudnn_metadata.c
+copy_source cuda/tests/cudnn_transform_tensor.c tests/cudnn_transform_tensor.c
+copy_source cuda/tests/cudnn_lrn_reference.c tests/cudnn_lrn_reference.c
+copy_source cuda/tests/cudnn_lrn_abi.c tests/cudnn_lrn_abi.c
+copy_source cuda/tests/cudnn_reduce.c tests/cudnn_reduce.c
+copy_source cuda/tests/cudnn_convolution_bias_activation.c tests/cudnn_convolution_bias_activation.c
 copy_source cuda/runtime_host_register.c cuda/runtime_host_register.c
 copy_source cuda/runtime_memory_pool.c cuda/runtime_memory_pool.c
 copy_source cuda/runtime_internal.h cuda/runtime_internal.h
@@ -550,6 +561,8 @@ copy_source cuda/tests/device_va_guard.c tests/device_va_guard.c
 copy_source cuda/tests/device_max_allocation_size.c tests/device_max_allocation_size.c
 copy_source cuda/tests/host_register.c tests/host_register.c
 copy_source cuda/cudnn_api.c cuda/cudnn_api.c
+copy_source cuda/cudnn_lrn.c cuda/cudnn_lrn.c
+copy_source cuda/cudnn_reduce.c cuda/cudnn_reduce.c
 copy_source cuda/tests/cudnn_frontend.cpp tests/cudnn_frontend.cpp
 copy_source cuda/tests/cudnn_norm_frontend.cpp tests/cudnn_norm_frontend.cpp
 copy_source cuda/tests/cudnn_norm_backward_frontend.cpp tests/cudnn_norm_backward_frontend.cpp
@@ -753,6 +766,20 @@ for pointwise_file in pointwise_f32.cu pointwise_f32.ptx pointwise_f32.sm_86.cub
 done
 for pointwise_script in build_pointwise_ptx.sh build_pointwise_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$pointwise_script" "cuda/kernels/cudnn/$pointwise_script" 755
+done
+for transform_file in transform_tensor_f32.cu transform_tensor_f32.ptx transform_tensor_f32.sm_86.cubin transform_tensor_abi.h; do
+    copy_source "cuda/kernels/cudnn/$transform_file" "cuda/kernels/cudnn/$transform_file"
+done
+for transform_script in build_transform_tensor_ptx.sh build_transform_tensor_cubin.sh; do
+    copy_source "cuda/kernels/cudnn/$transform_script" "cuda/kernels/cudnn/$transform_script" 755
+done
+for kernel in lrn_f32 reduce_f32; do
+    for suffix in .cu .ptx .sm_86.cubin _abi.h; do
+        copy_source "cuda/kernels/cudnn/$kernel$suffix" "cuda/kernels/cudnn/$kernel$suffix"
+    done
+done
+for script in build_lrn_ptx.sh build_lrn_cubin.sh rebuild-reduce-f32.sh; do
+    copy_source "cuda/kernels/cudnn/$script" "cuda/kernels/cudnn/$script" 755
 done
 copy_source cuda/cudnn_pooling.c cuda/cudnn_pooling.c
 copy_source cuda/cudnn_pooling_internal.h cuda/cudnn_pooling_internal.h
@@ -1410,13 +1437,38 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --cubin "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.sm_86.cubin" ||
     fail 'cuDNN activation PTX/cubin ABI verification failed'
 
+transform_fixture="$REPO_ROOT/cuda/kernels/cudnn/transform_tensor_f32"
+verify_nvptx_fixture "$transform_fixture.ptx" nvk_cudnn_transform_tensor_v1
+verify_sha256 "$transform_fixture.ptx" e9be3db585315e153f5c8feae4d2b051e6421b6581d9c5b24902eec73cd68768
+verify_sha256 "$transform_fixture.sm_86.cubin" e418b7b2b0bc9f60888eaab47c8f60c22237211c2e52c0ab572b9a271e3e2ce1
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_transform_tensor_v1 --parameter-size 80 \
+    --ptx "$transform_fixture.ptx" --cubin "$transform_fixture.sm_86.cubin" ||
+    fail 'cuDNN tensor transform PTX/cubin ABI verification failed'
+
+lrn_fixture="$REPO_ROOT/cuda/kernels/cudnn/lrn_f32"
+verify_sha256 "$lrn_fixture.ptx" ea7a195e1c86a5e381c86a8271e59d0542067d657eb95880626af101055d1c9d
+verify_sha256 "$lrn_fixture.sm_86.cubin" 892a507428a04497bc7c2f65a15452d8e5664b91cebfd93b9896d20344a3045c
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_lrn_f32 --parameter-size 144 \
+    --ptx "$lrn_fixture.ptx" --cubin "$lrn_fixture.sm_86.cubin" ||
+    fail 'cuDNN LRN PTX/cubin ABI verification failed'
+
+reduce_fixture="$REPO_ROOT/cuda/kernels/cudnn/reduce_f32"
+verify_sha256 "$reduce_fixture.ptx" b8a2c83f54432d7a2c254b8fca1e9d8e03399648e9491d301c823c53d2e352df
+verify_sha256 "$reduce_fixture.sm_86.cubin" 0531e9e45cc275e819d2e1ad2877f436c7866bb50c4a8c62c0686b0be95c2aa9
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_reduce_f32 --parameter-size 152 \
+    --ptx "$reduce_fixture.ptx" --cubin "$reduce_fixture.sm_86.cubin" ||
+    fail 'cuDNN reduce PTX/cubin ABI verification failed'
+
 pointwise_fixture="$REPO_ROOT/cuda/kernels/cudnn/pointwise_f32"
 verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_f32
-verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_strided_v2
-verify_sha256 "$pointwise_fixture.ptx" 6cd8aa85f9d73ba919e84e88b2309d284ec939303f735677373b3d4446f51d93
-verify_sha256 "$pointwise_fixture.sm_86.cubin" ca8fa365b8dc9ab4af0f9c98cc89c96b64ee648ec801e2fb9a02b459edd3b2c7
+verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_strided_v3
+verify_sha256 "$pointwise_fixture.ptx" 749e2560694d7a422b232cfa7e4243b16b0f7229f7b0a99d69f23eb6d4b4c1ed
+verify_sha256 "$pointwise_fixture.sm_86.cubin" ef011f5cc5da9d0dd332b0eb50896f60fed1668f4dfe8e434d6330b8d3df3ad6
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
-    --entry nvk_cudnn_pointwise_strided_v2 --parameter-size 152 \
+    --entry nvk_cudnn_pointwise_strided_v3 --parameter-size 160 \
     --ptx "$pointwise_fixture.ptx" --cubin "$pointwise_fixture.sm_86.cubin" ||
     fail 'cuDNN strided pointwise PTX/cubin ABI verification failed'
 spmv_fixture="$REPO_ROOT/cuda/kernels/cusparse/spmv"
@@ -1738,6 +1790,11 @@ From this extracted directory, run:
   ./bin/fft_plan_many
   ./bin/cudnn_op_tensor
   ./bin/cudnn_tensor_utilities
+  ./bin/cudnn_metadata
+  ./bin/cudnn_transform_tensor
+  ./bin/cudnn_lrn_reference
+  ./bin/cudnn_reduce
+  ./bin/cudnn_convolution_bias_activation
   ./bin/host_register ./cuda/kernels/vector_add.sm_86.cubin
 
 Each executable has an @loader_path runpath to the libraries in ./bin.
@@ -2450,6 +2507,11 @@ for relative_file in \
     bin/cudnn_graph \
     bin/cudnn_softmax \
     bin/cudnn_activation \
+    bin/cudnn_metadata \
+    bin/cudnn_transform_tensor \
+    bin/cudnn_lrn_reference \
+    bin/cudnn_reduce \
+    bin/cudnn_convolution_bias_activation \
     include/cudnn_graph.h \
     include/cudnn_backend.h \
     include/nvvm.h \
@@ -2502,6 +2564,14 @@ for relative_file in \
     tests/cudnn_sdpa.cpp \
     tests/cudnn_softmax.c \
     tests/cudnn_activation.c \
+    tests/cudnn_metadata.c \
+    tests/cudnn_transform_tensor.c \
+    tests/cudnn_lrn_reference.c \
+    tests/cudnn_reduce.c \
+    tests/cudnn_convolution_bias_activation.c \
+    cuda/kernels/cudnn/transform_tensor_f32.sm_86.cubin \
+    cuda/kernels/cudnn/lrn_f32.sm_86.cubin \
+    cuda/kernels/cudnn/reduce_f32.sm_86.cubin \
     cuda/cudnn_pooling.c \
     cuda/cudnn_pooling_internal.h \
     tests/cudnn_batchnorm.c \

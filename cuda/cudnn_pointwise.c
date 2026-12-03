@@ -205,7 +205,7 @@ static cudnnStatus_t select_kernel(struct PointwiseModuleCache *entry,
   if (!entry->strided_function) {
     CUfunction candidate = NULL;
     CUresult result = cuModuleGetFunction(&candidate, entry->module,
-                                          "nvk_cudnn_pointwise_strided_v2");
+                                          "nvk_cudnn_pointwise_strided_v3");
     if (result == CUDA_ERROR_NOT_FOUND)
       return CUDNN_STATUS_NOT_SUPPORTED;
     if (result != CUDA_SUCCESS)
@@ -261,7 +261,8 @@ cudnnStatus_t nvk_cudnn_pointwise_execute(nvk_cudnn_pointwise_params *p,
       &p->x_strides[1], &p->x_strides[2], &p->x_strides[3], &p->x_strides[4],
       &p->b_strides[1], &p->b_strides[2], &p->b_strides[3], &p->b_strides[4],
       &p->kind, &p->alpha1, &p->alpha2, &p->relu_lower,
-      &p->relu_upper, &p->relu_slope, &p->propagate_nan};
+      &p->relu_upper, &p->relu_slope, &p->propagate_nan,
+      &p->elu_alpha, &p->swish_beta};
   CUresult result = cuLaunchKernel(
       function, (unsigned int)block_count, 1, 1, POINTWISE_BLOCK_SIZE, 1, 1,
       0, (CUstream)stream, strided ? strided_parameters : dense_parameters, NULL);

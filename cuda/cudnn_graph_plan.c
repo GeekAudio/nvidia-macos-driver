@@ -1160,7 +1160,11 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                 node->view.pointwise_mode != CUDNN_POINTWISE_RSQRT &&
                 node->view.pointwise_mode != CUDNN_POINTWISE_RECIPROCAL &&
                 node->view.pointwise_mode != CUDNN_POINTWISE_MIN &&
-                node->view.pointwise_mode != CUDNN_POINTWISE_MAX)
+                node->view.pointwise_mode != CUDNN_POINTWISE_MAX &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_TANH_FWD &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_SIGMOID_FWD &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_ELU_FWD &&
+                node->view.pointwise_mode != CUDNN_POINTWISE_SWISH_FWD)
                 return CUDNN_STATUS_NOT_SUPPORTED;
             status = nvk_cudnn_backend_get_attribute_data(
                 pointwise_descriptor, CUDNN_ATTR_POINTWISE_MATH_PREC,
@@ -1196,6 +1200,16 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                 pointwise_descriptor,
                 CUDNN_ATTR_POINTWISE_RELU_LOWER_CLIP_SLOPE, 0.0f,
                 &node->view.relu_lower_slope);
+            if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+            status = get_optional_float(pointwise_descriptor,
+                                        CUDNN_ATTR_POINTWISE_ELU_ALPHA,
+                                        1.0f, &node->view.elu_alpha);
+            if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+            status = get_optional_float(pointwise_descriptor,
+                                        CUDNN_ATTR_POINTWISE_SWISH_BETA,
+                                        1.0f, &node->view.swish_beta);
             if (status != CUDNN_STATUS_SUCCESS)
                 return status;
             status = get_optional_float(descriptor,

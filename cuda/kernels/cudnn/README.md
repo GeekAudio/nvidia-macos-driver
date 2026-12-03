@@ -101,14 +101,15 @@ CLANG=/usr/bin/clang LLC=/path/to/llvm-22/bin/llc ./cuda/kernels/cudnn/build_sof
 The pointwise kernels use FP32 arithmetic. ADD, SUB, MUL and DIV operate
 on `alpha1 * X` and `alpha2 * B`. EXP and LOG apply their function to the
 scaled X input. ABS, NEG, IDENTITY, SQRT, RSQRT and RECIPROCAL also read
-only X. MIN/MAX use numeric-preferred NaN behavior by default, propagate
+only X. TANH, SIGMOID, ELU and SWISH use scaled X, with the descriptor's
+ELU alpha or Swish beta where applicable. MIN/MAX use numeric-preferred NaN behavior by default, propagate
 NaNs when requested, and order signed zero according to PTX.
 ReLU applies the scale, lower and upper clips, lower slope and NaN policy.
 A zero lower slope returns the lower clip even for negative infinity.
 
 The original `nvk_cudnn_pointwise_f32` entry uses 23 scalar parameters for
-dense rank-3 or rank-4 FP32 output. The `nvk_cudnn_pointwise_strided_v2` entry
-uses one 152-byte by-value launch block for rank-3 through rank-5 output.
+dense rank-3 or rank-4 FP32 output. The `nvk_cudnn_pointwise_strided_v3` entry
+uses one 160-byte by-value launch block for rank-3 through rank-5 output.
 It supports independent FP32, FP16 and BF16 storage on X, B and Z, explicit
 element strides, and zero strides for broadcast input axes. Both entries are
 in the same sm_86 cubin and use the same context-local module cache.

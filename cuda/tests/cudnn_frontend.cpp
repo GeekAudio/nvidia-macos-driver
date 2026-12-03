@@ -117,7 +117,7 @@ void run_convolution(Handle &handle) {
 void run_pointwise_arithmetic(Handle &handle) {
     namespace fe = cudnn_frontend;
     constexpr size_t element_count = 8;
-    constexpr size_t operation_count = 12;
+    constexpr size_t operation_count = 16;
     const auto half = fe::DataType_t::HALF;
     const auto bfloat16 = fe::DataType_t::BFLOAT16;
     fe::graph::Graph graph;
@@ -166,6 +166,18 @@ void run_pointwise_arithmetic(Handle &handle) {
         fe::graph::Pointwise_attributes().set_mode(fe::PointwiseMode_t::MIN)));
     auto maximum = make_output(graph.pointwise(x, b,
         fe::graph::Pointwise_attributes().set_mode(fe::PointwiseMode_t::MAX)));
+    auto hyperbolic_tangent = make_output(graph.pointwise(x,
+        fe::graph::Pointwise_attributes().set_mode(fe::PointwiseMode_t::TANH_FWD)));
+    auto sigmoid = make_output(graph.pointwise(x,
+        fe::graph::Pointwise_attributes().set_mode(fe::PointwiseMode_t::SIGMOID_FWD)));
+    constexpr float elu_alpha = 1.35f;
+    auto elu = make_output(graph.pointwise(x,
+        fe::graph::Pointwise_attributes().set_mode(fe::PointwiseMode_t::ELU_FWD)
+            .set_elu_alpha(elu_alpha)));
+    constexpr float swish_beta = 1.25f;
+    auto swish = make_output(graph.pointwise(x,
+        fe::graph::Pointwise_attributes().set_mode(fe::PointwiseMode_t::SWISH_FWD)
+            .set_swish_beta(swish_beta)));
     check(graph.validate());
     check(graph.build_operation_graph(handle.value));
     check(graph.create_execution_plans({fe::HeurMode_t::A}));
@@ -207,7 +219,8 @@ void run_pointwise_arithmetic(Handle &handle) {
 
     const std::array<std::shared_ptr<fe::graph::Tensor_attributes>, operation_count> outputs{
         difference, quotient, exponential, logarithm, absolute, negative,
-        identity, square_root, reciprocal_square_root, reciprocal, minimum, maximum};
+        identity, square_root, reciprocal_square_root, reciprocal, minimum, maximum,
+        hyperbolic_tangent, sigmoid, elu, swish};
     std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void *> bindings{
         {x, x_device.ptr}, {b, b_device.ptr}, {divisor, divisor_device.ptr},
         {log_input, log_input_device.ptr}};
@@ -220,7 +233,8 @@ void run_pointwise_arithmetic(Handle &handle) {
                          sizeof(actual[i]), cudaMemcpyDeviceToHost));
     const std::array<const char *, operation_count> operation_names{
         "SUB", "DIV", "EXP", "LOG", "ABS", "NEG", "IDENTITY",
-        "SQRT", "RSQRT", "RECIPROCAL", "MIN", "MAX"};
+        "SQRT", "RSQRT", "RECIPROCAL", "MIN", "MAX", "TANH_FWD",
+        "SIGMOID_FWD", "ELU_FWD", "SWISH_FWD"};
     for (size_t i = 0; i < element_count; ++i) {
         const float x_value = cudnn_test_decode16(CUDNN_DATA_HALF, x_packed[i]);
         const float b_value = cudnn_test_decode16(CUDNN_DATA_BFLOAT16, b_packed[i % 4]);
@@ -240,7 +254,10 @@ void run_pointwise_arithmetic(Handle &handle) {
             expected[0], expected[1], expected[2], expected[3],
             std::fabs(x_value), -x_value, x_value,
             std::sqrt(divisor_value), 1.0f / std::sqrt(divisor_value),
-            1.0f / divisor_value, min_value, max_value};
+            1.0f / divisor_value, min_value, max_value,
+            std::tanh(x_value), 1.0f / (1.0f + std::exp(-x_value)),
+            x_value < 0.0f ? elu_alpha * (std::exp(x_value) - 1.0f) : x_value,
+            x_value / (1.0f + std::exp(-swish_beta * x_value))};
         for (size_t operation = 0; operation < operation_count; ++operation) {
             const float actual_value = actual[operation][i];
             const float expected_value = expected_all[operation];
@@ -262,7 +279,7 @@ void run_pointwise_arithmetic(Handle &handle) {
         }
     }
     std::printf("PASS NVIDIA cuDNN Frontend pointwise SUB/DIV/EXP/LOG/ABS/NEG/IDENTITY/"
-                "SQRT/RSQRT/RECIPROCAL/MIN/MAX, %zu values, FP16 X/divisor + "
+                "SQRT/RSQRT/RECIPROCAL/MIN/MAX/TANH/SIGMOID/ELU/SWISH, %zu values, FP16 X/divisor + "
                 "BF16 broadcast B + FP32 Y; MIN/MAX ignore one NaN and preserve IEEE zero ordering\n",
                 element_count);
 }

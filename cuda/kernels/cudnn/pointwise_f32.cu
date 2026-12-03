@@ -39,7 +39,39 @@ NVK_DEVICE_INLINE float pointwise_minmax(float x, float y, uint32_t kind,
     return result;
 }
 
-NVK_DEVICE_INLINE float pointwise_unary(float x, uint32_t kind)
+NVK_DEVICE_INLINE float pointwise_tanh(float x)
+{
+    if (x == 0.0f)
+        return x;
+    if (x > -0.001f && x < 0.001f) {
+        const float x2 = x * x;
+        return x * (1.0f + x2 * (-0.3333333432674408f +
+                                  x2 * 0.13333334028720856f));
+    }
+    float magnitude;
+    asm volatile("abs.f32 %0, %1;" : "=f"(magnitude) : "f"(x));
+    const float exponent = nvk_gemm_exp(-2.0f * magnitude);
+    const float numerator = 1.0f - exponent;
+    const float denominator = 1.0f + exponent;
+    float result;
+    asm volatile("div.rn.f32 %0, %1, %2;"
+                 : "=f"(result) : "f"(numerator), "f"(denominator));
+    return x < 0.0f ? -result : result;
+}
+
+NVK_DEVICE_INLINE float pointwise_sigmoid(float x)
+{
+    const float exponent = nvk_gemm_exp(-x);
+    const float denominator = 1.0f + exponent;
+    const float one = 1.0f;
+    float result;
+    asm volatile("div.rn.f32 %0, %1, %2;"
+                 : "=f"(result) : "f"(one), "f"(denominator));
+    return result;
+}
+
+NVK_DEVICE_INLINE float pointwise_unary(float x, uint32_t kind,
+                                        float elu_alpha, float swish_beta)
 {
     float result;
     switch (kind) {
@@ -64,6 +96,21 @@ NVK_DEVICE_INLINE float pointwise_unary(float x, uint32_t kind)
         const float one = 1.0f;
         asm volatile("div.rn.f32 %0, %1, %2;"
                      : "=f"(result) : "f"(one), "f"(x));
+        return result;
+    }
+    case NVK_CUDNN_POINTWISE_TANH_FWD:
+        return pointwise_tanh(x);
+    case NVK_CUDNN_POINTWISE_SIGMOID_FWD:
+        return pointwise_sigmoid(x);
+    case NVK_CUDNN_POINTWISE_ELU_FWD:
+        return x < 0.0f ? elu_alpha * (nvk_gemm_exp(x) - 1.0f) : x;
+    case NVK_CUDNN_POINTWISE_SWISH_FWD: {
+        const float scaled = swish_beta * x;
+        const float exponent = nvk_gemm_exp(-scaled);
+        const float denominator = 1.0f + exponent;
+        float result;
+        asm volatile("div.rn.f32 %0, %1, %2;"
+                     : "=f"(result) : "f"(x), "f"(denominator));
         return result;
     }
     case NVK_CUDNN_POINTWISE_IDENTITY:
@@ -95,7 +142,9 @@ extern "C" __global__ void nvk_cudnn_pointwise_f32(
     float relu_lower_clip,
     float relu_upper_clip,
     float relu_lower_slope,
-    uint32_t propagate_nan)
+    uint32_t propagate_nan,
+    float elu_alpha,
+    float swish_beta)
 {
     const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
                            (uint32_t)threadIdx.x;
@@ -160,7 +209,7 @@ extern "C" __global__ void nvk_cudnn_pointwise_f32(
     }
 
     if (mode != NVK_CUDNN_POINTWISE_RELU_FWD) {
-        z[index] = pointwise_unary(x_value, mode);
+        z[index] = pointwise_unary(x_value, mode, elu_alpha, swish_beta);
         return;
     }
 
@@ -168,7 +217,7 @@ extern "C" __global__ void nvk_cudnn_pointwise_f32(
                              relu_lower_slope, propagate_nan);
 }
 
-extern "C" __global__ void nvk_cudnn_pointwise_strided_v2(
+extern "C" __global__ void nvk_cudnn_pointwise_strided_v3(
     const nvk_cudnn_pointwise_params p)
 {
     uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
@@ -214,7 +263,7 @@ extern "C" __global__ void nvk_cudnn_pointwise_strided_v2(
     } else if (p.kind == NVK_CUDNN_POINTWISE_LOG) {
         value = pointwise_log(x);
     } else {
-        value = pointwise_unary(x, p.kind);
+        value = pointwise_unary(x, p.kind, p.elu_alpha, p.swish_beta);
     }
     nvk_gemm_store(p.z, z_offset, p.z_type, value);
 }

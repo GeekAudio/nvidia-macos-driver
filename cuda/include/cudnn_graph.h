@@ -137,18 +137,6 @@ typedef enum {
 } cudnnBackendAttributeType_t;
 
 typedef enum {
-  CUDNN_REDUCE_TENSOR_ADD = 0,
-  CUDNN_REDUCE_TENSOR_MUL = 1,
-  CUDNN_REDUCE_TENSOR_MIN = 2,
-  CUDNN_REDUCE_TENSOR_MAX = 3,
-  CUDNN_REDUCE_TENSOR_AMAX = 4,
-  CUDNN_REDUCE_TENSOR_AVG = 5,
-  CUDNN_REDUCE_TENSOR_NORM1 = 6,
-  CUDNN_REDUCE_TENSOR_NORM2 = 7,
-  CUDNN_REDUCE_TENSOR_MUL_NO_ZEROS = 8
-} cudnnReduceTensorOp_t;
-
-typedef enum {
   CUDNN_RESHAPE_VIEW_ONLY = 0,
   CUDNN_RESHAPE_LOGICAL = 1
 } cudnnBackendReshapeMode_t;

@@ -19,7 +19,11 @@ typedef enum nvk_cudnn_pointwise_kind {
     NVK_CUDNN_POINTWISE_RSQRT,
     NVK_CUDNN_POINTWISE_RECIPROCAL,
     NVK_CUDNN_POINTWISE_MIN,
-    NVK_CUDNN_POINTWISE_MAX
+    NVK_CUDNN_POINTWISE_MAX,
+    NVK_CUDNN_POINTWISE_TANH_FWD,
+    NVK_CUDNN_POINTWISE_SIGMOID_FWD,
+    NVK_CUDNN_POINTWISE_ELU_FWD,
+    NVK_CUDNN_POINTWISE_SWISH_FWD
 } nvk_cudnn_pointwise_kind;
 
 typedef struct nvk_cudnn_pointwise_params {
@@ -27,14 +31,21 @@ typedef struct nvk_cudnn_pointwise_params {
     uint32_t dimensions[5], x_strides[5], b_strides[5], z_strides[5];
     uint32_t count, kind, x_type, b_type, z_type, propagate_nan;
     float alpha1, alpha2, relu_lower, relu_upper, relu_slope;
+    float elu_alpha, swish_beta;
 } nvk_cudnn_pointwise_params;
 
 #ifdef __cplusplus
-static_assert(sizeof(nvk_cudnn_pointwise_params) == 152, "cuDNN pointwise ABI size");
+static_assert(sizeof(nvk_cudnn_pointwise_params) == 160, "cuDNN pointwise ABI size");
 static_assert(offsetof(nvk_cudnn_pointwise_params, count) == 104, "cuDNN pointwise ABI layout");
+static_assert(offsetof(nvk_cudnn_pointwise_params, alpha1) == 128, "cuDNN pointwise alpha layout");
+static_assert(offsetof(nvk_cudnn_pointwise_params, elu_alpha) == 148, "cuDNN pointwise ELU layout");
+static_assert(offsetof(nvk_cudnn_pointwise_params, swish_beta) == 152, "cuDNN pointwise Swish layout");
 #else
-_Static_assert(sizeof(nvk_cudnn_pointwise_params) == 152, "cuDNN pointwise ABI size");
+_Static_assert(sizeof(nvk_cudnn_pointwise_params) == 160, "cuDNN pointwise ABI size");
 _Static_assert(offsetof(nvk_cudnn_pointwise_params, count) == 104, "cuDNN pointwise ABI layout");
+_Static_assert(offsetof(nvk_cudnn_pointwise_params, alpha1) == 128, "cuDNN pointwise alpha layout");
+_Static_assert(offsetof(nvk_cudnn_pointwise_params, elu_alpha) == 148, "cuDNN pointwise ELU layout");
+_Static_assert(offsetof(nvk_cudnn_pointwise_params, swish_beta) == 152, "cuDNN pointwise Swish layout");
 #endif
 
 #endif

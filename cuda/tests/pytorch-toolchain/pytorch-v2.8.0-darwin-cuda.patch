@@ -14,10 +14,30 @@ index a5d25e6..0baee16 100644
  # Set INTERN_BUILD_MOBILE for all mobile builds. Components that are not
  # applicable to mobile are disabled by this variable. Setting
 diff --git a/cmake/Dependencies.cmake b/cmake/Dependencies.cmake
-index a93386c..ba87e39 100644
+index a93386c..248e37f 100644
 --- a/cmake/Dependencies.cmake
 +++ b/cmake/Dependencies.cmake
-@@ -1381,7 +1381,9 @@ if(NOT INTERN_BUILD_MOBILE)
+@@ -976,7 +976,18 @@ endif()
+ if(NOT TARGET CUDA::nvtx3)
+   add_library(CUDA::nvtx3 INTERFACE IMPORTED)
+ endif()
+-if(NOT nvtx3_dir)
++if(TORCH_NVKCuda_ROOT)
++  if(NOT nvtx3_dir OR NOT EXISTS "${nvtx3_dir}/nvtx3/nvtx3.hpp")
++    unset(nvtx3_dir)
++    unset(nvtx3_dir CACHE)
++    find_path(nvtx3_dir NAMES nvtx3
++      PATHS "${PROJECT_SOURCE_DIR}/third_party/NVTX/c/include" NO_DEFAULT_PATH)
++  endif()
++  if(NOT nvtx3_dir OR NOT EXISTS "${nvtx3_dir}/nvtx3/nvtx3.hpp")
++    message(FATAL_ERROR "Could not find NVIDIA NVTX3 nvtx3/nvtx3.hpp")
++  endif()
++  target_include_directories(CUDA::nvtx3 INTERFACE "${nvtx3_dir}")
++elseif(NOT nvtx3_dir)
+   find_path(nvtx3_dir NAMES nvtx3 PATHS "${PROJECT_SOURCE_DIR}/third_party/NVTX/c/include" NO_DEFAULT_PATH)
+   target_include_directories(CUDA::nvtx3 INTERFACE "${nvtx3_dir}")
+ endif()
+@@ -1381,7 +1392,9 @@ if(NOT INTERN_BUILD_MOBILE)
      endif()
    endif()
 

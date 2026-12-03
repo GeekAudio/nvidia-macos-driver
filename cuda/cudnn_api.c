@@ -42,6 +42,7 @@ enum { NVK_CUDNN_VERSION_MAJOR = 9, NVK_CUDNN_VERSION_MINOR = 28,
 #define NVK_CUDNN_VERSION_ENCODED \
   ((size_t)(NVK_CUDNN_VERSION_MAJOR * 10000 + NVK_CUDNN_VERSION_MINOR * 100 + \
             NVK_CUDNN_VERSION_PATCH))
+#define NVK_CUDNN_ADV_COMPONENT_VERSION ((size_t)92801)
 #define NVK_CUDNN_CNN_COMPONENT_VERSION ((size_t)92801)
 #define NVK_CUDNN_GRAPH_COMPONENT_VERSION ((size_t)92801)
 #define NVK_CUDNN_OPS_COMPONENT_VERSION ((size_t)92801)
@@ -3245,6 +3246,10 @@ static cudnnStatus_t check_component_version(size_t component_version) {
   return cudnnGetVersion() == component_version
              ? CUDNN_STATUS_SUCCESS
              : CUDNN_STATUS_SUBLIBRARY_VERSION_MISMATCH;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnAdvVersionCheck(void) {
+  return check_component_version(NVK_CUDNN_ADV_COMPONENT_VERSION);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGraphVersionCheck(void) {

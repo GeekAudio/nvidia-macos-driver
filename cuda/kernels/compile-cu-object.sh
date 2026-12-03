@@ -14,6 +14,9 @@ Environment:
   CLANG                    LLVM Clang with CUDA and NVPTX support (default: clang)
   LLC                      LLVM llc with NVPTX support (default: llc)
   HOST_TARGET              x86_64-apple-darwin... target (default: clang -dumpmachine)
+  NVK_CUDA_HOST_ABI_COMPAT_VERSION
+                           Clang C++ ABI version used by the host compiler
+                           (default: use the compiler's ABI)
   MACOS_SYSROOT            Apple SDK used by the host and device frontend
   CUDA_RUNTIME_INCLUDE     Official CUDA Runtime include directory
   CUDA_CRT_INCLUDE         Official NVCC include directory containing crt/
@@ -72,6 +75,7 @@ case "$HOST_TARGET" in
     x86_64-apple-darwin*|x86_64-apple-macosx*) ;;
     *) fail "host target must be x86_64 macOS, got: $HOST_TARGET" ;;
 esac
+HOST_ABI_COMPAT_VERSION="${NVK_CUDA_HOST_ABI_COMPAT_VERSION:-}"
 
 MACOS_SYSROOT="${MACOS_SYSROOT:-}"
 if [[ -z "$MACOS_SYSROOT" ]] && command -v xcrun >/dev/null 2>&1; then
@@ -391,6 +395,9 @@ HOST_FLAGS=(
     -I "$CURAND_INCLUDE"
 )
 HOST_FLAGS+=( -isysroot "$MACOS_SYSROOT" )
+if [[ -n "$HOST_ABI_COMPAT_VERSION" ]]; then
+    HOST_FLAGS+=( "-fclang-abi-compat=$HOST_ABI_COMPAT_VERSION" )
+fi
 
 if ((HAS_DEVICE_ENTRY)); then
     [[ -n "$CUDA_LIBDEVICE" && -f "$CUDA_LIBDEVICE" ]] ||

@@ -109,13 +109,34 @@ installation that contains `Modules/`. `PYTORCH_SOURCE` is the checkout,
 and `BUILD_OUT` is a writable scratch directory. The original CMake check
 above still applies to the stock installation.
 
-From the unpacked SDK, apply the two patches and stage official headers
-and libdevice. Pass one include directory per `--include` option.
+From the unpacked SDK, apply the CMake and PyTorch Darwin CUDA patches, the
+CUTLASS submodule's libc++ compatibility patch, and stage official headers and
+libdevice. The CUTLASS patch targets the v2.8.0 submodule commit
+`ad7b2f5e84fcfa124cb02b91d5bd26d238c0459e`; it uses `size_t` consistently for
+workspace output references and moves a proxy-reference trait out of
+`std::is_reference`. Pass one include directory per `--include` option.
+
+For an NVK build targeting only Ampere `sm_86`, also apply
+`pytorch-v2.8.0-nvk-sm86-only.patch`, set `TORCH_CUDA_ARCH_LIST=8.6`, and
+configure with `-DTORCH_NVK_CUDA_SM86_ONLY=ON`. This keeps PyTorch's existing
+unsupported-device branches for the SM89/SM90-only CUTLASS kernels. The
+default is off, so generic CUDA and Hopper builds retain their upstream
+per-file architecture flags. In this opt-in build, the reduction path also
+keeps its maximum-thread launch bound while dropping only the minimum-blocks
+per-SM hint, and forces the `ReduceOp` device-helper chain inline. This avoids
+the NVJITLINK PTX register-cap failures from out-of-line helper functions;
+normal CUDA and Hopper builds retain the upstream hint and inlining behavior.
+CMake passes this opt-in define to CUDA-language translation units only, so
+host CXX compile commands keep their existing flags.
 
 ```sh
 probe_dir="$PWD/tests/pytorch-toolchain"
 git -C "$CMAKE_MODULE_ROOT" apply "$probe_dir/cmake-4.5.1-darwin-cuda.patch"
 git -C "$PYTORCH_SOURCE" apply "$probe_dir/pytorch-v2.8.0-darwin-cuda.patch"
+git -C "$PYTORCH_SOURCE/third_party/cutlass" apply \
+  "$probe_dir/cutlass-ad7b2f5-darwin-libcxx.patch"
+# Apply this only for the sm_86-only PyTorch build described above.
+git -C "$PYTORCH_SOURCE" apply "$probe_dir/pytorch-v2.8.0-nvk-sm86-only.patch"
 python3 "$probe_dir/stage-toolkit.py" "$BUILD_OUT/toolkit" --sdk "$CUDA_SDK" \
   --libdevice "$CUDA_LIBDEVICE" --include "$CUDA_RUNTIME_INCLUDE" \
   --include "$CUDA_CRT_INCLUDE" --include "$CCCL_INCLUDE" \
@@ -147,3 +168,16 @@ Hardshrink and Softshrink CUDA objects. Linking those objects into the
 [ATen host harness](../pytorch-aten/README.md) passed the forward and
 backward Hardshrink tests for 1,025 contiguous and 129 strided values.
 The full framework link and Python CUDA execution remain open.
+
+The PyTorch CUDA rules set `NVK_CUDA_HOST_ABI_COMPAT_VERSION=17` by default
+to match the C++ ABI of the Apple Clang compiler used by the PyTorch CXX
+objects. The wrapper passes this setting to the host frontend only.
+Set the variable explicitly for a different host compiler. With a full
+PyTorch checkout, configure the probe with `-DTRY_PYTORCH_HOST_ABI=ON` and
+build the `pytorch_tensorbase_abi_probe` object to inspect the
+`TensorBase::const_data_ptr` symbols.
+
+PyTorch's `CUDA::nvtx3` interface target also carries the include directory
+for the real NVIDIA NVTX3 headers. The CMake dependency check validates
+`nvtx3/nvtx3.hpp`, including when `nvtx3_dir` already exists in the cache, so
+CUDA profiler sources use the vendor implementation rather than a stub.

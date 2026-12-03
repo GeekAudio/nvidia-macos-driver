@@ -1327,6 +1327,11 @@ cudaError_t CUDARTAPI cudaGraphDestroy(cudaGraph_t graph)
     DRIVER_GRAPH_CALL(cuGraphDestroy(graph));
 }
 
+cudaError_t CUDARTAPI cudaGraphDestroyNode(cudaGraphNode_t node)
+{
+    DRIVER_GRAPH_CALL(cuGraphDestroyNode(node));
+}
+
 cudaError_t CUDARTAPI cudaGraphClone(cudaGraph_t *clone, cudaGraph_t original_graph)
 {
     DRIVER_GRAPH_CALL(cuGraphClone(clone, original_graph));
@@ -1554,6 +1559,13 @@ cudaError_t CUDARTAPI cudaGraphExecDestroy(cudaGraphExec_t exec)
 {
     DRIVER_GRAPH_CALL(cuGraphExecDestroy(exec));
 }
+
+cudaError_t CUDARTAPI cudaGraphExecChildGraphNodeSetParams(
+    cudaGraphExec_t exec, cudaGraphNode_t node, cudaGraph_t child_graph)
+{
+    DRIVER_GRAPH_CALL(cuGraphExecChildGraphNodeSetParams(exec, node, child_graph));
+}
+
 cudaError_t CUDARTAPI cudaGraphExecUpdate(cudaGraphExec_t exec, cudaGraph_t graph,
                                          cudaGraphExecUpdateResultInfo *info)
 {

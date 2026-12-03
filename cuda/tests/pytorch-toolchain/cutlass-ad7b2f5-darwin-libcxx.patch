@@ -1,0 +1,74 @@
+diff --git a/include/cute/container/array_subbyte.hpp b/include/cute/container/array_subbyte.hpp
+index 38da7ac..d3fd567 100644
+--- a/include/cute/container/array_subbyte.hpp
++++ b/include/cute/container/array_subbyte.hpp
+@@ -550,6 +550,15 @@ void fill(array_subbyte<T,N>& a, T const& value)
+   a.fill(value);
+ }
+
++// Use a CUTE-owned trait for reference-like engine proxies instead of
++// specializing std::is_reference, which libc++ correctly forbids.
++template <class T>
++struct is_cute_reference : CUTE_STL_NAMESPACE::is_reference<T> {};
++
++template <class T>
++struct is_cute_reference<subbyte_reference<T>>
++    : CUTE_STL_NAMESPACE::true_type {};
++
+ } // namespace cute
+
+ //
+@@ -594,12 +603,6 @@ T&& get(array_subbyte<T,N>&& a)
+ namespace CUTE_STL_NAMESPACE
+ {
+
+-template <class T>
+-struct is_reference<cute::subbyte_reference<T>>
+-    : CUTE_STL_NAMESPACE::true_type
+-{};
+-
+-
+ template <class T, size_t N>
+ struct tuple_size<cute::array_subbyte<T,N>>
+     : CUTE_STL_NAMESPACE::integral_constant<size_t, N>
+diff --git a/include/cute/tensor_impl.hpp b/include/cute/tensor_impl.hpp
+index 0d91448..3604515 100644
+--- a/include/cute/tensor_impl.hpp
++++ b/include/cute/tensor_impl.hpp
+@@ -811,8 +811,8 @@ max_common_vector(Tensor<SrcEngine,SrcLayout> const& a,
+                 is_trivially_copyable<SrcType>::value &&
+                 is_trivially_copyable<DstType>::value &&
+                 // Should be load/storing real data, rather than implicit iterators or such
+-                is_reference<SrcRef>::value &&
+-                is_reference<DstRef>::value)
++                is_cute_reference<SrcRef>::value &&
++                is_cute_reference<DstRef>::value)
+   {
+     return max_common_vector(a.layout(), b.layout());
+   } else {
+@@ -851,8 +851,8 @@ max_common_layout(Tensor<SrcEngine,SrcLayout> const& a,
+                 is_trivially_copyable<SrcType>::value &&
+                 is_trivially_copyable<DstType>::value &&
+                 // Should be load/storing real data, rather than implicit iterators or such
+-                is_reference<SrcRef>::value &&
+-                is_reference<DstRef>::value)
++                is_cute_reference<SrcRef>::value &&
++                is_cute_reference<DstRef>::value)
+   {
+     return max_common_layout(a.layout(), b.layout());
+   } else {
+diff --git a/include/cutlass/gemm/kernel/tile_scheduler_params.h b/include/cutlass/gemm/kernel/tile_scheduler_params.h
+index 0a837be..be5a4ac 100644
+--- a/include/cutlass/gemm/kernel/tile_scheduler_params.h
++++ b/include/cutlass/gemm/kernel/tile_scheduler_params.h
+@@ -1439,8 +1439,8 @@ struct PersistentTileSchedulerSm90StreamKParams {
+     bool bypass_sm90_occupancy_calculation=false) {
+
+     #if !defined(__CUDACC_RTC__)
+-      uint64_t barrier_workspace_size = 0;
+-      uint64_t reduction_workspace_size = 0;
++      size_t barrier_workspace_size = 0;
++      size_t reduction_workspace_size = 0;
+
+       get_workspace_component_sizes(
+         problem_blocks,

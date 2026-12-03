@@ -84,6 +84,8 @@ struct CUgraphExec_st {
     size_t edge_count;
     size_t *order;
     CUgraphExec *children; /* Recursive, immutable snapshots for child nodes. */
+    CUgraphExec *retired_children; /* Keep prior snapshots alive for queued work. */
+    size_t retired_child_count, retired_child_capacity;
     CUgraph source_graph;
     bool memory_nodes;
     bool auto_free;
@@ -108,6 +110,8 @@ static CUresult clone_graph_object(CUgraph original, bool embedded,
 static CUresult clone_graph_node(const GraphNode *source, unsigned depth,
                                  GraphNode **out);
 static CUresult get_graph_node(CUgraphNode handle, GraphNode **out);
+static CUresult locate_graph_node(CUgraphNode handle, CUgraph *graph_out,
+                                  size_t *index_out, GraphNode **node_out);
 
 static void *grow_array(void *current, size_t *capacity, size_t length, size_t width)
 {
@@ -412,9 +416,12 @@ static void delete_exec_object(CUgraphExec exec)
     if (exec->children)
         for (size_t i = 0; i < exec->count; ++i)
             delete_exec_object(exec->children[i]);
+    for (size_t i = 0; i < exec->retired_child_count; ++i)
+        delete_exec_object(exec->retired_children[i]);
     for (size_t i = 0; i < exec->count; ++i)
         free_node(exec->nodes[i]);
     free(exec->children);
+    free(exec->retired_children);
     free(exec->nodes);
     free(exec->edges);
     free(exec->order);
@@ -1125,6 +1132,48 @@ CUresult cuGraphDestroy(CUgraph handle)
     if (graph->streams)
         return CUDA_ERROR_ILLEGAL_STATE;
     delete_graph(graph);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphDestroyNode(CUgraphNode handle)
+{
+    CUgraph graph = NULL;
+    size_t removed_index = SIZE_MAX;
+    GraphNode *removed = NULL;
+    CUresult result = locate_graph_node(handle, &graph, &removed_index, &removed);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (graph->streams)
+        return CUDA_ERROR_ILLEGAL_STATE;
+    if (graph->invalidated)
+        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    if (graph->memory_nodes)
+        return CUDA_ERROR_INVALID_VALUE;
+    for (size_t i = 0; i < graph->count; ++i)
+        if (graph->nodes[i]->type == CU_GRAPH_NODE_TYPE_MEM_ALLOC ||
+            graph->nodes[i]->type == CU_GRAPH_NODE_TYPE_MEM_FREE)
+            return CUDA_ERROR_INVALID_VALUE;
+
+    size_t kept_edges = 0;
+    for (size_t i = 0; i < graph->edge_count; ++i) {
+        GraphEdge edge = graph->edges[i];
+        if (edge.from == removed_index || edge.to == removed_index)
+            continue;
+        if (edge.from > removed_index)
+            --edge.from;
+        if (edge.to > removed_index)
+            --edge.to;
+        graph->edges[kept_edges++] = edge;
+    }
+    graph->edge_count = kept_edges;
+    if (removed_index + 1 < graph->count)
+        memmove(&graph->nodes[removed_index], &graph->nodes[removed_index + 1],
+                (graph->count - removed_index - 1) * sizeof(*graph->nodes));
+    --graph->count;
+
+    /* Executable graphs own independent edge arrays and retain their node
+     * objects. Releasing this graph's reference preserves those snapshots. */
+    free_node(removed);
     return CUDA_SUCCESS;
 }
 
@@ -2450,6 +2499,120 @@ CUresult cuGraphExecDestroy(CUgraphExec handle)
     return CUDA_SUCCESS;
 }
 
+static CUresult validate_child_graph_replacement(CUgraphExec previous,
+                                                 CUgraph candidate,
+                                                 unsigned depth)
+{
+    if (!previous || !candidate || depth > CUDA_GRAPH_MAX_NESTING ||
+        candidate->streams || candidate->invalidated || candidate->memory_nodes ||
+        has_annotated_edges(previous->edges, previous->edge_count) ||
+        has_annotated_edges(candidate->edges, candidate->edge_count) ||
+        previous->count != candidate->count ||
+        previous->edge_count != candidate->edge_count)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    for (size_t i = 0; i < candidate->count; ++i)
+        if (candidate->nodes[i]->type == CU_GRAPH_NODE_TYPE_MEM_ALLOC ||
+            candidate->nodes[i]->type == CU_GRAPH_NODE_TYPE_MEM_FREE)
+            return CUDA_ERROR_INVALID_VALUE;
+
+    for (size_t i = 0; i < candidate->edge_count; ++i) {
+        const GraphEdge *edge = &candidate->edges[i];
+        if (find_edge(previous->edges, previous->edge_count,
+                      edge->from, edge->to, &edge->data) == SIZE_MAX)
+            return CUDA_ERROR_INVALID_VALUE;
+    }
+
+    for (size_t i = 0; i < candidate->count; ++i) {
+        const GraphNode *old = previous->nodes[i];
+        const GraphNode *node = candidate->nodes[i];
+        if (old->type != node->type)
+            return CUDA_ERROR_INVALID_VALUE;
+        if (node->type == CU_GRAPH_NODE_TYPE_GRAPH) {
+            if (!previous->children || !previous->children[i] || !node->child_graph)
+                return CUDA_ERROR_INVALID_VALUE;
+            CUresult result = validate_child_graph_replacement(
+                previous->children[i], node->child_graph, depth + 1);
+            if (result != CUDA_SUCCESS)
+                return result;
+        } else if (node->type == CU_GRAPH_NODE_TYPE_MEMCPY &&
+                   old->command.memory.operation != node->command.memory.operation) {
+            return CUDA_ERROR_INVALID_VALUE;
+        } else if (node->type == CU_GRAPH_NODE_TYPE_KERNEL &&
+                   !nvk_graph_kernel_live(node->command.kernel.function,
+                                          node->command.kernel.identity)) {
+            return CUDA_ERROR_INVALID_VALUE;
+        } else if (event_node_type(node->type) &&
+                   nvk_graph_validate_event(node->command.event,
+                       node->type == CU_GRAPH_NODE_TYPE_WAIT_EVENT) != CUDA_SUCCESS) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphExecChildGraphNodeSetParams(CUgraphExec exec_handle,
+                                            CUgraphNode node_handle,
+                                            CUgraph child_graph_handle)
+{
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraphExec exec = find_exec(context, exec_handle);
+    CUgraph source = exec ? find_graph(context, exec->source_graph) : NULL;
+    CUgraph candidate = find_graph(context, child_graph_handle);
+    if (!exec || !source || !candidate || candidate->streams || candidate->invalidated)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    size_t source_index = node_index(source, node_handle);
+    if (source_index == SIZE_MAX ||
+        source->nodes[source_index]->type != CU_GRAPH_NODE_TYPE_GRAPH)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    /* DestroyNode compacts the source graph's node array, but executable
+     * snapshots preserve their instantiation-time order. Resolve hNode by
+     * token in both arrays instead of assuming their indices still match. */
+    size_t exec_index = SIZE_MAX;
+    for (size_t i = 0; i < exec->count; ++i)
+        if (exec->nodes[i]->handle == node_handle) {
+            exec_index = i;
+            break;
+        }
+    if (exec_index == SIZE_MAX ||
+        exec->nodes[exec_index]->type != CU_GRAPH_NODE_TYPE_GRAPH ||
+        !exec->children || !exec->children[exec_index])
+        return CUDA_ERROR_INVALID_VALUE;
+
+    result = validate_child_graph_replacement(exec->children[exec_index], candidate,
+                                              source->depth + 1);
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    CUgraphExec replacement = NULL;
+    result = build_exec_snapshot(candidate, 0, false, false,
+                                 source->depth + 1, &replacement);
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    if (exec->retired_child_count == SIZE_MAX) {
+        delete_exec_object(replacement);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    CUgraphExec *retired = grow_array(exec->retired_children,
+                                      &exec->retired_child_capacity,
+                                      exec->retired_child_count + 1,
+                                      sizeof(*exec->retired_children));
+    if (!retired) {
+        delete_exec_object(replacement);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    exec->retired_children = retired;
+    exec->retired_children[exec->retired_child_count++] = exec->children[exec_index];
+    exec->children[exec_index] = replacement;
+    return CUDA_SUCCESS;
+}
+
 CUresult cuGraphExecUpdate_v2(CUgraphExec exec_handle, CUgraph graph_handle,
                               CUgraphExecUpdateResultInfo *info)
 {
@@ -2553,6 +2716,7 @@ static const char *graph_dot_node_name(CUgraphNodeType type)
     case CU_GRAPH_NODE_TYPE_KERNEL: return "Kernel";
     case CU_GRAPH_NODE_TYPE_MEMCPY: return "Memcpy";
     case CU_GRAPH_NODE_TYPE_MEMSET: return "Memset";
+    case CU_GRAPH_NODE_TYPE_HOST: return "Host";
     case CU_GRAPH_NODE_TYPE_GRAPH: return "Child Graph";
     case CU_GRAPH_NODE_TYPE_EMPTY: return "Empty";
     case CU_GRAPH_NODE_TYPE_WAIT_EVENT: return "Event Wait";
@@ -2648,6 +2812,8 @@ static void graph_dot_write_node(FILE *out, const GraphNode *node, size_t id,
             fprintf(out, "\\naddress=0x%" PRIx64, node->command.free_address);
         break;
     case CU_GRAPH_NODE_TYPE_EMPTY:
+        break;
+    case CU_GRAPH_NODE_TYPE_HOST:
         break;
     case CU_GRAPH_NODE_TYPE_GRAPH:
         if (node->child_graph)

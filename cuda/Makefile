@@ -23,6 +23,7 @@ SPMV_COO_KERNEL = kernels/cusparse/spmv_coo.sm_86.cubin
 SPMM_COO_KERNEL = kernels/cusparse/spmm_coo.sm_86.cubin
 SOLVER = $(OUT)/libcusolver_nvk.dylib
 SOLVER_KERNEL = kernels/cusolver/cholesky.sm_86.cubin
+SOLVER_COMPLEX_KERNEL = kernels/cusolver/complex_cholesky.sm_86.cubin
 SOLVER_POTRI_KERNEL = kernels/cusolver/potri.sm_86.cubin
 SOLVER_LU_KERNEL = kernels/cusolver/lu.sm_86.cubin
 SOLVER_ORMQR_KERNEL = kernels/cusolver/ormqr.sm_86.cubin
@@ -124,10 +125,10 @@ all: $(OUT)/driver_vmm $(OUT)/runtime_graph_dependencies $(OUT)/graph_dot $(OUT)
 all: $(DNN_LEGACY_TESTS)
 all: $(OUT)/cusparse_legacy_gpu $(OUT)/cusparse_sddmm_gpu $(OUT)/cusparse_legacy_sort_gpu
 all: $(OUT)/cudnn_graph_cuda
-all: $(OUT)/cuda_graph_clone $(OUT)/cuda_graph_child $(OUT)/cudnn_rnn_lstm_f32_cuda $(OUT)/cublas_dgemm_double_gpu
+all: $(OUT)/cuda_graph_clone $(OUT)/cuda_graph_child $(OUT)/cuda_graph_mutation $(OUT)/cudnn_rnn_lstm_f32_cuda $(OUT)/cublas_dgemm_double_gpu
 all: $(OUT)/cublas_complex_gemm_gpu
 all: $(OUT)/cudnn_rnn_lstm_training_f32_cuda
-all: $(OUT)/cusolver_cholesky_batched_gpu $(OUT)/cudnn_gnn_mha_gat_cuda
+all: $(OUT)/cusolver_cholesky_batched_gpu $(OUT)/cusolver_complex_cholesky_gpu $(OUT)/cudnn_gnn_mha_gat_cuda
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
 all: $(OUT)/graph_memory $(OUT)/memory_pools $(OUT)/device_max_allocation_size $(OUT)/cusparse_spmv $(OUT)/cusparse_spmm $(OUT)/cusolver_cholesky $(OUT)/cusolver_lu $(OUT)/device_reset $(OUT)/cuda_graph
@@ -237,6 +238,12 @@ $(OUT)/cusolver_cholesky: $(SOLVER_KERNEL)
 
 $(OUT)/cusolver_cholesky_batched_gpu: tests/cusolver_cholesky_batched_gpu.c tests/cusolver_cholesky_batched_oracle.c tests/cusolver_cholesky_batched_oracle.h include/cusolverDn.h include/cuda_runtime_api.h $(OUT)/libcusolver.dylib $(OUT)/libcudart.dylib $(SOLVER_KERNEL)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" tests/cusolver_cholesky_batched_oracle.c \
+	    $(LOCAL_LINK) -lcusolver -lcudart $(LDFLAGS) -o "$@"
+
+$(SOLVER): $(SOLVER_COMPLEX_KERNEL)
+
+$(OUT)/cusolver_complex_cholesky_gpu: tests/cusolver_complex_cholesky_gpu.c tests/cusolver_complex_cholesky_oracle.c tests/cusolver_complex_cholesky_oracle.h include/cusolverDn.h include/cuda_runtime_api.h $(OUT)/libcusolver.dylib $(OUT)/libcudart.dylib $(SOLVER_COMPLEX_KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" tests/cusolver_complex_cholesky_oracle.c \
 	    $(LOCAL_LINK) -lcusolver -lcudart $(LDFLAGS) -o "$@"
 
 $(OUT)/cusolver_potri: tests/cusolver_potri.c include/cusolver_common.h include/cusolverDn.h include/cuda_runtime_api.h $(OUT)/libcusolver.dylib $(OUT)/libcudart.dylib
@@ -382,7 +389,7 @@ $(OUT)/cuda_graph: tests/cuda_graph.c include/cuda.h include/cuda_runtime_api.h 
 	$(CC) $(CFLAGS) $(WARNINGS) -Iinclude -std=c11 tests/cuda_graph.c \
 	    $(LOCAL_LINK) -lcuda -lcudart $(LDFLAGS) -o "$@"
 
-$(OUT)/driver_vmm $(OUT)/runtime_graph_dependencies $(OUT)/graph_dot $(OUT)/cuda_graph_clone $(OUT)/cuda_graph_child: $(OUT)/%: tests/%.c cuda_subset.h include/cuda.h include/cuda_runtime_api.h $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib
+$(OUT)/driver_vmm $(OUT)/runtime_graph_dependencies $(OUT)/graph_dot $(OUT)/cuda_graph_clone $(OUT)/cuda_graph_child $(OUT)/cuda_graph_mutation: $(OUT)/%: tests/%.c cuda_subset.h include/cuda.h include/cuda_runtime_api.h $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcuda -lcudart $(LDFLAGS) -o "$@"
 
@@ -723,6 +730,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" "$(OUT)/cudnn_graph_cuda"
 	"$(OUT)/cuda_graph_clone" "$(KERNEL)"
 	"$(OUT)/cuda_graph_child" "$(KERNEL)"
+	"$(OUT)/cuda_graph_mutation"
 	NVK_CUDNN_RNN_LSTM_F32_CUBIN="$(abspath $(DNN_RNN_LSTM_KERNEL))" "$(OUT)/cudnn_rnn_lstm_f32_cuda"
 	NVK_CUDNN_RNN_LSTM_F32_CUBIN="$(abspath $(DNN_RNN_LSTM_KERNEL))" NVK_CUDNN_RNN_LSTM_BACKWARD_F32_CUBIN="$(abspath $(DNN_RNN_LSTM_BACKWARD_KERNEL))" "$(OUT)/cudnn_rnn_lstm_training_f32_cuda"
 	"$(OUT)/cudnn_reorder_filter_gpu"
@@ -768,6 +776,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUSPARSE_SPGEMM_CUBIN="$(abspath $(SPGEMM_KERNEL))" "$(OUT)/cusparse_spgemm"
 	NVK_CUSOLVER_CUBIN="$(abspath $(SOLVER_KERNEL))" "$(OUT)/cusolver_cholesky"
 	NVK_CUSOLVER_CUBIN="$(abspath $(SOLVER_KERNEL))" "$(OUT)/cusolver_cholesky_batched_gpu"
+	NVK_CUSOLVER_COMPLEX_CUBIN="$(abspath $(SOLVER_COMPLEX_KERNEL))" "$(OUT)/cusolver_complex_cholesky_gpu"
 	NVK_CUSOLVER_CUBIN="$(abspath $(SOLVER_KERNEL))" NVK_CUSOLVER_POTRI_CUBIN="$(abspath $(SOLVER_POTRI_KERNEL))" "$(OUT)/cusolver_potri"
 	NVK_CUSOLVER_LU_CUBIN="$(abspath $(SOLVER_LU_KERNEL))" "$(OUT)/cusolver_lu"
 	NVK_CUSOLVER_GEQRF_CUBIN="$(abspath $(SOLVER_QR_KERNEL))" "$(OUT)/cusolver_qr"

@@ -377,6 +377,7 @@ CUDNNAPI size_t CUDNNWINAPI cudnnGetMaxDeviceVersion(void);
 CUDNNAPI size_t CUDNNWINAPI cudnnGetCudartVersion(void);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetProperty(
     libraryPropertyType type, int *value);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnAdvVersionCheck(void);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGraphVersionCheck(void);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCnnVersionCheck(void);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnOpsVersionCheck(void);

@@ -446,6 +446,7 @@ required_build_files=(
     cuda_graph
     cuda_graph_clone
     cuda_graph_child
+    cuda_graph_mutation
     graph_dot
     library_streams
     async_memory
@@ -468,6 +469,7 @@ required_build_files=(
     cusparse_spgemm
     cusolver_cholesky
     cusolver_cholesky_batched_gpu
+    cusolver_complex_cholesky_gpu
     cusolver_potri
     cusolver_lu
     cusolver_qr
@@ -724,6 +726,7 @@ copy_source cuda/tests/stream_events.cu tests/stream_events.cu
 copy_source cuda/tests/cuda_graph.c tests/cuda_graph.c
 copy_source cuda/tests/cuda_graph_clone.c tests/cuda_graph_clone.c
 copy_source cuda/tests/cuda_graph_child.c tests/cuda_graph_child.c
+copy_source cuda/tests/cuda_graph_mutation.c tests/cuda_graph_mutation.c
 copy_source cuda/tests/graph_dot.c tests/graph_dot.c
 for file in CMakeLists.txt README.md c10_cuda_smoke.cpp pytorch-v2.8.0-darwin.patch; do
     copy_source "cuda/tests/pytorch-c10/$file" "tests/pytorch-c10/$file"
@@ -737,7 +740,9 @@ for script in build-kernel.sh build-host-slice.sh build-jiterator.sh; do
 done
 for file in README.md CMakeLists.txt link_probe.cpp vector_add.cu stage-toolkit.py \
     nvk-cuda-toolkit.cmake nvk-clang-cuda-rules.cmake \
-    cmake-4.5.1-darwin-cuda.patch pytorch-v2.8.0-darwin-cuda.patch; do
+    cmake-4.5.1-darwin-cuda.patch pytorch-v2.8.0-darwin-cuda.patch \
+    pytorch_tensorbase_abi_probe.cu cutlass-ad7b2f5-darwin-libcxx.patch \
+    pytorch-v2.8.0-nvk-sm86-only.patch; do
     copy_source "cuda/tests/pytorch-toolchain/$file" "tests/pytorch-toolchain/$file"
 done
 copy_source cuda/tests/pytorch-toolchain/run-probe.sh tests/pytorch-toolchain/run-probe.sh 755
@@ -781,6 +786,13 @@ for file in cusolver_cholesky_batched_gpu.c cusolver_cholesky_batched_official_a
     cusolver_cholesky_batched_oracle_test.c; do
     copy_source "cuda/tests/$file" "tests/$file"
 done
+for file in cusolver_complex_cholesky_gpu.c cusolver_complex_cholesky_official_abi.c \
+    cusolver_complex_cholesky_oracle.c cusolver_complex_cholesky_oracle.h \
+    cusolver_complex_cholesky_oracle_test.c; do
+    copy_source "cuda/tests/$file" "tests/$file"
+done
+copy_source cuda/tests/run_cusolver_complex_cholesky_static_fixtures.sh \
+    tests/run_cusolver_complex_cholesky_static_fixtures.sh 755
 copy_source cuda/tests/cusolver_potri.c tests/cusolver_potri.c
 copy_source cuda/tests/cusolver_lu.c tests/cusolver_lu.c
 copy_source cuda/tests/cusolver_qr.c tests/cusolver_qr.c
@@ -1034,6 +1046,11 @@ for component in cholesky_abi.h cholesky.cu cholesky.ptx cholesky.sm_86.cubin RE
 done
 copy_source cuda/kernels/cusolver/rebuild-cholesky.sh \
     cuda/kernels/cusolver/rebuild-cholesky.sh 755
+for file in complex_cholesky.cu complex_cholesky.ptx complex_cholesky.sm_86.cubin; do
+    copy_source "cuda/kernels/cusolver/$file" "cuda/kernels/cusolver/$file"
+done
+copy_source cuda/kernels/cusolver/rebuild-complex-cholesky.sh \
+    cuda/kernels/cusolver/rebuild-complex-cholesky.sh 755
 for file in potri_abi.h potri.cu potri.ptx potri.sm_86.cubin; do
     copy_source "cuda/kernels/cusolver/$file" "cuda/kernels/cusolver/$file"
 done
@@ -1909,6 +1926,19 @@ for spec in spotrf:32 dpotrf:32 spotrs:48 dpotrs:48; do
         --ptx "$cusolver_fixture.ptx" --cubin "$cusolver_fixture.sm_86.cubin" ||
         fail "cuSOLVER batched Cholesky PTX/cubin ABI verification failed: $entry"
 done
+complex_cholesky_fixture="$REPO_ROOT/cuda/kernels/cusolver/complex_cholesky"
+verify_sha256 "$complex_cholesky_fixture.ptx" 5e509a57de2115fc94c0cd2788c4ae99ab3ecf99017c2b98d7f7ed9ff48eb358
+verify_sha256 "$complex_cholesky_fixture.sm_86.cubin" f1db23c2f156fa2031b2df8f0886338680840fec9f7b1269db16e33856e3d78b
+for precision in c z; do
+    for spec in potrf:32 potrs:48 potrf_batched:32 potrs_batched:48; do
+        entry="nvk_cusolver_${precision}${spec%%:*}"
+        verify_nvptx_fixture "$complex_cholesky_fixture.ptx" "$entry" 8
+        python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+            --entry "$entry" --parameter-size "${spec##*:}" \
+            --ptx "$complex_cholesky_fixture.ptx" --cubin "$complex_cholesky_fixture.sm_86.cubin" ||
+            fail "cuSOLVER complex Cholesky PTX/cubin ABI verification failed: $entry"
+    done
+done
 lu_fixture="$REPO_ROOT/cuda/kernels/cusolver/lu"
 verify_sha256 "$lu_fixture.ptx" 80d25b9565b90605243894371a9eac5a640340fd80fbc17664719600531eb578
 verify_sha256 "$lu_fixture.sm_86.cubin" 213e849eaebf357b8193f726335b8e8d8ef4c0fd50e77114af416797527142eb
@@ -2142,6 +2172,7 @@ From this extracted directory, run:
   ./bin/cuda_graph ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_graph_clone ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_graph_child ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/cuda_graph_mutation
   ./bin/graph_dot ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/library_streams
   ./bin/async_memory
@@ -2158,6 +2189,7 @@ From this extracted directory, run:
   ./bin/cusparse_spgemm
   ./bin/cusolver_cholesky
   ./bin/cusolver_cholesky_batched_gpu
+  ./bin/cusolver_complex_cholesky_gpu
   ./bin/cusolver_potri
   ./bin/cusolver_lu
   ./bin/cusolver_qr
@@ -2731,6 +2763,7 @@ for relative_file in \
     bin/cuda_graph \
     bin/cuda_graph_clone \
     bin/cuda_graph_child \
+    bin/cuda_graph_mutation \
     bin/graph_dot \
     bin/memory_pools \
     tests/memory_pools.c \
@@ -2858,6 +2891,7 @@ for relative_file in \
     bin/libcusolver.dylib \
     bin/cusolver_cholesky \
     bin/cusolver_cholesky_batched_gpu \
+    bin/cusolver_complex_cholesky_gpu \
     bin/cusolver_potri \
     bin/cusolver_lu \
     bin/cusolver_qr \
@@ -2867,6 +2901,12 @@ for relative_file in \
     include/cusolverDn.h \
     tests/cusolver_cholesky.c \
     tests/cusolver_cholesky_batched_gpu.c \
+    tests/cusolver_complex_cholesky_gpu.c \
+    tests/cusolver_complex_cholesky_official_abi.c \
+    tests/cusolver_complex_cholesky_oracle.c \
+    tests/cusolver_complex_cholesky_oracle.h \
+    tests/cusolver_complex_cholesky_oracle_test.c \
+    tests/run_cusolver_complex_cholesky_static_fixtures.sh \
     tests/cusolver_potri.c \
     tests/cusolver_lu.c \
     tests/cusolver_qr.c \
@@ -2879,6 +2919,10 @@ for relative_file in \
     cuda/kernels/cusolver/cholesky.sm_86.cubin \
     cuda/kernels/cusolver/README.md \
     cuda/kernels/cusolver/rebuild-cholesky.sh \
+    cuda/kernels/cusolver/complex_cholesky.cu \
+    cuda/kernels/cusolver/complex_cholesky.ptx \
+    cuda/kernels/cusolver/complex_cholesky.sm_86.cubin \
+    cuda/kernels/cusolver/rebuild-complex-cholesky.sh \
     cuda/kernels/cusolver/potri_abi.h \
     cuda/kernels/cusolver/potri.cu \
     cuda/kernels/cusolver/potri.ptx \
@@ -2988,6 +3032,7 @@ for relative_file in \
     tests/runtime_graph_dependencies.c \
     tests/cuda_graph.c \
     tests/cuda_graph_clone.c \
+    tests/cuda_graph_mutation.c \
     tests/graph_dot.c \
     cuda/cuda_graph.c \
     cuda/cuda_graph_internal.h \
@@ -3134,6 +3179,9 @@ for relative_file in \
     tests/pytorch-toolchain/nvk-clang-cuda-rules.cmake \
     tests/pytorch-toolchain/cmake-4.5.1-darwin-cuda.patch \
     tests/pytorch-toolchain/pytorch-v2.8.0-darwin-cuda.patch \
+    tests/pytorch-toolchain/pytorch_tensorbase_abi_probe.cu \
+    tests/pytorch-toolchain/cutlass-ad7b2f5-darwin-libcxx.patch \
+    tests/pytorch-toolchain/pytorch-v2.8.0-nvk-sm86-only.patch \
     tests/pytorch-aten/lazy-nvrtc-darwin.patch \
     tests/pytorch-aten/verify-jiterator.py \
     tests/cudnn_frontend.cpp \

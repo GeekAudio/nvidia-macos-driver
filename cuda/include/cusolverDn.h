@@ -58,6 +58,42 @@ cusolverStatus_t CUSOLVERAPI cusolverDnDpotrsBatched(
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, int nrhs,
     double *a_array[], int lda, double *b_array[], int ldb, int *info,
     int batch_size);
+cusolverStatus_t CUSOLVERAPI cusolverDnCpotrf_bufferSize(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
+    cuComplex *a, int lda, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnZpotrf_bufferSize(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
+    cuDoubleComplex *a, int lda, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnCpotrf(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
+    cuComplex *a, int lda, cuComplex *workspace, int lwork, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnZpotrf(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
+    cuDoubleComplex *a, int lda, cuDoubleComplex *workspace,
+    int lwork, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnCpotrs(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, int nrhs,
+    const cuComplex *a, int lda, cuComplex *b, int ldb, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnZpotrs(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, int nrhs,
+    const cuDoubleComplex *a, int lda, cuDoubleComplex *b, int ldb,
+    int *info);
+
+cusolverStatus_t CUSOLVERAPI cusolverDnCpotrfBatched(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
+    cuComplex *a_array[], int lda, int *info_array, int batch_size);
+cusolverStatus_t CUSOLVERAPI cusolverDnZpotrfBatched(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
+    cuDoubleComplex *a_array[], int lda, int *info_array, int batch_size);
+cusolverStatus_t CUSOLVERAPI cusolverDnCpotrsBatched(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, int nrhs,
+    cuComplex *a_array[], int lda, cuComplex *b_array[], int ldb,
+    int *info, int batch_size);
+cusolverStatus_t CUSOLVERAPI cusolverDnZpotrsBatched(
+    cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, int nrhs,
+    cuDoubleComplex *a_array[], int lda, cuDoubleComplex *b_array[],
+    int ldb, int *info, int batch_size);
+
 cusolverStatus_t CUSOLVERAPI cusolverDnSpotri_bufferSize(
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n,
     float *a, int lda, int *lwork);

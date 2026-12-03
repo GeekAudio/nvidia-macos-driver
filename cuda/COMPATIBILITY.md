@@ -112,9 +112,18 @@ Instantiation snapshots nested nodes and dependencies, and an executable
 retains the work needed to replay after the source graphs are destroyed.
 The RTX 3080 regression runs two dependent vector additions across child
 boundaries and checks nested clone mapping and ownership. Embedded graphs
-exclude allocation and free nodes. Executable update with child nodes and
-individual node deletion remain open.
+exclude allocation and free nodes.
 [Child graph regression](tests/cuda_graph_child.c)
+
+Graph node deletion removes the incident edges and preserves executions
+instantiated before the edit. Node deletion is available on graphs without
+allocation or free nodes. Executable child parameter replacement accepts the
+same node order, types and edges. It keeps previous snapshots until the
+executable is destroyed. The RTX 3080 regression verifies that two launches
+queued around a replacement write different expected bytes, even when the
+source graph is edited and destroyed. Whole-executable update with child
+nodes remains open.
+[Graph mutation regression](tests/cuda_graph_mutation.c) · [CUDA 12.9 Runtime Graph APIs](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-runtime-api/group__CUDART__GRAPH.html)
 
 The Driver and Runtime also expose explicit record and wait nodes and capture them
 through the external event flags on a capturing stream. A record node
@@ -414,6 +423,13 @@ The RTX 3080 fixture covers upper and lower factors in both precisions,
 singular input, padded strides, and the one-right-hand-side limit.
 [Batched Cholesky test](tests/cusolver_cholesky_batched_gpu.c)
 
+Complex C/Z Cholesky uses the same typed and generic X interfaces and adds
+complex batched factorization and solve. The RTX 3080 regression checks
+Hermitian conjugation in both triangular orientations and both precisions.
+Typed and X solve cover multiple right-hand sides. Batched solve accepts
+one right-hand side. Workspace queries return zero.
+[Complex Cholesky test](tests/cusolver_complex_cholesky_gpu.c)
+
 ### cuSOLVER dense LU
 
 The typed `cusolverDn{S,D}getrf_bufferSize`, `getrf`, and `getrs` calls
@@ -647,7 +663,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 203 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. GAT backward, broader RNN configurations and more subquadratic operations remain open. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 204 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. GAT backward, broader RNN configurations and more subquadratic operations remain open. [Export audit](tests/audit-cudnn-exports.py)
 
 `cudnnBackendPopulateCudaGraph` records a finalized plan into an empty CUDA
 graph. `cudnnBackendUpdateCudaGraph` replaces captured pointers for the same
@@ -1016,6 +1032,17 @@ normal C10 expandable allocator with device-local VMM and checks two grown
 physical mappings, ordered GPU work, and cache reclamation. Python
 `torch.cuda` remains open.
 [PyTorch C10 validation](tests/pytorch-c10/README.md) · [NVIDIA stream priorities](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-driver-api/group__CUDA__CTX.html)
+
+### PyTorch CUDA toolchain on Intel macOS
+
+The native Darwin CUDA rules use Clang's host ABI compatibility mode for
+PyTorch CUDA objects and the Darwin linker for executables, dylibs and
+bundles. The ABI probe matches five `TensorBase::const_data_ptr` references
+against an Apple Clang C++ object. The patched PyTorch discovery probe loads
+the CUDA Runtime and cuDNN and verifies a 513-element GPU vector result.
+The full `libtorch_cuda` link still requires additional cuSOLVER, cuSPARSE
+and cuBLAS APIs.
+[Build and test](tests/pytorch-toolchain/README.md)
 
 ### PyTorch ATen Hardshrink
 

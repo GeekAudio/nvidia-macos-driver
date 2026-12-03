@@ -72,6 +72,8 @@ int main(void) {
   CHECK(cudnnGetProperty(MAJOR_VERSION, NULL) ==
             CUDNN_STATUS_BAD_PARAM_NULL_POINTER,
         "null property output");
+  CHECK(cudnnAdvVersionCheck() == CUDNN_STATUS_SUCCESS,
+        "advanced component version");
   CHECK(cudnnGraphVersionCheck() == CUDNN_STATUS_SUCCESS,
         "graph component version");
   CHECK(cudnnCnnVersionCheck() == CUDNN_STATUS_SUCCESS,

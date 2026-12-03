@@ -4,6 +4,11 @@ This experimental SDK lets native x86-64 macOS programs call a limited CUDA-comp
 
 See [COMPATIBILITY.md](COMPATIBILITY.md) for the implemented API ranges, hardware evidence, and current validation limits.
 
+The current fixtures cover CUDA Graph node removal and executable child
+replacement, real and complex Cholesky, and PyTorch CUDA compiler and cuDNN
+discovery. The cuDNN export audit covers 204 of 239 public C entry points
+in the 9.28.1 component headers. Full PyTorch CUDA linking is still in progress.
+
 ## Requirements
 
 - Intel x86-64 macOS with Xcode Command Line Tools.

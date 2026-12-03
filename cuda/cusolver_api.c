@@ -25,12 +25,14 @@ enum solver_kernel {
     QR_ORMQR_F32, QR_ORMQR_F64,
     POTRI_F32, POTRI_F64,
     FACTOR_BATCH_F32, FACTOR_BATCH_F64, SOLVE_BATCH_F32, SOLVE_BATCH_F64,
+    FACTOR_C32, FACTOR_C64, SOLVE_C32, SOLVE_C64,
+    FACTOR_BATCH_C32, FACTOR_BATCH_C64, SOLVE_BATCH_C32, SOLVE_BATCH_C64,
     SOLVER_KERNEL_COUNT
 };
 
 enum solver_image {
     CHOLESKY_IMAGE, LU_IMAGE, QR_IMAGE, ORGQR_IMAGE, ORMQR_IMAGE,
-    POTRI_IMAGE, SOLVER_IMAGE_COUNT
+    POTRI_IMAGE, COMPLEX_CHOLESKY_IMAGE, SOLVER_IMAGE_COUNT
 };
 
 static const struct {
@@ -50,6 +52,20 @@ static const struct {
             [FACTOR_BATCH_F64] = "nvk_cusolver_dpotrf_batched",
             [SOLVE_BATCH_F32] = "nvk_cusolver_spotrs_batched",
             [SOLVE_BATCH_F64] = "nvk_cusolver_dpotrs_batched"
+        }
+    },
+    [COMPLEX_CHOLESKY_IMAGE] = {
+        "NVK_CUSOLVER_COMPLEX_CUBIN", "complex_cholesky.sm_86.cubin",
+        NVK_CUSOLVER_CHOLESKY_THREADS,
+        .entries = {
+            [FACTOR_C32] = "nvk_cusolver_cpotrf",
+            [FACTOR_C64] = "nvk_cusolver_zpotrf",
+            [SOLVE_C32] = "nvk_cusolver_cpotrs",
+            [SOLVE_C64] = "nvk_cusolver_zpotrs",
+            [FACTOR_BATCH_C32] = "nvk_cusolver_cpotrf_batched",
+            [FACTOR_BATCH_C64] = "nvk_cusolver_zpotrf_batched",
+            [SOLVE_BATCH_C32] = "nvk_cusolver_cpotrs_batched",
+            [SOLVE_BATCH_C64] = "nvk_cusolver_zpotrs_batched"
         }
     },
     [LU_IMAGE] = {
@@ -369,6 +385,30 @@ static size_t scalar_width(cudaDataType type)
     }
 }
 
+struct cholesky_variant {
+    size_t width;
+    enum solver_image image;
+    enum solver_kernel factor, solve, factor_batched, solve_batched;
+};
+
+static const struct cholesky_variant *cholesky_variant(cudaDataType type)
+{
+    static const struct cholesky_variant variants[] = {
+        [CUDA_R_32F] = {sizeof(float), CHOLESKY_IMAGE,
+                        FACTOR_F32, SOLVE_F32, FACTOR_BATCH_F32, SOLVE_BATCH_F32},
+        [CUDA_R_64F] = {sizeof(double), CHOLESKY_IMAGE,
+                        FACTOR_F64, SOLVE_F64, FACTOR_BATCH_F64, SOLVE_BATCH_F64},
+        [CUDA_C_32F] = {sizeof(cuComplex), COMPLEX_CHOLESKY_IMAGE,
+                        FACTOR_C32, SOLVE_C32, FACTOR_BATCH_C32, SOLVE_BATCH_C32},
+        [CUDA_C_64F] = {sizeof(cuDoubleComplex), COMPLEX_CHOLESKY_IMAGE,
+                        FACTOR_C64, SOLVE_C64, FACTOR_BATCH_C64, SOLVE_BATCH_C64},
+    };
+    const unsigned int index = (unsigned int)type;
+    if (index >= sizeof(variants) / sizeof(variants[0]) || !variants[index].width)
+        return NULL;
+    return &variants[index];
+}
+
 static bool device_span(const void *pointer, size_t bytes, size_t alignment)
 {
     if (!bytes)
@@ -483,9 +523,10 @@ static cusolverStatus_t factor(cusolverDnHandle_t handle, cublasFillMode_t uplo,
     const int argument = factor_shape_error(uplo, n, lda, generic);
     if (argument)
         return invalid_argument(handle, info, argument, a, NULL, workspace);
-    const size_t width = scalar_width(type);
-    if (!width || type != compute_type || n > INT_MAX || lda > UINT32_MAX)
+    const struct cholesky_variant *variant = cholesky_variant(type);
+    if (!variant || type != compute_type || n > INT_MAX || lda > UINT32_MAX)
         return CUSOLVER_STATUS_NOT_SUPPORTED;
+    const size_t width = variant->width;
     if (!device_span(info, sizeof(*info), _Alignof(int)))
         return CUSOLVER_STATUS_INVALID_VALUE;
     size_t matrix_bytes = 0;
@@ -501,8 +542,7 @@ static cusolverStatus_t factor(cusolverDnHandle_t handle, cublasFillMode_t uplo,
         .a = (uintptr_t)a, .info = (uintptr_t)info,
         .n = (uint32_t)n, .lda = (uint32_t)lda, .upper = uplo == CUBLAS_FILL_MODE_UPPER
     };
-    return launch(handle, CHOLESKY_IMAGE, type == CUDA_R_32F ? FACTOR_F32 : FACTOR_F64,
-                  1, &params);
+    return launch(handle, variant->image, variant->factor, 1, &params);
 }
 
 static cusolverStatus_t solve(cusolverDnHandle_t handle, cublasFillMode_t uplo, int64_t n,
@@ -515,10 +555,11 @@ static cusolverStatus_t solve(cusolverDnHandle_t handle, cublasFillMode_t uplo, 
     const int argument = solve_shape_error(uplo, n, nrhs, lda, ldb, generic);
     if (argument)
         return invalid_argument(handle, info, argument, a, b, NULL);
-    const size_t width = scalar_width(type);
-    if (!width || type != type_b || n > INT_MAX || nrhs > UINT32_MAX ||
+    const struct cholesky_variant *variant = cholesky_variant(type);
+    if (!variant || type != type_b || n > INT_MAX || nrhs > UINT32_MAX ||
         lda > UINT32_MAX || ldb > UINT32_MAX)
         return CUSOLVER_STATUS_NOT_SUPPORTED;
+    const size_t width = variant->width;
     if (!device_span(info, sizeof(*info), _Alignof(int)))
         return CUSOLVER_STATUS_INVALID_VALUE;
     if (!n || !nrhs)
@@ -538,8 +579,7 @@ static cusolverStatus_t solve(cusolverDnHandle_t handle, cublasFillMode_t uplo, 
         .nrhs = (uint32_t)nrhs, .upper = uplo == CUBLAS_FILL_MODE_UPPER
     };
     const unsigned int blocks = ((uint32_t)nrhs - 1) / NVK_CUSOLVER_CHOLESKY_THREADS + 1;
-    return launch(handle, CHOLESKY_IMAGE, type == CUDA_R_32F ? SOLVE_F32 : SOLVE_F64,
-                  blocks, &params);
+    return launch(handle, variant->image, variant->solve, blocks, &params);
 }
 
 static bool batch_storage_bytes(int batch_size, size_t element_size, size_t *bytes)
@@ -619,8 +659,8 @@ static cusolverStatus_t factor_batched(
     if (overlaps(a_array, a_array_bytes, info_array, info_bytes))
         return CUSOLVER_STATUS_INVALID_VALUE;
 
-    const size_t width = scalar_width(type);
-    if (!width)
+    const struct cholesky_variant *variant = cholesky_variant(type);
+    if (!variant)
         return CUSOLVER_STATUS_NOT_SUPPORTED;
     nvk_cusolver_potrf_batched_params params = {
         .a_array = (uintptr_t)a_array,
@@ -630,8 +670,7 @@ static cusolverStatus_t factor_batched(
         .batch_size = (uint32_t)batch_size,
         .upper = uplo == CUBLAS_FILL_MODE_UPPER
     };
-    return launch(handle, CHOLESKY_IMAGE,
-                  type == CUDA_R_32F ? FACTOR_BATCH_F32 : FACTOR_BATCH_F64,
+    return launch(handle, variant->image, variant->factor_batched,
                   (unsigned int)batch_size, &params);
 }
 
@@ -688,8 +727,8 @@ static cusolverStatus_t solve_batched(
     if (batch_size == 0 || n == 0)
         return write_info(handle, info, 0);
 
-    const size_t width = scalar_width(type);
-    if (!width)
+    const struct cholesky_variant *variant = cholesky_variant(type);
+    if (!variant)
         return CUSOLVER_STATUS_NOT_SUPPORTED;
     nvk_cusolver_potrs_batched_params params = {
         .a_array = (uintptr_t)a_array,
@@ -702,12 +741,11 @@ static cusolverStatus_t solve_batched(
         .batch_size = (uint32_t)batch_size,
         .upper = uplo == CUBLAS_FILL_MODE_UPPER
     };
-    return launch(handle, CHOLESKY_IMAGE,
-                  type == CUDA_R_32F ? SOLVE_BATCH_F32 : SOLVE_BATCH_F64,
+    return launch(handle, variant->image, variant->solve_batched,
                   (unsigned int)batch_size, &params);
 }
 
-#define DEFINE_REAL_CHOLESKY(prefix, scalar, type) \
+#define DEFINE_CHOLESKY(prefix, scalar, type) \
 cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potrf_bufferSize( \
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, scalar *a, int lda, int *lwork) \
 { \
@@ -740,11 +778,13 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potrs( \
     return solve(handle, uplo, n, nrhs, a, lda, b, ldb, type, type, false, info); \
 }
 
-DEFINE_REAL_CHOLESKY(S, float, CUDA_R_32F)
-DEFINE_REAL_CHOLESKY(D, double, CUDA_R_64F)
-#undef DEFINE_REAL_CHOLESKY
+DEFINE_CHOLESKY(S, float, CUDA_R_32F)
+DEFINE_CHOLESKY(D, double, CUDA_R_64F)
+DEFINE_CHOLESKY(C, cuComplex, CUDA_C_32F)
+DEFINE_CHOLESKY(Z, cuDoubleComplex, CUDA_C_64F)
+#undef DEFINE_CHOLESKY
 
-#define DEFINE_REAL_CHOLESKY_BATCHED(prefix, scalar, type) \
+#define DEFINE_CHOLESKY_BATCHED(prefix, scalar, type) \
 cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potrfBatched( \
     cusolverDnHandle_t handle, cublasFillMode_t uplo, int n, \
     scalar *a_array[], int lda, int *info_array, int batch_size) \
@@ -761,9 +801,11 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##potrsBatched( \
                          (const void *)b_array, ldb, info, batch_size, type); \
 }
 
-DEFINE_REAL_CHOLESKY_BATCHED(S, float, CUDA_R_32F)
-DEFINE_REAL_CHOLESKY_BATCHED(D, double, CUDA_R_64F)
-#undef DEFINE_REAL_CHOLESKY_BATCHED
+DEFINE_CHOLESKY_BATCHED(S, float, CUDA_R_32F)
+DEFINE_CHOLESKY_BATCHED(D, double, CUDA_R_64F)
+DEFINE_CHOLESKY_BATCHED(C, cuComplex, CUDA_C_32F)
+DEFINE_CHOLESKY_BATCHED(Z, cuDoubleComplex, CUDA_C_64F)
+#undef DEFINE_CHOLESKY_BATCHED
 
 static bool potri_workspace_elements(int n, size_t *elements)
 {
@@ -866,7 +908,7 @@ cusolverStatus_t CUSOLVERAPI cusolverDnXpotrf_bufferSize(
     cusolverStatus_t status = factor_buffer_size(handle, uplo, n, lda);
     if (status != CUSOLVER_STATUS_SUCCESS)
         return status;
-    if (!scalar_width(type_a) || type_a != compute_type)
+    if (!cholesky_variant(type_a) || type_a != compute_type)
         return CUSOLVER_STATUS_NOT_SUPPORTED;
     *device_workspace_bytes = 0;
     *host_workspace_bytes = 0;

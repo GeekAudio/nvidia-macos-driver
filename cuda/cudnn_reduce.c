@@ -17,7 +17,7 @@
 
 #define CUDNN_REDUCE_CUBIN_ENV "NVK_CUDNN_REDUCE_CUBIN"
 #define CUDNN_REDUCE_MAX_ELEMENTS UINT64_C(0x80000000)
-#define CUDNN_REDUCE_KERNEL_NAME "nvk_cudnn_reduce_f32"
+#define CUDNN_REDUCE_KERNEL_NAME "nvk_cudnn_reduce_f32_v2"
 #define CUDNN_REDUCE_CONTEXT_SLOTS 4
 
 struct cudnnReduceTensorStruct {
@@ -304,7 +304,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetReduceTensorDescriptor(
     status = CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
     goto done;
   }
-  if (indices != CUDNN_REDUCE_TENSOR_NO_INDICES) {
+  if (indices == CUDNN_REDUCE_TENSOR_FLATTENED_INDICES &&
+      indices_type != CUDNN_32BIT_INDICES) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
@@ -353,7 +354,7 @@ static cudnnStatus_t reduce_query_size(
     cudnnHandle_t handle, const cudnnReduceTensorDescriptor_t candidate,
     const cudnnTensorDescriptor_t input_desc,
     const cudnnTensorDescriptor_t output_desc, size_t *size_in_bytes,
-    const char *operation) {
+    bool indices_size, const char *operation) {
   if (!size_in_bytes)
     return reduce_record(CUDNN_STATUS_BAD_PARAM_NULL_POINTER, operation);
   cudnnStatus_t status = nvk_cudnn_pooling_internal_validate_handle(handle);
@@ -363,13 +364,27 @@ static cudnnStatus_t reduce_query_size(
       find_reduce_descriptor((cudnnReduceTensorDescriptor_t)candidate);
   if (!descriptor || !descriptor->configured)
     return reduce_record(CUDNN_STATUS_BAD_PARAM, operation);
-  if (descriptor->indices != CUDNN_REDUCE_TENSOR_NO_INDICES)
-    return reduce_record(CUDNN_STATUS_NOT_SUPPORTED, operation);
   cudnn_reduce_problem problem;
   status = reduce_problem_init(descriptor,
                               (cudnnTensorDescriptor_t)input_desc,
                               (cudnnTensorDescriptor_t)output_desc, &problem);
-  if (status == CUDNN_STATUS_SUCCESS)
+  if (status == CUDNN_STATUS_SUCCESS && indices_size &&
+      descriptor->indices == CUDNN_REDUCE_TENSOR_FLATTENED_INDICES &&
+      descriptor->operation != CUDNN_REDUCE_TENSOR_MIN &&
+      descriptor->operation != CUDNN_REDUCE_TENSOR_MAX)
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+  if (status == CUDNN_STATUS_SUCCESS && indices_size &&
+      descriptor->indices == CUDNN_REDUCE_TENSOR_FLATTENED_INDICES &&
+      descriptor->indices_type != CUDNN_32BIT_INDICES)
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+  if (status == CUDNN_STATUS_SUCCESS && indices_size &&
+      descriptor->indices == CUDNN_REDUCE_TENSOR_FLATTENED_INDICES &&
+      problem.output_elements > SIZE_MAX / sizeof(uint32_t))
+    status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  if (status == CUDNN_STATUS_SUCCESS && indices_size &&
+      descriptor->indices == CUDNN_REDUCE_TENSOR_FLATTENED_INDICES)
+    *size_in_bytes = (size_t)problem.output_elements * sizeof(uint32_t);
+  else if (status == CUDNN_STATUS_SUCCESS)
     *size_in_bytes = 0;
   return reduce_record(status, operation);
 }
@@ -379,7 +394,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetReductionWorkspaceSize(
     const cudnnTensorDescriptor_t a_desc,
     const cudnnTensorDescriptor_t c_desc, size_t *size_in_bytes) {
   return reduce_query_size(handle, reduce_desc, a_desc, c_desc, size_in_bytes,
-                           "cudnnGetReductionWorkspaceSize");
+                           false, "cudnnGetReductionWorkspaceSize");
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetReductionIndicesSize(
@@ -387,7 +402,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetReductionIndicesSize(
     const cudnnTensorDescriptor_t a_desc,
     const cudnnTensorDescriptor_t c_desc, size_t *size_in_bytes) {
   return reduce_query_size(handle, reduce_desc, a_desc, c_desc, size_in_bytes,
-                           "cudnnGetReductionIndicesSize");
+                           true, "cudnnGetReductionIndicesSize");
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnReduceTensor(
@@ -397,8 +412,6 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnReduceTensor(
     size_t workspace_size_in_bytes, const void *alpha,
     const cudnnTensorDescriptor_t a_desc, const void *a, const void *beta,
     const cudnnTensorDescriptor_t c_desc, void *c) {
-  (void)indices;
-  (void)indices_size_in_bytes;
   (void)workspace;
   (void)workspace_size_in_bytes;
   cudnnStatus_t status = nvk_cudnn_pooling_internal_validate_handle(handle);
@@ -410,7 +423,14 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnReduceTensor(
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (descriptor->indices != CUDNN_REDUCE_TENSOR_NO_INDICES) {
+  if (descriptor->indices == CUDNN_REDUCE_TENSOR_FLATTENED_INDICES &&
+      descriptor->operation != CUDNN_REDUCE_TENSOR_MIN &&
+      descriptor->operation != CUDNN_REDUCE_TENSOR_MAX) {
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+  if (descriptor->indices == CUDNN_REDUCE_TENSOR_FLATTENED_INDICES &&
+      descriptor->indices_type != CUDNN_32BIT_INDICES) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
@@ -424,6 +444,33 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnReduceTensor(
       (cudnnTensorDescriptor_t)c_desc, &problem);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
+  if (descriptor->indices == CUDNN_REDUCE_TENSOR_FLATTENED_INDICES &&
+      problem.reduction_elements > UINT32_MAX) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    goto done;
+  }
+  size_t indices_bytes = 0;
+  if (descriptor->indices == CUDNN_REDUCE_TENSOR_FLATTENED_INDICES) {
+    if (problem.output_elements > SIZE_MAX / sizeof(uint32_t)) {
+      status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+      goto done;
+    }
+    indices_bytes = (size_t)problem.output_elements * sizeof(uint32_t);
+    if (indices_size_in_bytes < indices_bytes) {
+      status = CUDNN_STATUS_INVALID_VALUE;
+      goto done;
+    }
+    status = reduce_validate_device_pointer(indices, indices_bytes);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+    if (nvk_cudnn_pooling_internal_ranges_overlap(
+            indices, indices_bytes, a, problem.input_span) ||
+        nvk_cudnn_pooling_internal_ranges_overlap(
+            indices, indices_bytes, c, problem.output_span)) {
+      status = CUDNN_STATUS_BAD_PARAM;
+      goto done;
+    }
+  }
   status = reduce_validate_device_pointer(a, problem.input_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -440,6 +487,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnReduceTensor(
   memset(&params, 0, sizeof(params));
   params.x = (uint64_t)(uintptr_t)a;
   params.y = (uint64_t)(uintptr_t)c;
+  params.indices = (uint64_t)(uintptr_t)indices;
   for (size_t axis = 0; axis < NVK_CUDNN_REDUCE_RANK; ++axis) {
     params.x_dimensions[axis] = (uint32_t)problem.input.dimensions[axis];
     params.y_dimensions[axis] = (uint32_t)problem.output.dimensions[axis];

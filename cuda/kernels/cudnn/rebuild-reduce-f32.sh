@@ -9,8 +9,8 @@ PTXJIT=${PTXJIT:-"$REPO_ROOT/cuda/build/ptxjit"}
 NVJITLINK=${NVJITLINK:-"$REPO_ROOT/cuda/build/nvvm-probe/libnvJitLink.so.12"}
 PTX_OUTPUT=${PTX_OUTPUT:-"$SCRIPT_DIR/reduce_f32.ptx"}
 CUBIN_OUTPUT=${CUBIN_OUTPUT:-"$SCRIPT_DIR/reduce_f32.sm_86.cubin"}
-EXPECTED_PTX_SHA256=b8a2c83f54432d7a2c254b8fca1e9d8e03399648e9491d301c823c53d2e352df
-EXPECTED_CUBIN_SHA256=0531e9e45cc275e819d2e1ad2877f436c7866bb50c4a8c62c0686b0be95c2aa9
+EXPECTED_PTX_SHA256=d3e76038e642b852cb6f441125621114837b0d2d33e72e5f70a275bbb550495d
+EXPECTED_CUBIN_SHA256=8f2818070c90090a0a93126eee95d83e3ea4b6e9163c736d8667c53785edcb26
 
 if [ ! -x "$PTXJIT" ]; then
     echo "missing PTXJIT helper: $PTXJIT" >&2
@@ -34,9 +34,9 @@ mkdir -p "$(dirname -- "$PTX_OUTPUT")" "$(dirname -- "$CUBIN_OUTPUT")"
     "$TEMP_DIR/device.ll" -o "$PTX_OUTPUT"
 
 grep -Fqx '.target sm_86' "$PTX_OUTPUT"
-grep -Eq "^[[:space:]]*\.visible[[:space:]]+\.entry[[:space:]]+nvk_cudnn_reduce_f32" \
+grep -Eq "^[[:space:]]*\.visible[[:space:]]+\.entry[[:space:]]+nvk_cudnn_reduce_f32_v2" \
     "$PTX_OUTPUT"
-grep -Eq '\.param[[:space:]]+\.align[[:space:]]+8[[:space:]]+\.b8[[:space:]]+[^[:space:]]+\[152\]' \
+grep -Eq '\.param[[:space:]]+\.align[[:space:]]+8[[:space:]]+\.b8[[:space:]]+[^[:space:]]+\[160\]' \
     "$PTX_OUTPUT"
 if grep -Eq '^[[:space:]]*call([[:space:].]|$)|^[[:space:]]*\.extern|^[[:space:]]*\.callprototype' \
     "$PTX_OUTPUT"; then

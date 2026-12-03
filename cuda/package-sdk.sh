@@ -1458,10 +1458,10 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     fail 'cuDNN LRN PTX/cubin ABI verification failed'
 
 reduce_fixture="$REPO_ROOT/cuda/kernels/cudnn/reduce_f32"
-verify_sha256 "$reduce_fixture.ptx" b8a2c83f54432d7a2c254b8fca1e9d8e03399648e9491d301c823c53d2e352df
-verify_sha256 "$reduce_fixture.sm_86.cubin" 0531e9e45cc275e819d2e1ad2877f436c7866bb50c4a8c62c0686b0be95c2aa9
+verify_sha256 "$reduce_fixture.ptx" d3e76038e642b852cb6f441125621114837b0d2d33e72e5f70a275bbb550495d
+verify_sha256 "$reduce_fixture.sm_86.cubin" 8f2818070c90090a0a93126eee95d83e3ea4b6e9163c736d8667c53785edcb26
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
-    --entry nvk_cudnn_reduce_f32 --parameter-size 152 \
+    --entry nvk_cudnn_reduce_f32_v2 --parameter-size 160 \
     --ptx "$reduce_fixture.ptx" --cubin "$reduce_fixture.sm_86.cubin" ||
     fail 'cuDNN reduce PTX/cubin ABI verification failed'
 

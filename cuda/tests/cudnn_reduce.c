@@ -1,12 +1,12 @@
-#include "cudnn.h"
-#include "cuda_runtime_api.h"
-
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "cudnn.h"
+#include "cuda_runtime_api.h"
 
 #define REQUIRE(condition, ...)                                                \
   do {                                                                         \
@@ -39,6 +39,7 @@
   } while (0)
 
 enum { INPUT_FLOATS = 80, OUTPUT_FLOATS = 14 };
+enum { LOGICAL_OUTPUTS = 4 };
 
 static const int kInputDimensions[4] = {2, 2, 3, 2};
 static const int kInputStrides[4] = {48, 20, 5, 1};
@@ -138,6 +139,31 @@ static float reference_reduce(cudnnReduceTensorOp_t operation, int n, int w,
   return value;
 }
 
+static uint32_t reference_reduce_index(cudnnReduceTensorOp_t operation, int n,
+                                       int w, bool propagate_nan,
+                                       const float input[INPUT_FLOATS]) {
+  float best = operation == CUDNN_REDUCE_TENSOR_MIN ? INFINITY : -INFINITY;
+  uint32_t best_index = UINT32_MAX;
+  for (int c = 0; c < 2; ++c) {
+    for (int h = 0; h < 3; ++h) {
+      const uint32_t flat_index = (uint32_t)(c * 3 + h);
+      const float value = input[input_offset(n, c, h, w)];
+      if (isnan(value)) {
+        if (propagate_nan)
+          return flat_index;
+        continue;
+      }
+      if (best_index == UINT32_MAX ||
+          (operation == CUDNN_REDUCE_TENSOR_MIN && value < best) ||
+          (operation == CUDNN_REDUCE_TENSOR_MAX && value > best)) {
+        best = value;
+        best_index = flat_index;
+      }
+    }
+  }
+  return best_index;
+}
+
 static bool close_enough(float actual, float expected) {
   const float scale = fmaxf(1.0f, fabsf(expected));
   return fabsf(actual - expected) <= 2.0e-6f * scale;
@@ -158,8 +184,10 @@ int main(void) {
   cudnnReduceTensorDescriptor_t reduce_desc = NULL;
   float *device_input = NULL;
   float *device_output = NULL;
+  uint32_t *device_indices = NULL;
   float host_input[INPUT_FLOATS];
   float host_output[OUTPUT_FLOATS];
+  uint32_t host_indices[LOGICAL_OUTPUTS];
   const float alpha = 1.25f;
   const float beta = -0.5f;
   const float zero_beta = 0.0f;
@@ -179,6 +207,7 @@ int main(void) {
       output_desc, CUDNN_DATA_FLOAT, 4, kOutputDimensions, kOutputStrides));
   CHECK_CUDA(cudaMalloc((void **)&device_input, sizeof(host_input)));
   CHECK_CUDA(cudaMalloc((void **)&device_output, sizeof(host_output)));
+  CHECK_CUDA(cudaMalloc((void **)&device_indices, sizeof(host_indices)));
   fill_input(host_input);
 
   for (size_t operation_index = 0;
@@ -318,15 +347,164 @@ int main(void) {
   REQUIRE(isnan(host_output[output_offset(0, 0)]),
           "nanOpt must not suppress NaNs for ADD");
 
-  CHECK_CUDNN(configure_reduce(reduce_desc, CUDNN_REDUCE_TENSOR_MIN,
-                               CUDNN_NOT_PROPAGATE_NAN));
-  const cudnnStatus_t indices_status = cudnnSetReduceTensorDescriptor(
+  CHECK_CUDNN(cudnnSetReduceTensorDescriptor(
       reduce_desc, CUDNN_REDUCE_TENSOR_MIN, CUDNN_DATA_FLOAT,
       CUDNN_NOT_PROPAGATE_NAN, CUDNN_REDUCE_TENSOR_FLATTENED_INDICES,
-      CUDNN_32BIT_INDICES);
-  REQUIRE(indices_status == CUDNN_STATUS_NOT_SUPPORTED,
-          "flattened indices should be explicitly rejected, got %d",
-          (int)indices_status);
+      CUDNN_32BIT_INDICES));
+  size_t workspace_size = SIZE_MAX;
+  size_t indices_size = SIZE_MAX;
+  CHECK_CUDNN(cudnnGetReductionWorkspaceSize(
+      handle, reduce_desc, input_desc, output_desc, &workspace_size));
+  CHECK_CUDNN(cudnnGetReductionIndicesSize(
+      handle, reduce_desc, input_desc, output_desc, &indices_size));
+  REQUIRE(workspace_size == 0 && indices_size == sizeof(host_indices),
+          "MIN indices should need 4 bytes per logical output; workspace=%zu indices=%zu",
+          workspace_size, indices_size);
+
+  fill_input(host_input);
+  /* Equal extrema across two reduced axes verify flattened, first-wins ties. */
+  host_input[input_offset(0, 0, 0, 0)] = -9.0f;
+  host_input[input_offset(0, 1, 0, 0)] = -9.0f;
+  host_input[input_offset(1, 0, 2, 1)] = 100.0f;
+  host_input[input_offset(1, 1, 2, 1)] = 100.0f;
+  for (int operation_index = 0; operation_index < 2; ++operation_index) {
+    const cudnnReduceTensorOp_t operation =
+        operation_index == 0 ? CUDNN_REDUCE_TENSOR_MIN
+                             : CUDNN_REDUCE_TENSOR_MAX;
+    CHECK_CUDNN(cudnnSetReduceTensorDescriptor(
+        reduce_desc, operation, CUDNN_DATA_FLOAT, CUDNN_NOT_PROPAGATE_NAN,
+        CUDNN_REDUCE_TENSOR_FLATTENED_INDICES, CUDNN_32BIT_INDICES));
+    CHECK_CUDA(cudaMemcpy(device_input, host_input, sizeof(host_input),
+                          cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemset(device_output, 0, sizeof(host_output)));
+    CHECK_CUDA(cudaMemset(device_indices, 0xff, sizeof(host_indices)));
+    CHECK_CUDNN(cudnnReduceTensor(
+        handle, reduce_desc, device_indices, sizeof(host_indices), NULL, 0,
+        &alpha, input_desc, device_input, &zero_beta, output_desc,
+        device_output));
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaMemcpy(host_output, device_output, sizeof(host_output),
+                          cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(host_indices, device_indices, sizeof(host_indices),
+                          cudaMemcpyDeviceToHost));
+    for (int n = 0; n < 2; ++n) {
+      for (int w = 0; w < 2; ++w) {
+        const size_t logical_index = (size_t)n * 2u + (size_t)w;
+        const size_t offset = output_offset(n, w);
+        const uint32_t expected_index =
+            reference_reduce_index(operation, n, w, false, host_input);
+        const float expected_value =
+            reference_reduce(operation, n, w, alpha, false, host_input);
+        REQUIRE(host_indices[logical_index] == expected_index,
+                "op %d index (%d,%d): got %u, expected %u", (int)operation,
+                n, w, host_indices[logical_index], expected_index);
+        REQUIRE(close_enough(host_output[offset], expected_value),
+                "op %d indexed output (%d,%d): got %.9g, expected %.9g",
+                (int)operation, n, w, host_output[offset], expected_value);
+      }
+    }
+    if (operation == CUDNN_REDUCE_TENSOR_MIN) {
+      REQUIRE(host_indices[0] == 0,
+              "MIN tie must select the first reduced flat index, got %u",
+              host_indices[0]);
+    } else {
+      REQUIRE(host_indices[3] == 2,
+              "MAX tie over C/H axes must flatten to index 2, got %u",
+              host_indices[3]);
+    }
+  }
+
+  CHECK_CUDNN(cudnnSetReduceTensorDescriptor(
+      reduce_desc, CUDNN_REDUCE_TENSOR_MAX, CUDNN_DATA_FLOAT,
+      CUDNN_PROPAGATE_NAN, CUDNN_REDUCE_TENSOR_FLATTENED_INDICES,
+      CUDNN_32BIT_INDICES));
+  fill_input(host_input);
+  host_input[input_offset(0, 0, 1, 0)] = NAN;
+  host_input[input_offset(0, 1, 1, 0)] = NAN;
+  CHECK_CUDA(cudaMemcpy(device_input, host_input, sizeof(host_input),
+                        cudaMemcpyHostToDevice));
+  CHECK_CUDA(cudaMemset(device_output, 0, sizeof(host_output)));
+  CHECK_CUDNN(cudnnReduceTensor(
+      handle, reduce_desc, device_indices, sizeof(host_indices), NULL, 0,
+      &alpha, input_desc, device_input, &zero_beta, output_desc, device_output));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  CHECK_CUDA(cudaMemcpy(host_output, device_output, sizeof(host_output),
+                        cudaMemcpyDeviceToHost));
+  CHECK_CUDA(cudaMemcpy(host_indices, device_indices, sizeof(host_indices),
+                        cudaMemcpyDeviceToHost));
+  REQUIRE(isnan(host_output[output_offset(0, 0)]) && host_indices[0] == 1,
+          "PROPAGATE_NAN should output NaN and the first NaN flat index");
+
+  CHECK_CUDNN(cudnnSetReduceTensorDescriptor(
+      reduce_desc, CUDNN_REDUCE_TENSOR_MIN, CUDNN_DATA_FLOAT,
+      CUDNN_NOT_PROPAGATE_NAN, CUDNN_REDUCE_TENSOR_FLATTENED_INDICES,
+      CUDNN_32BIT_INDICES));
+  fill_input(host_input);
+  host_input[input_offset(0, 0, 0, 0)] = NAN;
+  CHECK_CUDA(cudaMemcpy(device_input, host_input, sizeof(host_input),
+                        cudaMemcpyHostToDevice));
+  CHECK_CUDA(cudaMemset(device_output, 0, sizeof(host_output)));
+  CHECK_CUDNN(cudnnReduceTensor(
+      handle, reduce_desc, device_indices, sizeof(host_indices), NULL, 0,
+      &alpha, input_desc, device_input, &zero_beta, output_desc, device_output));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  CHECK_CUDA(cudaMemcpy(host_indices, device_indices, sizeof(host_indices),
+                        cudaMemcpyDeviceToHost));
+  REQUIRE(host_indices[0] == reference_reduce_index(
+                                 CUDNN_REDUCE_TENSOR_MIN, 0, 0, false,
+                                 host_input),
+          "NOT_PROPAGATE_NAN should return the winning non-NaN flat index");
+
+  const cudnnStatus_t short_indices_status = cudnnReduceTensor(
+      handle, reduce_desc, device_indices, sizeof(host_indices) - 1u, NULL, 0,
+      &alpha, input_desc, device_input, &zero_beta, output_desc, device_output);
+  REQUIRE(short_indices_status == CUDNN_STATUS_INVALID_VALUE,
+          "undersized indices buffer should return INVALID_VALUE, got %d",
+          (int)short_indices_status);
+  const cudnnStatus_t null_indices_status = cudnnReduceTensor(
+      handle, reduce_desc, NULL, sizeof(host_indices), NULL, 0, &alpha,
+      input_desc, device_input, &zero_beta, output_desc, device_output);
+  REQUIRE(null_indices_status == CUDNN_STATUS_BAD_PARAM_NULL_POINTER,
+          "null indices buffer should return BAD_PARAM_NULL_POINTER, got %d",
+          (int)null_indices_status);
+
+  const cudnnIndicesType_t unsupported_index_types[] = {
+      CUDNN_8BIT_INDICES, CUDNN_16BIT_INDICES, CUDNN_64BIT_INDICES};
+  for (size_t index = 0;
+       index < sizeof(unsupported_index_types) /
+                   sizeof(unsupported_index_types[0]);
+       ++index) {
+    const cudnnStatus_t unsupported_width_status = cudnnSetReduceTensorDescriptor(
+        reduce_desc, CUDNN_REDUCE_TENSOR_MIN, CUDNN_DATA_FLOAT,
+        CUDNN_NOT_PROPAGATE_NAN, CUDNN_REDUCE_TENSOR_FLATTENED_INDICES,
+        unsupported_index_types[index]);
+    REQUIRE(unsupported_width_status == CUDNN_STATUS_NOT_SUPPORTED,
+            "index type %d should return NOT_SUPPORTED, got %d",
+            (int)unsupported_index_types[index], (int)unsupported_width_status);
+  }
+  CHECK_CUDNN(cudnnSetReduceTensorDescriptor(
+      reduce_desc, CUDNN_REDUCE_TENSOR_ADD, CUDNN_DATA_FLOAT,
+      CUDNN_NOT_PROPAGATE_NAN, CUDNN_REDUCE_TENSOR_FLATTENED_INDICES,
+      CUDNN_32BIT_INDICES));
+  const cudnnStatus_t non_minmax_query_status = cudnnGetReductionIndicesSize(
+      handle, reduce_desc, input_desc, output_desc, &indices_size);
+  REQUIRE(non_minmax_query_status == CUDNN_STATUS_NOT_SUPPORTED,
+          "indices for ADD should return NOT_SUPPORTED, got %d",
+          (int)non_minmax_query_status);
+  const cudnnStatus_t non_minmax_reduce_status = cudnnReduceTensor(
+      handle, reduce_desc, device_indices, sizeof(host_indices), NULL, 0,
+      &alpha, input_desc, device_input, &zero_beta, output_desc, device_output);
+  REQUIRE(non_minmax_reduce_status == CUDNN_STATUS_NOT_SUPPORTED,
+          "indices for ADD should return NOT_SUPPORTED, got %d",
+          (int)non_minmax_reduce_status);
+
+  CHECK_CUDNN(configure_reduce(reduce_desc, CUDNN_REDUCE_TENSOR_MIN,
+                               CUDNN_NOT_PROPAGATE_NAN));
+  const cudnnStatus_t no_indices_status = cudnnGetReductionIndicesSize(
+      handle, reduce_desc, input_desc, output_desc, &indices_size);
+  REQUIRE(no_indices_status == CUDNN_STATUS_SUCCESS && indices_size == 0,
+          "NO_INDICES should require zero index bytes");
+
   cudnnReduceTensorOp_t got_operation;
   cudnnDataType_t got_compute_type;
   cudnnNanPropagation_t got_nan;
@@ -348,12 +526,13 @@ int main(void) {
           "MUL_NO_ZEROS should be explicitly unsupported, got %d",
           (int)mul_no_zeros_status);
 
+  CHECK_CUDA(cudaFree(device_indices));
   CHECK_CUDA(cudaFree(device_output));
   CHECK_CUDA(cudaFree(device_input));
   CHECK_CUDNN(cudnnDestroyReduceTensorDescriptor(reduce_desc));
   CHECK_CUDNN(cudnnDestroyTensorDescriptor(output_desc));
   CHECK_CUDNN(cudnnDestroyTensorDescriptor(input_desc));
   CHECK_CUDNN(cudnnDestroy(handle));
-  puts("cuDNN FP32 reduce passed: ops, strided axes, alpha/beta, NaNs, padding, sizes, indices rejection");
+  puts("cuDNN FP32 reduce passed: ops, strided axes, alpha/beta, NaNs, padding, sizes, flattened indices");
   return 0;
 }

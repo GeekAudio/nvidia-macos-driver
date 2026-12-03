@@ -22,7 +22,7 @@ NVK_DEVICE_INLINE float nvk_cudnn_reduce_f32_sqrt(float value) {
   return result;
 }
 
-extern "C" __global__ void nvk_cudnn_reduce_f32(
+extern "C" __global__ void nvk_cudnn_reduce_f32_v2(
     const nvk_cudnn_reduce_f32_params params) {
   const nvk_cudnn_reduce_f32_params *p = &params;
   const uint64_t output_index =
@@ -57,6 +57,9 @@ extern "C" __global__ void nvk_cudnn_reduce_f32(
 
   uint64_t valid_count = 0;
   bool has_nan = false;
+  bool has_candidate = false;
+  /* Deterministic local policy: ties and propagated NaNs choose first flat. */
+  uint32_t winner = UINT32_MAX;
   for (uint64_t reduction_index = 0;
        reduction_index < p->reduce_elements; ++reduction_index) {
     uint64_t remaining_reduction = reduction_index;
@@ -81,6 +84,7 @@ extern "C" __global__ void nvk_cudnn_reduce_f32(
     if (value != value && is_minmax) {
       if (p->nan_propagation) {
         has_nan = true;
+        winner = (uint32_t)reduction_index;
         break;
       }
       continue;
@@ -88,6 +92,19 @@ extern "C" __global__ void nvk_cudnn_reduce_f32(
     if (value != value && p->operation == NVK_CUDNN_REDUCE_AMAX) {
       has_nan = true;
       break;
+    }
+
+    if (p->operation == NVK_CUDNN_REDUCE_MIN ||
+        p->operation == NVK_CUDNN_REDUCE_MAX) {
+      ++valid_count;
+      if (!has_candidate ||
+          (p->operation == NVK_CUDNN_REDUCE_MIN && value < accumulator) ||
+          (p->operation == NVK_CUDNN_REDUCE_MAX && value > accumulator)) {
+        accumulator = value;
+        winner = (uint32_t)reduction_index;
+        has_candidate = true;
+      }
+      continue;
     }
 
     ++valid_count;
@@ -100,12 +117,7 @@ extern "C" __global__ void nvk_cudnn_reduce_f32(
       accumulator *= value;
       break;
     case NVK_CUDNN_REDUCE_MIN:
-      if (value < accumulator)
-        accumulator = value;
-      break;
     case NVK_CUDNN_REDUCE_MAX:
-      if (value > accumulator)
-        accumulator = value;
       break;
     case NVK_CUDNN_REDUCE_AMAX: {
       const float magnitude = nvk_cudnn_reduce_f32_abs(value);
@@ -136,4 +148,6 @@ extern "C" __global__ void nvk_cudnn_reduce_f32(
   if (p->beta != 0.0f)
     output += p->beta * ((const float *)(uintptr_t)p->y)[output_offset];
   ((float *)(uintptr_t)p->y)[output_offset] = output;
+  if (p->indices)
+    ((uint32_t *)(uintptr_t)p->indices)[output_index] = winner;
 }

@@ -21,6 +21,7 @@ enum nvk_cudnn_reduce_operation {
 typedef struct nvk_cudnn_reduce_f32_params {
   uint64_t x;
   uint64_t y;
+  uint64_t indices;
   uint32_t x_dimensions[NVK_CUDNN_REDUCE_RANK];
   uint32_t y_dimensions[NVK_CUDNN_REDUCE_RANK];
   uint32_t x_strides[NVK_CUDNN_REDUCE_RANK];
@@ -35,30 +36,38 @@ typedef struct nvk_cudnn_reduce_f32_params {
 } nvk_cudnn_reduce_f32_params;
 
 #if defined(__cplusplus)
-static_assert(sizeof(nvk_cudnn_reduce_f32_params) == 152,
+static_assert(sizeof(nvk_cudnn_reduce_f32_params) == 160,
               "cuDNN reduce parameter ABI size");
-static_assert(offsetof(nvk_cudnn_reduce_f32_params, x_dimensions) == 16,
+static_assert(offsetof(nvk_cudnn_reduce_f32_params, indices) == 16,
               "cuDNN reduce parameter ABI offsets");
-static_assert(offsetof(nvk_cudnn_reduce_f32_params, y_dimensions) == 36,
+static_assert(offsetof(nvk_cudnn_reduce_f32_params, x_dimensions) == 24,
               "cuDNN reduce parameter ABI offsets");
-static_assert(offsetof(nvk_cudnn_reduce_f32_params, x_strides) == 56,
+static_assert(offsetof(nvk_cudnn_reduce_f32_params, y_dimensions) == 44,
               "cuDNN reduce parameter ABI offsets");
-static_assert(offsetof(nvk_cudnn_reduce_f32_params, y_strides) == 76,
+static_assert(offsetof(nvk_cudnn_reduce_f32_params, x_strides) == 64,
               "cuDNN reduce parameter ABI offsets");
-static_assert(offsetof(nvk_cudnn_reduce_f32_params, operation) == 96,
+static_assert(offsetof(nvk_cudnn_reduce_f32_params, y_strides) == 84,
               "cuDNN reduce parameter ABI offsets");
-static_assert(offsetof(nvk_cudnn_reduce_f32_params, reduce_dimensions) == 104,
+static_assert(offsetof(nvk_cudnn_reduce_f32_params, operation) == 104,
               "cuDNN reduce parameter ABI offsets");
-static_assert(offsetof(nvk_cudnn_reduce_f32_params, output_elements) == 128,
+static_assert(offsetof(nvk_cudnn_reduce_f32_params, reduce_dimensions) == 112,
               "cuDNN reduce parameter ABI offsets");
-static_assert(offsetof(nvk_cudnn_reduce_f32_params, reduce_elements) == 136,
+static_assert(offsetof(nvk_cudnn_reduce_f32_params, output_elements) == 136,
               "cuDNN reduce parameter ABI offsets");
-static_assert(offsetof(nvk_cudnn_reduce_f32_params, alpha) == 144,
+static_assert(offsetof(nvk_cudnn_reduce_f32_params, reduce_elements) == 144,
+              "cuDNN reduce parameter ABI offsets");
+static_assert(offsetof(nvk_cudnn_reduce_f32_params, alpha) == 152,
+              "cuDNN reduce parameter ABI offsets");
+static_assert(offsetof(nvk_cudnn_reduce_f32_params, beta) == 156,
               "cuDNN reduce parameter ABI offsets");
 #else
-_Static_assert(sizeof(nvk_cudnn_reduce_f32_params) == 152,
+_Static_assert(sizeof(nvk_cudnn_reduce_f32_params) == 160,
                "cuDNN reduce parameter ABI size");
-_Static_assert(offsetof(nvk_cudnn_reduce_f32_params, output_elements) == 128,
+_Static_assert(offsetof(nvk_cudnn_reduce_f32_params, indices) == 16,
+               "cuDNN reduce parameter ABI offsets");
+_Static_assert(offsetof(nvk_cudnn_reduce_f32_params, output_elements) == 136,
+               "cuDNN reduce parameter ABI offsets");
+_Static_assert(offsetof(nvk_cudnn_reduce_f32_params, beta) == 156,
                "cuDNN reduce parameter ABI offsets");
 #endif
 

@@ -461,6 +461,12 @@ typedef union cudaLaunchAttributeValue {
     unsigned int sharedMemCarveout;
 } cudaLaunchAttributeValue;
 
+typedef cudaLaunchAttributeID cudaKernelNodeAttrID;
+typedef cudaLaunchAttributeValue cudaKernelNodeAttrValue;
+#define cudaKernelNodeAttributeCooperative cudaLaunchAttributeCooperative
+#define cudaKernelNodeAttributeClusterDimension cudaLaunchAttributeClusterDimension
+#define cudaKernelNodeAttributePriority cudaLaunchAttributePriority
+
 typedef struct cudaLaunchAttribute_st {
     cudaLaunchAttributeID id;
     char pad[8 - sizeof(cudaLaunchAttributeID)];
@@ -635,6 +641,8 @@ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v3(cudaStream_t stream, enum cuda
     unsigned long long *id, cudaGraph_t *graph, const cudaGraphNode_t **dependencies,
     const cudaGraphEdgeData **edge_data, size_t *count);
 cudaError_t CUDARTAPI cudaGraphNodeGetType(cudaGraphNode_t node, enum cudaGraphNodeType *type);
+cudaError_t CUDARTAPI cudaGraphKernelNodeGetAttribute(cudaGraphNode_t node, cudaKernelNodeAttrID attribute,
+                                                      cudaKernelNodeAttrValue *value);
 cudaError_t CUDARTAPI cudaGraphInstantiate(cudaGraphExec_t *exec, cudaGraph_t graph,
 #ifdef __cplusplus
                                             unsigned long long flags = 0);

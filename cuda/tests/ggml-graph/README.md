@@ -78,7 +78,7 @@ cmake -S . -B full-build -DBUILD_GGML_CUDA_PLUGIN=ON \
 cmake --build full-build --target ggml-cuda --parallel 2
 ```
 
-This target selects all 152 translation units for the pinned upstream configuration, including the chosen template instances. It builds for sm_86 with VMM, peer copy, flash attention and CUDA Graph capture disabled. A strict link diagnoses missing imports before application startup. A successful link establishes that the symbols resolve. Run the graph client against `full-build/libggml-cuda.dylib` to check numerical execution.
+This target selects all 152 translation units for the pinned upstream configuration, including the chosen template instances. It builds for sm_86 with VMM, peer copy and Flash Attention disabled. Pass `-DGGML_CUDA_GRAPHS=ON` at configuration time to enable the upstream CUDA Graph execution path. A strict link diagnoses missing imports before application startup. A successful link establishes that the symbols resolve. Run the graph client against `full-build/libggml-cuda.dylib` to check numerical execution.
 
 The `quantize.cu` build rule uses a source-pinned multi-image recipe for llama.cpp b12921. It requires the exact upstream `quantize.cu` SHA recorded in `source.sha256` and the 38-name Darwin host-registration ABI in `quantize-registration-abi.txt`. The compiler-generated host module keeps all 38 registrations and the complete original sm_86 image. The recipe uses the official `ptxjit --kernels-used` path to link the 26 Q8_1 entries into a second image; the other 12 registrations continue to use the original image. It does not remove an upstream registration or provide a substitute kernel. The generated proof checks that the four initialized PTX string globals belong only to `no_device_code`, so the two modules do not share mutable device globals.
 
@@ -116,6 +116,24 @@ plugins. On Qwen3-8B Q4_K_M, `-ngl 37` assigns all 36 transformer blocks
 and the output layer to CUDA0. The input embedding remains CPU-mapped.
 The tested renderer's 2 GiB limit allows ggml to distribute the 4455.34 MiB
 of GPU weights across multiple allocations. See the [model-level comparisons](../../COMPATIBILITY.md#evidence-and-how-to-verify).
+
+## Verifying CUDA Graph replay
+
+The staged framework's VERSION file records whether its backend was built
+with CUDA Graph enabled. The trace program counts capture, instantiation,
+update and launch calls on a graph-enabled build. Build the trace against
+the SDK on the test machine and attach it only for the validation runs.
+
+```sh
+clang -std=c11 -dynamiclib -I"$NVK_CUDA_SDK/include" trace-graph-replay.c \
+    -L"$NVK_CUDA_SDK/bin" -lcudart -Wl,-rpath,"$NVK_CUDA_SDK/bin" -o "$TRACE_DYLIB"
+```
+
+Use the model command above with 20 generated tokens and set
+DYLD_INSERT_LIBRARIES to TRACE_DYLIB for that command. Use the same
+prompt and settings with GGML_CUDA_DISABLE_GRAPHS=1 for the control.
+Compare the generated text and the CUDA GRAPH TRACE summaries.
+The trace reports successful calls followed by total calls for each API.
 
 ## Testing individual operator paths
 

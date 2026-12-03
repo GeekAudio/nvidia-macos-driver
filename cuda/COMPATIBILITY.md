@@ -53,7 +53,9 @@ The Driver and Runtime share graph handles. An explicit or per-thread stream
 can capture cubin kernels, byte fills, device copies and asynchronous copies
 to or from SDK-allocated pinned host buffers. Captured standard events carry
 dependencies for forks and joins. Graph inspection reports node types,
-dependencies and the default edge annotations. Instantiation with flags zero
+dependencies and the default edge annotations. Kernel node queries report
+the supported cluster, cooperative launch and priority attributes.
+Instantiation with flags zero
 retains captured kernel arguments independently of the graph handle. Replay
 validates copy and fill ranges and kernel handles before submitting the graph
 in topological order to the shared GPU queue. Compatible updates replace the
@@ -75,7 +77,6 @@ host buffers must be SDK-allocated and pinned. Pageable transfers, external
 event nodes, device-side graph launch, node parameter setters and graph
 allocation nodes remain open. The cuDNN convolution paths currently upload
 their parameters from host staging and require separate capture support.
-Graph-enabled framework execution also requires separate validation.
 
 ### Device linking on the RTX 3080
 
@@ -137,7 +138,7 @@ The standalone legacy activation calls support FP32 sigmoid, ReLU, tanh, clipped
 
 ### Versioned Driver lookup
 
-The two Driver entry-point ABIs and the Runtime query share 104 versioned entries for 92 base names. The version thresholds match the published CUDA 12.9 function-pointer typedefs. For every entry, the resolved legacy and per-thread function pointers matched the exported symbols. The tested CUDA 12.9 client resolves the correct regular context and stream query signatures across version boundaries, launches a kernel using the per-thread default stream and checks 65 values and two guard words. The same client passed with the bundled and NVIDIA headers, each compiled for legacy and per-thread default streams. Queries for unavailable features and newer API versions return a null function pointer. From API version 12.4, `cuFuncGetParamInfo` reports parameter offsets and sizes from the loaded cubin. The Driver supports offset-only queries. The matching Runtime call resolves registered host functions. RTX 3080 checks read the vector kernel’s four parameters, the 1-, 2-, 3-, 4-, 5- and 8-byte arguments of the legacy launch fixture, and the pooling kernel’s 168-byte argument.
+The two Driver entry-point ABIs and the Runtime query share 105 versioned entries for 93 base names. The version thresholds match the published CUDA 12.9 function-pointer typedefs. For every entry, the resolved legacy and per-thread function pointers matched the exported symbols. The tested CUDA 12.9 client resolves the correct regular context and stream query signatures across version boundaries, launches a kernel using the per-thread default stream and checks 65 values and two guard words. The same client passed with the bundled and NVIDIA headers, each compiled for legacy and per-thread default streams. Queries for unavailable features and newer API versions return a null function pointer. From API version 12.4, `cuFuncGetParamInfo` reports parameter offsets and sizes from the loaded cubin. The Driver supports offset-only queries. The matching Runtime call resolves registered host functions. RTX 3080 checks read the vector kernel’s four parameters, the 1-, 2-, 3-, 4-, 5- and 8-byte arguments of the legacy launch fixture, and the pooling kernel’s 168-byte argument.
 
 ### Runtime launch and function-attribute boundary
 
@@ -164,6 +165,18 @@ The b12921 CUDA plugin and stock `llama-completion` ran Qwen3-8B Q4_K_M with the
 With all 36 transformer blocks and the output layer assigned to CUDA0 (`-ngl 37`), the same prompt produced the same six greedy tokens as the CPU control. The GPU held 4455.34 MiB of model weights and 36.00 MiB of KV cache. The CPU retained 333.84 MiB of mapped model weights, including the input embedding. Flash Attention was disabled. The ggml host buffer type obtains its per-allocation limit from the selected physical device. On this RTX 3080 the limit was 2 GiB, allowing the upstream planner to divide a 4,671,766,528-byte weight buffer at tensor boundaries. The adapted translation unit produced byte-identical PTX and sm_86 cubin compared with its upstream source. On a separate 12-token greedy run, both the CPU and CUDA backends answered “问：中国的首都是哪里？” with “中国的首都是北京。” and continued with the same follow-up question.
 
 A teacher-forced comparison used the same prefix at every position and compared all 151,936 logits against the CPU backend. With only the output layer on CUDA0 (`-ngl 1`) or with one additional transformer block (`-ngl 2`), the first five top tokens matched. At position six, the CPU selected ` Germany` (21.3372) ahead of ` France` (21.3164). The one-layer run selected ` France` and the two-layer run selected ` Italy`. The mean absolute differences across the vocabulary at that position were 0.1604 and 0.1599; all logits were finite. The output weight is Q6_K with shape 4096 × 151936. At full offload, all six top tokens matched and every logit was finite. Across all 911,616 score pairs, the mean absolute difference was 0.1473 and the maximum absolute difference was 1.1162. On the sixth token the GPU ranked Germany (21.5137) just above Italy (21.5068). Broad model accuracy and throughput require separate evaluation. [Graph and strict-link build instructions](tests/ggml-graph/README.md)
+
+A separate b12921 backend build with CUDA Graph enabled ran the same
+Qwen3-8B Q4_K_M model with 37/37 layers offloaded. The English and Chinese
+20-token greedy runs matched their CUDA Graph disabled controls byte for
+byte. Runtime API tracing measured three successful captures, three
+instantiations and 69 graph launches for English, and three captures, three
+instantiations and 81 launches for Chinese. The controls made zero calls
+to the traced capture and replay APIs. The Chinese test also matched with
+the upstream graph optimization switch enabled. These runs used context
+256, batch and microbatch 1, four CPU threads, the same private renderer,
+PDL disabled and Flash Attention disabled. They cover stable-shape decode.
+[Reproduction and trace source](tests/ggml-graph/README.md#verifying-cuda-graph-replay)
 
 The recorded RTX 3080 runs passed Driver API vector-add for lengths 1, 64, 65, and 4099 with intact guards. Those lengths also passed with an ELF cubin loaded from memory, an uncompressed NVIDIA cubin fatbin loaded from memory, and Clang-generated PTX loaded from memory. The imported GEMM fixture passed all four transpose combinations; all 399 elements matched the CPU reference exactly, including the initial-output contribution. Runtime vector-add passed the same four lengths. Runtime plus cuBLAS SGEMM passed nine N/T/C transpose pairs and its offset-pointer, padding, zero-K/zero-beta, bounds, and last-error checks. `cublasGemmEx` passed FP32, FP16, and BF16 input/output combinations across the supported transpose cases, with rounded outputs and guards. The new strided-batched entry points passed official CUDA-header tests; address overflow/final-range checks and colliding output batches were rejected before writes. The cuDNN 9 forward subset passed three numerical reference cases and negative/error checks. Backward-data and backward-filter using `ALGO_1` each passed two CPU-reference shapes with max absolute error 0, also with official cuDNN 9.28.1 headers; cases include batch/grouping, filter flip, beta-zero with NaN initial output, stride, padding, and dilation. The FP32 1x1 training check fits y = 3x from an initial weight of zero with a learning rate of 0.05. The GPU performs convolution and weight updates. The host computes the loss and output gradients. Across three runs the loss fell from 45 to 0.0439453125 at step 5, then to 2.84217e-13 at step 24. At step 25 the weight was exactly 3 and each of the four predictions matched its target exactly. The Clang host launch stub passed its 65-element check.
 

@@ -1002,6 +1002,22 @@ cudaError_t CUDARTAPI cudaGraphNodeGetType(cudaGraphNode_t node, enum cudaGraphN
     return remember_error(error);
 }
 
+cudaError_t CUDARTAPI cudaGraphKernelNodeGetAttribute(cudaGraphNode_t node, cudaKernelNodeAttrID attribute,
+                                                      cudaKernelNodeAttrValue *value)
+{
+    if (!value)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    CUkernelNodeAttrValue driver_value;
+    _Static_assert(sizeof(driver_value) == sizeof(*value), "CUDA kernel node attribute ABI");
+    error = from_driver(cuGraphKernelNodeGetAttribute(node, (CUkernelNodeAttrID)attribute, &driver_value));
+    if (error == cudaSuccess)
+        memcpy(value, &driver_value, sizeof(*value));
+    return remember_error(error);
+}
+
 cudaError_t CUDARTAPI cudaGraphInstantiateWithFlags(cudaGraphExec_t *exec, cudaGraph_t graph,
                                                     unsigned long long flags)
 {

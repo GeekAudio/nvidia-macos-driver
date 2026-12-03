@@ -48,11 +48,13 @@ def version(path):
                 if "=" in line and not line.lstrip().startswith("#"))
 
 
-def cache(path, key):
+def cache(path, key, default=None):
     prefix = key + ":"
     for line in path.read_text().splitlines():
         if line.startswith(prefix) and "=" in line:
             return line.split("=", 1)[1]
+    if default is not None:
+        return default
     raise RuntimeError("{} is missing {}".format(path.name, key))
 
 
@@ -108,7 +110,13 @@ def build_info(tools, backend, source):
     need(commit.group(1).lower() in LLAMA_COMMITS and number.group(1) == LLAMA_BUILD_NUMBER,
          "tools build identity must be b12921 / {} (got {} / {})".format(
              LLAMA_COMMIT_FULL[:8], commit.group(1), number.group(1)))
-    return digest(backend / "libggml-cuda.dylib"), commit.group(1), number.group(1)
+    graphs = cache(bc, "GGML_CUDA_GRAPHS", default="OFF").upper() in ("ON", "TRUE", "YES", "Y", "1")
+    imports = {line.split()[-1] for line in run(["nm", "-u", backend / "libggml-cuda.dylib"]).stdout.splitlines()
+               if line.strip()}
+    graph_imports = {"_cudaStreamBeginCapture", "_cudaStreamEndCapture", "_cudaGraphLaunch"}
+    need(graph_imports.issubset(imports) if graphs else not graph_imports.intersection(imports),
+         "CUDA Graph imports do not match the backend build configuration")
+    return digest(backend / "libggml-cuda.dylib"), commit.group(1), number.group(1), graphs
 
 
 def clean_env(pdl=False):
@@ -199,11 +207,12 @@ def relocate_sign(files, plugin, sdkname):
         run(["codesign", "--verify", "--strict", f])
 
 
-def write_manifest(stage, sdk, sdkv, plugin_sha, tools_commit, build_number, results, disable_pdl):
+def write_manifest(stage, sdk, sdkv, plugin_sha, tools_commit, build_number, results, disable_pdl, graphs):
     fields = ["sdk_root=" + sdk.name,
               "sdk_source_commit=" + sdkv.get("source_commit", "unknown"),
               "llama_tools_commit=" + tools_commit, "backend_build_sha256=" + plugin_sha,
               "llama_build_number=" + build_number,
+              "cuda_graphs=" + ("enabled" if graphs else "disabled"),
               "q4_pdl=" + ("0 (Q4_K checks only)" if disable_pdl else "default"),
               "plugin_alias=bin/libggml-cuda.so -> libggml-cuda.dylib"]
     fields.extend("{}={}".format(k, v) for k, v in results)
@@ -238,7 +247,7 @@ def main():
         need(sdk.name == raw_sdk.name and sdk.parent == output,
              "--sdk must be a versioned sibling under --output")
         sdkv = sdk_info(sdk)
-        plugin_sha, tools_commit, build_number = build_info(tools, backend, source)
+        plugin_sha, tools_commit, build_number, graphs = build_info(tools, backend, source)
         final = output / ("llama-cuda-b12921-" + sdk.name)
         need(not final.exists() and not final.is_symlink(), "refusing to overwrite " + final.name)
 
@@ -265,7 +274,7 @@ def main():
                         need(False, "stage symlink is broken or escapes its root")
             results = validate(stage, sdk, a.q4_disable_pdl, tools_commit, build_number)
             write_manifest(stage, sdk, sdkv, plugin_sha, tools_commit, build_number,
-                           results, a.q4_disable_pdl)
+                           results, a.q4_disable_pdl, graphs)
             need(not final.exists() and not final.is_symlink(), "refusing to overwrite " + final.name)
             stage.rename(final)
 

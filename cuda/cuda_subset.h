@@ -103,6 +103,22 @@ typedef struct CUgraphEdgeData_st {
     unsigned char reserved[5];
 } CUgraphEdgeData;
 
+typedef enum CUkernelNodeAttrID_enum {
+    CU_KERNEL_NODE_ATTRIBUTE_COOPERATIVE = 2,
+    CU_KERNEL_NODE_ATTRIBUTE_CLUSTER_DIMENSION = 4,
+    CU_KERNEL_NODE_ATTRIBUTE_PRIORITY = 8
+} CUkernelNodeAttrID;
+
+typedef union CUkernelNodeAttrValue_union {
+    char pad[64];
+    uint64_t alignment;
+    int cooperative;
+    int priority;
+    struct {
+        unsigned int x, y, z;
+    } clusterDim;
+} CUkernelNodeAttrValue;
+
 typedef enum CUgraphNodeType_enum {
     CU_GRAPH_NODE_TYPE_KERNEL = 0,
     CU_GRAPH_NODE_TYPE_MEMCPY = 1,
@@ -357,6 +373,8 @@ CUresult cuStreamGetCaptureInfo_v3(CUstream stream, CUstreamCaptureStatus *statu
     unsigned long long *id, CUgraph *graph, const CUgraphNode **dependencies,
     const CUgraphEdgeData **edge_data, size_t *count);
 CUresult cuGraphNodeGetType(CUgraphNode node, CUgraphNodeType *type);
+CUresult cuGraphKernelNodeGetAttribute(CUgraphNode node, CUkernelNodeAttrID attribute,
+                                       CUkernelNodeAttrValue *value);
 CUresult cuGraphInstantiateWithFlags(CUgraphExec *exec, CUgraph graph, unsigned long long flags);
 CUresult cuGraphLaunch(CUgraphExec exec, CUstream stream);
 CUresult cuGraphExecDestroy(CUgraphExec exec);

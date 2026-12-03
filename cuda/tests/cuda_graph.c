@@ -41,6 +41,16 @@ static void check_edges(cudaGraph_t graph, cudaGraphNode_t fork, cudaGraphNode_t
     for (size_t i = 0; i < count; ++i) {
         enum cudaGraphNodeType type;
         RT(cudaGraphNodeGetType(nodes[i], &type));
+        if (type == cudaGraphNodeTypeKernel) {
+            cudaKernelNodeAttrValue value;
+            memset(&value, 0xa5, sizeof(value));
+            RT(cudaGraphKernelNodeGetAttribute(nodes[i], cudaKernelNodeAttributeClusterDimension, &value));
+            ASSERT(!value.clusterDim.x && !value.clusterDim.y && !value.clusterDim.z);
+            RT(cudaGraphKernelNodeGetAttribute(nodes[i], cudaKernelNodeAttributeCooperative, &value));
+            ASSERT(value.cooperative == 0);
+            RT(cudaGraphKernelNodeGetAttribute(nodes[i], cudaKernelNodeAttributePriority, &value));
+            ASSERT(value.priority == 0);
+        }
         kernels += type == cudaGraphNodeTypeKernel;
         copies += type == cudaGraphNodeTypeMemcpy;
         fills += type == cudaGraphNodeTypeMemset;

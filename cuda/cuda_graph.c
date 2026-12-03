@@ -848,6 +848,31 @@ CUresult cuGraphNodeGetType(CUgraphNode handle, CUgraphNodeType *type)
     return CUDA_ERROR_INVALID_VALUE;
 }
 
+CUresult cuGraphKernelNodeGetAttribute(CUgraphNode node, CUkernelNodeAttrID attribute,
+                                       CUkernelNodeAttrValue *value)
+{
+    if (!value)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUgraphNodeType type;
+    CUresult result = cuGraphNodeGetType(node, &type);
+    if (result != CUDA_SUCCESS)
+        return result == CUDA_ERROR_INVALID_VALUE ? CUDA_ERROR_INVALID_HANDLE : result;
+    if (type != CU_GRAPH_NODE_TYPE_KERNEL)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    /* The recorder accepts ordinary launches on priority-zero streams.
+     * Ampere graph nodes have no configured cluster dimensions. */
+    switch (attribute) {
+    case CU_KERNEL_NODE_ATTRIBUTE_CLUSTER_DIMENSION:
+    case CU_KERNEL_NODE_ATTRIBUTE_COOPERATIVE:
+    case CU_KERNEL_NODE_ATTRIBUTE_PRIORITY:
+        *value = (CUkernelNodeAttrValue){0};
+        return CUDA_SUCCESS;
+    default:
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+}
+
 CUresult cuGraphInstantiateWithFlags(CUgraphExec *out, CUgraph handle, unsigned long long flags)
 {
     if (!out)

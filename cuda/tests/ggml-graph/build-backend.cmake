@@ -58,6 +58,10 @@ list(TRANSFORM defs PREPEND "-D")
 set(compile_flags -O2 -DNDEBUG -DGGML_BACKEND_DL -DGGML_CUDA_NO_VMM -DGGML_CUDA_NO_FA
     -DGGML_CUDA_NO_PEER_COPY ${defs} -I "${GGML_SOURCE_DIR}/include" -I "${GGML_SOURCE_DIR}/src"
     -I "${cuda_src}" -I "${NVML_INCLUDE}" -I "${CUBLAS_INCLUDE}")
+option(GGML_CUDA_GRAPHS "Enable the upstream CUDA Graph execution path" OFF)
+if(GGML_CUDA_GRAPHS)
+    list(APPEND compile_flags -DGGML_CUDA_USE_GRAPHS)
+endif()
 file(GLOB public_headers CONFIGURE_DEPENDS "${GGML_SOURCE_DIR}/include/*.h" "${GGML_SOURCE_DIR}/src/*.h")
 file(GLOB_RECURSE cuda_headers CONFIGURE_DEPENDS "${cuda_src}/*.cuh" "${cuda_src}/*.h" "${cuda_src}/*.hpp")
 set(objects)

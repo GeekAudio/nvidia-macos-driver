@@ -22,7 +22,8 @@ typedef enum nvk_cudnn_graph_op_kind {
     NVK_CUDNN_GRAPH_BATCHNORM_TRAINING = 7,
     NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD = 8,
     NVK_CUDNN_GRAPH_RESAMPLE_FORWARD = 9,
-    NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD = 10
+    NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD = 10,
+    NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD = 11
 } nvk_cudnn_graph_op_kind;
 
 typedef struct nvk_cudnn_tensor_view {
@@ -69,6 +70,13 @@ typedef struct nvk_cudnn_resample_view {
     int32_t post_padding[3];
 } nvk_cudnn_resample_view;
 
+typedef struct nvk_cudnn_feature_norm_view {
+    uint32_t axes;
+    uint32_t rows;
+    uint32_t elements;
+    bool is_rms;
+} nvk_cudnn_feature_norm_view;
+
 static inline size_t nvk_cudnn_index_width(cudnnDataType_t type)
 {
     switch (type) {
@@ -85,6 +93,8 @@ typedef struct nvk_cudnn_graph_node_view {
     /* Forward uses x, w -> y. Backward-data uses b, w -> dx. Backward-filter
      * uses x, b -> dw. Pointwise uses x, optional b -> y. Batchnorm uses
      * x, scale (b), bias (w), mean (dx), inverse stddev (dw) -> y.
+     * Feature normalization uses x, optional scale (b), optional bias (w),
+     * and epsilon -> y, with optional training statistics in dx and dw.
      * Batchnorm backward uses y for dx and the normalization_* views for
      * dy, dscale, and dbias. Resample uses x -> y and optional indices.
      * Resample backward uses b for dy, dx for the input gradient and may
@@ -109,6 +119,7 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_convolution_view convolution;
     nvk_cudnn_matmul_view matmul;
     nvk_cudnn_resample_view resample;
+    nvk_cudnn_feature_norm_view normalization;
     float alpha;
     float beta;
 

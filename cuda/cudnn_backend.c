@@ -1052,13 +1052,30 @@ static cudnnStatus_t validate_required_attributes(
         find_attribute(entry, CUDNN_ATTR_OPERATION_NORM_FWD_MODE)->values;
     const cudnnBackendNormFwdPhase_t phase = *(const cudnnBackendNormFwdPhase_t *)
         find_attribute(entry, CUDNN_ATTR_OPERATION_NORM_FWD_PHASE)->values;
-    if (mode != CUDNN_BATCH_NORM ||
-        (phase != CUDNN_NORM_FWD_INFERENCE && phase != CUDNN_NORM_FWD_TRAINING))
+    if (phase != CUDNN_NORM_FWD_INFERENCE && phase != CUDNN_NORM_FWD_TRAINING)
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    if (mode != CUDNN_BATCH_NORM && mode != CUDNN_LAYER_NORM && mode != CUDNN_RMS_NORM)
       return CUDNN_STATUS_NOT_SUPPORTED;
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_XDESC);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_YDESC);
+    size_t running_count = 0;
+    for (int name = CUDNN_ATTR_OPERATION_NORM_FWD_EXP_AVG_FACTOR_DESC;
+         name <= CUDNN_ATTR_OPERATION_NORM_FWD_OUTPUT_RUNNING_VAR_DESC; ++name)
+      running_count += find_attribute(entry, (cudnnBackendAttributeName_t)name) != NULL;
+    if (mode == CUDNN_LAYER_NORM || mode == CUDNN_RMS_NORM) {
+      REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_EPSILON_DESC);
+      const bool mean = find_attribute(entry, CUDNN_ATTR_OPERATION_NORM_FWD_MEAN_DESC) != NULL;
+      const bool inverse = find_attribute(entry, CUDNN_ATTR_OPERATION_NORM_FWD_INV_VARIANCE_DESC) != NULL;
+      const bool scale = find_attribute(entry, CUDNN_ATTR_OPERATION_NORM_FWD_SCALE_DESC) != NULL;
+      const bool bias = find_attribute(entry, CUDNN_ATTR_OPERATION_NORM_FWD_BIAS_DESC) != NULL;
+      if (running_count || (phase == CUDNN_NORM_FWD_INFERENCE && (mean || inverse)) ||
+          (mode == CUDNN_RMS_NORM && mean) || (mode == CUDNN_LAYER_NORM && bias && !scale))
+        return CUDNN_STATUS_BAD_PARAM;
+      break;
+    }
+
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_SCALE_DESC);
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_BIAS_DESC);
-    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_YDESC);
     if (phase == CUDNN_NORM_FWD_INFERENCE) {
       REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_MEAN_DESC);
       REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_INV_VARIANCE_DESC);
@@ -1067,10 +1084,6 @@ static cudnnStatus_t validate_required_attributes(
     } else {
       REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_EPSILON_DESC);
     }
-    size_t running_count = 0;
-    for (int name = CUDNN_ATTR_OPERATION_NORM_FWD_EXP_AVG_FACTOR_DESC;
-         name <= CUDNN_ATTR_OPERATION_NORM_FWD_OUTPUT_RUNNING_VAR_DESC; ++name)
-      running_count += find_attribute(entry, (cudnnBackendAttributeName_t)name) != NULL;
     if (running_count != 0 && (running_count != 5 || phase != CUDNN_NORM_FWD_TRAINING))
       return CUDNN_STATUS_BAD_PARAM;
     break;

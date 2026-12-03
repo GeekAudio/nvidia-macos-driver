@@ -1008,16 +1008,25 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
         }
         break;
     case CUDNN_BACKEND_OPERATION_NORM_FORWARD_DESCRIPTOR: {
+        const void *mode_value = NULL;
+        int64_t mode_count = 0;
+        status = get_required_attribute(descriptor,
+            CUDNN_ATTR_OPERATION_NORM_FWD_MODE, CUDNN_TYPE_NORM_MODE,
+            &mode_value, &mode_count);
+        if (status != CUDNN_STATUS_SUCCESS || mode_count != 1)
+            return CUDNN_STATUS_BAD_PARAM;
+        const cudnnBackendNormMode_t mode =
+            *(const cudnnBackendNormMode_t *)mode_value;
         const void *phase_value = NULL;
         int64_t phase_count = 0;
         status = get_required_attribute(descriptor, CUDNN_ATTR_OPERATION_NORM_FWD_PHASE,
             CUDNN_TYPE_NORM_FWD_PHASE, &phase_value, &phase_count);
         if (status != CUDNN_STATUS_SUCCESS || phase_count != 1)
             return CUDNN_STATUS_BAD_PARAM;
-        const bool training = *(const cudnnBackendNormFwdPhase_t *)phase_value == CUDNN_NORM_FWD_TRAINING;
-        node->view.op_kind = training ? NVK_CUDNN_GRAPH_BATCHNORM_TRAINING
-                                      : NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE;
-        const cudnnBackendAttributeName_t attributes[NVK_CUDNN_GRAPH_TENSOR_ROLES] = {
+        const cudnnBackendNormFwdPhase_t phase =
+            *(const cudnnBackendNormFwdPhase_t *)phase_value;
+        const bool training = phase == CUDNN_NORM_FWD_TRAINING;
+        const cudnnBackendAttributeName_t attributes[] = {
             CUDNN_ATTR_OPERATION_NORM_FWD_XDESC,
             CUDNN_ATTR_OPERATION_NORM_FWD_SCALE_DESC,
             CUDNN_ATTR_OPERATION_NORM_FWD_BIAS_DESC,
@@ -1030,14 +1039,51 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
             CUDNN_ATTR_OPERATION_NORM_FWD_INPUT_RUNNING_VAR_DESC,
             CUDNN_ATTR_OPERATION_NORM_FWD_OUTPUT_RUNNING_MEAN_DESC,
             CUDNN_ATTR_OPERATION_NORM_FWD_OUTPUT_RUNNING_VAR_DESC};
-        size_t role_count = training ? NVK_CUDNN_GRAPH_TENSOR_ROLES : 6;
-        for (size_t i = 0; i < role_count; ++i) {
-            status = get_one_descriptor(descriptor, attributes[i], &tensor_descriptors[i]);
-            const bool optional = training && (i == 4 || i == 5 || i >= 7);
-            if (status == CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED && optional)
-                continue;
-            if (status != CUDNN_STATUS_SUCCESS)
-                return status;
+        if (mode == CUDNN_BATCH_NORM) {
+            node->view.op_kind = training ? NVK_CUDNN_GRAPH_BATCHNORM_TRAINING
+                                          : NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE;
+            size_t role_count = training
+                                    ? sizeof(attributes) / sizeof(attributes[0])
+                                    : 6;
+            for (size_t i = 0; i < role_count; ++i) {
+                status = get_one_descriptor(descriptor, attributes[i],
+                                            &tensor_descriptors[i]);
+                const bool optional = training && (i == 4 || i == 5 || i >= 7);
+                if (status == CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED && optional)
+                    continue;
+                if (status != CUDNN_STATUS_SUCCESS)
+                    return status;
+            }
+        } else if (mode == CUDNN_LAYER_NORM || mode == CUDNN_RMS_NORM) {
+            if (phase != CUDNN_NORM_FWD_INFERENCE &&
+                phase != CUDNN_NORM_FWD_TRAINING)
+                return CUDNN_STATUS_NOT_SUPPORTED;
+            node->view.op_kind = NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD;
+            node->view.normalization.is_rms = mode == CUDNN_RMS_NORM;
+            for (size_t role = 0; role < 12; ++role) {
+                status = get_one_descriptor(descriptor, attributes[role],
+                                            &tensor_descriptors[role]);
+                const bool required = role == 0 || role == 3 || role == 6;
+                const bool optional = !required &&
+                    ((role == 1 || role == 2) ||
+                     role == 4 || role == 5 || role >= 7);
+                if (status == CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED && optional)
+                    continue;
+                if (status != CUDNN_STATUS_SUCCESS)
+                    return status;
+            }
+            if (!training && (tensor_descriptors[4] || tensor_descriptors[5]))
+                return CUDNN_STATUS_BAD_PARAM;
+            if (mode == CUDNN_RMS_NORM && tensor_descriptors[4])
+                return CUDNN_STATUS_BAD_PARAM;
+            for (size_t role = 7; role < 12; ++role)
+                if (tensor_descriptors[role])
+                    return CUDNN_STATUS_BAD_PARAM;
+            if (mode == CUDNN_LAYER_NORM && !tensor_descriptors[1] &&
+                tensor_descriptors[2])
+                return CUDNN_STATUS_BAD_PARAM;
+        } else {
+            return CUDNN_STATUS_NOT_SUPPORTED;
         }
         break;
     }
@@ -1123,14 +1169,18 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
         if (!tensor_descriptors[role])
             continue;
         nvk_cudnn_tensor_view tensor = {0};
+        const bool feature_norm =
+            node->view.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD;
         status = read_tensor(tensor_descriptors[role], role == NVK_CUDNN_GRAPH_RESAMPLE_INDEX,
                              resample || convolution_descriptor != NULL ||
-                             node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE, &tensor);
+                             node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE ||
+                             feature_norm, &tensor);
         if (status != CUDNN_STATUS_SUCCESS)
             return status;
         const bool host_scalar =
             (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING && (role == 6 || role == 7)) ||
-            (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD && role == 6);
+            (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD && role == 6) ||
+            (feature_norm && role == 6);
         if (tensor.is_by_value != host_scalar)
             return CUDNN_STATUS_NOT_SUPPORTED;
         struct cudnnBackendDescriptorStruct *tensor_entry = NULL;
@@ -1231,6 +1281,233 @@ static cudnnStatus_t validate_pointwise_node(const nvk_cudnn_graph_node_view *no
     }
     if (!binary && node->nan_propagation != 0 && node->nan_propagation != 1)
         return CUDNN_STATUS_NOT_SUPPORTED;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static bool feature_norm_broadcast_dimension(
+    const nvk_cudnn_tensor_view *tensor, int reference_rank, int axis,
+    int64_t *dimension_out)
+{
+    if (!tensor || !tensor->present || tensor->rank > reference_rank ||
+        axis < 0 || axis >= reference_rank || !dimension_out)
+        return false;
+    int leading_ones = reference_rank - tensor->rank;
+    *dimension_out = axis < leading_ones
+                         ? 1
+                         : tensor->dimensions[axis - leading_ones];
+    return true;
+}
+
+static bool feature_norm_statistics_match(
+    const nvk_cudnn_tensor_view *statistics,
+    const nvk_cudnn_tensor_view *x, uint32_t axes)
+{
+    if (!statistics->present)
+        return true;
+    if (statistics->data_type != CUDNN_DATA_FLOAT ||
+        statistics->rank > x->rank ||
+        !tensor_has_nonoverlapping_positive_strides(statistics))
+        return false;
+    if (statistics->rank == x->rank) {
+        for (int axis = 0; axis < x->rank; ++axis) {
+            int64_t expected = (axes & (UINT32_C(1) << axis))
+                                   ? 1
+                                   : x->dimensions[axis];
+            if (statistics->dimensions[axis] != expected)
+                return false;
+        }
+        return true;
+    }
+
+    size_t stat_axis = 0;
+    for (int axis = 0; axis < x->rank; ++axis) {
+        if (axes & (UINT32_C(1) << axis))
+            continue;
+        if (stat_axis >= (size_t)statistics->rank ||
+            statistics->dimensions[stat_axis] != x->dimensions[axis])
+            return false;
+        ++stat_axis;
+    }
+    return stat_axis == (size_t)statistics->rank;
+}
+
+static bool feature_norm_parameter_matches(
+    const nvk_cudnn_tensor_view *parameter,
+    const nvk_cudnn_tensor_view *x, uint32_t axes, bool bias)
+{
+    if (!parameter->present)
+        return true;
+    if (parameter->rank > x->rank)
+        return false;
+    nvk_cudnn_tensor_view non_broadcast = *parameter;
+    for (int axis = 0; axis < non_broadcast.rank; ++axis)
+        if (non_broadcast.dimensions[axis] > 1 &&
+            non_broadcast.strides[axis] == 0)
+            non_broadcast.dimensions[axis] = 1;
+    if (!tensor_has_nonoverlapping_positive_strides(&non_broadcast))
+        return false;
+    for (int axis = 0; axis < x->rank; ++axis) {
+        int64_t dimension = 0;
+        if (!feature_norm_broadcast_dimension(parameter, x->rank, axis,
+                                              &dimension) ||
+            (dimension != 1 && dimension != x->dimensions[axis]))
+            return false;
+        if (bias && dimension != 1 &&
+            !(axes & (UINT32_C(1) << axis)))
+            return false;
+    }
+    return true;
+}
+
+static bool feature_norm_infer_axes_from_statistics(
+    const nvk_cudnn_tensor_view *statistics,
+    const nvk_cudnn_tensor_view *x, uint32_t *axes_out)
+{
+    if (!statistics->present || statistics->rank > x->rank || !axes_out ||
+        statistics->data_type != CUDNN_DATA_FLOAT)
+        return false;
+    if (statistics->rank == x->rank) {
+        uint32_t axes = 0;
+        for (int axis = 0; axis < x->rank; ++axis) {
+            int64_t dimension = statistics->dimensions[axis];
+            if (dimension == 1 && x->dimensions[axis] > 1)
+                axes |= UINT32_C(1) << axis;
+            else if (dimension != x->dimensions[axis])
+                return false;
+        }
+        if (!axes)
+            return false;
+        *axes_out = axes;
+        return true;
+    }
+
+    const uint32_t axis_limit = UINT32_C(1) << x->rank;
+    uint32_t selected_axes = 0;
+    bool found = false;
+    for (uint32_t candidate = 1; candidate < axis_limit; ++candidate) {
+        int non_normalized = 0;
+        for (int axis = 0; axis < x->rank; ++axis)
+            non_normalized += (candidate & (UINT32_C(1) << axis)) == 0;
+        if (non_normalized != statistics->rank)
+            continue;
+        size_t stat_axis = 0;
+        bool matches = true;
+        for (int axis = 0; axis < x->rank; ++axis) {
+            if (candidate & (UINT32_C(1) << axis))
+                continue;
+            if (statistics->dimensions[stat_axis++] != x->dimensions[axis]) {
+                matches = false;
+                break;
+            }
+        }
+        if (!matches)
+            continue;
+        if (found)
+            return false;
+        found = true;
+        selected_axes = candidate;
+    }
+    if (!found)
+        return false;
+    *axes_out = selected_axes;
+    return true;
+}
+
+static cudnnStatus_t validate_feature_norm_node(
+    nvk_cudnn_graph_node_view *node)
+{
+    const nvk_cudnn_tensor_view *x = &node->x;
+    const nvk_cudnn_tensor_view *y = &node->y;
+    if (!x->present || !y->present || x->rank < 2 || x->rank > 5 ||
+        y->rank != x->rank || !nvk_cudnn_float_storage_bytes(x->data_type) ||
+        !nvk_cudnn_float_storage_bytes(y->data_type) ||
+        !tensor_has_nonoverlapping_positive_strides(x) ||
+        !tensor_has_nonoverlapping_positive_strides(y))
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    for (int axis = 0; axis < x->rank; ++axis) {
+        if (x->dimensions[axis] > UINT32_MAX ||
+            y->dimensions[axis] > UINT32_MAX)
+            return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+        if (x->dimensions[axis] != y->dimensions[axis])
+            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    }
+    if (!node->epsilon.present || !node->epsilon.is_by_value ||
+        node->epsilon.data_type != CUDNN_DATA_FLOAT)
+        return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+
+    if (node->op_kind != NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD)
+        return CUDNN_STATUS_BAD_PARAM;
+    if (!node->normalization.is_rms && node->w.present && !node->b.present) {
+        return CUDNN_STATUS_BAD_PARAM;
+    }
+
+    uint32_t axes = 0;
+    if (node->b.present) {
+        if (node->b.rank > x->rank)
+            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+        for (int axis = 0; axis < x->rank; ++axis) {
+            int64_t dimension = 0;
+            if (!feature_norm_broadcast_dimension(&node->b, x->rank, axis,
+                                                  &dimension) ||
+                (dimension != 1 && dimension != x->dimensions[axis]))
+                return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+            if (dimension > 1)
+                axes |= UINT32_C(1) << axis;
+        }
+        if (!axes)
+            return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    } else if (node->dx.present || node->dw.present) {
+        uint32_t mean_axes = 0;
+        uint32_t inverse_axes = 0;
+        if (node->dx.present &&
+            !feature_norm_infer_axes_from_statistics(&node->dx, x, &mean_axes))
+            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+        if (node->dw.present &&
+            !feature_norm_infer_axes_from_statistics(&node->dw, x,
+                                                     &inverse_axes))
+            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+        axes = mean_axes ? mean_axes : inverse_axes;
+        if (mean_axes && inverse_axes && mean_axes != inverse_axes)
+            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    } else {
+        int nonunit_axes = 0;
+        for (int axis = 1; axis < x->rank; ++axis) {
+            if (x->dimensions[axis] > 1) {
+                axes |= UINT32_C(1) << axis;
+                nonunit_axes++;
+            }
+        }
+        if (nonunit_axes == 0) {
+            axes = UINT32_C(1) << (x->rank - 1);
+        } else if (nonunit_axes != 1) {
+            return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+        }
+    }
+
+    if (!axes)
+        return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    if (!feature_norm_parameter_matches(&node->b, x, axes, false) ||
+        !feature_norm_parameter_matches(&node->w, x, axes, true))
+        return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    if (!feature_norm_statistics_match(&node->dx, x, axes) ||
+        !feature_norm_statistics_match(&node->dw, x, axes))
+        return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    uint64_t rows = 1;
+    uint64_t elements = 1;
+    for (int axis = 0; axis < x->rank; ++axis) {
+        uint64_t *product = (axes & (UINT32_C(1) << axis))
+                                ? &elements
+                                : &rows;
+        uint64_t dimension = (uint64_t)x->dimensions[axis];
+        if (*product > UINT32_MAX / dimension)
+            return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+        *product *= dimension;
+    }
+    if (rows == 0 || elements == 0)
+        return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    node->normalization.axes = axes;
+    node->normalization.rows = (uint32_t)rows;
+    node->normalization.elements = (uint32_t)elements;
     return CUDNN_STATUS_SUCCESS;
 }
 
@@ -1486,6 +1763,12 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
             for (size_t i = 0; i < sizeof(optional_roles) / sizeof(optional_roles[0]); ++i)
                 if (node->tensor_indices[optional_roles[i]] >= 0)
                     output_roles[output_count++] = optional_roles[i];
+        } else if (node->view.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD) {
+            output_roles[output_count++] = 3;
+            if (node->tensor_indices[4] >= 0)
+                output_roles[output_count++] = 4;
+            if (node->tensor_indices[5] >= 0)
+                output_roles[output_count++] = 5;
         } else if (node->view.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_FORWARD) {
             output_roles[output_count++] = 3;
             if (node->tensor_indices[NVK_CUDNN_GRAPH_RESAMPLE_INDEX] >= 0)
@@ -1511,6 +1794,8 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
             candidate.tensors[tensor_index].producer = (int)node_index;
             candidate.tensors[tensor_index].allow_unconsumed =
                 (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING &&
+                 output_roles[output_index] != 3) ||
+                (node->view.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD &&
                  output_roles[output_index] != 3) ||
                 output_roles[output_index] == NVK_CUDNN_GRAPH_RESAMPLE_INDEX;
         }
@@ -1561,6 +1846,14 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
             input_roles[input_count++] = 2;
             input_roles[input_count++] = 4;
             input_roles[input_count++] = 5;
+            break;
+        case NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD:
+            input_roles[input_count++] = 0;
+            if (node->tensor_indices[1] >= 0)
+                input_roles[input_count++] = 1;
+            if (node->tensor_indices[2] >= 0)
+                input_roles[input_count++] = 2;
+            input_roles[input_count++] = 6;
             break;
         case NVK_CUDNN_GRAPH_RESAMPLE_FORWARD:
             input_roles[input_count++] = 0;
@@ -1705,6 +1998,8 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
                  node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING ||
                  node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD)
             status = validate_batchnorm_node(&node->view);
+        else if (node->view.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD)
+            status = validate_feature_norm_node(&node->view);
         else if (node->view.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_FORWARD ||
                  node->view.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD)
             status = validate_resample_node(&node->view);

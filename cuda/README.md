@@ -134,6 +134,18 @@ same descriptors used for the Backend examples.
 
 The Backend C subset compiles operation descriptors into a UID-linked dependency graph, so callers may supply operations out of execution order. Supported nodes include FP32/FP16/BF16 convolution forward/backward-data/backward-filter, FP32 matmul, batch normalization inference and training (forward and backward), and pointwise ADD/MUL/ReLU. Convolution uses rank-4 and rank-5 data with positive nonoverlapping strides, packed OIHW/OHWI or OIDHW/ODHWI filters, FP32 accumulation, independent pre/post padding and groups inferred from shapes. The Backend API can write an FP32 output or gradient from FP16 or BF16 sources. Matmul accepts rank 2–4 FP32 tensors, row- or column-major last-two-axis layouts with positive strides and optional pitch, and batch broadcasting on leading axes. The actual tensor element spans and pointer ranges are checked; overlapping output layouts, unsupported shapes, aliases, and out-of-range spans are rejected. Pointwise ADD/MUL/ReLU supports rank-3 through rank-5 outputs with nonoverlapping strides, broadcast inputs and independently declared FP32, FP16 or BF16 storage. Heuristic A and INSTANT return the one implemented engine configuration (global index 0). Plans report workspace size and computed virtual intermediate UIDs; workspace holds aligned virtual-tensor storage, while operations needing additional scratch are not admitted. Variant packs map external UIDs to device pointers and supply workspace for virtual UIDs. Dynamic shapes and run-only intermediate plans are not supported.
 
+### cuDNN LayerNorm and RMSNorm
+
+The Backend C graph API supports LayerNorm and RMSNorm forward in inference
+and training. The kernels use FP32 arithmetic and accept FP32, FP16, and
+BF16 data. Training can return FP32 statistics. Each operation runs on the
+cuDNN handle stream and can be captured into a CUDA Graph.
+
+Use `make -C cuda test-cudnn-norm` or the SDK's `bin/cudnn_norm` to run the
+Backend checks. The SDK loads the bundled norm cubin by default.
+`NVK_CUDNN_NORM_FORWARD_CUBIN` overrides that image path.
+[Normalization graph support](COMPATIBILITY.md#cudnn-layernorm-and-rmsnorm-forward)
+
 ### Using the NVIDIA cuDNN C++ Frontend
 
 The [native C++ example](tests/cudnn_frontend.cpp) uses NVIDIA cuDNN Frontend v1.33.0 to validate and execute FP32 convolution+bias+ReLU, FP16/BF16 2D and 3D convolution forward and gradients, and FP32 batched matmul+bias+ReLU through heuristic plans. It selects the macOS Runtime and cuDNN libraries linked to the application through the Frontend's dynamic-loading interface. The CUDA Runtime and cuDNN version queries identify the reference ABIs (12.9 and 9.28.1). Supported features are listed in [the compatibility matrix](COMPATIBILITY.md). It also captures mixed precision convolution, bias ADD, broadcast MUL and ReLU as four CUDA Graph nodes. The same client exercises `Graph::batchnorm_inference` with four-dimensional FP32 data feeding ReLU and standalone five-dimensional FP32 data. It also verifies `Graph::batchnorm` training forward, optional running statistics and `Graph::batchnorm_backward` consuming saved statistics in the same plan.

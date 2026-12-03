@@ -70,6 +70,7 @@ typedef struct prepared_graph_node {
   cudnnConvolutionDescriptor_t convolution;
   pointwise_arguments pointwise;
   matmul_arguments matmul;
+  nvk_cudnn_norm_forward_params norm_forward;
   double epsilon, momentum;
 } prepared_graph_node;
 
@@ -428,6 +429,176 @@ static bool multiply_size(size_t left, size_t right, size_t *product)
     return false;
   *product = left * right;
   return true;
+}
+
+static bool norm_storage_type(cudnnDataType_t type)
+{
+  return type == CUDNN_DATA_FLOAT || type == CUDNN_DATA_HALF ||
+         type == CUDNN_DATA_BFLOAT16;
+}
+
+static bool tensor_axis_strides(const nvk_cudnn_tensor_view *tensor,
+                                const nvk_cudnn_tensor_view *input,
+                                uint64_t strides[5])
+{
+  if (!tensor->present || tensor->rank <= 0 || tensor->rank > input->rank)
+    return false;
+  const int leading_axes = input->rank - tensor->rank;
+  for (int axis = 0; axis < input->rank; ++axis) {
+    const int tensor_axis = axis - leading_axes;
+    if (tensor_axis < 0) {
+      strides[axis] = 0;
+      continue;
+    }
+    const int64_t dimension = tensor->dimensions[tensor_axis];
+    const int64_t stride = tensor->strides[tensor_axis];
+    if ((dimension != 1 && dimension != input->dimensions[axis]) ||
+        stride < 0)
+      return false;
+    strides[axis] = dimension == 1 && input->dimensions[axis] != 1
+                        ? 0u : (uint64_t)stride;
+  }
+  return true;
+}
+
+static bool statistic_axis_strides(const nvk_cudnn_tensor_view *tensor,
+                                   const nvk_cudnn_tensor_view *input,
+                                   uint32_t axes, uint64_t strides[5])
+{
+  if (!tensor->present || tensor->data_type != CUDNN_DATA_FLOAT ||
+      tensor->rank <= 0 || tensor->rank > input->rank)
+    return false;
+  int outer_axes = 0;
+  for (int axis = 0; axis < input->rank; ++axis)
+    if ((axes & (1u << axis)) == 0)
+      ++outer_axes;
+  if (tensor->rank != input->rank && tensor->rank != outer_axes)
+    return false;
+
+  int tensor_axis = 0;
+  for (int axis = 0; axis < input->rank; ++axis) {
+    if (tensor->rank == input->rank) {
+      const int64_t stride = tensor->strides[tensor_axis];
+      const int64_t expected = (axes & (1u << axis))
+                                   ? 1 : input->dimensions[axis];
+      if (tensor->dimensions[axis] != expected || stride < 0)
+        return false;
+      strides[axis] = (uint64_t)stride;
+      ++tensor_axis;
+    } else if ((axes & (1u << axis)) == 0) {
+      const int64_t stride = tensor->strides[tensor_axis];
+      if (tensor->dimensions[tensor_axis] != input->dimensions[axis])
+        return false;
+      if (stride < 0)
+        return false;
+      strides[axis] = (uint64_t)stride;
+      ++tensor_axis;
+    } else {
+      strides[axis] = 0;
+    }
+  }
+  return tensor_axis == tensor->rank;
+}
+
+static cudnnStatus_t prepare_norm_forward_arguments(
+    const nvk_cudnn_graph_node_view *node,
+    const graph_tensor_binding *bindings, size_t binding_count,
+    nvk_cudnn_norm_forward_params *params)
+{
+  const nvk_cudnn_tensor_view *x = &node->x;
+  const nvk_cudnn_tensor_view *y = &node->y;
+  const uint32_t rank = (uint32_t)x->rank;
+  if (!x->present || !y->present || x->is_by_value || y->is_by_value ||
+      x->rank < 2 || x->rank > 5 || y->rank != x->rank ||
+      !norm_storage_type(x->data_type) || !norm_storage_type(y->data_type) ||
+      !node->epsilon.present || !node->epsilon.is_by_value ||
+      node->epsilon.data_type != CUDNN_DATA_FLOAT)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (node->workspace_size != 0)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+
+  const uint32_t axes = node->normalization.axes;
+  const uint32_t valid_axes = (1u << rank) - 1u;
+  if (axes == 0 || (axes & ~valid_axes) != 0 ||
+      node->normalization.rows == 0 || node->normalization.elements == 0)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  size_t expected_rows = 1;
+  size_t expected_elements = 1;
+  for (uint32_t axis = 0; axis < rank; ++axis) {
+    const int64_t dim = x->dimensions[axis];
+    if (dim <= 0 || (uint64_t)dim > UINT32_MAX ||
+        y->dimensions[axis] != dim || x->strides[axis] < 0 ||
+        y->strides[axis] < 0)
+      return CUDNN_STATUS_BAD_PARAM;
+    size_t *product = (axes & (1u << axis))
+                          ? &expected_elements : &expected_rows;
+    if (!multiply_size(*product, (size_t)dim, product) ||
+        *product > UINT32_MAX)
+      return CUDNN_STATUS_NOT_SUPPORTED;
+  }
+  if (expected_rows != node->normalization.rows ||
+      expected_elements != node->normalization.elements)
+    return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+
+  memset(params, 0, sizeof(*params));
+  params->addresses[NVK_CUDNN_NORM_X] =
+      (uint64_t)(uintptr_t)resolve_tensor(bindings, binding_count, x);
+  params->addresses[NVK_CUDNN_NORM_Y] =
+      (uint64_t)(uintptr_t)resolve_tensor(bindings, binding_count, y);
+  if (!params->addresses[NVK_CUDNN_NORM_X] ||
+      !params->addresses[NVK_CUDNN_NORM_Y])
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+
+  params->rank = rank;
+  params->axes = axes;
+  params->rows = node->normalization.rows;
+  params->elements = node->normalization.elements;
+  params->is_rms = node->normalization.is_rms ? 1u : 0u;
+  params->types[0] = (uint32_t)x->data_type;
+  params->types[1] = (uint32_t)y->data_type;
+  params->types[2] = node->b.present ? (uint32_t)node->b.data_type
+                                    : (uint32_t)x->data_type;
+  params->types[3] = node->w.present ? (uint32_t)node->w.data_type
+                                    : (uint32_t)x->data_type;
+  for (uint32_t axis = 0; axis < rank; ++axis) {
+    params->dims[axis] = (uint32_t)x->dimensions[axis];
+    params->strides[NVK_CUDNN_NORM_X][axis] = (uint64_t)x->strides[axis];
+    params->strides[NVK_CUDNN_NORM_Y][axis] = (uint64_t)y->strides[axis];
+  }
+
+  const nvk_cudnn_tensor_view *affine_views[] = {&node->b, &node->w};
+  const uint32_t affine_roles[] = {NVK_CUDNN_NORM_SCALE, NVK_CUDNN_NORM_BIAS};
+  for (size_t index = 0; index < 2; ++index) {
+    const nvk_cudnn_tensor_view *tensor = affine_views[index];
+    if (!tensor->present)
+      continue;
+    if (tensor->is_by_value || !norm_storage_type(tensor->data_type) ||
+        !tensor_axis_strides(tensor, x, params->strides[affine_roles[index]]))
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    params->addresses[affine_roles[index]] = (uint64_t)(uintptr_t)
+        resolve_tensor(bindings, binding_count, tensor);
+    if (!params->addresses[affine_roles[index]])
+      return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  }
+
+  const nvk_cudnn_tensor_view *statistics[] = {&node->dx, &node->dw};
+  const uint32_t statistic_roles[] = {
+      NVK_CUDNN_NORM_MEAN, NVK_CUDNN_NORM_INV_STDDEV};
+  for (size_t index = 0; index < 2; ++index) {
+    const nvk_cudnn_tensor_view *tensor = statistics[index];
+    if (!tensor->present)
+      continue;
+    if (tensor->is_by_value ||
+        !statistic_axis_strides(tensor, x, axes,
+                                params->strides[statistic_roles[index]]))
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    params->addresses[statistic_roles[index]] = (uint64_t)(uintptr_t)
+        resolve_tensor(bindings, binding_count, tensor);
+    if (!params->addresses[statistic_roles[index]])
+      return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  }
+  return CUDNN_STATUS_SUCCESS;
 }
 
 static bool tensor_element_stride(const nvk_cudnn_tensor_view *tensor,
@@ -992,6 +1163,9 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
   case NVK_CUDNN_GRAPH_BATCHNORM_TRAINING:
   case NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD:
     return CUDNN_STATUS_SUCCESS; // All tensor geometry was checked at plan creation.
+  case NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD:
+    return node->workspace_size == 0 ? CUDNN_STATUS_SUCCESS
+                                     : CUDNN_STATUS_NOT_SUPPORTED;
   case NVK_CUDNN_GRAPH_MATMUL:
     return make_matmul_arguments(node, &prepared->matmul);
   default:
@@ -1037,6 +1211,11 @@ static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
     if (node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING ||
         node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD) {
       status = nvk_cudnn_batchnorm_training_prepare(handle);
+      if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    }
+    if (node.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD) {
+      status = nvk_cudnn_graph_norm_forward_prepare(handle);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
@@ -1239,6 +1418,9 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
   case NVK_CUDNN_GRAPH_BATCHNORM_TRAINING:
   case NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD:
     return execute_batchnorm_training(handle, node, prepared, bindings, binding_count);
+  case NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD:
+    return nvk_cudnn_graph_norm_forward_launch(handle,
+                                               &prepared->norm_forward);
   case NVK_CUDNN_GRAPH_MATMUL:
     return execute_matmul(blas, node, &prepared->matmul, bindings,
                           binding_count);
@@ -1383,6 +1565,14 @@ static cudnnStatus_t nvk_cudnn_backend_execute_impl(
       }
       prepared[index].epsilon = epsilon;
       prepared[index].momentum = momentum;
+    }
+    if (node.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD) {
+      status = prepare_norm_forward_arguments(
+          &node, bindings, binding_count, &prepared[index].norm_forward);
+      if (status != CUDNN_STATUS_SUCCESS)
+        goto cleanup;
+      prepared[index].norm_forward.epsilon =
+          (float)prepared[index].epsilon;
     }
   }
 

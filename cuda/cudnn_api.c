@@ -12,6 +12,7 @@
 #include "kernels/cudnn/conv3d_abi.h"
 #include "kernels/cudnn/conv_bias_abi.h"
 #include "kernels/cublaslt/gemm_type_codes.h"
+#include "kernels/cudnn/norm_forward_abi.h"
 #include "kernels/cudnn/softmax_f32_abi.h"
 
 #include <dlfcn.h>
@@ -107,6 +108,8 @@ struct cudnnContext {
   CUfunction bn_training_function;
   CUmodule bn_graph_module;
   CUfunction bn_graph_function;
+  CUmodule norm_forward_module;
+  CUfunction norm_forward_function;
   cublasHandle_t matmul_handle;
   cudaStream_t stream;
   struct cudnnContext *next;
@@ -505,7 +508,7 @@ static void fill_conv_params(nvk_cudnn_conv2d_params *params, const void *x,
   memcpy(&params->beta, beta, sizeof(params->beta));
 }
 
-static CUresult load_conv_function(CUmodule module, const char *entry,
+static CUresult load_single_parameter_kernel(CUmodule module, const char *entry,
                                    size_t expected_bytes, CUfunction *function) {
   CUresult result = cuModuleGetFunction(function, module, entry);
   uint32_t count;
@@ -584,7 +587,7 @@ static cudnnStatus_t convolution_function(cudnnHandle_t handle,
                                   : handle->strided_forward) + index;
   if (!*cached) {
     CUfunction loaded = NULL;
-    CUresult result = load_conv_function(
+    CUresult result = load_single_parameter_kernel(
         backward ? handle->backward_module : handle->module,
         entries[backward][index], sizeof(nvk_cudnn_conv2d_strided_params), &loaded);
     if (result != CUDA_SUCCESS)
@@ -718,7 +721,7 @@ static cudnnStatus_t ensure_volume_convolution(
   CUfunction *cached = &handle->volume_convolution_functions[direction][index];
   if (!*cached) {
     CUfunction loaded = NULL;
-    CUresult result = load_conv_function(handle->volume_convolution_module,
+    CUresult result = load_single_parameter_kernel(handle->volume_convolution_module,
         entries[direction][index], sizeof(nvk_cudnn_conv3d_params), &loaded);
     if (result != CUDA_SUCCESS)
       return result == CUDA_ERROR_NOT_FOUND ? CUDNN_STATUS_NOT_SUPPORTED
@@ -811,7 +814,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreate(cudnnHandle_t *handle_out) {
   }
   result = cuModuleLoad(&handle->module, path);
   if (result == CUDA_SUCCESS)
-    result = load_conv_function(handle->module, CUDNN_KERNEL_NAME,
+    result = load_single_parameter_kernel(handle->module, CUDNN_KERNEL_NAME,
                                 sizeof(nvk_cudnn_conv2d_params), &handle->function);
   if (result != CUDA_SUCCESS) {
     if (handle->module)
@@ -888,6 +891,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
                                   : CUDA_SUCCESS;
   CUresult graph_bn_cleanup = handle->bn_graph_module
       ? cuModuleUnload(handle->bn_graph_module) : CUDA_SUCCESS;
+  CUresult norm_forward_cleanup = handle->norm_forward_module
+      ? cuModuleUnload(handle->norm_forward_module) : CUDA_SUCCESS;
   CUresult resample_cleanup = CUDA_SUCCESS;
   for (size_t i = 0; i < sizeof(handle->resample_modules) / sizeof(handle->resample_modules[0]); ++i) {
     if (handle->resample_modules[i]) {
@@ -918,6 +923,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
     return map_driver_error(training_cleanup);
   if (graph_bn_cleanup != CUDA_SUCCESS)
     return map_driver_error(graph_bn_cleanup);
+  if (norm_forward_cleanup != CUDA_SUCCESS)
+    return map_driver_error(norm_forward_cleanup);
   if (resample_cleanup != CUDA_SUCCESS)
     return map_driver_error(resample_cleanup);
   return map_driver_error(module_result);
@@ -1893,7 +1900,7 @@ static cudnnStatus_t ensure_backward_state(cudnnHandle_t handle) {
   CUfunction function = NULL;
   CUresult result = cuModuleLoad(&module, path);
   if (result == CUDA_SUCCESS)
-    result = load_conv_function(module, CUDNN_BACKWARD_KERNEL_NAME,
+    result = load_single_parameter_kernel(module, CUDNN_BACKWARD_KERNEL_NAME,
                                 sizeof(nvk_cudnn_conv2d_params), &function);
   if (result != CUDA_SUCCESS) {
     /* Capture may prevent immediate unload of an incompatible override.
@@ -1954,12 +1961,15 @@ static cudnnStatus_t ensure_activation_state(cudnnHandle_t handle) {
 }
 
 static cudnnStatus_t load_tensor_kernel(CUmodule *module, CUfunction *function,
-                                       const char *path, const char *entry) {
+                                       const char *path, const char *entry,
+                                       size_t parameter_bytes) {
   CUmodule loaded = NULL;
   CUfunction found = NULL;
   CUresult result = cuModuleLoad(&loaded, path);
   if (result == CUDA_SUCCESS)
-    result = cuModuleGetFunction(&found, loaded, entry);
+    result = parameter_bytes
+                 ? load_single_parameter_kernel(loaded, entry, parameter_bytes, &found)
+                 : cuModuleGetFunction(&found, loaded, entry);
   if (result != CUDA_SUCCESS) {
     if (loaded)
       (void)cuModuleUnload(loaded);
@@ -1977,7 +1987,7 @@ static cudnnStatus_t ensure_pooling_state(cudnnHandle_t handle) {
   if (!find_pooling_kernel_path(path, sizeof(path)))
     return CUDNN_STATUS_NOT_SUPPORTED;
   return load_tensor_kernel(&handle->pooling_module, &handle->pooling_function,
-                            path, CUDNN_POOLING_KERNEL_NAME);
+                            path, CUDNN_POOLING_KERNEL_NAME, 0);
 }
 
 static int resample_kernel_index(cudnnDataType_t storage_type) {
@@ -2025,7 +2035,7 @@ cudnnStatus_t nvk_cudnn_graph_resample_prepare(cudnnHandle_t candidate,
   if (!find_library_kernel_path(path, sizeof(path), variable, candidates[volumetric],
                                 sizeof(candidates[0]) / sizeof(candidates[0][0]), true))
     return CUDNN_STATUS_NOT_SUPPORTED;
-  return load_tensor_kernel(module, function, path, entry);
+  return load_tensor_kernel(module, function, path, entry, 0);
 }
 
 static cudnnStatus_t ensure_bn_inference_state(cudnnHandle_t handle) {
@@ -2041,7 +2051,7 @@ static cudnnStatus_t ensure_bn_inference_state(cudnnHandle_t handle) {
                                 candidates, sizeof(candidates) / sizeof(candidates[0]), true))
     return CUDNN_STATUS_NOT_SUPPORTED;
   return load_tensor_kernel(&handle->bn_inference_module, &handle->bn_inference_function,
-                            path, "nvk_cudnn_batchnorm_inference_f32");
+                            path, "nvk_cudnn_batchnorm_inference_f32", 0);
 }
 
 cudnnStatus_t nvk_cudnn_batchnorm_training_prepare(cudnnHandle_t candidate) {
@@ -2061,7 +2071,7 @@ cudnnStatus_t nvk_cudnn_batchnorm_training_prepare(cudnnHandle_t candidate) {
                                 candidates, sizeof(candidates) / sizeof(candidates[0]), true))
     return CUDNN_STATUS_NOT_SUPPORTED;
   return load_tensor_kernel(&handle->bn_training_module, &handle->bn_training_function,
-                            path, "nvk_cudnn_batchnorm_training_f32_v3");
+                            path, "nvk_cudnn_batchnorm_training_f32_v3", 0);
 }
 
 cudnnStatus_t nvk_cudnn_graph_batchnorm_prepare(cudnnHandle_t candidate) {
@@ -2079,7 +2089,7 @@ cudnnStatus_t nvk_cudnn_graph_batchnorm_prepare(cudnnHandle_t candidate) {
                                 candidates, sizeof(candidates) / sizeof(candidates[0]), true))
     return CUDNN_STATUS_NOT_SUPPORTED;
   return load_tensor_kernel(&handle->bn_graph_module, &handle->bn_graph_function,
-                            path, "nvk_cudnn_batchnorm_graph_f32");
+                            path, "nvk_cudnn_batchnorm_graph_f32", 0);
 }
 
 cudnnStatus_t nvk_cudnn_graph_batchnorm_launch(
@@ -2091,6 +2101,45 @@ cudnnStatus_t nvk_cudnn_graph_batchnorm_launch(
   void *args[] = {(void *)params};
   return map_driver_error(cuLaunchKernel(handle->bn_graph_function, blocks,
       1, 1, threads, 1, 1, 0, (CUstream)handle->stream, args, NULL));
+}
+
+cudnnStatus_t nvk_cudnn_graph_norm_forward_prepare(cudnnHandle_t candidate) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS || handle->norm_forward_function)
+    return status;
+  static const char *const candidates[] = {
+      "../kernels/cudnn/norm_forward.sm_86.cubin",
+      "../cuda/kernels/cudnn/norm_forward.sm_86.cubin",
+      "kernels/cudnn/norm_forward.sm_86.cubin",
+      "../share/nvk-cuda/kernels/cudnn/norm_forward.sm_86.cubin"};
+  char path[PATH_MAX];
+  if (!find_library_kernel_path(path, sizeof(path),
+                                "NVK_CUDNN_NORM_FORWARD_CUBIN", candidates,
+                                sizeof(candidates) / sizeof(candidates[0]), true))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  return load_tensor_kernel(&handle->norm_forward_module,
+                            &handle->norm_forward_function, path,
+                            "nvk_cudnn_norm_forward", sizeof(nvk_cudnn_norm_forward_params));
+}
+
+cudnnStatus_t nvk_cudnn_graph_norm_forward_launch(
+    cudnnHandle_t candidate, const nvk_cudnn_norm_forward_params *params) {
+  cudnnHandle_t handle;
+  if (!params)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!handle->norm_forward_function)
+    return CUDNN_STATUS_NOT_INITIALIZED;
+  if (params->rows == 0)
+    return CUDNN_STATUS_BAD_PARAM;
+  void *args[] = {(void *)params};
+  return map_driver_error(cuLaunchKernel(
+      handle->norm_forward_function, params->rows, 1, 1,
+      NVK_CUDNN_NORM_FORWARD_THREADS, 1, 1, 0,
+      (CUstream)handle->stream, args, NULL));
 }
 
 static cudnnStatus_t unload_softmax_state(cudnnHandle_t handle) {
@@ -3599,7 +3648,7 @@ static cudnnStatus_t ensure_bias_gradient_kernel(cudnnHandle_t handle) {
   }
 
   CUfunction function = NULL;
-  CUresult result = load_conv_function(handle->bias_gradient_module,
+  CUresult result = load_single_parameter_kernel(handle->bias_gradient_module,
       "nvk_cudnn_conv_bias_backward", sizeof(nvk_cudnn_conv_bias_params), &function);
   if (result == CUDA_SUCCESS)
     handle->bias_gradient_function = function;

@@ -373,6 +373,7 @@ required_build_files=(
     cudnn_activation
     cudnn_pooling
     cudnn_batchnorm
+    cudnn_norm
     clang_host_vector_add
     runtime_launch_config
     legacy_argument_sizes
@@ -501,6 +502,7 @@ copy_source cuda/tests/function_resources.c tests/function_resources.c
 copy_source cuda/tests/cudnn_forward.c tests/cudnn_forward.c
 copy_source cuda/tests/cudnn_backward.c tests/cudnn_backward.c
 copy_source cuda/tests/cudnn_graph.c tests/cudnn_graph.c
+copy_source cuda/tests/cudnn_norm.c tests/cudnn_norm.c
 copy_source cuda/tests/cudnn_softmax.c tests/cudnn_softmax.c
 copy_source cuda/tests/cudnn_activation.c tests/cudnn_activation.c
 copy_source cuda/runtime_host_register.c cuda/runtime_host_register.c
@@ -513,6 +515,7 @@ copy_source cuda/tests/device_max_allocation_size.c tests/device_max_allocation_
 copy_source cuda/tests/host_register.c tests/host_register.c
 copy_source cuda/cudnn_api.c cuda/cudnn_api.c
 copy_source cuda/tests/cudnn_frontend.cpp tests/cudnn_frontend.cpp
+copy_source cuda/tests/cudnn_norm_frontend.cpp tests/cudnn_norm_frontend.cpp
 copy_source cuda/tests/cudnn_test_float16.h tests/cudnn_test_float16.h
 copy_source cuda/tests/numba_cuda.py tests/numba_cuda.py
 copy_source cuda/tests/numba_jit.py tests/numba_jit.py
@@ -635,6 +638,11 @@ done
 for activation_script in build_activation_ptx.sh build_activation_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$activation_script" "cuda/kernels/cudnn/$activation_script" 755
 done
+for norm_file in norm_forward.cu norm_forward.ptx norm_forward.sm_86.cubin norm_forward_abi.h; do
+    copy_source "cuda/kernels/cudnn/$norm_file" "cuda/kernels/cudnn/$norm_file"
+done
+copy_source cuda/kernels/cudnn/rebuild-norm-forward.sh \
+    cuda/kernels/cudnn/rebuild-norm-forward.sh 755
 for pointwise_file in pointwise_f32.cu pointwise_f32.ptx pointwise_f32.sm_86.cubin pointwise_abi.h; do
     copy_source "cuda/kernels/cudnn/$pointwise_file" "cuda/kernels/cudnn/$pointwise_file"
 done
@@ -1117,6 +1125,17 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --ptx "$bn_graph_fixture.ptx" --cubin "$bn_graph_fixture.sm_86.cubin" ||
     fail 'cuDNN batchnorm graph PTX/cubin ABI verification failed'
 
+norm_fixture="$REPO_ROOT/cuda/kernels/cudnn/norm_forward"
+verify_nvptx_fixture "$norm_fixture.ptx" nvk_cudnn_norm_forward
+verify_sha256 "$norm_fixture.ptx" \
+    088ee7bd4b6a0218d22778275be003dc031dc993607f870d4b1ba4d9320ee3b6
+verify_sha256 "$norm_fixture.sm_86.cubin" \
+    78afa65c30c6c87f84b4c4ecb70688c96613146c1506390aa6cd7459b4ad8deb
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_norm_forward --parameter-size 352 \
+    --ptx "$norm_fixture.ptx" --cubin "$norm_fixture.sm_86.cubin" ||
+    fail 'cuDNN norm forward PTX/cubin ABI verification failed'
+
 
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
     nvk_cudnn_activation_f32_v2 7
@@ -1301,6 +1320,8 @@ From this extracted directory, run:
     NVK_CUDNN_RESAMPLE_CUBIN=./cuda/kernels/cudnn/resample_f32.sm_86.cubin \
     ./bin/cudnn_pooling
   ./bin/cudnn_batchnorm
+  NVK_CUDNN_NORM_FORWARD_CUBIN=./cuda/kernels/cudnn/norm_forward.sm_86.cubin \
+    ./bin/cudnn_norm
   NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin \
     NVK_CUDNN_BACKWARD_CUBIN=./cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin \
     ./bin/cudnn_backward
@@ -1480,6 +1501,13 @@ component include directories, then build and run:
     -isystem "$FRONTEND_INCLUDE" -isystem "$CUDNN_INCLUDE" -isystem "$CUDA_INCLUDE" \
     -L"$PWD/bin" -lcudnn -lcudart -Wl,-rpath,@executable_path/bin -o frontend-example
   ./frontend-example
+
+The official Frontend normalization example is included as
+`tests/cudnn_norm_frontend.cpp`. In the source checkout, supply the same
+official include directories through `CUDNN_FRONTEND_CPPFLAGS` and run:
+
+  make -C cuda test-cudnn-norm-frontend \
+    CUDNN_FRONTEND_CPPFLAGS="-isystem $FRONTEND_INCLUDE -isystem $CUDNN_INCLUDE -isystem $CUDA_INCLUDE"
 
 The version queries identify this SDK's reference ABIs. The bundled headers
 declare its supported entry points.
@@ -1827,6 +1855,7 @@ for relative_file in \
     bin/graph_memory \
     tests/graph_memory.c \
     bin/cudnn_batchnorm \
+    bin/cudnn_norm \
     bin/cudnn_pooling \
     bin/libcublasLt_nvk.dylib \
     bin/libcublasLt.dylib \
@@ -1944,6 +1973,7 @@ for relative_file in \
     cuda/kernels/nvvm_locale.h \
     tests/nvrtc_compile_run.c \
     tests/cudnn_graph.c \
+    tests/cudnn_norm.c \
     tests/cudnn_softmax.c \
     tests/cudnn_activation.c \
     cuda/cudnn_pooling.c \
@@ -1962,9 +1992,15 @@ for relative_file in \
     cuda/kernels/cudnn/batchnorm_graph_f32.sm_86.cubin \
     cuda/kernels/cudnn/batchnorm_graph_f32_abi.h \
     cuda/kernels/cudnn/rebuild-batchnorm-inference.sh \
+    cuda/kernels/cudnn/norm_forward.cu \
+    cuda/kernels/cudnn/norm_forward.ptx \
+    cuda/kernels/cudnn/norm_forward.sm_86.cubin \
+    cuda/kernels/cudnn/norm_forward_abi.h \
+    cuda/kernels/cudnn/rebuild-norm-forward.sh \
     tests/cudnn_pooling.c \
     cuda/cudnn_api.c \
     tests/cudnn_frontend.cpp \
+    tests/cudnn_norm_frontend.cpp \
     tests/cudnn_test_float16.h \
     tests/numba_cuda.py \
     cuda/kernels/cudnn/pointwise_f32.sm_86.cubin \

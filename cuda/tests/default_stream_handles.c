@@ -114,11 +114,21 @@ int main(void)
                        "destroy per-thread default stream"))
         goto cleanup;
 
+    int least = 1, greatest = -1, supports_priorities = -1;
+    if (!check_driver(cuCtxGetStreamPriorityRange(&least, &greatest),
+                      "query driver stream priority range") ||
+        least != 0 || greatest != 0 ||
+        !check_driver(cuDeviceGetAttribute(&supports_priorities,
+                         CU_DEVICE_ATTRIBUTE_STREAM_PRIORITIES_SUPPORTED, device),
+                      "query device stream priority support") ||
+        supports_priorities != 0)
+        goto cleanup;
+
     if (!check_driver(cuStreamCreateWithPriority(&blocking_stream,
-                                                CU_STREAM_DEFAULT, 0),
+                                                CU_STREAM_DEFAULT, 5),
                       "create blocking stream") ||
         !check_driver(cuStreamCreateWithPriority(&nonblocking_stream,
-                                                CU_STREAM_NON_BLOCKING, 0),
+                                                CU_STREAM_NON_BLOCKING, -5),
                       "create non-blocking stream") ||
         !expect_flags_and_priority(blocking_stream, CU_STREAM_DEFAULT) ||
         !expect_flags_and_priority(nonblocking_stream, CU_STREAM_NON_BLOCKING) ||

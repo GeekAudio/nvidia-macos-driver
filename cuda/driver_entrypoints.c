@@ -212,6 +212,7 @@ static const Entry entries[] = {
     API(cuCtxGetDevice, 2000),
     API(cuCtxGetFlags, 7000),
     API(cuCtxGetId, 12000),
+    API(cuCtxGetStreamPriorityRange, 5050),
     VERSIONED(cuCtxPopCurrent, cuCtxPopCurrent_v2, 4000),
     VERSIONED(cuCtxPushCurrent, cuCtxPushCurrent_v2, 4000),
     API(cuCtxSetCurrent, 4000),

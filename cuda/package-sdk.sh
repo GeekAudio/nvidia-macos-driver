@@ -524,6 +524,9 @@ copy_source cuda/kernels/legacy_argument_sizes.sm_86.nvfatbin cuda/kernels/legac
 copy_source cuda/kernels/rebuild-legacy-argument-sizes.sh cuda/kernels/rebuild-legacy-argument-sizes.sh 755
 copy_source cuda/tests/stream_events.cu tests/stream_events.cu
 copy_source cuda/tests/cuda_graph.c tests/cuda_graph.c
+for file in CMakeLists.txt README.md c10_cuda_smoke.cpp pytorch-v2.8.0-darwin.patch; do
+    copy_source "cuda/tests/pytorch-c10/$file" "tests/pytorch-c10/$file"
+done
 copy_source cuda/cuda_graph.c cuda/cuda_graph.c
 copy_source cuda/cuda_graph_internal.h cuda/cuda_graph_internal.h
 copy_source cuda/tests/library_streams.c tests/library_streams.c

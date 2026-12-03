@@ -2329,6 +2329,21 @@ CUresult cuCtxSynchronize(void)
     return CUDA_SUCCESS;
 }
 
+CUresult cuCtxGetStreamPriorityRange(int *least_priority, int *greatest_priority)
+{
+    CUresult result = require_owner_thread();
+    if (result == CUDA_SUCCESS)
+        result = current_context(NULL);
+    if (result != CUDA_SUCCESS)
+        return result;
+    /* All streams use one ordered Vulkan queue with a single priority. */
+    if (least_priority)
+        *least_priority = 0;
+    if (greatest_priority)
+        *greatest_priority = 0;
+    return CUDA_SUCCESS;
+}
+
 CUresult cuStreamCreate(CUstream *stream, unsigned int flags)
 {
     return cuStreamCreateWithPriority(stream, flags, 0);
@@ -2351,8 +2366,8 @@ CUresult cuStreamCreateWithPriority(CUstream *stream,
         return result;
     if ((flags & ~(unsigned int)CU_STREAM_NON_BLOCKING) != 0)
         return CUDA_ERROR_INVALID_VALUE;
-    if (priority != 0)
-        return CUDA_ERROR_NOT_SUPPORTED;
+    /* Clamp every requested priority to the device's supported range [0, 0]. */
+    (void)priority;
 
     CUstream created = calloc(1, sizeof(*created));
     if (!created)

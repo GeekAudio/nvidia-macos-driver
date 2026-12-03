@@ -752,6 +752,15 @@ cudaError_t CUDARTAPI cudaMemcpyAsync(void *destination,
     return remember_error(from_driver(result));
 }
 
+cudaError_t CUDARTAPI cudaMemcpyPeerAsync(void *destination, int destination_device,
+                                          const void *source, int source_device,
+                                          size_t bytes, cudaStream_t stream)
+{
+    if (destination_device != 0 || source_device != 0)
+        return remember_error(cudaErrorInvalidDevice);
+    return cudaMemcpyAsync(destination, source, bytes, cudaMemcpyDeviceToDevice, stream);
+}
+
 cudaError_t CUDARTAPI cudaMemset(void *device_pointer, int value, size_t bytes)
 {
     if (bytes == 0)
@@ -797,6 +806,15 @@ cudaError_t CUDARTAPI cudaDeviceSynchronize(void)
     return remember_error(from_driver(cuCtxSynchronize()));
 }
 
+cudaError_t CUDARTAPI cudaDeviceGetStreamPriorityRange(int *least_priority, int *greatest_priority)
+{
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    return remember_error(from_driver(cuCtxGetStreamPriorityRange(least_priority,
+                                                                 greatest_priority)));
+}
+
 cudaError_t CUDARTAPI cudaStreamCreate(cudaStream_t *stream)
 {
     return cudaStreamCreateWithFlags(stream, cudaStreamDefault);
@@ -804,6 +822,12 @@ cudaError_t CUDARTAPI cudaStreamCreate(cudaStream_t *stream)
 
 cudaError_t CUDARTAPI cudaStreamCreateWithFlags(cudaStream_t *stream,
                                                 unsigned int flags)
+{
+    return cudaStreamCreateWithPriority(stream, flags, 0);
+}
+
+cudaError_t CUDARTAPI cudaStreamCreateWithPriority(cudaStream_t *stream,
+                                                   unsigned int flags, int priority)
 {
     if (!stream)
         return remember_error(cudaErrorInvalidValue);
@@ -814,7 +838,7 @@ cudaError_t CUDARTAPI cudaStreamCreateWithFlags(cudaStream_t *stream,
         return error;
 
     CUstream driver_stream = NULL;
-    CUresult result = cuStreamCreate(&driver_stream, flags);
+    CUresult result = cuStreamCreateWithPriority(&driver_stream, flags, priority);
     if (result != CUDA_SUCCESS)
         return remember_error(from_driver(result));
     *stream = driver_stream;

@@ -174,6 +174,10 @@ cuDeviceGetAttribute(int *value, CUdevice_attribute attribute, CUdevice device)
         /* TCC is a Windows-only driver model and is not used on macOS. */
         *value = 0;
         return CUDA_SUCCESS;
+    case CU_DEVICE_ATTRIBUTE_STREAM_PRIORITIES_SUPPORTED:
+        /* The single Vulkan submission queue has no priority levels. */
+        *value = 0;
+        return CUDA_SUCCESS;
     case CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH:
         /* Cooperative kernel launch is not implemented by this backend. */
         *value = 0;

@@ -1,0 +1,97 @@
+--- a/c10/cuda/CMakeLists.txt
++++ b/c10/cuda/CMakeLists.txt
+@@ -68,7 +68,7 @@
+   # ---[ Dependency of c10_cuda
+   target_link_libraries(c10_cuda PUBLIC ${C10_LIB} torch::cudart)
+
+-  if(NOT WIN32)
++  if(NOT WIN32 AND NOT APPLE)
+   target_link_libraries(c10_cuda PRIVATE dl)
+   target_compile_options(c10_cuda PRIVATE "-DPYTORCH_C10_DRIVER_API_SUPPORTED")
+   endif()
+--- a/c10/cuda/CUDAMallocAsyncAllocator.cpp
++++ b/c10/cuda/CUDAMallocAsyncAllocator.cpp
+@@ -14,7 +14,7 @@
+ using namespace c10::CachingAllocator;
+ using namespace c10::CachingDeviceAllocator;
+
+-#if CUDA_VERSION >= 11040 || defined(USE_ROCM)
++#if (CUDA_VERSION >= 11040 || defined(USE_ROCM)) && !defined(__APPLE__)
+ // CUDA device allocator that uses cudaMallocAsync to implement
+ // the same interface as CUDACachingAllocator.cpp.
+
+@@ -929,7 +929,11 @@
+ #else
+ // NOLINTNEXTLINE(misc-use-internal-linkage)
+ CUDAAllocator* allocator() {
++#if defined(__APPLE__)
++  TORCH_CHECK_NOT_IMPLEMENTED(false, "CUDA stream-ordered memory pools are unavailable in this macOS build.");
++#else
+   TORCH_CHECK(false, "Cannot use CudaMallocAsyncAllocator with cuda < 11.4.");
++#endif
+   return nullptr;
+ }
+
+--- a/c10/cuda/CUDACachingAllocator.cpp
++++ b/c10/cuda/CUDACachingAllocator.cpp
+@@ -1705,6 +1705,10 @@
+   }
+
+   ShareableHandle shareIpcHandle(Block* block) {
++#if defined(__APPLE__)
++    (void)block;
++    TORCH_CHECK_NOT_IMPLEMENTED(false, "CUDA IPC memory sharing is unavailable on macOS.");
++#else
+     std::lock_guard<std::recursive_mutex> lock(mutex);
+     std::ostringstream ss;
+     ss.put(SHAREABLE_HANDLE_VERSION);
+@@ -1726,6 +1730,7 @@
+       offset = (char*)block->ptr - (char*)full_range.ptr;
+     }
+     return ShareableHandle{offset, ss.str()};
++#endif
+   }
+
+   void recordStream(Block* block, cuda::CUDAStream stream) {
+@@ -4020,10 +4025,14 @@
+       } // otherwise this is coming from an old pytorch where it has to be a raw
+         // SHARABLE_CUDA_MALLOC
+       if (type == SHAREABLE_CUDA_MALLOC) {
++#if defined(__APPLE__)
++        TORCH_CHECK_NOT_IMPLEMENTED(false, "CUDA IPC memory sharing is unavailable on macOS.");
++#else
+         cudaIpcMemHandle_t cuda_handle;
+         ss.read((char*)&cuda_handle, CUDA_IPC_HANDLE_SIZE);
+         C10_CUDA_CHECK(cudaIpcOpenMemHandle(
+             &cuda_ipc_ptr_, cuda_handle, cudaIpcMemLazyEnablePeerAccess));
++#endif
+       } else if (type == SHAREABLE_CUDA_EXPANDABLE_SEGMENT) {
+         expandable_segment_ =
+             ExpandableSegment::fromShared(device, allocator.peers(), ss)
+@@ -4040,11 +4049,13 @@
+     // This replicates the previous behavior of this map when it
+     // stored raw cuda_ipc_ptr_ handles.
+     void clear() {
++#if !defined(__APPLE__)
+       if (cuda_ipc_ptr_) {
+         cuda::CUDAGuard device_guard(device_);
+         C10_CUDA_CHECK(cudaIpcCloseMemHandle(cuda_ipc_ptr_));
+         cuda_ipc_ptr_ = nullptr;
+       }
++#endif
+       if (expandable_segment_) {
+         delete expandable_segment_;
+         expandable_segment_ = nullptr;
+--- a/c10/cuda/CUDAStream.h
++++ b/c10/cuda/CUDAStream.h
+@@ -185,6 +185,10 @@
+     TORCH_INTERNAL_ASSERT(
+         least_priority == 0, "Unexpected CUDA stream priority range");
+ #endif
++    // A device without priority levels reports zero at both ends.
++    if (least_priority == 0 && greatest_priority == 0) {
++      return std::make_tuple(0, 0);
++    }
+     TORCH_INTERNAL_ASSERT(
+         greatest_priority <= -1, "Unexpected CUDA stream priority range");
+     greatest_priority = std::max(

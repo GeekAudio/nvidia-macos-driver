@@ -165,6 +165,7 @@ typedef enum cudaDeviceAttr {
     cudaDevAttrMaxPitch = 11,
     cudaDevAttrMultiProcessorCount = 16,
     cudaDevAttrKernelExecTimeout = 17,
+    cudaDevAttrStreamPrioritiesSupported = 78,
     cudaDevAttrManagedMemory = 83,
     cudaDevAttrPciBusId = 33,
     cudaDevAttrPciDeviceId = 34,
@@ -613,6 +614,9 @@ cudaError_t CUDARTAPI cudaMemcpyAsync(void *destination,
                                       size_t bytes,
                                       cudaMemcpyKind kind,
                                       cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaMemcpyPeerAsync(void *destination, int destination_device,
+                                          const void *source, int source_device,
+                                          size_t bytes, cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
 cudaError_t CUDARTAPI cudaMemset(void *device_pointer, int value, size_t bytes);
 cudaError_t CUDARTAPI cudaMemsetAsync(void *device_pointer,
                                       int value,
@@ -620,7 +624,10 @@ cudaError_t CUDARTAPI cudaMemsetAsync(void *device_pointer,
                                       cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
 cudaError_t CUDARTAPI cudaDeviceSynchronize(void);
 
+cudaError_t CUDARTAPI cudaDeviceGetStreamPriorityRange(int *least_priority, int *greatest_priority);
 cudaError_t CUDARTAPI cudaStreamCreate(cudaStream_t *stream);
+cudaError_t CUDARTAPI cudaStreamCreateWithPriority(cudaStream_t *stream,
+                                                   unsigned int flags, int priority);
 cudaError_t CUDARTAPI cudaStreamCreateWithFlags(cudaStream_t *stream,
                                                 unsigned int flags);
 cudaError_t CUDARTAPI cudaStreamDestroy(cudaStream_t stream);

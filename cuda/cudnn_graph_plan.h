@@ -4,6 +4,7 @@
 #include "include/cudnn_backend.h"
 #include "cuda_subset.h"
 #include "kernels/cudnn/batchnorm_graph_f32_abi.h"
+#include "kernels/cudnn/batchnorm_training_f32_abi.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -15,7 +16,8 @@ typedef enum nvk_cudnn_graph_op_kind {
     NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER = 3,
     NVK_CUDNN_GRAPH_POINTWISE = 4,
     NVK_CUDNN_GRAPH_MATMUL = 5,
-    NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE = 6
+    NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE = 6,
+    NVK_CUDNN_GRAPH_BATCHNORM_TRAINING = 7
 } nvk_cudnn_graph_op_kind;
 
 typedef struct nvk_cudnn_tensor_view {
@@ -26,6 +28,7 @@ typedef struct nvk_cudnn_tensor_view {
     cudnnDataType_t data_type;
     size_t byte_alignment;
     bool is_virtual;
+    bool is_by_value;
     bool present;
     size_t workspace_offset;
     size_t storage_bytes;
@@ -64,6 +67,12 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_tensor_view y;
     nvk_cudnn_tensor_view dx;
     nvk_cudnn_tensor_view dw;
+    nvk_cudnn_tensor_view epsilon;
+    nvk_cudnn_tensor_view momentum;
+    nvk_cudnn_tensor_view previous_mean;
+    nvk_cudnn_tensor_view previous_variance;
+    nvk_cudnn_tensor_view running_mean;
+    nvk_cudnn_tensor_view running_variance;
 
     nvk_cudnn_convolution_view convolution;
     nvk_cudnn_matmul_view matmul;
@@ -82,6 +91,18 @@ typedef struct nvk_cudnn_graph_node_view {
     float relu_lower_slope;
     size_t workspace_size;
 } nvk_cudnn_graph_node_view;
+
+#define NVK_CUDNN_GRAPH_TENSOR_ROLES 12u
+
+static inline nvk_cudnn_tensor_view *nvk_cudnn_graph_tensor_at(
+    nvk_cudnn_graph_node_view *node, size_t role)
+{
+    nvk_cudnn_tensor_view *roles[NVK_CUDNN_GRAPH_TENSOR_ROLES] = {
+        &node->x, &node->b, &node->w, &node->y, &node->dx, &node->dw,
+        &node->epsilon, &node->momentum, &node->previous_mean, &node->previous_variance,
+        &node->running_mean, &node->running_variance};
+    return roles[role];
+}
 
 typedef struct nvk_cudnn_graph_plan_view {
     cudnnHandle_t handle;
@@ -105,5 +126,9 @@ cudnnStatus_t nvk_cudnn_plan_get_node(cudnnBackendDescriptor_t plan,
 cudnnStatus_t nvk_cudnn_graph_batchnorm_prepare(cudnnHandle_t candidate);
 cudnnStatus_t nvk_cudnn_graph_batchnorm_launch(
     cudnnHandle_t handle, const nvk_cudnn_bn_graph_params *params);
+
+cudnnStatus_t nvk_cudnn_batchnorm_training_prepare(cudnnHandle_t candidate);
+cudnnStatus_t nvk_cudnn_batchnorm_training_launch(
+    cudnnHandle_t handle, const nvk_cudnn_bn_training_params *params);
 
 #endif

@@ -334,6 +334,192 @@ void run_batchnorm_inference(Handle &handle, bool with_relu) {
                 static_cast<long long>(workspace_bytes));
 }
 
+void run_batchnorm_training(Handle &handle, bool running) {
+    namespace fe = cudnn_frontend;
+    using Tensor = fe::graph::Tensor_attributes;
+    const std::vector<int64_t> dims = running ? std::vector<int64_t>{2, 3, 5, 17}
+                                              : std::vector<int64_t>{2, 3, 2, 5, 9};
+    const std::vector<int64_t> x_strides = running ? std::vector<int64_t>{367, 1, 70, 4}
+                                                   : std::vector<int64_t>{404, 1, 190, 37, 4};
+    auto y_strides = dims;
+    y_strides.back() = 1;
+    for (size_t i = dims.size() - 1; i > 0; --i)
+        y_strides[i - 1] = y_strides[i] * dims[i];
+    auto pdims = std::vector<int64_t>(dims.size(), 1);
+    pdims[1] = dims[1];
+    auto parameter_stride = [&](int64_t channels) {
+        auto stride = std::vector<int64_t>(dims.size(), 1);
+        stride[0] = 3 * channels;
+        stride[1] = channels;
+        return stride;
+    };
+
+    fe::graph::Graph graph;
+    graph.set_io_data_type(fe::DataType_t::FLOAT)
+         .set_intermediate_data_type(fe::DataType_t::FLOAT)
+         .set_compute_data_type(fe::DataType_t::FLOAT);
+    auto x = graph.tensor(Tensor().set_name("training_x").set_dim(dims).set_stride(x_strides));
+    auto parameter = [&](const char *name, int64_t stride) {
+        return graph.tensor(Tensor().set_name(name).set_dim(pdims).set_stride(parameter_stride(stride)));
+    };
+    auto scale = parameter("training_scale", 1);
+    auto bias = parameter("training_bias", 2);
+    auto previous_mean = running ? parameter("previous_mean", 3) : nullptr;
+    auto previous_variance = running ? parameter("previous_variance", 4) : nullptr;
+    auto epsilon = running ? graph.tensor(Tensor().set_name("epsilon").set_dim({1})
+        .set_stride({1}).set_data_type(fe::DataType_t::FLOAT).set_is_pass_by_value(true))
+        : graph.tensor(0.015625f);
+    auto momentum = graph.tensor(Tensor().set_name("momentum").set_dim({1})
+        .set_stride({1}).set_data_type(fe::DataType_t::FLOAT).set_is_pass_by_value(true));
+
+    auto options = fe::graph::Batchnorm_attributes().set_name("training_batchnorm").set_epsilon(epsilon);
+    if (running)
+        options.set_previous_running_stats(previous_mean, previous_variance, momentum);
+    auto [y, mean, inverse, next_mean, next_variance] = graph.batchnorm(x, scale, bias, options);
+    y->set_output(true).set_dim(dims).set_stride(y_strides);
+    std::shared_ptr<Tensor> replay;
+    if (running) {
+        mean->set_output(true).set_dim(pdims).set_stride(parameter_stride(4));
+        inverse->set_output(true).set_dim(pdims).set_stride(parameter_stride(5));
+        next_mean->set_output(true).set_dim(pdims).set_stride(parameter_stride(6));
+        next_variance->set_output(true).set_dim(pdims).set_stride(parameter_stride(7));
+        replay = graph.batchnorm_inference(x, mean, inverse, scale, bias,
+            fe::graph::Batchnorm_inference_attributes().set_name("trained_stats_consumer"));
+        replay->set_output(true).set_dim(dims).set_stride(y_strides);
+    }
+    check(graph.validate());
+    check(graph.build_operation_graph(handle.value));
+    check(graph.create_execution_plans({fe::HeurMode_t::A}));
+    check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
+    int64_t workspace_bytes = 0;
+    check(graph.get_workspace_size(workspace_bytes));
+    Buffer workspace(static_cast<size_t>(workspace_bytes));
+
+    constexpr float guard = -9417.125f;
+    constexpr size_t padding = 4;
+    std::array<float, 1024> host_x;
+    host_x.fill(guard);
+    size_t elements = 1;
+    for (auto extent : dims) elements *= static_cast<size_t>(extent);
+    const size_t spatial = elements / 6, samples = spatial * 2;
+    auto channel = [spatial](size_t index) { return (index / spatial) % 3; };
+    std::vector<float> inputs(elements);
+    std::array<double, 3> means{}, variances{};
+    for (size_t i = 0; i < elements; ++i) {
+        const size_t c = channel(i);
+        inputs[i] = (static_cast<int>((i * 19) % 43) - 21) * 0.125f + static_cast<float>(c);
+        size_t offset = padding, remaining = i;
+        for (size_t axis = dims.size(); axis-- > 0;) {
+            offset += (remaining % dims[axis]) * x_strides[axis];
+            remaining /= dims[axis];
+        }
+        host_x[offset] = inputs[i];
+        means[c] += inputs[i] / static_cast<double>(samples);
+    }
+    for (size_t i = 0; i < elements; ++i) {
+        const size_t c = channel(i);
+        double delta = inputs[i] - means[c];
+        variances[c] += delta * delta / samples;
+    }
+
+    Buffer dx(sizeof(host_x)), dy((elements + 2 * padding) * sizeof(float));
+    Buffer replay_device(running ? (elements + 2 * padding) * sizeof(float) : 0);
+    const std::array<std::shared_ptr<Tensor>, 8> parameter_tensors{
+        scale, bias, previous_mean, previous_variance, mean, inverse, next_mean, next_variance};
+    const std::array<size_t, 8> parameter_strides{1, 2, 3, 4, 4, 5, 6, 7};
+    const std::array<std::array<float, 3>, 4> values{{
+        {1.25f, -0.5f, 0.875f}, {-0.25f, 0.5f, 0.125f},
+        {-1.0f, 0.5f, 7.0f}, {2.0f, 6.0f, 1.0f}}};
+    std::array<Buffer, 8> parameters{Buffer(128), Buffer(128),
+        Buffer(128), Buffer(128), Buffer(128), Buffer(128), Buffer(128), Buffer(128)};
+    check(cudaMemcpy(dx.ptr, host_x.data(), sizeof(host_x), cudaMemcpyHostToDevice));
+    std::unordered_map<std::shared_ptr<Tensor>, void *> bindings{
+        {x, static_cast<float *>(dx.ptr) + padding}, {y, static_cast<float *>(dy.ptr) + padding}};
+    for (size_t i = 0; i < (running ? 8u : 2u); ++i) {
+        std::array<float, 32> initial;
+        initial.fill(guard);
+        if (i < 4)
+            for (size_t c = 0; c < 3; ++c)
+                initial[padding + parameter_strides[i] * c] = values[i][c];
+        check(cudaMemcpy(parameters[i].ptr, initial.data(), sizeof(initial), cudaMemcpyHostToDevice));
+        bindings.emplace(parameter_tensors[i], static_cast<float *>(parameters[i].ptr) + padding);
+    }
+    float epsilon_value = 0.015625f, momentum_value = 0.25f;
+    if (running) {
+        bindings.emplace(epsilon, &epsilon_value);
+        bindings.emplace(momentum, &momentum_value);
+        bindings.emplace(replay, static_cast<float *>(replay_device.ptr) + padding);
+    }
+
+    std::vector<float> result(elements + 2 * padding, guard), expected = result;
+    check(cudaMemcpy(dy.ptr, result.data(), result.size() * sizeof(float), cudaMemcpyHostToDevice));
+    if (running) {
+        check(cudaMemcpy(replay_device.ptr, result.data(), result.size() * sizeof(float), cudaMemcpyHostToDevice));
+        auto invalid = bindings;
+        invalid[epsilon] = reinterpret_cast<void *>(1);
+        if (!graph.execute(handle.value, invalid, workspace.ptr).is_bad())
+            throw std::runtime_error("training graph accepted an unreadable host epsilon");
+        epsilon_value = -1.0f;
+        if (!graph.execute(handle.value, bindings, workspace.ptr).is_bad())
+            throw std::runtime_error("training graph accepted negative epsilon");
+        epsilon_value = 0.015625f;
+        momentum_value = 2.0f;
+        if (!graph.execute(handle.value, bindings, workspace.ptr).is_bad())
+            throw std::runtime_error("training graph accepted momentum outside [0,1]");
+        check(cudaMemcpy(result.data(), dy.ptr, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        if (!std::all_of(result.begin(), result.end(), [](float value) { return value == guard; }))
+            throw std::runtime_error("training graph wrote data after failed scalar validation");
+    }
+
+    double max_error = 0;
+    auto check_output = [&](const auto &actual, const auto &reference) {
+        for (size_t i = 0; i < actual.size(); ++i) {
+            double difference = std::fabs(static_cast<double>(actual[i]) - reference[i]);
+            if (!(difference <= 1e-6) || (reference[i] == guard && actual[i] != guard)) {
+                std::fprintf(stderr, "training rank %zu offset %zu: got %.9g expected %.9g\n",
+                             dims.size(), i, actual[i], reference[i]);
+                throw std::runtime_error("batchnorm training graph numerical mismatch");
+            }
+            max_error = std::max(max_error, difference);
+        }
+    };
+    const std::array<float, 3> factors{0.25f, 0.0f, 1.0f};
+    const size_t executions = running ? factors.size() : 1;
+    for (size_t execution = 0; execution < executions; ++execution) {
+        momentum_value = factors[execution];
+        check(graph.execute(handle.value, bindings, workspace.ptr));
+        for (size_t i = 0; i < elements; ++i) {
+            size_t c = channel(i);
+            double normalized = (inputs[i] - means[c]) / std::sqrt(variances[c] + epsilon_value);
+            expected[padding + i] = static_cast<float>(normalized * values[0][c] + values[1][c]);
+        }
+        check(cudaMemcpy(result.data(), dy.ptr, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        check_output(result, expected);
+        if (!running) continue;
+        // Validate the consumer using saved statistics and its own output guards.
+        check(cudaMemcpy(result.data(), replay_device.ptr, result.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost));
+        check_output(result, expected);
+        for (size_t i = 4; i < 8; ++i) {
+            std::array<float, 32> stats{}, reference;
+            reference.fill(guard);
+            for (size_t c = 0; c < 3; ++c) {
+                const double sample_variance = variances[c] * samples / (samples - 1);
+                const std::array<double, 4> expected_stats{
+                    means[c], 1.0 / std::sqrt(variances[c] + epsilon_value),
+                    (1.0 - momentum_value) * values[2][c] + momentum_value * means[c],
+                    (1.0 - momentum_value) * values[3][c] + momentum_value * sample_variance};
+                reference[padding + parameter_strides[i] * c] = static_cast<float>(expected_stats[i - 4]);
+            }
+            check(cudaMemcpy(stats.data(), parameters[i].ptr, sizeof(stats), cudaMemcpyDeviceToHost));
+            check_output(stats, reference);
+        }
+    }
+    std::printf("PASS NVIDIA cuDNN Frontend rank-%zu batchnorm training, %zu data values per execution, "
+                "%zu executions, max abs error %.9g, %lld workspace bytes\n", dims.size(), elements,
+                executions, max_error, static_cast<long long>(workspace_bytes));
+}
+
 void run() {
     open_libraries();
     Handle handle;
@@ -341,6 +527,8 @@ void run() {
     run_batched_projection(handle);
     run_batchnorm_inference(handle, true);
     run_batchnorm_inference(handle, false);
+    run_batchnorm_training(handle, true);
+    run_batchnorm_training(handle, false);
 }
 }  // namespace
 

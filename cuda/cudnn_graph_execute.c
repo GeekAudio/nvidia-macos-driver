@@ -7,6 +7,8 @@
 #include "include/cublas_v2.h"
 
 #include <limits.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -23,6 +25,8 @@ typedef struct graph_variant_pack {
 typedef struct graph_tensor_binding {
   int64_t uid;
   bool is_virtual;
+  bool is_by_value;
+  float host_value;
   size_t storage_bytes;
   size_t workspace_offset;
   size_t byte_alignment;
@@ -65,6 +69,7 @@ typedef struct prepared_graph_node {
   cudnnFilterDescriptor_t dw;
   cudnnConvolutionDescriptor_t convolution;
   matmul_arguments matmul;
+  double epsilon, momentum;
 } prepared_graph_node;
 
 static bool add_size(size_t left, size_t right, size_t *sum)
@@ -203,6 +208,7 @@ static cudnnStatus_t append_tensor(graph_tensor_binding *bindings,
     if (binding->uid != tensor->uid)
       continue;
     if (binding->is_virtual != tensor->is_virtual ||
+        binding->is_by_value != tensor->is_by_value ||
         binding->storage_bytes != tensor->storage_bytes ||
         binding->byte_alignment != tensor->byte_alignment ||
         (binding->is_virtual &&
@@ -216,6 +222,7 @@ static cudnnStatus_t append_tensor(graph_tensor_binding *bindings,
   memset(binding, 0, sizeof(*binding));
   binding->uid = tensor->uid;
   binding->is_virtual = tensor->is_virtual;
+  binding->is_by_value = tensor->is_by_value;
   binding->storage_bytes = tensor->storage_bytes;
   binding->workspace_offset = tensor->workspace_offset;
   binding->byte_alignment = tensor->byte_alignment;
@@ -227,10 +234,10 @@ static cudnnStatus_t collect_bindings(cudnnBackendDescriptor_t plan,
                                       graph_tensor_binding **bindings_out,
                                       size_t *binding_count_out)
 {
-  if (view->node_count == 0 || view->node_count > SIZE_MAX / 6u ||
-      view->node_count * 6u > SIZE_MAX / sizeof(graph_tensor_binding))
+  if (view->node_count == 0 || view->node_count > SIZE_MAX / NVK_CUDNN_GRAPH_TENSOR_ROLES ||
+      view->node_count * NVK_CUDNN_GRAPH_TENSOR_ROLES > SIZE_MAX / sizeof(graph_tensor_binding))
     return CUDNN_STATUS_NOT_SUPPORTED;
-  size_t capacity = view->node_count * 6u;
+  size_t capacity = view->node_count * NVK_CUDNN_GRAPH_TENSOR_ROLES;
   graph_tensor_binding *bindings = calloc(capacity, sizeof(*bindings));
   if (!bindings)
     return CUDNN_STATUS_INTERNAL_ERROR_HOST_ALLOCATION_FAILED;
@@ -243,13 +250,9 @@ static cudnnStatus_t collect_bindings(cudnnBackendDescriptor_t plan,
       free(bindings);
       return status;
     }
-    const nvk_cudnn_tensor_view *tensors[] = {
-        &node.x, &node.b, &node.w, &node.y, &node.dx, &node.dw};
-    for (size_t tensor_index = 0;
-         tensor_index < sizeof(tensors) / sizeof(tensors[0]);
-         ++tensor_index) {
+    for (size_t role = 0; role < NVK_CUDNN_GRAPH_TENSOR_ROLES; ++role) {
       status = append_tensor(bindings, &count, capacity,
-                             tensors[tensor_index]);
+                             nvk_cudnn_graph_tensor_at(&node, role));
       if (status != CUDNN_STATUS_SUCCESS) {
         free(bindings);
         return status;
@@ -334,6 +337,17 @@ static cudnnStatus_t bind_and_validate_tensors(
       binding->data = pack->data_pointers[pack_index];
     }
 
+    if (binding->is_by_value) {
+      mach_vm_size_t copied = 0;
+      kern_return_t result = mach_vm_read_overwrite(
+          mach_task_self(), (mach_vm_address_t)(uintptr_t)binding->data,
+          sizeof(binding->host_value), (mach_vm_address_t)(uintptr_t)&binding->host_value,
+          &copied);
+      if (result != KERN_SUCCESS || copied != sizeof(binding->host_value))
+        return CUDNN_STATUS_BAD_PARAM;
+      continue;
+    }
+
     cudnnStatus_t status = validate_device_span(
         (CUdeviceptr)(uintptr_t)binding->data, binding->storage_bytes, context,
         binding->byte_alignment, &binding->allocation_base,
@@ -361,7 +375,8 @@ static cudnnStatus_t bind_and_validate_tensors(
    * too. */
   for (size_t left = 0; left < binding_count; ++left) {
     for (size_t right = left + 1; right < binding_count; ++right) {
-      if (bindings[left].uid == bindings[right].uid)
+      if (bindings[left].is_by_value || bindings[right].is_by_value ||
+          bindings[left].uid == bindings[right].uid)
         continue;
       uintptr_t left_begin = (uintptr_t)bindings[left].data;
       uintptr_t right_begin = (uintptr_t)bindings[right].data;
@@ -388,6 +403,15 @@ static void *resolve_tensor(const graph_tensor_binding *bindings,
       return bindings[index].data;
   }
   return NULL;
+}
+
+static float resolve_host_scalar(const graph_tensor_binding *bindings,
+                                 size_t count, const nvk_cudnn_tensor_view *tensor)
+{
+  for (size_t i = 0; i < count; ++i)
+    if (bindings[i].is_by_value && bindings[i].uid == tensor->uid)
+      return bindings[i].host_value;
+  return NAN;
 }
 
 static bool int_value(int64_t value, int *result)
@@ -1009,6 +1033,7 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
       return make_pointwise_arguments(node, &arguments);
     }
   case NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE:
+  case NVK_CUDNN_GRAPH_BATCHNORM_TRAINING:
     return CUDNN_STATUS_SUCCESS; // All tensor geometry was checked at plan creation.
   case NVK_CUDNN_GRAPH_MATMUL:
     return make_matmul_arguments(node, &prepared->matmul);
@@ -1063,6 +1088,11 @@ static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
+    if (node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING) {
+      status = nvk_cudnn_batchnorm_training_prepare(handle);
+      if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    }
     if (node.op_kind == NVK_CUDNN_GRAPH_MATMUL)
       needs_blas = true;
   }
@@ -1096,6 +1126,43 @@ static cudnnStatus_t execute_batchnorm_inference(
     params.element_count *= params.dimensions[axis];
   }
   return nvk_cudnn_graph_batchnorm_launch(handle, &params);
+}
+
+static cudnnStatus_t execute_batchnorm_training(
+    cudnnHandle_t handle, const nvk_cudnn_graph_node_view *node,
+    const prepared_graph_node *prepared, const graph_tensor_binding *bindings,
+    size_t binding_count)
+{
+  nvk_cudnn_bn_training_params p = {
+      .epsilon = prepared->epsilon, .average_factor = prepared->momentum,
+      .alpha_data = 1.0f, .spatial = 1};
+  p.x = (uintptr_t)resolve_tensor(bindings, binding_count, &node->x);
+  p.output = (uintptr_t)resolve_tensor(bindings, binding_count, &node->y);
+  p.scale = (uintptr_t)resolve_tensor(bindings, binding_count, &node->b);
+  p.bias_or_dscale = (uintptr_t)resolve_tensor(bindings, binding_count, &node->w);
+  p.saved_mean = (uintptr_t)resolve_tensor(bindings, binding_count, &node->dx);
+  p.saved_inverse = (uintptr_t)resolve_tensor(bindings, binding_count, &node->dw);
+  p.previous_mean = (uintptr_t)resolve_tensor(bindings, binding_count, &node->previous_mean);
+  p.previous_variance = (uintptr_t)resolve_tensor(bindings, binding_count, &node->previous_variance);
+  p.running_mean = (uintptr_t)resolve_tensor(bindings, binding_count, &node->running_mean);
+  p.running_variance = (uintptr_t)resolve_tensor(bindings, binding_count, &node->running_variance);
+  const nvk_cudnn_tensor_view *channel_parameters[BN_CHANNEL_STRIDE_COUNT] = {
+      [BN_SCALE_STRIDE] = &node->b, [BN_BIAS_STRIDE] = &node->w,
+      [BN_SAVED_MEAN_STRIDE] = &node->dx, [BN_SAVED_INVERSE_STRIDE] = &node->dw,
+      [BN_PREVIOUS_MEAN_STRIDE] = &node->previous_mean,
+      [BN_PREVIOUS_VARIANCE_STRIDE] = &node->previous_variance,
+      [BN_RUNNING_MEAN_STRIDE] = &node->running_mean,
+      [BN_RUNNING_VARIANCE_STRIDE] = &node->running_variance};
+  for (size_t i = 0; i < BN_CHANNEL_STRIDE_COUNT; ++i)
+    p.channel_stride[i] = (uint32_t)channel_parameters[i]->strides[1];
+  for (int axis = 0; axis < 5; ++axis)
+    p.dimensions[axis] = 1;
+  for (int axis = 0; axis < node->x.rank; ++axis) {
+    p.dimensions[axis] = (uint32_t)node->x.dimensions[axis];
+    p.x_stride[axis] = (uint32_t)node->x.strides[axis];
+    p.output_stride[axis] = (uint32_t)node->y.strides[axis];
+  }
+  return nvk_cudnn_batchnorm_training_launch(handle, &p);
 }
 
 static cudnnStatus_t execute_node(cudnnHandle_t handle,
@@ -1154,6 +1221,8 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
   }
   case NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE:
     return execute_batchnorm_inference(handle, node, bindings, binding_count);
+  case NVK_CUDNN_GRAPH_BATCHNORM_TRAINING:
+    return execute_batchnorm_training(handle, node, prepared, bindings, binding_count);
   case NVK_CUDNN_GRAPH_MATMUL:
     return execute_matmul(blas, node, &prepared->matmul, bindings,
                           binding_count);
@@ -1287,6 +1356,18 @@ static cudnnStatus_t nvk_cudnn_backend_execute_impl(
     status = prepare_node(handle, &node, &prepared[index]);
     if (status != CUDNN_STATUS_SUCCESS)
       goto cleanup;
+    if (node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING) {
+      float epsilon = resolve_host_scalar(bindings, binding_count, &node.epsilon);
+      float momentum = node.momentum.present
+          ? resolve_host_scalar(bindings, binding_count, &node.momentum) : 0.0f;
+      if (!(epsilon >= 0.0f) || !isfinite(epsilon) ||
+          !(momentum >= 0.0f && momentum <= 1.0f)) {
+        status = CUDNN_STATUS_BAD_PARAM;
+        goto cleanup;
+      }
+      prepared[index].epsilon = epsilon;
+      prepared[index].momentum = momentum;
+    }
   }
 
   for (size_t index = 0; index < view.node_count; ++index) {

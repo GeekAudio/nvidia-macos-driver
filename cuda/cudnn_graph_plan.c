@@ -8,18 +8,19 @@
 #include <string.h>
 
 #define NVK_GRAPH_MAX_OPS 256u
-#define NVK_GRAPH_MAX_TENSORS (NVK_GRAPH_MAX_OPS * 6u)
+#define NVK_GRAPH_MAX_TENSORS (NVK_GRAPH_MAX_OPS * NVK_CUDNN_GRAPH_TENSOR_ROLES)
 #define NVK_GRAPH_WORKSPACE_ALIGNMENT 256u
 
 typedef struct nvk_graph_tensor {
     nvk_cudnn_tensor_view view;
     int producer;
     size_t consumer_count;
+    bool allow_unconsumed;
 } nvk_graph_tensor;
 
 typedef struct nvk_graph_node {
     nvk_cudnn_graph_node_view view;
-    int tensor_indices[6];
+    int tensor_indices[NVK_CUDNN_GRAPH_TENSOR_ROLES];
 } nvk_graph_node;
 
 typedef struct nvk_compiled_graph {
@@ -338,9 +339,13 @@ static cudnnStatus_t read_tensor(cudnnBackendDescriptor_t descriptor,
     if (tensor->data_type != CUDNN_DATA_FLOAT)
         return CUDNN_STATUS_NOT_SUPPORTED;
 
+    status = get_optional_boolean(descriptor, CUDNN_ATTR_TENSOR_IS_BY_VALUE,
+                                  false, &tensor->is_by_value);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
     status = get_required_attribute(descriptor, CUDNN_ATTR_TENSOR_DIMENSIONS,
                                     CUDNN_TYPE_INT64, &values, &count);
-    if (status != CUDNN_STATUS_SUCCESS || count < 2 || count > 5)
+    if (status != CUDNN_STATUS_SUCCESS || count < (tensor->is_by_value ? 1 : 2) || count > 5)
         return CUDNN_STATUS_NOT_SUPPORTED;
     tensor->rank = (int)count;
     memcpy(tensor->dimensions, values, (size_t)count * sizeof(int64_t));
@@ -370,6 +375,13 @@ static cudnnStatus_t read_tensor(cudnnBackendDescriptor_t descriptor,
                                   false, &tensor->is_virtual);
     if (status != CUDNN_STATUS_SUCCESS)
         return status;
+    if (tensor->is_by_value) {
+        if (tensor->is_virtual)
+            return CUDNN_STATUS_BAD_PARAM;
+        for (int i = 0; i < tensor->rank; ++i)
+            if (tensor->dimensions[i] != 1)
+                return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    }
     tensor->present = true;
     return checked_tensor_bytes(tensor) ? CUDNN_STATUS_SUCCESS
                                         : CUDNN_STATUS_BAD_PARAM;
@@ -382,6 +394,7 @@ static bool tensor_metadata_equal(const nvk_cudnn_tensor_view *left,
            left->data_type == right->data_type &&
            left->byte_alignment == right->byte_alignment &&
            left->is_virtual == right->is_virtual &&
+           left->is_by_value == right->is_by_value &&
            memcmp(left->dimensions, right->dimensions,
                   (size_t)left->rank * sizeof(int64_t)) == 0 &&
            memcmp(left->strides, right->strides,
@@ -577,7 +590,7 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
     if (status != CUDNN_STATUS_SUCCESS || entry->context != graph_context)
         return CUDNN_STATUS_BAD_PARAM;
 
-    cudnnBackendDescriptor_t tensor_descriptors[6] = {0};
+    cudnnBackendDescriptor_t tensor_descriptors[NVK_CUDNN_GRAPH_TENSOR_ROLES] = {0};
     cudnnBackendDescriptor_t convolution_descriptor = NULL;
     cudnnBackendDescriptor_t matmul_descriptor = NULL;
     cudnnBackendDescriptor_t pointwise_descriptor = NULL;
@@ -743,16 +756,34 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
         }
         break;
     case CUDNN_BACKEND_OPERATION_NORM_FORWARD_DESCRIPTOR: {
-        node->view.op_kind = NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE;
-        const cudnnBackendAttributeName_t attributes[] = {
+        const void *phase_value = NULL;
+        int64_t phase_count = 0;
+        status = get_required_attribute(descriptor, CUDNN_ATTR_OPERATION_NORM_FWD_PHASE,
+            CUDNN_TYPE_NORM_FWD_PHASE, &phase_value, &phase_count);
+        if (status != CUDNN_STATUS_SUCCESS || phase_count != 1)
+            return CUDNN_STATUS_BAD_PARAM;
+        const bool training = *(const cudnnBackendNormFwdPhase_t *)phase_value == CUDNN_NORM_FWD_TRAINING;
+        node->view.op_kind = training ? NVK_CUDNN_GRAPH_BATCHNORM_TRAINING
+                                      : NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE;
+        const cudnnBackendAttributeName_t attributes[NVK_CUDNN_GRAPH_TENSOR_ROLES] = {
             CUDNN_ATTR_OPERATION_NORM_FWD_XDESC,
             CUDNN_ATTR_OPERATION_NORM_FWD_SCALE_DESC,
             CUDNN_ATTR_OPERATION_NORM_FWD_BIAS_DESC,
             CUDNN_ATTR_OPERATION_NORM_FWD_YDESC,
             CUDNN_ATTR_OPERATION_NORM_FWD_MEAN_DESC,
-            CUDNN_ATTR_OPERATION_NORM_FWD_INV_VARIANCE_DESC};
-        for (size_t i = 0; i < sizeof(attributes) / sizeof(attributes[0]); ++i) {
+            CUDNN_ATTR_OPERATION_NORM_FWD_INV_VARIANCE_DESC,
+            CUDNN_ATTR_OPERATION_NORM_FWD_EPSILON_DESC,
+            CUDNN_ATTR_OPERATION_NORM_FWD_EXP_AVG_FACTOR_DESC,
+            CUDNN_ATTR_OPERATION_NORM_FWD_INPUT_RUNNING_MEAN_DESC,
+            CUDNN_ATTR_OPERATION_NORM_FWD_INPUT_RUNNING_VAR_DESC,
+            CUDNN_ATTR_OPERATION_NORM_FWD_OUTPUT_RUNNING_MEAN_DESC,
+            CUDNN_ATTR_OPERATION_NORM_FWD_OUTPUT_RUNNING_VAR_DESC};
+        size_t role_count = training ? NVK_CUDNN_GRAPH_TENSOR_ROLES : 6;
+        for (size_t i = 0; i < role_count; ++i) {
             status = get_one_descriptor(descriptor, attributes[i], &tensor_descriptors[i]);
+            const bool optional = training && (i == 4 || i == 5 || i >= 7);
+            if (status == CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED && optional)
+                continue;
             if (status != CUDNN_STATUS_SUCCESS)
                 return status;
         }
@@ -799,15 +830,19 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
             return status;
     }
 
-    for (size_t role = 0; role < 6; ++role)
+    for (size_t role = 0; role < NVK_CUDNN_GRAPH_TENSOR_ROLES; ++role)
         node->tensor_indices[role] = -1;
-    for (size_t role = 0; role < 6; ++role) {
+    for (size_t role = 0; role < NVK_CUDNN_GRAPH_TENSOR_ROLES; ++role) {
         if (!tensor_descriptors[role])
             continue;
         nvk_cudnn_tensor_view tensor = {0};
         status = read_tensor(tensor_descriptors[role], &tensor);
         if (status != CUDNN_STATUS_SUCCESS)
             return status;
+        const bool host_scalar = node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING &&
+                                 (role == 6 || role == 7);
+        if (tensor.is_by_value != host_scalar)
+            return CUDNN_STATUS_NOT_SUPPORTED;
         struct cudnnBackendDescriptorStruct *tensor_entry = NULL;
         status = nvk_cudnn_backend_lookup(
             tensor_descriptors[role], CUDNN_BACKEND_TENSOR_DESCRIPTOR, true,
@@ -825,22 +860,13 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
     return CUDNN_STATUS_SUCCESS;
 }
 
-static nvk_cudnn_tensor_view *node_tensor(nvk_graph_node *node, size_t role)
-{
-    nvk_cudnn_tensor_view *fields[] = {
-        &node->view.x, &node->view.b, &node->view.w,
-        &node->view.y, &node->view.dx, &node->view.dw,
-    };
-    return role < 6 ? fields[role] : NULL;
-}
-
 static void materialize_node_tensors(nvk_graph_node *node,
                                      nvk_graph_tensor *tensors)
 {
-    for (size_t role = 0; role < 6; ++role) {
+    for (size_t role = 0; role < NVK_CUDNN_GRAPH_TENSOR_ROLES; ++role) {
         int tensor_index = node->tensor_indices[role];
         if (tensor_index >= 0)
-            *node_tensor(node, role) = tensors[tensor_index].view;
+            *nvk_cudnn_graph_tensor_at(&node->view, role) = tensors[tensor_index].view;
     }
 }
 
@@ -962,16 +988,19 @@ static cudnnStatus_t validate_pointwise_node(
     return CUDNN_STATUS_SUCCESS;
 }
 
-static cudnnStatus_t validate_batchnorm_inference_node(
+static cudnnStatus_t validate_batchnorm_node(
     const nvk_cudnn_graph_node_view *node)
 {
     const nvk_cudnn_tensor_view *tensors[] = {
-        &node->x, &node->y, &node->b, &node->w, &node->dx, &node->dw};
+        &node->x, &node->y, &node->b, &node->w, &node->dx, &node->dw,
+        &node->previous_mean, &node->previous_variance, &node->running_mean, &node->running_variance};
     const int rank = node->x.rank;
     if (rank != 4 && rank != 5)
         return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
     for (size_t i = 0; i < sizeof(tensors) / sizeof(tensors[0]); ++i) {
         const nvk_cudnn_tensor_view *tensor = tensors[i];
+        if (!tensor->present && i >= 4)
+            continue;
         if (!tensor->present || tensor->rank != rank)
             return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
         if (tensor->data_type != CUDNN_DATA_FLOAT)
@@ -1190,9 +1219,15 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
     for (size_t node_index = 0; node_index < candidate.node_count;
          ++node_index) {
         nvk_graph_node *node = &candidate.nodes[node_index];
-        size_t output_roles[2];
+        size_t output_roles[5];
         size_t output_count = 0;
-        if (node->view.op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD ||
+        if (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING) {
+            output_roles[output_count++] = 3;
+            const size_t optional_roles[] = {4, 5, 10, 11};
+            for (size_t i = 0; i < sizeof(optional_roles) / sizeof(optional_roles[0]); ++i)
+                if (node->tensor_indices[optional_roles[i]] >= 0)
+                    output_roles[output_count++] = optional_roles[i];
+        } else if (node->view.op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD ||
             node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE ||
             node->view.op_kind == NVK_CUDNN_GRAPH_MATMUL ||
             node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE)
@@ -1211,13 +1246,16 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
                 goto cleanup_graph;
             }
             candidate.tensors[tensor_index].producer = (int)node_index;
+            candidate.tensors[tensor_index].allow_unconsumed =
+                node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING &&
+                output_roles[output_index] != 3;
         }
     }
 
     for (size_t node_index = 0; node_index < candidate.node_count;
          ++node_index) {
         nvk_graph_node *node = &candidate.nodes[node_index];
-        size_t input_roles[5];
+        size_t input_roles[7];
         size_t input_count = 0;
         switch (node->view.op_kind) {
         case NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD:
@@ -1235,6 +1273,15 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
         case NVK_CUDNN_GRAPH_MATMUL:
             input_roles[input_count++] = 0;
             input_roles[input_count++] = 2;
+            break;
+        case NVK_CUDNN_GRAPH_BATCHNORM_TRAINING:
+            input_roles[input_count++] = 0;
+            input_roles[input_count++] = 1;
+            input_roles[input_count++] = 2;
+            input_roles[input_count++] = 6;
+            for (size_t role = 7; role <= 9; ++role)
+                if (node->tensor_indices[role] >= 0)
+                    input_roles[input_count++] = role;
             break;
         case NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE:
             input_roles[input_count++] = 0;
@@ -1282,7 +1329,8 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
     for (size_t tensor_index = 0; tensor_index < tensor_count; ++tensor_index) {
         if (candidate.tensors[tensor_index].view.is_virtual &&
             (candidate.tensors[tensor_index].producer < 0 ||
-             candidate.tensors[tensor_index].consumer_count == 0)) {
+             (candidate.tensors[tensor_index].consumer_count == 0 &&
+              !candidate.tensors[tensor_index].allow_unconsumed))) {
             status = CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN;
             goto cleanup_graph;
         }
@@ -1369,8 +1417,9 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
             status = validate_pointwise_node(&node->view);
         else if (node->view.op_kind == NVK_CUDNN_GRAPH_MATMUL)
             status = validate_matmul_node(&node->view);
-        else if (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE)
-            status = validate_batchnorm_inference_node(&node->view);
+        else if (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE ||
+                 node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING)
+            status = validate_batchnorm_node(&node->view);
         else
             status = validate_convolution_node(&node->view);
         if (status != CUDNN_STATUS_SUCCESS)

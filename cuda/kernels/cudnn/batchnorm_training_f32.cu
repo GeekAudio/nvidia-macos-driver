@@ -3,11 +3,12 @@
 #define DEVICE static __attribute__((device, always_inline)) inline
 
 struct Coordinates {
-  uint64_t n, c, h, w;
+  uint64_t n, c, d, h, w;
 };
 
-DEVICE uint64_t offset(const uint32_t stride[4], Coordinates p) {
-  return p.n * stride[0] + p.c * stride[1] + p.h * stride[2] + p.w * stride[3];
+DEVICE uint64_t offset(const uint32_t stride[5], Coordinates p) {
+  return p.n * stride[0] + p.c * stride[1] + p.d * stride[2] +
+         p.h * stride[3] + p.w * stride[4];
 }
 
 DEVICE Coordinates position(Coordinates parameter, uint64_t sample,
@@ -16,9 +17,11 @@ DEVICE Coordinates position(Coordinates parameter, uint64_t sample,
     parameter.n = sample;
     return parameter;
   }
-  parameter.w = sample % p.dimensions[3];
+  parameter.w = sample % p.dimensions[4];
+  sample /= p.dimensions[4];
+  parameter.h = sample % p.dimensions[3];
   sample /= p.dimensions[3];
-  parameter.h = sample % p.dimensions[2];
+  parameter.d = sample % p.dimensions[2];
   parameter.n = sample / p.dimensions[2];
   return parameter;
 }
@@ -42,17 +45,19 @@ DEVICE void blend(float *dst, float value, float alpha, float beta) {
   *dst = alpha * value + prior;
 }
 
-DEVICE void update_average(float *dst, double statistic, double factor) {
+DEVICE void update_average(float *dst, const float *prior, double statistic, double factor) {
   if (factor == 1.0)
     *dst = (float)statistic;
-  else if (factor != 0.0)
-    *dst = (float)((1.0 - factor) * *dst + factor * statistic);
+  else if (factor == 0.0)
+    *dst = *prior;
+  else
+    *dst = (float)((1.0 - factor) * *prior + factor * statistic);
 }
 
 extern "C" __global__ void
-nvk_cudnn_batchnorm_training_f32(nvk_cudnn_bn_training_params p) {
+nvk_cudnn_batchnorm_training_f32_v2(nvk_cudnn_bn_training_params p) {
   __attribute__((shared)) double scratch[NVK_CUDNN_BATCHNORM_BLOCK_SIZE];
-  const uint64_t spatial_size = (uint64_t)p.dimensions[2] * p.dimensions[3];
+  const uint64_t spatial_size = (uint64_t)p.dimensions[2] * p.dimensions[3] * p.dimensions[4];
   const uint64_t group_count = p.dimensions[1] * (p.spatial ? 1 : spatial_size);
   const uint64_t sample_count = p.dimensions[0] * (p.spatial ? spatial_size : 1);
   const float *x = (const float *)p.x;
@@ -64,19 +69,28 @@ nvk_cudnn_batchnorm_training_f32(nvk_cudnn_bn_training_params p) {
   float *saved_inverse = (float *)p.saved_inverse;
 
   for (uint64_t group = blockIdx.x; group < group_count; group += gridDim.x) {
-    Coordinates parameter = {0, group, 0, 0};
+    Coordinates parameter = {0, group, 0, 0, 0};
     if (!p.spatial) {
       parameter.c = group / spatial_size;
-      parameter.h = group / p.dimensions[3] % p.dimensions[2];
-      parameter.w = group % p.dimensions[3];
+      uint64_t spatial_index = group % spatial_size;
+      parameter.w = spatial_index % p.dimensions[4];
+      spatial_index /= p.dimensions[4];
+      parameter.h = spatial_index % p.dimensions[3];
+      parameter.d = spatial_index / p.dimensions[3];
     }
+    // Legacy callers use one parameter layout. Graph parameters each
+    // broadcast a separately strided channel vector.
     const uint64_t k = offset(p.parameter_stride, parameter);
+    const uint64_t scale_index = k + parameter.c * p.channel_stride[BN_SCALE_STRIDE];
+    const uint64_t bias_index = k + parameter.c * p.channel_stride[BN_BIAS_STRIDE];
+    const uint64_t mean_index = k + parameter.c * p.channel_stride[BN_SAVED_MEAN_STRIDE];
+    const uint64_t inverse_index = k + parameter.c * p.channel_stride[BN_SAVED_INVERSE_STRIDE];
 
     float inverse;
     double precise_mean = 0.0, squared_error = 0.0;
     if (p.backward && saved_mean) {
-      precise_mean = saved_mean[k];
-      inverse = saved_inverse[k];
+      precise_mean = saved_mean[mean_index];
+      inverse = saved_inverse[inverse_index];
     } else {
       double local_sum = 0.0;
       for (uint64_t i = threadIdx.x; i < sample_count; i += blockDim.x)
@@ -97,23 +111,33 @@ nvk_cudnn_batchnorm_training_f32(nvk_cudnn_bn_training_params p) {
 
     if (!p.backward) {
       if (threadIdx.x == 0) {
-        if (saved_mean) {
-          saved_mean[k] = (float)precise_mean;
-          saved_inverse[k] = inverse;
-        }
+        if (saved_mean)
+          saved_mean[mean_index] = (float)precise_mean;
+        if (saved_inverse)
+          saved_inverse[inverse_index] = inverse;
         if (p.running_mean) {
           const double sample_variance = sample_count > 1
               ? squared_error / (double)(sample_count - 1) : 0.0;
-          update_average((float *)p.running_mean + k, precise_mean, p.average_factor);
-          update_average((float *)p.running_variance + k, sample_variance, p.average_factor);
+          float *running_mean = (float *)p.running_mean + k +
+                                parameter.c * p.channel_stride[BN_RUNNING_MEAN_STRIDE];
+          float *running_var = (float *)p.running_variance + k +
+                               parameter.c * p.channel_stride[BN_RUNNING_VARIANCE_STRIDE];
+          const float *previous_mean = p.previous_mean
+              ? (const float *)p.previous_mean + k + parameter.c * p.channel_stride[BN_PREVIOUS_MEAN_STRIDE]
+              : running_mean;
+          const float *previous_var = p.previous_variance
+              ? (const float *)p.previous_variance + k + parameter.c * p.channel_stride[BN_PREVIOUS_VARIANCE_STRIDE]
+              : running_var;
+          update_average(running_mean, previous_mean, precise_mean, p.average_factor);
+          update_average(running_var, previous_var, sample_variance, p.average_factor);
         }
       }
-      const float bias = parameter_result[k];
+      const float bias = parameter_result[bias_index];
       for (uint64_t i = threadIdx.x; i < sample_count; i += blockDim.x) {
         const Coordinates at = position(parameter, i, p);
         const double centered = (double)x[offset(p.x_stride, at)] - precise_mean;
         const float normalized = (float)(centered * inverse);
-        blend(out + offset(p.output_stride, at), scale[k] * normalized + bias,
+        blend(out + offset(p.output_stride, at), scale[scale_index] * normalized + bias,
               p.alpha_data, p.beta_data);
       }
     } else {
@@ -139,7 +163,7 @@ nvk_cudnn_batchnorm_training_f32(nvk_cudnn_bn_training_params p) {
         const double centered = (double)x[offset(p.x_stride, at)] - precise_mean;
         const float normalized = (float)(centered * inverse);
         const double projected = dy[offset(p.dy_stride, at)] - avg_bias - normalized * avg_scale;
-        const float dx = (float)((double)scale[k] * inverse * projected);
+        const float dx = (float)((double)scale[scale_index] * inverse * projected);
         blend(out + offset(p.output_stride, at), dx, p.alpha_data, p.beta_data);
       }
     }

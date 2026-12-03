@@ -1562,7 +1562,11 @@ static cudnnStatus_t ensure_bn_inference_state(cudnnHandle_t handle) {
                             path, "nvk_cudnn_batchnorm_inference_f32");
 }
 
-static cudnnStatus_t ensure_bn_training_state(cudnnHandle_t handle) {
+cudnnStatus_t nvk_cudnn_batchnorm_training_prepare(cudnnHandle_t candidate) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
   if (handle->bn_training_function)
     return CUDNN_STATUS_SUCCESS;
   static const char *const candidates[] = {
@@ -1575,7 +1579,7 @@ static cudnnStatus_t ensure_bn_training_state(cudnnHandle_t handle) {
                                 candidates, sizeof(candidates) / sizeof(candidates[0]), true))
     return CUDNN_STATUS_NOT_SUPPORTED;
   return load_tensor_kernel(&handle->bn_training_module, &handle->bn_training_function,
-                            path, "nvk_cudnn_batchnorm_training_f32");
+                            path, "nvk_cudnn_batchnorm_training_f32_v2");
 }
 
 cudnnStatus_t nvk_cudnn_graph_batchnorm_prepare(cudnnHandle_t candidate) {
@@ -2232,6 +2236,7 @@ static cudnnStatus_t batchnorm_training_descriptors(
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   tensor_copy_dimensions(x, p->dimensions);
+  p->dimensions[4] = 1;
   tensor_copy_strides(x, p->x_stride);
   tensor_copy_strides(output, p->output_stride);
   tensor_copy_strides(parameter, p->parameter_stride);
@@ -2240,14 +2245,14 @@ static cudnnStatus_t batchnorm_training_descriptors(
   return CUDNN_STATUS_SUCCESS;
 }
 
-static cudnnStatus_t batchnorm_training_launch(
+cudnnStatus_t nvk_cudnn_batchnorm_training_launch(
     cudnnHandle_t handle, const nvk_cudnn_bn_training_params *p) {
-  cudnnStatus_t status = ensure_bn_training_state(handle);
+  cudnnStatus_t status = nvk_cudnn_batchnorm_training_prepare(handle);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   uint64_t groups = p->dimensions[1];
   if (!p->spatial)
-    groups *= (uint64_t)p->dimensions[2] * p->dimensions[3];
+    groups *= (uint64_t)p->dimensions[2] * p->dimensions[3] * p->dimensions[4];
   // The kernel cycles through groups when the tensor exceeds one grid.
   unsigned blocks = groups > 65535 ? 65535u : (unsigned)groups;
   void *args[] = {(void *)p};
@@ -2297,7 +2302,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardTraining(
     goto done;
   memcpy(&p.alpha_data, alpha, sizeof(float));
   memcpy(&p.beta_data, beta, sizeof(float));
-  status = batchnorm_training_launch(handle, &p);
+  status = nvk_cudnn_batchnorm_training_launch(handle, &p);
 done:
   nvk_cudnn_error_record(status, "cudnnBatchNormalizationForwardTraining", NULL);
   return status;
@@ -2344,7 +2349,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationBackward(
   memcpy(&p.beta_data, beta_data, sizeof(float));
   memcpy(&p.alpha_parameter, alpha_parameter, sizeof(float));
   memcpy(&p.beta_parameter, beta_parameter, sizeof(float));
-  status = batchnorm_training_launch(handle, &p);
+  status = nvk_cudnn_batchnorm_training_launch(handle, &p);
 done:
   nvk_cudnn_error_record(status, "cudnnBatchNormalizationBackward", NULL);
   return status;

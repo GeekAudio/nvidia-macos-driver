@@ -8,7 +8,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/nvk-batchnorm.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 case ${2:-inference} in
   inference) base=batchnorm_inference_f32; size=128 ;;
-  training) base=batchnorm_training_f32; size=200 ;;
+  training) base=batchnorm_training_f32; size=272; entry_suffix=_v2 ;;
   graph) base=batchnorm_graph_f32; size=128 ;;
   *) echo "expected inference, training or graph" >&2; exit 2 ;;
 esac
@@ -17,7 +17,7 @@ esac
   -I "$script_dir" -O2 -ffp-contract=off -S -emit-llvm "$script_dir/$base.cu" -o "$tmp/device.ll"
 "${LLC:-llc}" -march=nvptx64 -mcpu=sm_86 -mattr=+ptx71 -O=2 "$tmp/device.ll" -o "$tmp/$base.ptx"
 "$PTXJIT" "$NVJITLINK" "$tmp/$base.ptx" "$tmp/$base.sm_86.cubin"
-python3 "$script_dir/../cublaslt/verify_cubin.py" --entry "nvk_cudnn_$base" \
+python3 "$script_dir/../cublaslt/verify_cubin.py" --entry "nvk_cudnn_$base${entry_suffix:-}" \
   --parameter-size "$size" --ptx "$tmp/$base.ptx" --cubin "$tmp/$base.sm_86.cubin"
 mkdir -p "$output_dir"
 cp "$tmp/$base.ptx" "$tmp/$base.sm_86.cubin" "$output_dir/"

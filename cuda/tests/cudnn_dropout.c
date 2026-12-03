@@ -391,7 +391,7 @@ static int run_dropout_suite(void) {
     fprintf(stderr, "dropout forward was accepted during graph capture\n");
     goto cleanup;
   }
-  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+  enum cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
   cudaGraph_t capture_graph = NULL;
   size_t capture_node_count = SIZE_MAX;
   if (!check_cuda(cudaStreamIsCapturing(stream_a, &capture_status),

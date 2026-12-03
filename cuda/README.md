@@ -284,3 +284,7 @@ To package a tested renderer built from this fork, pass `--renderer-build-dir <b
 The archive includes asynchronous-memory and cuFFT test programs, the FP32 FFT cubin and rebuild sources, `bin/clang_host_vector_add`, `bin/make_nvfatbin`, their source/header files, the official NVIDIA nvFatbin fixture, the Clang-generated `vector_add.clang.ptx`, and the cuDNN convolution and Softmax forward/backward cubins and tests. It also includes the optional `kernels/build-cu-app.sh` workflow. The SDK does not bundle LLVM or NVIDIA shared libraries.
 
 The package script checks the fixed fixture hashes and PTX targets/entries, then validates staged Mach-O architectures, signatures, dylib dependencies, archive paths, and the SHA-256 manifest. It does not build the SDK or run GPU tests. Its dirty check covers SDK input paths; use `--allow-dirty` for a clearly labeled local snapshot when those inputs are modified. The extracted SDK uses relative library and kernel paths and still requires the installed NVK driver and a supported NVIDIA GPU.
+
+### Publish a validated SDK round
+
+The maintainer deployment workflow calls `bash cuda/push-validated-sdk.sh "$commit" "$active_sdk"` after hardware regressions and post-activation checks succeed. The script checks the active package identity and checksums, then pushes that source revision to `GeekAudio/Hackintosh-cude` using the authenticated GitHub CLI. It requires the `hackintosh-cude` remote and verifies the resulting `main` revision. An interrupted push can be retried with the same commit and SDK directory.

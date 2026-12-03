@@ -145,6 +145,12 @@ record submission on the shared device queue, including events from the other
 CUDA context on that device. Graph-node and executable-node event setters
 update their own snapshots for future launches. Keep events referenced by
 nodes alive for launches that use them.
+The RTX 3080 regression removes an earlier source node, then updates the
+remaining record or wait node in the executable. It verifies that the source
+node retains its event and the queued cross-stream dependency survives removal
+of the original event.
+[Executable event setter regression](tests/cuda_graph_exec_event_setters.c)
+
 Instantiation with flags zero
 retains captured kernel arguments independently of the graph handle. Replay
 validates copy and fill ranges and kernel handles before submitting the graph
@@ -412,6 +418,22 @@ order and optionally updating the permutation. It shares the COO sort
 device module. Tests on the RTX 3080 cover zero- and one-based indices,
 empty rows, and misaligned workspace rejection.
 [CSR sort regression](tests/cusparse_legacy_csr_sort_gpu.c)
+
+CSRGEAM2 adds general CSR matrices using sorted 32-bit indices, independent
+index bases and FP32, FP64, C32 or C64 values. The workspace query sizes
+the count buffer. The structural stage constructs CSR row offsets and an
+optional nonzero count. The numeric stage merges columns and evaluates
+`alpha * A + beta * B`. Requesting the count in host memory completes the
+structural stage on the handle stream before returning it.
+[CSRGEAM2 regression](tests/cusparse_csrgeam2_gpu.c)
+
+Legacy S/D BSRMM multiplies a general block-sparse matrix by a column-major
+dense matrix. Both block layouts and index bases are supported for block
+widths greater than one. The GPU expands BSR to temporary CSR and runs SpMM
+on the handle stream. RTX 3080 tests cover FP32 host scalars with no transpose
+and FP64 device scalars with transposed operands, with padding guards.
+Complex BSRMM remains open.
+[BSRMM regression](tests/cusparse_bsrmm_gpu.c)
 
 ### cuSPARSE CSR SpGEMM
 
@@ -716,7 +738,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 216 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. Legacy attention training, broader RNN configurations and FFT causal Conv1d remain open. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 217 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. Legacy attention training, broader RNN configurations and FFT causal Conv1d backward remain open. [Export audit](tests/audit-cudnn-exports.py)
 
 `cudnnBackendPopulateCudaGraph` records a finalized plan into an empty CUDA
 graph. `cudnnBackendUpdateCudaGraph` replaces captured pointers for the same
@@ -814,6 +836,16 @@ The RTX 3080 fixture checks both outputs and all four gradient buffers against
 a CPU reference, including a two-stream event dependency and two CUDA Graph
 replays.
 [B2B forward and backward regression](tests/cudnn_b2b_causal_conv1d_gpu.c) · [NVIDIA causal Conv1d](https://docs.nvidia.com/cudnn/operations/CausalConv1d/)
+
+The medium FFT causal Conv1d forward uses FP32 cuFFT overlap-add. It accepts
+contiguous batch-channel-time inputs, filter widths from 128 through 16,384
+in powers of two and sequence lengths divisible by the filter width.
+Filters use the FFT convention with tap zero at the current sample.
+RTX 3080 tests checked all eight widths, a multichannel two-stream case,
+and CUDA Graph replay after module and plan initialization. Initialize the
+module and required plan outside capture. Scratch is allocated and released
+in stream order.
+[FFT causal Conv1d regression](tests/cudnn_fft_causal_conv1d_gpu.c)
 
 Legacy RNN descriptor creation, configuration, clip settings and queries
 support host-side metadata for FP16, FP32 and FP64 data descriptors.

@@ -14,7 +14,7 @@ def fail(message):
     raise SystemExit(f"verify_cubin: {message}")
 
 
-def verify_ptx(path, entry=ENTRY, parameter_size=PARAM_SIZE):
+def verify_ptx(path, entry=ENTRY, parameter_size=PARAM_SIZE, scalar_widths=()):
     text = re.sub(r"//[^\n]*", "", Path(path).read_text())
     if not re.search(r"^\s*\.target\s+sm_86\s*$", text, re.MULTILINE):
         fail("PTX target is not sm_86")
@@ -25,6 +25,23 @@ def verify_ptx(path, entry=ENTRY, parameter_size=PARAM_SIZE):
     )
     if not match:
         fail(f"PTX entry {entry} is missing")
+    if scalar_widths:
+        declaration = re.compile(
+            r"\.param\s+\.[busf](32|64)"
+            r"(?:\s+\.ptr(?:\s+\.(?:global|const|local|shared))?(?:\s+\.align\s+\d+)?)?"
+            r"\s+[A-Za-z0-9_$]+"
+        )
+        parameters = match.group(1).split(",")
+        widths = []
+        for parameter in parameters:
+            scalar = declaration.fullmatch(parameter.strip())
+            if not scalar:
+                fail(f"unsupported scalar parameter declaration: {parameter.strip()}")
+            widths.append(int(scalar[1]) // 8)
+        if tuple(widths) != scalar_widths:
+            fail(f"PTX entry widths are {widths}, expected {scalar_widths}")
+        print(f"PTX: {entry}, sm_86, scalar parameter widths {widths}")
+        return
     parameter_sizes = [
         int(value)
         for value in re.findall(r"\.b8\s+[A-Za-z0-9_$]+\s*\[\s*(\d+)\s*\]", match.group(1))
@@ -34,7 +51,7 @@ def verify_ptx(path, entry=ENTRY, parameter_size=PARAM_SIZE):
     print(f"PTX: {entry}, sm_86, one {parameter_size}-byte parameter")
 
 
-def verify_cubin(path, entry=ENTRY, parameter_size=PARAM_SIZE):
+def verify_cubin(path, entry=ENTRY, parameter_size=PARAM_SIZE, scalar_widths=()):
     data = Path(path).read_bytes()
     if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01":
         fail("not little-endian ELF64")
@@ -105,24 +122,43 @@ def verify_cubin(path, entry=ENTRY, parameter_size=PARAM_SIZE):
             fail(f"unsupported .nv.info record format {record_format:#x}")
     if offset != len(info):
         fail("trailing bytes in .nv.info section")
-    if parameters != [(0, 0, parameter_size)]:
-        fail(f"EIATTR_KPARAM_INFO is {parameters}, expected [(0, 0, {parameter_size})]")
-    print(f"ELF: sm_86 cubin, .text.{entry}, KPARAM_INFO={parameters[0][2]} bytes")
+    expected = [(0, 0, parameter_size)]
+    if scalar_widths:
+        expected = []
+        start = 0
+        for ordinal, width in enumerate(scalar_widths):
+            start = (start + width - 1) // width * width
+            expected.append((ordinal, start, width))
+            start += width
+    if sorted(parameters) != expected:
+        fail(f"EIATTR_KPARAM_INFO is {parameters}, expected {expected}")
+    if scalar_widths:
+        print(f"ELF: sm_86 cubin, .text.{entry}, scalar KPARAM_INFO={expected}")
+    else:
+        print(f"ELF: sm_86 cubin, .text.{entry}, KPARAM_INFO={parameters[0][2]} bytes")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--entry", default=ENTRY)
     parser.add_argument("--parameter-size", type=int, default=PARAM_SIZE)
+    parser.add_argument("--scalar-widths",
+                        help="comma-separated byte widths of individual 4- or 8-byte parameters")
     parser.add_argument("--ptx")
     parser.add_argument("--cubin")
     args = parser.parse_args()
     if not args.ptx and not args.cubin:
         parser.error("provide --ptx and/or --cubin")
+    widths = ()
+    if args.scalar_widths:
+        tokens = args.scalar_widths.split(",")
+        if any(token not in ("4", "8") for token in tokens):
+            parser.error("--scalar-widths accepts only 4 and 8")
+        widths = tuple(map(int, tokens))
     if args.ptx:
-        verify_ptx(args.ptx, args.entry, args.parameter_size)
+        verify_ptx(args.ptx, args.entry, args.parameter_size, widths)
     if args.cubin:
-        verify_cubin(args.cubin, args.entry, args.parameter_size)
+        verify_cubin(args.cubin, args.entry, args.parameter_size, widths)
 
 
 if __name__ == "__main__":

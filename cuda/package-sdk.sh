@@ -426,6 +426,7 @@ required_build_files=(
     cudnn_gnn_mha_gat_v2_backward_cuda
     cudnn_attn_f32_gpu_regression
     cudnn_b2b_causal_conv1d_gpu
+    cudnn_fft_causal_conv1d_gpu
     cudnn_rnn_tanh_f32_cuda
     cudnn_gnn_agg_maxmin_cuda
     cudnn_ctc_gpu_regression
@@ -458,6 +459,7 @@ required_build_files=(
     cuda_graph_mutation
     cuda_graph_node_set_params
     cuda_graph_exec_kernel_params
+    cuda_graph_exec_event_setters
     graph_dot
     library_streams
     async_memory
@@ -475,6 +477,8 @@ required_build_files=(
     cusparse_coo
     cusparse_spsv
     cusparse_legacy_gpu
+    cusparse_csrgeam2_gpu
+    cusparse_bsrmm_gpu
     cusparse_legacy_sort_gpu
     cusparse_legacy_csr_sort_gpu
     cusparse_spsm_gpu
@@ -572,6 +576,7 @@ copy_source cuda/include/cudnn_gnn_mha_gat_v2.h include/cudnn_gnn_mha_gat_v2.h
 copy_source cuda/include/cudnn_gnn_mha_gat_v2_backward.h include/cudnn_gnn_mha_gat_v2_backward.h
 copy_source cuda/include/cudnn_attn.h include/cudnn_attn.h
 copy_source cuda/include/cudnn_subquadratic_ops.h include/cudnn_subquadratic_ops.h
+copy_source cuda/include/cudnn_fft_causal_conv1d.h include/cudnn_fft_causal_conv1d.h
 copy_source cuda/include/cufft.h include/cufft.h
 copy_source cuda/include/cufftXt.h include/cufftXt.h
 copy_source cuda/include/curand.h include/curand.h
@@ -697,6 +702,7 @@ done
 copy_source cuda/tests/run_cudnn_attn_f32_gpu_regression.sh \
     tests/run_cudnn_attn_f32_gpu_regression.sh 755
 copy_source cuda/cudnn_b2b_causal_conv1d_fwd.c cuda/cudnn_b2b_causal_conv1d_fwd.c
+copy_source cuda/cudnn_fft_causal_conv1d_fwd.c cuda/cudnn_fft_causal_conv1d_fwd.c
 for file in cudnn_b2b_causal_conv1d_gpu.c cudnn_b2b_causal_conv1d_official_abi.c \
     cudnn_b2b_causal_conv1d_cpu_oracle.c cudnn_rnn_tanh_f32_cuda.c \
     cudnn_rnn_tanh_f32_official_abi.c cudnn_rnn_tanh_f32_oracle.c \
@@ -706,6 +712,10 @@ for file in cudnn_b2b_causal_conv1d_gpu.c cudnn_b2b_causal_conv1d_official_abi.c
 done
 copy_source cuda/tests/run_cudnn_b2b_causal_conv1d_gpu.sh \
     tests/run_cudnn_b2b_causal_conv1d_gpu.sh 755
+copy_source cuda/tests/cudnn_fft_causal_conv1d_gpu.c tests/cudnn_fft_causal_conv1d_gpu.c
+copy_source cuda/tests/cudnn_fft_causal_conv1d_official_abi.c tests/cudnn_fft_causal_conv1d_official_abi.c
+copy_source cuda/tests/cudnn_fft_causal_conv1d_cpu_oracle.c tests/cudnn_fft_causal_conv1d_cpu_oracle.c
+copy_source cuda/tests/run_cudnn_fft_causal_conv1d_gpu.sh tests/run_cudnn_fft_causal_conv1d_gpu.sh 755
 copy_source cuda/tests/cudnn_gnn_agg_maxmin_cuda.c tests/cudnn_gnn_agg_maxmin_cuda.c
 copy_source cuda/tests/cudnn_gnn_agg_maxmin_oracle.c tests/cudnn_gnn_agg_maxmin_oracle.c
 copy_source cuda/tests/cudnn_gnn_agg_maxmin_official_abi.c tests/cudnn_gnn_agg_maxmin_official_abi.c
@@ -792,7 +802,9 @@ copy_source cuda/tests/cuda_graph_child.c tests/cuda_graph_child.c
 copy_source cuda/tests/cuda_graph_mutation.c tests/cuda_graph_mutation.c
 copy_source cuda/tests/cuda_graph_node_set_params.c tests/cuda_graph_node_set_params.c
 copy_source cuda/tests/cuda_graph_exec_kernel_params.c tests/cuda_graph_exec_kernel_params.c
+copy_source cuda/tests/cuda_graph_exec_event_setters.c tests/cuda_graph_exec_event_setters.c
 copy_source cuda/tests/cuda_graph_exec_kernel_params_abi.c tests/cuda_graph_exec_kernel_params_abi.c
+copy_source cuda/tests/cuda_graph_exec_event_setters_abi.c tests/cuda_graph_exec_event_setters_abi.c
 copy_source cuda/tests/cuda_graph_node_params_abi.c tests/cuda_graph_node_params_abi.c
 copy_source cuda/tests/graph_dot.c tests/graph_dot.c
 for file in CMakeLists.txt README.md c10_cuda_smoke.cpp pytorch-v2.8.0-darwin.patch; do
@@ -834,6 +846,7 @@ copy_source cuda/tests/cusparse_test_util.h tests/cusparse_test_util.h
 copy_source cuda/cusparse_api.c cuda/cusparse_api.c
 copy_source cuda/cusparse_internal.h cuda/cusparse_internal.h
 copy_source cuda/cusparse_legacy.c cuda/cusparse_legacy.c
+copy_source cuda/cusparse_bsrmm.c cuda/cusparse_bsrmm.c
 copy_source cuda/cusparse_legacy_sort.c cuda/cusparse_legacy_sort.c
 copy_source cuda/tests/cusparse_legacy_sort_gpu.c tests/cusparse_legacy_sort_gpu.c
 copy_source cuda/cusparse_spsm.c cuda/cusparse_spsm.c
@@ -845,6 +858,17 @@ done
 copy_source cuda/tests/cusparse_legacy_sort_cpu.c tests/cusparse_legacy_sort_cpu.c
 copy_source cuda/tests/cusparse_legacy_sort_official_abi.c tests/cusparse_legacy_sort_official_abi.c
 copy_source cuda/tests/cusparse_legacy_gpu.c tests/cusparse_legacy_gpu.c
+copy_source cuda/tests/cusparse_csrgeam2_gpu.c tests/cusparse_csrgeam2_gpu.c
+copy_source cuda/tests/cusparse_csrgeam2_official_abi.c tests/cusparse_csrgeam2_official_abi.c
+copy_source cuda/tests/cusparse_csrgeam2_oracle.c tests/cusparse_csrgeam2_oracle.c
+copy_source cuda/tests/cusparse_csrgeam2_oracle.h tests/cusparse_csrgeam2_oracle.h
+copy_source cuda/tests/cusparse_csrgeam2_oracle_test.c tests/cusparse_csrgeam2_oracle_test.c
+copy_source cuda/tests/run_cusparse_csrgeam2_static_fixtures.sh tests/run_cusparse_csrgeam2_static_fixtures.sh 755
+copy_source cuda/tests/cusparse_bsrmm_gpu.c tests/cusparse_bsrmm_gpu.c
+copy_source cuda/tests/cusparse_bsrmm_official_abi.c tests/cusparse_bsrmm_official_abi.c
+copy_source cuda/tests/cusparse_bsrmm_oracle.c tests/cusparse_bsrmm_oracle.c
+copy_source cuda/tests/cusparse_bsrmm_oracle.h tests/cusparse_bsrmm_oracle.h
+copy_source cuda/tests/cusparse_bsrmm_oracle_test.c tests/cusparse_bsrmm_oracle_test.c
 copy_source cuda/tests/cusparse_legacy_descriptor_cpu.c tests/cusparse_legacy_descriptor_cpu.c
 copy_source cuda/tests/cusparse_legacy_official_abi.c tests/cusparse_legacy_official_abi.c
 copy_source cuda/cusparse_sddmm.c cuda/cusparse_sddmm.c
@@ -960,6 +984,10 @@ copy_source cuda/kernels/rebuild-fixture-nvjitlink.sh cuda/kernels/rebuild-fixtu
 copy_source cuda/kernels/vector_add.cu cuda/kernels/vector_add.cu
 copy_source cuda/kernels/vector_add.ptx cuda/kernels/vector_add.ptx
 copy_source cuda/kernels/vector_add.clang.ptx cuda/kernels/vector_add.clang.ptx
+copy_source cuda/kernels/cusparse/bsrmm_expand.cu cuda/kernels/cusparse/bsrmm_expand.cu
+copy_source cuda/kernels/cusparse/bsrmm_expand.sm_86.ptx cuda/kernels/cusparse/bsrmm_expand.sm_86.ptx
+copy_source cuda/kernels/cusparse/bsrmm_expand.sm_86.cubin cuda/kernels/cusparse/bsrmm_expand.sm_86.cubin
+copy_source cuda/kernels/cusparse/rebuild-bsrmm.sh cuda/kernels/cusparse/rebuild-bsrmm.sh 755
 copy_source cuda/kernels/compile-cu-sm86-ptx.sh cuda/kernels/compile-cu-sm86-ptx.sh 755
 copy_source cuda/kernels/build-cu-app.sh cuda/kernels/build-cu-app.sh 755
 copy_source cuda/kernels/vector_add.sm_86.cubin cuda/kernels/vector_add.sm_86.cubin
@@ -1031,6 +1059,13 @@ done
 for file in build_multihead_attn_f32_ptx.sh build_multihead_attn_f32_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$file" "cuda/kernels/cudnn/$file" 755
 done
+copy_source cuda/kernels/cudnn/fft_causal_conv1d_f32.cu cuda/kernels/cudnn/fft_causal_conv1d_f32.cu
+copy_source cuda/kernels/cudnn/fft_causal_conv1d_f32_abi.h cuda/kernels/cudnn/fft_causal_conv1d_f32_abi.h
+copy_source cuda/kernels/cudnn/fft_causal_conv1d_f32.ptx cuda/kernels/cudnn/fft_causal_conv1d_f32.ptx
+copy_source cuda/kernels/cudnn/fft_causal_conv1d_f32.sm_86.cubin cuda/kernels/cudnn/fft_causal_conv1d_f32.sm_86.cubin
+copy_source cuda/kernels/cudnn/build_fft_causal_conv1d_f32_ptx.sh cuda/kernels/cudnn/build_fft_causal_conv1d_f32_ptx.sh 755
+copy_source cuda/kernels/cudnn/build_fft_causal_conv1d_f32_cubin.sh cuda/kernels/cudnn/build_fft_causal_conv1d_f32_cubin.sh 755
+copy_source cuda/kernels/cudnn/verify_fft_causal_conv1d_f32_cubin.py cuda/kernels/cudnn/verify_fft_causal_conv1d_f32_cubin.py 755
 for file in b2b_causal_conv1d_f32.cu b2b_causal_conv1d_f32_abi.h \
     b2b_causal_conv1d_f32.ptx b2b_causal_conv1d_f32.sm_86.cubin \
     rnn_tanh_f32.cu rnn_tanh_f32_abi.h rnn_tanh_f32.ptx rnn_tanh_f32.sm_86.cubin; do
@@ -1960,6 +1995,13 @@ for spec in init:56 gate:88 recurrent:64 input:56 finish:72 wgrad:88; do
         fail "cuDNN RNN LSTM backward PTX/cubin ABI verification failed: $entry"
 done
 
+fft_causal_fixture="$REPO_ROOT/cuda/kernels/cudnn/fft_causal_conv1d_f32"
+verify_sha256 "$fft_causal_fixture.ptx" d246236393736e91c4b2bfec2829b9cf8f3f8d1b461224ad2c324d5a8dccf734
+verify_sha256 "$fft_causal_fixture.sm_86.cubin" a21c32a3c2b5c8cea8377ce3326663c542b64ede97783e9934ea875d199eea37
+python3 "$REPO_ROOT/cuda/kernels/cudnn/verify_fft_causal_conv1d_f32_cubin.py" \
+    --ptx "$fft_causal_fixture.ptx" --cubin "$fft_causal_fixture.sm_86.cubin" ||
+    fail 'cuDNN FFT causal Conv1d ABI verification failed'
+
 b2b_fixture="$REPO_ROOT/cuda/kernels/cudnn/b2b_causal_conv1d_f32"
 verify_sha256 "$b2b_fixture.ptx" 029b38dd55366dcd04dc7968f6aecd2ae059a86cdf48ae6cfd99920457275576
 verify_sha256 "$b2b_fixture.sm_86.cubin" d7272e8584174030442ee7d811453a3f4cba435af632ea1e3d6dc92b6476f47f
@@ -2127,15 +2169,30 @@ for mode in host device; do
         fail "cuSPARSE SpSV $mode PTX/cubin ABI verification failed"
 done
 legacy_sparse_fixture="$REPO_ROOT/cuda/kernels/cusparse/legacy"
-verify_sha256 "$legacy_sparse_fixture.ptx" 1b16796d2d064218da2e82ddc30f41b8833c7e44bbc7714f277b2d51710cee2e
-verify_sha256 "$legacy_sparse_fixture.sm_86.cubin" 1a9e734566cf4313d461145a7b02987422877fe71503a4a2668098f36cc7576a
-for spec in identity_permutation:16 xcoo2csr:32; do
+verify_sha256 "$legacy_sparse_fixture.ptx" 1c69d03de0fd819dfb60bed5bf6c02960ded16e28b4216a0222982e27655d7b8
+verify_sha256 "$legacy_sparse_fixture.sm_86.cubin" fe23967bd6519a0be6b91def9fdddacc5af09a696eb630f610a9681ca0bd0d24
+for spec in identity_permutation:16 xcoo2csr:32 csrgeam2_count:64 csrgeam2_scan:32 \
+    scsrgeam2:152 dcsrgeam2:152 ccsrgeam2:152 zcsrgeam2:152; do
     entry="nvk_cusparse_${spec%%:*}"
     verify_nvptx_fixture "$legacy_sparse_fixture.ptx" "$entry"
     python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
         --entry "$entry" --parameter-size "${spec##*:}" \
         --ptx "$legacy_sparse_fixture.ptx" --cubin "$legacy_sparse_fixture.sm_86.cubin" ||
         fail "cuSPARSE legacy PTX/cubin ABI verification failed: $entry"
+done
+
+bsrmm_fixture="$REPO_ROOT/cuda/kernels/cusparse/bsrmm_expand.sm_86"
+verify_sha256 "$bsrmm_fixture.ptx" a808ce30980c4c8b9bda4f273ce445e32df5bfdbbe54965a558248456c9fc4d4
+verify_sha256 "$bsrmm_fixture.cubin" 53b2b6cc913a2158909a40a86dcf5ad48718ce46c600bdb4892f2cd032e6aff7
+for spec in validate_row_offsets:8,8,4,4,4 expand_row_offsets:8,8,8,4,4,4,4 \
+    expand_values_f32:8,8,8,8,8,8,8,4,4,4,4,4,4 \
+    expand_values_f64:8,8,8,8,8,8,8,4,4,4,4,4,4; do
+    entry="nvk_cusparse_bsrmm_${spec%:*}"
+    verify_nvptx_fixture "$bsrmm_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --scalar-widths "${spec#*:}" \
+        --ptx "$bsrmm_fixture.ptx" --cubin "$bsrmm_fixture.cubin" ||
+        fail "cuSPARSE BSRMM ABI verification failed: $entry"
 done
 
 sddmm_fixture="$REPO_ROOT/cuda/kernels/cusparse/sddmm"
@@ -2463,6 +2520,7 @@ From this extracted directory, run:
   ./bin/cuda_graph_mutation
   ./bin/cuda_graph_node_set_params
   ./bin/cuda_graph_exec_kernel_params ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/cuda_graph_exec_event_setters
   ./bin/graph_dot ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/library_streams
   ./bin/async_memory
@@ -2474,6 +2532,8 @@ From this extracted directory, run:
   ./bin/cusparse_coo
   ./bin/cusparse_spsv
   ./bin/cusparse_legacy_gpu
+  ./bin/cusparse_csrgeam2_gpu
+  ./bin/cusparse_bsrmm_gpu
   ./bin/cusparse_legacy_sort_gpu
   ./bin/cusparse_legacy_csr_sort_gpu
   ./bin/cusparse_spsm_gpu
@@ -2520,6 +2580,7 @@ From this extracted directory, run:
   ./bin/cudnn_gnn_mha_gat_v2_backward_cuda
   ./bin/cudnn_attn_f32_gpu_regression
   ./bin/cudnn_b2b_causal_conv1d_gpu
+  ./bin/cudnn_fft_causal_conv1d_gpu
   ./bin/cudnn_rnn_tanh_f32_cuda
   ./bin/cudnn_gnn_agg_maxmin_cuda
   ./bin/cudnn_ctc_gpu_regression
@@ -3070,6 +3131,7 @@ for relative_file in \
     bin/cuda_graph_mutation \
     bin/cuda_graph_node_set_params \
     bin/cuda_graph_exec_kernel_params \
+    bin/cuda_graph_exec_event_setters \
     bin/graph_dot \
     bin/memory_pools \
     tests/memory_pools.c \
@@ -3167,11 +3229,24 @@ for relative_file in \
     cuda/kernels/cusparse/rebuild-coo.sh \
     bin/cusparse_spsv \
     bin/cusparse_legacy_gpu \
+    bin/cusparse_csrgeam2_gpu \
+    bin/cusparse_bsrmm_gpu \
     bin/cusparse_legacy_sort_gpu \
     bin/cusparse_legacy_csr_sort_gpu \
     bin/cusparse_spsm_gpu \
     bin/cusparse_sddmm_gpu \
     tests/cusparse_legacy_gpu.c \
+    tests/cusparse_csrgeam2_gpu.c \
+    tests/cusparse_csrgeam2_official_abi.c \
+    tests/cusparse_csrgeam2_oracle.c \
+    tests/cusparse_csrgeam2_oracle.h \
+    tests/cusparse_csrgeam2_oracle_test.c \
+    tests/run_cusparse_csrgeam2_static_fixtures.sh \
+    tests/cusparse_bsrmm_gpu.c \
+    tests/cusparse_bsrmm_official_abi.c \
+    tests/cusparse_bsrmm_oracle.c \
+    tests/cusparse_bsrmm_oracle.h \
+    tests/cusparse_bsrmm_oracle_test.c \
     tests/cusparse_legacy_sort_gpu.c \
     tests/cusparse_legacy_csr_sort_gpu.c \
     tests/cusparse_legacy_csr_sort_official_abi.c \
@@ -3182,8 +3257,13 @@ for relative_file in \
     tests/cusparse_spsm_oracle.h \
     tests/cusparse_spsm_oracle_test.c \
     cuda/cusparse_spsm.c \
+    cuda/cusparse_bsrmm.c \
     cuda/kernels/cusparse/legacy_sort.sm_86.cubin \
     cuda/kernels/cusparse/legacy.sm_86.cubin \
+    cuda/kernels/cusparse/bsrmm_expand.cu \
+    cuda/kernels/cusparse/bsrmm_expand.sm_86.ptx \
+    cuda/kernels/cusparse/bsrmm_expand.sm_86.cubin \
+    cuda/kernels/cusparse/rebuild-bsrmm.sh \
     tests/cusparse_sddmm_gpu.c \
     cuda/kernels/cusparse/sddmm.sm_86.cubin \
     tests/cusparse_spsv.c \
@@ -3363,6 +3443,7 @@ for relative_file in \
     bin/cudnn_gnn_mha_gat_v2_backward_cuda \
     bin/cudnn_attn_f32_gpu_regression \
     bin/cudnn_b2b_causal_conv1d_gpu \
+    bin/cudnn_fft_causal_conv1d_gpu \
     bin/cudnn_rnn_tanh_f32_cuda \
     bin/cudnn_gnn_agg_maxmin_cuda \
     bin/cudnn_ctc_gpu_regression \
@@ -3412,7 +3493,9 @@ for relative_file in \
     tests/cuda_graph_mutation.c \
     tests/cuda_graph_node_set_params.c \
     tests/cuda_graph_exec_kernel_params.c \
+    tests/cuda_graph_exec_event_setters.c \
     tests/cuda_graph_exec_kernel_params_abi.c \
+    tests/cuda_graph_exec_event_setters_abi.c \
     tests/cuda_graph_node_params_abi.c \
     tests/graph_dot.c \
     cuda/cuda_graph.c \
@@ -3503,6 +3586,10 @@ for relative_file in \
     tests/cudnn_attn_official_abi.c \
     tests/run_cudnn_attn_f32_gpu_regression.sh \
     tests/cudnn_b2b_causal_conv1d_gpu.c \
+    tests/cudnn_fft_causal_conv1d_gpu.c \
+    tests/cudnn_fft_causal_conv1d_official_abi.c \
+    tests/cudnn_fft_causal_conv1d_cpu_oracle.c \
+    tests/run_cudnn_fft_causal_conv1d_gpu.sh \
     tests/cudnn_b2b_causal_conv1d_official_abi.c \
     tests/cudnn_b2b_causal_conv1d_cpu_oracle.c \
     tests/run_cudnn_b2b_causal_conv1d_gpu.sh \
@@ -3513,10 +3600,18 @@ for relative_file in \
     tests/cudnn_rnn_tanh_f32_oracle_test.c \
     tests/cudnn_rnn_tanh_f32_test_data.h \
     cuda/cudnn_b2b_causal_conv1d_fwd.c \
+    cuda/cudnn_fft_causal_conv1d_fwd.c \
     cuda/kernels/cudnn/b2b_causal_conv1d_f32.cu \
     cuda/kernels/cudnn/b2b_causal_conv1d_f32_abi.h \
     cuda/kernels/cudnn/b2b_causal_conv1d_f32.ptx \
     cuda/kernels/cudnn/b2b_causal_conv1d_f32.sm_86.cubin \
+    cuda/kernels/cudnn/fft_causal_conv1d_f32.cu \
+    cuda/kernels/cudnn/fft_causal_conv1d_f32_abi.h \
+    cuda/kernels/cudnn/fft_causal_conv1d_f32.ptx \
+    cuda/kernels/cudnn/fft_causal_conv1d_f32.sm_86.cubin \
+    cuda/kernels/cudnn/build_fft_causal_conv1d_f32_ptx.sh \
+    cuda/kernels/cudnn/build_fft_causal_conv1d_f32_cubin.sh \
+    cuda/kernels/cudnn/verify_fft_causal_conv1d_f32_cubin.py \
     cuda/kernels/cudnn/build_b2b_causal_conv1d_f32_ptx.sh \
     cuda/kernels/cudnn/build_b2b_causal_conv1d_f32_cubin.sh \
     cuda/kernels/cudnn/verify_b2b_causal_conv1d_f32_cubin.py \
@@ -3541,6 +3636,7 @@ for relative_file in \
     tests/cudnn_causal_conv1d_nwh_gpu_regression.c \
     cuda/kernels/cudnn/causal_conv1d_nwh_f32.sm_86.cubin \
     include/cudnn_subquadratic_ops.h \
+    include/cudnn_fft_causal_conv1d.h \
     cuda/kernels/cudnn/causal_conv1d_f32.sm_86.cubin \
     cuda/kernels/cudnn/ctc_f32.sm_86.cubin \
     cuda/kernels/cudnn/spatial_transformer_f32.sm_86.cubin \

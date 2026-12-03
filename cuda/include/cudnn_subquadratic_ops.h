@@ -3,6 +3,7 @@
 
 #include <cuda_runtime_api.h>
 #include <cudnn.h>
+#include "cudnn_fft_causal_conv1d.h"
 
 #if defined(__cplusplus)
 extern "C" {

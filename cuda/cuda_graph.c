@@ -2202,15 +2202,30 @@ static CUresult set_node_event(CUgraphExec exec_handle, CUgraphNode handle,
         CUgraphExec exec = find_exec(context, exec_handle);
         CUgraph source = exec ? find_graph(context, exec->source_graph) : NULL;
         size_t index = source ? node_index(source, handle) : SIZE_MAX;
-        if (index == SIZE_MAX || index >= exec->count)
+        if (index == SIZE_MAX || source->nodes[index]->type != type)
             return CUDA_ERROR_INVALID_VALUE;
-        slot = &exec->nodes[index];
+        size_t exec_index = SIZE_MAX;
+        for (size_t i = 0; i < exec->count; ++i)
+            if (exec->nodes[i]->handle == handle) {
+                exec_index = i;
+                break;
+            }
+        if (exec_index == SIZE_MAX)
+            return CUDA_ERROR_INVALID_VALUE;
+        /* The executable keeps its instantiation-time node order when the
+         * source graph is edited. Resolve the original node handle in both
+         * snapshots instead of reusing the source graph's current index. */
+        slot = &exec->nodes[exec_index];
     } else {
         slot = find_node_slot(context, handle);
     }
     if (!slot || (*slot)->type != type ||
         nvk_graph_validate_event(event, type == CU_GRAPH_NODE_TYPE_WAIT_EVENT) != CUDA_SUCCESS)
         return CUDA_ERROR_INVALID_VALUE;
+    /* Graph replay calls cuEventRecord/cuStreamWaitEvent synchronously while
+     * enqueuing. Those calls snapshot submission serials; pending timestamps
+     * are retained by their submissions, so this edit affects later launches
+     * without keeping the previous event object alive for queued work. */
     return replace_node_event(slot, event);
 }
 

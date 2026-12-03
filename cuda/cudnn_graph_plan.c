@@ -434,24 +434,27 @@ static cudnnStatus_t intern_tensor(nvk_graph_tensor *tensors,
 bool nvk_cudnn_convolution_filter_format(const nvk_cudnn_tensor_view *tensor,
                                         cudnnTensorFormat_t *format)
 {
-    if (!tensor || tensor->rank != 4)
+    if (!tensor || (tensor->rank != 4 && tensor->rank != 5))
         return false;
-    const int orders[][4] = {{3, 2, 1, 0}, {1, 3, 2, 0}};
     const cudnnTensorFormat_t formats[] = {CUDNN_TENSOR_NCHW, CUDNN_TENSOR_NHWC};
     for (size_t layout = 0; layout < sizeof(formats) / sizeof(formats[0]); ++layout) {
+        const bool channels_last = formats[layout] == CUDNN_TENSOR_NHWC;
         int64_t expected = 1;
-        for (int index = 0; index < 4; ++index) {
-            const int axis = orders[layout][index];
+        int index = 0;
+        for (; index < tensor->rank; ++index) {
+            int axis = tensor->rank - 1 - index;
+            if (channels_last)
+                axis = index == 0 ? 1 : index == tensor->rank - 1 ? 0 : axis + 1;
             const int64_t dimension = tensor->dimensions[axis];
             if (dimension <= 0 || dimension > INT64_MAX / expected ||
                 (dimension > 1 && tensor->strides[axis] != expected))
                 break;
             expected *= dimension;
-            if (index == 3) {
-                if (format)
-                    *format = formats[layout];
-                return true;
-            }
+        }
+        if (index == tensor->rank) {
+            if (format)
+                *format = formats[layout];
+            return true;
         }
     }
     return false;
@@ -505,10 +508,12 @@ static cudnnStatus_t read_convolution(cudnnBackendDescriptor_t descriptor,
     status = get_required_attribute(
         descriptor, CUDNN_ATTR_CONVOLUTION_SPATIAL_DIMS,
         CUDNN_TYPE_INT64, &values, &count);
-    if (status != CUDNN_STATUS_SUCCESS || count != 1 ||
-        *(const int64_t *)values != 2)
+    if (status != CUDNN_STATUS_SUCCESS || count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+    const int64_t spatial_rank = *(const int64_t *)values;
+    if (spatial_rank != 2 && spatial_rank != 3)
         return CUDNN_STATUS_NOT_SUPPORTED;
-    convolution->spatial_dimensions = 2;
+    convolution->spatial_dimensions = (int)spatial_rank;
     convolution->group_count = 1;
 
     const cudnnBackendAttributeName_t array_names[] = {
@@ -526,19 +531,16 @@ static cudnnStatus_t read_convolution(cudnnBackendDescriptor_t descriptor,
     for (size_t index = 0; index < 4; ++index) {
         status = get_required_attribute(descriptor, array_names[index],
                                         CUDNN_TYPE_INT64, &values, &count);
-        if (status != CUDNN_STATUS_SUCCESS || count != 2)
+        if (status != CUDNN_STATUS_SUCCESS || count != spatial_rank)
             return CUDNN_STATUS_BAD_PARAM;
-        memcpy(array_destinations[index], values, 2u * sizeof(int64_t));
+        memcpy(array_destinations[index], values, (size_t)spatial_rank * sizeof(int64_t));
     }
-    for (size_t axis = 0; axis < 2; ++axis) {
+    for (int axis = 0; axis < spatial_rank; ++axis) {
         if (convolution->pre_padding[axis] < 0 ||
             convolution->post_padding[axis] < 0 ||
             convolution->stride[axis] <= 0 ||
             convolution->dilation[axis] <= 0)
             return CUDNN_STATUS_BAD_PARAM;
-        if (convolution->pre_padding[axis] !=
-            convolution->post_padding[axis])
-            return CUDNN_STATUS_NOT_SUPPORTED;
     }
     (void)entry;
     return CUDNN_STATUS_SUCCESS;
@@ -1186,15 +1188,16 @@ static cudnnStatus_t validate_convolution_node(
     const nvk_cudnn_tensor_view *x = backward_data ? &node->dx : &node->x;
     const nvk_cudnn_tensor_view *w = backward_filter ? &node->dw : &node->w;
     const nvk_cudnn_tensor_view *y = backward_data || backward_filter ? &node->b : &node->y;
+    const int rank = node->convolution.spatial_dimensions + 2;
     if (!x->present || !w->present || !y->present ||
-        x->rank != 4 || w->rank != 4 || y->rank != 4 ||
+        x->rank != rank || w->rank != rank || y->rank != rank ||
         !nvk_cudnn_float_storage_bytes(x->data_type) ||
         w->data_type != x->data_type || y->data_type != x->data_type ||
         !nvk_cudnn_convolution_filter_format(w, NULL) ||
         !tensor_has_nonoverlapping_positive_strides(x) ||
         !tensor_has_nonoverlapping_positive_strides(y))
         return CUDNN_STATUS_NOT_SUPPORTED;
-    for (int axis = 0; axis < 4; ++axis) {
+    for (int axis = 0; axis < rank; ++axis) {
         if (x->strides[axis] <= 0 || x->strides[axis] > INT_MAX ||
             y->strides[axis] <= 0 || y->strides[axis] > INT_MAX ||
             x->dimensions[axis] > INT_MAX || y->dimensions[axis] > INT_MAX ||
@@ -1210,38 +1213,19 @@ static cudnnStatus_t validate_convolution_node(
     node->convolution.group_count =
         (int)(x->dimensions[1] / w->dimensions[1]);
 
-    if (w->dimensions[2] - 1 >
-            (INT64_MAX - 1) / node->convolution.dilation[0] ||
-        w->dimensions[3] - 1 >
-            (INT64_MAX - 1) / node->convolution.dilation[1])
-        return CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND;
-    int64_t effective_height =
-        (w->dimensions[2] - 1) * node->convolution.dilation[0] + 1;
-    int64_t effective_width =
-        (w->dimensions[3] - 1) * node->convolution.dilation[1] + 1;
-    int64_t padded_height = x->dimensions[2];
-    int64_t padded_width = x->dimensions[3];
-    if (node->convolution.pre_padding[0] >
-            INT64_MAX - padded_height ||
-        node->convolution.post_padding[0] >
-            INT64_MAX - padded_height - node->convolution.pre_padding[0] ||
-        node->convolution.pre_padding[1] >
-            INT64_MAX - padded_width ||
-        node->convolution.post_padding[1] >
-            INT64_MAX - padded_width - node->convolution.pre_padding[1])
-        return CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND;
-    padded_height += node->convolution.pre_padding[0] +
-                     node->convolution.post_padding[0];
-    padded_width += node->convolution.pre_padding[1] +
-                    node->convolution.post_padding[1];
-    int64_t numerator_height = padded_height - effective_height;
-    int64_t numerator_width = padded_width - effective_width;
-    if (numerator_height < 0 || numerator_width < 0 ||
-        (numerator_height / node->convolution.stride[0]) + 1 !=
-            y->dimensions[2] ||
-        (numerator_width / node->convolution.stride[1]) + 1 !=
-            y->dimensions[3])
-        return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    for (int spatial = 0; spatial < rank - 2; ++spatial) {
+        const int axis = spatial + 2;
+        int expected;
+        cudnnStatus_t status = nvk_cudnn_convolution_output_axis(
+            x->dimensions[axis], w->dimensions[axis],
+            node->convolution.pre_padding[spatial], node->convolution.post_padding[spatial],
+            node->convolution.stride[spatial], node->convolution.dilation[spatial], &expected);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status == CUDNN_STATUS_BAD_PARAM
+                       ? CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH : status;
+        if (expected != y->dimensions[axis])
+            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    }
     return CUDNN_STATUS_SUCCESS;
 }
 

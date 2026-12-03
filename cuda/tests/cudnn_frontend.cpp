@@ -110,28 +110,44 @@ void run_convolution(Handle &handle) {
                 output.size(), static_cast<long long>(workspace_bytes));
 }
 
-void run_convolution_gradients(Handle &handle, cudnnDataType_t type) {
+void run_convolution_gradients(Handle &handle, cudnnDataType_t type, bool volume = false) {
     namespace fe = cudnn_frontend;
     const auto storage = type == CUDNN_DATA_HALF ? fe::DataType_t::HALF : fe::DataType_t::BFLOAT16;
     fe::graph::Graph graph;
     graph.set_io_data_type(storage).set_intermediate_data_type(storage)
          .set_compute_data_type(fe::DataType_t::FLOAT);
-    const std::vector<int64_t> x_dims{1, 2, 2, 3}, x_strides{12, 1, 6, 2};
-    const std::vector<int64_t> y_dims{1, 3, 2, 3}, y_strides{18, 1, 9, 3};
-    const std::vector<int64_t> w_dims{3, 2, 1, 1}, w_strides{2, 1, 2, 2};
+    const int depth = volume ? 3 : 1, area = volume ? 4 : 6, taps = volume ? 2 : 1;
+    const int pad_depth = volume ? 1 : 0;
+    const std::vector<int64_t> x_dims = volume ? std::vector<int64_t>{1, 2, 3, 2, 2}
+                                                : std::vector<int64_t>{1, 2, 2, 3};
+    const std::vector<int64_t> x_strides = volume ? std::vector<int64_t>{24, 1, 8, 4, 2}
+                                                   : std::vector<int64_t>{12, 1, 6, 2};
+    const std::vector<int64_t> y_dims = volume ? std::vector<int64_t>{1, 3, 3, 2, 2}
+                                                : std::vector<int64_t>{1, 3, 2, 3};
+    const std::vector<int64_t> y_strides = volume ? std::vector<int64_t>{36, 1, 12, 6, 3}
+                                                   : std::vector<int64_t>{18, 1, 9, 3};
+    const std::vector<int64_t> w_dims = volume ? std::vector<int64_t>{3, 2, 2, 1, 1}
+                                                : std::vector<int64_t>{3, 2, 1, 1};
+    const std::vector<int64_t> w_strides = volume ? std::vector<int64_t>{4, 1, 2, 2, 2}
+                                                   : std::vector<int64_t>{2, 1, 2, 2};
+    const std::vector<int64_t> post(volume ? 3 : 2, 0), units(post.size(), 1);
+    std::vector<int64_t> pre = post;
+    pre[0] = pad_depth;
     auto x = graph.tensor(fe::graph::Tensor_attributes().set_name("x").set_dim(x_dims).set_stride(x_strides));
     auto w = graph.tensor(fe::graph::Tensor_attributes().set_name("w").set_dim(w_dims).set_stride(w_strides));
     auto dy = graph.tensor(fe::graph::Tensor_attributes().set_name("dy").set_dim(y_dims).set_stride(y_strides));
     auto y = graph.conv_fprop(x, w, fe::graph::Conv_fprop_attributes()
-                                         .set_padding({0, 0}).set_stride({1, 1}).set_dilation({1, 1}));
+                                         .set_pre_padding(pre).set_post_padding(post).set_stride(units).set_dilation(units));
     auto dx = graph.conv_dgrad(dy, w, fe::graph::Conv_dgrad_attributes()
-                                           .set_padding({0, 0}).set_stride({1, 1}).set_dilation({1, 1}));
+                                           .set_pre_padding(pre).set_post_padding(post).set_stride(units).set_dilation(units));
     auto dw = graph.conv_wgrad(dy, x, fe::graph::Conv_wgrad_attributes()
-                                           .set_padding({0, 0}).set_stride({1, 1}).set_dilation({1, 1}));
-    y->set_output(true).set_dim(y_dims).set_stride(y_strides);
+                                           .set_pre_padding(pre).set_post_padding(post).set_stride(units).set_dilation(units));
+    y->set_output(true).set_stride(y_strides);
     dx->set_output(true).set_dim(x_dims).set_stride(x_strides);
     dw->set_output(true).set_dim(w_dims).set_stride(w_strides);
     check(graph.validate());
+    if (y->get_dim() != y_dims)
+        throw std::runtime_error("unexpected convolution output dimensions");
     check(graph.build_operation_graph(handle.value));
     check(graph.create_execution_plans({fe::HeurMode_t::A}));
     check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
@@ -139,9 +155,12 @@ void run_convolution_gradients(Handle &handle, cudnnDataType_t type) {
     int64_t workspace_bytes = 0;
     check(graph.get_workspace_size(workspace_bytes));
     if (workspace_bytes != 0) throw std::runtime_error("unexpected convolution workspace size");
-    std::array<uint16_t, 12> x_bits{}, dx_bits{};
-    std::array<uint16_t, 6> w_bits{}, dw_bits{};
-    std::array<uint16_t, 18> dy_bits{}, y_bits{};
+    std::vector<uint16_t> x_bits(depth * area * 2), dx_bits(x_bits.size());
+    std::vector<uint16_t> w_bits(3 * taps * 2), dw_bits(w_bits.size());
+    std::vector<uint16_t> dy_bits(depth * area * 3), y_bits(dy_bits.size());
+    const size_t x_bytes = x_bits.size() * sizeof(uint16_t);
+    const size_t w_bytes = w_bits.size() * sizeof(uint16_t);
+    const size_t y_bytes = y_bits.size() * sizeof(uint16_t);
     const auto seed = [type](auto &buffer, int salt) {
         for (size_t i = 0; i < buffer.size(); ++i) {
             const float value = (static_cast<int>((i * 3u + salt) % 13u) - 6) * 0.125f;
@@ -151,33 +170,39 @@ void run_convolution_gradients(Handle &handle, cudnnDataType_t type) {
     seed(x_bits, 2);
     seed(w_bits, 5);
     seed(dy_bits, 8);
-    Buffer x_dev(sizeof(x_bits)), w_dev(sizeof(w_bits)), dy_dev(sizeof(dy_bits));
-    Buffer dx_dev(sizeof(dx_bits)), dw_dev(sizeof(dw_bits)), y_dev(sizeof(y_bits));
-    check(cudaMemcpy(x_dev.ptr, x_bits.data(), sizeof(x_bits), cudaMemcpyHostToDevice));
-    check(cudaMemcpy(w_dev.ptr, w_bits.data(), sizeof(w_bits), cudaMemcpyHostToDevice));
-    check(cudaMemcpy(dy_dev.ptr, dy_bits.data(), sizeof(dy_bits), cudaMemcpyHostToDevice));
+    Buffer x_dev(x_bytes), w_dev(w_bytes), dy_dev(y_bytes);
+    Buffer dx_dev(x_bytes), dw_dev(w_bytes), y_dev(y_bytes);
+    check(cudaMemcpy(x_dev.ptr, x_bits.data(), x_bytes, cudaMemcpyHostToDevice));
+    check(cudaMemcpy(w_dev.ptr, w_bits.data(), w_bytes, cudaMemcpyHostToDevice));
+    check(cudaMemcpy(dy_dev.ptr, dy_bits.data(), y_bytes, cudaMemcpyHostToDevice));
     std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void *> bindings{
         {x, x_dev.ptr}, {w, w_dev.ptr}, {dy, dy_dev.ptr},
         {dx, dx_dev.ptr}, {dw, dw_dev.ptr}, {y, y_dev.ptr}};
     check(graph.execute(handle.value, bindings, nullptr));
-    check(cudaMemcpy(dx_bits.data(), dx_dev.ptr, sizeof(dx_bits), cudaMemcpyDeviceToHost));
-    check(cudaMemcpy(dw_bits.data(), dw_dev.ptr, sizeof(dw_bits), cudaMemcpyDeviceToHost));
-    check(cudaMemcpy(y_bits.data(), y_dev.ptr, sizeof(y_bits), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(dx_bits.data(), dx_dev.ptr, x_bytes, cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(dw_bits.data(), dw_dev.ptr, w_bytes, cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(y_bits.data(), y_dev.ptr, y_bytes, cudaMemcpyDeviceToHost));
 
-    std::array<float, 12> dx_ref{};
-    std::array<float, 6> dw_ref{};
-    std::array<float, 18> y_ref{};
-    for (size_t spatial = 0; spatial < 6; ++spatial)
-        for (size_t k = 0; k < 3; ++k)
-            for (size_t c = 0; c < 2; ++c) {
-                const size_t ix = spatial * 2 + c, iw = k * 2 + c, iy = spatial * 3 + k;
-                const float xv = cudnn_test_decode16(type, x_bits[ix]);
-                const float wv = cudnn_test_decode16(type, w_bits[iw]);
-                const float dyv = cudnn_test_decode16(type, dy_bits[iy]);
-                y_ref[iy] += xv * wv;
-                dx_ref[ix] += dyv * wv;
-                dw_ref[iw] += xv * dyv;
-            }
+    std::vector<float> dx_ref(dx_bits.size()), dw_ref(dw_bits.size()), y_ref(y_bits.size());
+    for (int d = 0; d < depth; ++d)
+        for (int spatial = 0; spatial < area; ++spatial)
+            for (int k = 0; k < 3; ++k)
+                for (int tap = 0; tap < taps; ++tap) {
+                    const int id = d - pad_depth + tap;
+                    if (id < 0 || id >= depth)
+                        continue;
+                    for (int c = 0; c < 2; ++c) {
+                        const int ix = (id * area + spatial) * 2 + c;
+                        const int iw = (k * taps + tap) * 2 + c;
+                        const int iy = (d * area + spatial) * 3 + k;
+                        const float xv = cudnn_test_decode16(type, x_bits[ix]);
+                        const float wv = cudnn_test_decode16(type, w_bits[iw]);
+                        const float dyv = cudnn_test_decode16(type, dy_bits[iy]);
+                        y_ref[iy] += xv * wv;
+                        dx_ref[ix] += dyv * wv;
+                        dw_ref[iw] += xv * dyv;
+                    }
+                }
     const auto compare = [type](const auto &bits, const auto &reference) {
         for (size_t i = 0; i < bits.size(); ++i)
             if (bits[i] != cudnn_test_encode16(type, reference[i]))
@@ -186,8 +211,10 @@ void run_convolution_gradients(Handle &handle, cudnnDataType_t type) {
     compare(y_bits, y_ref);
     compare(dx_bits, dx_ref);
     compare(dw_bits, dw_ref);
-    std::printf("PASS cuDNN Frontend convolution %s, 36 forward and gradient values\n",
-                type == CUDNN_DATA_HALF ? "FP16" : "BF16");
+    std::printf("PASS cuDNN Frontend %sconvolution %s, %zu forward and gradient values%s\n",
+                volume ? "3D " : "", type == CUDNN_DATA_HALF ? "FP16" : "BF16",
+                dx_bits.size() + dw_bits.size() + y_bits.size(),
+                volume ? ", asymmetric depth padding" : "");
 }
 
 void run_batched_projection(Handle &handle) {
@@ -886,6 +913,8 @@ void run() {
     run_convolution(handle);
     run_convolution_gradients(handle, CUDNN_DATA_HALF);
     run_convolution_gradients(handle, CUDNN_DATA_BFLOAT16);
+    run_convolution_gradients(handle, CUDNN_DATA_HALF, true);
+    run_convolution_gradients(handle, CUDNN_DATA_BFLOAT16, true);
     run_resample(handle, cudnn_frontend::ResampleMode_t::MAXPOOL);
     run_resample(handle, cudnn_frontend::ResampleMode_t::AVGPOOL_INCLUDE_PADDING);
     run_resample(handle, cudnn_frontend::ResampleMode_t::AVGPOOL_EXCLUDE_PADDING);

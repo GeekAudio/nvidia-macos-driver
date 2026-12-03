@@ -28,6 +28,34 @@ corresponding argument ABI.
 
 The host must bound each tensor and the selected gradient destination to fewer than 2^32 elements. Flat indices and divisions are 32-bit; tensor address offsets use 64-bit arithmetic. The dX inverse-stride coordinates use unsigned 32-bit arithmetic with underflow and divisibility checks. Coordinate spans must fit the host's validated signed 32-bit bounds.
 
+## 3D convolution
+
+The `conv3d.cu` image provides forward, input gradient and filter gradient
+entries for FP32, FP16 and BF16. Each entry takes one 200-byte parameter
+block. The block contains addresses, extents and element strides for the input,
+filter and output tensors, plus padding, step, dilation, group count, mode
+and FP32 scaling. The runtime selects the entry for the operation and storage
+type. Each thread gathers one destination value with FP32 accumulation.
+
+Legacy convolution accepts symmetric padding via Nd descriptors. Backend
+plans may supply different pre/post padding. Kernels use pre-padding to
+locate filter taps and rely on the validated output extent for the far edge.
+`NVK_CUDNN_CONV3D_CUBIN` overrides the packaged sm_86 image.
+
+Rebuild with the same Clang, LLVM and nvJitLink used for 2D convolution.
+
+```sh
+fixture=./cuda/kernels/cudnn/conv3d
+./cuda/kernels/cudnn/build_ptx.sh "$fixture.cu" "$fixture.ptx"
+./cuda/kernels/cudnn/build_cubin.sh ./cuda/build/ptxjit \
+  /path/to/libnvJitLink.so.12 "$fixture.sm_86.cubin" "$fixture.ptx"
+```
+
+| File | SHA-256 |
+| --- | --- |
+| `conv3d.ptx` | `3bb4d7b62c73147390d9c7068e704746d8829917917dea58e07a2478c5949e8a` |
+| `conv3d.sm_86.cubin` | `64cb087d4129875c0be23dc223a5514192f4f59894b678c9d5841b68e34d222d` |
+
 ## Softmax forward and backward
 
 `nvk_cudnn_softmax_f32` takes one 160-byte parameter block by value. Each block of 256 threads reduces one INSTANCE or CHANNEL group. Forward subtracts the group maximum before computing the exponential sum. LOG returns the shifted input minus the log of that sum. Given forward output `y` and incoming gradient `dy`, backward computes `y * (dy - sum(y * dy))` for ordinary Softmax and `dy - exp(y) * sum(dy)` for LOG. The host supports rank-4 FP32 descriptors with element strides. Zero beta skips the destination read.

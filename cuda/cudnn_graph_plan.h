@@ -1,6 +1,7 @@
 #ifndef NVK_CUDNN_GRAPH_PLAN_H
 #define NVK_CUDNN_GRAPH_PLAN_H
 
+#include "kernels/cudnn/conv3d_abi.h"
 #include "include/cudnn_backend.h"
 #include "cuda_subset.h"
 #include "kernels/cudnn/batchnorm_graph_f32_abi.h"
@@ -165,9 +166,16 @@ cudnnStatus_t nvk_cudnn_plan_get_node(cudnnBackendDescriptor_t plan,
 
 bool nvk_cudnn_convolution_filter_format(const nvk_cudnn_tensor_view *tensor,
                                         cudnnTensorFormat_t *format);
+cudnnStatus_t nvk_cudnn_convolution_output_axis(
+    int64_t input, int64_t filter, int64_t pre, int64_t post,
+    int64_t stride, int64_t dilation, int *output);
+cudnnStatus_t nvk_cudnn_set_convolution_geometry(
+    cudnnConvolutionDescriptor_t descriptor, int rank, const int pre[],
+    const int post[], const int stride[], const int dilation[],
+    cudnnConvolutionMode_t mode, cudnnDataType_t compute_type);
 cudnnStatus_t nvk_cudnn_prepare_convolution(cudnnHandle_t handle,
     cudnnTensorDescriptor_t x, cudnnFilterDescriptor_t w,
-    cudnnTensorDescriptor_t y, bool backward);
+    cudnnTensorDescriptor_t y, nvk_cudnn_convolution_direction direction);
 
 cudnnStatus_t nvk_cudnn_graph_resample_prepare(cudnnHandle_t candidate,
                                                cudnnDataType_t storage_type,

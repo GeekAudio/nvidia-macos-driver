@@ -855,12 +855,12 @@ static cudnnStatus_t create_tensor_descriptor(
     const nvk_cudnn_tensor_view *view,
     cudnnTensorDescriptor_t *descriptor)
 {
-  if (!view->present || view->rank != 4 ||
+  if (!view->present || (view->rank != 4 && view->rank != 5) ||
       !nvk_cudnn_float_storage_bytes(view->data_type))
     return CUDNN_STATUS_NOT_SUPPORTED;
-  int dimensions[4];
-  int strides[4];
-  for (int axis = 0; axis < 4; ++axis) {
+  int dimensions[5];
+  int strides[5];
+  for (int axis = 0; axis < view->rank; ++axis) {
     if (!int_value(view->dimensions[axis], &dimensions[axis]) ||
         !int_value(view->strides[axis], &strides[axis]) ||
         dimensions[axis] <= 0 || strides[axis] <= 0)
@@ -870,10 +870,8 @@ static cudnnStatus_t create_tensor_descriptor(
   cudnnStatus_t status = cudnnCreateTensorDescriptor(descriptor);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  status = cudnnSetTensor4dDescriptorEx(
-      *descriptor, view->data_type, dimensions[0], dimensions[1],
-      dimensions[2], dimensions[3], strides[0], strides[1], strides[2],
-      strides[3]);
+  status = cudnnSetTensorNdDescriptor(
+      *descriptor, view->data_type, view->rank, dimensions, strides);
   if (status != CUDNN_STATUS_SUCCESS) {
     (void)cudnnDestroyTensorDescriptor(*descriptor);
     *descriptor = NULL;
@@ -885,14 +883,14 @@ static cudnnStatus_t create_filter_descriptor(
     const nvk_cudnn_tensor_view *view,
     cudnnFilterDescriptor_t *descriptor)
 {
-  if (!view->present || view->rank != 4 ||
+  if (!view->present || (view->rank != 4 && view->rank != 5) ||
       !nvk_cudnn_float_storage_bytes(view->data_type))
     return CUDNN_STATUS_NOT_SUPPORTED;
   cudnnTensorFormat_t format;
   if (!nvk_cudnn_convolution_filter_format(view, &format))
     return CUDNN_STATUS_NOT_SUPPORTED_LAYOUT;
-  int dimensions[4];
-  for (int axis = 0; axis < 4; ++axis) {
+  int dimensions[5];
+  for (int axis = 0; axis < view->rank; ++axis) {
     if (!int_value(view->dimensions[axis], &dimensions[axis]) ||
         dimensions[axis] <= 0)
       return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
@@ -900,10 +898,8 @@ static cudnnStatus_t create_filter_descriptor(
   cudnnStatus_t status = cudnnCreateFilterDescriptor(descriptor);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  status = cudnnSetFilter4dDescriptor(*descriptor, view->data_type,
-                                      format, dimensions[0],
-                                      dimensions[1], dimensions[2],
-                                      dimensions[3]);
+  status = cudnnSetFilterNdDescriptor(*descriptor, view->data_type,
+                                      format, view->rank, dimensions);
   if (status != CUDNN_STATUS_SUCCESS) {
     (void)cudnnDestroyFilterDescriptor(*descriptor);
     *descriptor = NULL;
@@ -915,17 +911,17 @@ static cudnnStatus_t create_convolution_descriptor(
     const nvk_cudnn_convolution_view *view,
     cudnnConvolutionDescriptor_t *descriptor)
 {
-  if (view->spatial_dimensions != 2 || view->group_count <= 0 ||
-      view->compute_type != CUDNN_DATA_FLOAT ||
-      view->pre_padding[0] != view->post_padding[0] ||
-      view->pre_padding[1] != view->post_padding[1])
+  const int rank = view->spatial_dimensions;
+  if ((rank != 2 && rank != 3) || view->group_count <= 0 ||
+      view->compute_type != CUDNN_DATA_FLOAT)
     return CUDNN_STATUS_NOT_SUPPORTED;
-  int padding[2], stride[2], dilation[2];
-  for (int axis = 0; axis < 2; ++axis) {
-    if (!int_value(view->pre_padding[axis], &padding[axis]) ||
+  int pre[3], post[3], stride[3], dilation[3];
+  for (int axis = 0; axis < rank; ++axis) {
+    if (!int_value(view->pre_padding[axis], &pre[axis]) ||
+        !int_value(view->post_padding[axis], &post[axis]) ||
         !int_value(view->stride[axis], &stride[axis]) ||
         !int_value(view->dilation[axis], &dilation[axis]) ||
-        padding[axis] < 0 || stride[axis] <= 0 || dilation[axis] <= 0)
+        pre[axis] < 0 || post[axis] < 0 || stride[axis] <= 0 || dilation[axis] <= 0)
       return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
   }
   if (view->mode != CUDNN_CONVOLUTION &&
@@ -935,9 +931,8 @@ static cudnnStatus_t create_convolution_descriptor(
   cudnnStatus_t status = cudnnCreateConvolutionDescriptor(descriptor);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  status = cudnnSetConvolution2dDescriptor(
-      *descriptor, padding[0], padding[1], stride[0], stride[1],
-      dilation[0], dilation[1], view->mode, CUDNN_DATA_FLOAT);
+  status = nvk_cudnn_set_convolution_geometry(
+      *descriptor, rank, pre, post, stride, dilation, view->mode, view->compute_type);
   if (status == CUDNN_STATUS_SUCCESS)
     status = cudnnSetConvolutionGroupCount(*descriptor, view->group_count);
   if (status != CUDNN_STATUS_SUCCESS) {
@@ -978,7 +973,7 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
     if (workspace_size != 0 || node->workspace_size != 0)
       return CUDNN_STATUS_NOT_SUPPORTED;
     return nvk_cudnn_prepare_convolution(handle, prepared->x, prepared->w,
-                                         prepared->y, false);
+                                         prepared->y, NVK_CUDNN_CONV_FORWARD);
   }
   case NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA: {
     status = create_filter_descriptor(&node->w, &prepared->w);
@@ -1005,7 +1000,7 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
     if (workspace_size != 0 || node->workspace_size != 0)
       return CUDNN_STATUS_NOT_SUPPORTED;
     return nvk_cudnn_prepare_convolution(handle, prepared->dx, prepared->w,
-                                         prepared->b, true);
+                                         prepared->b, NVK_CUDNN_CONV_INPUT_GRADIENT);
   }
   case NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_FILTER: {
     status = create_tensor_descriptor(&node->x, &prepared->x);
@@ -1032,7 +1027,7 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
     if (workspace_size != 0 || node->workspace_size != 0)
       return CUDNN_STATUS_NOT_SUPPORTED;
     return nvk_cudnn_prepare_convolution(handle, prepared->x, prepared->dw,
-                                         prepared->b, true);
+                                         prepared->b, NVK_CUDNN_CONV_FILTER_GRADIENT);
   }
   case NVK_CUDNN_GRAPH_POINTWISE:
     if (node->workspace_size != 0)

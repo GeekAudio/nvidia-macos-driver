@@ -341,6 +341,15 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetFilter4dDescriptor(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFilter4dDescriptor(
     const cudnnFilterDescriptor_t filter_desc, cudnnDataType_t *data_type,
     cudnnTensorFormat_t *format, int *k, int *c, int *h, int *w);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetFilterNdDescriptor(
+    cudnnFilterDescriptor_t filter_desc, cudnnDataType_t data_type,
+    cudnnTensorFormat_t format, int rank, const int dimensions[]);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFilterNdDescriptor(
+    const cudnnFilterDescriptor_t filter_desc, int requested_rank,
+    cudnnDataType_t *data_type, cudnnTensorFormat_t *format,
+    int *rank, int dimensions[]);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFilterSizeInBytes(
+    const cudnnFilterDescriptor_t filter_desc, size_t *bytes);
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateConvolutionDescriptor(cudnnConvolutionDescriptor_t *conv_desc);
@@ -354,6 +363,14 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolution2dDescriptor(
     const cudnnConvolutionDescriptor_t conv_desc, int *pad_h, int *pad_w,
     int *stride_h, int *stride_w, int *dilation_h, int *dilation_w,
     cudnnConvolutionMode_t *mode, cudnnDataType_t *compute_type);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionNdDescriptor(
+    cudnnConvolutionDescriptor_t conv_desc, int rank, const int padding[],
+    const int stride[], const int dilation[], cudnnConvolutionMode_t mode,
+    cudnnDataType_t compute_type);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionNdDescriptor(
+    const cudnnConvolutionDescriptor_t conv_desc, int requested_rank, int *rank,
+    int padding[], int stride[], int dilation[], cudnnConvolutionMode_t *mode,
+    cudnnDataType_t *compute_type);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionGroupCount(
     cudnnConvolutionDescriptor_t conv_desc, int group_count);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionGroupCount(
@@ -362,6 +379,10 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolution2dForwardOutputDim(
     const cudnnConvolutionDescriptor_t conv_desc,
     const cudnnTensorDescriptor_t input_desc,
     const cudnnFilterDescriptor_t filter_desc, int *n, int *c, int *h, int *w);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionNdForwardOutputDim(
+    const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnTensorDescriptor_t input_desc,
+    const cudnnFilterDescriptor_t filter_desc, int rank, int dimensions[]);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardWorkspaceSize(
     cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
     const cudnnFilterDescriptor_t w_desc,

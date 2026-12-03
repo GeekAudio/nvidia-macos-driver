@@ -1,4 +1,5 @@
 #include "cuda_subset.h"
+#include "driver_state_lock.h"
 
 #include "backend.h"
 #include "cubin_elf.h"
@@ -175,7 +176,6 @@ static CUcontext g_explicit_context;
 static CUcontext g_primary_context;
 static bool g_runtime_primary_retained;
 static unsigned int g_primary_context_flags;
-static pthread_mutex_t g_context_registry_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* Per-thread current-context stacks and PTDS serials live in
  * context_thread_state.c. It stores monotonic context handle tokens rather
  * than CUcontext object pointers so invalidation cannot leave dangling TLS. */
@@ -297,16 +297,6 @@ static CUcontext find_context_by_handle(CUcontext handle)
     return NULL;
 }
 
-static bool context_handle_is_live(CUcontext handle)
-{
-    bool live;
-    if (pthread_mutex_lock(&g_context_registry_mutex) != 0)
-        return false;
-    live = context_is_live(find_context_by_handle(handle));
-    pthread_mutex_unlock(&g_context_registry_mutex);
-    return live;
-}
-
 void *nvk_cuda_handle_token(void)
 {
     if (g_next_handle_token == UINTPTR_MAX)
@@ -399,23 +389,50 @@ static CUresult wait_for_submission(CUcontext context, uint64_t serial)
     return CUDA_SUCCESS;
 }
 
+/* Explicit synchronization waits on a snapshot of the queue. Its pinned
+ * backend fence stays valid even if another thread reaps work or resets the
+ * context while the Driver state mutex is released. */
+static CUresult wait_for_gpu(CUcontext context, uint64_t serial, int wait_mode)
+{
+    CUcontext handle = context->handle;
+    CudaVkWaitTicket *ticket = NULL;
+    char error[512] = {0};
+    int result = cuda_vk_wait_ticket_prepare(context->vk, serial, wait_mode,
+                                             &ticket, error, sizeof(error));
+    if (result == 0 && ticket) {
+        unsigned int depth = nvk_cuda_driver_state_suspend();
+        (void)cuda_vk_wait_ticket_wait(ticket, error, sizeof(error));
+        nvk_cuda_driver_state_resume(depth);
+        result = cuda_vk_wait_ticket_finish(&ticket, error, sizeof(error));
+    }
+    if (result != 0) {
+        fprintf(stderr, "cuda_subset: GPU completion wait failed: %s\n",
+                error[0] ? error : "unknown Vulkan backend error");
+        return CUDA_ERROR_UNKNOWN;
+    }
+    if (!find_context_by_handle(handle))
+        return CUDA_ERROR_INVALID_CONTEXT;
+    nvk_graph_reap_user_object_leases(handle, serial);
+    return CUDA_SUCCESS;
+}
+
 static void establish_owner_thread(void)
 {
     g_is_context_owner = true;
 }
 
-static CUresult require_owner_thread(void)
+static CUresult require_initialized(void)
 {
     if (!atomic_load_explicit(&g_initialized, memory_order_acquire))
         return CUDA_ERROR_NOT_INITIALIZED;
     if (pthread_once(&g_owner_once, establish_owner_thread) != 0)
         return CUDA_ERROR_UNKNOWN;
-    return g_is_context_owner ? CUDA_SUCCESS : CUDA_ERROR_NOT_SUPPORTED;
+    return CUDA_SUCCESS;
 }
 
 void nvk_graph_reap_completed_user_objects(CUcontext handle)
 {
-    if (require_owner_thread() != CUDA_SUCCESS)
+    if (require_initialized() != CUDA_SUCCESS)
         return;
     CUcontext context = find_context_by_handle(handle);
     if (!context)
@@ -1957,7 +1974,11 @@ CUresult cuInit(unsigned int flags)
 CUresult nvkCuRequireContextThread(void)
 {
     CUresult result = cuInit(0);
-    return result == CUDA_SUCCESS ? require_owner_thread() : result;
+    if (result == CUDA_SUCCESS)
+        result = require_initialized();
+    if (result != CUDA_SUCCESS)
+        return result;
+    return g_is_context_owner ? CUDA_SUCCESS : CUDA_ERROR_NOT_SUPPORTED;
 }
 
 CUresult cuDeviceGetCount(int *count)
@@ -2021,9 +2042,10 @@ static CUcontext create_primary_context(unsigned int retain_count,
 
 CUresult cuDevicePrimaryCtxRetain(CUcontext *context, CUdevice device)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     if (!context)
         return CUDA_ERROR_INVALID_VALUE;
     *context = NULL;
@@ -2047,16 +2069,14 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *context, CUdevice device)
     CUcontext created = create_primary_context(1, false);
     if (!created)
         return CUDA_ERROR_OUT_OF_MEMORY;
-    pthread_mutex_lock(&g_context_registry_mutex);
     g_primary_context = created;
-    pthread_mutex_unlock(&g_context_registry_mutex);
     *context = created->handle;
     return CUDA_SUCCESS;
 }
 
 static CUresult reset_primary_context(CUdevice device, bool from_runtime, CUcontext *old_handle)
 {
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     if (!g_initialized)
@@ -2097,9 +2117,7 @@ static CUresult reset_primary_context(CUdevice device, bool from_runtime, CUcont
         return result;
     }
 
-    pthread_mutex_lock(&g_context_registry_mutex);
     g_primary_context = replacement;
-    pthread_mutex_unlock(&g_context_registry_mutex);
     g_current_pool = &g_default_pool;
     if (from_runtime)
         g_runtime_primary_retained = false;
@@ -2110,6 +2128,7 @@ static CUresult reset_primary_context(CUdevice device, bool from_runtime, CUcont
 
 CUresult cuDevicePrimaryCtxReset_v2(CUdevice device)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return reset_primary_context(device, false, NULL);
 }
 
@@ -2123,10 +2142,11 @@ CUresult cuDevicePrimaryCtxReset(CUdevice device)
 
 CUresult nvkCuRuntimeRetainPrimary(CUcontext *context, CUdevice device)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!context)
         return CUDA_ERROR_INVALID_VALUE;
     *context = NULL;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     if (!g_initialized)
@@ -2153,11 +2173,12 @@ CUresult nvkCuRuntimeRetainPrimary(CUcontext *context, CUdevice device)
 CUresult nvkCuRuntimeReset(CUdevice device, CUcontext *reset_context,
                            int *primary_reset)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!reset_context || !primary_reset)
         return CUDA_ERROR_INVALID_VALUE;
     *reset_context = NULL;
     *primary_reset = 0;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     if (!g_initialized)
@@ -2181,9 +2202,9 @@ CUresult nvkCuRuntimeReset(CUdevice device, CUcontext *reset_context,
 
 static CUresult release_primary_context(CUdevice device, bool keep_current)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
     if (!valid_device(device))
@@ -2214,12 +2235,14 @@ static CUresult release_primary_context(CUdevice device, bool keep_current)
 
 CUresult cuDevicePrimaryCtxRelease_v2(CUdevice device)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return release_primary_context(device, true);
 }
 
 #undef cuDevicePrimaryCtxRelease
 CUresult cuDevicePrimaryCtxRelease(CUdevice device)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return release_primary_context(device, false);
 }
 #define cuDevicePrimaryCtxRelease cuDevicePrimaryCtxRelease_v2
@@ -2234,9 +2257,9 @@ static bool primary_context_is_active(void)
 static CUresult set_primary_context_flags(CUdevice device, unsigned int flags,
                                           bool allow_active)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
     if (!valid_device(device))
@@ -2258,12 +2281,14 @@ static CUresult set_primary_context_flags(CUdevice device, unsigned int flags,
 
 CUresult cuDevicePrimaryCtxSetFlags_v2(CUdevice device, unsigned int flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return set_primary_context_flags(device, flags, true);
 }
 
 #undef cuDevicePrimaryCtxSetFlags
 CUresult cuDevicePrimaryCtxSetFlags(CUdevice device, unsigned int flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return set_primary_context_flags(device, flags, false);
 }
 #define cuDevicePrimaryCtxSetFlags cuDevicePrimaryCtxSetFlags_v2
@@ -2272,9 +2297,10 @@ CUresult cuDevicePrimaryCtxGetState(CUdevice device,
                                     unsigned int *flags,
                                     int *active)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
     if (!valid_device(device))
@@ -2332,9 +2358,10 @@ int nvkCuDeviceGetShaderSMCount(uint32_t *sm_count)
 
 CUresult nvkCuDeviceGetMemoryInfo(size_t *free_bytes, size_t *total_bytes)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     if (!free_bytes || !total_bytes)
         return CUDA_ERROR_INVALID_VALUE;
     if (!g_initialized)
@@ -2366,12 +2393,13 @@ int nvkCuGetDeviceIdentity(
 
 CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext created;
     CUresult result;
 
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
 
     if (!context || !valid_context_flags(flags))
         return CUDA_ERROR_INVALID_VALUE;
@@ -2398,9 +2426,7 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
     created->live = true;
     created->primary = false;
     created->flags = flags;
-    pthread_mutex_lock(&g_context_registry_mutex);
     g_explicit_context = created;
-    pthread_mutex_unlock(&g_context_registry_mutex);
     result = context_thread_state_result(cuda_thread_context_ptds_ensure(
         (uintptr_t)created->handle));
     if (result == CUDA_SUCCESS)
@@ -2408,9 +2434,7 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
             (uintptr_t)created->handle));
     if (result != CUDA_SUCCESS) {
         invalidate_context_in_thread_states(created);
-        pthread_mutex_lock(&g_context_registry_mutex);
         g_explicit_context = NULL;
-        pthread_mutex_unlock(&g_context_registry_mutex);
         created->vk = NULL;
         created->live = false;
         free(created);
@@ -2419,9 +2443,7 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
     result = release_inactive_primary_context();
     if (result != CUDA_SUCCESS) {
         invalidate_context_in_thread_states(created);
-        pthread_mutex_lock(&g_context_registry_mutex);
         g_explicit_context = NULL;
-        pthread_mutex_unlock(&g_context_registry_mutex);
         created->vk = NULL;
         created->live = false;
         free(created);
@@ -2433,6 +2455,7 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
 
 CUresult cuCtxGetCurrent(CUcontext *context)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!context)
         return CUDA_ERROR_INVALID_VALUE;
     CUresult result = wait_for_device();
@@ -2443,7 +2466,7 @@ CUresult cuCtxGetCurrent(CUcontext *context)
         cuda_thread_context_stack_top(&token));
     if (result != CUDA_SUCCESS)
         return result;
-    while (token != 0 && !context_handle_is_live((CUcontext)token)) {
+    while (token != 0 && !context_is_live(find_context_by_handle((CUcontext)token))) {
         result = context_thread_state_result(
             cuda_thread_context_stack_remove(token));
         if (result != CUDA_SUCCESS)
@@ -2459,7 +2482,7 @@ CUresult cuCtxGetCurrent(CUcontext *context)
 
 static CUresult validate_profiler_context(void)
 {
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     return current_context(NULL);
@@ -2469,18 +2492,21 @@ static CUresult validate_profiler_context(void)
  * the profiler controls complete without collecting activity records. */
 CUresult cuProfilerStart(void)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return validate_profiler_context();
 }
 
 CUresult cuProfilerStop(void)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return validate_profiler_context();
 }
 
 CUresult cuCtxGetFlags(unsigned int *flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     if (!g_initialized)
@@ -2496,8 +2522,9 @@ CUresult cuCtxGetFlags(unsigned int *flags)
 
 CUresult cuCtxSetFlags(unsigned int flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     if (!g_initialized)
@@ -2516,9 +2543,10 @@ CUresult cuCtxSetFlags(unsigned int flags)
 
 CUresult nvkCuRuntimeSetDeviceFlags(unsigned int flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!valid_context_flags(flags))
         return CUDA_ERROR_INVALID_VALUE;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     if (!g_initialized)
@@ -2541,7 +2569,8 @@ CUresult nvkCuRuntimeSetDeviceFlags(unsigned int flags)
 
 CUresult nvkCuRuntimeEnsureMapHost(void)
 {
-    CUresult result = require_owner_thread();
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     if (!g_initialized)
@@ -2556,9 +2585,10 @@ CUresult nvkCuRuntimeEnsureMapHost(void)
 
 CUresult cuCtxGetDevice(CUdevice *device)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     if (!device)
         return CUDA_ERROR_INVALID_VALUE;
 
@@ -2571,7 +2601,8 @@ CUresult cuCtxGetDevice(CUdevice *device)
 
 CUresult cuCtxGetId(CUcontext context, unsigned long long *id)
 {
-    CUresult result = require_owner_thread();
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     if (!g_initialized)
@@ -2588,11 +2619,12 @@ CUresult cuCtxGetId(CUcontext context, unsigned long long *id)
 
 CUresult cuCtxSetCurrent(CUcontext context)
 {
+    NVK_CUDA_DRIVER_GUARD();
     uintptr_t previous_token = 0;
     bool had_previous = false;
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
     if (!context) {
@@ -2607,27 +2639,27 @@ CUresult cuCtxSetCurrent(CUcontext context)
             cuda_thread_context_stack_pop(&previous_token));
         if (result != CUDA_SUCCESS)
             return result;
-        owner_result = release_inactive_primary_context();
-        if (owner_result != CUDA_SUCCESS) {
+        init_result = release_inactive_primary_context();
+        if (init_result != CUDA_SUCCESS) {
             (void)cuda_thread_context_stack_push(previous_token);
         }
-        return owner_result;
+        return init_result;
     }
     CUcontext selected = find_context_by_handle(context);
     if (!selected)
         return CUDA_ERROR_INVALID_CONTEXT;
-    owner_result = context_thread_state_result(
+    init_result = context_thread_state_result(
         cuda_thread_context_ptds_ensure((uintptr_t)selected->handle));
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
-    owner_result = context_thread_state_result(
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
+    init_result = context_thread_state_result(
         cuda_thread_context_stack_replace_top((uintptr_t)selected->handle,
                                              &previous_token,
                                              &had_previous));
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
-    owner_result = release_inactive_primary_context();
-    if (owner_result != CUDA_SUCCESS) {
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
+    init_result = release_inactive_primary_context();
+    if (init_result != CUDA_SUCCESS) {
         if (had_previous) {
             uintptr_t replaced_token = 0;
             bool replaced_had_previous = false;
@@ -2638,14 +2670,15 @@ CUresult cuCtxSetCurrent(CUcontext context)
             (void)cuda_thread_context_stack_pop(&previous_token);
         }
     }
-    return owner_result;
+    return init_result;
 }
 
 CUresult cuCtxPushCurrent_v2(CUcontext handle)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
 
@@ -2662,9 +2695,10 @@ CUresult cuCtxPushCurrent_v2(CUcontext handle)
 
 CUresult cuCtxPopCurrent_v2(CUcontext *handle)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
     if (!handle)
@@ -2699,25 +2733,26 @@ CUresult cuCtxPopCurrent_v2(CUcontext *handle)
 
 CUresult cuCtxSynchronize(void)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
-    char error[512] = {0};
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     if (current_context(&context) != CUDA_SUCCESS)
         return g_initialized ? CUDA_ERROR_INVALID_CONTEXT : CUDA_ERROR_NOT_INITIALIZED;
     CUresult result = nvk_graph_check_context(context->handle, true);
     if (result != CUDA_SUCCESS)
         return result;
-    if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0)
-        return CUDA_ERROR_UNKNOWN;
-    nvk_graph_reap_user_object_leases(context->handle, UINT64_MAX);
-    return reap_memory_pools(NULL, 0, true, NULL);
+    uint64_t serial = cuda_vk_submitted_serial(context->vk);
+    result = wait_for_gpu(context, serial, context_wait_mode(context));
+    return result == CUDA_SUCCESS
+        ? reap_memory_pools(NULL, 0, true, NULL) : result;
 }
 
 CUresult cuCtxGetStreamPriorityRange(int *least_priority, int *greatest_priority)
 {
-    CUresult result = require_owner_thread();
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult result = require_initialized();
     if (result == CUDA_SUCCESS)
         result = current_context(NULL);
     if (result != CUDA_SUCCESS)
@@ -2739,12 +2774,13 @@ CUresult cuStreamCreateWithPriority(CUstream *stream,
                                     unsigned int flags,
                                     int priority)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result;
     if (!stream)
         return CUDA_ERROR_INVALID_VALUE;
     *stream = NULL;
-    result = require_owner_thread();
+    result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -2774,8 +2810,9 @@ CUresult cuStreamCreateWithPriority(CUstream *stream,
 
 CUresult cuStreamDestroy_v2(CUstream candidate)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -2802,9 +2839,10 @@ CUresult cuStreamDestroy_v2(CUstream candidate)
 
 CUresult cuStreamQuery(CUstream candidate)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     uint64_t serial;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -2821,9 +2859,10 @@ CUresult cuStreamQuery(CUstream candidate)
 
 CUresult cuStreamSynchronize(CUstream candidate)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     uint64_t serial;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -2835,18 +2874,19 @@ CUresult cuStreamSynchronize(CUstream candidate)
     result = nvk_graph_check_stream(context->handle, candidate);
     if (result != CUDA_SUCCESS)
         return result;
-    result = wait_for_submission(context, serial);
+    result = wait_for_gpu(context, serial, context_wait_mode(context));
     return result == CUDA_SUCCESS
         ? reap_memory_pools(NULL, 0, true, NULL) : result;
 }
 
 CUresult cuStreamGetFlags(CUstream candidate, unsigned int *flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result;
     if (!flags)
         return CUDA_ERROR_INVALID_VALUE;
-    result = require_owner_thread();
+    result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -2862,11 +2902,12 @@ CUresult cuStreamGetFlags(CUstream candidate, unsigned int *flags)
 
 CUresult cuStreamGetPriority(CUstream candidate, int *priority)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result;
     if (!priority)
         return CUDA_ERROR_INVALID_VALUE;
-    result = require_owner_thread();
+    result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -2882,11 +2923,12 @@ CUresult cuStreamGetPriority(CUstream candidate, int *priority)
 
 CUresult cuStreamGetCtx(CUstream candidate, CUcontext *context)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!context)
         return CUDA_ERROR_INVALID_VALUE;
     *context = NULL;
 
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     if (!g_initialized)
@@ -2917,6 +2959,7 @@ CUresult cuStreamGetCtx_v2(CUstream candidate,
                            CUcontext *context,
                            CUgreenCtx *green_context)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!green_context)
         return CUDA_ERROR_INVALID_VALUE;
     *green_context = NULL;
@@ -2925,10 +2968,11 @@ CUresult cuStreamGetCtx_v2(CUstream candidate,
 
 CUresult cuLaunchHostFunc(CUstream stream, CUhostFn function, void *data)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!function)
         return CUDA_ERROR_INVALID_VALUE;
     CUcontext context;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result == CUDA_SUCCESS)
         result = current_context(&context);
     if (result == CUDA_SUCCESS)
@@ -2953,6 +2997,7 @@ CUresult cuLaunchHostFunc(CUstream stream, CUhostFn function, void *data)
 
 CUresult nvk_graph_validate_event(CUevent candidate, bool wait)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = current_context(&context);
     if (result != CUDA_SUCCESS)
@@ -2965,9 +3010,10 @@ CUresult cuStreamWaitEvent(CUstream stream_candidate,
                            CUevent event_candidate,
                            unsigned int flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUevent event;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -2993,12 +3039,13 @@ CUresult cuStreamWaitEvent(CUstream stream_candidate,
 
 CUresult cuEventCreate(CUevent *event_out, unsigned int flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result;
     if (!event_out)
         return CUDA_ERROR_INVALID_VALUE;
     *event_out = NULL;
-    result = require_owner_thread();
+    result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -3032,8 +3079,9 @@ CUresult cuEventCreate(CUevent *event_out, unsigned int flags)
 
 CUresult cuEventDestroy_v2(CUevent candidate)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -3062,9 +3110,10 @@ CUresult cuEventRecord(CUevent candidate, CUstream stream_candidate)
 CUresult cuEventRecordWithFlags(CUevent candidate, CUstream stream_candidate,
                                  unsigned int flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUevent event;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -3100,9 +3149,10 @@ CUresult cuEventRecordWithFlags(CUevent candidate, CUstream stream_candidate,
 
 CUresult cuEventQuery(CUevent candidate)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUevent event;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -3120,9 +3170,10 @@ CUresult cuEventQuery(CUevent candidate)
 
 CUresult cuEventSynchronize(CUevent candidate)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUevent event;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -3135,15 +3186,9 @@ CUresult cuEventSynchronize(CUevent candidate)
     if (result != CUDA_SUCCESS)
         return result;
     if (event->recorded) {
-        if ((event->flags & CU_EVENT_BLOCKING_SYNC) != 0) {
-            char error[512] = {0};
-            if (cuda_vk_wait_serial_with_mode(
-                    context->vk, event->submission, CUDA_VK_WAIT_BLOCKING,
-                    error, sizeof(error)) != 0)
-                return CUDA_ERROR_UNKNOWN;
-        } else {
-            result = wait_for_submission(context, event->submission);
-        }
+        int mode = (event->flags & CU_EVENT_BLOCKING_SYNC)
+                       ? CUDA_VK_WAIT_BLOCKING : context_wait_mode(context);
+        result = wait_for_gpu(context, event->submission, mode);
     }
     return result == CUDA_SUCCESS
         ? reap_memory_pools(NULL, 0, true, NULL) : result;
@@ -3153,12 +3198,13 @@ CUresult cuEventElapsedTime(float *milliseconds,
                             CUevent start_candidate,
                             CUevent end_candidate)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUevent start, end;
     CUresult result;
     if (!milliseconds)
         return CUDA_ERROR_INVALID_VALUE;
-    result = require_owner_thread();
+    result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -3200,7 +3246,7 @@ CUresult cuEventElapsedTime_v2(float *milliseconds, CUevent start, CUevent end)
 
 static CUresult validate_stream_handle(CUstream stream, CUcontext context)
 {
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     if (!context_is_live(context))
@@ -3236,7 +3282,8 @@ static CUresult stream_get_last_submission(CUstream stream,
 CUresult nvk_graph_stream_last_submission(CUcontext handle, CUstream stream,
                                           uint64_t *serial)
 {
-    CUresult result = require_owner_thread();
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     CUcontext context = find_context_by_handle(handle);
@@ -3245,7 +3292,7 @@ CUresult nvk_graph_stream_last_submission(CUcontext handle, CUstream stream,
     return stream_get_last_submission(stream, context, serial);
 }
 
-/* Callers have already validated the handle on the context's owner thread.
+/* Callers have already validated the handle under the Driver state lock.
  * A marker records the dependencies of its stream even when it needs no new
  * Vulkan submission. A wait snapshots the event at the time of the call. */
 static uint64_t record_stream_operation(CUcontext context,
@@ -3338,7 +3385,7 @@ static CUresult reap_memory_pools(CUmemoryPool trim_pool, uint64_t keep,
 
 static CUresult validate_pool_device(CUdevice device)
 {
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     if (!g_initialized)
@@ -3380,6 +3427,7 @@ static CUresult find_memory_pool(CUmemoryPool handle, CUmemoryPool *out)
 
 CUresult cuDeviceGetDefaultMemPool(CUmemoryPool *out, CUdevice device)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!out)
         return CUDA_ERROR_INVALID_VALUE;
     CUresult result = get_default_pool(device);
@@ -3390,6 +3438,7 @@ CUresult cuDeviceGetDefaultMemPool(CUmemoryPool *out, CUdevice device)
 
 CUresult cuDeviceGetMemPool(CUmemoryPool *out, CUdevice device)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!out)
         return CUDA_ERROR_INVALID_VALUE;
     CUresult result = get_default_pool(device);
@@ -3400,6 +3449,7 @@ CUresult cuDeviceGetMemPool(CUmemoryPool *out, CUdevice device)
 
 CUresult cuDeviceSetMemPool(CUdevice device, CUmemoryPool handle)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUmemoryPool pool;
     CUresult result = get_default_pool(device);
     if (result == CUDA_SUCCESS)
@@ -3411,6 +3461,7 @@ CUresult cuDeviceSetMemPool(CUdevice device, CUmemoryPool handle)
 
 CUresult cuMemPoolCreate(CUmemoryPool *out, const CUmemPoolProps *props)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!out || !props || props->allocType != CU_MEM_ALLOCATION_TYPE_PINNED)
         return CUDA_ERROR_INVALID_VALUE;
     if (props->location.type != CU_MEM_LOCATION_TYPE_DEVICE ||
@@ -3444,6 +3495,7 @@ CUresult cuMemPoolCreate(CUmemoryPool *out, const CUmemPoolProps *props)
 
 CUresult cuMemPoolDestroy(CUmemoryPool handle)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUmemoryPool pool;
     CUresult result = find_memory_pool(handle, &pool);
     if (result != CUDA_SUCCESS)
@@ -3458,6 +3510,7 @@ CUresult cuMemPoolDestroy(CUmemoryPool handle)
 
 CUresult cuMemPoolTrimTo(CUmemoryPool handle, size_t keep)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUmemoryPool pool;
     CUresult result = find_memory_pool(handle, &pool);
     return result == CUDA_SUCCESS
@@ -3490,6 +3543,7 @@ static int *pool_reuse_flag(CUmemoryPool pool, CUmemPool_attribute attribute)
 
 CUresult cuMemPoolGetAttribute(CUmemoryPool handle, CUmemPool_attribute attr, void *value)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUmemoryPool pool;
     CUresult result = find_memory_pool(handle, &pool);
     if (result != CUDA_SUCCESS)
@@ -3532,6 +3586,7 @@ CUresult cuMemPoolGetAttribute(CUmemoryPool handle, CUmemPool_attribute attr, vo
 
 CUresult cuMemPoolSetAttribute(CUmemoryPool handle, CUmemPool_attribute attr, void *value)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUmemoryPool pool;
     CUresult result = find_memory_pool(handle, &pool);
     if (result != CUDA_SUCCESS)
@@ -3569,6 +3624,7 @@ CUresult cuMemPoolSetAttribute(CUmemoryPool handle, CUmemPool_attribute attr, vo
 
 CUresult cuMemPoolSetAccess(CUmemoryPool handle, const CUmemAccessDesc *descs, size_t count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUmemoryPool pool;
     CUresult result = find_memory_pool(handle, &pool);
     if (result != CUDA_SUCCESS)
@@ -3586,6 +3642,7 @@ CUresult cuMemPoolSetAccess(CUmemoryPool handle, const CUmemAccessDesc *descs, s
 
 CUresult cuMemPoolGetAccess(CUmemAccess_flags *flags, CUmemoryPool handle, CUmemLocation *location)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUmemoryPool pool;
     CUresult result = find_memory_pool(handle, &pool);
     if (result != CUDA_SUCCESS)
@@ -3634,7 +3691,7 @@ static void register_allocation(struct CudaAllocation *allocation)
 
 static CUresult get_vmm_context(CUcontext *context, bool mutates)
 {
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result == CUDA_SUCCESS)
         result = current_context(context);
     if (result != CUDA_SUCCESS)
@@ -3713,7 +3770,8 @@ static struct CudaVmmMapping **find_vmm_mapping_link(struct CudaAllocation *allo
 CUresult cuMemGetAllocationGranularity(size_t *granularity, const CUmemAllocationProp *prop,
                                         CUmemAllocationGranularity_flags option)
 {
-    CUresult result = require_owner_thread();
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     if (!g_initialized)
@@ -3736,6 +3794,7 @@ CUresult cuMemGetAllocationGranularity(size_t *granularity, const CUmemAllocatio
 CUresult cuMemAddressReserve(CUdeviceptr *ptr, size_t size, size_t alignment,
                              CUdeviceptr addr, unsigned long long flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = get_vmm_context(&context, true);
     if (result != CUDA_SUCCESS)
@@ -3775,6 +3834,7 @@ CUresult cuMemAddressReserve(CUdeviceptr *ptr, size_t size, size_t alignment,
 
 CUresult cuMemAddressFree(CUdeviceptr ptr, size_t size)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = get_vmm_context(&context, true);
     if (result != CUDA_SUCCESS)
@@ -3792,6 +3852,7 @@ CUresult cuMemAddressFree(CUdeviceptr ptr, size_t size)
 CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
                      const CUmemAllocationProp *prop, unsigned long long flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = get_vmm_context(&context, true);
     if (result != CUDA_SUCCESS)
@@ -3827,6 +3888,7 @@ CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
 CUresult cuMemGetAllocationPropertiesFromHandle(CUmemAllocationProp *prop,
                                                  CUmemGenericAllocationHandle handle)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = get_vmm_context(&context, false);
     if (result != CUDA_SUCCESS)
@@ -3840,6 +3902,7 @@ CUresult cuMemGetAllocationPropertiesFromHandle(CUmemAllocationProp *prop,
 
 CUresult cuMemRelease(CUmemGenericAllocationHandle handle)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = get_vmm_context(&context, true);
     if (result != CUDA_SUCCESS)
@@ -3855,6 +3918,7 @@ CUresult cuMemRelease(CUmemGenericAllocationHandle handle)
 CUresult cuMemMap(CUdeviceptr ptr, size_t size, size_t offset,
                   CUmemGenericAllocationHandle handle, unsigned long long flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = get_vmm_context(&context, true);
     if (result != CUDA_SUCCESS)
@@ -3926,6 +3990,7 @@ static CUresult set_vmm_access(struct CudaAllocation *allocation, CUdeviceptr pt
 
 CUresult cuMemSetAccess(CUdeviceptr ptr, size_t size, const CUmemAccessDesc *desc, size_t count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = get_vmm_context(&context, true);
     if (result != CUDA_SUCCESS)
@@ -3944,6 +4009,7 @@ CUresult cuMemSetAccess(CUdeviceptr ptr, size_t size, const CUmemAccessDesc *des
 
 CUresult cuMemGetAccess(unsigned long long *flags, const CUmemLocation *location, CUdeviceptr ptr)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = get_vmm_context(&context, false);
     if (result != CUDA_SUCCESS)
@@ -3960,6 +4026,7 @@ CUresult cuMemGetAccess(unsigned long long *flags, const CUmemLocation *location
 
 CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle *handle, void *ptr)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = get_vmm_context(&context, false);
     if (result != CUDA_SUCCESS)
@@ -3980,6 +4047,7 @@ CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle *handle, void 
 
 CUresult cuMemUnmap(CUdeviceptr ptr, size_t size)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = get_vmm_context(&context, true);
     if (result != CUDA_SUCCESS)
@@ -4005,8 +4073,9 @@ CUresult cuMemUnmap(CUdeviceptr ptr, size_t size)
 
 CUresult cuMemAlloc_v2(CUdeviceptr *device_pointer, size_t bytes)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result == CUDA_SUCCESS)
         result = current_context(&context);
     if (result == CUDA_SUCCESS)
@@ -4029,7 +4098,7 @@ CUresult cuMemAlloc_v2(CUdeviceptr *device_pointer, size_t bytes)
 
 static CUresult get_async_allocation_context(CUcontext *context, CUstream stream)
 {
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result == CUDA_SUCCESS)
         result = current_context(context);
     if (result == CUDA_SUCCESS)
@@ -4142,11 +4211,13 @@ static CUresult alloc_from_pool(CUdeviceptr *out, size_t bytes, CUmemoryPool han
 
 CUresult cuMemAllocAsync(CUdeviceptr *out, size_t bytes, CUstream stream)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return alloc_from_pool(out, bytes, NULL, true, stream);
 }
 
 CUresult cuMemAllocFromPoolAsync(CUdeviceptr *out, size_t bytes, CUmemoryPool pool, CUstream stream)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return alloc_from_pool(out, bytes, pool, false, stream);
 }
 
@@ -4167,6 +4238,7 @@ static void retire_device_allocation(struct CudaAllocation *allocation, CUstream
 
 CUresult cuMemFreeAsync(CUdeviceptr address, CUstream stream)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = get_async_allocation_context(&context, stream);
     if (result != CUDA_SUCCESS)
@@ -4193,6 +4265,7 @@ CUresult nvk_graph_reserve_allocation(CUcontext handle, CUgraph owner,
                                       bool capturing, size_t bytes,
                                       CudaGraphAllocation **out, CUdeviceptr *address)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context = find_context_by_handle(handle);
     if (!context)
         return CUDA_ERROR_INVALID_CONTEXT;
@@ -4284,6 +4357,7 @@ static void graph_allocation_live(CudaGraphAllocation *block, bool live)
 CUresult nvk_graph_allocate_on_launch(CudaGraphAllocation *block, CUstream stream,
                                       bool auto_free)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (device_allocation_live(block)) {
         if (!auto_free)
             return CUDA_ERROR_INVALID_VALUE;
@@ -4299,6 +4373,7 @@ CUresult nvk_graph_allocate_on_launch(CudaGraphAllocation *block, CUstream strea
 
 CUresult nvk_graph_free_on_launch(CudaGraphAllocation *block, CUstream stream)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!device_allocation_live(block))
         return CUDA_ERROR_INVALID_VALUE;
     if (nvk_graph_replay_phase() == GRAPH_REPLAY_VALIDATE)
@@ -4310,12 +4385,14 @@ CUresult nvk_graph_free_on_launch(CudaGraphAllocation *block, CUstream stream)
 
 CUresult cuDeviceGraphMemTrim(CUdevice device)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUresult result = validate_pool_device(device);
     return result == CUDA_SUCCESS ? reap_memory_pools(NULL, 0, false, NULL) : result;
 }
 
 CUresult cuDeviceGetGraphMemAttribute(CUdevice device, CUgraphMem_attribute attr, void *value)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUresult result = validate_pool_device(device);
     if (result != CUDA_SUCCESS)
         return result;
@@ -4344,6 +4421,7 @@ CUresult cuDeviceGetGraphMemAttribute(CUdevice device, CUgraphMem_attribute attr
 
 CUresult cuDeviceSetGraphMemAttribute(CUdevice device, CUgraphMem_attribute attr, void *value)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUresult result = validate_pool_device(device);
     if (result != CUDA_SUCCESS)
         return result;
@@ -4367,6 +4445,7 @@ CUresult cuDeviceSetGraphMemAttribute(CUdevice device, CUgraphMem_attribute attr
 
 CUresult cuMemHostAlloc(void **pointer, size_t bytes, unsigned int flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CudaVkBuffer *buffer = NULL;
     void *mapped = NULL;
@@ -4374,7 +4453,7 @@ CUresult cuMemHostAlloc(void **pointer, size_t bytes, unsigned int flags)
     if (!pointer || bytes == 0)
         return CUDA_ERROR_INVALID_VALUE;
     *pointer = NULL;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -4422,10 +4501,11 @@ CUresult cuMemAllocHost_v2(void **pointer, size_t bytes)
 
 CUresult cuMemFreeHost(void *pointer)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     struct CudaHostAllocation **link;
     char error[512] = {0};
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -4460,11 +4540,12 @@ CUresult cuMemFreeHost(void *pointer)
 
 CUresult cuMemHostRegister_v2(void *pointer, size_t bytes, unsigned int flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     uintptr_t lock_start = 0;
     size_t lock_size = 0;
     bool intersects = false;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -4521,8 +4602,9 @@ CUresult cuMemHostRegister_v2(void *pointer, size_t bytes, unsigned int flags)
 
 CUresult cuMemHostUnregister(void *pointer)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -4559,8 +4641,9 @@ CUresult cuMemHostGetDevicePointer_v2(CUdeviceptr *device_pointer,
                                       void *host_pointer,
                                       unsigned int flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -4596,8 +4679,9 @@ CUresult cuMemHostGetDevicePointer_v2(CUdeviceptr *device_pointer,
 CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
                                CUdeviceptr pointer)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -4677,12 +4761,13 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
 
 CUresult cuMemFree_v2(CUdeviceptr device_pointer)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     struct CudaAllocation **link;
     char error[512] = {0};
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     CUresult result = current_context(&context);
 
     if (result != CUDA_SUCCESS)
@@ -4717,15 +4802,16 @@ CUresult cuMemFree_v2(CUdeviceptr device_pointer)
 
 CUresult cuMemcpyHtoD_v2(CUdeviceptr destination, const void *source, size_t bytes)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     struct CudaAllocation *allocation;
     struct CudaHostAllocation *host_allocation;
     bool host_intersects = false;
     size_t offset;
     char error[512] = {0};
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     CUresult result = current_context(&context);
     if (result != CUDA_SUCCESS)
         return result;
@@ -4756,15 +4842,16 @@ CUresult cuMemcpyHtoD_v2(CUdeviceptr destination, const void *source, size_t byt
 
 CUresult cuMemcpyDtoH_v2(void *destination, CUdeviceptr source, size_t bytes)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     struct CudaAllocation *allocation;
     struct CudaHostAllocation *host_allocation;
     bool host_intersects = false;
     size_t offset;
     char error[512] = {0};
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     CUresult result = current_context(&context);
     if (result != CUDA_SUCCESS)
         return result;
@@ -4797,15 +4884,16 @@ CUresult cuMemcpyDtoH_v2(void *destination, CUdeviceptr source, size_t bytes)
 
 CUresult cuMemcpyDtoD_v2(CUdeviceptr destination, CUdeviceptr source, size_t bytes)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     struct CudaAllocation *destination_allocation;
     struct CudaAllocation *source_allocation;
     size_t destination_offset;
     size_t source_offset;
     char error[512] = {0};
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
 
     CUresult result = current_context(&context);
     if (result != CUDA_SUCCESS)
@@ -4858,13 +4946,14 @@ CUresult nvkCuMemcpy3DPreflight(CUstream stream,
                                 size_t bytes,
                                 int asynchronous)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CudaCaptureStream *capture = NULL;
     struct CudaAllocation *device_allocation = NULL;
     struct CudaHostAllocation *host_allocation = NULL;
     size_t offset = 0;
     bool host_intersects = false;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -4966,7 +5055,7 @@ static CUresult copy_host_to_device(CUdeviceptr destination,
     bool host_intersects = false;
     uint64_t serial = 0;
     char error[512] = {0};
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -5040,11 +5129,13 @@ static CUresult copy_host_to_device(CUdeviceptr destination,
 CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination, const void *source,
                               size_t bytes, CUstream stream)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return copy_host_to_device(destination, source, bytes, stream, false);
 }
 
 CUresult cuMemcpyHtoD_v2_ptds(CUdeviceptr destination, const void *source, size_t bytes)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return copy_host_to_device(destination, source, bytes, CU_STREAM_PER_THREAD, true);
 }
 
@@ -5062,7 +5153,7 @@ static CUresult copy_device_to_host(void *destination,
     bool host_intersects = false;
     uint64_t serial = 0;
     char error[512] = {0};
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -5149,11 +5240,13 @@ static CUresult copy_device_to_host(void *destination,
 CUresult cuMemcpyDtoHAsync_v2(void *destination, CUdeviceptr source,
                               size_t bytes, CUstream stream)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return copy_device_to_host(destination, source, bytes, stream, false);
 }
 
 CUresult cuMemcpyDtoH_v2_ptds(void *destination, CUdeviceptr source, size_t bytes)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return copy_device_to_host(destination, source, bytes, CU_STREAM_PER_THREAD, true);
 }
 
@@ -5162,6 +5255,7 @@ CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr destination,
                              size_t bytes,
                              CUstream stream)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     struct CudaAllocation *destination_allocation = NULL;
     struct CudaAllocation *source_allocation = NULL;
@@ -5169,7 +5263,7 @@ CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr destination,
     size_t source_offset = 0;
     uint64_t serial = 0;
     char error[512] = {0};
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -5232,7 +5326,7 @@ static CUresult fill_device_stream(CUdeviceptr destination,
     size_t offset = 0;
     uint64_t serial = 0;
     char error[512] = {0};
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     result = current_context(&context);
@@ -5275,11 +5369,13 @@ static CUresult fill_device_stream(CUdeviceptr destination,
 CUresult cuMemsetD8Async(CUdeviceptr destination, unsigned char value,
                          size_t bytes, CUstream stream)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return fill_device_stream(destination, value, bytes, stream, false);
 }
 
 CUresult cuMemsetD8_v2_ptds(CUdeviceptr destination, unsigned char value, size_t bytes)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return fill_device_stream(destination, value, bytes, CU_STREAM_PER_THREAD, true);
 }
 
@@ -5314,27 +5410,30 @@ static CUresult memset_device_range(CUdeviceptr destination,
 #undef cuMemsetD8
 CUresult cuMemsetD8(CUdeviceptr destination, unsigned char value, unsigned int bytes)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     return memset_device_range(destination, value, bytes);
 }
 
 CUresult cuMemsetD8_v2(CUdeviceptr destination, unsigned char value, size_t bytes)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     return memset_device_range(destination, value, bytes);
 }
 
 CUresult cuMemGetAddressRange_v2(CUdeviceptr *base, size_t *size, CUdeviceptr pointer)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     struct CudaAllocation *allocation;
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
 
     CUresult result = current_context(&context);
     if (result != CUDA_SUCCESS)
@@ -5353,11 +5452,12 @@ CUresult cuMemGetAddressRange_v2(CUdeviceptr *base, size_t *size, CUdeviceptr po
 
 CUresult cuModuleLoad(CUmodule *module, const char *path)
 {
+    NVK_CUDA_DRIVER_GUARD();
     uint8_t *image = NULL;
     size_t image_size = 0;
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     if (!module || !path)
         return CUDA_ERROR_INVALID_VALUE;
     CUresult context_result = current_context(NULL);
@@ -5439,12 +5539,13 @@ CUresult nvkCuModuleLoadCubin(CUmodule *module,
                               const void *image,
                               size_t image_size)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUmodule created;
     char error[512] = {0};
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
 
     CUresult result = current_context(&context);
     if (result != CUDA_SUCCESS)
@@ -5487,8 +5588,9 @@ CUresult nvkCuModuleLoadCubin(CUmodule *module,
 CUresult cuModuleGetGlobal_v2(CUdeviceptr *address, size_t *size,
                                CUmodule module, const char *name)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result == CUDA_SUCCESS)
         result = current_context(&context);
     if (result != CUDA_SUCCESS)
@@ -5544,13 +5646,14 @@ CUresult cuModuleGetGlobal_v2(CUdeviceptr *address, size_t *size,
 
 CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *name)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUfunction created;
     CUmodule live_module;
     char error[512] = {0};
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     CUresult result = current_context(&context);
 
     if (result != CUDA_SUCCESS)
@@ -5610,12 +5713,13 @@ CUresult cuFuncGetAttribute(int *value,
                             CUfunction_attribute attribute,
                             CUfunction function)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result;
 
     if (!value)
         return CUDA_ERROR_INVALID_VALUE;
-    result = require_owner_thread();
+    result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
 
@@ -5644,12 +5748,13 @@ CUresult cuFuncGetParamInfo(CUfunction function,
                             size_t *paramOffset,
                             size_t *paramSize)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result;
 
     if (!function || !paramOffset)
         return CUDA_ERROR_INVALID_VALUE;
-    result = require_owner_thread();
+    result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
 
@@ -5680,6 +5785,7 @@ CUresult cuFuncGetParamInfo(CUfunction function,
 
 CUresult cuFuncSetAttribute(CUfunction function, CUfunction_attribute attribute, int value)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if ((int)attribute >= 9 && (int)attribute <= 15)
         return CUDA_ERROR_NOT_SUPPORTED;
     if (attribute != CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES || value < 0)
@@ -5703,11 +5809,12 @@ CUresult cuFuncSetAttribute(CUfunction function, CUfunction_attribute attribute,
 
 CUresult nvkCuFunctionGetParameterCount(CUfunction function, uint32_t *count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!count)
         return CUDA_ERROR_INVALID_VALUE;
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     CUfunction live_function = find_live_function(function);
     if (!live_function)
         return CUDA_ERROR_INVALID_HANDLE;
@@ -5720,11 +5827,12 @@ CUresult nvkCuFunctionGetParameterInfo(CUfunction function,
                                        uint32_t *offset,
                                        uint32_t *size)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!offset || !size)
         return CUDA_ERROR_INVALID_VALUE;
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     CUfunction live_function = find_live_function(function);
     if (!live_function)
         return CUDA_ERROR_INVALID_HANDLE;
@@ -5743,9 +5851,10 @@ bool nvk_graph_kernel_live(CUfunction function, const void *identity)
 CUresult nvk_graph_kernel_get_identity(CUcontext context, CUfunction function,
                                        const void **identity)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!identity)
         return CUDA_ERROR_INVALID_VALUE;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
     CUfunction live_function = find_live_function(function);
@@ -5769,13 +5878,14 @@ CUresult cuLaunchKernel(CUfunction function,
                         unsigned int shared_memory_bytes, CUstream stream,
                         void **kernel_parameters, void **extra)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUfunction live_function;
     char error[512] = {0};
     uint64_t serial = 0;
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     CUresult result = current_context(&context);
 
     if (result != CUDA_SUCCESS)
@@ -5869,12 +5979,13 @@ static void unload_module(CUmodule module)
 
 CUresult cuModuleUnload(CUmodule module)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUmodule *link;
     char error[512] = {0};
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     CUresult result = current_context(&context);
     if (result != CUDA_SUCCESS)
         return result;
@@ -6017,13 +6128,11 @@ static CUresult destroy_context_resources(CUcontext context,
     collect_destroyed_pools();
 
     context->vk = NULL;
-    pthread_mutex_lock(&g_context_registry_mutex);
     context->live = false;
     if (context->primary)
         g_primary_context = NULL;
     else
         g_explicit_context = NULL;
-    pthread_mutex_unlock(&g_context_registry_mutex);
     free(context);
 
     if (!g_primary_context && !g_explicit_context && !replacement) {
@@ -6047,9 +6156,10 @@ static CUresult release_inactive_primary_context(void)
 
 CUresult cuCtxDestroy_v2(CUcontext handle)
 {
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult init_result = require_initialized();
+    if (init_result != CUDA_SUCCESS)
+        return init_result;
     if (!g_initialized)
         return CUDA_ERROR_NOT_INITIALIZED;
 
@@ -6087,6 +6197,7 @@ static const char *error_name(CUresult error)
     case CUDA_ERROR_STREAM_CAPTURE_MERGE: return "CUDA_ERROR_STREAM_CAPTURE_MERGE";
     case CUDA_ERROR_STREAM_CAPTURE_UNMATCHED: return "CUDA_ERROR_STREAM_CAPTURE_UNMATCHED";
     case CUDA_ERROR_STREAM_CAPTURE_UNJOINED: return "CUDA_ERROR_STREAM_CAPTURE_UNJOINED";
+    case CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD: return "CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD";
     case CUDA_ERROR_STREAM_CAPTURE_ISOLATION: return "CUDA_ERROR_STREAM_CAPTURE_ISOLATION";
     case CUDA_ERROR_STREAM_CAPTURE_IMPLICIT: return "CUDA_ERROR_STREAM_CAPTURE_IMPLICIT";
     case CUDA_ERROR_CAPTURED_EVENT: return "CUDA_ERROR_CAPTURED_EVENT";
@@ -6124,6 +6235,7 @@ static const char *error_description(CUresult error)
     case CUDA_ERROR_STREAM_CAPTURE_MERGE: return "the dependency would merge different stream captures";
     case CUDA_ERROR_STREAM_CAPTURE_UNMATCHED: return "stream capture must end on the origin stream";
     case CUDA_ERROR_STREAM_CAPTURE_UNJOINED: return "at least one captured stream did not rejoin the origin";
+    case CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD: return "stream capture must end on the initiating host thread";
     case CUDA_ERROR_STREAM_CAPTURE_ISOLATION: return "the operation would connect captured and submitted work";
     case CUDA_ERROR_STREAM_CAPTURE_IMPLICIT: return "the legacy stream has an implicit dependency on a captured stream";
     case CUDA_ERROR_CAPTURED_EVENT: return "the event represents graph work being captured";
@@ -6136,8 +6248,9 @@ static const char *error_description(CUresult error)
 CUresult cuIpcOpenMemHandle_v2(CUdeviceptr *pointer, CUipcMemHandle handle,
                                unsigned int flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     (void)handle;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result == CUDA_SUCCESS)
         result = current_context(NULL);
     if (result != CUDA_SUCCESS)
@@ -6149,10 +6262,11 @@ CUresult cuIpcOpenMemHandle_v2(CUdeviceptr *pointer, CUipcMemHandle handle,
 
 CUresult cuIpcGetEventHandle(CUipcEventHandle *handle, CUevent event)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!handle)
         return CUDA_ERROR_INVALID_VALUE;
     CUcontext context;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result == CUDA_SUCCESS)
         result = current_context(&context);
     if (result == CUDA_SUCCESS)
@@ -6162,10 +6276,11 @@ CUresult cuIpcGetEventHandle(CUipcEventHandle *handle, CUevent event)
 
 CUresult cuIpcOpenEventHandle(CUevent *event, CUipcEventHandle handle)
 {
+    NVK_CUDA_DRIVER_GUARD();
     (void)handle;
     if (!event)
         return CUDA_ERROR_INVALID_VALUE;
-    CUresult result = require_owner_thread();
+    CUresult result = require_initialized();
     if (result == CUDA_SUCCESS)
         result = current_context(NULL);
     return result == CUDA_SUCCESS ? CUDA_ERROR_NOT_SUPPORTED : result;

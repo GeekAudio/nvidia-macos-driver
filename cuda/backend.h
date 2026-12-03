@@ -16,6 +16,7 @@ typedef struct CudaVkSparseMemory CudaVkSparseMemory;
 typedef struct CudaVkModule CudaVkModule;
 typedef struct CudaVkFunction CudaVkFunction;
 typedef struct CudaVkTimestamp CudaVkTimestamp;
+typedef struct CudaVkWaitTicket CudaVkWaitTicket;
 
 typedef struct CudaVkModuleGlobal {
     VkBuffer section;
@@ -125,6 +126,23 @@ int cuda_vk_wait_serial_with_mode(CudaVkContext *context,
                                   int wait_mode,
                                   char *error,
                                   size_t error_capacity);
+
+/* A wait ticket pins its context and target fence while the Driver API state
+ * lock is suspended. Prepare and finish run with that lock held; wait runs
+ * without it. Every successful prepare must be paired with finish, even when
+ * wait reports an error. The ticket snapshots wait_mode at prepare time. */
+int cuda_vk_wait_ticket_prepare(CudaVkContext *context,
+                                uint64_t submission_serial,
+                                int wait_mode,
+                                CudaVkWaitTicket **ticket,
+                                char *error,
+                                size_t error_capacity);
+int cuda_vk_wait_ticket_wait(CudaVkWaitTicket *ticket,
+                              char *error,
+                              size_t error_capacity);
+int cuda_vk_wait_ticket_finish(CudaVkWaitTicket **ticket,
+                                char *error,
+                                size_t error_capacity);
 
 int cuda_vk_supports_host_functions(const CudaVkContext *context);
 int cuda_vk_launch_host(CudaVkContext *context, void (*function)(void *), void *data,

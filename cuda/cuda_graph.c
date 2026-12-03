@@ -1,4 +1,5 @@
 #include "cuda_graph_internal.h"
+#include "driver_state_lock.h"
 #include "cuda_user_object.h"
 
 #include <inttypes.h>
@@ -44,6 +45,7 @@ typedef struct {
 
 struct CudaCaptureStream {
     CUstream stream;
+    const void *thread;
     bool blocks_legacy;
     CUgraph graph;
     Frontier pending;
@@ -66,7 +68,7 @@ struct CUgraph_st {
     GraphEdge *edges;
     size_t edge_count, edge_capacity;
     CudaCaptureStream *streams;
-    CUstream origin;
+    CudaCaptureStream *origin;
     CUstreamCaptureMode mode;
     bool invalidated;
     bool memory_nodes;
@@ -113,8 +115,9 @@ typedef struct DeferredUserObjectLease {
 static CUgraph graphs;
 static CUgraphExec executables;
 static size_t active_captures;
-static CUstreamCaptureMode thread_mode;
-static CudaGraphReplayPhase replay_phase;
+static _Thread_local CUstreamCaptureMode thread_mode;
+static _Thread_local const void *capture_thread;
+static _Thread_local CudaGraphReplayPhase replay_phase;
 static DeferredUserObjectLease *deferred_user_object_leases;
 
 /* Nested graph traversal is recursive. Bound it before allocating or walking
@@ -312,7 +315,8 @@ static CUresult find_capture(CUcontext context, CUstream stream, CudaCaptureStre
         if (g->context != context)
             continue;
         for (CudaCaptureStream *s = g->streams; s; s = s->next) {
-            if (s->stream == stream) {
+            if (s->stream == stream &&
+                (stream != CU_STREAM_PER_THREAD || s->thread == capture_thread)) {
                 *found = s;
                 return CUDA_SUCCESS;
             }
@@ -326,6 +330,7 @@ static CUresult find_capture(CUcontext context, CUstream stream, CudaCaptureStre
 CUresult nvk_graph_capture_target(CUcontext context, CUstream stream,
                                   CudaCaptureStream **target)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUresult result = find_capture(context, stream, target);
     if (result == CUDA_SUCCESS && *target && (*target)->graph->invalidated)
         return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
@@ -334,12 +339,14 @@ CUresult nvk_graph_capture_target(CUcontext context, CUstream stream,
 
 CUresult nvk_graph_unsupported(CudaCaptureStream *target)
 {
+    NVK_CUDA_DRIVER_GUARD();
     target->graph->invalidated = true;
     return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
 }
 
 CUresult nvk_graph_check_stream(CUcontext context, CUstream stream)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CudaCaptureStream *target;
     CUresult result = nvk_graph_capture_target(context, stream, &target);
     if (result == CUDA_SUCCESS && target)
@@ -349,14 +356,19 @@ CUresult nvk_graph_check_stream(CUcontext context, CUstream stream)
 
 CUresult nvk_graph_check_context(CUcontext context, bool includes_all_streams)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!active_captures)
         return CUDA_SUCCESS;
     bool rejected = false;
     for (CUgraph g = graphs; g; g = g->next) {
         if (g->context != context || !g->streams)
             continue;
-        if (includes_all_streams || (thread_mode != CU_STREAM_CAPTURE_MODE_RELAXED &&
-                                      g->mode != CU_STREAM_CAPTURE_MODE_RELAXED)) {
+        bool local = g->origin->thread == capture_thread;
+        bool unsafe = (thread_mode != CU_STREAM_CAPTURE_MODE_RELAXED &&
+                       local && g->mode != CU_STREAM_CAPTURE_MODE_RELAXED) ||
+                      (thread_mode == CU_STREAM_CAPTURE_MODE_GLOBAL &&
+                       g->mode == CU_STREAM_CAPTURE_MODE_GLOBAL);
+        if (includes_all_streams || unsafe) {
             g->invalidated = true;
             rejected = true;
         }
@@ -527,10 +539,16 @@ static bool reserve_frontier(Frontier *frontier, size_t count)
 
 static CudaCaptureStream *new_participant(CUgraph graph, CUstream stream, unsigned int flags)
 {
+    if (!capture_thread) {
+        capture_thread = nvk_cuda_handle_token();
+        if (!capture_thread)
+            return NULL;
+    }
     CudaCaptureStream *participant = calloc(1, sizeof(*participant));
     if (!participant)
         return NULL;
     participant->stream = stream;
+    participant->thread = capture_thread;
     participant->blocks_legacy = !(flags & CU_STREAM_NON_BLOCKING);
     participant->graph = graph;
     participant->next = graph->streams;
@@ -712,6 +730,7 @@ static CUresult create_free_node(CUgraph graph, CUdeviceptr address, bool captur
 
 CUresult nvk_graph_capture_alloc(CudaCaptureStream *target, size_t bytes, CUdeviceptr *out)
 {
+    NVK_CUDA_DRIVER_GUARD();
     const CUDA_MEM_ALLOC_NODE_PARAMS params = {
         .poolProps = { .allocType = CU_MEM_ALLOCATION_TYPE_PINNED,
                        .location = { CU_MEM_LOCATION_TYPE_DEVICE, 0 } },
@@ -732,6 +751,7 @@ CUresult nvk_graph_capture_alloc(CudaCaptureStream *target, size_t bytes, CUdevi
 
 CUresult nvk_graph_capture_free(CudaCaptureStream *target, CUdeviceptr address)
 {
+    NVK_CUDA_DRIVER_GUARD();
     GraphNode *node;
     CUresult result = create_free_node(target->graph, address, true, &node);
     if (result == CUDA_ERROR_INVALID_VALUE)
@@ -748,6 +768,7 @@ CUresult nvk_graph_capture_free(CudaCaptureStream *target, CUdeviceptr address)
 
 CUresult nvk_graph_capture_memory(CudaCaptureStream *target, const CudaGraphMemory *command)
 {
+    NVK_CUDA_DRIVER_GUARD();
     GraphNode *node = new_node(command->operation == GRAPH_FILL
                                ? CU_GRAPH_NODE_TYPE_MEMSET : CU_GRAPH_NODE_TYPE_MEMCPY);
     if (node)
@@ -758,6 +779,7 @@ CUresult nvk_graph_capture_memory(CudaCaptureStream *target, const CudaGraphMemo
 CUresult nvk_graph_capture_kernel(CudaCaptureStream *target, const CudaGraphKernel *kernel,
                                   const size_t *sizes, void **arguments)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!kernel || (kernel->parameter_count && (!sizes || !arguments)) ||
         kernel->parameter_count > SIZE_MAX / sizeof(void *) ||
         kernel->parameter_count > SIZE_MAX / sizeof(size_t))
@@ -813,6 +835,7 @@ static CapturedEvent *find_captured_event(CUcontext context, CUevent token, CUgr
 CUresult nvk_graph_record_event(CUcontext context, CUstream stream, CUevent token,
                                 bool external, bool *captured)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CudaCaptureStream *target;
     CUresult result = nvk_graph_capture_target(context, stream, &target);
     if (result != CUDA_SUCCESS)
@@ -859,6 +882,7 @@ CUresult nvk_graph_record_event(CUcontext context, CUstream stream, CUevent toke
 CUresult nvk_graph_wait_event(CUcontext context, CUstream stream, CUevent token,
                               bool previously_recorded, bool external, bool *captured)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CudaCaptureStream *target;
     CUresult result = nvk_graph_capture_target(context, stream, &target);
     if (result != CUDA_SUCCESS)
@@ -921,6 +945,7 @@ CUresult nvk_graph_wait_event(CUcontext context, CUstream stream, CUevent token,
 
 CUresult nvk_graph_check_event(CUcontext context, CUevent token)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUgraph graph = NULL;
     if (!find_captured_event(context, token, &graph))
         return CUDA_SUCCESS;
@@ -947,7 +972,7 @@ void nvk_graph_destroy_stream(CUcontext context, CUstream stream)
     CudaCaptureStream *target;
     if (find_capture(context, stream, &target) != CUDA_SUCCESS || !target)
         return;
-    if (target->graph->origin == stream)
+    if (target->graph->origin == target)
         delete_graph(target->graph);
     else
         target->graph->invalidated = true;
@@ -990,6 +1015,7 @@ void nvk_graph_destroy_context(CUcontext context)
 
 CUresult cuStreamBeginCapture_v2(CUstream stream, CUstreamCaptureMode mode)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (legacy(stream) || mode < CU_STREAM_CAPTURE_MODE_GLOBAL ||
         mode > CU_STREAM_CAPTURE_MODE_RELAXED)
         return CUDA_ERROR_INVALID_VALUE;
@@ -1007,11 +1033,12 @@ CUresult cuStreamBeginCapture_v2(CUstream stream, CUstreamCaptureMode mode)
     CUgraph graph = new_graph(context);
     if (!graph)
         return CUDA_ERROR_OUT_OF_MEMORY;
-    if (!new_participant(graph, stream, flags)) {
+    CudaCaptureStream *origin = new_participant(graph, stream, flags);
+    if (!origin) {
         delete_graph(graph);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    graph->origin = stream;
+    graph->origin = origin;
     graph->mode = mode;
     active_captures++;
     return CUDA_SUCCESS;
@@ -1056,6 +1083,7 @@ static CUresult check_joined(CudaCaptureStream *origin)
 
 CUresult cuStreamEndCapture(CUstream stream, CUgraph *out)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!out)
         return CUDA_ERROR_INVALID_VALUE;
     *out = NULL;
@@ -1070,9 +1098,12 @@ CUresult cuStreamEndCapture(CUstream stream, CUgraph *out)
     result = find_capture(context, stream, &target);
     if (result != CUDA_SUCCESS)
         return result;
-    if (!target || target->graph->origin != stream)
+    if (!target || target->graph->origin != target)
         return CUDA_ERROR_STREAM_CAPTURE_UNMATCHED;
     CUgraph graph = target->graph;
+    if (graph->mode != CU_STREAM_CAPTURE_MODE_RELAXED &&
+        target->thread != capture_thread)
+        return CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD;
     result = graph->invalidated ? CUDA_ERROR_STREAM_CAPTURE_INVALIDATED : check_joined(target);
     if (result == CUDA_SUCCESS) {
         end_capture(graph);
@@ -1087,6 +1118,7 @@ CUresult cuStreamGetCaptureInfo_v3(CUstream stream, CUstreamCaptureStatus *statu
     unsigned long long *id, CUgraph *graph, const CUgraphNode **dependencies,
     const CUgraphEdgeData **edge_data, size_t *count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!status)
         return CUDA_ERROR_INVALID_VALUE;
     CUcontext context;
@@ -1158,6 +1190,7 @@ CUresult cuThreadExchangeStreamCaptureMode(CUstreamCaptureMode *mode)
 
 CUresult cuGraphCreate(CUgraph *out, unsigned int flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!out || flags)
         return CUDA_ERROR_INVALID_VALUE;
     *out = NULL;
@@ -1175,6 +1208,7 @@ CUresult cuGraphCreate(CUgraph *out, unsigned int flags)
 CUresult cuGraphRetainUserObject(CUgraph graph_handle, CUuserObject object,
                                  unsigned int count, unsigned int flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!object || !count || count > INT_MAX ||
         (flags & ~CU_GRAPH_USER_OBJECT_MOVE))
         return CUDA_ERROR_INVALID_VALUE;
@@ -1195,6 +1229,7 @@ CUresult cuGraphRetainUserObject(CUgraph graph_handle, CUuserObject object,
 CUresult cuGraphReleaseUserObject(CUgraph graph_handle, CUuserObject object,
                                   unsigned int count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!object || !count || count > INT_MAX)
         return CUDA_ERROR_INVALID_VALUE;
     CUcontext context;
@@ -1226,6 +1261,7 @@ CUresult cuGraphReleaseUserObject(CUgraph graph_handle, CUuserObject object,
 
 CUresult cuGraphDestroy(CUgraph handle)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = graph_context(&context);
     if (result != CUDA_SUCCESS)
@@ -1243,6 +1279,7 @@ CUresult cuGraphDestroy(CUgraph handle)
 
 CUresult cuGraphDestroyNode(CUgraphNode handle)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUgraph graph = NULL;
     size_t removed_index = SIZE_MAX;
     GraphNode *removed = NULL;
@@ -1296,6 +1333,7 @@ CUresult cuGraphAddChildGraphNode(CUgraphNode *out, CUgraph graph_handle,
                                   const CUgraphNode *dependencies, size_t count,
                                   CUgraph child_handle)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!out)
         return CUDA_ERROR_INVALID_VALUE;
     *out = NULL;
@@ -1343,6 +1381,7 @@ CUresult cuGraphAddChildGraphNode(CUgraphNode *out, CUgraph graph_handle,
 
 CUresult cuGraphChildGraphNodeGetGraph(CUgraphNode handle, CUgraph *child_graph)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!child_graph)
         return CUDA_ERROR_INVALID_VALUE;
     *child_graph = NULL;
@@ -1400,6 +1439,7 @@ static CUresult replace_node_child_graph(GraphNode **slot, CUgraph candidate,
 
 CUresult cuGraphNodeSetParams(CUgraphNode handle, CUgraphNodeParams *node_params)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!node_params)
         return CUDA_ERROR_INVALID_VALUE;
 
@@ -1709,6 +1749,7 @@ static void clear_graph_owner(GraphNode *node)
 
 CUresult cuGraphClone(CUgraph *out, CUgraph original_handle)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!out)
         return CUDA_ERROR_INVALID_VALUE;
     *out = NULL;
@@ -1731,6 +1772,7 @@ CUresult cuGraphClone(CUgraph *out, CUgraph original_handle)
 CUresult cuGraphNodeFindInClone(CUgraphNode *out, CUgraphNode original_node,
                                 CUgraph cloned_handle)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!out)
         return CUDA_ERROR_INVALID_VALUE;
     *out = NULL;
@@ -1758,6 +1800,7 @@ CUresult nvk_cuda_graph_validate_replace(CUgraph target_handle,
                                          bool update_existing,
                                          const void *owner_key)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!owner_key)
         return CUDA_ERROR_INVALID_VALUE;
     CUcontext context;
@@ -1785,6 +1828,7 @@ CUresult nvk_cuda_graph_replace(CUgraph target_handle, CUgraph source_handle,
                                 CudaGraphOwnerRetainFn retain_owner,
                                 CudaGraphOwnerReleaseFn release_owner)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!owner_key || (owner && (!retain_owner || !release_owner)) ||
         (!owner && (retain_owner || release_owner)))
         return CUDA_ERROR_INVALID_VALUE;
@@ -1888,6 +1932,7 @@ CUresult nvk_cuda_graph_replace(CUgraph target_handle, CUgraph source_handle,
 CUresult cuGraphAddEmptyNode(CUgraphNode *out, CUgraph handle,
                              const CUgraphNode *dependencies, size_t count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!out)
         return CUDA_ERROR_INVALID_VALUE;
     CUcontext context;
@@ -1913,6 +1958,7 @@ CUresult cuGraphAddEmptyNode(CUgraphNode *out, CUgraph handle,
 
 CUresult cuGraphGetNodes(CUgraph handle, CUgraphNode *nodes, size_t *count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!count)
         return CUDA_ERROR_INVALID_VALUE;
     CUcontext context;
@@ -2034,24 +2080,28 @@ static CUresult query_node_edges(CUgraphNode handle, bool dependents,
 CUresult cuGraphNodeGetDependencies(CUgraphNode handle, CUgraphNode *dependencies,
                                     size_t *count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return query_node_edges(handle, false, dependencies, NULL, count, false);
 }
 
 CUresult cuGraphNodeGetDependencies_v2(CUgraphNode handle, CUgraphNode *dependencies,
                                        CUgraphEdgeData *edge_data, size_t *count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return query_node_edges(handle, false, dependencies, edge_data, count, true);
 }
 
 CUresult cuGraphNodeGetDependentNodes(CUgraphNode handle, CUgraphNode *dependents,
                                       size_t *count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return query_node_edges(handle, true, dependents, NULL, count, false);
 }
 
 CUresult cuGraphNodeGetDependentNodes_v2(CUgraphNode handle, CUgraphNode *dependents,
                                          CUgraphEdgeData *edge_data, size_t *count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return query_node_edges(handle, true, dependents, edge_data, count, true);
 }
 
@@ -2097,11 +2147,13 @@ static CUresult graph_get_edges(CUgraph handle, CUgraphNode *from, CUgraphNode *
 CUresult cuGraphGetEdges_v2(CUgraph handle, CUgraphNode *from, CUgraphNode *to,
                             CUgraphEdgeData *edge_data, size_t *count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return graph_get_edges(handle, from, to, edge_data, count, true);
 }
 
 CUresult cuGraphGetEdges(CUgraph handle, CUgraphNode *from, CUgraphNode *to, size_t *count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return graph_get_edges(handle, from, to, NULL, count, false);
 }
 
@@ -2168,6 +2220,7 @@ static CUresult graph_add_dependencies(CUgraph handle, const CUgraphNode *from,
 CUresult cuGraphAddDependencies(CUgraph handle, const CUgraphNode *from,
                                 const CUgraphNode *to, size_t count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return graph_add_dependencies(handle, from, to, NULL, count);
 }
 
@@ -2175,6 +2228,7 @@ CUresult cuGraphAddDependencies_v2(CUgraph handle, const CUgraphNode *from,
                                    const CUgraphNode *to,
                                    const CUgraphEdgeData *edge_data, size_t count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return graph_add_dependencies(handle, from, to, edge_data, count);
 }
 
@@ -2238,6 +2292,7 @@ static CUresult graph_remove_dependencies(CUgraph handle, const CUgraphNode *fro
 CUresult cuGraphRemoveDependencies(CUgraph handle, const CUgraphNode *from,
                                    const CUgraphNode *to, size_t count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return graph_remove_dependencies(handle, from, to, NULL, count);
 }
 
@@ -2245,6 +2300,7 @@ CUresult cuGraphRemoveDependencies_v2(CUgraph handle, const CUgraphNode *from,
                                       const CUgraphNode *to,
                                       const CUgraphEdgeData *edge_data, size_t count)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return graph_remove_dependencies(handle, from, to, edge_data, count);
 }
 
@@ -2353,21 +2409,25 @@ static CUresult set_node_event(CUgraphExec exec_handle, CUgraphNode handle,
 CUresult cuGraphAddEventRecordNode(CUgraphNode *out, CUgraph graph,
                                    const CUgraphNode *dependencies, size_t count, CUevent event)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return add_event_node(out, graph, dependencies, count, event, CU_GRAPH_NODE_TYPE_EVENT_RECORD);
 }
 
 CUresult cuGraphEventRecordNodeGetEvent(CUgraphNode node, CUevent *event)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return get_node_event(node, CU_GRAPH_NODE_TYPE_EVENT_RECORD, event);
 }
 
 CUresult cuGraphEventRecordNodeSetEvent(CUgraphNode node, CUevent event)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return set_node_event(NULL, node, CU_GRAPH_NODE_TYPE_EVENT_RECORD, event);
 }
 
 CUresult cuGraphExecEventRecordNodeSetEvent(CUgraphExec exec, CUgraphNode node, CUevent event)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!exec)
         return CUDA_ERROR_INVALID_VALUE;
     return set_node_event(exec, node, CU_GRAPH_NODE_TYPE_EVENT_RECORD, event);
@@ -2376,21 +2436,25 @@ CUresult cuGraphExecEventRecordNodeSetEvent(CUgraphExec exec, CUgraphNode node, 
 CUresult cuGraphAddEventWaitNode(CUgraphNode *out, CUgraph graph,
                                    const CUgraphNode *dependencies, size_t count, CUevent event)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return add_event_node(out, graph, dependencies, count, event, CU_GRAPH_NODE_TYPE_WAIT_EVENT);
 }
 
 CUresult cuGraphEventWaitNodeGetEvent(CUgraphNode node, CUevent *event)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return get_node_event(node, CU_GRAPH_NODE_TYPE_WAIT_EVENT, event);
 }
 
 CUresult cuGraphEventWaitNodeSetEvent(CUgraphNode node, CUevent event)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return set_node_event(NULL, node, CU_GRAPH_NODE_TYPE_WAIT_EVENT, event);
 }
 
 CUresult cuGraphExecEventWaitNodeSetEvent(CUgraphExec exec, CUgraphNode node, CUevent event)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!exec)
         return CUDA_ERROR_INVALID_VALUE;
     return set_node_event(exec, node, CU_GRAPH_NODE_TYPE_WAIT_EVENT, event);
@@ -2398,6 +2462,7 @@ CUresult cuGraphExecEventWaitNodeSetEvent(CUgraphExec exec, CUgraphNode node, CU
 
 CUresult cuGraphNodeGetType(CUgraphNode handle, CUgraphNodeType *type)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!type)
         return CUDA_ERROR_INVALID_VALUE;
     GraphNode *node;
@@ -2428,6 +2493,7 @@ CUresult cuGraphAddMemAllocNode(CUgraphNode *out, CUgraph handle,
                                 const CUgraphNode *depends, size_t count,
                                 CUDA_MEM_ALLOC_NODE_PARAMS *params)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!out)
         return CUDA_ERROR_INVALID_VALUE;
     CUgraph graph;
@@ -2452,6 +2518,7 @@ CUresult cuGraphAddMemFreeNode(CUgraphNode *out, CUgraph handle,
                                const CUgraphNode *depends, size_t count,
                                CUdeviceptr address)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!out)
         return CUDA_ERROR_INVALID_VALUE;
     CUgraph graph;
@@ -2475,6 +2542,7 @@ CUresult cuGraphAddMemFreeNode(CUgraphNode *out, CUgraph handle,
 
 CUresult cuGraphMemAllocNodeGetParams(CUgraphNode handle, CUDA_MEM_ALLOC_NODE_PARAMS *out)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!out)
         return CUDA_ERROR_INVALID_VALUE;
     GraphNode *node;
@@ -2489,6 +2557,7 @@ CUresult cuGraphMemAllocNodeGetParams(CUgraphNode handle, CUDA_MEM_ALLOC_NODE_PA
 
 CUresult cuGraphMemFreeNodeGetParams(CUgraphNode handle, CUdeviceptr *out)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!out)
         return CUDA_ERROR_INVALID_VALUE;
     GraphNode *node;
@@ -2504,6 +2573,7 @@ CUresult cuGraphMemFreeNodeGetParams(CUgraphNode handle, CUdeviceptr *out)
 CUresult cuGraphKernelNodeGetAttribute(CUgraphNode node, CUkernelNodeAttrID attribute,
                                        CUkernelNodeAttrValue *value)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!value)
         return CUDA_ERROR_INVALID_VALUE;
     CUgraphNodeType type;
@@ -2629,6 +2699,7 @@ static CUresult build_exec_snapshot(CUgraph graph, unsigned long long flags,
 
 CUresult cuGraphInstantiateWithFlags(CUgraphExec *out, CUgraph handle, unsigned long long flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!out)
         return CUDA_ERROR_INVALID_VALUE;
     *out = NULL;
@@ -2667,6 +2738,7 @@ static bool graph_node_enable_supported(CUgraphNodeType type)
 CUresult cuGraphNodeSetEnabled(CUgraphExec exec_handle, CUgraphNode node_handle,
                                unsigned int is_enabled)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = graph_context(&context);
     if (result != CUDA_SUCCESS)
@@ -2684,6 +2756,7 @@ CUresult cuGraphNodeSetEnabled(CUgraphExec exec_handle, CUgraphNode node_handle,
 CUresult cuGraphNodeGetEnabled(CUgraphExec exec_handle, CUgraphNode node_handle,
                                unsigned int *is_enabled)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!is_enabled)
         return CUDA_ERROR_INVALID_VALUE;
     CUcontext context;
@@ -2864,6 +2937,7 @@ void nvk_graph_reap_user_object_leases(CUcontext context,
 
 CUresult cuGraphLaunch(CUgraphExec handle, CUstream stream)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     unsigned int flags;
     CUresult result = stream_context(stream, &context, &flags);
@@ -2916,6 +2990,7 @@ CUresult cuGraphLaunch(CUgraphExec handle, CUstream stream)
 
 CUresult cuGraphExecDestroy(CUgraphExec handle)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = graph_context(&context);
     if (result != CUDA_SUCCESS)
@@ -3160,6 +3235,7 @@ CUresult cuGraphExecKernelNodeSetParams(
     CUgraphExec exec, CUgraphNode node,
     const CUDA_KERNEL_NODE_PARAMS_v1 *params)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!params)
         return CUDA_ERROR_INVALID_VALUE;
     return graph_exec_kernel_node_set_params(
@@ -3173,6 +3249,7 @@ CUresult cuGraphExecKernelNodeSetParams_v2(
     CUgraphExec exec, CUgraphNode node,
     const CUDA_KERNEL_NODE_PARAMS_v2 *params)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!params)
         return CUDA_ERROR_INVALID_VALUE;
     /* The CUDA 12 kernel-object path is not implemented. As in the CUDA ABI,
@@ -3190,6 +3267,7 @@ CUresult cuGraphExecChildGraphNodeSetParams(CUgraphExec exec_handle,
                                             CUgraphNode node_handle,
                                             CUgraph child_graph_handle)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUresult result = graph_context(&context);
     if (result != CUDA_SUCCESS)
@@ -3256,6 +3334,7 @@ CUresult cuGraphExecChildGraphNodeSetParams(CUgraphExec exec_handle,
 CUresult cuGraphExecUpdate_v2(CUgraphExec exec_handle, CUgraph graph_handle,
                               CUgraphExecUpdateResultInfo *info)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!info)
         return CUDA_ERROR_INVALID_VALUE;
     *info = (CUgraphExecUpdateResultInfo){.result = CU_GRAPH_EXEC_UPDATE_ERROR};
@@ -3484,6 +3563,7 @@ static void graph_dot_write_node(FILE *out, const GraphNode *node, size_t id,
 
 CUresult cuGraphDebugDotPrint(CUgraph handle, const char *path, unsigned int flags)
 {
+    NVK_CUDA_DRIVER_GUARD();
     const unsigned int valid_flags = (CU_GRAPH_DEBUG_DOT_FLAGS_CONDITIONAL_NODE_PARAMS << 1) - 1u;
     if (!path || !*path || (flags & ~valid_flags))
         return CUDA_ERROR_INVALID_VALUE;

@@ -88,6 +88,8 @@ static cudaError_t from_driver(CUresult result)
         return cudaErrorStreamCaptureUnmatched;
     case CUDA_ERROR_STREAM_CAPTURE_UNJOINED:
         return cudaErrorStreamCaptureUnjoined;
+    case CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD:
+        return cudaErrorStreamCaptureWrongThread;
     case CUDA_ERROR_STREAM_CAPTURE_ISOLATION:
         return cudaErrorStreamCaptureIsolation;
     case CUDA_ERROR_STREAM_CAPTURE_IMPLICIT:
@@ -1982,6 +1984,7 @@ const char *CUDARTAPI cudaGetErrorName(cudaError_t error)
     case cudaErrorStreamCaptureMerge: return "cudaErrorStreamCaptureMerge";
     case cudaErrorStreamCaptureUnmatched: return "cudaErrorStreamCaptureUnmatched";
     case cudaErrorStreamCaptureUnjoined: return "cudaErrorStreamCaptureUnjoined";
+    case cudaErrorStreamCaptureWrongThread: return "cudaErrorStreamCaptureWrongThread";
     case cudaErrorStreamCaptureIsolation: return "cudaErrorStreamCaptureIsolation";
     case cudaErrorStreamCaptureImplicit: return "cudaErrorStreamCaptureImplicit";
     case cudaErrorCapturedEvent: return "cudaErrorCapturedEvent";
@@ -2026,6 +2029,7 @@ const char *CUDARTAPI cudaGetErrorString(cudaError_t error)
     case cudaErrorStreamCaptureIsolation:
     case cudaErrorStreamCaptureImplicit:
     case cudaErrorCapturedEvent:
+    case cudaErrorStreamCaptureWrongThread:
     case cudaErrorGraphExecUpdateFailure:
     {
         const char *description = NULL;

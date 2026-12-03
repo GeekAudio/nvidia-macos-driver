@@ -372,12 +372,6 @@ void nvk_graph_reap_completed_user_objects(CUcontext context)
     (void)context;
 }
 
-CUresult nvk_graph_check_stream(CUcontext context, CUstream stream)
-{
-    (void)stream;
-    return context == fixture_context ? CUDA_SUCCESS : CUDA_ERROR_INVALID_CONTEXT;
-}
-
 CUresult nvk_graph_validate_event(CUevent event, bool wait)
 {
     (void)event;

@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "cuda_subset.h"
+#include "driver_state_lock.h"
 #include "cubin_elf.h"
 #include "driver_link_internal.h"
 #include "ptx_loader.h"
@@ -654,6 +655,7 @@ CUresult cuLinkCreate_v2(unsigned int num_options,
                          void **option_values,
                          CUlinkState *state_out)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!state_out)
         return CUDA_ERROR_INVALID_VALUE;
     *state_out = NULL;
@@ -731,6 +733,7 @@ CUresult cuLinkAddData_v2(CUlinkState candidate,
                           CUjit_option *options,
                           void **option_values)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUlinkState state = NULL;
     CUresult result = check_link_context(candidate, &state);
     if (result != CUDA_SUCCESS)
@@ -761,6 +764,7 @@ CUresult cuLinkAddFile_v2(CUlinkState candidate,
                           CUjit_option *options,
                           void **option_values)
 {
+    NVK_CUDA_DRIVER_GUARD();
     CUlinkState state = NULL;
     CUresult result = check_link_context(candidate, &state);
     if (result != CUDA_SUCCESS)
@@ -800,6 +804,7 @@ CUresult cuLinkComplete(CUlinkState candidate,
                         void **cubin_out,
                         size_t *size_out)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!cubin_out)
         return CUDA_ERROR_INVALID_VALUE;
     *cubin_out = NULL;
@@ -871,6 +876,7 @@ CUresult cuLinkComplete(CUlinkState candidate,
 
 CUresult cuLinkDestroy(CUlinkState candidate)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!candidate)
         return CUDA_ERROR_INVALID_HANDLE;
     CUcontext current = NULL;

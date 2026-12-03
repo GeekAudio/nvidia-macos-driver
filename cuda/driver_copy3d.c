@@ -1,5 +1,6 @@
 #define CUDA_SUBSET_NO_V2_SOURCE_ALIASES
 #include "cuda_subset.h"
+#include "driver_state_lock.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -340,6 +341,7 @@ static CUresult execute_copy3d(const DriverCopy3DPlan *plan,
 
 CUresult cuMemcpy3DAsync_v2(const CUDA_MEMCPY3D *copy, CUstream stream)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!copy)
         return CUDA_ERROR_INVALID_VALUE;
     if (copy->WidthInBytes == 0 || copy->Height == 0 || copy->Depth == 0)
@@ -354,6 +356,7 @@ CUresult cuMemcpy3DAsync_v2(const CUDA_MEMCPY3D *copy, CUstream stream)
 
 CUresult cuMemcpy3D_v2(const CUDA_MEMCPY3D *copy)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!copy)
         return CUDA_ERROR_INVALID_VALUE;
     if (copy->WidthInBytes == 0 || copy->Height == 0 || copy->Depth == 0)
@@ -373,6 +376,7 @@ CUresult cuMemcpy3DAsync_v2_ptsz(const CUDA_MEMCPY3D *copy, CUstream stream)
 
 CUresult cuMemcpy3D_v2_ptds(const CUDA_MEMCPY3D *copy)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!copy)
         return CUDA_ERROR_INVALID_VALUE;
     if (copy->WidthInBytes == 0 || copy->Height == 0 || copy->Depth == 0)
@@ -467,30 +471,36 @@ static CUresult copy2d(const CUDA_MEMCPY2D *copy,
 
 CUresult cuMemcpy2D_v2(const CUDA_MEMCPY2D *copy)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return copy2d(copy, CU_STREAM_LEGACY, false);
 }
 
 CUresult cuMemcpy2DUnaligned_v2(const CUDA_MEMCPY2D *copy)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return copy2d(copy, CU_STREAM_LEGACY, false);
 }
 
 CUresult cuMemcpy2DAsync_v2(const CUDA_MEMCPY2D *copy, CUstream stream)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return copy2d(copy, stream ? stream : CU_STREAM_LEGACY, true);
 }
 
 CUresult cuMemcpy2DAsync_v2_ptsz(const CUDA_MEMCPY2D *copy, CUstream stream)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return copy2d(copy, stream ? stream : CU_STREAM_PER_THREAD, true);
 }
 
 CUresult cuMemcpy2D_v2_ptds(const CUDA_MEMCPY2D *copy)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return copy2d(copy, CU_STREAM_PER_THREAD, false);
 }
 
 CUresult cuMemcpy2DUnaligned_v2_ptds(const CUDA_MEMCPY2D *copy)
 {
+    NVK_CUDA_DRIVER_GUARD();
     return copy2d(copy, CU_STREAM_PER_THREAD, false);
 }

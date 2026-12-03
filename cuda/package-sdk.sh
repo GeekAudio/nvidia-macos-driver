@@ -479,6 +479,7 @@ required_build_files=(
     cuda_profiler_control
     cuda_device_discovery_threads
     cuda_host_function
+    cuda_multihost_graph
     graph_dot
     library_streams
     async_memory
@@ -927,6 +928,8 @@ copy_source cuda/cuda_user_object.h cuda/cuda_user_object.h
 copy_source cuda/runtime_user_object.c cuda/runtime_user_object.c
 copy_source cuda/context_local_storage.c cuda/context_local_storage.c
 copy_source cuda/context_local_storage.h cuda/context_local_storage.h
+copy_source cuda/driver_state_lock.c cuda/driver_state_lock.c
+copy_source cuda/driver_state_lock.h cuda/driver_state_lock.h
 copy_source cuda/context_thread_state.c cuda/context_thread_state.c
 copy_source cuda/context_thread_state.h cuda/context_thread_state.h
 copy_source cuda/init_coordinator.h cuda/init_coordinator.h
@@ -939,6 +942,7 @@ copy_source cuda/tests/context_local_storage_cpu.c tests/context_local_storage_c
 copy_source cuda/tests/cuda_profiler_control.c tests/cuda_profiler_control.c
 copy_source cuda/tests/cuda_device_discovery_threads.c tests/cuda_device_discovery_threads.c
 copy_source cuda/tests/cuda_host_function.c tests/cuda_host_function.c
+copy_source cuda/tests/cuda_multihost_graph.c tests/cuda_multihost_graph.c
 copy_source cuda/tests/init_coordinator_host.c tests/init_coordinator_host.c
 copy_source cuda/tests/run_init_coordinator_host.sh tests/run_init_coordinator_host.sh 755
 copy_source cuda/tests/context_thread_state_host.c tests/context_thread_state_host.c
@@ -3004,6 +3008,7 @@ From this extracted directory, run:
   ./bin/cuda_profiler_control
   ./bin/cuda_device_discovery_threads
   ./bin/cuda_host_function ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/cuda_multihost_graph
   sh ./tests/run_init_coordinator_host.sh
   ./bin/graph_dot ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/library_streams
@@ -3644,6 +3649,7 @@ for relative_file in \
     bin/cuda_profiler_control \
     bin/cuda_device_discovery_threads \
     bin/cuda_host_function \
+    bin/cuda_multihost_graph \
     bin/graph_dot \
     bin/memory_pools \
     tests/memory_pools.c \
@@ -4172,6 +4178,8 @@ for relative_file in \
     cuda/runtime_user_object.c \
     cuda/context_local_storage.c \
     cuda/context_local_storage.h \
+    cuda/driver_state_lock.c \
+    cuda/driver_state_lock.h \
     cuda/context_thread_state.c \
     cuda/context_thread_state.h \
     cuda/init_coordinator.h \
@@ -4184,6 +4192,7 @@ for relative_file in \
     tests/cuda_profiler_control.c \
     tests/cuda_device_discovery_threads.c \
     tests/cuda_host_function.c \
+    tests/cuda_multihost_graph.c \
     tests/init_coordinator_host.c \
     tests/run_init_coordinator_host.sh \
     tests/context_thread_state_host.c \

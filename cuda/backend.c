@@ -166,10 +166,21 @@ struct CudaVkSubmission {
     CudaVkFunction *function;
     VkCommandBuffer command_buffer;
     VkFence fence;
+    size_t wait_pins;
+    int retired;
     uint64_t serial;
     CudaVkBuffer *retained_buffer;
     CudaVkTimestamp *retained_timestamp;
     struct CudaVkHostTask *host_task;
+};
+
+struct CudaVkWaitTicket {
+    CudaVkContext *context;
+    struct CudaVkSubmission *submission;
+    uint64_t serial;
+    int wait_mode;
+    VkResult wait_result;
+    int wait_started;
 };
 
 struct CudaVkHostTask {
@@ -1223,7 +1234,8 @@ retire_submission(CudaVkContext *context)
         context->submission_tail = NULL;
     context->pending_submission_count--;
     context->completed_serial = submission->serial;
-    context->vk.DestroyFence(context->device, submission->fence, NULL);
+    if (submission->wait_pins == 0)
+        context->vk.DestroyFence(context->device, submission->fence, NULL);
     if (submission->command_buffer)
         context->vk.FreeCommandBuffers(context->device, context->command_pool, 1,
                                        &submission->command_buffer);
@@ -1235,13 +1247,63 @@ retire_submission(CudaVkContext *context)
     }
     CudaVkBuffer *retained_buffer = submission->retained_buffer;
     CudaVkTimestamp *retained_timestamp = submission->retained_timestamp;
-    free(submission);
+    submission->command_buffer = VK_NULL_HANDLE;
+    submission->host_task = NULL;
+    submission->retained_buffer = NULL;
+    submission->retained_timestamp = NULL;
+    submission->function = NULL;
     buffer_finalize(retained_buffer);
     cuda_vk_timestamp_release(retained_timestamp);
     if (function && function->live_submissions > 0)
         function->live_submissions--;
     if (function && function->destroy_requested && function->live_submissions == 0)
         function_finalize(function);
+    if (submission->wait_pins == 0) {
+        free(submission);
+    } else {
+        /* A wait ticket owns the fence handle and this tiny record until it
+         * finishes. All other resources have been retired above. */
+        submission->next = NULL;
+        submission->retired = 1;
+    }
+}
+
+static int
+normalize_wait_mode(int wait_mode)
+{
+    return wait_mode == CUDA_VK_WAIT_SPIN ||
+                   wait_mode == CUDA_VK_WAIT_YIELD ||
+                   wait_mode == CUDA_VK_WAIT_BLOCKING
+               ? wait_mode : CUDA_VK_WAIT_BLOCKING;
+}
+
+static VkResult
+wait_for_fence(CudaVkContext *context, VkFence fence, int wait_mode)
+{
+    wait_mode = normalize_wait_mode(wait_mode);
+    if (wait_mode == CUDA_VK_WAIT_SPIN || wait_mode == CUDA_VK_WAIT_YIELD) {
+        uint64_t start_time = monotonic_time_ns();
+        if (start_time == 0) {
+            return context->vk.WaitForFences(
+                context->device, 1, &fence, VK_TRUE, CUDA_VK_WAIT_NS);
+        }
+        VkResult result;
+        do {
+            result = context->vk.GetFenceStatus(context->device, fence);
+            if (result != VK_NOT_READY)
+                return result;
+            uint64_t current_time = monotonic_time_ns();
+            if (current_time == 0 ||
+                current_time - start_time >= CUDA_VK_WAIT_NS)
+                return VK_TIMEOUT;
+            if (wait_mode == CUDA_VK_WAIT_YIELD)
+                (void)sched_yield();
+            else
+                spin_hint();
+        } while (true);
+    }
+    return context->vk.WaitForFences(
+        context->device, 1, &fence, VK_TRUE, CUDA_VK_WAIT_NS);
 }
 
 static int
@@ -1264,36 +1326,8 @@ wait_for_serial(CudaVkContext *context,
         struct CudaVkSubmission *submission = context->submission_head;
         VkResult result;
         if (wait) {
-            if (context->wait_mode == CUDA_VK_WAIT_SPIN ||
-                context->wait_mode == CUDA_VK_WAIT_YIELD) {
-                uint64_t start_time = monotonic_time_ns();
-                if (start_time == 0) {
-                    result = context->vk.WaitForFences(
-                        context->device, 1, &submission->fence, VK_TRUE,
-                        CUDA_VK_WAIT_NS);
-                } else {
-                    do {
-                        result = context->vk.GetFenceStatus(
-                            context->device, submission->fence);
-                        if (result != VK_NOT_READY)
-                            break;
-                        uint64_t current_time = monotonic_time_ns();
-                        if (current_time == 0 ||
-                            current_time - start_time >= CUDA_VK_WAIT_NS) {
-                            result = VK_TIMEOUT;
-                            break;
-                        }
-                        if (context->wait_mode == CUDA_VK_WAIT_YIELD)
-                            (void)sched_yield();
-                        else
-                            spin_hint();
-                    } while (true);
-                }
-            } else {
-                result = context->vk.WaitForFences(context->device, 1,
-                                                    &submission->fence, VK_TRUE,
-                                                    CUDA_VK_WAIT_NS);
-            }
+            result = wait_for_fence(context, submission->fence,
+                                    context->wait_mode);
         } else {
             result = context->vk.GetFenceStatus(context->device,
                                                  submission->fence);
@@ -1737,11 +1771,7 @@ cuda_vk_context_set_wait_mode(CudaVkContext *context, int wait_mode)
 {
     if (!context)
         return;
-    if (wait_mode != CUDA_VK_WAIT_SPIN &&
-        wait_mode != CUDA_VK_WAIT_YIELD &&
-        wait_mode != CUDA_VK_WAIT_BLOCKING)
-        wait_mode = CUDA_VK_WAIT_BLOCKING;
-    context->wait_mode = wait_mode;
+    context->wait_mode = normalize_wait_mode(wait_mode);
 }
 
 int
@@ -1807,6 +1837,136 @@ cuda_vk_wait_serial_with_mode(CudaVkContext *context,
     int result = wait_for_serial(context, submission_serial, 1,
                                  error, error_capacity);
     context->wait_mode = previous_mode;
+    return result;
+}
+
+int
+cuda_vk_wait_ticket_prepare(CudaVkContext *context,
+                            uint64_t submission_serial,
+                            int wait_mode,
+                            CudaVkWaitTicket **ticket,
+                            char *error,
+                            size_t error_capacity)
+{
+    if (!ticket)
+        return set_error(error, error_capacity,
+                         "wait ticket output is null");
+    *ticket = NULL;
+    if (!context)
+        return set_error(error, error_capacity, "Vulkan context is null");
+    if (context->poisoned || context->destroy_requested)
+        return context_unavailable_error(context, error, error_capacity);
+    if (submission_serial > context->submitted_serial)
+        return set_error(error, error_capacity,
+                         "submission serial %llu has not been submitted",
+                         (unsigned long long)submission_serial);
+    if (submission_serial <= context->completed_serial)
+        return 0;
+    if (context->child_count == SIZE_MAX)
+        return set_error(error, error_capacity,
+                         "Vulkan context wait-pin count is exhausted");
+
+    struct CudaVkSubmission *submission = NULL;
+    for (struct CudaVkSubmission *candidate = context->submission_head;
+         candidate; candidate = candidate->next) {
+        if (candidate->serial == submission_serial) {
+            submission = candidate;
+            break;
+        }
+    }
+    if (!submission)
+        return set_error(error, error_capacity,
+                         "submission serial %llu has no completion fence",
+                         (unsigned long long)submission_serial);
+    if (submission->wait_pins == SIZE_MAX)
+        return set_error(error, error_capacity,
+                         "submission fence wait-pin count is exhausted");
+
+    CudaVkWaitTicket *prepared = calloc(1, sizeof(*prepared));
+    if (!prepared)
+        return set_error(error, error_capacity,
+                         "out of memory creating GPU wait ticket");
+    prepared->context = context;
+    prepared->submission = submission;
+    prepared->serial = submission_serial;
+    prepared->wait_mode = normalize_wait_mode(wait_mode);
+    prepared->wait_result = VK_NOT_READY;
+    submission->wait_pins++;
+    context->child_count++;
+    *ticket = prepared;
+    return 0;
+}
+
+int
+cuda_vk_wait_ticket_wait(CudaVkWaitTicket *ticket,
+                         char *error,
+                         size_t error_capacity)
+{
+    if (!ticket || ticket->wait_started)
+        return set_error(error, error_capacity,
+                         "GPU wait ticket is null or already consumed");
+    ticket->wait_started = 1;
+    ticket->wait_result = wait_for_fence(ticket->context,
+                                        ticket->submission->fence,
+                                        ticket->wait_mode);
+    if (ticket->wait_result != VK_SUCCESS)
+        return vk_error(error, error_capacity,
+                        "GPU submission completion wait",
+                        ticket->wait_result);
+    return 0;
+}
+
+int
+cuda_vk_wait_ticket_finish(CudaVkWaitTicket **ticket,
+                           char *error,
+                           size_t error_capacity)
+{
+    if (!ticket || !*ticket)
+        return set_error(error, error_capacity,
+                         "GPU wait ticket is null or already released");
+    CudaVkWaitTicket *finished = *ticket;
+    *ticket = NULL;
+    CudaVkContext *context = finished->context;
+    int result;
+
+    if (!finished->wait_started) {
+        result = set_error(error, error_capacity,
+                           "GPU wait ticket was released before waiting");
+    } else if (finished->wait_result != VK_SUCCESS) {
+        context->poisoned = 1;
+        result = vk_error(error, error_capacity,
+                          "GPU submission completion wait",
+                          finished->wait_result);
+    } else if (context->poisoned) {
+        result = context_unavailable_error(context, error, error_capacity);
+    } else {
+        /* Queue fence signal operations are ordered. A successful wait
+         * covers every earlier submission on this queue as well. */
+        context->retiring_submissions = 1;
+        while (context->submission_head &&
+               context->submission_head->serial <= finished->serial)
+            retire_submission(context);
+        context->retiring_submissions = 0;
+        result = context->completed_serial >= finished->serial ? 0
+            : set_error(error, error_capacity, "GPU wait did not reach its submission");
+    }
+
+    struct CudaVkSubmission *submission = finished->submission;
+    if (submission->wait_pins == 0) {
+        if (result == 0)
+            result = set_error(error, error_capacity,
+                               "GPU wait ticket lost its fence pin");
+    } else {
+        submission->wait_pins--;
+        if (submission->retired && submission->wait_pins == 0) {
+            if (!context->poisoned)
+                context->vk.DestroyFence(context->device,
+                                         submission->fence, NULL);
+            free(submission);
+        }
+    }
+    free(finished);
+    context_release_child(context);
     return result;
 }
 

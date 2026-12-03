@@ -1,6 +1,7 @@
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -59,6 +60,61 @@ static void verify_previous_gpu_work(void *opaque)
 static void count_callback(void *opaque)
 {
     atomic_fetch_add_explicit((atomic_uint *)opaque, 1, memory_order_relaxed);
+}
+
+struct event_wait {
+    cudaEvent_t event;
+    atomic_bool waiting, done;
+    cudaError_t result;
+};
+
+static void *synchronize_event(void *opaque)
+{
+    struct event_wait *wait = opaque;
+    wait->result = cudaSetDevice(0);
+    if (wait->result == cudaSuccess) {
+        atomic_store_explicit(&wait->waiting, true, memory_order_release);
+        wait->result = cudaEventSynchronize(wait->event);
+    }
+    atomic_store_explicit(&wait->done, true, memory_order_release);
+    return NULL;
+}
+
+static int check_event_wait_progress(cudaEvent_t event, struct callback_data *callback)
+{
+    struct event_wait wait = {.event = event};
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, synchronize_event, &wait) != 0) {
+        atomic_store_explicit(&callback->release, true, memory_order_release);
+        return 1;
+    }
+    bool started = wait_for_flag(&wait.waiting);
+    if (started) {
+        const struct timespec delay = {.tv_nsec = 20000000};
+        nanosleep(&delay, NULL);
+    }
+    cudaEvent_t independent = NULL;
+    cudaError_t created = cudaEventCreateWithFlags(&independent, cudaEventDisableTiming);
+    cudaError_t destroyed = created == cudaSuccess ? cudaEventDestroy(independent) : created;
+    bool waiting = !atomic_load_explicit(&wait.done, memory_order_acquire);
+    bool timed_out = atomic_load_explicit(&callback->timed_out, memory_order_acquire);
+    atomic_store_explicit(&callback->release, true, memory_order_release);
+    if (!wait_for_flag(&wait.done)) {
+        fputs("Event wait did not finish after releasing the callback\n", stderr);
+        return 1;
+    }
+    if (pthread_join(worker, NULL) != 0)
+        return 1;
+    CHECK(wait.result, cudaSuccess);
+    CHECK(created, cudaSuccess);
+    CHECK(destroyed, cudaSuccess);
+    if (!started || !waiting || timed_out) {
+        fputs("Independent event operations stalled during a callback-backed wait\n",
+              stderr);
+        return 1;
+    }
+    puts("PASS CUDA cross-thread event operations during a callback-backed wait");
+    return 0;
 }
 
 static int check_default_kernel_launch(const char *image)
@@ -147,7 +203,7 @@ int main(int argc, char **argv)
     RT(cudaMallocHost((void **)&data.device_readback, bytes));
     RT(cudaMallocHost((void **)&after, bytes));
     RT(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    RT(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+    RT(cudaEventCreateWithFlags(&event, cudaEventDisableTiming | cudaEventBlockingSync));
     CHECK(cudaLaunchHostFunc(stream, NULL, NULL), cudaErrorInvalidValue);
     RT(cudaMemsetAsync(device, before_value, bytes, stream));
     RT(cudaMemcpyAsync(data.device_readback, device, bytes, cudaMemcpyDeviceToHost, stream));
@@ -160,7 +216,8 @@ int main(int argc, char **argv)
     RT(cudaMemcpyAsync(after, device, bytes, cudaMemcpyDeviceToHost, stream));
     RT(cudaEventRecord(event, stream));
     cudaError_t while_blocked = cudaEventQuery(event);
-    atomic_store_explicit(&data.release, true, memory_order_release);
+    if (check_event_wait_progress(event, &data) != 0)
+        return 1;
     CHECK(while_blocked, cudaErrorNotReady);
     RT(cudaEventSynchronize(event));
     if (!data.readback_correct ||

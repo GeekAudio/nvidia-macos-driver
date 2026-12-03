@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 enum { worker_count = 4 };
 
@@ -14,7 +15,7 @@ static atomic_uint queried_workers;
 static atomic_bool reset_complete;
 
 struct device_observation {
-    cudaDeviceProp properties;
+    struct cudaDeviceProp properties;
     CUuuid uuid;
     int driver_count;
     int runtime_count;
@@ -115,6 +116,107 @@ static bool check_current_gpu_context(void)
     return cudaFree(memory) == cudaSuccess && matched;
 }
 
+enum { shared_bytes = 257, shared_pattern = 0xa5 };
+
+struct shared_context {
+    atomic_uint waiting, published;
+    CUcontext bound[2];
+    cudaStream_t streams[2];
+    cudaEvent_t ready;
+    void *device;
+};
+
+struct shared_worker {
+    struct shared_context *shared;
+    unsigned int index;
+};
+
+static bool wait_until(const atomic_uint *value, unsigned int expected)
+{
+    const struct timespec sleep = {.tv_nsec = 1000000};
+    for (unsigned int attempt = 0; attempt < 5000; ++attempt) {
+        if (atomic_load_explicit(value, memory_order_acquire) == expected)
+            return true;
+        nanosleep(&sleep, NULL);
+    }
+    return false;
+}
+
+static bool send_bytes(struct shared_context *shared)
+{
+    if (cudaMalloc(&shared->device, shared_bytes) != cudaSuccess ||
+        cudaEventCreateWithFlags(&shared->ready, cudaEventDisableTiming) != cudaSuccess ||
+        cudaMemsetAsync(shared->device, shared_pattern, shared_bytes,
+                        shared->streams[0]) != cudaSuccess ||
+        cudaEventRecord(shared->ready, shared->streams[0]) != cudaSuccess)
+        return false;
+    atomic_store_explicit(&shared->published, 1, memory_order_release);
+    return true;
+}
+
+static bool receive_bytes(struct shared_context *shared)
+{
+    unsigned char *host = NULL;
+    cudaStream_t stream = shared->streams[1];
+    if (!wait_until(&shared->published, 1) ||
+        cudaMallocHost((void **)&host, shared_bytes) != cudaSuccess)
+        return false;
+    bool matched = cudaStreamWaitEvent(stream, shared->ready, 0) == cudaSuccess &&
+                   cudaMemcpyAsync(host, shared->device, shared_bytes,
+                                   cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+                   cudaStreamSynchronize(stream) == cudaSuccess;
+    for (size_t index = 0; matched && index < shared_bytes; ++index)
+        matched = host[index] == shared_pattern;
+    return cudaFreeHost(host) == cudaSuccess && matched;
+}
+
+static void *use_shared_context(void *opaque)
+{
+    struct shared_worker *worker = opaque;
+    struct shared_context *shared = worker->shared;
+    unsigned int index = worker->index;
+    CUcontext before = NULL;
+    atomic_fetch_add_explicit(&shared->waiting, 1, memory_order_release);
+    if (!wait_until(&shared->waiting, 2) ||
+        cuCtxGetCurrent(&before) != CUDA_SUCCESS || before ||
+        cudaSetDevice(0) != cudaSuccess ||
+        cuCtxGetCurrent(&shared->bound[index]) != CUDA_SUCCESS ||
+        !shared->bound[index] ||
+        cudaStreamCreateWithFlags(&shared->streams[index], cudaStreamNonBlocking) != cudaSuccess)
+        return opaque;
+    bool passed = index == 0 ? send_bytes(shared) : receive_bytes(shared);
+    return passed ? NULL : opaque;
+}
+
+static bool check_shared_primary(void)
+{
+    if (cudaDeviceReset() != cudaSuccess)
+        return false;
+    struct shared_context shared = {0};
+    struct shared_worker inputs[] = {{&shared, 0}, {&shared, 1}};
+    pthread_t threads[2];
+    unsigned int created = 0;
+    for (; created < 2; ++created)
+        if (pthread_create(&threads[created], NULL, use_shared_context, &inputs[created]))
+            break;
+    bool passed = created == 2;
+    for (unsigned int index = 0; index < created; ++index) {
+        void *result = NULL;
+        if (pthread_join(threads[index], &result) || result)
+            passed = false;
+    }
+    CUcontext main_context = NULL;
+    if (!passed || shared.bound[0] != shared.bound[1] ||
+        cudaSetDevice(0) != cudaSuccess ||
+        cuCtxGetCurrent(&main_context) != CUDA_SUCCESS ||
+        main_context != shared.bound[0])
+        return false;
+    return cudaEventDestroy(shared.ready) == cudaSuccess &&
+           cudaStreamDestroy(shared.streams[0]) == cudaSuccess &&
+           cudaStreamDestroy(shared.streams[1]) == cudaSuccess &&
+           cudaFree(shared.device) == cudaSuccess;
+}
+
 int main(void)
 {
     pthread_t initializer;
@@ -155,5 +257,11 @@ int main(void)
         return 1;
     }
     puts("PASS CUDA worker initialization, physical device queries across reset and GPU memory readback");
+    if (!check_shared_primary()) {
+        fputs("Worker threads could not share the CUDA primary context and ordered GPU copy\n",
+              stderr);
+        return 1;
+    }
+    puts("PASS CUDA worker threads share the primary context and verify 257 stream-ordered bytes");
     return 0;
 }

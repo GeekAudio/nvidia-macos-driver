@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,6 +17,62 @@
 #define CUFFT_KERNEL_ENV "NVK_CUFFT_CUBIN"
 #define CUFFT_BLOCK_SIZE 128u
 #define CUFFT_MAX_FALLBACK_LENGTH 512u
+
+/* Public wrappers serialize all plan/context registry access. Rename the
+ * implementation entrypoints before their definitions so internal API
+ * composition (PlanMany cleanup and Xt forwarding) calls the implementation
+ * directly while retaining the outer wrapper's lock. */
+#define cufftPlan1d nvk_cufft_plan1d_impl
+#define cufftPlan2d nvk_cufft_plan2d_impl
+#define cufftCreate nvk_cufft_create_impl
+#define cufftPlanMany nvk_cufft_plan_many_impl
+#define cufftMakePlanMany nvk_cufft_make_plan_many_impl
+#define cufftSetAutoAllocation nvk_cufft_set_auto_allocation_impl
+#define cufftGetSize nvk_cufft_get_size_impl
+#define cufftSetWorkArea nvk_cufft_set_work_area_impl
+#define cufftSetStream nvk_cufft_set_stream_impl
+#define cufftDestroy nvk_cufft_destroy_impl
+#define cufftExecC2C nvk_cufft_exec_c2c_impl
+#define cufftExecR2C nvk_cufft_exec_r2c_impl
+#define cufftExecC2R nvk_cufft_exec_c2r_impl
+#define cufftExecZ2Z nvk_cufft_exec_z2z_impl
+#define cufftExecD2Z nvk_cufft_exec_d2z_impl
+#define cufftExecZ2D nvk_cufft_exec_z2d_impl
+#define cufftXtMakePlanMany nvk_cufft_xt_make_plan_many_impl
+#define cufftXtExec nvk_cufft_xt_exec_impl
+
+cufftResult CUFFTAPI nvk_cufft_plan1d_impl(cufftHandle *, int, cufftType, int);
+cufftResult CUFFTAPI nvk_cufft_plan2d_impl(cufftHandle *, int, int, cufftType);
+cufftResult CUFFTAPI nvk_cufft_create_impl(cufftHandle *);
+cufftResult CUFFTAPI nvk_cufft_plan_many_impl(
+    cufftHandle *, int, int *, int *, int, int, int *, int, int,
+    cufftType, int);
+cufftResult CUFFTAPI nvk_cufft_make_plan_many_impl(
+    cufftHandle, int, int *, int *, int, int, int *, int, int,
+    cufftType, int, size_t *);
+cufftResult CUFFTAPI nvk_cufft_set_auto_allocation_impl(cufftHandle, int);
+cufftResult CUFFTAPI nvk_cufft_get_size_impl(cufftHandle, size_t *);
+cufftResult CUFFTAPI nvk_cufft_set_work_area_impl(cufftHandle, void *);
+cufftResult CUFFTAPI nvk_cufft_set_stream_impl(cufftHandle, cudaStream_t);
+cufftResult CUFFTAPI nvk_cufft_destroy_impl(cufftHandle);
+cufftResult CUFFTAPI nvk_cufft_exec_c2c_impl(
+    cufftHandle, cufftComplex *, cufftComplex *, int);
+cufftResult CUFFTAPI nvk_cufft_exec_r2c_impl(
+    cufftHandle, cufftReal *, cufftComplex *);
+cufftResult CUFFTAPI nvk_cufft_exec_c2r_impl(
+    cufftHandle, cufftComplex *, cufftReal *);
+cufftResult CUFFTAPI nvk_cufft_exec_z2z_impl(
+    cufftHandle, cufftDoubleComplex *, cufftDoubleComplex *, int);
+cufftResult CUFFTAPI nvk_cufft_exec_d2z_impl(
+    cufftHandle, cufftDoubleReal *, cufftDoubleComplex *);
+cufftResult CUFFTAPI nvk_cufft_exec_z2d_impl(
+    cufftHandle, cufftDoubleComplex *, cufftDoubleReal *);
+cufftResult CUFFTAPI nvk_cufft_xt_make_plan_many_impl(
+    cufftHandle, int, long long int *, long long int *, long long int,
+    long long int, cudaDataType, long long int *, long long int,
+    long long int, cudaDataType, long long int, size_t *, cudaDataType);
+cufftResult CUFFTAPI nvk_cufft_xt_exec_impl(
+    cufftHandle, void *, void *, int);
 
 struct nvk_cufft_plan {
     cufftHandle id;
@@ -77,6 +134,7 @@ static unsigned long long g_context_id;
 static uint32_t g_max_kernel_elements;
 static cufftHandle g_next_handle = 1;
 static struct nvk_cufft_plan *g_plans;
+static pthread_mutex_t g_cufft_api_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Primary and explicit contexts can both remain live. Keep plans bound to
  * either one; discard only host records whose owning context no longer exists.
@@ -170,9 +228,9 @@ static cufftResult query_kernel_element_limit(int device,
     return CUFFT_SUCCESS;
 }
 
-/* Let the Driver API enforce its owner-thread rule. A plan is usable only
- * while its owning context is current, but other still-live contexts keep
- * their plans for a later switch back. */
+/* Resolve the calling thread's current context on every entrypoint. The
+ * public wrappers hold g_cufft_api_mutex while this cache and the shared plan
+ * registry are inspected or updated; plans remain bound to their context. */
 static cufftResult require_owner(void)
 {
     int device = 0;
@@ -2265,3 +2323,105 @@ cufftResult CUFFTAPI cufftDestroy(cufftHandle id)
     free(plan);
     return sync_status;
 }
+
+#undef cufftPlan1d
+#undef cufftPlan2d
+#undef cufftCreate
+#undef cufftPlanMany
+#undef cufftMakePlanMany
+#undef cufftSetAutoAllocation
+#undef cufftGetSize
+#undef cufftSetWorkArea
+#undef cufftSetStream
+#undef cufftDestroy
+#undef cufftExecC2C
+#undef cufftExecR2C
+#undef cufftExecC2R
+#undef cufftExecZ2Z
+#undef cufftExecD2Z
+#undef cufftExecZ2D
+#undef cufftXtMakePlanMany
+#undef cufftXtExec
+
+/* Internal calls above are renamed to *_impl, so a plain mutex protects the
+ * entire public operation, including plan lifetime and context-cache updates,
+ * without making nested public wrappers recursively acquire it. */
+#define CUFFT_LOCKED_API(name, implementation, parameters, arguments) \
+    cufftResult CUFFTAPI name parameters \
+    { \
+        if (pthread_mutex_lock(&g_cufft_api_mutex) != 0) \
+            return CUFFT_INTERNAL_ERROR; \
+        cufftResult result = implementation arguments; \
+        if (pthread_mutex_unlock(&g_cufft_api_mutex) != 0) \
+            return CUFFT_INTERNAL_ERROR; \
+        return result; \
+    }
+
+CUFFT_LOCKED_API(cufftPlan1d, nvk_cufft_plan1d_impl,
+                 (cufftHandle *plan_out, int nx, cufftType type, int batch),
+                 (plan_out, nx, type, batch))
+CUFFT_LOCKED_API(cufftCreate, nvk_cufft_create_impl,
+                 (cufftHandle *plan_out), (plan_out))
+CUFFT_LOCKED_API(cufftPlan2d, nvk_cufft_plan2d_impl,
+                 (cufftHandle *plan_out, int nx, int ny, cufftType type),
+                 (plan_out, nx, ny, type))
+CUFFT_LOCKED_API(cufftPlanMany, nvk_cufft_plan_many_impl,
+                 (cufftHandle *plan_out, int rank, int *n, int *inembed,
+                  int istride, int idist, int *onembed, int ostride,
+                  int odist, cufftType type, int batch),
+                 (plan_out, rank, n, inembed, istride, idist, onembed,
+                  ostride, odist, type, batch))
+CUFFT_LOCKED_API(cufftMakePlanMany, nvk_cufft_make_plan_many_impl,
+                 (cufftHandle id, int rank, int *n, int *inembed,
+                  int istride, int idist, int *onembed, int ostride,
+                  int odist, cufftType type, int batch, size_t *work_size),
+                 (id, rank, n, inembed, istride, idist, onembed, ostride,
+                  odist, type, batch, work_size))
+CUFFT_LOCKED_API(cufftXtMakePlanMany, nvk_cufft_xt_make_plan_many_impl,
+                 (cufftHandle id, int rank, long long int *n,
+                  long long int *inembed, long long int istride,
+                  long long int idist, cudaDataType input_type,
+                  long long int *onembed, long long int ostride,
+                  long long int odist, cudaDataType output_type,
+                  long long int batch, size_t *work_size,
+                  cudaDataType execution_type),
+                 (id, rank, n, inembed, istride, idist, input_type, onembed,
+                  ostride, odist, output_type, batch, work_size,
+                  execution_type))
+CUFFT_LOCKED_API(cufftXtExec, nvk_cufft_xt_exec_impl,
+                 (cufftHandle id, void *input, void *output, int direction),
+                 (id, input, output, direction))
+CUFFT_LOCKED_API(cufftSetAutoAllocation, nvk_cufft_set_auto_allocation_impl,
+                 (cufftHandle id, int auto_allocate), (id, auto_allocate))
+CUFFT_LOCKED_API(cufftSetWorkArea, nvk_cufft_set_work_area_impl,
+                 (cufftHandle id, void *work_area), (id, work_area))
+CUFFT_LOCKED_API(cufftGetSize, nvk_cufft_get_size_impl,
+                 (cufftHandle id, size_t *work_size), (id, work_size))
+CUFFT_LOCKED_API(cufftSetStream, nvk_cufft_set_stream_impl,
+                 (cufftHandle id, cudaStream_t stream), (id, stream))
+CUFFT_LOCKED_API(cufftExecC2C, nvk_cufft_exec_c2c_impl,
+                 (cufftHandle id, cufftComplex *input,
+                  cufftComplex *output, int direction),
+                 (id, input, output, direction))
+CUFFT_LOCKED_API(cufftExecR2C, nvk_cufft_exec_r2c_impl,
+                 (cufftHandle id, cufftReal *input, cufftComplex *output),
+                 (id, input, output))
+CUFFT_LOCKED_API(cufftExecC2R, nvk_cufft_exec_c2r_impl,
+                 (cufftHandle id, cufftComplex *input, cufftReal *output),
+                 (id, input, output))
+CUFFT_LOCKED_API(cufftExecZ2Z, nvk_cufft_exec_z2z_impl,
+                 (cufftHandle id, cufftDoubleComplex *input,
+                  cufftDoubleComplex *output, int direction),
+                 (id, input, output, direction))
+CUFFT_LOCKED_API(cufftExecD2Z, nvk_cufft_exec_d2z_impl,
+                 (cufftHandle id, cufftDoubleReal *input,
+                  cufftDoubleComplex *output),
+                 (id, input, output))
+CUFFT_LOCKED_API(cufftExecZ2D, nvk_cufft_exec_z2d_impl,
+                 (cufftHandle id, cufftDoubleComplex *input,
+                  cufftDoubleReal *output),
+                 (id, input, output))
+CUFFT_LOCKED_API(cufftDestroy, nvk_cufft_destroy_impl,
+                 (cufftHandle id), (id))
+
+#undef CUFFT_LOCKED_API

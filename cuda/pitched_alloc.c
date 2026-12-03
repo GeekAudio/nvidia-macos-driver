@@ -1,4 +1,5 @@
 #include "cuda_subset.h"
+#include "driver_state_lock.h"
 
 #include <stdint.h>
 
@@ -14,6 +15,7 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr *device_pointer,
                             size_t height,
                             unsigned int element_size)
 {
+    NVK_CUDA_DRIVER_GUARD();
     if (!device_pointer || !pitch || width == 0 || height == 0 ||
         (element_size != 4 && element_size != 8 && element_size != 16))
         return CUDA_ERROR_INVALID_VALUE;

@@ -1342,7 +1342,8 @@ The cuDNN subset
 provides FP32/FP16/BF16 2D and 3D convolution forward, backward-data and
 backward-filter with FP32 accumulation, positive-stride data tensors and
 packed OIHW/OHWI or OIDHW/ODHWI filters. Legacy v7 queries select the
-implemented FMA algorithms, and backward-bias performs FP32 reductions from
+implemented FMA algorithms. Find and FindEx measure them with GPU events, and
+FindEx overwrites the caller's destination tensor. Backward-bias performs FP32 reductions from
 FP32/FP16/BF16 input. It also provides FP32 softmax forward/backward for INSTANCE and
 CHANNEL modes, FP32/FP16/BF16 2D and 3D pooling forward/backward and FP32 rank-4 batch normalization inference and training with input and parameter gradients. The Backend API executes FP32/FP16/BF16 convolution, supports FP32 destinations
 from narrow convolution inputs, and provides mixed-storage pointwise operations,

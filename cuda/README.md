@@ -113,7 +113,9 @@ For rank-4 FP32 tensors, `cudnnPoolingForward` and `cudnnPoolingBackward` suppor
 
 The v7 forward and backward algorithm queries return one deterministic FMA
 candidate per direction with zero workspace. They cover the implemented 2D
-and 3D legacy convolution paths. `cudnnConvolutionBackwardBias` reduces
+and 3D legacy convolution paths. Find and FindEx time the available candidate
+with GPU events and wait for the benchmark to finish. FindEx overwrites the
+caller-provided destination. `cudnnConvolutionBackwardBias` reduces
 per-channel gradients for FP32, FP16 and BF16 tensors and supports stream
 capture. The packaged `bin/cudnn_graph` test exercises these calls with the
 same descriptors used for the Backend examples.

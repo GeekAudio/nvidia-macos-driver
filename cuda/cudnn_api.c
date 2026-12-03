@@ -16,6 +16,7 @@
 
 #include <dlfcn.h>
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -1695,6 +1696,29 @@ cudnnStatus_t nvk_cudnn_prepare_convolution(cudnnHandle_t handle,
   return convolution_function(handle, xd, wd, yd, direction, &strided, &function);
 }
 
+static size_t convolution_destination(nvk_cudnn_convolution_direction direction) {
+  return direction == NVK_CUDNN_CONV_FORWARD ? 2 :
+         direction == NVK_CUDNN_CONV_INPUT_GRADIENT ? 0 : 1;
+}
+
+static cudnnStatus_t validate_convolution_buffers(
+    const void *const pointers[3], const size_t bytes[3],
+    const cudnnDataType_t storage[3], size_t destination) {
+  for (size_t index = 0; index < 3; ++index) {
+    const size_t width = nvk_cudnn_float_storage_bytes(storage[index]);
+    if ((uintptr_t)pointers[index] % width)
+      return CUDNN_STATUS_BAD_PARAM;
+    cudnnStatus_t status = checked_span_for_device_pointer(pointers[index], bytes[index]);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+    if (index != destination &&
+        device_ranges_overlap(pointers[index], bytes[index], pointers[destination],
+                              bytes[destination]))
+      return CUDNN_STATUS_BAD_PARAM;
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
 static cudnnStatus_t execute_convolution(
     cudnnHandle_t handle, cudnnTensorDescriptor_t xd, cudnnFilterDescriptor_t wd,
     cudnnTensorDescriptor_t yd, cudnnConvolutionDescriptor_t conv,
@@ -1705,23 +1729,12 @@ static cudnnStatus_t execute_convolution(
       xd, wd, yd, conv, direction, mixed, &bytes[0], &bytes[1], &bytes[2]);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-
   const void *const pointers[] = {x, w, y};
   const cudnnDataType_t storage[] = {xd->data_type, wd->data_type, yd->data_type};
-  const size_t destination = direction == NVK_CUDNN_CONV_FORWARD ? 2 :
-                             direction == NVK_CUDNN_CONV_INPUT_GRADIENT ? 0 : 1;
-  for (size_t index = 0; index < sizeof(pointers) / sizeof(pointers[0]); ++index) {
-    const size_t width = nvk_cudnn_float_storage_bytes(storage[index]);
-    if ((uintptr_t)pointers[index] % width)
-      return CUDNN_STATUS_BAD_PARAM;
-    status = checked_span_for_device_pointer(pointers[index], bytes[index]);
-    if (status != CUDNN_STATUS_SUCCESS)
-      return status;
-    if (index != destination &&
-        device_ranges_overlap(pointers[index], bytes[index], pointers[destination],
-                              bytes[destination]))
-      return CUDNN_STATUS_BAD_PARAM;
-  }
+  status = validate_convolution_buffers(pointers, bytes, storage,
+                                        convolution_destination(direction));
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
 
   const uint64_t count = convolution_destination_count(xd, wd, yd, direction);
   if (!convolution_count_fits(count))
@@ -3331,6 +3344,239 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionBackwardFilterAlgorithm_v7
       .determinism = CUDNN_DETERMINISTIC, .mathType = CUDNN_FMA_MATH};
   *returned = 1;
   return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t time_convolution(
+    cudnnHandle_t handle, cudnnTensorDescriptor_t xd, cudnnFilterDescriptor_t wd,
+    cudnnTensorDescriptor_t yd, cudnnConvolutionDescriptor_t conv,
+    const void *const buffers[3], nvk_cudnn_convolution_direction direction,
+    uint64_t outputs, float *milliseconds) {
+  enum { iterations = 3 };
+  const float alpha = 1.0f, beta = 0.0f;
+  CUstream stream = (CUstream)handle->stream;
+  CUevent start = NULL, stop = NULL;
+  CUresult released_stop, released_start;
+  CUresult result = cuEventCreate(&start, CU_EVENT_DEFAULT);
+  if (result == CUDA_SUCCESS)
+    result = cuEventCreate(&stop, CU_EVENT_BLOCKING_SYNC);
+  cudnnStatus_t status = CUDNN_STATUS_INTERNAL_ERROR;
+  if (result != CUDA_SUCCESS)
+    goto cleanup;
+
+  /* Resolve the device entry and run one warm-up before recording either
+   * timestamp. Both timestamps and all iterations use the handle's stream. */
+  status = launch_conv_kernel(handle, buffers[0], buffers[1], buffers[2],
+                             xd, wd, yd, conv, &alpha, &beta, direction, outputs);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto cleanup;
+  result = cuEventRecord(start, stream);
+  for (int repeat = 0; repeat < iterations &&
+       status == CUDNN_STATUS_SUCCESS && result == CUDA_SUCCESS; ++repeat)
+    status = launch_conv_kernel(handle, buffers[0], buffers[1], buffers[2],
+                               xd, wd, yd, conv, &alpha, &beta, direction, outputs);
+  if (status == CUDNN_STATUS_SUCCESS && result == CUDA_SUCCESS)
+    result = cuEventRecord(stop, stream);
+  if (status == CUDNN_STATUS_SUCCESS && result == CUDA_SUCCESS)
+    result = cuEventSynchronize(stop);
+  if (status == CUDNN_STATUS_SUCCESS && result == CUDA_SUCCESS)
+    result = cuEventElapsedTime_v2(milliseconds, start, stop);
+  if (status == CUDNN_STATUS_SUCCESS)
+    status = map_driver_error(result);
+  if (status != CUDNN_STATUS_SUCCESS)
+    (void)cuStreamSynchronize(stream);
+  else if (!isfinite(*milliseconds) || *milliseconds < 0.0f)
+    status = CUDNN_STATUS_INTERNAL_ERROR;
+  else
+    *milliseconds /= iterations;
+
+cleanup:
+  released_stop = stop ? cuEventDestroy_v2(stop) : CUDA_SUCCESS;
+  released_start = start ? cuEventDestroy_v2(start) : CUDA_SUCCESS;
+  if (status == CUDNN_STATUS_SUCCESS &&
+      (released_stop != CUDA_SUCCESS || released_start != CUDA_SUCCESS))
+    return CUDNN_STATUS_INTERNAL_ERROR;
+  return status;
+}
+
+static cudnnStatus_t find_convolution_algorithm(
+    cudnnHandle_t candidate, cudnnTensorDescriptor_t x_desc,
+    cudnnFilterDescriptor_t w_desc, cudnnTensorDescriptor_t y_desc,
+    cudnnConvolutionDescriptor_t conv_desc, const void *const supplied[3],
+    void *workspace, size_t workspace_size, nvk_cudnn_convolution_direction direction,
+    int requested, int *returned, void *results) {
+  if (!candidate || requested <= 0 || !returned || !results)
+    return CUDNN_STATUS_BAD_PARAM;
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  cudnnTensorDescriptor_t xd = find_tensor(x_desc), yd = find_tensor(y_desc);
+  cudnnFilterDescriptor_t wd = find_filter(w_desc);
+  cudnnConvolutionDescriptor_t conv = find_convolution(conv_desc);
+  size_t bytes[3];
+  status = validate_convolution_descriptors(xd, wd, yd, conv, direction, false,
+                                           &bytes[0], &bytes[1], &bytes[2]);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  const uint64_t outputs = convolution_destination_count(xd, wd, yd, direction);
+  if (!convolution_count_fits(outputs))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  const size_t destination = convolution_destination(direction);
+  if (supplied) {
+    const cudnnDataType_t storage[] = {xd->data_type, wd->data_type, yd->data_type};
+    status = validate_convolution_buffers(supplied, bytes, storage, destination);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+    if (workspace && workspace_size) {
+      status = checked_span_for_device_pointer(workspace, workspace_size);
+      if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    }
+  }
+
+  CUstream stream = (CUstream)handle->stream;
+  CUstreamCaptureStatus capturing;
+  CUresult result = cuStreamIsCapturing(stream, &capturing);
+  if (result == CUDA_ERROR_STREAM_CAPTURE_IMPLICIT ||
+      (result == CUDA_SUCCESS && capturing != CU_STREAM_CAPTURE_STATUS_NONE))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (result != CUDA_SUCCESS)
+    return map_driver_error(result);
+
+  CUdeviceptr allocations[3] = {0};
+  const void *scratch[3];
+  if (!supplied) {
+    for (size_t index = 0; index < 3; ++index) {
+      result = cuMemAlloc_v2(&allocations[index], bytes[index]);
+      if (result != CUDA_SUCCESS) {
+        status = result == CUDA_ERROR_OUT_OF_MEMORY ? CUDNN_STATUS_ALLOC_FAILED :
+                                                    map_driver_error(result);
+        goto cleanup;
+      }
+      scratch[index] = (const void *)(uintptr_t)allocations[index];
+    }
+    for (size_t index = 0; index < 3; ++index) {
+      if (index == destination)
+        continue;
+      result = cuMemsetD8Async(allocations[index], 0, bytes[index], stream);
+      if (result != CUDA_SUCCESS) {
+        status = map_driver_error(result);
+        goto cleanup;
+      }
+    }
+  }
+
+  float milliseconds;
+  status = time_convolution(handle, xd, wd, yd, conv, supplied ? supplied : scratch,
+                            direction, outputs, &milliseconds);
+
+cleanup:
+  for (size_t index = 0; index < 3; ++index) {
+    if (allocations[index] && cuMemFree_v2(allocations[index]) != CUDA_SUCCESS &&
+        status == CUDNN_STATUS_SUCCESS)
+      status = CUDNN_STATUS_INTERNAL_ERROR;
+  }
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  switch (direction) {
+  case NVK_CUDNN_CONV_FORWARD:
+    *(cudnnConvolutionFwdAlgoPerf_t *)results = (cudnnConvolutionFwdAlgoPerf_t){
+        .algo = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM, .time = milliseconds,
+        .status = CUDNN_STATUS_SUCCESS, .determinism = CUDNN_DETERMINISTIC,
+        .mathType = CUDNN_FMA_MATH};
+    break;
+  case NVK_CUDNN_CONV_INPUT_GRADIENT:
+    *(cudnnConvolutionBwdDataAlgoPerf_t *)results = (cudnnConvolutionBwdDataAlgoPerf_t){
+        .algo = CUDNN_CONVOLUTION_BWD_DATA_ALGO_1, .time = milliseconds,
+        .status = CUDNN_STATUS_SUCCESS, .determinism = CUDNN_DETERMINISTIC,
+        .mathType = CUDNN_FMA_MATH};
+    break;
+  case NVK_CUDNN_CONV_FILTER_GRADIENT:
+    *(cudnnConvolutionBwdFilterAlgoPerf_t *)results = (cudnnConvolutionBwdFilterAlgoPerf_t){
+        .algo = CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1, .time = milliseconds,
+        .status = CUDNN_STATUS_SUCCESS, .determinism = CUDNN_DETERMINISTIC,
+        .mathType = CUDNN_FMA_MATH};
+    break;
+  }
+  *returned = 1;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionForwardAlgorithm(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
+    const cudnnFilterDescriptor_t w_desc, const cudnnConvolutionDescriptor_t conv,
+    const cudnnTensorDescriptor_t y_desc, int requested, int *returned,
+    cudnnConvolutionFwdAlgoPerf_t results[]) {
+  cudnnStatus_t status = find_convolution_algorithm(handle, x_desc, w_desc, y_desc,
+      conv, NULL, NULL, 0, NVK_CUDNN_CONV_FORWARD, requested, returned, results);
+  nvk_cudnn_error_record(status, __func__, NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionForwardAlgorithmEx(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc, const void *x,
+    const cudnnFilterDescriptor_t w_desc, const void *w,
+    const cudnnConvolutionDescriptor_t conv, const cudnnTensorDescriptor_t y_desc,
+    void *y, int requested, int *returned, cudnnConvolutionFwdAlgoPerf_t results[],
+    void *workspace, size_t workspace_size) {
+  const void *buffers[] = {x, w, y};
+  cudnnStatus_t status = find_convolution_algorithm(handle, x_desc, w_desc, y_desc,
+      conv, buffers, workspace, workspace_size, NVK_CUDNN_CONV_FORWARD,
+      requested, returned, results);
+  nvk_cudnn_error_record(status, __func__, NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionBackwardDataAlgorithm(
+    cudnnHandle_t handle, const cudnnFilterDescriptor_t w_desc,
+    const cudnnTensorDescriptor_t dy_desc, const cudnnConvolutionDescriptor_t conv,
+    const cudnnTensorDescriptor_t dx_desc, int requested, int *returned,
+    cudnnConvolutionBwdDataAlgoPerf_t results[]) {
+  cudnnStatus_t status = find_convolution_algorithm(handle, dx_desc, w_desc, dy_desc,
+      conv, NULL, NULL, 0, NVK_CUDNN_CONV_INPUT_GRADIENT, requested, returned, results);
+  nvk_cudnn_error_record(status, __func__, NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionBackwardDataAlgorithmEx(
+    cudnnHandle_t handle, const cudnnFilterDescriptor_t w_desc, const void *w,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy,
+    const cudnnConvolutionDescriptor_t conv, const cudnnTensorDescriptor_t dx_desc,
+    void *dx, int requested, int *returned, cudnnConvolutionBwdDataAlgoPerf_t results[],
+    void *workspace, size_t workspace_size) {
+  const void *buffers[] = {dx, w, dy};
+  cudnnStatus_t status = find_convolution_algorithm(handle, dx_desc, w_desc, dy_desc,
+      conv, buffers, workspace, workspace_size, NVK_CUDNN_CONV_INPUT_GRADIENT,
+      requested, returned, results);
+  nvk_cudnn_error_record(status, __func__, NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionBackwardFilterAlgorithm(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
+    const cudnnTensorDescriptor_t dy_desc, const cudnnConvolutionDescriptor_t conv,
+    const cudnnFilterDescriptor_t dw_desc, int requested, int *returned,
+    cudnnConvolutionBwdFilterAlgoPerf_t results[]) {
+  cudnnStatus_t status = find_convolution_algorithm(handle, x_desc, dw_desc, dy_desc,
+      conv, NULL, NULL, 0, NVK_CUDNN_CONV_FILTER_GRADIENT, requested, returned, results);
+  nvk_cudnn_error_record(status, __func__, NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionBackwardFilterAlgorithmEx(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc, const void *x,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy,
+    const cudnnConvolutionDescriptor_t conv, const cudnnFilterDescriptor_t dw_desc,
+    void *dw, int requested, int *returned, cudnnConvolutionBwdFilterAlgoPerf_t results[],
+    void *workspace, size_t workspace_size) {
+  const void *buffers[] = {x, dw, dy};
+  cudnnStatus_t status = find_convolution_algorithm(handle, x_desc, dw_desc, dy_desc,
+      conv, buffers, workspace, workspace_size, NVK_CUDNN_CONV_FILTER_GRADIENT,
+      requested, returned, results);
+  nvk_cudnn_error_record(status, __func__, NULL);
+  return status;
 }
 
 static cudnnStatus_t ensure_bias_gradient_kernel(cudnnHandle_t handle) {

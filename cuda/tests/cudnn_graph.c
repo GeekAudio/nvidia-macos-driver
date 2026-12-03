@@ -3553,7 +3553,8 @@ static int test_typed_convolution(const ConvGeometry *g, cudnnDataType_t type, b
         memcmp(&weights[1], untouched, sizeof(weights[1])) != 0)
         goto cleanup;
 
-    for (int pass = 0; pass < 3; ++pass) {
+    float timings[2][3];
+    for (int pass = 0; pass < 4; ++pass) {
         double reference[ConvTensors][ConvStorage] = {0};
         for (int role = 0; role < ConvTensors; ++role) {
             for (size_t i = 0; i < ConvStorage; ++i) {
@@ -3570,7 +3571,107 @@ static int test_typed_convolution(const ConvGeometry *g, cudnnDataType_t type, b
                                   bytes, cudaMemcpyHostToDevice));
         }
         convolution_scatter_reference(g, strides, last, host, reference);
-        if (pass == (g->rank == 5 ? 2 : 0)) {
+        if (pass == 0) {
+            cudnnConvolutionFwdAlgoPerf_t timed_forward[2];
+            cudnnConvolutionBwdDataAlgoPerf_t timed_data[2];
+            cudnnConvolutionBwdFilterAlgoPerf_t timed_weights[2];
+            int invalid_count = -1;
+            memset(timed_forward, 0xa5, sizeof(timed_forward));
+            memset(timed_data, 0xa5, sizeof(timed_data));
+            memset(timed_weights, 0xa5, sizeof(timed_weights));
+            if (cudnnFindConvolutionForwardAlgorithm(handle, xd, filter, conv, yd,
+                    0, &invalid_count, timed_forward) != CUDNN_STATUS_BAD_PARAM ||
+                cudnnFindConvolutionForwardAlgorithmEx(handle, xd, NULL, filter, buffers[ConvW],
+                    conv, yd, buffers[ConvY], 2, &invalid_count, timed_forward,
+                    NULL, 0) != CUDNN_STATUS_BAD_PARAM ||
+                cudnnFindConvolutionBackwardDataAlgorithmEx(handle, filter, buffers[ConvW],
+                    yd, buffers[ConvDY], conv, xd, (unsigned char *)allocations[ConvDX] + bytes - width,
+                    2, &invalid_count, timed_data, NULL, 0) != CUDNN_STATUS_BAD_PARAM ||
+                cudnnFindConvolutionBackwardFilterAlgorithmEx(handle, xd, buffers[ConvX],
+                    yd, buffers[ConvDY], conv, filter, buffers[ConvX], 2, &invalid_count,
+                    timed_weights, NULL, 0) != CUDNN_STATUS_BAD_PARAM ||
+                cudnnFindConvolutionBackwardFilterAlgorithmEx(handle, xd, buffers[ConvX],
+                    yd, buffers[ConvDY], conv, filter, buffers[ConvDW], 2, &invalid_count,
+                    timed_weights, allocations[ConvY], bytes + 1) != CUDNN_STATUS_BAD_PARAM ||
+                invalid_count != -1 ||
+                memcmp(timed_forward, untouched, sizeof(timed_forward)) ||
+                memcmp(timed_data, untouched, sizeof(timed_data)) ||
+                memcmp(timed_weights, untouched, sizeof(timed_weights)))
+                goto cleanup;
+            if (g->rank == 4 && type == CUDNN_DATA_FLOAT && !last) {
+                CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                const cudnnStatus_t find_during_capture = cudnnFindConvolutionForwardAlgorithm(
+                    handle, xd, filter, conv, yd, 2, &invalid_count, timed_forward);
+                const cudnnStatus_t ex_during_capture = cudnnFindConvolutionForwardAlgorithmEx(
+                    handle, xd, buffers[ConvX], filter, buffers[ConvW], conv, yd, buffers[ConvY],
+                    2, &invalid_count, timed_forward, NULL, 0);
+                CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
+                size_t count = 1;
+                CHECK_CUDA(cudaGraphGetNodes(graph, NULL, &count));
+                if (find_during_capture != CUDNN_STATUS_NOT_SUPPORTED ||
+                    ex_during_capture != CUDNN_STATUS_NOT_SUPPORTED || count != 0 ||
+                    invalid_count != -1 || memcmp(timed_forward, untouched, sizeof(timed_forward)))
+                    goto cleanup;
+                CHECK_CUDA(cudaGraphDestroy(graph));
+                graph = NULL;
+            }
+            const cudaStream_t benchmark_stream =
+                g->rank == 4 && type == CUDNN_DATA_FLOAT && last ? NULL : stream;
+            CHECK_CUDNN(cudnnSetStream(handle, benchmark_stream));
+            for (int extended = 0; extended < 2; ++extended) {
+                int timings_count[3] = {-1, -1, -1};
+                memset(timed_forward, 0xa5, sizeof(timed_forward));
+                memset(timed_data, 0xa5, sizeof(timed_data));
+                memset(timed_weights, 0xa5, sizeof(timed_weights));
+                if (!extended) {
+                    CHECK_CUDNN(cudnnFindConvolutionForwardAlgorithm(handle, xd, filter, conv, yd,
+                        2, &timings_count[0], timed_forward));
+                    CHECK_CUDNN(cudnnFindConvolutionBackwardDataAlgorithm(handle, filter, yd, conv, xd,
+                        2, &timings_count[1], timed_data));
+                    CHECK_CUDNN(cudnnFindConvolutionBackwardFilterAlgorithm(handle, xd, yd, conv, filter,
+                        2, &timings_count[2], timed_weights));
+                } else {
+                    CHECK_CUDNN(cudnnFindConvolutionForwardAlgorithmEx(handle, xd, buffers[ConvX],
+                        filter, buffers[ConvW], conv, yd, buffers[ConvY], 2, &timings_count[0],
+                        timed_forward, NULL, 0));
+                    CHECK_CUDNN(cudnnFindConvolutionBackwardDataAlgorithmEx(handle, filter, buffers[ConvW],
+                        yd, buffers[ConvDY], conv, xd, buffers[ConvDX], 2, &timings_count[1],
+                        timed_data, NULL, 64));
+                    CHECK_CUDNN(cudnnFindConvolutionBackwardFilterAlgorithmEx(handle, xd, buffers[ConvX],
+                        yd, buffers[ConvDY], conv, filter, buffers[ConvDW], 2, &timings_count[2],
+                        timed_weights, allocations[ConvY], ConvGuard * width));
+                }
+                if (cudaStreamQuery(benchmark_stream) != cudaSuccess ||
+                    timings_count[0] != 1 || timings_count[1] != 1 || timings_count[2] != 1 ||
+                    timed_forward[0].algo != forward[0].algo ||
+                    timed_data[0].algo != data[0].algo || timed_weights[0].algo != weights[0].algo ||
+                    timed_forward[0].status != CUDNN_STATUS_SUCCESS ||
+                    timed_data[0].status != CUDNN_STATUS_SUCCESS ||
+                    timed_weights[0].status != CUDNN_STATUS_SUCCESS ||
+                    timed_forward[0].memory || timed_data[0].memory || timed_weights[0].memory ||
+                    timed_forward[0].mathType != CUDNN_FMA_MATH ||
+                    timed_data[0].mathType != CUDNN_FMA_MATH ||
+                    timed_weights[0].mathType != CUDNN_FMA_MATH ||
+                    timed_forward[0].determinism != CUDNN_DETERMINISTIC ||
+                    timed_data[0].determinism != CUDNN_DETERMINISTIC ||
+                    timed_weights[0].determinism != CUDNN_DETERMINISTIC ||
+                    memcmp(&timed_forward[1], untouched, sizeof(timed_forward[1])) ||
+                    memcmp(&timed_data[1], untouched, sizeof(timed_data[1])) ||
+                    memcmp(&timed_weights[1], untouched, sizeof(timed_weights[1])))
+                    goto cleanup;
+                timings[extended][0] = timed_forward[0].time;
+                timings[extended][1] = timed_data[0].time;
+                timings[extended][2] = timed_weights[0].time;
+                for (int direction = 0; direction < 3; ++direction) {
+                    if (!isfinite(timings[extended][direction]) || timings[extended][direction] <= 0.0f)
+                        goto cleanup;
+                }
+            }
+            CHECK_CUDNN(cudnnSetStream(handle, stream));
+            CHECK_CUDNN(cudnnGetConvolutionMathType(conv, &math));
+            if (math != requested_math)
+                goto cleanup;
+        } else if (pass == (g->rank == 5 ? 3 : 1)) {
             if (cudnnConvolutionForward(handle, &alpha, xd, buffers[ConvX], filter,
                     buffers[ConvW], conv, forward[0].algo, NULL, 0,
                     &beta, yd, (unsigned char *)buffers[ConvY] + 1) != CUDNN_STATUS_BAD_PARAM ||
@@ -3618,9 +3719,12 @@ static int test_typed_convolution(const ConvGeometry *g, cudnnDataType_t type, b
             CHECK_CUDA(cudaMemcpy(narrow_type ? (void *)narrow : (void *)actual, allocations[role],
                                   bytes, cudaMemcpyDeviceToHost));
             for (size_t i = 0; i < ConvStorage; ++i) {
-                const float expected = logical[role][i]
-                    ? (float)(alpha * reference[role][i] + (beta == 0 ? 0.0 : beta * host[role][i]))
-                    : sentinel;
+                float expected = sentinel;
+                if (logical[role][i]) {
+                    expected = pass == 0 ? (float)reference[role][i] :
+                        (float)(alpha * reference[role][i] +
+                                (beta == 0 ? 0.0 : beta * host[role][i]));
+                }
                 if (narrow_type ? narrow[i] != cudnn_test_encode16(type, expected)
                                 : actual[i] != expected) {
                     fprintf(stderr, "Convolution role %d offset %zu pass %d expected %g, read %g\n",
@@ -3639,6 +3743,10 @@ static int test_typed_convolution(const ConvGeometry *g, cudnnDataType_t type, b
            compared * 3);
     printf("PASS cuDNN legacy algorithm query rank %d type %d channels-last %d, forward, dX and dW executed\n",
            g->rank, type, last);
+    printf("PASS cuDNN timed convolution search rank %d type %d channels-last %d, "
+           "Find %.6f/%.6f/%.6f ms, FindEx %.6f/%.6f/%.6f ms, %zu output values and guards\n",
+           g->rank, type, last, timings[0][0], timings[0][1], timings[0][2],
+           timings[1][0], timings[1][1], timings[1][2], compared);
     result = 1;
 cleanup:
     if (!result)

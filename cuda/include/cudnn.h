@@ -416,6 +416,18 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardAlgorithm_v7(
     const cudnnConvolutionDescriptor_t conv_desc,
     const cudnnTensorDescriptor_t y_desc, int requested_count,
     int *returned_count, cudnnConvolutionFwdAlgoPerf_t results[]);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionForwardAlgorithm(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
+    const cudnnFilterDescriptor_t w_desc, const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnTensorDescriptor_t y_desc, int requested_count,
+    int *returned_count, cudnnConvolutionFwdAlgoPerf_t results[]);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionForwardAlgorithmEx(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc, const void *x,
+    const cudnnFilterDescriptor_t w_desc, const void *w,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnTensorDescriptor_t y_desc, void *y, int requested_count,
+    int *returned_count, cudnnConvolutionFwdAlgoPerf_t results[],
+    void *workspace, size_t workspace_size);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnConvolutionForward(cudnnHandle_t handle, const void *alpha,
                         const cudnnTensorDescriptor_t x_desc, const void *x,
@@ -508,6 +520,30 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionBackwardFilterAlgorithm_v7
     const cudnnConvolutionDescriptor_t conv_desc,
     const cudnnFilterDescriptor_t dw_desc, int requested_count,
     int *returned_count, cudnnConvolutionBwdFilterAlgoPerf_t results[]);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionBackwardDataAlgorithm(
+    cudnnHandle_t handle, const cudnnFilterDescriptor_t w_desc,
+    const cudnnTensorDescriptor_t dy_desc, const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnTensorDescriptor_t dx_desc, int requested_count,
+    int *returned_count, cudnnConvolutionBwdDataAlgoPerf_t results[]);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionBackwardDataAlgorithmEx(
+    cudnnHandle_t handle, const cudnnFilterDescriptor_t w_desc, const void *w,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnTensorDescriptor_t dx_desc, void *dx, int requested_count,
+    int *returned_count, cudnnConvolutionBwdDataAlgoPerf_t results[],
+    void *workspace, size_t workspace_size);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionBackwardFilterAlgorithm(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
+    const cudnnTensorDescriptor_t dy_desc, const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnFilterDescriptor_t dw_desc, int requested_count,
+    int *returned_count, cudnnConvolutionBwdFilterAlgoPerf_t results[]);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFindConvolutionBackwardFilterAlgorithmEx(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc, const void *x,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnFilterDescriptor_t dw_desc, void *dw, int requested_count,
+    int *returned_count, cudnnConvolutionBwdFilterAlgoPerf_t results[],
+    void *workspace, size_t workspace_size);
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnGetConvolutionBackwardDataWorkspaceSize(

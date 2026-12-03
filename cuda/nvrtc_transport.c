@@ -621,8 +621,9 @@ register_pch_worker_handlers(void)
     g_pch_worker_atfork_result = pthread_atfork(
         pch_worker_atfork_prepare, pch_worker_atfork_parent,
         pch_worker_atfork_child);
-    if (g_pch_worker_atfork_result == 0)
-        (void)atexit(pch_worker_exit_cleanup);
+    if (g_pch_worker_atfork_result == 0 &&
+        atexit(pch_worker_exit_cleanup) != 0)
+        g_pch_worker_atfork_result = ENOMEM;
 }
 
 static bool

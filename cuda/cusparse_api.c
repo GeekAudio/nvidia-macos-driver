@@ -5,6 +5,7 @@
 #include "kernels/cusparse/spmm_abi.h"
 #include "kernels/cusparse/coo_abi.h"
 #include "kernels/cusparse/spsv_abi.h"
+#include "kernels/cusparse/spgemm_abi.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -18,7 +19,7 @@
 #include <unistd.h>
 
 enum { SPMV_KERNEL, SPMM_KERNEL, SPMV_COO_KERNEL, SPMM_COO_KERNEL,
-       SPSV_HOST_KERNEL, SPSV_DEVICE_KERNEL, SPARSE_KERNEL_COUNT };
+       SPSV_HOST_KERNEL, SPSV_DEVICE_KERNEL, SPGEMM_KERNEL, SPARSE_KERNEL_COUNT };
 enum { SPARSE_MAX_BATCHES = 65535 };
 
 typedef struct {
@@ -89,11 +90,53 @@ struct cusparseSpSVDescr {
     struct cusparseSpSVDescr *next;
 };
 
+struct cusparseSpGEMMDescr {
+    CUcontext context;
+    unsigned long long context_id;
+    cusparseHandle_t handle;
+    bool estimated;
+    bool work_query;
+    bool analyzed;
+    bool compute_query;
+    bool computed;
+    bool copied;
+    bool device_scalars;
+    cusparseConstSpMatDescr_t matrix_a, matrix_b;
+    cusparseSpMatDescr_t matrix_c;
+    cusparseOperation_t operation_a, operation_b;
+    cusparseSpGEMMAlg_t algorithm;
+    cudaDataType compute_type;
+    double alpha, beta;
+    const void *alpha_device, *beta_device;
+    int64_t a_rows, a_columns, a_nnz;
+    int64_t b_rows, b_columns, b_nnz;
+    int64_t c_input_nnz, result_nnz, num_products;
+    const void *a_offsets, *a_indices, *a_values;
+    const void *b_offsets, *b_indices, *b_values;
+    const void *c_input_offsets, *c_input_indices, *c_input_values;
+    cusparseIndexType_t a_offset_type, a_index_type;
+    cusparseIndexType_t b_offset_type, b_index_type;
+    cusparseIndexType_t c_offset_type, c_index_type;
+    cusparseIndexBase_t a_base, b_base, c_base;
+    cudaDataType value_type;
+    CUdeviceptr marker, row_counts, state;
+    CUdeviceptr result_offsets, result_indices, result_values;
+    size_t marker_bytes, row_counts_bytes, result_offsets_bytes;
+    size_t result_indices_bytes, result_values_bytes;
+    const void *workspace1, *workspace2;
+    size_t workspace1_size, workspace2_size;
+    size_t result_offsets_offset, result_indices_offset, result_values_offset;
+    struct cusparseSpGEMMDescr *next;
+};
+
 static cusparseHandle_t handles;
 static cusparseSpMatDescr_t matrices;
 static cusparseDnVecDescr_t vectors;
 static cusparseDnMatDescr_t dense_matrices;
 static cusparseSpSVDescr_t spsv_descriptors;
+static cusparseSpGEMMDescr_t spgemm_descriptors;
+
+static void spgemm_release_buffers(cusparseSpGEMMDescr_t descriptor);
 
 static cusparseStatus_t from_driver(CUresult result)
 {
@@ -231,6 +274,19 @@ cusparseStatus_t CUSPARSEAPI cusparseDestroy(cusparseHandle_t candidate)
             descriptor->analyzed = false;
             descriptor->handle = NULL;
             descriptor->values_updated = false;
+        }
+    }
+    for (cusparseSpGEMMDescr_t descriptor = spgemm_descriptors; descriptor;
+         descriptor = descriptor->next) {
+        if (descriptor->handle == candidate) {
+            spgemm_release_buffers(descriptor);
+            descriptor->handle = NULL;
+            descriptor->estimated = false;
+            descriptor->work_query = false;
+            descriptor->analyzed = false;
+            descriptor->compute_query = false;
+            descriptor->computed = false;
+            descriptor->copied = false;
         }
     }
     *link = candidate->next;
@@ -874,7 +930,9 @@ static cusparseStatus_t prepare_kernel(cusparseHandle_t handle, int index)
         [SPSV_HOST_KERNEL] = {"NVK_CUSPARSE_SPSV_CUBIN", "spsv.sm_86.cubin",
                               "nvk_cusparse_spsv_host"},
         [SPSV_DEVICE_KERNEL] = {"NVK_CUSPARSE_SPSV_CUBIN", "spsv.sm_86.cubin",
-                                "nvk_cusparse_spsv_device"}};
+                                "nvk_cusparse_spsv_device"},
+        [SPGEMM_KERNEL] = {"NVK_CUSPARSE_SPGEMM_CUBIN", "spgemm.sm_86.cubin",
+                           "nvk_cusparse_spgemm"}};
     SparseKernel *kernel = &handle->kernels[index];
     if (kernel->function)
         return CUSPARSE_STATUS_SUCCESS;
@@ -1724,4 +1782,708 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMM(cusparseHandle_t handle,
     p->operation = plan.scatter ? NVK_SPMV_SCATTER : NVK_SPMV_DOT;
     p->task_count = plan.compute_tasks;
     return launch_sparse_kernel(handle, SPMM_KERNEL, p, p->task_count);
+}
+
+typedef struct {
+    cusparseSpMatDescr_t a, b, c;
+    nvk_cusparse_spgemm_params parameters;
+    double alpha, beta;
+    bool device_scalars;
+} SpGEMMCall;
+
+static cusparseStatus_t spgemm_launch(cusparseHandle_t handle,
+    nvk_cusparse_spgemm_params *parameters);
+
+static bool spgemm_descriptor_context(cusparseSpGEMMDescr_t candidate,
+                                      unsigned long long *context_id)
+{
+    cusparseSpGEMMDescr_t *link;
+    FIND_LINK(link, spgemm_descriptors, candidate);
+    if (!*link)
+        return false;
+    if (!(*link)->handle) {
+        if (context_id)
+            *context_id = 0;
+        return true;
+    }
+    CUcontext current = NULL;
+    unsigned long long id = 0;
+    if (cuCtxGetCurrent(&current) != CUDA_SUCCESS || current != (*link)->context ||
+        cuCtxGetId(current, &id) != CUDA_SUCCESS || id != (*link)->context_id)
+        return false;
+    if (context_id)
+        *context_id = id;
+    return true;
+}
+
+static void spgemm_release_buffers(cusparseSpGEMMDescr_t descriptor)
+{
+    descriptor->marker = 0;
+    descriptor->row_counts = 0;
+    descriptor->state = 0;
+    descriptor->result_offsets = 0;
+    descriptor->result_indices = 0;
+    descriptor->result_values = 0;
+    descriptor->marker_bytes = 0;
+    descriptor->row_counts_bytes = 0;
+    descriptor->result_offsets_bytes = 0;
+    descriptor->result_indices_bytes = 0;
+    descriptor->result_values_bytes = 0;
+    descriptor->result_nnz = 0;
+    descriptor->num_products = 0;
+    descriptor->workspace1 = NULL;
+    descriptor->workspace2 = NULL;
+    descriptor->workspace1_size = 0;
+    descriptor->workspace2_size = 0;
+    descriptor->result_offsets_offset = 0;
+    descriptor->result_indices_offset = 0;
+    descriptor->result_values_offset = 0;
+}
+
+static void spgemm_release_results(cusparseSpGEMMDescr_t descriptor)
+{
+    descriptor->result_offsets = 0;
+    descriptor->result_indices = 0;
+    descriptor->result_values = 0;
+    descriptor->result_offsets_bytes = 0;
+    descriptor->result_indices_bytes = 0;
+    descriptor->result_values_bytes = 0;
+    descriptor->result_offsets_offset = 0;
+    descriptor->result_indices_offset = 0;
+    descriptor->result_values_offset = 0;
+    descriptor->workspace2 = NULL;
+    descriptor->workspace2_size = 0;
+}
+
+static bool size_align_up(size_t value, size_t alignment, size_t *aligned)
+{
+    if (!alignment || (alignment & (alignment - 1)) || value > SIZE_MAX - (alignment - 1))
+        return false;
+    *aligned = (value + alignment - 1) & ~(alignment - 1);
+    return true;
+}
+
+static bool spgemm_work_layout(const cusparseSpMatDescr_t c,
+    size_t *marker_offset, size_t *row_counts_offset, size_t *state_offset,
+    size_t *total)
+{
+    if ((uint64_t)c->columns > SIZE_MAX / sizeof(uint32_t) ||
+        (uint64_t)c->rows + 1u > SIZE_MAX / sizeof(uint64_t))
+        return false;
+    const size_t marker_bytes = (size_t)c->columns * sizeof(uint32_t);
+    const size_t counts_bytes = ((size_t)c->rows + 1u) * sizeof(uint64_t);
+    *marker_offset = 0;
+    if (!size_align_up(marker_bytes, _Alignof(uint64_t), row_counts_offset) ||
+        counts_bytes > SIZE_MAX - *row_counts_offset ||
+        !size_align_up(*row_counts_offset + counts_bytes,
+                       _Alignof(nvk_cusparse_spgemm_state), state_offset) ||
+        sizeof(nvk_cusparse_spgemm_state) > SIZE_MAX - *state_offset)
+        return false;
+    *total = *state_offset + sizeof(nvk_cusparse_spgemm_state);
+    return true;
+}
+
+static bool spgemm_output_layout(const cusparseSpMatDescr_t c, int64_t nnz,
+    size_t *offsets_offset, size_t *indices_offset, size_t *values_offset,
+    size_t *offsets_bytes, size_t *indices_bytes, size_t *values_bytes,
+    size_t *total)
+{
+    const size_t offset_width = index_size(c->offset_type);
+    const size_t index_width = index_size(c->index_type);
+    const size_t value_width = scalar_size(c->type);
+    if (!offset_width || !index_width || !value_width || nnz < 0 ||
+        (uint64_t)c->rows + 1u > SIZE_MAX / offset_width ||
+        (uint64_t)nnz > SIZE_MAX / index_width ||
+        (uint64_t)nnz > SIZE_MAX / value_width)
+        return false;
+    *offsets_offset = 0;
+    *offsets_bytes = ((size_t)c->rows + 1u) * offset_width;
+    if (!size_align_up(*offsets_bytes, 8, indices_offset))
+        return false;
+    *indices_bytes = (size_t)nnz * index_width;
+    if (*indices_bytes > SIZE_MAX - *indices_offset ||
+        !size_align_up(*indices_offset + *indices_bytes, 8, values_offset))
+        return false;
+    *values_bytes = (size_t)nnz * value_width;
+    if (*values_bytes > SIZE_MAX - *values_offset)
+        return false;
+    *total = *values_offset + *values_bytes;
+    return true;
+}
+
+static bool spgemm_scalar(cusparseHandle_t handle, const void *pointer,
+                          cudaDataType type, double *host, const void **device)
+{
+    if (!pointer)
+        return false;
+    if (handle->pointer_mode == CUSPARSE_POINTER_MODE_DEVICE) {
+        size_t span = 0;
+        if (!device_span(pointer, 1, scalar_size(type), &span))
+            return false;
+        *device = pointer;
+        return true;
+    }
+    *device = NULL;
+    return read_host_scalar(pointer, type, host);
+}
+
+static cusparseStatus_t validate_spgemm(cusparseHandle_t handle,
+    cusparseOperation_t operation_a, cusparseOperation_t operation_b,
+    const void *alpha, cusparseConstSpMatDescr_t a_candidate,
+    cusparseConstSpMatDescr_t b_candidate, const void *beta,
+    cusparseSpMatDescr_t c_candidate, cudaDataType compute_type,
+    cusparseSpGEMMAlg_t algorithm, cusparseSpGEMMDescr_t descriptor,
+    SpGEMMCall *call)
+{
+    cusparseStatus_t status = validate_handle(handle);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    if (!alpha || !beta || !descriptor || !call)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (operation_a != CUSPARSE_OPERATION_NON_TRANSPOSE ||
+        operation_b != CUSPARSE_OPERATION_NON_TRANSPOSE ||
+        (algorithm != CUSPARSE_SPGEMM_DEFAULT &&
+         algorithm != CUSPARSE_SPGEMM_CSR_ALG_DETERMINITIC))
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+    if (compute_type != CUDA_R_32F && compute_type != CUDA_R_64F)
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+
+    cusparseSpMatDescr_t a = matrix_record(a_candidate);
+    cusparseSpMatDescr_t b = matrix_record(b_candidate);
+    cusparseSpMatDescr_t c = matrix_record(c_candidate);
+    if (!a || !b || !c || c->read_only)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (a->format != CUSPARSE_FORMAT_CSR || b->format != CUSPARSE_FORMAT_CSR ||
+        c->format != CUSPARSE_FORMAT_CSR ||
+        a->batch_count != 1 || b->batch_count != 1 || c->batch_count != 1 ||
+        a->type != compute_type || b->type != compute_type || c->type != compute_type ||
+        !index_size(a->offset_type) || !index_size(a->index_type) ||
+        !index_size(b->offset_type) || !index_size(b->index_type) ||
+        !index_size(c->offset_type) || !index_size(c->index_type))
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+    if (a->columns != b->rows || c->rows != a->rows || c->columns != b->columns)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (a->rows > 4096 || b->columns > 4096 ||
+        (a->rows && b->columns &&
+         (uint64_t)a->rows > UINT64_C(16777216) / (uint64_t)b->columns))
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+
+    unsigned long long context_id = 0;
+    if (!spgemm_descriptor_context(descriptor, &context_id) ||
+        (context_id && context_id != handle->context_id))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+
+    memset(call, 0, sizeof(*call));
+    call->a = a;
+    call->b = b;
+    call->c = c;
+    call->device_scalars = handle->pointer_mode == CUSPARSE_POINTER_MODE_DEVICE;
+    const void *alpha_device = NULL, *beta_device = NULL;
+    if (!spgemm_scalar(handle, alpha, compute_type, &call->alpha, &alpha_device) ||
+        !spgemm_scalar(handle, beta, compute_type, &call->beta, &beta_device))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+
+    nvk_cusparse_spgemm_params *p = &call->parameters;
+    p->a_offsets = (uintptr_t)a->offsets;
+    p->a_indices = (uintptr_t)a->indices;
+    p->a_values = (uintptr_t)a->values;
+    p->b_offsets = (uintptr_t)b->offsets;
+    p->b_indices = (uintptr_t)b->indices;
+    p->b_values = (uintptr_t)b->values;
+    p->c_offsets = (uintptr_t)c->offsets;
+    p->c_indices = (uintptr_t)c->indices;
+    p->c_values = (uintptr_t)c->values;
+    p->rows = (uint64_t)a->rows;
+    p->columns = (uint64_t)b->columns;
+    p->shared = (uint64_t)a->columns;
+    p->a_nnz = (uint64_t)a->nnz;
+    p->b_nnz = (uint64_t)b->nnz;
+    p->c_nnz = (uint64_t)c->nnz;
+    p->alpha = call->alpha;
+    p->beta = call->beta;
+    p->alpha_device = (uintptr_t)alpha_device;
+    p->beta_device = (uintptr_t)beta_device;
+    p->a_offset_64 = a->offset_type == CUSPARSE_INDEX_64I;
+    p->a_index_64 = a->index_type == CUSPARSE_INDEX_64I;
+    p->b_offset_64 = b->offset_type == CUSPARSE_INDEX_64I;
+    p->b_index_64 = b->index_type == CUSPARSE_INDEX_64I;
+    p->c_offset_64 = c->offset_type == CUSPARSE_INDEX_64I;
+    p->c_index_64 = c->index_type == CUSPARSE_INDEX_64I;
+    p->a_base = a->base;
+    p->b_base = b->base;
+    p->c_base = c->base;
+    p->device_scalars = call->device_scalars;
+    p->use_fp64 = compute_type == CUDA_R_64F;
+
+    size_t span = 0;
+    const size_t a_offset_width = index_size(a->offset_type);
+    const size_t a_index_width = index_size(a->index_type);
+    const size_t b_offset_width = index_size(b->offset_type);
+    const size_t b_index_width = index_size(b->index_type);
+    const size_t c_offset_width = index_size(c->offset_type);
+    const size_t c_index_width = index_size(c->index_type);
+    const size_t value_width = scalar_size(compute_type);
+    if (!device_span(a->offsets, (uint64_t)a->rows + 1u, a_offset_width, &span) ||
+        (a->nnz && (!device_span(a->indices, (uint64_t)a->nnz, a_index_width, &span) ||
+                    !device_span(a->values, (uint64_t)a->nnz, value_width, &span))) ||
+        !device_span(b->offsets, (uint64_t)b->rows + 1u, b_offset_width, &span) ||
+        (b->nnz && (!device_span(b->indices, (uint64_t)b->nnz, b_index_width, &span) ||
+                    !device_span(b->values, (uint64_t)b->nnz, value_width, &span))) ||
+        (c->nnz && (!device_span(c->indices, (uint64_t)c->nnz, c_index_width, &span) ||
+                    !device_span(c->values, (uint64_t)c->nnz, value_width, &span))))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if ((!call->device_scalars && call->beta != 0.0) || call->device_scalars) {
+        if (c->nnz && !c->offsets &&
+            (!call->device_scalars && call->beta != 0.0))
+            return CUSPARSE_STATUS_INVALID_VALUE;
+        if (c->offsets && !device_span(c->offsets, (uint64_t)c->rows + 1u,
+                                       c_offset_width, &span))
+            return CUSPARSE_STATUS_INVALID_VALUE;
+    }
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+static bool spgemm_workspace_separate(const SpGEMMCall *call,
+    const void *workspace, size_t workspace_size, bool include_c,
+    bool include_work1, const cusparseSpGEMMDescr_t descriptor)
+{
+    if (!workspace || (uintptr_t)workspace % _Alignof(uint64_t))
+        return false;
+    const bool read_c = include_c && (call->device_scalars || call->beta != 0.0);
+    const bool read_c_offsets = read_c && call->c->offsets != NULL;
+    const bool read_c_values = read_c && call->c->nnz > 0;
+    struct {
+        const void *data;
+        uint64_t count;
+        size_t width;
+    } inputs[] = {
+        {call->a->offsets, (uint64_t)call->a->rows + 1u, index_size(call->a->offset_type)},
+        {call->a->indices, (uint64_t)call->a->nnz, index_size(call->a->index_type)},
+        {call->a->values, (uint64_t)call->a->nnz, scalar_size(call->a->type)},
+        {call->b->offsets, (uint64_t)call->b->rows + 1u, index_size(call->b->offset_type)},
+        {call->b->indices, (uint64_t)call->b->nnz, index_size(call->b->index_type)},
+        {call->b->values, (uint64_t)call->b->nnz, scalar_size(call->b->type)},
+        {read_c_offsets ? call->c->offsets : NULL,
+            read_c_offsets ? (uint64_t)call->c->rows + 1u : 0u,
+            index_size(call->c->offset_type)},
+        {read_c_values ? call->c->indices : NULL,
+            read_c_values ? (uint64_t)call->c->nnz : 0u,
+            index_size(call->c->index_type)},
+        {read_c_values ? call->c->values : NULL,
+            read_c_values ? (uint64_t)call->c->nnz : 0u,
+            scalar_size(call->c->type)},
+        {(const void *)(uintptr_t)call->parameters.alpha_device,
+            call->parameters.alpha_device ? 1u : 0u,
+            scalar_size(call->c->type)},
+        {(const void *)(uintptr_t)call->parameters.beta_device,
+            call->parameters.beta_device ? 1u : 0u,
+            scalar_size(call->c->type)}};
+    for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
+        size_t input_size = 0;
+        if (inputs[i].count &&
+            (!device_span(inputs[i].data, inputs[i].count, inputs[i].width, &input_size) ||
+             overlaps(workspace, workspace_size, inputs[i].data, input_size)))
+            return false;
+    }
+    if (include_work1 && descriptor->workspace1 &&
+        overlaps(workspace, workspace_size, descriptor->workspace1,
+                 descriptor->workspace1_size))
+        return false;
+    return true;
+}
+
+static bool spgemm_same_call(cusparseSpGEMMDescr_t descriptor,
+                             const SpGEMMCall *call,
+                             cusparseOperation_t operation_a,
+                             cusparseOperation_t operation_b,
+                             cudaDataType compute_type,
+                             cusparseSpGEMMAlg_t algorithm,
+                             bool include_c_input)
+{
+    cusparseSpMatDescr_t a = call->a, b = call->b, c = call->c;
+    return descriptor->matrix_a == a && descriptor->matrix_b == b &&
+        descriptor->matrix_c == c && descriptor->operation_a == operation_a &&
+        descriptor->operation_b == operation_b && descriptor->compute_type == compute_type &&
+        descriptor->algorithm == algorithm && descriptor->a_rows == a->rows &&
+        descriptor->a_columns == a->columns && descriptor->a_nnz == a->nnz &&
+        descriptor->b_rows == b->rows && descriptor->b_columns == b->columns &&
+        descriptor->b_nnz == b->nnz && descriptor->a_offsets == a->offsets &&
+        descriptor->a_indices == a->indices && descriptor->a_values == a->values &&
+        descriptor->b_offsets == b->offsets && descriptor->b_indices == b->indices &&
+        descriptor->b_values == b->values && descriptor->a_offset_type == a->offset_type &&
+        descriptor->a_index_type == a->index_type &&
+        descriptor->b_offset_type == b->offset_type &&
+        descriptor->b_index_type == b->index_type && descriptor->a_base == a->base &&
+        descriptor->b_base == b->base && descriptor->c_offset_type == c->offset_type &&
+        descriptor->c_index_type == c->index_type && descriptor->c_base == c->base &&
+        descriptor->value_type == c->type && c->rows == a->rows &&
+        c->columns == b->columns &&
+        (!include_c_input || (descriptor->c_input_nnz == c->nnz &&
+            descriptor->c_input_offsets == c->offsets &&
+            descriptor->c_input_indices == c->indices &&
+            descriptor->c_input_values == c->values)) &&
+        descriptor->device_scalars == call->device_scalars &&
+        (call->device_scalars
+            ? descriptor->alpha_device == (const void *)(uintptr_t)call->parameters.alpha_device &&
+              descriptor->beta_device == (const void *)(uintptr_t)call->parameters.beta_device
+            : descriptor->alpha == call->alpha && descriptor->beta == call->beta);
+}
+
+static void spgemm_bind_call(cusparseSpGEMMDescr_t descriptor,
+    cusparseHandle_t handle, const SpGEMMCall *call,
+    cusparseOperation_t operation_a, cusparseOperation_t operation_b,
+    cudaDataType compute_type, cusparseSpGEMMAlg_t algorithm)
+{
+    cusparseSpMatDescr_t a = call->a, b = call->b, c = call->c;
+    descriptor->context = handle->context;
+    descriptor->context_id = handle->context_id;
+    descriptor->handle = handle;
+    descriptor->operation_a = operation_a;
+    descriptor->operation_b = operation_b;
+    descriptor->compute_type = compute_type;
+    descriptor->algorithm = algorithm;
+    descriptor->matrix_a = a;
+    descriptor->matrix_b = b;
+    descriptor->matrix_c = c;
+    descriptor->alpha = call->alpha;
+    descriptor->beta = call->beta;
+    descriptor->device_scalars = call->device_scalars;
+    descriptor->alpha_device = (const void *)(uintptr_t)call->parameters.alpha_device;
+    descriptor->beta_device = (const void *)(uintptr_t)call->parameters.beta_device;
+    descriptor->a_rows = a->rows;
+    descriptor->a_columns = a->columns;
+    descriptor->a_nnz = a->nnz;
+    descriptor->b_rows = b->rows;
+    descriptor->b_columns = b->columns;
+    descriptor->b_nnz = b->nnz;
+    descriptor->c_input_nnz = c->nnz;
+    descriptor->a_offsets = a->offsets;
+    descriptor->a_indices = a->indices;
+    descriptor->a_values = a->values;
+    descriptor->b_offsets = b->offsets;
+    descriptor->b_indices = b->indices;
+    descriptor->b_values = b->values;
+    descriptor->c_input_offsets = c->offsets;
+    descriptor->c_input_indices = c->indices;
+    descriptor->c_input_values = c->values;
+    descriptor->a_offset_type = a->offset_type;
+    descriptor->a_index_type = a->index_type;
+    descriptor->b_offset_type = b->offset_type;
+    descriptor->b_index_type = b->index_type;
+    descriptor->c_offset_type = c->offset_type;
+    descriptor->c_index_type = c->index_type;
+    descriptor->a_base = a->base;
+    descriptor->b_base = b->base;
+    descriptor->c_base = c->base;
+    descriptor->value_type = c->type;
+    descriptor->estimated = true;
+    descriptor->work_query = false;
+    descriptor->analyzed = false;
+    descriptor->compute_query = false;
+    descriptor->computed = false;
+    descriptor->copied = false;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_createDescr(
+    cusparseSpGEMMDescr_t *out)
+{
+    REQUIRE_OWNER();
+    if (!out)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    *out = NULL;
+    cusparseSpGEMMDescr_t descriptor = calloc(1, sizeof(*descriptor));
+    if (!descriptor)
+        return CUSPARSE_STATUS_ALLOC_FAILED;
+    descriptor->next = spgemm_descriptors;
+    spgemm_descriptors = descriptor;
+    *out = descriptor;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_destroyDescr(
+    cusparseSpGEMMDescr_t candidate)
+{
+    REQUIRE_OWNER();
+    cusparseSpGEMMDescr_t *link;
+    FIND_LINK(link, spgemm_descriptors, candidate);
+    if (!*link)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    cusparseSpGEMMDescr_t descriptor = *link;
+    if (descriptor->handle && !spgemm_descriptor_context(descriptor, NULL))
+        return CUSPARSE_STATUS_NOT_INITIALIZED;
+    spgemm_release_buffers(descriptor);
+    *link = descriptor->next;
+    free(descriptor);
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_getNumProducts(
+    cusparseSpGEMMDescr_t descriptor, int64_t *num_products)
+{
+    REQUIRE_OWNER();
+    if (!num_products || !spgemm_descriptor_context(descriptor, NULL) ||
+        !descriptor->analyzed)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    *num_products = descriptor->num_products;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_workEstimation(
+    cusparseHandle_t handle, cusparseOperation_t operation_a,
+    cusparseOperation_t operation_b, const void *alpha,
+    cusparseConstSpMatDescr_t matrix_a, cusparseConstSpMatDescr_t matrix_b,
+    const void *beta, cusparseSpMatDescr_t matrix_c, cudaDataType compute_type,
+    cusparseSpGEMMAlg_t algorithm, cusparseSpGEMMDescr_t descriptor,
+    size_t *buffer_size, void *workspace)
+{
+    if (!buffer_size)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    SpGEMMCall call;
+    cusparseStatus_t status = validate_spgemm(handle, operation_a, operation_b,
+        alpha, matrix_a, matrix_b, beta, matrix_c, compute_type, algorithm,
+        descriptor, &call);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+
+    if (descriptor->estimated && descriptor->computed)
+        spgemm_release_buffers(descriptor);
+    if (descriptor->estimated && !descriptor->computed &&
+        !spgemm_same_call(descriptor, &call, operation_a, operation_b,
+                          compute_type, algorithm, true))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (!descriptor->estimated || descriptor->computed)
+        spgemm_bind_call(descriptor, handle, &call, operation_a, operation_b,
+                         compute_type, algorithm);
+    size_t marker_offset, row_counts_offset, state_offset, required;
+    if (!spgemm_work_layout(call.c, &marker_offset, &row_counts_offset,
+                            &state_offset, &required))
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+    if (!workspace) {
+        *buffer_size = required;
+        return CUSPARSE_STATUS_SUCCESS;
+    }
+    if (*buffer_size < required)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    size_t workspace_span = 0;
+    if (!device_span(workspace, required, 1, &workspace_span) ||
+        workspace_span != required ||
+        !spgemm_workspace_separate(&call, workspace, required, true, false,
+                                   descriptor))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (descriptor->analyzed) {
+        if (descriptor->workspace1 != workspace)
+            return CUSPARSE_STATUS_INVALID_VALUE;
+        *buffer_size = required;
+        return CUSPARSE_STATUS_SUCCESS;
+    }
+    descriptor->workspace1 = workspace;
+    descriptor->workspace1_size = required;
+    descriptor->marker = (CUdeviceptr)((uintptr_t)workspace + marker_offset);
+    descriptor->row_counts = (CUdeviceptr)((uintptr_t)workspace + row_counts_offset);
+    descriptor->state = (CUdeviceptr)((uintptr_t)workspace + state_offset);
+    descriptor->marker_bytes = (size_t)call.c->columns * sizeof(uint32_t);
+    descriptor->row_counts_bytes = ((size_t)call.c->rows + 1u) * sizeof(uint64_t);
+    nvk_cusparse_spgemm_params parameters = call.parameters;
+    parameters.phase = NVK_SPGEMM_COUNT;
+    parameters.marker = descriptor->marker;
+    parameters.row_counts = descriptor->row_counts;
+    parameters.state = descriptor->state;
+    status = spgemm_launch(handle, &parameters);
+    if (status != CUSPARSE_STATUS_SUCCESS) {
+        return status;
+    }
+    CUresult result = cuStreamSynchronize((CUstream)handle->stream);
+    if (result != CUDA_SUCCESS)
+        return from_driver(result);
+    nvk_cusparse_spgemm_state device_state = {0};
+    result = cuMemcpyDtoH_v2(&device_state, descriptor->state, sizeof(device_state));
+    if (result != CUDA_SUCCESS)
+        return from_driver(result);
+    if (device_state.status)
+        return device_state.status == 5 ? CUSPARSE_STATUS_NOT_SUPPORTED
+                                       : CUSPARSE_STATUS_INVALID_VALUE;
+    uint64_t output_nnz = 0;
+    result = cuMemcpyDtoH_v2(&output_nnz,
+        descriptor->row_counts + (uint64_t)call.c->rows * sizeof(uint64_t),
+        sizeof(output_nnz));
+    if (result != CUDA_SUCCESS)
+        return from_driver(result);
+    if (output_nnz > INT64_MAX - call.c->base ||
+        (call.c->offset_type == CUSPARSE_INDEX_32I &&
+         output_nnz > (uint64_t)INT32_MAX - call.c->base) ||
+        output_nnz > SIZE_MAX / index_size(call.c->index_type) ||
+        output_nnz > SIZE_MAX / scalar_size(compute_type))
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+    descriptor->result_nnz = (int64_t)output_nnz;
+    descriptor->num_products = device_state.products;
+    descriptor->analyzed = true;
+    *buffer_size = required;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+static cusparseStatus_t spgemm_launch(cusparseHandle_t handle,
+    nvk_cusparse_spgemm_params *parameters)
+{
+    cusparseStatus_t status = prepare_kernel(handle, SPGEMM_KERNEL);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    void *arguments[] = {parameters};
+    return from_driver(cuLaunchKernel(handle->kernels[SPGEMM_KERNEL].function,
+        1, 1, 1, 1, 1, 1, 0, (CUstream)handle->stream, arguments, NULL));
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_compute(
+    cusparseHandle_t handle, cusparseOperation_t operation_a,
+    cusparseOperation_t operation_b, const void *alpha,
+    cusparseConstSpMatDescr_t matrix_a, cusparseConstSpMatDescr_t matrix_b,
+    const void *beta, cusparseSpMatDescr_t matrix_c, cudaDataType compute_type,
+    cusparseSpGEMMAlg_t algorithm, cusparseSpGEMMDescr_t descriptor,
+    size_t *buffer_size, void *workspace)
+{
+    if (!buffer_size)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    SpGEMMCall call;
+    cusparseStatus_t status = validate_spgemm(handle, operation_a, operation_b,
+        alpha, matrix_a, matrix_b, beta, matrix_c, compute_type, algorithm,
+        descriptor, &call);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    if (!descriptor->estimated || !descriptor->analyzed ||
+        descriptor->handle != handle ||
+        !spgemm_same_call(descriptor, &call, operation_a, operation_b,
+                          compute_type, algorithm, !descriptor->computed))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (descriptor->computed)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    size_t offsets_offset, indices_offset, values_offset;
+    size_t offsets_bytes, indices_bytes, values_bytes, required;
+    if (!spgemm_output_layout(call.c, descriptor->result_nnz,
+        &offsets_offset, &indices_offset, &values_offset, &offsets_bytes,
+        &indices_bytes, &values_bytes, &required))
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+    if (!workspace) {
+        *buffer_size = required;
+        return CUSPARSE_STATUS_SUCCESS;
+    }
+    if (*buffer_size < required)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    size_t workspace_span = 0;
+    if (!device_span(workspace, required, 1, &workspace_span) ||
+        workspace_span != required ||
+        !spgemm_workspace_separate(&call, workspace, required, true, true,
+                                   descriptor))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (!descriptor->workspace1 ||
+        !descriptor->workspace1_size ||
+        overlaps(workspace, required, descriptor->workspace1,
+                 descriptor->workspace1_size))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+
+    spgemm_release_results(descriptor);
+    descriptor->workspace2 = workspace;
+    descriptor->workspace2_size = required;
+    descriptor->result_offsets_offset = offsets_offset;
+    descriptor->result_indices_offset = indices_offset;
+    descriptor->result_values_offset = values_offset;
+    descriptor->result_offsets_bytes = offsets_bytes;
+    descriptor->result_indices_bytes = indices_bytes;
+    descriptor->result_values_bytes = values_bytes;
+    descriptor->result_offsets = (CUdeviceptr)((uintptr_t)workspace + offsets_offset);
+    descriptor->result_indices = (CUdeviceptr)((uintptr_t)workspace + indices_offset);
+    descriptor->result_values = (CUdeviceptr)((uintptr_t)workspace + values_offset);
+    *buffer_size = required;
+    nvk_cusparse_spgemm_params parameters = call.parameters;
+    parameters.phase = NVK_SPGEMM_EMIT;
+    parameters.marker = descriptor->marker;
+    parameters.row_counts = descriptor->row_counts;
+    parameters.state = descriptor->state;
+    parameters.output_offsets = descriptor->result_offsets;
+    parameters.output_indices = descriptor->result_indices;
+    parameters.output_values = descriptor->result_values;
+    CUresult result = cuMemsetD8_v2(descriptor->state, 0,
+                                    sizeof(nvk_cusparse_spgemm_state));
+    if (result != CUDA_SUCCESS) {
+        spgemm_release_results(descriptor);
+        return from_driver(result);
+    }
+    status = spgemm_launch(handle, &parameters);
+    if (status != CUSPARSE_STATUS_SUCCESS) {
+        spgemm_release_results(descriptor);
+        return status;
+    }
+    result = cuStreamSynchronize((CUstream)handle->stream);
+    if (result != CUDA_SUCCESS) {
+        spgemm_release_results(descriptor);
+        return from_driver(result);
+    }
+    nvk_cusparse_spgemm_state device_state = {0};
+    memset(&device_state, 0, sizeof(device_state));
+    result = cuMemcpyDtoH_v2(&device_state, descriptor->state, sizeof(device_state));
+    if (result != CUDA_SUCCESS) {
+        spgemm_release_results(descriptor);
+        return from_driver(result);
+    }
+    if (device_state.status) {
+        spgemm_release_results(descriptor);
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    }
+    call.c->nnz = descriptor->result_nnz;
+    descriptor->computed = true;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_copy(
+    cusparseHandle_t handle, cusparseOperation_t operation_a,
+    cusparseOperation_t operation_b, const void *alpha,
+    cusparseConstSpMatDescr_t matrix_a, cusparseConstSpMatDescr_t matrix_b,
+    const void *beta, cusparseSpMatDescr_t matrix_c, cudaDataType compute_type,
+    cusparseSpGEMMAlg_t algorithm, cusparseSpGEMMDescr_t descriptor)
+{
+    SpGEMMCall call;
+    cusparseStatus_t status = validate_spgemm(handle, operation_a, operation_b,
+        alpha, matrix_a, matrix_b, beta, matrix_c, compute_type, algorithm,
+        descriptor, &call);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    if (!descriptor->computed || descriptor->handle != handle ||
+        !spgemm_same_call(descriptor, &call, operation_a, operation_b,
+                          compute_type, algorithm, false) ||
+        call.c->nnz != descriptor->result_nnz || !descriptor->workspace2 ||
+        !descriptor->workspace2_size)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (!call.c->offsets || (descriptor->result_nnz &&
+        (!call.c->indices || !call.c->values)))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    size_t offsets_span = 0, indices_span = 0, values_span = 0;
+    if (!device_span(call.c->offsets, (uint64_t)call.c->rows + 1u,
+                     index_size(call.c->offset_type), &offsets_span) ||
+        !device_span(call.c->indices, (uint64_t)descriptor->result_nnz,
+                     index_size(call.c->index_type), &indices_span) ||
+        !device_span(call.c->values, (uint64_t)descriptor->result_nnz,
+                     scalar_size(compute_type), &values_span) ||
+        overlaps(call.c->offsets, offsets_span, call.c->indices, indices_span) ||
+        overlaps(call.c->offsets, offsets_span, call.c->values, values_span) ||
+        overlaps(call.c->indices, indices_span, call.c->values, values_span) ||
+        overlaps(call.c->offsets, offsets_span, descriptor->workspace2,
+                 descriptor->workspace2_size) ||
+        overlaps(call.c->indices, indices_span, descriptor->workspace2,
+                 descriptor->workspace2_size) ||
+        overlaps(call.c->values, values_span, descriptor->workspace2,
+                 descriptor->workspace2_size))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+
+    CUresult result = cuMemcpyDtoDAsync_v2((CUdeviceptr)(uintptr_t)call.c->offsets,
+        descriptor->result_offsets, descriptor->result_offsets_bytes,
+        (CUstream)handle->stream);
+    if (result == CUDA_SUCCESS && descriptor->result_indices_bytes)
+        result = cuMemcpyDtoDAsync_v2((CUdeviceptr)(uintptr_t)call.c->indices,
+            descriptor->result_indices, descriptor->result_indices_bytes,
+            (CUstream)handle->stream);
+    if (result == CUDA_SUCCESS && descriptor->result_values_bytes)
+        result = cuMemcpyDtoDAsync_v2((CUdeviceptr)(uintptr_t)call.c->values,
+            descriptor->result_values, descriptor->result_values_bytes,
+            (CUstream)handle->stream);
+    if (result == CUDA_SUCCESS)
+        descriptor->copied = true;
+    return from_driver(result);
 }

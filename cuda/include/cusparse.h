@@ -95,6 +95,15 @@ typedef enum {
 } cusparseSpMMAlg_t;
 
 typedef enum {
+    CUSPARSE_SPGEMM_DEFAULT = 0,
+    CUSPARSE_SPGEMM_CSR_ALG_DETERMINITIC = 1,
+    CUSPARSE_SPGEMM_CSR_ALG_NONDETERMINITIC = 2,
+    CUSPARSE_SPGEMM_ALG1 = 3,
+    CUSPARSE_SPGEMM_ALG2 = 4,
+    CUSPARSE_SPGEMM_ALG3 = 5
+} cusparseSpGEMMAlg_t;
+
+typedef enum {
     CUSPARSE_FILL_MODE_LOWER = 0,
     CUSPARSE_FILL_MODE_UPPER = 1
 } cusparseFillMode_t;
@@ -126,6 +135,7 @@ typedef const struct cusparseDnVecDescr *cusparseConstDnVecDescr_t;
 typedef struct cusparseDnMatDescr *cusparseDnMatDescr_t;
 typedef const struct cusparseDnMatDescr *cusparseConstDnMatDescr_t;
 typedef struct cusparseSpSVDescr *cusparseSpSVDescr_t;
+typedef struct cusparseSpGEMMDescr *cusparseSpGEMMDescr_t;
 
 cusparseStatus_t CUSPARSEAPI cusparseCreate(cusparseHandle_t *handle);
 cusparseStatus_t CUSPARSEAPI cusparseDestroy(cusparseHandle_t handle);
@@ -275,6 +285,38 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMM(
     const void *alpha, cusparseConstSpMatDescr_t a, cusparseConstDnMatDescr_t b,
     const void *beta, cusparseDnMatDescr_t c, cudaDataType compute,
     cusparseSpMMAlg_t algorithm, void *workspace);
+
+/* Supported SpGEMM path: non-transposed CSR x CSR, FP32/FP64, 32/64-bit
+ * row offsets and column indices, and the DEFAULT or deterministic CSR
+ * algorithm. The current GPU implementation is serial and intended for
+ * small matrices; it uses internal device scratch and reports zero external
+ * workspace for each phase. */
+cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_createDescr(
+    cusparseSpGEMMDescr_t *descriptor);
+cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_destroyDescr(
+    cusparseSpGEMMDescr_t descriptor);
+cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_getNumProducts(
+    cusparseSpGEMMDescr_t descriptor, int64_t *num_products);
+cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_workEstimation(
+    cusparseHandle_t handle, cusparseOperation_t operation_a,
+    cusparseOperation_t operation_b, const void *alpha,
+    cusparseConstSpMatDescr_t matrix_a, cusparseConstSpMatDescr_t matrix_b,
+    const void *beta, cusparseSpMatDescr_t matrix_c, cudaDataType compute_type,
+    cusparseSpGEMMAlg_t algorithm, cusparseSpGEMMDescr_t descriptor,
+    size_t *buffer_size, void *workspace);
+cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_compute(
+    cusparseHandle_t handle, cusparseOperation_t operation_a,
+    cusparseOperation_t operation_b, const void *alpha,
+    cusparseConstSpMatDescr_t matrix_a, cusparseConstSpMatDescr_t matrix_b,
+    const void *beta, cusparseSpMatDescr_t matrix_c, cudaDataType compute_type,
+    cusparseSpGEMMAlg_t algorithm, cusparseSpGEMMDescr_t descriptor,
+    size_t *buffer_size, void *workspace);
+cusparseStatus_t CUSPARSEAPI cusparseSpGEMM_copy(
+    cusparseHandle_t handle, cusparseOperation_t operation_a,
+    cusparseOperation_t operation_b, const void *alpha,
+    cusparseConstSpMatDescr_t matrix_a, cusparseConstSpMatDescr_t matrix_b,
+    const void *beta, cusparseSpMatDescr_t matrix_c, cudaDataType compute_type,
+    cusparseSpGEMMAlg_t algorithm, cusparseSpGEMMDescr_t descriptor);
 
 /* Implemented SpSV subset: square CSR with FP32/FP64 values, 32/64-bit indices,
  * zero/one index bases, lower/upper and unit/non-unit diagonal attributes, and

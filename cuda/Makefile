@@ -14,6 +14,7 @@ FFT = $(OUT)/libcufft_nvk.dylib
 CURAND = $(OUT)/libcurand_nvk.dylib
 CURAND_KERNEL = kernels/curand/curand_philox.sm_86.cubin
 SPARSE = $(OUT)/libcusparse_nvk.dylib
+SPGEMM_KERNEL = kernels/cusparse/spgemm.sm_86.cubin
 SPSV_KERNEL = kernels/cusparse/spsv.sm_86.cubin
 SPMV_COO_KERNEL = kernels/cusparse/spmv_coo.sm_86.cubin
 SPMM_COO_KERNEL = kernels/cusparse/spmm_coo.sm_86.cubin
@@ -76,7 +77,7 @@ ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(O
 
 .PHONY: all test test-device-reset test-driver-proc-address test-cudnn-pooling test-cudnn-norm test-cudnn-norm-frontend test-cudnn-norm-backward test-cudnn-norm-backward-frontend test-cudnn-sdpa test-cudnn-sdpa-frontend test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-cusolver-lu test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 .PHONY: test-cusolver-qr test-nvrtc-extended test-nvrtc-pch-artifact
-all: $(OUT)/nvrtc_pch_artifact $(OUT)/cusolver_ormqr $(OUT)/driver_copy3d $(OUT)/driver_copy3d_ptds $(OUT)/cublas_vectors_double $(OUT)/cusparse_spsv $(OUT)/fft_plan_many $(OUT)/cudnn_tensor_utilities $(OUT)/cublas_reductions $(OUT)/cusolver_orgqr $(OUT)/cublas_vectors $(OUT)/cusparse_coo $(OUT)/fft_double $(OUT)/cudnn_op_tensor $(OUT)/cusolver_qr $(OUT)/nvrtc_extended_abi $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds $(OUT)/curand_philox
+all: $(OUT)/nvrtc_pch_artifact $(OUT)/cusolver_ormqr $(OUT)/driver_copy3d $(OUT)/driver_copy3d_ptds $(OUT)/cublas_vectors_double $(OUT)/cusparse_spsv $(OUT)/cusparse_spgemm $(OUT)/fft_plan_many $(OUT)/cudnn_tensor_utilities $(OUT)/cublas_reductions $(OUT)/cusolver_orgqr $(OUT)/cublas_vectors $(OUT)/cusparse_coo $(OUT)/fft_double $(OUT)/cudnn_op_tensor $(OUT)/cusolver_qr $(OUT)/nvrtc_extended_abi $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds $(OUT)/curand_philox
 all: $(OUT)/driver_vmm $(OUT)/runtime_graph_dependencies
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
@@ -143,7 +144,7 @@ $(OUT)/curand_philox: tests/curand_philox.c include/curand.h $(OUT)/libcurand.dy
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
 	    $(LOCAL_LINK) -lcurand -lcudart $(LDFLAGS) -o "$@"
 
-$(SPARSE): Makefile cusparse_api.c kernels/cusparse/spmv_abi.h kernels/cusparse/spmm_abi.h kernels/cusparse/coo_abi.h kernels/cusparse/spsv_abi.h $(SPSV_KERNEL) include/cusparse.h include/library_types.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
+$(SPARSE): Makefile cusparse_api.c kernels/cusparse/spmv_abi.h kernels/cusparse/spmm_abi.h kernels/cusparse/coo_abi.h kernels/cusparse/spsv_abi.h $(SPSV_KERNEL) kernels/cusparse/spgemm_abi.h $(SPGEMM_KERNEL) include/cusparse.h include/library_types.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcusparse_nvk.dylib '-Wl,-exported_symbol,_cusparse*' \
 	    cusparse_api.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
@@ -151,7 +152,7 @@ $(SPARSE): Makefile cusparse_api.c kernels/cusparse/spmv_abi.h kernels/cusparse/
 $(OUT)/libcusparse.dylib: $(SPARSE)
 	ln -sfn libcusparse_nvk.dylib "$@"
 
-$(OUT)/cusparse_spmv $(OUT)/cusparse_spmm $(OUT)/cusparse_coo $(OUT)/cusparse_spsv: $(OUT)/%: tests/%.c tests/cusparse_test_util.h include/cusparse.h include/library_types.h $(OUT)/libcusparse.dylib $(OUT)/libcudart.dylib
+$(OUT)/cusparse_spmv $(OUT)/cusparse_spmm $(OUT)/cusparse_coo $(OUT)/cusparse_spsv $(OUT)/cusparse_spgemm: $(OUT)/%: tests/%.c tests/cusparse_test_util.h include/cusparse.h include/library_types.h $(OUT)/libcusparse.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
 	    $(LOCAL_LINK) -lcusparse -lcudart $(LDFLAGS) -o "$@"
 
@@ -159,6 +160,7 @@ $(OUT)/cusparse_spmv: kernels/cusparse/spmv.sm_86.cubin
 $(OUT)/cusparse_spmm: kernels/cusparse/spmm.sm_86.cubin
 $(OUT)/cusparse_coo: $(SPMV_COO_KERNEL) $(SPMM_COO_KERNEL)
 $(OUT)/cusparse_spsv: $(SPSV_KERNEL)
+$(OUT)/cusparse_spgemm: $(SPGEMM_KERNEL)
 
 $(SOLVER): Makefile cusolver_api.c kernels/cusolver/cholesky_abi.h kernels/cusolver/cholesky.sm_86.cubin kernels/cusolver/lu_abi.h kernels/cusolver/lu.sm_86.cubin kernels/cusolver/geqrf_abi.h $(SOLVER_QR_KERNEL) kernels/cusolver/orgqr_abi.h $(SOLVER_ORGQR_KERNEL) kernels/cusolver/ormqr_abi.h $(SOLVER_ORMQR_KERNEL) include/cusolver_common.h include/cusolverDn.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
@@ -609,6 +611,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUSPARSE_SPMM_CUBIN="$(abspath kernels/cusparse/spmm.sm_86.cubin)" "$(OUT)/cusparse_spmm"
 	NVK_CUSPARSE_SPMV_COO_CUBIN="$(abspath $(SPMV_COO_KERNEL))" NVK_CUSPARSE_SPMM_COO_CUBIN="$(abspath $(SPMM_COO_KERNEL))" "$(OUT)/cusparse_coo"
 	NVK_CUSPARSE_SPSV_CUBIN="$(abspath $(SPSV_KERNEL))" "$(OUT)/cusparse_spsv"
+	NVK_CUSPARSE_SPGEMM_CUBIN="$(abspath $(SPGEMM_KERNEL))" "$(OUT)/cusparse_spgemm"
 	NVK_CUSOLVER_CUBIN="$(abspath $(SOLVER_KERNEL))" "$(OUT)/cusolver_cholesky"
 	NVK_CUSOLVER_LU_CUBIN="$(abspath $(SOLVER_LU_KERNEL))" "$(OUT)/cusolver_lu"
 	NVK_CUSOLVER_GEQRF_CUBIN="$(abspath $(SOLVER_QR_KERNEL))" "$(OUT)/cusolver_qr"

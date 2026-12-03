@@ -43,3 +43,17 @@ library uses the cuSPARSE 12.5.10 reference ABI from CUDA 12.9.1. See the SDK
 [compatibility matrix](../../COMPATIBILITY.md) for verified coverage.
 [NVIDIA SpMV API](https://docs.nvidia.com/cuda/archive/12.9.1/cusparse/index.html#cusparsespmv) ·
 [NVIDIA SpMM API](https://docs.nvidia.com/cuda/archive/12.9.1/cusparse/index.html#cusparsespmm)
+
+## CSR sparse-sparse matrix product
+
+The `nvk_cusparse_spgemm` kernel uses one 248-byte launch packet. The symbolic
+pass counts distinct CSR output coordinates and intermediate products. The
+numeric pass emits ordered column indices and FP32 or FP64 values into the
+caller's second device workspace. The host copy phase submits the final CSR
+copies on the handle stream. Set `NVK_CUSPARSE_SPGEMM_CUBIN` to override the
+bundled fixture.
+
+```sh
+CLANG=clang LLC=llc PTXJIT=./cuda/build/ptxjit NVJITLINK=/path/to/libnvJitLink.so.12 \
+    ./cuda/kernels/cusparse/rebuild-spgemm.sh
+```

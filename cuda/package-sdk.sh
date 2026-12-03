@@ -407,6 +407,7 @@ required_build_files=(
     cusparse_spmm
     cusparse_coo
     cusparse_spsv
+    cusparse_spgemm
     cusolver_cholesky
     cusolver_lu
     cusolver_qr
@@ -611,6 +612,7 @@ copy_source cuda/tests/cusparse_spmv.c tests/cusparse_spmv.c
 copy_source cuda/tests/cusparse_spmm.c tests/cusparse_spmm.c
 copy_source cuda/tests/cusparse_coo.c tests/cusparse_coo.c
 copy_source cuda/tests/cusparse_spsv.c tests/cusparse_spsv.c
+copy_source cuda/tests/cusparse_spgemm.c tests/cusparse_spgemm.c
 copy_source cuda/tests/cusparse_test_util.h tests/cusparse_test_util.h
 copy_source cuda/cusparse_api.c cuda/cusparse_api.c
 copy_source cuda/tests/cusolver_cholesky.c tests/cusolver_cholesky.c
@@ -780,6 +782,10 @@ for file in spsv_abi.h spsv.cu spsv.ptx spsv.sm_86.cubin; do
     copy_source "cuda/kernels/cusparse/$file" "cuda/kernels/cusparse/$file"
 done
 copy_source cuda/kernels/cusparse/rebuild-spsv.sh cuda/kernels/cusparse/rebuild-spsv.sh 755
+for file in spgemm_abi.h spgemm.cu spgemm.ptx spgemm.sm_86.cubin; do
+    copy_source "cuda/kernels/cusparse/$file" "cuda/kernels/cusparse/$file"
+done
+copy_source cuda/kernels/cusparse/rebuild-spgemm.sh cuda/kernels/cusparse/rebuild-spgemm.sh 755
 for component in cholesky_abi.h cholesky.cu cholesky.ptx cholesky.sm_86.cubin README.md; do
     copy_source "cuda/kernels/cusolver/$component" "cuda/kernels/cusolver/$component"
 done
@@ -1421,6 +1427,14 @@ for mode in host device; do
         --ptx "$spsv_fixture.ptx" --cubin "$spsv_fixture.sm_86.cubin" ||
         fail "cuSPARSE SpSV $mode PTX/cubin ABI verification failed"
 done
+spgemm_fixture="$REPO_ROOT/cuda/kernels/cusparse/spgemm"
+verify_nvptx_fixture "$spgemm_fixture.ptx" nvk_cusparse_spgemm
+verify_sha256 "$spgemm_fixture.ptx" bb42286117c0a9f57c5e9a47d59aaa457ea9cb2dcaea4129812f7259e49270f5
+verify_sha256 "$spgemm_fixture.sm_86.cubin" 1982dac03f46013e6f501909e58c8099a3e8cb5f1cd6f1102943b3a59be605dd
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cusparse_spgemm --parameter-size 248 \
+    --ptx "$spgemm_fixture.ptx" --cubin "$spgemm_fixture.sm_86.cubin" ||
+    fail 'cuSPARSE SpGEMM PTX/cubin ABI verification failed'
 cusolver_fixture="$REPO_ROOT/cuda/kernels/cusolver/cholesky"
 verify_sha256 "$cusolver_fixture.ptx" 449892547c2ec557aa76dcffcf611b0cf06fc34ee2df2d09fa5430853cbd03ef
 verify_sha256 "$cusolver_fixture.sm_86.cubin" 2803bfe5225bbb7a920e338e1ccefbef66e38f473705cedd014d01e59bf155ef
@@ -1663,6 +1677,7 @@ From this extracted directory, run:
   ./bin/cusparse_spmm
   ./bin/cusparse_coo
   ./bin/cusparse_spsv
+  ./bin/cusparse_spgemm
   ./bin/cusolver_cholesky
   ./bin/cusolver_lu
   ./bin/cusolver_qr
@@ -2269,6 +2284,13 @@ for relative_file in \
     cuda/kernels/cusparse/spsv.ptx \
     cuda/kernels/cusparse/spsv.sm_86.cubin \
     cuda/kernels/cusparse/rebuild-spsv.sh \
+    bin/cusparse_spgemm \
+    tests/cusparse_spgemm.c \
+    cuda/kernels/cusparse/spgemm_abi.h \
+    cuda/kernels/cusparse/spgemm.cu \
+    cuda/kernels/cusparse/spgemm.ptx \
+    cuda/kernels/cusparse/spgemm.sm_86.cubin \
+    cuda/kernels/cusparse/rebuild-spgemm.sh \
     cuda/cusparse_api.c \
     cuda/kernels/cusparse/spmv.cu \
     cuda/kernels/cusparse/spmv_abi.h \

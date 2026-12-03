@@ -2,6 +2,7 @@
 #define CUBLAS_V2_H
 
 #include "library_types.h"
+#include "cuComplex.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -172,6 +173,34 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasDgemm_v2(cublasHandle_t handle,
                                                      int ldb,
                                                      const double *beta,
                                                      double *c,
+                                                     int ldc);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasCgemm_v2(cublasHandle_t handle,
+                                                     cublasOperation_t transa,
+                                                     cublasOperation_t transb,
+                                                     int m,
+                                                     int n,
+                                                     int k,
+                                                     const cuComplex *alpha,
+                                                     const cuComplex *a,
+                                                     int lda,
+                                                     const cuComplex *b,
+                                                     int ldb,
+                                                     const cuComplex *beta,
+                                                     cuComplex *c,
+                                                     int ldc);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasZgemm_v2(cublasHandle_t handle,
+                                                     cublasOperation_t transa,
+                                                     cublasOperation_t transb,
+                                                     int m,
+                                                     int n,
+                                                     int k,
+                                                     const cuDoubleComplex *alpha,
+                                                     const cuDoubleComplex *a,
+                                                     int lda,
+                                                     const cuDoubleComplex *b,
+                                                     int ldb,
+                                                     const cuDoubleComplex *beta,
+                                                     cuDoubleComplex *c,
                                                      int ldc);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSaxpy_v2(cublasHandle_t handle,
                                                      int n,
@@ -346,6 +375,44 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasDgemmStridedBatched(
     int ldc,
     long long int stride_c,
     int batch_count);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasCgemmStridedBatched(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m,
+    int n,
+    int k,
+    const cuComplex *alpha,
+    const cuComplex *a,
+    int lda,
+    long long int stride_a,
+    const cuComplex *b,
+    int ldb,
+    long long int stride_b,
+    const cuComplex *beta,
+    cuComplex *c,
+    int ldc,
+    long long int stride_c,
+    int batch_count);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasZgemmStridedBatched(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m,
+    int n,
+    int k,
+    const cuDoubleComplex *alpha,
+    const cuDoubleComplex *a,
+    int lda,
+    long long int stride_a,
+    const cuDoubleComplex *b,
+    int ldb,
+    long long int stride_b,
+    const cuDoubleComplex *beta,
+    cuDoubleComplex *c,
+    int ldc,
+    long long int stride_c,
+    int batch_count);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasStrsmBatched(
     cublasHandle_t handle,
     cublasSideMode_t side,
@@ -407,6 +474,8 @@ CUBLASAPI const char *CUBLASWINAPI cublasGetStatusString(cublasStatus_t status);
 #define cublasDestroy cublasDestroy_v2
 #define cublasSgemm cublasSgemm_v2
 #define cublasDgemm cublasDgemm_v2
+#define cublasCgemm cublasCgemm_v2
+#define cublasZgemm cublasZgemm_v2
 #define cublasSaxpy cublasSaxpy_v2
 #define cublasSscal cublasSscal_v2
 #define cublasSgemv cublasSgemv_v2

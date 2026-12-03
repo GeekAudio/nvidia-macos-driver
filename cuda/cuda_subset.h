@@ -234,6 +234,7 @@ typedef enum CUgraphNodeType_enum {
     CU_GRAPH_NODE_TYPE_KERNEL = 0,
     CU_GRAPH_NODE_TYPE_MEMCPY = 1,
     CU_GRAPH_NODE_TYPE_MEMSET = 2,
+    CU_GRAPH_NODE_TYPE_GRAPH = 4,
     CU_GRAPH_NODE_TYPE_EMPTY = 5,
     CU_GRAPH_NODE_TYPE_WAIT_EVENT = 6,
     CU_GRAPH_NODE_TYPE_EVENT_RECORD = 7,
@@ -586,6 +587,10 @@ CUresult cuGraphDestroy(CUgraph graph);
 CUresult cuGraphClone(CUgraph *clone, CUgraph original_graph);
 CUresult cuGraphNodeFindInClone(CUgraphNode *clone_node,
                                 CUgraphNode original_node, CUgraph cloned_graph);
+CUresult cuGraphAddChildGraphNode(CUgraphNode *out, CUgraph graph,
+                                  const CUgraphNode *dependencies, size_t count,
+                                  CUgraph child_graph);
+CUresult cuGraphChildGraphNodeGetGraph(CUgraphNode node, CUgraph *child_graph);
 CUresult cuGraphAddMemAllocNode(CUgraphNode *out, CUgraph graph,
                                 const CUgraphNode *dependencies, size_t count,
                                 CUDA_MEM_ALLOC_NODE_PARAMS *params);

@@ -35,6 +35,23 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCausalConv1dBackward(
     int seqLen, int kernelSize, cudnnDataType_t dataType,
     cudnnDataType_t dwDataType, cudnnCausalConv1dActivation_t activation);
 
+/*
+ * NWH is contiguous (batch, seqLen, dim); weights use (kernelSize, dim).
+ * This local implementation requires bias, FP32, and the same kernel widths
+ * listed for the NHW entry point.
+ */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCausalConv1dNwhForward(
+    cudaStream_t stream, const void *x, const void *weight, const void *bias,
+    void *y, int batch, int dim, int seqLen, int kernelSize,
+    cudnnDataType_t dataType, cudnnCausalConv1dActivation_t activation);
+
+/* dweight and dbias are accumulated, as in cudnnCausalConv1dBackward. */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCausalConv1dNwhBackward(
+    cudaStream_t stream, const void *x, const void *weight, const void *bias,
+    const void *dy, void *dx, void *dweight, void *dbias, int batch, int dim,
+    int seqLen, int kernelSize, cudnnDataType_t dataType,
+    cudnnDataType_t dwDataType, cudnnCausalConv1dActivation_t activation);
+
 #if defined(__cplusplus)
 }
 #endif

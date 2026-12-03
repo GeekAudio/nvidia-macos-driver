@@ -381,6 +381,7 @@ required_build_files=(
     cublas_gemm_batched_ex
     cublas_strsm_batched
     cublas_dgemm_double_gpu
+    cublas_complex_gemm_gpu
     cublas_vectors
     cublas_vectors_double
     cublas_reductions
@@ -418,6 +419,7 @@ required_build_files=(
     cudnn_gnn_agg_maxmin_cuda
     cudnn_ctc_gpu_regression
     cudnn_causal_conv1d_gpu_regression
+    cudnn_causal_conv1d_nwh_gpu_regression
     cudnn_seq_data
     cudnn_error_callback
     cudnn_transform_tensor
@@ -441,6 +443,7 @@ required_build_files=(
     stream_events
     cuda_graph
     cuda_graph_clone
+    cuda_graph_child
     graph_dot
     library_streams
     async_memory
@@ -532,6 +535,7 @@ copy_source cuda/cuda_subset.h include/cuda.h
 copy_source cuda/include/cuda_runtime.h include/cuda_runtime.h
 copy_source cuda/include/cuda_runtime_api.h include/cuda_runtime_api.h
 copy_source cuda/include/cublas_v2.h include/cublas_v2.h
+copy_source cuda/include/cuComplex.h include/cuComplex.h
 copy_source cuda/include/library_types.h include/library_types.h
 copy_source cuda/include/cusparse.h include/cusparse.h
 copy_source cuda/include/cusolver_common.h include/cusolver_common.h
@@ -558,6 +562,8 @@ copy_source cuda/tests/cublas_gemm_batched_ex.c tests/cublas_gemm_batched_ex.c
 copy_source cuda/tests/cublas_strsm_batched.c tests/cublas_strsm_batched.c
 copy_source cuda/tests/cublas_dgemm_double_gpu.c tests/cublas_dgemm_double_gpu.c
 copy_source cuda/tests/cublas_dgemm_double_abi.c tests/cublas_dgemm_double_abi.c
+copy_source cuda/tests/cublas_complex_gemm_gpu.c tests/cublas_complex_gemm_gpu.c
+copy_source cuda/tests/cublas_complex_gemm_abi.c tests/cublas_complex_gemm_abi.c
 copy_source cuda/tests/cublas_vectors.c tests/cublas_vectors.c
 copy_source cuda/tests/cublas_vectors_double.c tests/cublas_vectors_double.c
 copy_source cuda/tests/cublas_reductions.c tests/cublas_reductions.c
@@ -629,6 +635,8 @@ copy_source cuda/tests/cudnn_ctc_cpu_oracle.c tests/cudnn_ctc_cpu_oracle.c
 copy_source cuda/tests/cudnn_ctc_official_abi.c tests/cudnn_ctc_official_abi.c
 copy_source cuda/cudnn_subquadratic_ops.c cuda/cudnn_subquadratic_ops.c
 copy_source cuda/tests/cudnn_causal_conv1d_gpu_regression.c tests/cudnn_causal_conv1d_gpu_regression.c
+copy_source cuda/tests/cudnn_causal_conv1d_nwh_gpu_regression.c tests/cudnn_causal_conv1d_nwh_gpu_regression.c
+copy_source cuda/tests/cudnn_causal_conv1d_nwh_cpu_oracle.c tests/cudnn_causal_conv1d_nwh_cpu_oracle.c
 copy_source cuda/tests/cudnn_causal_conv1d_cpu_oracle.c tests/cudnn_causal_conv1d_cpu_oracle.c
 copy_source cuda/tests/cudnn_causal_conv1d_official_abi.c tests/cudnn_causal_conv1d_official_abi.c
 copy_source cuda/tests/cudnn_causal_conv1d_version_test.c tests/cudnn_causal_conv1d_version_test.c
@@ -700,6 +708,7 @@ copy_source cuda/kernels/rebuild-legacy-argument-sizes.sh cuda/kernels/rebuild-l
 copy_source cuda/tests/stream_events.cu tests/stream_events.cu
 copy_source cuda/tests/cuda_graph.c tests/cuda_graph.c
 copy_source cuda/tests/cuda_graph_clone.c tests/cuda_graph_clone.c
+copy_source cuda/tests/cuda_graph_child.c tests/cuda_graph_child.c
 copy_source cuda/tests/graph_dot.c tests/graph_dot.c
 for file in CMakeLists.txt README.md c10_cuda_smoke.cpp pytorch-v2.8.0-darwin.patch; do
     copy_source "cuda/tests/pytorch-c10/$file" "tests/pytorch-c10/$file"
@@ -777,10 +786,11 @@ for component in README.md strsm_batched_abi.h strsm_batched.cu \
     vectors.ptx vectors.sm_86.cubin vectors_double.cu vectors_double_abi.h \
     vectors_double.ptx vectors_double.sm_86.cubin reductions.cu reductions_abi.h \
     reductions.ptx reductions.sm_86.cubin gemm_double.cu gemm_double_abi.h \
-    gemm_double.ptx gemm_double.sm_86.cubin; do
+    gemm_double.ptx gemm_double.sm_86.cubin gemm_complex.cu gemm_complex_abi.h \
+    gemm_complex.ptx gemm_complex.sm_86.cubin; do
     copy_source "cuda/kernels/cublas/$component" "cuda/kernels/cublas/$component"
 done
-for component in build_strsm_ptx.sh build_strsm_cubin.sh rebuild_strsm.sh build_vectors.sh build_vectors_double.sh build_reductions.sh build_gemm_double.sh; do
+for component in build_strsm_ptx.sh build_strsm_cubin.sh rebuild_strsm.sh build_vectors.sh build_vectors_double.sh build_reductions.sh build_gemm_double.sh build_gemm_complex.sh; do
     copy_source "cuda/kernels/cublas/$component" "cuda/kernels/cublas/$component" 755
 done
 
@@ -863,10 +873,12 @@ done
 for ctc_script in build_ctc_f32_ptx.sh build_ctc_f32_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$ctc_script" "cuda/kernels/cudnn/$ctc_script" 755
 done
-for file in causal_conv1d_f32.cu causal_conv1d_f32.ptx causal_conv1d_f32.sm_86.cubin causal_conv1d_f32_abi.h; do
+for file in causal_conv1d_f32.cu causal_conv1d_f32.ptx causal_conv1d_f32.sm_86.cubin causal_conv1d_f32_abi.h \
+    causal_conv1d_nwh_f32.cu causal_conv1d_nwh_f32.ptx causal_conv1d_nwh_f32.sm_86.cubin; do
     copy_source "cuda/kernels/cudnn/$file" "cuda/kernels/cudnn/$file"
 done
-for script in build_causal_conv1d_f32_ptx.sh build_causal_conv1d_f32_cubin.sh; do
+for script in build_causal_conv1d_f32_ptx.sh build_causal_conv1d_f32_cubin.sh \
+    build_causal_conv1d_nwh_f32_ptx.sh build_causal_conv1d_nwh_f32_cubin.sh verify_causal_conv1d_nwh_no_stack.py; do
     copy_source "cuda/kernels/cudnn/$script" "cuda/kernels/cudnn/$script" 755
 done
 for conv_file in conv3d.cu conv3d.ptx conv3d.sm_86.cubin conv3d_abi.h \
@@ -1409,6 +1421,18 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --ptx "$double_gemm_fixture.ptx" --cubin "$double_gemm_fixture.sm_86.cubin" ||
     fail 'cuBLAS FP64 GEMM PTX/cubin ABI verification failed'
 
+complex_gemm_fixture="$REPO_ROOT/cuda/kernels/cublas/gemm_complex"
+verify_sha256 "$complex_gemm_fixture.ptx" dae1c53d3bec7d30c6c307871dd1187f99e68ca32f921f48639cc3a53e0ecb73
+verify_sha256 "$complex_gemm_fixture.sm_86.cubin" 10cf4e4e69da82ed8be277112a64273261e68424a660a2e327d626495704c901
+for kernel in c32:144 c64:160; do
+    entry="nvk_cublas_gemm_${kernel%%:*}"
+    verify_nvptx_fixture "$complex_gemm_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size "${kernel#*:}" \
+        --ptx "$complex_gemm_fixture.ptx" --cubin "$complex_gemm_fixture.sm_86.cubin" ||
+        fail "cuBLAS complex GEMM PTX/cubin ABI verification failed: $entry"
+done
+
 conv_fixture="$REPO_ROOT/cuda/kernels/cudnn/conv2d_f32"
 conv_backward_fixture="$REPO_ROOT/cuda/kernels/cudnn/conv2d_backward_f32"
 verify_sha256 "$conv_fixture.ptx" ddc2ebb52da6176afecd7cd6a28119d28f71fbca5ba2b862100d93153e3c938f
@@ -1676,6 +1700,13 @@ for kernel in forward backward_dx backward_dweight backward_dbias; do
         --ptx "$causal_fixture.ptx" --cubin "$causal_fixture.sm_86.cubin" ||
         fail "cuDNN causal convolution PTX/cubin ABI verification failed: $entry"
 done
+
+nwh_causal_fixture="$REPO_ROOT/cuda/kernels/cudnn/causal_conv1d_nwh_f32"
+verify_sha256 "$nwh_causal_fixture.ptx" d277bbbd8a7a2f3ef3bf9f2fa60b5037e4d1eb75f145df95645400df25745a96
+verify_sha256 "$nwh_causal_fixture.sm_86.cubin" 4e1e48dad57c3c9e5a4e46ab27270844f9c7c0d145a58b9b7a8180d93b4dbf8a
+python3 "$REPO_ROOT/cuda/kernels/cudnn/verify_causal_conv1d_nwh_no_stack.py" \
+    --ptx "$nwh_causal_fixture.ptx" --cubin "$nwh_causal_fixture.sm_86.cubin" ||
+    fail 'cuDNN causal NWH convolution PTX/cubin verification failed'
 
 rnn_fixture="$REPO_ROOT/cuda/kernels/cudnn/rnn_lstm_f32"
 verify_sha256 "$rnn_fixture.ptx" cc124ef9930f13deb5062db1d5b94870b7092162ffe13bd749dbdab1451be18c
@@ -2052,6 +2083,7 @@ From this extracted directory, run:
   ./bin/stream_events
   ./bin/cuda_graph ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_graph_clone ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/cuda_graph_child ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/graph_dot ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/library_streams
   ./bin/async_memory
@@ -2078,6 +2110,7 @@ From this extracted directory, run:
   ./bin/cublas_reductions
   ./bin/cublas_reductions_double
   ./bin/cublas_dgemm_double_gpu
+  ./bin/cublas_complex_gemm_gpu
   ./bin/fft_double
   ./bin/fft_plan_many
   ./bin/fft_xt_workarea
@@ -2094,6 +2127,7 @@ From this extracted directory, run:
   ./bin/cudnn_gnn_agg_maxmin_cuda
   ./bin/cudnn_ctc_gpu_regression
   ./bin/cudnn_causal_conv1d_gpu_regression
+  ./bin/cudnn_causal_conv1d_nwh_gpu_regression
   ./bin/cudnn_seq_data
   ./bin/cudnn_error_callback
   ./bin/cudnn_transform_tensor
@@ -2635,6 +2669,7 @@ for relative_file in \
     bin/runtime_graph_dependencies \
     bin/cuda_graph \
     bin/cuda_graph_clone \
+    bin/cuda_graph_child \
     bin/graph_dot \
     bin/memory_pools \
     tests/memory_pools.c \
@@ -2651,6 +2686,7 @@ for relative_file in \
     bin/cublas_gemm_batched_ex \
     bin/cublas_strsm_batched \
     bin/cublas_dgemm_double_gpu \
+    bin/cublas_complex_gemm_gpu \
     bin/ggml_scale_driver \
     tests/llama-scale/scale.sm_86.cubin \
     tests/llama-scale/LICENSE.llama.cpp \
@@ -2658,7 +2694,9 @@ for relative_file in \
     tests/cublas_gemm_batched_ex.c \
     tests/cublas_strsm_batched.c \
     tests/cublas_dgemm_double_gpu.c \
+    tests/cublas_complex_gemm_gpu.c \
     cuda/kernels/cublas/gemm_double.sm_86.cubin \
+    cuda/kernels/cublas/gemm_complex.sm_86.cubin \
     bin/cublas_vectors \
     bin/cublas_reductions \
     bin/cublas_reductions_double \
@@ -2843,6 +2881,7 @@ for relative_file in \
     bin/cudnn_gnn_agg_maxmin_cuda \
     bin/cudnn_ctc_gpu_regression \
     bin/cudnn_causal_conv1d_gpu_regression \
+    bin/cudnn_causal_conv1d_nwh_gpu_regression \
     bin/cudnn_seq_data \
     bin/cudnn_error_callback \
     bin/cudnn_transform_tensor \
@@ -2924,6 +2963,8 @@ for relative_file in \
     cuda/kernels/cudnn/gnn_agg_simple_f32.sm_86.cubin \
     tests/cudnn_ctc_gpu_regression.c \
     tests/cudnn_causal_conv1d_gpu_regression.c \
+    tests/cudnn_causal_conv1d_nwh_gpu_regression.c \
+    cuda/kernels/cudnn/causal_conv1d_nwh_f32.sm_86.cubin \
     include/cudnn_subquadratic_ops.h \
     cuda/kernels/cudnn/causal_conv1d_f32.sm_86.cubin \
     cuda/kernels/cudnn/ctc_f32.sm_86.cubin \

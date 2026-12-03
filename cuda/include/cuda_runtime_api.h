@@ -504,6 +504,7 @@ typedef enum cudaGraphNodeType {
     cudaGraphNodeTypeKernel = 0,
     cudaGraphNodeTypeMemcpy = 1,
     cudaGraphNodeTypeMemset = 2,
+    cudaGraphNodeTypeGraph = 4,
     cudaGraphNodeTypeEmpty = 5,
     cudaGraphNodeTypeWaitEvent = 6,
     cudaGraphNodeTypeEventRecord = 7,
@@ -934,6 +935,11 @@ cudaError_t CUDARTAPI cudaGraphClone(cudaGraph_t *clone, cudaGraph_t original_gr
 cudaError_t CUDARTAPI cudaGraphNodeFindInClone(cudaGraphNode_t *clone_node,
                                                cudaGraphNode_t original_node,
                                                cudaGraph_t cloned_graph);
+cudaError_t CUDARTAPI cudaGraphAddChildGraphNode(
+    cudaGraphNode_t *out, cudaGraph_t graph, const cudaGraphNode_t *dependencies,
+    size_t count, cudaGraph_t child_graph);
+cudaError_t CUDARTAPI cudaGraphChildGraphNodeGetGraph(
+    cudaGraphNode_t node, cudaGraph_t *child_graph);
 cudaError_t CUDARTAPI cudaGraphAddEmptyNode(cudaGraphNode_t *node, cudaGraph_t graph,
                                             const cudaGraphNode_t *dependencies, size_t count);
 cudaError_t CUDARTAPI cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t *nodes, size_t *count);

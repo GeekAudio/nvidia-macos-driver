@@ -270,6 +270,8 @@ static const Entry entries[] = {
     API(cuGraphDestroy, 10000),
     API(cuGraphClone, 10000),
     API(cuGraphNodeFindInClone, 10000),
+    API(cuGraphAddChildGraphNode, 10000),
+    API(cuGraphChildGraphNodeGetGraph, 10000),
     API(cuGraphDebugDotPrint, 11030),
     API(cuGraphExecDestroy, 10000),
     API(cuGraphExecUpdate, 10020),

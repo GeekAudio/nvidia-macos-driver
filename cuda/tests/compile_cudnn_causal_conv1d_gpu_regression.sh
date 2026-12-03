@@ -23,4 +23,8 @@ test -f "$CUDNN_INCLUDE_DIR/cudnn_subquadratic_ops.h"
     -I "$CUDNN_INCLUDE_DIR" -I "$CUDA_INCLUDE_DIR" \
     -c "$SCRIPT_DIR/cudnn_causal_conv1d_gpu_regression.c" \
     -o "$TEMP_DIR/cudnn_causal_conv1d_gpu_regression.o"
-echo "official cuDNN 9.28.1 GPU regression source compiled; no GPU was used"
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror \
+    -I "$CUDNN_INCLUDE_DIR" -I "$CUDA_INCLUDE_DIR" \
+    -c "$SCRIPT_DIR/cudnn_causal_conv1d_nwh_gpu_regression.c" \
+    -o "$TEMP_DIR/cudnn_causal_conv1d_nwh_gpu_regression.o"
+echo "official cuDNN 9.28.1 NHW and NWH GPU regression sources compiled; no GPU was used"

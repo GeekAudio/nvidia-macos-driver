@@ -104,8 +104,17 @@ and Runtime clone the supported graph topologies and resolve nodes by
 their immediate source graph. The RTX 3080 checks cover distinct handles,
 copied dependencies and kernel arguments, multi-generation mappings, and
 replay after destroying the source. Graphs with allocation or free nodes
-are rejected by clone. Child graph embedding remains open.
+are rejected by clone.
 [Graph clone regression](tests/cuda_graph_clone.c)
+
+Driver and Runtime child nodes embed a deep copy of their input graph.
+Instantiation snapshots nested nodes and dependencies, and an executable
+retains the work needed to replay after the source graphs are destroyed.
+The RTX 3080 regression runs two dependent vector additions across child
+boundaries and checks nested clone mapping and ownership. Embedded graphs
+exclude allocation and free nodes. Executable update with child nodes and
+individual node deletion remain open.
+[Child graph regression](tests/cuda_graph_child.c)
 
 The Driver and Runtime also expose explicit record and wait nodes and capture them
 through the external event flags on a capturing stream. A record node
@@ -300,6 +309,12 @@ regression checks the CPU reference, leading-dimension padding, batches
 and buffer guards using the official cuBLAS headers. The kernel uses
 one thread per output with serial accumulation across K.
 [FP64 GEMM test](tests/cublas_dgemm_double_gpu.c)
+
+`cublasCgemm_v2` and `cublasZgemm_v2` and their strided-batched variants use
+interleaved C32/C64 matrices. The RTX 3080 test covers transpose and conjugate
+transpose, host and device complex scalars, negative batch strides, `beta=0`
+with poisoned output data, and buffer guards.
+[Complex GEMM test](tests/cublas_complex_gemm_gpu.c)
 
 `cublasDotEx` uses the FP32 and FP64 dot reductions when both operands, the
 result, and the computation use the same supported type. Official-header
@@ -625,7 +640,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 198 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. RNN training, GNN graph attention and the remaining subquadratic entry points remain open. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 200 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. RNN training, GNN graph attention and the remaining subquadratic entry points remain open. [Export audit](tests/audit-cudnn-exports.py)
 
 `cudnnBackendPopulateCudaGraph` records a finalized plan into an empty CUDA
 graph. `cudnnBackendUpdateCudaGraph` replaces captured pointers for the same
@@ -668,12 +683,12 @@ and edge-case policies have no vendor-library comparison.
 [SUM/MEAN regression](tests/cudnn_gnn_agg_simple_cuda.c) · [MAX/MIN regression](tests/cudnn_gnn_agg_maxmin_cuda.c)
 
 The subquadratic library supports contiguous FP32 depthwise causal Conv1d
-forward and backward in NHW order, with bias and identity or SiLU activation.
+forward and backward in NHW and NWH order, with bias and identity or SiLU activation.
 Supported kernel sizes are 2–8, 16, 32, 64, 128 and 256. Backward accumulates
 weight and bias gradients. The NVIDIA-header RTX 3080 regression compares
 forward results and input, weight and bias gradients to a CPU reference.
 It uses two explicit streams and checks guard values and rejected calls.
-[Causal convolution regression](tests/cudnn_causal_conv1d_gpu_regression.c)
+[NHW regression](tests/cudnn_causal_conv1d_gpu_regression.c) · [NWH regression](tests/cudnn_causal_conv1d_nwh_gpu_regression.c)
 
 Legacy RNN descriptor creation, configuration, clip settings and queries
 support host-side metadata for FP16, FP32 and FP64 data descriptors.

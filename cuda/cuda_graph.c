@@ -32,6 +32,7 @@ typedef struct GraphNode {
     void *retained_owner;
     CudaGraphOwnerRetainFn retain_owner;
     CudaGraphOwnerReleaseFn release_owner;
+    CUgraph child_graph; /* Owned by this node; GetGraph returns a borrowed handle. */
 } GraphNode;
 
 typedef struct {
@@ -67,6 +68,8 @@ struct CUgraph_st {
     CUstreamCaptureMode mode;
     bool invalidated;
     bool memory_nodes;
+    bool embedded; /* Lifetime belongs to the owning child graph node. */
+    unsigned depth;
     const void *owner_key;
     CapturedEvent *events;
     CUgraph next;
@@ -80,9 +83,11 @@ struct CUgraphExec_st {
     GraphEdge *edges;
     size_t edge_count;
     size_t *order;
+    CUgraphExec *children; /* Recursive, immutable snapshots for child nodes. */
     CUgraph source_graph;
     bool memory_nodes;
     bool auto_free;
+    bool registered;
     CUgraphExec next;
 };
 
@@ -91,6 +96,18 @@ static CUgraphExec executables;
 static size_t active_captures;
 static CUstreamCaptureMode thread_mode;
 static CudaGraphReplayPhase replay_phase;
+
+/* Nested graph traversal is recursive. Bound it before allocating or walking
+ * untrusted graph trees so a malformed host-side graph cannot exhaust stack. */
+#define CUDA_GRAPH_MAX_NESTING 128u
+
+static void delete_graph(CUgraph graph);
+static void delete_exec_object(CUgraphExec exec);
+static CUresult clone_graph_object(CUgraph original, bool embedded,
+                                   unsigned depth, CUgraph *out);
+static CUresult clone_graph_node(const GraphNode *source, unsigned depth,
+                                 GraphNode **out);
+static CUresult get_graph_node(CUgraphNode handle, GraphNode **out);
 
 static void *grow_array(void *current, size_t *capacity, size_t length, size_t width)
 {
@@ -342,6 +359,8 @@ static void free_node(GraphNode *node)
     free(node->argument_sizes);
     if (node->release_owner)
         node->release_owner(node->retained_owner);
+    if (node->child_graph)
+        delete_graph(node->child_graph);
     free(node);
 }
 
@@ -373,8 +392,10 @@ static void end_capture(CUgraph graph)
 static void delete_graph(CUgraph graph)
 {
     CUgraph *link = &graphs;
-    while (*link != graph)
+    while (*link && *link != graph)
         link = &(*link)->next;
+    if (!*link)
+        return;
     *link = graph->next;
     end_capture(graph);
     for (size_t i = 0; i < graph->count; ++i)
@@ -384,18 +405,35 @@ static void delete_graph(CUgraph graph)
     free(graph);
 }
 
-static void delete_exec(CUgraphExec exec)
+static void delete_exec_object(CUgraphExec exec)
 {
-    CUgraphExec *link = &executables;
-    while (*link != exec)
-        link = &(*link)->next;
-    *link = exec->next;
+    if (!exec)
+        return;
+    if (exec->children)
+        for (size_t i = 0; i < exec->count; ++i)
+            delete_exec_object(exec->children[i]);
     for (size_t i = 0; i < exec->count; ++i)
         free_node(exec->nodes[i]);
+    free(exec->children);
     free(exec->nodes);
     free(exec->edges);
     free(exec->order);
     free(exec);
+}
+
+static void delete_exec(CUgraphExec exec)
+{
+    if (!exec)
+        return;
+    if (exec->registered) {
+        CUgraphExec *link = &executables;
+        while (*link && *link != exec)
+            link = &(*link)->next;
+        if (*link)
+            *link = exec->next;
+        exec->registered = false;
+    }
+    delete_exec_object(exec);
 }
 
 static CUgraph new_graph(CUcontext context)
@@ -856,15 +894,36 @@ void nvk_graph_destroy_stream(CUcontext context, CUstream stream)
 
 void nvk_graph_destroy_context(CUcontext context)
 {
-    for (CUgraph g = graphs, next; g; g = next) {
-        next = g->next;
-        if (g->context == context)
-            delete_graph(g);
-    }
     for (CUgraphExec exec = executables, next; exec; exec = next) {
         next = exec->next;
         if (exec->context == context)
             delete_exec(exec);
+    }
+    /* Embedded graphs are owned by their child node; let the root graph/node
+     * release them recursively after executable snapshots drop their refs. */
+    for (;;) {
+        CUgraph root = NULL;
+        for (CUgraph graph = graphs; graph; graph = graph->next)
+            if (graph->context == context && !graph->embedded) {
+                root = graph;
+                break;
+            }
+        if (!root)
+            break;
+        delete_graph(root);
+    }
+    /* Context teardown also cleans any defensive orphan left by partial
+     * construction or an earlier owner failure. */
+    for (;;) {
+        CUgraph orphan = NULL;
+        for (CUgraph graph = graphs; graph; graph = graph->next)
+            if (graph->context == context) {
+                orphan = graph;
+                break;
+            }
+        if (!orphan)
+            break;
+        delete_graph(orphan);
     }
 }
 
@@ -1059,11 +1118,77 @@ CUresult cuGraphDestroy(CUgraph handle)
     if (result != CUDA_SUCCESS)
         return result;
     CUgraph graph = find_graph(context, handle);
-    if (!graph)
+    /* cuda/cuGraphChildGraphNodeGetGraph returns a borrowed handle. The node
+     * owns this graph and releases it when its last graph/exec ref is freed. */
+    if (!graph || graph->embedded)
         return CUDA_ERROR_INVALID_VALUE;
     if (graph->streams)
         return CUDA_ERROR_ILLEGAL_STATE;
     delete_graph(graph);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphAddChildGraphNode(CUgraphNode *out, CUgraph graph_handle,
+                                  const CUgraphNode *dependencies, size_t count,
+                                  CUgraph child_handle)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    *out = NULL;
+
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph graph = find_graph(context, graph_handle);
+    CUgraph child = find_graph(context, child_handle);
+    if (!graph || !child || graph->streams || child->streams)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (graph->invalidated || child->invalidated)
+        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+
+    /* CUDA clones a child graph at add time and rejects allocation/free nodes.
+     * Preserve that snapshot independently from both input graph lifetimes. */
+    if (child->memory_nodes)
+        return CUDA_ERROR_INVALID_VALUE;
+    for (size_t i = 0; i < child->count; ++i)
+        if (child->nodes[i]->type == CU_GRAPH_NODE_TYPE_MEM_ALLOC ||
+            child->nodes[i]->type == CU_GRAPH_NODE_TYPE_MEM_FREE)
+            return CUDA_ERROR_INVALID_VALUE;
+
+    CUgraph embedded = NULL;
+    if (graph->depth >= CUDA_GRAPH_MAX_NESTING)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = clone_graph_object(child, true, graph->depth + 1, &embedded);
+    if (result != CUDA_SUCCESS)
+        return result;
+    GraphNode *node = new_node(CU_GRAPH_NODE_TYPE_GRAPH);
+    if (!node) {
+        delete_graph(embedded);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    node->child_graph = embedded;
+    result = append_node(graph, node, dependencies, count);
+    if (result != CUDA_SUCCESS) {
+        free_node(node);
+        return result;
+    }
+    *out = node->handle;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphChildGraphNodeGetGraph(CUgraphNode handle, CUgraph *child_graph)
+{
+    if (!child_graph)
+        return CUDA_ERROR_INVALID_VALUE;
+    *child_graph = NULL;
+    GraphNode *node = NULL;
+    CUresult result = get_graph_node(handle, &node);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (node->type != CU_GRAPH_NODE_TYPE_GRAPH || !node->child_graph)
+        return CUDA_ERROR_INVALID_VALUE;
+    *child_graph = node->child_graph->handle;
     return CUDA_SUCCESS;
 }
 
@@ -1170,7 +1295,8 @@ static CUresult retain_cloned_node_owner(const GraphNode *source, GraphNode *clo
     return CUDA_SUCCESS;
 }
 
-static CUresult clone_graph_node(const GraphNode *source, GraphNode **out)
+static CUresult clone_graph_node(const GraphNode *source, unsigned depth,
+                                 GraphNode **out)
 {
     if (!source || !out)
         return CUDA_ERROR_INVALID_VALUE;
@@ -1207,6 +1333,20 @@ static CUresult clone_graph_node(const GraphNode *source, GraphNode **out)
         break;
     case CU_GRAPH_NODE_TYPE_EMPTY:
         break;
+    case CU_GRAPH_NODE_TYPE_GRAPH:
+        if (!source->child_graph || depth >= CUDA_GRAPH_MAX_NESTING) {
+            free_node(clone);
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        {
+            CUresult result = clone_graph_object(source->child_graph, true,
+                                                 depth + 1, &clone->child_graph);
+            if (result != CUDA_SUCCESS) {
+                free_node(clone);
+                return result;
+            }
+        }
+        break;
     case CU_GRAPH_NODE_TYPE_WAIT_EVENT:
     case CU_GRAPH_NODE_TYPE_EVENT_RECORD:
         clone->command.event = source->command.event;
@@ -1222,6 +1362,62 @@ static CUresult clone_graph_node(const GraphNode *source, GraphNode **out)
     if (result != CUDA_SUCCESS) {
         free_node(clone);
         return result;
+    }
+    *out = clone;
+    return CUDA_SUCCESS;
+}
+
+static CUresult clone_graph_object(CUgraph original, bool embedded,
+                                   unsigned depth, CUgraph *out)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    *out = NULL;
+    if (!original || original->streams || original->invalidated ||
+        original->memory_nodes || depth > CUDA_GRAPH_MAX_NESTING)
+        return CUDA_ERROR_INVALID_VALUE;
+    for (size_t i = 0; i < original->count; ++i)
+        if (original->nodes[i]->type == CU_GRAPH_NODE_TYPE_MEM_ALLOC ||
+            original->nodes[i]->type == CU_GRAPH_NODE_TYPE_MEM_FREE)
+            return CUDA_ERROR_INVALID_VALUE;
+
+    if (original->count > SIZE_MAX / sizeof(GraphNode *) ||
+        original->edge_count > SIZE_MAX / sizeof(GraphEdge))
+        return CUDA_ERROR_OUT_OF_MEMORY;
+
+    CUgraph clone = new_graph(original->context);
+    if (!clone)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    clone->embedded = embedded;
+    clone->depth = depth;
+    clone->owner_key = original->owner_key;
+    if (original->count) {
+        clone->nodes = calloc(original->count, sizeof(*clone->nodes));
+        if (!clone->nodes) {
+            delete_graph(clone);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        clone->capacity = original->count;
+    }
+    if (original->edge_count) {
+        clone->edges = malloc(original->edge_count * sizeof(*clone->edges));
+        if (!clone->edges) {
+            delete_graph(clone);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        memcpy(clone->edges, original->edges,
+               original->edge_count * sizeof(*clone->edges));
+        clone->edge_count = clone->edge_capacity = original->edge_count;
+    }
+
+    for (size_t i = 0; i < original->count; ++i) {
+        GraphNode *node = NULL;
+        CUresult result = clone_graph_node(original->nodes[i], depth, &node);
+        if (result != CUDA_SUCCESS) {
+            delete_graph(clone);
+            return result;
+        }
+        clone->nodes[clone->count++] = node;
     }
     *out = clone;
     return CUDA_SUCCESS;
@@ -1250,54 +1446,12 @@ CUresult cuGraphClone(CUgraph *out, CUgraph original_handle)
     if (result != CUDA_SUCCESS)
         return result;
     CUgraph original = find_graph(context, original_handle);
-    if (!original || original->streams || original->invalidated)
+    if (!original)
         return CUDA_ERROR_INVALID_VALUE;
-
-    /* CUDA specifies that allocation/free nodes cannot be cloned. */
-    if (original->memory_nodes)
-        return CUDA_ERROR_INVALID_VALUE;
-    for (size_t i = 0; i < original->count; ++i)
-        if (original->nodes[i]->type == CU_GRAPH_NODE_TYPE_MEM_ALLOC ||
-            original->nodes[i]->type == CU_GRAPH_NODE_TYPE_MEM_FREE)
-            return CUDA_ERROR_INVALID_VALUE;
-
-    if (original->count > SIZE_MAX / sizeof(GraphNode *) ||
-        original->edge_count > SIZE_MAX / sizeof(GraphEdge))
-        return CUDA_ERROR_OUT_OF_MEMORY;
-
-    CUgraph clone = new_graph(context);
-    if (!clone)
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    clone->owner_key = original->owner_key;
-    if (original->count) {
-        clone->nodes = malloc(original->count * sizeof(*clone->nodes));
-        if (!clone->nodes) {
-            delete_graph(clone);
-            return CUDA_ERROR_OUT_OF_MEMORY;
-        }
-        clone->capacity = original->count;
-    }
-    if (original->edge_count) {
-        clone->edges = malloc(original->edge_count * sizeof(*clone->edges));
-        if (!clone->edges) {
-            delete_graph(clone);
-            return CUDA_ERROR_OUT_OF_MEMORY;
-        }
-        memcpy(clone->edges, original->edges,
-               original->edge_count * sizeof(*clone->edges));
-        clone->edge_count = clone->edge_capacity = original->edge_count;
-    }
-
-    for (size_t i = 0; i < original->count; ++i) {
-        GraphNode *node = NULL;
-        result = clone_graph_node(original->nodes[i], &node);
-        if (result != CUDA_SUCCESS) {
-            delete_graph(clone);
-            return result;
-        }
-        clone->nodes[clone->count++] = node;
-    }
-
+    CUgraph clone = NULL;
+    result = clone_graph_object(original, false, 0, &clone);
+    if (result != CUDA_SUCCESS)
+        return result;
     *out = clone->handle;
     return CUDA_SUCCESS;
 }
@@ -1975,6 +2129,8 @@ static CUresult find_graph_for_memory_node(CUgraph handle, CUgraph *out)
     CUgraph graph = find_graph(context, handle);
     if (!graph)
         return CUDA_ERROR_INVALID_VALUE;
+    if (graph->embedded)
+        return CUDA_ERROR_NOT_SUPPORTED;
     if (graph->invalidated)
         return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
     *out = graph;
@@ -2083,31 +2239,28 @@ CUresult cuGraphKernelNodeGetAttribute(CUgraphNode node, CUkernelNodeAttrID attr
     }
 }
 
-CUresult cuGraphInstantiateWithFlags(CUgraphExec *out, CUgraph handle, unsigned long long flags)
+static CUresult build_exec_snapshot(CUgraph graph, unsigned long long flags,
+                                    bool register_exec, bool top_level,
+                                    unsigned depth, CUgraphExec *out)
 {
-    if (!out)
+    if (!out || !graph || depth > CUDA_GRAPH_MAX_NESTING)
         return CUDA_ERROR_INVALID_VALUE;
     *out = NULL;
     if (flags & ~CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
         return CUDA_ERROR_NOT_SUPPORTED;
-    CUcontext context;
-    CUresult result = graph_context(&context);
-    if (result != CUDA_SUCCESS)
-        return result;
-    CUgraph graph = find_graph(context, handle);
-    if (!graph)
-        return CUDA_ERROR_INVALID_VALUE;
     if (graph->streams)
         return CUDA_ERROR_ILLEGAL_STATE;
-    if (graph->memory_nodes)
+    if (graph->memory_nodes && !top_level)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (top_level && graph->memory_nodes)
         for (CUgraphExec exec = executables; exec; exec = exec->next)
-            if (exec->source_graph == handle)
+            if (exec->source_graph == graph->handle)
                 return CUDA_ERROR_NOT_SUPPORTED;
     if (has_annotated_edges(graph->edges, graph->edge_count))
         return CUDA_ERROR_NOT_SUPPORTED;
     size_t *order = NULL;
-    result = graph_topological_order(graph->count, graph->edges,
-                                     graph->edge_count, &order);
+    CUresult result = graph_topological_order(graph->count, graph->edges,
+                                             graph->edge_count, &order);
     if (result != CUDA_SUCCESS)
         return result;
     CUgraphExec exec = calloc(1, sizeof(*exec));
@@ -2115,14 +2268,17 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec *out, CUgraph handle, unsigned 
         free(order);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    exec->handle = nvk_cuda_handle_token();
+    exec->handle = register_exec ? nvk_cuda_handle_token() : NULL;
     if (graph->count)
         exec->nodes = calloc(graph->count, sizeof(*exec->nodes));
+    if (graph->count)
+        exec->children = calloc(graph->count, sizeof(*exec->children));
     if (graph->edge_count)
         exec->edges = malloc(graph->edge_count * sizeof(*exec->edges));
-    if (!exec->handle || (graph->count && !exec->nodes) ||
+    if ((register_exec && !exec->handle) || (graph->count && (!exec->nodes || !exec->children)) ||
         (graph->edge_count && !exec->edges)) {
         free(exec->nodes);
+        free(exec->children);
         free(exec->edges);
         free(order);
         free(exec);
@@ -2137,12 +2293,49 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec *out, CUgraph handle, unsigned 
     exec->order = order;
     exec->count = graph->count;
     exec->edge_count = graph->edge_count;
-    exec->context = context;
-    exec->source_graph = handle;
+    exec->context = graph->context;
+    exec->source_graph = graph->handle;
     exec->memory_nodes = graph->memory_nodes;
     exec->auto_free = (flags & CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH) != 0;
-    exec->next = executables;
-    executables = exec;
+    for (size_t i = 0; i < graph->count; ++i) {
+        if (exec->nodes[i]->type != CU_GRAPH_NODE_TYPE_GRAPH)
+            continue;
+        if (!exec->nodes[i]->child_graph) {
+            delete_exec_object(exec);
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        result = build_exec_snapshot(exec->nodes[i]->child_graph, 0, false,
+                                     false, depth + 1, &exec->children[i]);
+        if (result != CUDA_SUCCESS) {
+            delete_exec_object(exec);
+            return result;
+        }
+    }
+    if (register_exec) {
+        exec->registered = true;
+        exec->next = executables;
+        executables = exec;
+    }
+    *out = exec;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphInstantiateWithFlags(CUgraphExec *out, CUgraph handle, unsigned long long flags)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    *out = NULL;
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph graph = find_graph(context, handle);
+    if (!graph)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUgraphExec exec = NULL;
+    result = build_exec_snapshot(graph, flags, true, true, 0, &exec);
+    if (result != CUDA_SUCCESS)
+        return result;
     *out = exec->handle;
     return CUDA_SUCCESS;
 }
@@ -2178,6 +2371,8 @@ static CUresult replay_node(const GraphNode *node, CUstream stream, bool auto_fr
                               k->block[0], k->block[1], k->block[2], k->shared,
                               stream, node->arguments, NULL);
     }
+    if (node->type == CU_GRAPH_NODE_TYPE_GRAPH)
+        return CUDA_ERROR_INVALID_VALUE;
     const CudaGraphMemory *m = &node->command.memory;
     switch (m->operation) {
     case GRAPH_EMPTY:
@@ -2192,6 +2387,23 @@ static CUresult replay_node(const GraphNode *node, CUstream stream, bool auto_fr
         return cuMemsetD8Async(m->destination, m->value, m->bytes, stream);
     }
     return CUDA_ERROR_INVALID_VALUE;
+}
+
+static CUresult replay_exec_snapshot(CUgraphExec exec, CUstream stream)
+{
+    if (!exec)
+        return CUDA_ERROR_INVALID_VALUE;
+    for (size_t i = 0; i < exec->count; ++i) {
+        const size_t index = exec->order[i];
+        CUresult result;
+        if (exec->children && exec->children[index])
+            result = replay_exec_snapshot(exec->children[index], stream);
+        else
+            result = replay_node(exec->nodes[index], stream, exec->auto_free);
+        if (result != CUDA_SUCCESS)
+            return result;
+    }
+    return CUDA_SUCCESS;
 }
 
 CUresult cuGraphLaunch(CUgraphExec handle, CUstream stream)
@@ -2212,16 +2424,14 @@ CUresult cuGraphLaunch(CUgraphExec handle, CUstream stream)
      * nodes in topological order and associate completions with the launch
      * stream. Revalidate resources before any submission from this launch. */
     replay_phase = GRAPH_REPLAY_VALIDATE;
-    for (size_t i = 0; result == CUDA_SUCCESS && i < exec->count; ++i)
-        result = replay_node(exec->nodes[exec->order[i]], stream, exec->auto_free);
+    result = replay_exec_snapshot(exec, stream);
     if (exec->memory_nodes)
         for (size_t i = 0; i < exec->count; ++i)
             if (exec->nodes[i]->allocation)
                 nvk_graph_clear_allocation_validation(exec->nodes[i]->allocation);
     if (result == CUDA_SUCCESS) {
         replay_phase = GRAPH_REPLAY_ENQUEUE;
-        for (size_t i = 0; result == CUDA_SUCCESS && i < exec->count; ++i)
-            result = replay_node(exec->nodes[exec->order[i]], stream, exec->auto_free);
+        result = replay_exec_snapshot(exec, stream);
     }
     replay_phase = GRAPH_REPLAY_NONE;
     return result;
@@ -2285,6 +2495,11 @@ CUresult cuGraphExecUpdate_v2(CUgraphExec exec_handle, CUgraph graph_handle,
             info->errorNode = node->handle;
             return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
         }
+        if (node->type == CU_GRAPH_NODE_TYPE_GRAPH) {
+            info->result = CU_GRAPH_EXEC_UPDATE_ERROR_NOT_SUPPORTED;
+            info->errorNode = node->handle;
+            return CUDA_ERROR_NOT_SUPPORTED;
+        }
         if (node->type == CU_GRAPH_NODE_TYPE_MEMCPY &&
             old->command.memory.operation != node->command.memory.operation) {
             info->result = CU_GRAPH_EXEC_UPDATE_ERROR_PARAMETERS_CHANGED;
@@ -2338,6 +2553,7 @@ static const char *graph_dot_node_name(CUgraphNodeType type)
     case CU_GRAPH_NODE_TYPE_KERNEL: return "Kernel";
     case CU_GRAPH_NODE_TYPE_MEMCPY: return "Memcpy";
     case CU_GRAPH_NODE_TYPE_MEMSET: return "Memset";
+    case CU_GRAPH_NODE_TYPE_GRAPH: return "Child Graph";
     case CU_GRAPH_NODE_TYPE_EMPTY: return "Empty";
     case CU_GRAPH_NODE_TYPE_WAIT_EVENT: return "Event Wait";
     case CU_GRAPH_NODE_TYPE_EVENT_RECORD: return "Event Record";
@@ -2432,6 +2648,10 @@ static void graph_dot_write_node(FILE *out, const GraphNode *node, size_t id,
             fprintf(out, "\\naddress=0x%" PRIx64, node->command.free_address);
         break;
     case CU_GRAPH_NODE_TYPE_EMPTY:
+        break;
+    case CU_GRAPH_NODE_TYPE_GRAPH:
+        if (node->child_graph)
+            fprintf(out, "\\nnodes=%zu", node->child_graph->count);
         break;
     }
     if (flags & CU_GRAPH_DEBUG_DOT_FLAGS_HANDLES)

@@ -361,6 +361,7 @@ required_build_files=(
     device_flags
     device_va_guard
     device_max_allocation_size
+    device_reset
     runtime_capabilities
     occupancy
     ggml_scale_driver
@@ -520,6 +521,7 @@ copy_source cuda/tests/nvvm_vector.c tests/nvvm_vector.c
 copy_source cuda/tests/driver_link.c tests/driver_link.c
 copy_source cuda/driver_entrypoints.c cuda/driver_entrypoints.c
 copy_source cuda/tests/driver_proc_address.c tests/driver_proc_address.c
+copy_source cuda/tests/device_reset.c tests/device_reset.c
 copy_source cuda/tests/nvrtc_compile_run.c tests/nvrtc_compile_run.c
 copy_source cuda/tests/numba_nvrtc.py tests/numba_nvrtc.py
 copy_source cuda/tests/nvrtc_lto.c tests/nvrtc_lto.c
@@ -1280,6 +1282,7 @@ From this extracted directory, run:
   ./bin/device_flags
   ./bin/device_va_guard
   ./bin/device_max_allocation_size
+  ./bin/device_reset ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/runtime_capabilities
   ./bin/driver_proc_address ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cache-nvrtc
@@ -1990,6 +1993,8 @@ for relative_file in \
     bin/device_flags \
     bin/device_va_guard \
     bin/device_max_allocation_size \
+    bin/device_reset \
+    tests/device_reset.c \
     bin/runtime_capabilities \
     bin/occupancy \
     bin/host_register \

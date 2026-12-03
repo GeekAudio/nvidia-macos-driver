@@ -48,6 +48,33 @@ The SDK exports 19 of the 26 public C functions declared by NVIDIA NVRTC 12.9.86
 
 NVIDIA emits some instantiated kernel entries with weak ELF binding. After device linking, the SDK exposes a defined, default-visible weak CUDA entry to the NVK importer on its private copy of the final sm_86 image. Input images, device code and device linker resolution retain their original contents or behavior.
 
+### Device reset and context lifetimes
+
+The Driver exports both `cuDevicePrimaryCtxReset` and
+`cuDevicePrimaryCtxReset_v2`, including versioned entry-point lookup. A
+primary reset waits for queued device work and retires the old primary
+context ID and its resources. Retain references remain releasable, and
+explicit Driver contexts keep their resources.
+
+`cudaDeviceReset` and its deprecated alias `cudaThreadExit` reinitialize
+the Runtime on the next operation that needs a device context. The primary context's regular
+allocations, pinned host resources, streams, events, graphs and loaded
+modules are reclaimed. Live stream-ordered allocations from default or
+explicit memory pools survive Runtime reset and require an explicit free.
+When an explicit Driver context is current, Runtime reset unloads its
+Runtime-loaded kernel modules and clears Runtime launch state. The
+context and its Driver objects stay live. Registered fatbin metadata
+survives and supplies kernel images after reinitialization.
+
+On the RTX 3080, clients built against the NVIDIA CUDA 12.9 headers verified
+both Driver reset ABIs, deferred primary retain release, ordinary allocation
+cleanup, and survival of default and custom pool allocations through Runtime
+reset. The registered-kernel test reloaded the same fatbin entry after reset
+and checked 259 GPU results and output guards. The original NVIDIA typed and
+X LU samples completed their Runtime reset calls.
+
+[Reset test](tests/device_reset.c) · [NVIDIA Runtime reset](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-runtime-api/group__CUDART__DEVICE.html#cudaDeviceReset) · [NVIDIA primary context reset](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-driver-api/group__CUDA__PRIMARY__CTX.html#cuDevicePrimaryCtxReset)
+
 ### CUDA Graph capture and replay
 
 The Driver and Runtime share graph handles. An explicit or per-thread stream
@@ -268,10 +295,10 @@ padding, the singular pivot, and malformed device pivot arrays with all
 right-hand sides preserved.
 [Hardware test](tests/cusolver_lu.c) · [NVIDIA XGETRF](https://docs.nvidia.com/cuda/archive/12.9.2/cusolver/index.html#cusolverdnxgetrf)
 
-The NVIDIA typed and X examples also ran with the expected solution.
+The unmodified NVIDIA typed and X examples also ran with the expected
+solution, including their final `cudaDeviceReset()` calls.
 The typed example used no pivots. The X example used partial pivoting
-and returned `info = 0` and pivots `[3, 3, 3]`. The macOS builds
-removed the final `cudaDeviceReset()` call from both samples.
+and returned `info = 0` and pivots `[3, 3, 3]`.
 [Typed example](https://github.com/NVIDIA/CUDALibrarySamples/blob/6b378d54ad7dad3ce79b84339189b2c403582fd9/cuSOLVER/getrf/cusolver_getrf_example.cu) · [X example](https://github.com/NVIDIA/CUDALibrarySamples/blob/6b378d54ad7dad3ce79b84339189b2c403582fd9/cuSOLVER/Xgetrf/cusolver_Xgetrf_example.cu)
 
 ### cuSPARSE SpMV hardware validation

@@ -392,7 +392,6 @@ cudaError_t CUDARTAPI cudaDriverGetVersion(int *version)
 
 cudaError_t cuda_runtime_ensure_context(void)
 {
-    static CUcontext runtime_primary_context;
     CUcontext current = NULL;
     CUdevice device = 0;
     CUresult result = cuInit(0);
@@ -405,13 +404,6 @@ cudaError_t cuda_runtime_ensure_context(void)
     if (current)
         return cudaSuccess;
 
-    if (runtime_primary_context) {
-        result = cuCtxSetCurrent(runtime_primary_context);
-        if (result == CUDA_SUCCESS)
-            return cudaSuccess;
-        runtime_primary_context = NULL;
-    }
-
     result = cuDeviceGet(&device, g_current_device);
     if (result != CUDA_SUCCESS)
         return remember_error(from_driver(result));
@@ -420,17 +412,14 @@ cudaError_t cuda_runtime_ensure_context(void)
     if (result != CUDA_SUCCESS)
         return remember_error(from_driver(result));
 
-    result = cuDevicePrimaryCtxRetain(&runtime_primary_context, device);
+    CUcontext primary;
+    result = nvkCuRuntimeRetainPrimary(&primary, device);
     if (result != CUDA_SUCCESS)
         return remember_error(from_driver(result));
 
-    result = cuCtxSetCurrent(runtime_primary_context);
-    if (result != CUDA_SUCCESS) {
-        (void)cuDevicePrimaryCtxRelease_v2(device);
-        runtime_primary_context = NULL;
-        return remember_error(from_driver(result));
-    }
-    return cudaSuccess;
+    /* The Driver keeps the Runtime's retain if setting the current context
+     * fails, so a caller can retry binding without acquiring another ref. */
+    return remember_error(from_driver(cuCtxSetCurrent(primary)));
 }
 
 cudaError_t CUDARTAPI cudaGetDeviceCount(int *count)
@@ -824,6 +813,30 @@ cudaError_t CUDARTAPI cudaMemsetAsync(void *device_pointer,
         (CUdeviceptr)(uintptr_t)device_pointer,
         (unsigned char)value, bytes, stream);
     return remember_error(from_device_pointer_result(result));
+}
+
+cudaError_t CUDARTAPI cudaDeviceReset(void)
+{
+    cudaError_t error = initialize_runtime();
+    if (error != cudaSuccess)
+        return remember_error(error);
+
+    CUcontext reset_context = NULL;
+    int primary_reset = 0;
+    CUresult result = nvkCuRuntimeReset((CUdevice)g_current_device, &reset_context,
+                                        &primary_reset);
+    if (result != CUDA_SUCCESS)
+        return remember_error(from_driver(result));
+    error = nvkCudaRuntimeResetLaunchState(reset_context, !primary_reset);
+    if (error != cudaSuccess)
+        return remember_error(error);
+    g_last_error = cudaSuccess;
+    return cudaSuccess;
+}
+
+cudaError_t CUDARTAPI cudaThreadExit(void)
+{
+    return cudaDeviceReset();
 }
 
 cudaError_t CUDARTAPI cudaDeviceSynchronize(void)

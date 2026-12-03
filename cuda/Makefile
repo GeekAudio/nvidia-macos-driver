@@ -58,10 +58,10 @@ ELF_HOST = ../dlss/elfhost.c ../dlss/lnxlibc.c
 ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
 ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libcusparse.dylib $(OUT)/libcusolver.dylib $(OUT)/libnvvm.dylib $(OUT)/libnvrtc.dylib $(OUT)/libnvJitLink.dylib
 
-.PHONY: all test test-driver-proc-address test-cudnn-pooling test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-cusolver-lu test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
+.PHONY: all test test-device-reset test-driver-proc-address test-cudnn-pooling test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-cusolver-lu test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
-all: $(OUT)/graph_memory $(OUT)/memory_pools $(OUT)/device_max_allocation_size $(OUT)/cusparse_spmv $(OUT)/cusparse_spmm $(OUT)/cusolver_cholesky $(OUT)/cusolver_lu $(OUT)/cuda_graph
+all: $(OUT)/graph_memory $(OUT)/memory_pools $(OUT)/device_max_allocation_size $(OUT)/cusparse_spmv $(OUT)/cusparse_spmm $(OUT)/cusolver_cholesky $(OUT)/cusolver_lu $(OUT)/device_reset $(OUT)/cuda_graph
 all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublas_gemm_batched_ex $(OUT)/cublas_strsm_batched $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_activation $(OUT)/cudnn_batchnorm $(OUT)/cudnn_graph $(OUT)/cudnn_pooling $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/legacy_argument_sizes $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin $(OUT)/host_register $(OUT)/driver_proc_address $(OUT)/nvrtc_compile_run $(NVRTC_WORKER) $(NVJITLINK_WORKER) $(OUT)/nvrtc_lto $(OUT)/nvjitlink_public
 
 $(OUT):
@@ -76,6 +76,8 @@ $(LIB): Makefile $(DRIVER_SOURCES) backend.h va_guard.h cuda_subset.h cuda_graph
 	    '-Wl,-exported_symbol,_nvkCudaDeviceGetMaxAllocationSize' \
 	    '-Wl,-exported_symbol,_nvkCuRuntimeSetDeviceFlags' \
 	    '-Wl,-exported_symbol,_nvkCuRuntimeEnsureMapHost' \
+	    '-Wl,-exported_symbol,_nvkCuRuntimeReset' \
+	    '-Wl,-exported_symbol,_nvkCuRuntimeRetainPrimary' \
 	    $(DRIVER_SOURCES) $(LDFLAGS) -o "$@"
 
 $(RUNTIME): Makefile $(RUNTIME_SOURCES) runtime_internal.h cubin_elf.h fatbin_image.h include/cuda_runtime_api.h include/cuda_runtime.h cuda_subset.h $(LIB)
@@ -405,6 +407,10 @@ $(OUT)/memory_pools $(OUT)/graph_memory: $(OUT)/%: tests/%.c cuda_subset.h inclu
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
+$(OUT)/device_reset: tests/device_reset.c include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB) $(KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
+
 $(OUT)/library_streams: tests/library_streams.c include/cublas_v2.h include/library_types.h include/cudnn.h include/cuda_runtime_api.h $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcudnn.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcublas -lcudnn $(LDFLAGS) -o "$@"
@@ -420,6 +426,7 @@ probe: $(VECTOR)
 	"$(VECTOR)" --probe
 
 test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
+	"$(OUT)/device_reset" "$(KERNEL)"
 	"$(OUT)/driver_proc_address" "$(KERNEL)"
 	"$(OUT)/device_va_guard"
 	"$(OUT)/device_max_allocation_size"
@@ -478,6 +485,9 @@ test-cublas-strsm-batched: $(OUT)/cublas_strsm_batched
 
 test-cusolver-lu: $(OUT)/cusolver_lu
 	NVK_CUSOLVER_LU_CUBIN="$(abspath $(SOLVER_LU_KERNEL))" "$(OUT)/cusolver_lu"
+
+test-device-reset: $(OUT)/device_reset
+	"$(OUT)/device_reset" "$(KERNEL)"
 
 # Use NVIDIA's Frontend, cuDNN and CUDA headers via CUDNN_FRONTEND_CPPFLAGS.
 test-cudnn-frontend: $(DNN) $(RUNTIME) $(DNN_KERNEL) $(DNN_BACKWARD_KERNEL) $(DNN_CONV3D_KERNEL) $(DNN_POINTWISE_KERNEL) tests/cudnn_frontend.cpp tests/cudnn_test_float16.h $(DNN_BATCHNORM_GRAPH_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL) $(DNN_RESAMPLE_KERNEL) $(DNN_RESAMPLE3D_KERNEL)

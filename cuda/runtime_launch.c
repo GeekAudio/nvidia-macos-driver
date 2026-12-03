@@ -30,15 +30,22 @@ typedef struct CudaRegistration CudaRegistration;
 typedef struct CudaKernelRegistration {
     const char *host_function;
     char *device_function;
+    CUcontext context;
     CUfunction function;
     struct CudaKernelRegistration *next;
 } CudaKernelRegistration;
+
+typedef struct CudaRegisteredModule {
+    CUcontext context;
+    CUmodule module;
+    struct CudaRegisteredModule *next;
+} CudaRegisteredModule;
 
 struct CudaRegistration {
     void **handle;
     uint8_t *cubin;
     size_t cubin_size;
-    CUmodule module;
+    CudaRegisteredModule *modules;
     CudaKernelRegistration *kernels;
     CudaRegistration *next;
 };
@@ -297,10 +304,19 @@ static void destroy_registration(CudaRegistration *registration)
 {
     CudaKernelRegistration *kernel = registration->kernels;
 
-    if (registration->module) {
-        cudaError_t sync_result = cudaDeviceSynchronize();
-        if (sync_result == cudaSuccess)
-            cuModuleUnload(registration->module);
+    while (registration->modules) {
+        CudaRegisteredModule *loaded = registration->modules;
+        CUcontext current;
+        if (cuCtxGetCurrent(&current) == CUDA_SUCCESS) {
+            if (current == loaded->context) {
+                (void)cuModuleUnload(loaded->module);
+            } else if (cuCtxPushCurrent_v2(loaded->context) == CUDA_SUCCESS) {
+                (void)cuModuleUnload(loaded->module);
+                (void)cuCtxPopCurrent_v2(&current);
+            }
+        }
+        registration->modules = loaded->next;
+        free(loaded);
     }
 
     while (kernel) {
@@ -340,28 +356,45 @@ void __cudaUnregisterFatBinary(void **fat_binary_handle)
 static cudaError_t resolve_kernel_function_locked(CudaRegistration *registration,
                                                   CudaKernelRegistration *kernel)
 {
-    CUresult result;
+    CUcontext current;
+    CUresult result = cuCtxGetCurrent(&current);
+    if (result != CUDA_SUCCESS)
+        return map_driver_error(result);
+    if (kernel->context == current && kernel->function)
+        return cudaSuccess;
 
-    if (!registration || !kernel)
-        return cudaErrorInvalidDeviceFunction;
-
-    if (!registration->module) {
-        result = nvkCuModuleLoadCubin(&registration->module,
-                                     registration->cubin,
-                                     registration->cubin_size);
-        if (result != CUDA_SUCCESS)
+    CudaRegisteredModule **link = &registration->modules;
+    while (*link && (*link)->context != current) {
+        unsigned long long context_id;
+        if (cuCtxGetId((*link)->context, &context_id) == CUDA_ERROR_INVALID_CONTEXT) {
+            CudaRegisteredModule *stale = *link;
+            *link = stale->next;
+            free(stale);
+        } else {
+            link = &(*link)->next;
+        }
+    }
+    if (!*link) {
+        CudaRegisteredModule *loaded = calloc(1, sizeof(*loaded));
+        if (!loaded)
+            return cudaErrorMemoryAllocation;
+        result = nvkCuModuleLoadCubin(&loaded->module, registration->cubin,
+                                      registration->cubin_size);
+        if (result != CUDA_SUCCESS) {
+            free(loaded);
             return map_driver_error(result);
+        }
+        loaded->context = current;
+        *link = loaded;
     }
 
-    if (!kernel->function) {
-        result = cuModuleGetFunction(&kernel->function,
-                                     registration->module,
-                                     kernel->device_function);
-        if (result != CUDA_SUCCESS)
-            return map_driver_error(result);
+    CUfunction function;
+    result = cuModuleGetFunction(&function, (*link)->module, kernel->device_function);
+    if (result == CUDA_SUCCESS) {
+        kernel->context = current;
+        kernel->function = function;
     }
-
-    return cudaSuccess;
+    return map_driver_error(result);
 }
 
 /* Invoke internal queries while registration_lock keeps the owning module alive. */
@@ -439,6 +472,44 @@ static void clear_legacy_launch(void)
     for (size_t index = 0; index < g_legacy_launch.argument_count; ++index)
         free(g_legacy_launch.arguments[index].bytes);
     memset(&g_legacy_launch, 0, sizeof(g_legacy_launch));
+}
+
+cudaError_t nvkCudaRuntimeResetLaunchState(CUcontext context, bool unload_modules)
+{
+    CUresult result = CUDA_SUCCESS;
+    pthread_mutex_lock(&g_registration_lock);
+    for (CudaRegistration *item = g_registrations; item && result == CUDA_SUCCESS;
+         item = item->next) {
+        CudaRegisteredModule **link = &item->modules;
+        while (*link && (*link)->context != context)
+            link = &(*link)->next;
+        if (!*link)
+            continue;
+        CudaRegisteredModule *loaded = *link;
+        if (unload_modules)
+            result = cuModuleUnload(loaded->module);
+        if (result != CUDA_SUCCESS)
+            break;
+        *link = loaded->next;
+        free(loaded);
+        for (CudaKernelRegistration *kernel = item->kernels; kernel; kernel = kernel->next) {
+            if (kernel->context == context) {
+                kernel->context = NULL;
+                kernel->function = NULL;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_registration_lock);
+    if (result != CUDA_SUCCESS)
+        return map_driver_error(result);
+
+    clear_legacy_launch();
+    while (g_launch_configurations) {
+        CudaLaunchConfiguration *configuration = g_launch_configurations;
+        g_launch_configurations = configuration->previous;
+        free(configuration);
+    }
+    return cudaSuccess;
 }
 
 cudaError_t cudaConfigureCall(dim3 grid,

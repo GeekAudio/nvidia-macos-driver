@@ -742,6 +742,8 @@ cudaError_t CUDARTAPI cudaMemsetAsync(void *device_pointer,
                                       cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
 cudaError_t CUDARTAPI cudaMemsetAsync_ptsz(void *device_pointer, int value, size_t bytes,
                                            cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaDeviceReset(void);
+cudaError_t CUDARTAPI cudaThreadExit(void);
 cudaError_t CUDARTAPI cudaDeviceSynchronize(void);
 
 cudaError_t CUDARTAPI cudaDeviceGetStreamPriorityRange(int *least_priority, int *greatest_priority);

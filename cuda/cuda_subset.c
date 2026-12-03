@@ -30,6 +30,7 @@ struct CUctx_st {
     CudaVkContext *vk;
     bool live;
     bool primary;
+    bool preserved_async_allocations;
     unsigned int primary_retain_count;
     unsigned int flags;
     uint64_t default_submission;
@@ -135,6 +136,7 @@ static atomic_bool g_owner_established = ATOMIC_VAR_INIT(false);
 static CudaVkContext *g_vk_context;
 static CUcontext g_explicit_context;
 static CUcontext g_primary_context;
+static bool g_runtime_primary_retained;
 static unsigned int g_primary_context_flags;
 /* State is owned by the cuInit thread; entries are internal live context
  * objects, and are removed before a context object is released. */
@@ -169,10 +171,23 @@ static uint64_t record_stream_operation(CUcontext context,
 static CUresult reap_memory_pools(CUmemoryPool trim_pool, uint64_t keep,
                                  bool apply_threshold, uint64_t *completed);
 static CUresult release_inactive_primary_context(void);
-static CUresult destroy_context_resources(CUcontext context);
+static CUresult destroy_context_resources(CUcontext context,
+                                           CUcontext replacement,
+                                           bool preserve_async_allocations);
 static bool host_allocation_context_matches(
     const struct CudaHostAllocation *allocation, CUcontext context);
 static bool context_stack_contains(CUcontext context);
+
+static bool primary_has_live_pool_allocations(CUcontext context)
+{
+    for (struct CudaAllocation *allocation = g_allocations;
+         allocation; allocation = allocation->next) {
+        if (allocation->context == context && allocation->pool &&
+            allocation->live && !allocation->graph_owner)
+            return true;
+    }
+    return false;
+}
 
 static bool valid_context_flags(unsigned int flags)
 {
@@ -1895,6 +1910,26 @@ CUresult cuDeviceGetName(char *name, int length, CUdevice device)
     return CUDA_SUCCESS;
 }
 
+static CUcontext create_primary_context(unsigned int retain_count,
+                                         bool preserved_async_allocations)
+{
+    CUcontext context = calloc(1, sizeof(*context));
+    if (!context)
+        return NULL;
+    context->handle = nvk_cuda_handle_token();
+    if (!context->handle) {
+        free(context);
+        return NULL;
+    }
+    context->vk = g_vk_context;
+    context->live = true;
+    context->primary = true;
+    context->primary_retain_count = retain_count;
+    context->flags = g_primary_context_flags;
+    context->preserved_async_allocations = preserved_async_allocations;
+    return context;
+}
+
 CUresult cuDevicePrimaryCtxRetain(CUcontext *context, CUdevice device)
 {
     CUresult owner_result = require_owner_thread();
@@ -1920,22 +1955,133 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *context, CUdevice device)
     if (result != CUDA_SUCCESS)
         return result;
 
-    CUcontext created = calloc(1, sizeof(*created));
+    CUcontext created = create_primary_context(1, false);
     if (!created)
         return CUDA_ERROR_OUT_OF_MEMORY;
-    created->handle = nvk_cuda_handle_token();
-    if (!created->handle) {
-        free(created);
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    }
-    created->vk = g_vk_context;
-    created->live = true;
-    created->primary = true;
-    created->primary_retain_count = 1;
-    created->flags = g_primary_context_flags;
     g_primary_context = created;
     *context = created->handle;
     return CUDA_SUCCESS;
+}
+
+static CUresult reset_primary_context(CUdevice device, bool from_runtime, CUcontext *old_handle)
+{
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!valid_device(device))
+        return CUDA_ERROR_INVALID_DEVICE;
+
+    CUcontext old = g_primary_context;
+    if (!old) {
+        if (from_runtime)
+            g_runtime_primary_retained = false;
+        if (old_handle)
+            *old_handle = NULL;
+        return CUDA_SUCCESS;
+    }
+
+    const CUcontext previous_handle = old->handle;
+    unsigned int retained = old->primary_retain_count;
+    const bool runtime_retain = from_runtime &&
+                                g_runtime_primary_retained && retained != 0;
+    if (runtime_retain)
+        retained--;
+    const bool preserve_pool_allocations = from_runtime &&
+                                           primary_has_live_pool_allocations(old);
+    const bool needs_replacement = retained != 0 || preserve_pool_allocations;
+    CUcontext replacement = NULL;
+    if (needs_replacement) {
+        replacement = create_primary_context(retained, preserve_pool_allocations);
+        if (!replacement)
+            return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+
+    old->primary_retain_count = 0;
+    result = destroy_context_resources(old, replacement, preserve_pool_allocations);
+    if (result != CUDA_SUCCESS) {
+        old->primary_retain_count = retained + (runtime_retain ? 1u : 0u);
+        free(replacement);
+        return result;
+    }
+
+    g_primary_context = replacement;
+    g_current_pool = &g_default_pool;
+    if (from_runtime)
+        g_runtime_primary_retained = false;
+    if (old_handle)
+        *old_handle = previous_handle;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDevicePrimaryCtxReset_v2(CUdevice device)
+{
+    return reset_primary_context(device, false, NULL);
+}
+
+#undef cuDevicePrimaryCtxReset
+CUresult cuDevicePrimaryCtxReset(CUdevice device);
+CUresult cuDevicePrimaryCtxReset(CUdevice device)
+{
+    return cuDevicePrimaryCtxReset_v2(device);
+}
+#define cuDevicePrimaryCtxReset cuDevicePrimaryCtxReset_v2
+
+CUresult nvkCuRuntimeRetainPrimary(CUcontext *context, CUdevice device)
+{
+    if (!context)
+        return CUDA_ERROR_INVALID_VALUE;
+    *context = NULL;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!valid_device(device))
+        return CUDA_ERROR_INVALID_DEVICE;
+
+    if (g_runtime_primary_retained && g_primary_context &&
+        g_primary_context->live) {
+        *context = g_primary_context->handle;
+        return CUDA_SUCCESS;
+    }
+
+    g_runtime_primary_retained = false;
+    result = cuDevicePrimaryCtxRetain(context, device);
+    if (result == CUDA_SUCCESS) {
+        g_runtime_primary_retained = true;
+    }
+    return result;
+}
+
+CUresult nvkCuRuntimeReset(CUdevice device, CUcontext *reset_context,
+                           int *primary_reset)
+{
+    if (!reset_context || !primary_reset)
+        return CUDA_ERROR_INVALID_VALUE;
+    *reset_context = NULL;
+    *primary_reset = 0;
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!valid_device(device))
+        return CUDA_ERROR_INVALID_DEVICE;
+
+    CUcontext current = context_stack_top();
+    if (current && !context_is_live(current))
+        return CUDA_ERROR_INVALID_CONTEXT;
+    if (current && !current->primary) {
+        *reset_context = current->handle;
+        return CUDA_SUCCESS;
+    }
+
+    result = reset_primary_context(device, true, reset_context);
+    if (result == CUDA_SUCCESS)
+        *primary_reset = 1;
+    return result;
 }
 
 CUresult cuDevicePrimaryCtxRelease_v2(CUdevice device)
@@ -1957,13 +2103,17 @@ CUresult cuDevicePrimaryCtxRelease_v2(CUdevice device)
     }
     if (context_stack_contains(g_primary_context)) {
         g_primary_context->primary_retain_count = 0;
+        g_runtime_primary_retained = false;
         return CUDA_SUCCESS;
     }
     CUcontext context = g_primary_context;
     context->primary_retain_count = 0;
-    CUresult result = destroy_context_resources(context);
-    if (result != CUDA_SUCCESS && g_primary_context == context)
+    CUresult result = destroy_context_resources(context, NULL, false);
+    if (result != CUDA_SUCCESS && g_primary_context == context) {
         context->primary_retain_count = 1;
+    } else if (result == CUDA_SUCCESS) {
+        g_runtime_primary_retained = false;
+    }
     return result;
 }
 
@@ -2967,6 +3117,8 @@ static CUresult reap_memory_pools(CUmemoryPool trim_pool, uint64_t keep,
         g_pending_frees--;
     }
     collect_destroyed_pools();
+    if (g_primary_context && g_primary_context->preserved_async_allocations)
+        return release_inactive_primary_context();
     return CUDA_SUCCESS;
 }
 
@@ -4969,7 +5121,9 @@ CUresult cuModuleUnload(CUmodule module)
     return CUDA_ERROR_INVALID_HANDLE;
 }
 
-static CUresult destroy_context_resources(CUcontext context)
+static CUresult destroy_context_resources(CUcontext context,
+                                          CUcontext replacement,
+                                          bool preserve_async_allocations)
 {
     char error[512] = {0};
     if (!context_is_live(context))
@@ -5052,6 +5206,12 @@ static CUresult destroy_context_resources(CUcontext context)
             allocation_link = &allocation->next;
             continue;
         }
+        if (preserve_async_allocations && replacement && allocation->pool &&
+            allocation->live && !allocation->graph_owner) {
+            allocation->context = replacement;
+            allocation_link = &allocation->next;
+            continue;
+        }
         *allocation_link = allocation->next;
         if (!allocation->live)
             g_pending_frees--;
@@ -5075,7 +5235,7 @@ static CUresult destroy_context_resources(CUcontext context)
         g_explicit_context = NULL;
     free(context);
 
-    if (!g_primary_context && !g_explicit_context) {
+    if (!g_primary_context && !g_explicit_context && !replacement) {
         if (g_vk_context)
             cuda_vk_context_destroy(g_vk_context);
         g_vk_context = NULL;
@@ -5087,9 +5247,11 @@ static CUresult release_inactive_primary_context(void)
 {
     if (!g_primary_context || !g_primary_context->live ||
         g_primary_context->primary_retain_count != 0 ||
-        context_stack_contains(g_primary_context))
+        context_stack_contains(g_primary_context) ||
+        (g_primary_context->preserved_async_allocations &&
+         primary_has_live_pool_allocations(g_primary_context)))
         return CUDA_SUCCESS;
-    return destroy_context_resources(g_primary_context);
+    return destroy_context_resources(g_primary_context, NULL, false);
 }
 
 CUresult cuCtxDestroy_v2(CUcontext handle)
@@ -5103,7 +5265,7 @@ CUresult cuCtxDestroy_v2(CUcontext handle)
     CUcontext context = find_context_by_handle(handle);
     if (!context || context->primary)
         return CUDA_ERROR_INVALID_CONTEXT;
-    return destroy_context_resources(context);
+    return destroy_context_resources(context, NULL, false);
 }
 
 static const char *error_name(CUresult error)

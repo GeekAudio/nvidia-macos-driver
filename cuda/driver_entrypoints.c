@@ -235,6 +235,8 @@ static const Entry entries[] = {
     API(cuDeviceGetUuid, 9020),
     VERSIONED(cuDeviceGetUuid, cuDeviceGetUuid_v2, 11040),
     API(cuDevicePrimaryCtxGetState, 7000),
+    VERSIONED(cuDevicePrimaryCtxReset, cuDevicePrimaryCtxReset, 7000),
+    VERSIONED(cuDevicePrimaryCtxReset, cuDevicePrimaryCtxReset_v2, 11000),
     VERSIONED(cuDevicePrimaryCtxRelease, cuDevicePrimaryCtxRelease_v2, 11000),
     API(cuDevicePrimaryCtxRetain, 7000),
     VERSIONED(cuDevicePrimaryCtxSetFlags, cuDevicePrimaryCtxSetFlags_v2, 11000),

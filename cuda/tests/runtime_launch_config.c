@@ -427,6 +427,52 @@ static int launch_vector_add(const char *cubin_path)
         goto cleanup;
     printf("PASS CUDA Runtime PTDS kernel and extended launch, %d elements and guards\n",
            element_count);
+
+    if (!check((cudaError_t)__cudaPushCallConfiguration(config.gridDim, config.blockDim,
+                                                         0, stream),
+               cudaSuccess, "save configuration before reset") ||
+        !check(cudaDeviceReset(), cudaSuccess, "reset with a registered kernel"))
+        goto cleanup;
+    exec = NULL;
+    graph = NULL;
+    start = stop = NULL;
+    stream = NULL;
+    device_a = device_b = device_output = NULL;
+
+    dim3 reset_grid, reset_block;
+    size_t reset_shared;
+    cudaStream_t reset_stream;
+    if (!check(cudaPeekAtLastError(), cudaSuccess, "clear Runtime error on reset") ||
+        !check(__cudaPopCallConfiguration(&reset_grid, &reset_block, &reset_shared, &reset_stream),
+               cudaErrorInvalidConfiguration, "discard configuration on reset"))
+        goto cleanup;
+    (void)cudaGetLastError();
+    for (size_t index = 0; index < output_capacity; ++index)
+        host_output[index] = sentinel;
+    if (!check(cudaMalloc(&device_a, sizeof(host_a)), cudaSuccess, "allocate new a") ||
+        !check(cudaMalloc(&device_b, sizeof(host_b)), cudaSuccess, "allocate new b") ||
+        !check(cudaMalloc(&device_output, sizeof(host_output)), cudaSuccess, "allocate new output") ||
+        !check(cudaMemcpy(device_a, host_a, sizeof(host_a), cudaMemcpyHostToDevice),
+               cudaSuccess, "copy new a") ||
+        !check(cudaMemcpy(device_b, host_b, sizeof(host_b), cudaMemcpyHostToDevice),
+               cudaSuccess, "copy new b") ||
+        !check(cudaMemcpy(device_output, host_output, sizeof(host_output), cudaMemcpyHostToDevice),
+               cudaSuccess, "initialize new output") ||
+        !check(cudaLaunchKernelExC(&config, function, arguments), cudaSuccess,
+               "launch the same registered kernel after reset") ||
+        !check(cudaMemcpy(host_output, device_output, sizeof(host_output), cudaMemcpyDeviceToHost),
+               cudaSuccess, "download result after reset"))
+        goto cleanup;
+    for (size_t index = 0; index < output_capacity; ++index) {
+        const uint32_t expected = index < element_count ? host_a[index] + host_b[index] : sentinel;
+        if (host_output[index] != expected) {
+            fprintf(stderr, "post-reset index %zu expected %08x, got %08x\n",
+                    index, expected, host_output[index]);
+            goto cleanup;
+        }
+    }
+    printf("PASS CUDA Runtime registered kernel reloaded after reset, %d elements and guards\n",
+           element_count);
     passed = 1;
 
 cleanup:

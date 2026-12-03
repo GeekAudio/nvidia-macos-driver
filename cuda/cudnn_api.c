@@ -10,6 +10,8 @@
 #include "kernels/cudnn/batchnorm_training_f32_abi.h"
 #include "kernels/cudnn/conv2d_f32_abi.h"
 #include "kernels/cudnn/conv3d_abi.h"
+#include "kernels/cudnn/conv_bias_abi.h"
+#include "kernels/cublaslt/gemm_type_codes.h"
 #include "kernels/cudnn/softmax_f32_abi.h"
 
 #include <dlfcn.h>
@@ -62,6 +64,7 @@ struct cudnnConvolutionStruct {
   int group_count;
   cudnnConvolutionMode_t mode;
   cudnnDataType_t compute_type;
+  cudnnMathType_t math_type;
   bool configured;
   struct cudnnConvolutionStruct *next;
 };
@@ -87,6 +90,8 @@ struct cudnnContext {
   CUfunction strided_backward[5];
   CUmodule volume_convolution_module;
   CUfunction volume_convolution_functions[3][5];
+  CUmodule bias_gradient_module;
+  CUfunction bias_gradient_function;
   CUmodule softmax_module;
   CUfunction softmax_function;
   CUmodule activation_module;
@@ -872,6 +877,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
   cudnnStatus_t pooling_cleanup_status = unload_pooling_state(handle);
   CUresult volume_convolution_cleanup = handle->volume_convolution_module
       ? cuModuleUnload(handle->volume_convolution_module) : CUDA_SUCCESS;
+  CUresult bias_gradient_cleanup = handle->bias_gradient_module
+      ? cuModuleUnload(handle->bias_gradient_module) : CUDA_SUCCESS;
   CUresult bn_cleanup = handle->bn_inference_module
                             ? cuModuleUnload(handle->bn_inference_module)
                             : CUDA_SUCCESS;
@@ -902,6 +909,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
     return pooling_cleanup_status;
   if (volume_convolution_cleanup != CUDA_SUCCESS)
     return map_driver_error(volume_convolution_cleanup);
+  if (bias_gradient_cleanup != CUDA_SUCCESS)
+    return map_driver_error(bias_gradient_cleanup);
   if (bn_cleanup != CUDA_SUCCESS)
     return map_driver_error(bn_cleanup);
   if (training_cleanup != CUDA_SUCCESS)
@@ -1555,6 +1564,32 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionGroupCount(
   if (!desc || !group_count)
     return CUDNN_STATUS_BAD_PARAM;
   *group_count = desc->group_count;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionMathType(
+    cudnnConvolutionDescriptor_t candidate, cudnnMathType_t math_type) {
+  cudnnStatus_t status = require_owner();
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  cudnnConvolutionDescriptor_t desc = find_convolution(candidate);
+  if (!desc || (math_type != CUDNN_DEFAULT_MATH && math_type != CUDNN_TENSOR_OP_MATH &&
+                math_type != CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION &&
+                math_type != CUDNN_FMA_MATH))
+    return CUDNN_STATUS_BAD_PARAM;
+  desc->math_type = math_type;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionMathType(
+    cudnnConvolutionDescriptor_t candidate, cudnnMathType_t *math_type) {
+  cudnnStatus_t status = require_owner();
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  cudnnConvolutionDescriptor_t desc = find_convolution(candidate);
+  if (!desc || !math_type)
+    return CUDNN_STATUS_BAD_PARAM;
+  *math_type = desc->math_type;
   return CUDNN_STATUS_SUCCESS;
 }
 
@@ -3210,5 +3245,183 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardFilter(
       candidate, alpha, x_desc, x, dy_desc, dy, conv_desc, algo, workspace,
       workspace_size, beta, dw_desc, dw);
   nvk_cudnn_error_record(status, "cudnnConvolutionBackwardFilter", NULL);
+  return status;
+}
+static cudnnStatus_t convolution_algorithm_max_count(cudnnHandle_t handle,
+                                                     int *count) {
+  cudnnStatus_t status = validate_handle(handle, NULL);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!count)
+    return CUDNN_STATUS_BAD_PARAM;
+  *count = 1;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardAlgorithmMaxCount(
+    cudnnHandle_t handle, int *count) {
+  return convolution_algorithm_max_count(handle, count);
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionBackwardDataAlgorithmMaxCount(
+    cudnnHandle_t handle, int *count) {
+  return convolution_algorithm_max_count(handle, count);
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionBackwardFilterAlgorithmMaxCount(
+    cudnnHandle_t handle, int *count) {
+  return convolution_algorithm_max_count(handle, count);
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardAlgorithm_v7(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
+    const cudnnFilterDescriptor_t w_desc, const cudnnConvolutionDescriptor_t conv,
+    const cudnnTensorDescriptor_t y_desc, int requested, int *returned,
+    cudnnConvolutionFwdAlgoPerf_t results[]) {
+  if (requested <= 0 || !returned || !results)
+    return CUDNN_STATUS_BAD_PARAM;
+  const cudnnConvolutionFwdAlgo_t algo = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM;
+  size_t bytes;
+  cudnnStatus_t status = cudnnGetConvolutionForwardWorkspaceSize(
+      handle, x_desc, w_desc, conv, y_desc, algo, &bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  results[0] = (cudnnConvolutionFwdAlgoPerf_t){
+      .algo = algo, .status = CUDNN_STATUS_SUCCESS, .memory = bytes,
+      .determinism = CUDNN_DETERMINISTIC, .mathType = CUDNN_FMA_MATH};
+  *returned = 1;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionBackwardDataAlgorithm_v7(
+    cudnnHandle_t handle, const cudnnFilterDescriptor_t w_desc,
+    const cudnnTensorDescriptor_t dy_desc, const cudnnConvolutionDescriptor_t conv,
+    const cudnnTensorDescriptor_t dx_desc, int requested, int *returned,
+    cudnnConvolutionBwdDataAlgoPerf_t results[]) {
+  if (requested <= 0 || !returned || !results)
+    return CUDNN_STATUS_BAD_PARAM;
+  const cudnnConvolutionBwdDataAlgo_t algo = CUDNN_CONVOLUTION_BWD_DATA_ALGO_1;
+  size_t bytes;
+  cudnnStatus_t status = cudnnGetConvolutionBackwardDataWorkspaceSize(
+      handle, w_desc, dy_desc, conv, dx_desc, algo, &bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  results[0] = (cudnnConvolutionBwdDataAlgoPerf_t){
+      .algo = algo, .status = CUDNN_STATUS_SUCCESS, .memory = bytes,
+      .determinism = CUDNN_DETERMINISTIC, .mathType = CUDNN_FMA_MATH};
+  *returned = 1;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionBackwardFilterAlgorithm_v7(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
+    const cudnnTensorDescriptor_t dy_desc, const cudnnConvolutionDescriptor_t conv,
+    const cudnnFilterDescriptor_t dw_desc, int requested, int *returned,
+    cudnnConvolutionBwdFilterAlgoPerf_t results[]) {
+  if (requested <= 0 || !returned || !results)
+    return CUDNN_STATUS_BAD_PARAM;
+  const cudnnConvolutionBwdFilterAlgo_t algo = CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1;
+  size_t bytes;
+  cudnnStatus_t status = cudnnGetConvolutionBackwardFilterWorkspaceSize(
+      handle, x_desc, dy_desc, conv, dw_desc, algo, &bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  results[0] = (cudnnConvolutionBwdFilterAlgoPerf_t){
+      .algo = algo, .status = CUDNN_STATUS_SUCCESS, .memory = bytes,
+      .determinism = CUDNN_DETERMINISTIC, .mathType = CUDNN_FMA_MATH};
+  *returned = 1;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t ensure_bias_gradient_kernel(cudnnHandle_t handle) {
+  if (handle->bias_gradient_function)
+    return CUDNN_STATUS_SUCCESS;
+  if (!handle->bias_gradient_module) {
+    static const char *const paths[] = {
+        "../kernels/cudnn/conv_bias.sm_86.cubin",
+        "../../kernels/cudnn/conv_bias.sm_86.cubin",
+        "../cuda/kernels/cudnn/conv_bias.sm_86.cubin",
+        "kernels/cudnn/conv_bias.sm_86.cubin",
+        "../share/nvk-cuda/kernels/cudnn/conv_bias.sm_86.cubin"};
+    char path[PATH_MAX];
+    if (!find_library_kernel_path(path, sizeof(path), "NVK_CUDNN_CONV_BIAS_CUBIN",
+                                  paths, sizeof(paths) / sizeof(paths[0]), true))
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    CUresult result = cuModuleLoad(&handle->bias_gradient_module, path);
+    if (result != CUDA_SUCCESS)
+      return map_driver_error(result);
+  }
+
+  CUfunction function = NULL;
+  CUresult result = load_conv_function(handle->bias_gradient_module,
+      "nvk_cudnn_conv_bias_backward", sizeof(nvk_cudnn_conv_bias_params), &function);
+  if (result == CUDA_SUCCESS)
+    handle->bias_gradient_function = function;
+  return map_driver_error(result);
+}
+
+static cudnnStatus_t convolution_backward_bias(
+    cudnnHandle_t candidate, const void *alpha, const cudnnTensorDescriptor_t dy_desc,
+    const void *dy, const void *beta, const cudnnTensorDescriptor_t db_desc, void *db) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  cudnnTensorDescriptor_t dyd = find_tensor(dy_desc);
+  cudnnTensorDescriptor_t dbd = find_tensor(db_desc);
+  if (!alpha || !beta || !dyd || !dbd || !dyd->configured || !dbd->configured ||
+      dyd->rank != dbd->rank || dyd->data_type != dbd->data_type ||
+      dyd->c != dbd->c || dbd->n != 1 || dbd->d != 1 || dbd->h != 1 || dbd->w != 1)
+    return CUDNN_STATUS_BAD_PARAM;
+  const size_t width = nvk_cudnn_float_storage_bytes(dyd->data_type);
+  if (!width)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if ((uintptr_t)dy % width || (uintptr_t)db % width)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  size_t dy_bytes, db_bytes;
+  status = tensor_span_bytes(dyd, true, &dy_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = tensor_span_bytes(dbd, true, &db_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = checked_span_for_device_pointer(dy, dy_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = checked_span_for_device_pointer(db, db_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (device_ranges_overlap(dy, dy_bytes, db, db_bytes))
+    return CUDNN_STATUS_BAD_PARAM;
+  status = ensure_bias_gradient_kernel(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  nvk_cudnn_conv_bias_params params = {
+      .dy = (uint64_t)(uintptr_t)dy, .db = (uint64_t)(uintptr_t)db,
+      .dy_strides = {(uint32_t)dyd->n_stride, (uint32_t)dyd->c_stride,
+                     (uint32_t)dyd->d_stride, (uint32_t)dyd->h_stride,
+                     (uint32_t)dyd->w_stride},
+      .db_channel_stride = (uint32_t)dbd->c_stride,
+      .positions = (uint32_t)(convolution_tensor_elements(dyd) / (uint64_t)dyd->c),
+      .depth = (uint32_t)dyd->d, .height = (uint32_t)dyd->h,
+      .width = (uint32_t)dyd->w,
+      .storage_type = dyd->data_type == CUDNN_DATA_FLOAT ? NVK_GEMM_TYPE_F32 :
+                      dyd->data_type == CUDNN_DATA_HALF ? NVK_GEMM_TYPE_F16 : NVK_GEMM_TYPE_BF16};
+  memcpy(&params.alpha, alpha, sizeof(params.alpha));
+  memcpy(&params.beta, beta, sizeof(params.beta));
+  void *arguments[] = {&params};
+  return map_driver_error(cuLaunchKernel(handle->bias_gradient_function,
+      (uint32_t)dyd->c, 1, 1, NVK_CUDNN_CONV_BIAS_BLOCK_SIZE, 1, 1, 0,
+      (CUstream)handle->stream, arguments, NULL));
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardBias(
+    cudnnHandle_t handle, const void *alpha, const cudnnTensorDescriptor_t dy_desc,
+    const void *dy, const void *beta, const cudnnTensorDescriptor_t db_desc, void *db) {
+  cudnnStatus_t status = convolution_backward_bias(handle, alpha, dy_desc, dy,
+                                                   beta, db_desc, db);
+  nvk_cudnn_error_record(status, "cudnnConvolutionBackwardBias", NULL);
   return status;
 }

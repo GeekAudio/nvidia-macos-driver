@@ -57,6 +57,29 @@ fixture=./cuda/kernels/cudnn/conv3d
 | `conv3d.ptx` | `cae8a3963489873c69d63e2c84cc5be71ae95bf5cd81115c75a8e3e5e739101f` |
 | `conv3d.sm_86.cubin` | `b4d480ae64adf1490aba5cd5f18b50f89457347fb56ca9d65b59f71d2bfb0f39` |
 
+## Convolution bias gradient
+
+The `nvk_cudnn_conv_bias_backward` entry reduces one channel per thread block
+with 128 threads and a fixed FP32 reduction tree. It accepts rank-4 and rank-5
+inputs with FP32, FP16 or BF16 storage. The 72-byte by-value parameter block
+includes input and destination element strides, FP32 alpha and beta and the
+logical reduction shape. Zero beta skips the destination read.
+
+`NVK_CUDNN_CONV_BIAS_CUBIN` overrides the packaged sm_86 image. Rebuild with
+the same toolchain used for 2D convolution.
+
+```sh
+fixture=./cuda/kernels/cudnn/conv_bias
+./cuda/kernels/cudnn/build_ptx.sh "$fixture.cu" "$fixture.ptx"
+./cuda/kernels/cudnn/build_cubin.sh ./cuda/build/ptxjit \
+  /path/to/libnvJitLink.so.12 "$fixture.sm_86.cubin" "$fixture.ptx"
+```
+
+| File | SHA-256 |
+| --- | --- |
+| `conv_bias.ptx` | `7d9705ea9ff8f030b74ac422b42bf450d14856b3ec18cf55d6074f225576c11e` |
+| `conv_bias.sm_86.cubin` | `14811b3f421f030fd2aba4e24f117aa78429f189996cc4378a8cbf0b62b21ee5` |
+
 ## Softmax forward and backward
 
 `nvk_cudnn_softmax_f32` takes one 160-byte parameter block by value. Each block of 256 threads reduces one INSTANCE or CHANNEL group. Forward subtracts the group maximum before computing the exponential sum. LOG returns the shifted input minus the log of that sum. Given forward output `y` and incoming gradient `dy`, backward computes `y * (dy - sum(y * dy))` for ordinary Softmax and `dy - exp(y) * sum(dy)` for LOG. The host supports rank-4 FP32 descriptors with element strides. Zero beta skips the destination read.

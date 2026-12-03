@@ -177,6 +177,21 @@ typedef enum {
   CUDNN_FMA_MATH = 3
 } cudnnMathType_t;
 
+typedef enum {
+  CUDNN_NON_DETERMINISTIC = 0,
+  CUDNN_DETERMINISTIC = 1
+} cudnnDeterminism_t;
+
+typedef struct cudnnConvolutionFwdAlgoPerfStruct {
+  cudnnConvolutionFwdAlgo_t algo;
+  cudnnStatus_t status;
+  float time;
+  size_t memory;
+  cudnnDeterminism_t determinism;
+  cudnnMathType_t mathType;
+  int reserved[3];
+} cudnnConvolutionFwdAlgoPerf_t;
+
 typedef struct cudnnContext *cudnnHandle_t;
 typedef struct cudnnActivationStruct *cudnnActivationDescriptor_t;
 typedef struct cudnnPoolingStruct *cudnnPoolingDescriptor_t;
@@ -375,6 +390,10 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionGroupCount(
     cudnnConvolutionDescriptor_t conv_desc, int group_count);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionGroupCount(
     cudnnConvolutionDescriptor_t conv_desc, int *group_count);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetConvolutionMathType(
+    cudnnConvolutionDescriptor_t conv_desc, cudnnMathType_t math_type);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionMathType(
+    cudnnConvolutionDescriptor_t conv_desc, cudnnMathType_t *math_type);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolution2dForwardOutputDim(
     const cudnnConvolutionDescriptor_t conv_desc,
     const cudnnTensorDescriptor_t input_desc,
@@ -389,6 +408,14 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardWorkspaceSize(
     const cudnnConvolutionDescriptor_t conv_desc,
     const cudnnTensorDescriptor_t y_desc, cudnnConvolutionFwdAlgo_t algo,
     size_t *size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardAlgorithmMaxCount(
+    cudnnHandle_t handle, int *count);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardAlgorithm_v7(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
+    const cudnnFilterDescriptor_t w_desc,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnTensorDescriptor_t y_desc, int requested_count,
+    int *returned_count, cudnnConvolutionFwdAlgoPerf_t results[]);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnConvolutionForward(cudnnHandle_t handle, const void *alpha,
                         const cudnnTensorDescriptor_t x_desc, const void *x,
@@ -445,6 +472,43 @@ typedef enum {
   CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT = 6
 } cudnnConvolutionBwdDataAlgo_t;
 
+typedef struct cudnnConvolutionBwdDataAlgoPerfStruct {
+  cudnnConvolutionBwdDataAlgo_t algo;
+  cudnnStatus_t status;
+  float time;
+  size_t memory;
+  cudnnDeterminism_t determinism;
+  cudnnMathType_t mathType;
+  int reserved[3];
+} cudnnConvolutionBwdDataAlgoPerf_t;
+
+typedef struct cudnnConvolutionBwdFilterAlgoPerfStruct {
+  cudnnConvolutionBwdFilterAlgo_t algo;
+  cudnnStatus_t status;
+  float time;
+  size_t memory;
+  cudnnDeterminism_t determinism;
+  cudnnMathType_t mathType;
+  int reserved[3];
+} cudnnConvolutionBwdFilterAlgoPerf_t;
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetConvolutionBackwardDataAlgorithmMaxCount(cudnnHandle_t handle, int *count);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionBackwardDataAlgorithm_v7(
+    cudnnHandle_t handle, const cudnnFilterDescriptor_t w_desc,
+    const cudnnTensorDescriptor_t dy_desc,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnTensorDescriptor_t dx_desc, int requested_count,
+    int *returned_count, cudnnConvolutionBwdDataAlgoPerf_t results[]);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetConvolutionBackwardFilterAlgorithmMaxCount(cudnnHandle_t handle, int *count);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionBackwardFilterAlgorithm_v7(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
+    const cudnnTensorDescriptor_t dy_desc,
+    const cudnnConvolutionDescriptor_t conv_desc,
+    const cudnnFilterDescriptor_t dw_desc, int requested_count,
+    int *returned_count, cudnnConvolutionBwdFilterAlgoPerf_t results[]);
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnGetConvolutionBackwardDataWorkspaceSize(
     cudnnHandle_t handle, const cudnnFilterDescriptor_t w_desc,
@@ -475,6 +539,9 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardFilter(
     cudnnConvolutionBwdFilterAlgo_t algo, void *workspace,
     size_t workspace_size_in_bytes, const void *beta,
     const cudnnFilterDescriptor_t dw_desc, void *dw);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBackwardBias(
+    cudnnHandle_t handle, const void *alpha, const cudnnTensorDescriptor_t dy_desc,
+    const void *dy, const void *beta, const cudnnTensorDescriptor_t db_desc, void *db);
 
 /* cuDNN 9 exposes the graph API from the master header. Keep the same direct
  * include behavior while retaining cudnn_graph.h as an independent entrypoint. */

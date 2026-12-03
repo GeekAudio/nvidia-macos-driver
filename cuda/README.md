@@ -104,6 +104,15 @@ Legacy FP32 batch normalization supports inference with supplied statistics and 
 
 For rank-4 FP32 tensors, `cudnnPoolingForward` and `cudnnPoolingBackward` support max, deterministic max and average pooling with padding included or excluded from the divisor. The SDK handles positive tensor strides, padding, overlapping windows and alpha/beta scaling. The packaged `bin/cudnn_pooling` test compares the results with a CPU reference and checks event ordering and guards. Use `NVK_CUDNN_POOLING_CUBIN` to override the kernel image.
 
+### Legacy convolution algorithm queries
+
+The v7 forward and backward algorithm queries return one deterministic FMA
+candidate per direction with zero workspace. They cover the implemented 2D
+and 3D legacy convolution paths. `cudnnConvolutionBackwardBias` reduces
+per-channel gradients for FP32, FP16 and BF16 tensors and supports stream
+capture. The packaged `bin/cudnn_graph` test exercises these calls with the
+same descriptors used for the Backend examples.
+
 ### cuDNN Backend C operation graphs
 
 The Backend C subset compiles operation descriptors into a UID-linked dependency graph, so callers may supply operations out of execution order. Supported nodes include FP32/FP16/BF16 convolution forward/backward-data/backward-filter, FP32 matmul, batch normalization inference and training (forward and backward), and pointwise ADD/MUL/ReLU. Convolution uses rank-4 and rank-5 data with positive nonoverlapping strides, packed OIHW/OHWI or OIDHW/ODHWI filters, FP32 accumulation, independent pre/post padding and groups inferred from shapes. The Backend API can write an FP32 output or gradient from FP16 or BF16 sources. Matmul accepts rank 2–4 FP32 tensors, row- or column-major last-two-axis layouts with positive strides and optional pitch, and batch broadcasting on leading axes. The actual tensor element spans and pointer ranges are checked; overlapping output layouts, unsupported shapes, aliases, and out-of-range spans are rejected. Pointwise ADD/MUL/ReLU supports rank-3 through rank-5 outputs with nonoverlapping strides, broadcast inputs and independently declared FP32, FP16 or BF16 storage. Heuristic A and INSTANT return the one implemented engine configuration (global index 0). Plans report workspace size and computed virtual intermediate UIDs; workspace holds aligned virtual-tensor storage, while operations needing additional scratch are not admitted. Variant packs map external UIDs to device pointers and supply workspace for virtual UIDs. Dynamic shapes and run-only intermediate plans are not supported.

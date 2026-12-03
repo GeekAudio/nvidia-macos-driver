@@ -4,11 +4,19 @@
 #include "cudnn_test_float16.h"
 
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+_Static_assert(sizeof(cudnnConvolutionFwdAlgoPerf_t) == 48, "forward algorithm record ABI");
+_Static_assert(sizeof(cudnnConvolutionBwdDataAlgoPerf_t) == 48, "data algorithm record ABI");
+_Static_assert(sizeof(cudnnConvolutionBwdFilterAlgoPerf_t) == 48, "filter algorithm record ABI");
+_Static_assert(offsetof(cudnnConvolutionFwdAlgoPerf_t, memory) == 16, "algorithm workspace ABI");
+_Static_assert(offsetof(cudnnConvolutionBwdDataAlgoPerf_t, mathType) == 28, "algorithm math ABI");
+_Static_assert(offsetof(cudnnConvolutionBwdFilterAlgoPerf_t, reserved) == 32, "algorithm reserved ABI");
 
 enum {
     kBatch = 1,
@@ -3488,6 +3496,63 @@ static int test_typed_convolution(const ConvGeometry *g, cudnnDataType_t type, b
     SET_ATTRIBUTE(pack, CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, ConvTensors, buffers);
     FINALIZE(pack);
 
+    cudnnConvolutionFwdAlgoPerf_t forward[2];
+    cudnnConvolutionBwdDataAlgoPerf_t data[2];
+    cudnnConvolutionBwdFilterAlgoPerf_t weights[2];
+    const cudnnMathType_t requested_math = last ? CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION
+                                               : CUDNN_TENSOR_OP_MATH;
+    cudnnMathType_t math;
+    CHECK_CUDNN(cudnnGetConvolutionMathType(conv, &math));
+    if (math != CUDNN_DEFAULT_MATH)
+        goto cleanup;
+    CHECK_CUDNN(cudnnSetConvolutionMathType(conv, requested_math));
+    if (cudnnSetConvolutionMathType(conv, (cudnnMathType_t)999) != CUDNN_STATUS_BAD_PARAM)
+        goto cleanup;
+    CHECK_CUDNN(cudnnGetConvolutionMathType(conv, &math));
+    if (math != requested_math)
+        goto cleanup;
+
+    int forward_max = 0, data_max = 0, weights_max = 0;
+    CHECK_CUDNN(cudnnGetConvolutionForwardAlgorithmMaxCount(handle, &forward_max));
+    CHECK_CUDNN(cudnnGetConvolutionBackwardDataAlgorithmMaxCount(handle, &data_max));
+    CHECK_CUDNN(cudnnGetConvolutionBackwardFilterAlgorithmMaxCount(handle, &weights_max));
+    if (forward_max != 1 || data_max != 1 || weights_max != 1)
+        goto cleanup;
+
+    int forward_count = -1, data_count = -1, weights_count = -1;
+    memset(forward, 0xa5, sizeof(forward));
+    memset(data, 0xa5, sizeof(data));
+    memset(weights, 0xa5, sizeof(weights));
+    unsigned char untouched[sizeof(forward)];
+    memset(untouched, 0xa5, sizeof(untouched));
+    if (cudnnGetConvolutionForwardAlgorithm_v7(handle, xd, filter, conv, yd, 0,
+            &forward_count, forward) != CUDNN_STATUS_BAD_PARAM ||
+        cudnnGetConvolutionForwardAlgorithm_v7(handle, xd, filter, conv, xd, 2,
+            &forward_count, forward) != CUDNN_STATUS_BAD_PARAM ||
+        forward_count != -1 || memcmp(forward, untouched, sizeof(forward)) != 0)
+        goto cleanup;
+    CHECK_CUDNN(cudnnGetConvolutionForwardAlgorithm_v7(handle, xd, filter, conv, yd,
+        2, &forward_count, forward));
+    CHECK_CUDNN(cudnnGetConvolutionBackwardDataAlgorithm_v7(handle, filter, yd, conv, xd,
+        2, &data_count, data));
+    CHECK_CUDNN(cudnnGetConvolutionBackwardFilterAlgorithm_v7(handle, xd, yd, conv, filter,
+        2, &weights_count, weights));
+    if (forward_count != 1 || data_count != 1 || weights_count != 1 ||
+        forward[0].status != CUDNN_STATUS_SUCCESS || data[0].status != CUDNN_STATUS_SUCCESS ||
+        weights[0].status != CUDNN_STATUS_SUCCESS ||
+        forward[0].algo != CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM ||
+        data[0].algo != CUDNN_CONVOLUTION_BWD_DATA_ALGO_1 ||
+        weights[0].algo != CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1 ||
+        forward[0].memory || data[0].memory || weights[0].memory ||
+        forward[0].mathType != CUDNN_FMA_MATH || data[0].mathType != CUDNN_FMA_MATH ||
+        weights[0].mathType != CUDNN_FMA_MATH ||
+        forward[0].determinism != CUDNN_DETERMINISTIC || data[0].determinism != CUDNN_DETERMINISTIC ||
+        weights[0].determinism != CUDNN_DETERMINISTIC ||
+        memcmp(&forward[1], untouched, sizeof(forward[1])) != 0 ||
+        memcmp(&data[1], untouched, sizeof(data[1])) != 0 ||
+        memcmp(&weights[1], untouched, sizeof(weights[1])) != 0)
+        goto cleanup;
+
     for (int pass = 0; pass < 3; ++pass) {
         double reference[ConvTensors][ConvStorage] = {0};
         for (int role = 0; role < ConvTensors; ++role) {
@@ -3507,10 +3572,10 @@ static int test_typed_convolution(const ConvGeometry *g, cudnnDataType_t type, b
         convolution_scatter_reference(g, strides, last, host, reference);
         if (pass == (g->rank == 5 ? 2 : 0)) {
             if (cudnnConvolutionForward(handle, &alpha, xd, buffers[ConvX], filter,
-                    buffers[ConvW], conv, CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM, NULL, 0,
+                    buffers[ConvW], conv, forward[0].algo, NULL, 0,
                     &beta, yd, (unsigned char *)buffers[ConvY] + 1) != CUDNN_STATUS_BAD_PARAM ||
                 cudnnConvolutionForward(handle, &alpha, xd, buffers[ConvX], filter,
-                    buffers[ConvW], conv, CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM, NULL, 0,
+                    buffers[ConvW], conv, forward[0].algo, NULL, 0,
                     &beta, yd, (unsigned char *)buffers[ConvY] + (ConvStorage - 16) * width) != CUDNN_STATUS_BAD_PARAM)
                 goto cleanup;
             CHECK_CUDA(cudaMemcpy(narrow_type ? (void *)narrow : (void *)actual, allocations[ConvY],
@@ -3521,14 +3586,17 @@ static int test_typed_convolution(const ConvGeometry *g, cudnnDataType_t type, b
                                 : memcmp(&actual[i], &expected, sizeof(expected)) != 0)
                     goto cleanup;
             }
+            CHECK_CUDNN(cudnnSetConvolutionMathType(conv, forward[0].mathType));
             CHECK_CUDNN(cudnnConvolutionForward(handle, &alpha, xd, buffers[ConvX], filter,
-                buffers[ConvW], conv, CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM, NULL, 0,
+                buffers[ConvW], conv, forward[0].algo, NULL, 0,
                 &beta, yd, buffers[ConvY]));
+            CHECK_CUDNN(cudnnSetConvolutionMathType(conv, data[0].mathType));
             CHECK_CUDNN(cudnnConvolutionBackwardData(handle, &alpha, filter, buffers[ConvW], yd,
-                buffers[ConvDY], conv, CUDNN_CONVOLUTION_BWD_DATA_ALGO_1, NULL, 0,
+                buffers[ConvDY], conv, data[0].algo, NULL, 0,
                 &beta, xd, buffers[ConvDX]));
+            CHECK_CUDNN(cudnnSetConvolutionMathType(conv, weights[0].mathType));
             CHECK_CUDNN(cudnnConvolutionBackwardFilter(handle, &alpha, xd, buffers[ConvX], yd,
-                buffers[ConvDY], conv, CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1, NULL, 0,
+                buffers[ConvDY], conv, weights[0].algo, NULL, 0,
                 &beta, filter, buffers[ConvDW]));
         } else {
             if (!exec) {
@@ -3569,6 +3637,8 @@ static int test_typed_convolution(const ConvGeometry *g, cudnnDataType_t type, b
            last ? (g->rank == 5 ? "pitched NDHWC/ODHWI" : "pitched NHWC/OHWI")
                 : (g->rank == 5 ? "pitched NCDHW/OIDHW" : "pitched NCHW/OIHW"),
            compared * 3);
+    printf("PASS cuDNN legacy algorithm query rank %d type %d channels-last %d, forward, dX and dW executed\n",
+           g->rank, type, last);
     result = 1;
 cleanup:
     if (!result)
@@ -3596,6 +3666,169 @@ cleanup:
     return result;
 }
 
+static int test_convolution_bias_gradient(cudnnDataType_t type, bool volume)
+{
+    enum { Batches = 3, Channels = 3, Rows = 5, InputStorage = 1900, BiasStorage = 16 };
+    const int rank = volume ? 5 : 4;
+    const int depth = volume ? 5 : 1, columns = volume ? 7 : 13;
+    const int volume_shape[] = {Batches, Channels, depth, Rows, columns};
+    const int volume_strides[] = {620, 1, 116, 22, 3};
+    const int planar_shape[] = {Batches, Channels, Rows, columns};
+    const int planar_strides[] = {220, 71, 14, 1};
+    const int bias_shape[] = {1, Channels, 1, 1, 1};
+    const int bias_strides[] = {9, 3, 1, 1, 1};
+    const bool narrow = type != CUDNN_DATA_FLOAT;
+    const size_t width = narrow ? sizeof(uint16_t) : sizeof(float);
+    const size_t input_bytes = InputStorage * width, bias_bytes = BiasStorage * width;
+    const float sentinel = -31.25f, alpha = 0.75f, zero_beta = 0.0f, graph_beta = -0.25f;
+
+    cudnnHandle_t handle = NULL;
+    cudaStream_t producer = NULL, stream = NULL;
+    cudaEvent_t ready = NULL;
+    cudnnTensorDescriptor_t dy_desc = NULL, db_desc = NULL, wrong_shape = NULL;
+    cudaGraph_t graph = NULL;
+    cudaGraphExec_t executable = NULL;
+    void *host_dy = NULL, *device_dy = NULL, *device_db = NULL;
+    float db_initial[BiasStorage], db_actual[BiasStorage];
+    uint16_t db_initial_bits[BiasStorage], db_actual_bits[BiasStorage];
+    int success = 0;
+
+    CHECK_CUDNN(cudnnCreate(&handle));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&producer, cudaStreamNonBlocking));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CHECK_CUDA(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+    CHECK_CUDNN(cudnnSetStream(handle, stream));
+    CHECK_CUDNN(cudnnCreateTensorDescriptor(&dy_desc));
+    CHECK_CUDNN(cudnnCreateTensorDescriptor(&db_desc));
+    CHECK_CUDNN(cudnnCreateTensorDescriptor(&wrong_shape));
+    CHECK_CUDNN(cudnnSetTensorNdDescriptor(dy_desc, type, rank,
+        volume ? volume_shape : planar_shape, volume ? volume_strides : planar_strides));
+    CHECK_CUDNN(cudnnSetTensorNdDescriptor(db_desc, type, rank, bias_shape, bias_strides));
+    int invalid_shape[] = {1, Channels - 1, 1, 1, 1};
+    CHECK_CUDNN(cudnnSetTensorNdDescriptor(wrong_shape, type, rank, invalid_shape, bias_strides));
+
+    CHECK_CUDA(cudaMallocHost(&host_dy, input_bytes));
+    CHECK_CUDA(cudaMalloc(&device_dy, input_bytes));
+    CHECK_CUDA(cudaMalloc(&device_db, bias_bytes));
+    void *dy = (unsigned char *)device_dy + width;
+    void *db = (unsigned char *)device_db + width;
+    for (int pass = 0; pass < 3; ++pass) {
+        double sums[Channels] = {0};
+        for (size_t i = 0; i < InputStorage; ++i) {
+            if (narrow) ((uint16_t *)host_dy)[i] = cudnn_test_encode16(type, NAN);
+            else ((float *)host_dy)[i] = NAN;
+        }
+        for (int n = 0; n < Batches; ++n)
+            for (int c = 0; c < Channels; ++c)
+                for (int d = 0; d < depth; ++d)
+                    for (int h = 0; h < Rows; ++h)
+                        for (int w = 0; w < columns; ++w) {
+                            const size_t offset = 1 + (size_t)(volume
+                                ? n * 620 + c + d * 116 + h * 22 + w * 3
+                                : n * 220 + c * 71 + h * 14 + w);
+                            const float value = ((n * 13 + c * 7 + d * 5 + h * 3 + w + pass * 11) % 29 - 13) * 0.0625f;
+                            sums[c] += value;
+                            if (narrow) ((uint16_t *)host_dy)[offset] = cudnn_test_encode16(type, value);
+                            else ((float *)host_dy)[offset] = value;
+                        }
+        for (size_t i = 0; i < BiasStorage; ++i)
+            db_initial[i] = sentinel;
+        for (int c = 0; c < Channels; ++c)
+            db_initial[1 + c * 3] = pass == 0 ? NAN : (float)(c + pass) * 0.375f;
+        for (size_t i = 0; i < BiasStorage; ++i)
+            db_initial_bits[i] = cudnn_test_encode16(type, db_initial[i]);
+        CHECK_CUDA(cudaMemcpy(device_db, narrow ? (void *)db_initial_bits : (void *)db_initial,
+                              bias_bytes, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpyAsync(device_dy, host_dy, input_bytes, cudaMemcpyHostToDevice, producer));
+        CHECK_CUDA(cudaEventRecord(ready, producer));
+        CHECK_CUDA(cudaStreamWaitEvent(stream, ready, 0));
+
+        if (pass == 0) {
+            if (cudnnConvolutionBackwardBias(handle, &alpha, dy_desc, dy, &zero_beta,
+                    wrong_shape, db) != CUDNN_STATUS_BAD_PARAM ||
+                cudnnConvolutionBackwardBias(handle, &alpha, dy_desc, dy, &zero_beta,
+                    db_desc, (unsigned char *)device_db + bias_bytes - width) != CUDNN_STATUS_BAD_PARAM ||
+                cudnnConvolutionBackwardBias(handle, &alpha, dy_desc, dy, &zero_beta,
+                    db_desc, dy) != CUDNN_STATUS_BAD_PARAM)
+                goto cleanup;
+            CHECK_CUDA(cudaMemcpy(narrow ? (void *)db_actual_bits : (void *)db_actual,
+                                  device_db, bias_bytes, cudaMemcpyDeviceToHost));
+            if (memcmp(narrow ? (void *)db_initial_bits : (void *)db_initial,
+                       narrow ? (void *)db_actual_bits : (void *)db_actual, bias_bytes) != 0)
+                goto cleanup;
+            CHECK_CUDNN(cudnnConvolutionBackwardBias(handle, &alpha, dy_desc, dy, &zero_beta, db_desc, db));
+        } else {
+            if (!executable) {
+                CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                const cudnnStatus_t captured = cudnnConvolutionBackwardBias(
+                    handle, &alpha, dy_desc, dy, &graph_beta, db_desc, db);
+                const cudaError_t ended = cudaStreamEndCapture(stream, &graph);
+                CHECK_CUDNN(captured);
+                CHECK_CUDA(ended);
+                size_t nodes = 0;
+                CHECK_CUDA(cudaGraphGetNodes(graph, NULL, &nodes));
+                if (nodes != 1)
+                    goto cleanup;
+                CHECK_CUDA(cudaGraphInstantiateWithFlags(&executable, graph, 0));
+            }
+            CHECK_CUDA(cudaGraphLaunch(executable, stream));
+        }
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        CHECK_CUDA(cudaMemcpy(narrow ? (void *)db_actual_bits : (void *)db_actual,
+                              device_db, bias_bytes, cudaMemcpyDeviceToHost));
+        for (int c = 0; c < Channels; ++c) {
+            const size_t offset = 1 + (size_t)c * 3;
+            db_initial[offset] = (float)(alpha * sums[c] +
+                (pass == 0 ? 0.0 : (double)graph_beta * db_initial[offset]));
+        }
+        for (size_t i = 0; i < BiasStorage; ++i) {
+            if (narrow ? db_actual_bits[i] != cudnn_test_encode16(type, db_initial[i])
+                       : db_actual[i] != db_initial[i]) {
+                fprintf(stderr, "Bias gradient pass %d offset %zu expected %g, read %g\n",
+                        pass, i, db_initial[i],
+                        narrow ? cudnn_test_decode16(type, db_actual_bits[i]) : db_actual[i]);
+                goto cleanup;
+            }
+        }
+    }
+    printf("PASS cuDNN convolution bias gradient %s rank %d, %d inputs per channel, 9 results, event ordering and graph replay\n",
+           type == CUDNN_DATA_FLOAT ? "FP32" : type == CUDNN_DATA_HALF ? "FP16" : "BF16",
+           rank, Batches * depth * Rows * columns);
+    success = 1;
+cleanup:
+    if (!success)
+        fprintf(stderr, "Bias gradient failed for rank %d and type %d\n", rank, type);
+    if (executable)
+        (void)cudaGraphExecDestroy(executable);
+    if (graph)
+        (void)cudaGraphDestroy(graph);
+    if (producer)
+        (void)cudaStreamSynchronize(producer);
+    if (stream)
+        (void)cudaStreamSynchronize(stream);
+    if (ready)
+        (void)cudaEventDestroy(ready);
+    if (device_dy)
+        (void)cudaFree(device_dy);
+    if (device_db)
+        (void)cudaFree(device_db);
+    if (host_dy)
+        (void)cudaFreeHost(host_dy);
+    if (dy_desc)
+        (void)cudnnDestroyTensorDescriptor(dy_desc);
+    if (db_desc)
+        (void)cudnnDestroyTensorDescriptor(db_desc);
+    if (wrong_shape)
+        (void)cudnnDestroyTensorDescriptor(wrong_shape);
+    if (handle)
+        (void)cudnnDestroy(handle);
+    if (stream)
+        (void)cudaStreamDestroy(stream);
+    if (producer)
+        (void)cudaStreamDestroy(producer);
+    return success;
+}
+
 int main(void)
 {
     const cudnnDataType_t conv_types[] = {CUDNN_DATA_FLOAT, CUDNN_DATA_HALF, CUDNN_DATA_BFLOAT16};
@@ -3603,7 +3836,9 @@ int main(void)
         if (!test_typed_convolution(&convolution_2d, conv_types[i], false) ||
             !test_typed_convolution(&convolution_2d, conv_types[i], true) ||
             !test_typed_convolution(&convolution_3d, conv_types[i], false) ||
-            !test_typed_convolution(&convolution_3d, conv_types[i], true))
+            !test_typed_convolution(&convolution_3d, conv_types[i], true) ||
+            !test_convolution_bias_gradient(conv_types[i], false) ||
+            !test_convolution_bias_gradient(conv_types[i], true))
             return 1;
     if (!test_pooling_volumes())
         return 1;

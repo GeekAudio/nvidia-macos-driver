@@ -608,8 +608,9 @@ copy_source cuda/kernels/cudnn/conv2d_device.h cuda/kernels/cudnn/conv2d_device.
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.cu cuda/kernels/cudnn/conv2d_backward_f32.cu
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.ptx cuda/kernels/cudnn/conv2d_backward_f32.ptx
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin
-for conv3d_file in conv3d.cu conv3d.ptx conv3d.sm_86.cubin conv3d_abi.h; do
-    copy_source "cuda/kernels/cudnn/$conv3d_file" "cuda/kernels/cudnn/$conv3d_file"
+for conv_file in conv3d.cu conv3d.ptx conv3d.sm_86.cubin conv3d_abi.h \
+                 conv_bias.cu conv_bias.ptx conv_bias.sm_86.cubin conv_bias_abi.h; do
+    copy_source "cuda/kernels/cudnn/$conv_file" "cuda/kernels/cudnn/$conv_file"
 done
 for softmax_file in softmax_f32.cu softmax_f32.ptx softmax_f32.sm_86.cubin softmax_f32_abi.h; do
     copy_source "cuda/kernels/cudnn/$softmax_file" "cuda/kernels/cudnn/$softmax_file"
@@ -1024,6 +1025,14 @@ for direction in fwd dx dw; do
             fail "cuDNN convolution $entry PTX/cubin ABI verification failed"
     done
 done
+conv_bias_fixture="$REPO_ROOT/cuda/kernels/cudnn/conv_bias"
+verify_nvptx_fixture "$conv_bias_fixture.ptx" nvk_cudnn_conv_bias_backward
+verify_sha256 "$conv_bias_fixture.ptx" 7d9705ea9ff8f030b74ac422b42bf450d14856b3ec18cf55d6074f225576c11e
+verify_sha256 "$conv_bias_fixture.sm_86.cubin" 14811b3f421f030fd2aba4e24f117aa78429f189996cc4378a8cbf0b62b21ee5
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_conv_bias_backward --parameter-size 72 \
+    --ptx "$conv_bias_fixture.ptx" --cubin "$conv_bias_fixture.sm_86.cubin" ||
+    fail 'cuDNN bias gradient PTX/cubin ABI verification failed'
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.ptx" nvk_cudnn_softmax_f32
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.ptx" \
     50c375364e2ff659a3ab3fe641e1bd21361bd983cd2fef75706b5ce3ad7df309
@@ -1332,8 +1341,9 @@ remain device-resident and are consumed in the selected stream. See
 The cuDNN subset
 provides FP32/FP16/BF16 2D and 3D convolution forward, backward-data and
 backward-filter with FP32 accumulation, positive-stride data tensors and
-packed OIHW/OHWI or OIDHW/ODHWI filters.
-It also provides FP32 softmax forward/backward for INSTANCE and
+packed OIHW/OHWI or OIDHW/ODHWI filters. Legacy v7 queries select the
+implemented FMA algorithms, and backward-bias performs FP32 reductions from
+FP32/FP16/BF16 input. It also provides FP32 softmax forward/backward for INSTANCE and
 CHANNEL modes, FP32/FP16/BF16 2D and 3D pooling forward/backward and FP32 rank-4 batch normalization inference and training with input and parameter gradients. The Backend API executes FP32/FP16/BF16 convolution, supports FP32 destinations
 from narrow convolution inputs, and provides mixed-storage pointwise operations,
 FP32 matrix multiplication, FP32/FP16/BF16 2D and 3D Resample pooling and batch normalization inference and training graphs. See tests/cudnn_graph.c for
@@ -1883,6 +1893,10 @@ for relative_file in \
     cuda/kernels/cudnn/conv3d.cu \
     cuda/kernels/cudnn/conv3d.ptx \
     cuda/kernels/cudnn/conv3d.sm_86.cubin \
+    cuda/kernels/cudnn/conv_bias_abi.h \
+    cuda/kernels/cudnn/conv_bias.cu \
+    cuda/kernels/cudnn/conv_bias.ptx \
+    cuda/kernels/cudnn/conv_bias.sm_86.cubin \
     cuda/kernels/cudnn/pooling_f32.cu \
     cuda/kernels/cudnn/pooling_f32.ptx \
     cuda/kernels/cudnn/pooling_f32.sm_86.cubin \

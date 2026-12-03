@@ -184,6 +184,7 @@ static bool read_request_payload(FILE *input, struct worker_request *request,
     uint64_t source_size = 0;
     uint32_t program_name_size = 0;
     uint32_t reserved = 0;
+    uint64_t pch_heap_size = 0;
     if (!nvk_nvrtc_wire_read_u32(input, &header_count) ||
         !nvk_nvrtc_wire_read_u32(input, &option_count) ||
         !nvk_nvrtc_wire_read_u32(input, &expression_count) ||
@@ -191,12 +192,15 @@ static bool read_request_payload(FILE *input, struct worker_request *request,
         !nvk_nvrtc_wire_read_u64(input, &source_size) ||
         !nvk_nvrtc_wire_read_u32(input, &program_name_size) ||
         !nvk_nvrtc_wire_read_u32(input, &reserved) || reserved != 0 ||
+        !nvk_nvrtc_wire_read_u64(input, &pch_heap_size) ||
+        pch_heap_size > SIZE_MAX ||
         program_name_is_null > 1 ||
         (program_name_is_null && program_name_size != 0)) {
         set_error(error, error_capacity, "invalid NVRTC compile request header");
         return false;
     }
     request->compile.program_name_is_null = program_name_is_null != 0;
+    request->compile.pch_heap_size = (size_t)pch_heap_size;
     if (!allocate_request_arrays(request, header_count, option_count,
                                  expression_count, error, error_capacity))
         return false;
@@ -332,8 +336,10 @@ static bool read_request_file(const char *path, struct worker_request *request,
                  nvk_nvrtc_wire_read_u32(input, &operation) &&
                  (operation == NVK_NVRTC_WIRE_QUERY_VERSION ||
                   operation == NVK_NVRTC_WIRE_QUERY_SUPPORTED_ARCHS ||
+                  operation == NVK_NVRTC_WIRE_QUERY_PCH_HEAP_SIZE ||
                   operation == NVK_NVRTC_WIRE_COMPILE ||
-                  operation == NVK_NVRTC_WIRE_ADD_NAME_EXPRESSION) &&
+                  operation == NVK_NVRTC_WIRE_ADD_NAME_EXPRESSION ||
+                  operation == NVK_NVRTC_WIRE_SET_PCH_HEAP_SIZE) &&
                  nvk_nvrtc_wire_read_u64(input, &total_size) &&
                  total_size == (uint64_t)info.st_size;
     if (!valid) {
@@ -345,7 +351,8 @@ static bool read_request_file(const char *path, struct worker_request *request,
     request->operation = operation;
     request->compile.program_name_is_null = true;
     if ((operation == NVK_NVRTC_WIRE_QUERY_VERSION ||
-         operation == NVK_NVRTC_WIRE_QUERY_SUPPORTED_ARCHS) &&
+         operation == NVK_NVRTC_WIRE_QUERY_SUPPORTED_ARCHS ||
+         operation == NVK_NVRTC_WIRE_QUERY_PCH_HEAP_SIZE) &&
         total_size != NVK_NVRTC_WIRE_REQUEST_HEADER_SIZE) {
         set_error(error, error_capacity,
                   "NVRTC query has unexpected request payload");
@@ -357,6 +364,18 @@ static bool read_request_file(const char *path, struct worker_request *request,
         !read_request_payload(input, request, error, error_capacity)) {
         fclose(input);
         return false;
+    }
+    if (operation == NVK_NVRTC_WIRE_SET_PCH_HEAP_SIZE) {
+        uint64_t pch_heap_size = 0;
+        if (total_size != NVK_NVRTC_WIRE_REQUEST_HEADER_SIZE + 8u ||
+            !nvk_nvrtc_wire_read_u64(input, &pch_heap_size) ||
+            pch_heap_size > SIZE_MAX) {
+            set_error(error, error_capacity,
+                      "invalid PCH heap size setter request");
+            fclose(input);
+            return false;
+        }
+        request->compile.pch_heap_size = (size_t)pch_heap_size;
     }
     if (operation == NVK_NVRTC_WIRE_ADD_NAME_EXPRESSION &&
         (request->compile.option_count != 0 ||
@@ -409,6 +428,14 @@ static bool response_size(const struct worker_request *request,
     uint64_t total = NVK_NVRTC_WIRE_RESPONSE_HEADER_SIZE;
     if (request->operation == NVK_NVRTC_WIRE_QUERY_VERSION) {
         if (!add_response_size(&total, 8u))
+            return false;
+        *size_out = total;
+        return true;
+    }
+    if (request->operation == NVK_NVRTC_WIRE_QUERY_PCH_HEAP_SIZE ||
+        request->operation == NVK_NVRTC_WIRE_SET_PCH_HEAP_SIZE) {
+        if (reply && reply->status == NVRTC_SUCCESS &&
+            !add_response_size(&total, 8u))
             return false;
         *size_out = total;
         return true;
@@ -534,6 +561,11 @@ static bool write_response(FILE *output, const struct worker_request *request,
     if (operation == NVK_NVRTC_WIRE_QUERY_VERSION) {
         if (!nvk_nvrtc_wire_write_i32(output, reply->version_major) ||
             !nvk_nvrtc_wire_write_i32(output, reply->version_minor))
+            return false;
+    } else if (operation == NVK_NVRTC_WIRE_QUERY_PCH_HEAP_SIZE ||
+               operation == NVK_NVRTC_WIRE_SET_PCH_HEAP_SIZE) {
+        if (status == NVRTC_SUCCESS &&
+            !nvk_nvrtc_wire_write_u64(output, reply->pch_heap_size))
             return false;
     } else if (operation == NVK_NVRTC_WIRE_QUERY_SUPPORTED_ARCHS) {
         if (!nvk_nvrtc_wire_write_i32(output,
@@ -757,6 +789,11 @@ int main(int argc, char **argv)
         transport = nvk_nvrtc_vendor_query_version(&vendor, &reply);
     } else if (request.operation == NVK_NVRTC_WIRE_QUERY_SUPPORTED_ARCHS) {
         transport = nvk_nvrtc_vendor_query_supported_archs(&vendor, &reply);
+    } else if (request.operation == NVK_NVRTC_WIRE_QUERY_PCH_HEAP_SIZE) {
+        transport = nvk_nvrtc_vendor_query_pch_heap_size(&vendor, &reply);
+    } else if (request.operation == NVK_NVRTC_WIRE_SET_PCH_HEAP_SIZE) {
+        transport = nvk_nvrtc_vendor_set_pch_heap_size(
+            &vendor, request.compile.pch_heap_size, &reply);
     } else if (request.operation == NVK_NVRTC_WIRE_ADD_NAME_EXPRESSION) {
         transport = nvk_nvrtc_vendor_add_name_expression(
             &vendor, &request.compile, &reply);

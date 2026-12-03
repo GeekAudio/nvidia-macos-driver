@@ -217,6 +217,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetStream(cudnnHandle_t handle,
                                                  cudaStream_t *stream_id);
 /* Version of the public cuDNN ABI targeted by this compatibility subset. */
 CUDNNAPI size_t CUDNNWINAPI cudnnGetVersion(void);
+CUDNNAPI size_t CUDNNWINAPI cudnnGetCudartVersion(void);
 CUDNNAPI const char *CUDNNWINAPI cudnnGetErrorString(cudnnStatus_t status);
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
@@ -240,6 +241,16 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensorNdDescriptor(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensorNdDescriptorEx(
     cudnnTensorDescriptor_t tensor_desc, cudnnTensorFormat_t format,
     cudnnDataType_t data_type, int rank, const int dimensions[]);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnAddTensor(
+    cudnnHandle_t handle, const void *alpha,
+    const cudnnTensorDescriptor_t a_desc, const void *a,
+    const void *beta, const cudnnTensorDescriptor_t c_desc, void *c);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnScaleTensor(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t y_desc, void *y,
+    const void *alpha);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensor(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t y_desc, void *y,
+    const void *value);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensorNdDescriptor(
     const cudnnTensorDescriptor_t tensor_desc, int capacity,
     cudnnDataType_t *data_type, int *rank, int dimensions[], int strides[]);

@@ -68,6 +68,8 @@ struct nvk_nvrtc_api {
     nvrtc_get_buffer_fn get_optixir;
     nvrtcResult (*get_pch_create_status)(nvrtcProgram);
     nvrtcResult (*get_pch_heap_size_required)(nvrtcProgram, size_t *);
+    nvrtcResult (*get_pch_heap_size)(size_t *);
+    nvrtcResult (*set_pch_heap_size)(size_t);
 };
 
 struct nvk_nvrtc_vendor_impl {
@@ -270,6 +272,8 @@ nvk_nvrtc_vendor_open(struct nvk_nvrtc_vendor_context *context,
     LOAD_NVRTC_SYMBOL(get_pch_create_status, "nvrtcGetPCHCreateStatus");
     LOAD_NVRTC_SYMBOL(get_pch_heap_size_required,
                       "nvrtcGetPCHHeapSizeRequired");
+    LOAD_NVRTC_SYMBOL(get_pch_heap_size, "nvrtcGetPCHHeapSize");
+    LOAD_NVRTC_SYMBOL(set_pch_heap_size, "nvrtcSetPCHHeapSize");
 
     context->implementation = implementation;
     return NVK_NVRTC_TRANSPORT_SUCCESS;
@@ -336,6 +340,36 @@ nvk_nvrtc_vendor_query_supported_archs(
     }
     reply->supported_arches = architectures;
     reply->supported_arch_list_count = (size_t)count;
+    return NVK_NVRTC_TRANSPORT_SUCCESS;
+}
+
+enum nvk_nvrtc_transport_status
+nvk_nvrtc_vendor_query_pch_heap_size(
+    struct nvk_nvrtc_vendor_context *context,
+    struct nvk_nvrtc_reply *reply)
+{
+    if (!context || !context->implementation || !reply)
+        return NVK_NVRTC_TRANSPORT_ERROR;
+    initialize_reply(reply);
+    struct nvk_nvrtc_vendor_impl *implementation = context->implementation;
+    reply->status = implementation->api.get_pch_heap_size(
+        &reply->pch_heap_size);
+    return NVK_NVRTC_TRANSPORT_SUCCESS;
+}
+
+enum nvk_nvrtc_transport_status
+nvk_nvrtc_vendor_set_pch_heap_size(
+    struct nvk_nvrtc_vendor_context *context, size_t size,
+    struct nvk_nvrtc_reply *reply)
+{
+    if (!context || !context->implementation || !reply)
+        return NVK_NVRTC_TRANSPORT_ERROR;
+    initialize_reply(reply);
+    struct nvk_nvrtc_vendor_impl *implementation = context->implementation;
+    reply->status = implementation->api.set_pch_heap_size(size);
+    if (reply->status == NVRTC_SUCCESS)
+        reply->status = implementation->api.get_pch_heap_size(
+            &reply->pch_heap_size);
     return NVK_NVRTC_TRANSPORT_SUCCESS;
 }
 
@@ -745,6 +779,10 @@ static enum nvk_nvrtc_transport_status run_compile(
         return NVK_NVRTC_TRANSPORT_ERROR;
     }
     struct nvk_nvrtc_vendor_impl *implementation = context->implementation;
+    reply->status = implementation->api.set_pch_heap_size(
+        request->pch_heap_size);
+    if (reply->status != NVRTC_SUCCESS)
+        return NVK_NVRTC_TRANSPORT_SUCCESS;
     enum nvk_nvrtc_transport_status transport = NVK_NVRTC_TRANSPORT_SUCCESS;
     struct nvk_nvrtc_prepared_program prepared = {0};
     transport = prepare_program(implementation, request, reply, &prepared);

@@ -73,6 +73,8 @@ static cudaError_t from_driver(CUresult result)
         return cudaErrorNotSupported;
     case CUDA_ERROR_ILLEGAL_STATE:
         return cudaErrorIllegalState;
+    case CUDA_ERROR_LOSSY_QUERY:
+        return cudaErrorLossyQuery;
     case CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED:
         return cudaErrorStreamCaptureUnsupported;
     case CUDA_ERROR_STREAM_CAPTURE_INVALIDATED:
@@ -1102,6 +1104,77 @@ cudaError_t CUDARTAPI cudaGraphGetEdges_v2(cudaGraph_t graph, cudaGraphNode_t *f
     cudaGraphNode_t *to, cudaGraphEdgeData *edge_data, size_t *count)
 {
     DRIVER_GRAPH_CALL(cuGraphGetEdges_v2(graph, from, to, (CUgraphEdgeData *)edge_data, count));
+}
+
+_Static_assert(sizeof(cudaGraphEdgeData) == sizeof(CUgraphEdgeData),
+               "CUDA Runtime and Driver graph edge data ABI");
+
+cudaError_t CUDARTAPI cudaGraphNodeGetDependencies(cudaGraphNode_t node,
+                                                    cudaGraphNode_t *dependencies,
+                                                    size_t *count)
+{
+    DRIVER_GRAPH_CALL(cuGraphNodeGetDependencies(node, dependencies, count));
+}
+
+cudaError_t CUDARTAPI cudaGraphNodeGetDependencies_v2(cudaGraphNode_t node,
+                                                       cudaGraphNode_t *dependencies,
+                                                       cudaGraphEdgeData *edge_data,
+                                                       size_t *count)
+{
+    DRIVER_GRAPH_CALL(cuGraphNodeGetDependencies_v2(
+        node, dependencies, (CUgraphEdgeData *)edge_data, count));
+}
+
+cudaError_t CUDARTAPI cudaGraphNodeGetDependentNodes(cudaGraphNode_t node,
+                                                      cudaGraphNode_t *dependents,
+                                                      size_t *count)
+{
+    DRIVER_GRAPH_CALL(cuGraphNodeGetDependentNodes(node, dependents, count));
+}
+
+cudaError_t CUDARTAPI cudaGraphNodeGetDependentNodes_v2(cudaGraphNode_t node,
+                                                         cudaGraphNode_t *dependents,
+                                                         cudaGraphEdgeData *edge_data,
+                                                         size_t *count)
+{
+    DRIVER_GRAPH_CALL(cuGraphNodeGetDependentNodes_v2(
+        node, dependents, (CUgraphEdgeData *)edge_data, count));
+}
+
+cudaError_t CUDARTAPI cudaGraphAddDependencies(cudaGraph_t graph,
+                                                const cudaGraphNode_t *from,
+                                                const cudaGraphNode_t *to,
+                                                size_t count)
+{
+    DRIVER_GRAPH_CALL(cuGraphAddDependencies(graph, from, to, count));
+}
+
+cudaError_t CUDARTAPI cudaGraphAddDependencies_v2(cudaGraph_t graph,
+                                                   const cudaGraphNode_t *from,
+                                                   const cudaGraphNode_t *to,
+                                                   const cudaGraphEdgeData *edge_data,
+                                                   size_t count)
+{
+    DRIVER_GRAPH_CALL(cuGraphAddDependencies_v2(
+        graph, from, to, (const CUgraphEdgeData *)edge_data, count));
+}
+
+cudaError_t CUDARTAPI cudaGraphRemoveDependencies(cudaGraph_t graph,
+                                                   const cudaGraphNode_t *from,
+                                                   const cudaGraphNode_t *to,
+                                                   size_t count)
+{
+    DRIVER_GRAPH_CALL(cuGraphRemoveDependencies(graph, from, to, count));
+}
+
+cudaError_t CUDARTAPI cudaGraphRemoveDependencies_v2(cudaGraph_t graph,
+                                                      const cudaGraphNode_t *from,
+                                                      const cudaGraphNode_t *to,
+                                                      const cudaGraphEdgeData *edge_data,
+                                                      size_t count)
+{
+    DRIVER_GRAPH_CALL(cuGraphRemoveDependencies_v2(
+        graph, from, to, (const CUgraphEdgeData *)edge_data, count));
 }
 
 cudaError_t CUDARTAPI cudaGraphNodeGetType(cudaGraphNode_t node, enum cudaGraphNodeType *type)

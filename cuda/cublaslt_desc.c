@@ -785,6 +785,9 @@ cublasLtMatmulDescSetAttribute(cublasLtMatmulDesc_t candidate,
     if (!known_epilogue(value))
       return CUBLAS_STATUS_INVALID_VALUE;
     if (value != CUBLASLT_EPILOGUE_DEFAULT &&
+        value != CUBLASLT_EPILOGUE_RELU &&
+        value != CUBLASLT_EPILOGUE_BIAS &&
+        value != CUBLASLT_EPILOGUE_RELU_BIAS &&
         value != CUBLASLT_EPILOGUE_GELU &&
         value != CUBLASLT_EPILOGUE_GELU_BIAS)
       return CUBLAS_STATUS_NOT_SUPPORTED;

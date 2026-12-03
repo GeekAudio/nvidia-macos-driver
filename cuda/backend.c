@@ -49,6 +49,7 @@ struct CudaVkFunctions {
     PFN_vkWaitForFences WaitForFences;
     PFN_vkGetFenceStatus GetFenceStatus;
     PFN_vkQueueSubmit QueueSubmit;
+    PFN_vkQueueBindSparse QueueBindSparse;
     PFN_vkCreateQueryPool CreateQueryPool;
     PFN_vkDestroyQueryPool DestroyQueryPool;
     PFN_vkCmdResetQueryPool CmdResetQueryPool;
@@ -83,6 +84,7 @@ struct CudaVkContext {
     VkQueue queue;
     uint32_t queue_family;
     uint32_t timestamp_valid_bits;
+    int sparse_vmm_supported;
     VkCommandPool command_pool;
     VkPhysicalDeviceMemoryProperties memory_properties;
     int memory_budget_available;
@@ -120,6 +122,14 @@ struct CudaVkBuffer {
     VkMemoryPropertyFlags memory_flags;
     size_t size;
     int host_pinned;
+    uint32_t sparse_memory_types;
+};
+
+struct CudaVkSparseMemory {
+    CudaVkContext *context;
+    VkDeviceMemory memory;
+    uint32_t memory_type;
+    size_t size;
 };
 
 struct CudaVkModule {
@@ -502,6 +512,14 @@ select_physical_device(CudaVkContext *context, char *error, size_t capacity)
 
     context->queue_family = chosen;
     context->timestamp_valid_bits = families[chosen].timestampValidBits;
+    /* NVK's older macOS backend advertised sparse binding while ignoring binds.
+     * This renderer marker identifies the implementation that binds RM pages. */
+    context->sparse_vmm_supported =
+        (families[chosen].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) &&
+        context->features.features.sparseBinding &&
+        context->features.features.sparseResidencyBuffer &&
+        dlsym(context->icd_library, "nvmtl_nvk_sparse_bind_v1") != NULL;
+
     free(families);
     context->vk.GetPhysicalDeviceMemoryProperties(context->physical_device,
                                                    &context->memory_properties);
@@ -1198,9 +1216,16 @@ cuda_vk_context_create(CudaVkContext **out,
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
         .bufferDeviceAddress = VK_TRUE,
     };
+    VkPhysicalDeviceFeatures enabled = {
+        .sparseBinding = context->sparse_vmm_supported,
+        .sparseResidencyBuffer = context->sparse_vmm_supported,
+        .sparseResidencyAliased = context->sparse_vmm_supported &&
+                                  context->features.features.sparseResidencyAliased,
+    };
     VkDeviceCreateInfo device_info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &context->address_features,
+        .pEnabledFeatures = &enabled,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &queue_info,
         .enabledExtensionCount = extension_count,
@@ -1214,6 +1239,11 @@ cuda_vk_context_create(CudaVkContext **out,
 
     if (load_device_dispatch(context, error, error_capacity) != 0)
         goto fail;
+    if (context->sparse_vmm_supported) {
+        context->vk.QueueBindSparse = (PFN_vkQueueBindSparse)
+            context->vk.GetDeviceProcAddr(context->device, "vkQueueBindSparse");
+        context->sparse_vmm_supported = context->vk.QueueBindSparse != NULL;
+    }
     context->vk.GetDeviceQueue(context->device, context->queue_family, 0, &context->queue);
     if (context->queue == VK_NULL_HANDLE) {
         set_error(error, error_capacity, "NVK returned a null compute queue");
@@ -1524,6 +1554,163 @@ cuda_vk_wait_serial_with_mode(CudaVkContext *context,
     int result = wait_for_serial(context, submission_serial, 1,
                                  error, error_capacity);
     context->wait_mode = previous_mode;
+    return result;
+}
+
+int
+cuda_vk_sparse_vmm_supported(const CudaVkContext *context)
+{
+    return context && context->sparse_vmm_supported &&
+           !context->poisoned && !context->destroy_requested;
+}
+
+int
+cuda_vk_sparse_alias_supported(const CudaVkContext *context)
+{
+    return cuda_vk_sparse_vmm_supported(context) && context->features.features.sparseResidencyAliased;
+}
+
+VkResult
+cuda_vk_sparse_buffer_create(CudaVkContext *context, size_t size, CudaVkBuffer **out)
+{
+    *out = NULL;
+    if (!cuda_vk_sparse_vmm_supported(context))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    CudaVkBuffer *buffer = calloc(1, sizeof(*buffer));
+    if (!buffer)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    buffer->context = context;
+    buffer->size = size;
+    VkBufferCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+        .size = size,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    };
+    if (cuda_vk_sparse_alias_supported(context))
+        info.flags |= VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+    VkResult result = context->vk.CreateBuffer(context->device, &info, NULL, &buffer->buffer);
+    if (result != VK_SUCCESS) {
+        free(buffer);
+        return result;
+    }
+    VkMemoryRequirements requirements;
+    context->vk.GetBufferMemoryRequirements(context->device, buffer->buffer, &requirements);
+    VkBufferDeviceAddressInfo address_info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+        .buffer = buffer->buffer,
+    };
+    buffer->address = context->vk.GetBufferDeviceAddress(context->device, &address_info);
+    buffer->sparse_memory_types = requirements.memoryTypeBits;
+    if (!buffer->address || requirements.alignment != CUDA_VK_SPARSE_PAGE_SIZE ||
+        !cuda_vk_context_device_address_is_guarded(context, buffer->address, size)) {
+        context->vk.DestroyBuffer(context->device, buffer->buffer, NULL);
+        free(buffer);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    context->child_count++;
+    *out = buffer;
+    return VK_SUCCESS;
+}
+
+VkResult
+cuda_vk_sparse_memory_create(CudaVkContext *context, size_t size, CudaVkSparseMemory **out)
+{
+    *out = NULL;
+    if (!cuda_vk_sparse_vmm_supported(context))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    CudaVkSparseMemory *memory = calloc(1, sizeof(*memory));
+    if (!memory)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkMemoryPropertyFlags flags;
+    if (choose_memory_type_with_flags(context, UINT32_MAX, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                      &memory->memory_type, &flags) != 0) {
+        free(memory);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkMemoryAllocateFlagsInfo address_flags = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+    };
+    VkMemoryAllocateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &address_flags,
+        .allocationSize = size,
+        .memoryTypeIndex = memory->memory_type,
+    };
+    VkResult result = context->vk.AllocateMemory(context->device, &info, NULL, &memory->memory);
+    if (result != VK_SUCCESS) {
+        free(memory);
+        return result;
+    }
+    memory->context = context;
+    memory->size = size;
+    context->child_count++;
+    *out = memory;
+    return VK_SUCCESS;
+}
+
+void
+cuda_vk_sparse_memory_destroy(CudaVkSparseMemory *memory)
+{
+    CudaVkContext *context = memory->context;
+    if (!context->poisoned)
+        context->vk.FreeMemory(context->device, memory->memory, NULL);
+    free(memory);
+    context_release_child(context);
+}
+
+VkResult
+cuda_vk_sparse_buffer_bind(CudaVkBuffer *buffer,
+                           const CudaVkSparseBinding *bindings, uint32_t count)
+{
+    if (count == 0)
+        return VK_SUCCESS;
+    CudaVkContext *context = buffer->context;
+    if (!cuda_vk_sparse_vmm_supported(context))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (cuda_vk_synchronize(context, NULL, 0) != 0)
+        return VK_ERROR_DEVICE_LOST;
+    VkSparseMemoryBind *binds = calloc(count, sizeof(*binds));
+    if (!binds)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0; i < count; ++i) {
+        const CudaVkSparseBinding *binding = &bindings[i];
+        CudaVkSparseMemory *mem = binding->memory;
+        if (mem && (mem->context != context || binding->size > mem->size ||
+                    !(buffer->sparse_memory_types & (1u << mem->memory_type)))) {
+            free(binds);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        binds[i] = (VkSparseMemoryBind){
+            .resourceOffset = binding->offset,
+            .size = binding->size,
+            .memory = mem ? mem->memory : VK_NULL_HANDLE,
+        };
+    }
+    VkSparseBufferMemoryBindInfo buffer_bind = {
+        .buffer = buffer->buffer, .bindCount = count, .pBinds = binds,
+    };
+    VkBindSparseInfo info = {
+        .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+        .bufferBindCount = 1, .pBufferBinds = &buffer_bind,
+    };
+    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence;
+    VkResult result = context->vk.CreateFence(context->device, &fence_info, NULL, &fence);
+    if (result == VK_SUCCESS) {
+        result = context->vk.QueueBindSparse(context->queue, 1, &info, fence);
+        if (result == VK_SUCCESS)
+            result = context->vk.WaitForFences(context->device, 1, &fence, VK_TRUE,
+                                               CUDA_VK_WAIT_NS);
+        /* A failed bind can have modified only part of the batch. */
+        if (result == VK_SUCCESS)
+            context->vk.DestroyFence(context->device, fence, NULL);
+        else
+            context->poisoned = 1;
+    }
+    free(binds);
     return result;
 }
 
@@ -2192,6 +2379,15 @@ cuda_vk_buffer_upload(CudaVkBuffer *buffer,
     if (buffer->context->poisoned || buffer->context->destroy_requested)
         return context_unavailable_error(buffer->context, error, error_capacity);
 
+
+    if (buffer->sparse_memory_types) {
+        uint64_t serial;
+        int result = cuda_vk_buffer_upload_async(buffer, offset, source, size, &serial,
+                                                error, error_capacity);
+        return result == 0 ? cuda_vk_wait_serial(buffer->context, serial, error, error_capacity)
+                           : result;
+    }
+
     if (size != 0 &&
         cuda_vk_synchronize(buffer->context, error, error_capacity) != 0)
         return -1;
@@ -2224,6 +2420,13 @@ cuda_vk_buffer_download(CudaVkBuffer *buffer,
         return set_error(error, error_capacity, "download range is outside the Vulkan buffer");
     if (buffer->context->poisoned || buffer->context->destroy_requested)
         return context_unavailable_error(buffer->context, error, error_capacity);
+
+
+    if (buffer->sparse_memory_types) {
+        uint64_t serial;
+        return size == 0 ? 0 : cuda_vk_buffer_download_staged(buffer, offset, destination, size,
+                                                              &serial, error, error_capacity);
+    }
 
     if (size != 0 &&
         cuda_vk_synchronize(buffer->context, error, error_capacity) != 0)
@@ -2267,6 +2470,15 @@ cuda_vk_buffer_copy(CudaVkBuffer *destination,
     if (size == 0 ||
         (destination == source && destination_offset == source_offset))
         return 0;
+
+    if (source->sparse_memory_types || destination->sparse_memory_types) {
+        uint64_t serial;
+        int result = cuda_vk_buffer_copy_async(destination, destination_offset, source,
+                                              source_offset, size, &serial, error, error_capacity);
+        return result == 0 ? cuda_vk_wait_serial(context, serial, error, error_capacity)
+                           : result;
+    }
+
     if (cuda_vk_synchronize(context, error, error_capacity) != 0)
         return -1;
 
@@ -2322,6 +2534,15 @@ cuda_vk_buffer_fill(CudaVkBuffer *buffer,
         return context_unavailable_error(buffer->context, error, error_capacity);
     if (size == 0)
         return 0;
+
+    if (buffer->sparse_memory_types) {
+        uint64_t serial;
+        int result = cuda_vk_buffer_fill_async(buffer, offset, value, size, &serial,
+                                              error, error_capacity);
+        return result == 0 ? cuda_vk_wait_serial(buffer->context, serial, error, error_capacity)
+                           : result;
+    }
+
     if (cuda_vk_synchronize(buffer->context, error, error_capacity) != 0)
         return -1;
 

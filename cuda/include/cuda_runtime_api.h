@@ -60,6 +60,7 @@ typedef enum cudaError {
     cudaErrorNotReady = 600,
     cudaErrorInvalidResourceHandle = 400,
     cudaErrorIllegalState = 401,
+    cudaErrorLossyQuery = 402,
     cudaErrorPeerAccessAlreadyEnabled = 704,
     cudaErrorPeerAccessNotEnabled = 705,
     cudaErrorDeviceUninitialized = 201,
@@ -99,6 +100,8 @@ static_assert(cudaErrorInvalidConfiguration == 9,
 static_assert(cudaErrorPeerAccessAlreadyEnabled == 704 &&
               cudaErrorPeerAccessNotEnabled == 705,
               "CUDA Runtime peer access error ABI");
+static_assert(cudaErrorLossyQuery == 402,
+              "CUDA Runtime cudaErrorLossyQuery ABI");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(cudaErrorNotReady == 600, "CUDA Runtime cudaErrorNotReady ABI");
 _Static_assert(cudaErrorInvalidConfiguration == 9,
@@ -106,6 +109,8 @@ _Static_assert(cudaErrorInvalidConfiguration == 9,
 _Static_assert(cudaErrorPeerAccessAlreadyEnabled == 704 &&
                cudaErrorPeerAccessNotEnabled == 705,
                "CUDA Runtime peer access error ABI");
+_Static_assert(cudaErrorLossyQuery == 402,
+               "CUDA Runtime cudaErrorLossyQuery ABI");
 #endif
 
 typedef enum cudaMemcpyKind {
@@ -838,6 +843,38 @@ cudaError_t CUDARTAPI cudaGraphGetEdges(cudaGraph_t graph, cudaGraphNode_t *from
                                         cudaGraphNode_t *to, size_t *count);
 cudaError_t CUDARTAPI cudaGraphGetEdges_v2(cudaGraph_t graph, cudaGraphNode_t *from, cudaGraphNode_t *to,
     cudaGraphEdgeData *edge_data, size_t *count);
+cudaError_t CUDARTAPI cudaGraphNodeGetDependencies(cudaGraphNode_t node,
+                                                    cudaGraphNode_t *dependencies,
+                                                    size_t *count);
+cudaError_t CUDARTAPI cudaGraphNodeGetDependencies_v2(cudaGraphNode_t node,
+                                                       cudaGraphNode_t *dependencies,
+                                                       cudaGraphEdgeData *edge_data,
+                                                       size_t *count);
+cudaError_t CUDARTAPI cudaGraphNodeGetDependentNodes(cudaGraphNode_t node,
+                                                      cudaGraphNode_t *dependents,
+                                                      size_t *count);
+cudaError_t CUDARTAPI cudaGraphNodeGetDependentNodes_v2(cudaGraphNode_t node,
+                                                         cudaGraphNode_t *dependents,
+                                                         cudaGraphEdgeData *edge_data,
+                                                         size_t *count);
+cudaError_t CUDARTAPI cudaGraphAddDependencies(cudaGraph_t graph,
+                                                const cudaGraphNode_t *from,
+                                                const cudaGraphNode_t *to,
+                                                size_t count);
+cudaError_t CUDARTAPI cudaGraphAddDependencies_v2(cudaGraph_t graph,
+                                                   const cudaGraphNode_t *from,
+                                                   const cudaGraphNode_t *to,
+                                                   const cudaGraphEdgeData *edge_data,
+                                                   size_t count);
+cudaError_t CUDARTAPI cudaGraphRemoveDependencies(cudaGraph_t graph,
+                                                   const cudaGraphNode_t *from,
+                                                   const cudaGraphNode_t *to,
+                                                   size_t count);
+cudaError_t CUDARTAPI cudaGraphRemoveDependencies_v2(cudaGraph_t graph,
+                                                      const cudaGraphNode_t *from,
+                                                      const cudaGraphNode_t *to,
+                                                      const cudaGraphEdgeData *edge_data,
+                                                      size_t count);
 cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v3(cudaStream_t stream, enum cudaStreamCaptureStatus *status,
     unsigned long long *id, cudaGraph_t *graph, const cudaGraphNode_t **dependencies,
     const cudaGraphEdgeData **edge_data, size_t *count);

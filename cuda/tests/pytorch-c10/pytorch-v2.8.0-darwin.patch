@@ -11,7 +11,193 @@
    endif()
 --- a/c10/cuda/CUDACachingAllocator.cpp
 +++ b/c10/cuda/CUDACachingAllocator.cpp
-@@ -1705,6 +1705,10 @@
+@@ -21,6 +21,22 @@
+ #include <sys/syscall.h>
+ #include <sys/types.h>
+ #include <unistd.h>
++#elif defined(PYTORCH_C10_NVK_VMM)
++#include <cuda.h>
++#include <unistd.h>
++
++extern "C" CUresult nvkCudaDeviceGetMaxAllocationSize(size_t*, CUdevice);
++
++#define C10_CUDA_DRIVER_CHECK(expr)                                    \
++  do {                                                                 \
++    const CUresult result = (expr);                                    \
++    if (result != CUDA_SUCCESS) {                                      \
++      const char* message = nullptr;                                   \
++      cuGetErrorString(result, &message);                               \
++      TORCH_CHECK(false, "CUDA Driver error ", static_cast<int>(result), \
++                  ": ", message ? message : #expr);                    \
++    }                                                                  \
++  } while (0)
+ #endif
+
+ #include <c10/util/Exception.h>
+@@ -273,7 +289,12 @@
+   SegmentRange(void* p, size_t s) : ptr(static_cast<char*>(p)), size(s) {}
+ };
+
+-#if !defined(USE_ROCM) && defined(PYTORCH_C10_DRIVER_API_SUPPORTED)
++#if !defined(USE_ROCM) && (defined(PYTORCH_C10_DRIVER_API_SUPPORTED) || defined(PYTORCH_C10_NVK_VMM))
++#if defined(PYTORCH_C10_NVK_VMM)
++#define C10_VMM_CALL(name) name
++#else
++#define C10_VMM_CALL(name) DriverAPI::get()->name##_
++#endif
+
+ /*
+ Note [Expandable Segments]
+@@ -388,7 +409,13 @@
+     // This allows for some cases where we have to unmap pages earlier in the
+     // segment to put them at the end.
+     max_handles_ = numSegments(prop.totalGlobalMem + prop.totalGlobalMem / 8);
+-    C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuMemAddressReserve_(
++#if defined(PYTORCH_C10_NVK_VMM)
++    size_t limit = 0;
++    C10_CUDA_DRIVER_CHECK(nvkCudaDeviceGetMaxAllocationSize(&limit, device_));
++    max_handles_ = std::min(max_handles_, limit / segment_size_);
++    TORCH_CHECK(max_handles_ > 0, "NVK sparse allocation limit is smaller than one segment");
++#endif
++    C10_CUDA_DRIVER_CHECK(C10_VMM_CALL(cuMemAddressReserve)(
+         &ptr_, segment_size_ * max_handles_, 0ULL, 0, 0ULL));
+   }
+   ExpandableSegment(const ExpandableSegment&) = delete;
+@@ -409,6 +436,7 @@
+       return rangeFromHandles(begin, end);
+     }
+
++#if !defined(PYTORCH_C10_NVK_VMM)
+     // if the handle type is not specified, try to use fabric handle first.
+     // if it fails, use posix file handle
+     if (CUDAAllocatorConfig::expandable_segments_handle_type() ==
+@@ -425,6 +453,7 @@
+       return map(range);
+     }
+
++#endif
+     while (end > handles_.size()) {
+       handles_.emplace_back(std::nullopt);
+     }
+@@ -433,7 +462,7 @@
+       CUmemGenericAllocationHandle handle = 0;
+       CUmemAllocationProp prop = {};
+       prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+-#ifndef FBCODE_CAFFE2
++#if !defined(FBCODE_CAFFE2) && !defined(PYTORCH_C10_NVK_VMM)
+       if (CUDAAllocatorConfig::expandable_segments_handle_type() !=
+           Expandable_Segments_Handle_Type::FABRIC_HANDLE) {
+         prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+@@ -442,7 +471,7 @@
+       }
+ #endif
+       int flag = 0;
+-      C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuDeviceGetAttribute_(
++      C10_CUDA_DRIVER_CHECK(C10_VMM_CALL(cuDeviceGetAttribute)(
+           &flag,
+           CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED,
+           device_));
+@@ -452,14 +481,14 @@
+       // NOLINTNEXTLINE(bugprone-signed-char-misuse)
+       prop.location.id = static_cast<int>(device_);
+       auto status =
+-          DriverAPI::get()->cuMemCreate_(&handle, segment_size_, &prop, 0);
++          C10_VMM_CALL(cuMemCreate)(&handle, segment_size_, &prop, 0);
+       if (status != CUDA_SUCCESS) {
+         if (status == CUDA_ERROR_OUT_OF_MEMORY) {
+           for (auto j : c10::irange(begin, i)) {
+             // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+             auto h = handles_.at(j).value();
+             handles_.at(j) = std::nullopt;
+-            C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuMemRelease_(h.handle));
++            C10_CUDA_DRIVER_CHECK(C10_VMM_CALL(cuMemRelease)(h.handle));
+           }
+           trimHandles();
+           return rangeFromHandles(begin, begin);
+@@ -498,6 +527,16 @@
+     return rangeFromHandles(begin, end);
+   }
+
++#if defined(PYTORCH_C10_NVK_VMM)
++  SegmentRange share(SegmentRange, std::ostream&) {
++    TORCH_CHECK_NOT_IMPLEMENTED(false, "CUDA IPC memory sharing is unavailable on NVK.");
++  }
++
++  static std::unique_ptr<ExpandableSegment> fromShared(
++      c10::DeviceIndex, std::vector<c10::DeviceIndex>, std::istream&) {
++    TORCH_CHECK_NOT_IMPLEMENTED(false, "CUDA IPC memory sharing is unavailable on NVK.");
++  }
++#else
+   // Setup IPC sharing for range.
+   // Returns the (larger) range that was actually shared.
+   // Serializes data to std::ostream that can be passed to the
+@@ -581,7 +620,7 @@
+           for (auto& h : segment->handles_) {
+             C10_CUDA_DRIVER_CHECK(
+                 // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+-                DriverAPI::get()->cuMemRelease_(h.value().handle));
++                C10_VMM_CALL(cuMemRelease)(h.value().handle));
+             h = std::nullopt;
+           }
+           TORCH_CHECK(
+@@ -620,6 +659,8 @@
+     return segment;
+   }
+
++#endif
++
+   char* ptr() const {
+     // NOLINTNEXTLINE(performance-no-int-to-ptr)
+     return reinterpret_cast<char*>(ptr_);
+@@ -638,7 +679,7 @@
+   ~ExpandableSegment() {
+     forEachAllocatedRange(
+         [&](size_t begin, size_t end) { unmapHandles(begin, end); });
+-    C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuMemAddressFree_(
++    C10_CUDA_DRIVER_CHECK(C10_VMM_CALL(cuMemAddressFree)(
+         ptr_, segment_size_ * max_handles_));
+   }
+
+@@ -649,13 +690,13 @@
+     // NOLINTNEXTLINE(bugprone-signed-char-misuse)
+     desc.location.id = static_cast<int>(device);
+     desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+-    C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuMemSetAccess_(
++    C10_CUDA_DRIVER_CHECK(C10_VMM_CALL(cuMemSetAccess)(
+         ptr_ + begin * segment_size_, (end - begin) * segment_size_, &desc, 1));
+   }
+
+   void mapAndSetAccess(size_t begin, size_t end) {
+     for (auto i : c10::irange(begin, end)) {
+-      C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuMemMap_(
++      C10_CUDA_DRIVER_CHECK(C10_VMM_CALL(cuMemMap)(
+           ptr_ + i * segment_size_,
+           segment_size_,
+           0,
+@@ -687,12 +728,12 @@
+       // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+       Handle h = handles_.at(i).value();
+       handles_.at(i) = std::nullopt;
+-      C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuMemUnmap_(
++      C10_CUDA_DRIVER_CHECK(C10_VMM_CALL(cuMemUnmap)(
+           ptr_ + segment_size_ * i, segment_size_));
+       if (h.shareable_handle) {
+         close(std::get<int>(*h.shareable_handle));
+       }
+-      C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuMemRelease_(h.handle));
++      C10_CUDA_DRIVER_CHECK(C10_VMM_CALL(cuMemRelease)(h.handle));
+     }
+     trimHandles();
+   }
+@@ -746,6 +787,7 @@
+   // to the device where the physical memory lives (device_).
+   std::vector<c10::DeviceIndex> peers_;
+ };
++#undef C10_VMM_CALL
+ #else
+ struct ExpandableSegment {
+   ExpandableSegment(
+@@ -1705,6 +1747,10 @@
    }
 
    ShareableHandle shareIpcHandle(Block* block) {
@@ -22,7 +208,7 @@
      std::lock_guard<std::recursive_mutex> lock(mutex);
      std::ostringstream ss;
      ss.put(SHAREABLE_HANDLE_VERSION);
-@@ -1726,6 +1730,7 @@
+@@ -1726,6 +1772,7 @@
        offset = (char*)block->ptr - (char*)full_range.ptr;
      }
      return ShareableHandle{offset, ss.str()};
@@ -30,7 +216,7 @@
    }
 
    void recordStream(Block* block, cuda::CUDAStream stream) {
-@@ -4020,10 +4025,14 @@
+@@ -4020,10 +4067,14 @@
        } // otherwise this is coming from an old pytorch where it has to be a raw
          // SHARABLE_CUDA_MALLOC
        if (type == SHAREABLE_CUDA_MALLOC) {
@@ -45,7 +231,7 @@
        } else if (type == SHAREABLE_CUDA_EXPANDABLE_SEGMENT) {
          expandable_segment_ =
              ExpandableSegment::fromShared(device, allocator.peers(), ss)
-@@ -4040,11 +4049,13 @@
+@@ -4040,11 +4091,13 @@
      // This replicates the previous behavior of this map when it
      // stored raw cuda_ipc_ptr_ handles.
      void clear() {
@@ -59,6 +245,17 @@
        if (expandable_segment_) {
          delete expandable_segment_;
          expandable_segment_ = nullptr;
+--- a/c10/cuda/CUDAAllocatorConfig.h
++++ b/c10/cuda/CUDAAllocatorConfig.h
+@@ -30,7 +30,7 @@
+   }
+
+   static bool expandable_segments() {
+-#ifndef PYTORCH_C10_DRIVER_API_SUPPORTED
++#if !defined(PYTORCH_C10_DRIVER_API_SUPPORTED) && !defined(PYTORCH_C10_NVK_VMM)
+     if (instance().m_expandable_segments) {
+       TORCH_WARN_ONCE("expandable_segments not supported on this platform")
+     }
 --- a/c10/cuda/CUDAStream.h
 +++ b/c10/cuda/CUDAStream.h
 @@ -185,6 +185,10 @@

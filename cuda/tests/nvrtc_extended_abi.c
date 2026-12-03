@@ -19,8 +19,47 @@ int main(int argc, char **argv)
     nvrtcResult (*get_pch_status)(nvrtcProgram) = nvrtcGetPCHCreateStatus;
     nvrtcResult (*get_pch_required_size)(nvrtcProgram, size_t *) =
         nvrtcGetPCHHeapSizeRequired;
+    nvrtcResult (*get_pch_heap_size)(size_t *) = nvrtcGetPCHHeapSize;
+    nvrtcResult (*set_pch_heap_size)(size_t) = nvrtcSetPCHHeapSize;
     size_t size = 0;
-
+    size_t default_heap_size = 0;
+    if (get_pch_heap_size(NULL) != NVRTC_ERROR_INVALID_INPUT) {
+        fputs("NVRTC global PCH getter accepted a null output\n", stderr);
+        return 1;
+    }
+    const size_t requested_heap_size = 8u * 1024u * 1024u;
+    size_t configured_heap_size = 0;
+    if (compile_optixir) {
+        if (get_pch_heap_size(&default_heap_size) != NVRTC_SUCCESS) {
+            fputs("NVRTC global PCH getter could not read the worker default\n",
+                  stderr);
+            return 1;
+        }
+        if (set_pch_heap_size(0) != NVRTC_SUCCESS) {
+            fputs("NVRTC global PCH heap could not be disabled\n", stderr);
+            return 1;
+        }
+        size = SIZE_MAX;
+        if (get_pch_heap_size(&size) != NVRTC_SUCCESS || size != 0) {
+            fputs("NVRTC global PCH heap disable policy did not persist\n",
+                  stderr);
+            return 1;
+        }
+        if (set_pch_heap_size(requested_heap_size) != NVRTC_SUCCESS) {
+            fputs("NVRTC global PCH heap could not be resized\n", stderr);
+            return 1;
+        }
+        size = 0;
+        if (get_pch_heap_size(&size) != NVRTC_SUCCESS ||
+            size < requested_heap_size) {
+            fprintf(stderr,
+                    "NVRTC global PCH heap did not retain its requested "
+                    "minimum (requested=%zu, actual=%zu)\n",
+                    requested_heap_size, size);
+            return 1;
+        }
+        configured_heap_size = size;
+    }
     if (get_optixir_size(NULL, &size) != NVRTC_ERROR_INVALID_PROGRAM ||
         get_optixir(NULL, (char *)&size) != NVRTC_ERROR_INVALID_PROGRAM ||
         get_pch_status(NULL) != NVRTC_ERROR_INVALID_PROGRAM ||
@@ -91,8 +130,18 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    if (compile_optixir &&
+        set_pch_heap_size(default_heap_size) != NVRTC_SUCCESS) {
+        fputs("NVRTC global PCH heap could not restore its original size\n",
+              stderr);
+        return 1;
+    }
+
+    if (compile_optixir)
+        printf("NVRTC PCH heap worker default=%zu configured=%zu\n",
+               default_heap_size, configured_heap_size);
     puts(compile_optixir
-             ? "PASS NVRTC OptiX IR API compile and artifact read (no GPU launch)"
-             : "PASS NVRTC OptiX IR and PCH query ABI (no compile or GPU call)");
+             ? "PASS NVRTC OptiX IR and process-wide PCH heap APIs (no GPU launch)"
+             : "PASS NVRTC OptiX IR and PCH null-input ABI (no vendor worker)");
     return 0;
 }

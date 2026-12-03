@@ -43,6 +43,8 @@ struct nvk_nvrtc_compile_request {
     bool program_name_is_null;
     const char *source;
     size_t source_size;
+    /* Host-cached NVRTC process-global policy, reapplied by each worker. */
+    size_t pch_heap_size;
     const struct nvk_nvrtc_header_input *headers;
     size_t header_count;
     const char *const *options;
@@ -57,7 +59,9 @@ enum nvk_nvrtc_operation {
     NVK_NVRTC_OPERATION_QUERY_VERSION = 0,
     NVK_NVRTC_OPERATION_COMPILE = 1,
     NVK_NVRTC_OPERATION_ADD_NAME_EXPRESSION = 2,
-    NVK_NVRTC_OPERATION_QUERY_SUPPORTED_ARCHS = 3
+    NVK_NVRTC_OPERATION_QUERY_SUPPORTED_ARCHS = 3,
+    NVK_NVRTC_OPERATION_QUERY_PCH_HEAP_SIZE = 4,
+    NVK_NVRTC_OPERATION_SET_PCH_HEAP_SIZE = 5
 };
 
 enum nvk_nvrtc_transport_status {
@@ -111,6 +115,7 @@ struct nvk_nvrtc_reply {
     nvrtcResult pch_create_status;
     nvrtcResult pch_heap_size_required_status;
     size_t pch_heap_size_required;
+    size_t pch_heap_size;
     nvrtcResult log_status;
     nvrtcResult log_get_status;
     char *log;
@@ -125,6 +130,11 @@ nvk_nvrtc_backend_query_version(struct nvk_nvrtc_reply *reply);
 
 enum nvk_nvrtc_transport_status
 nvk_nvrtc_backend_query_supported_archs(struct nvk_nvrtc_reply *reply);
+enum nvk_nvrtc_transport_status
+nvk_nvrtc_backend_query_pch_heap_size(struct nvk_nvrtc_reply *reply);
+enum nvk_nvrtc_transport_status
+nvk_nvrtc_backend_set_pch_heap_size(size_t size,
+                                    struct nvk_nvrtc_reply *reply);
 
 enum nvk_nvrtc_transport_status
 nvk_nvrtc_backend_compile(const struct nvk_nvrtc_compile_request *request,

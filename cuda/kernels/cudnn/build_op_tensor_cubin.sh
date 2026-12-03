@@ -36,4 +36,13 @@ SM_FLAG=$(od -An -j48 -N1 -tx1 "$OUTPUT" | tr -d ' \n')
     exit 1
 }
 
+PYTHON="${PYTHON:-python3}"
+VERIFY="$SCRIPT_DIR/../cublaslt/verify_cubin.py"
+"$PYTHON" "$VERIFY" --entry nvk_cudnn_op_tensor_f32 --parameter-size 136 \
+    --ptx "$PTX_INPUT" --cubin "$OUTPUT"
+"$PYTHON" "$VERIFY" --entry nvk_cudnn_tensor_fill_f32 --parameter-size 64 \
+    --ptx "$PTX_INPUT" --cubin "$OUTPUT"
+"$PYTHON" "$VERIFY" --entry nvk_cudnn_tensor_update_f32 --parameter-size 96 \
+    --ptx "$PTX_INPUT" --cubin "$OUTPUT"
+
 shasum -a 256 "$OUTPUT"

@@ -729,6 +729,19 @@ static float epilogue_bias_value(int batch, int row)
     return (float)(((batch * 11 + row * 3) % 17) - 8) / 8.0f;
 }
 
+static int epilogue_uses_bias(uint32_t epilogue)
+{
+    return epilogue == CUBLASLT_EPILOGUE_BIAS ||
+           epilogue == CUBLASLT_EPILOGUE_RELU_BIAS ||
+           epilogue == CUBLASLT_EPILOGUE_GELU_BIAS;
+}
+
+static int epilogue_uses_relu(uint32_t epilogue)
+{
+    return epilogue == CUBLASLT_EPILOGUE_RELU ||
+           epilogue == CUBLASLT_EPILOGUE_RELU_BIAS;
+}
+
 static int run_epilogue_case(cublasLtHandle_t handle, cudaStream_t stream,
                              const EpilogueCase *c)
 {
@@ -780,7 +793,12 @@ static int run_epilogue_case(cublasLtHandle_t handle, cudaStream_t stream,
     const size_t element_c = element_size(c->output_type);
     const float alpha = c->alpha, beta = c->beta;
     const size_t bias_offset = GUARD_ELEMENTS * element_size(c->bias_type);
-    const int is_biased = c->epilogue == CUBLASLT_EPILOGUE_GELU_BIAS;
+    const int is_biased = epilogue_uses_bias(c->epilogue);
+    const int is_relu = epilogue_uses_relu(c->epilogue);
+    const int is_gelu = c->epilogue == CUBLASLT_EPILOGUE_GELU ||
+                        c->epilogue == CUBLASLT_EPILOGUE_GELU_BIAS;
+    int saw_negative_relu_input = 0;
+    int saw_nonnegative_relu_input = 0;
 
     if (!host_a || !host_b || !host_c || !host_d || !host_bias ||
         !check_a || !check_b || !check_c || !check_bias) {
@@ -873,7 +891,7 @@ static int run_epilogue_case(cublasLtHandle_t handle, cudaStream_t stream,
     uint32_t epilogue = c->epilogue;
     if (!check_blas(cublasLtMatmulDescSetAttribute(
                         op, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue,
-                        sizeof(epilogue)), "set GELU epilogue"))
+                        sizeof(epilogue)), "set matmul epilogue"))
         goto cleanup;
     if (is_biased) {
         cublasStatus_t missing_bias = cublasLtMatmulAlgoGetHeuristic(
@@ -907,7 +925,7 @@ static int run_epilogue_case(cublasLtHandle_t handle, cudaStream_t stream,
     if (!check_blas(cublasLtMatmulAlgoGetHeuristic(
                         handle, op, a_layout, b_layout, c_layout, d_layout,
                         preference, 1, &result, &result_count),
-                    "GELU heuristic") ||
+                    "epilogue heuristic") ||
         result_count != 1 || result.state != CUBLAS_STATUS_SUCCESS ||
         result.workspaceSize != 0) {
         fprintf(stderr, "%s: expected one zero-workspace algorithm, got count=%d state=%s workspace=%zu\n",
@@ -923,13 +941,13 @@ static int run_epilogue_case(cublasLtHandle_t handle, cudaStream_t stream,
                        &beta,
                        (char *)device_c + GUARD_ELEMENTS * element_c, c_layout,
                        (char *)device_d + GUARD_ELEMENTS * element_c, d_layout,
-                       &result.algo, NULL, 0, stream), "GELU matmul") ||
-        !check_cuda(cudaStreamSynchronize(stream), "GELU stream sync") ||
-        !check_cuda(cudaMemcpy(host_d, device_d, d_bytes, cudaMemcpyDeviceToHost), "download GELU D") ||
-        !check_cuda(cudaMemcpy(check_a, device_a, a_bytes, cudaMemcpyDeviceToHost), "download GELU A") ||
-        !check_cuda(cudaMemcpy(check_b, device_b, b_bytes, cudaMemcpyDeviceToHost), "download GELU B") ||
-        !check_cuda(cudaMemcpy(check_c, device_c, c_bytes, cudaMemcpyDeviceToHost), "download GELU C") ||
-        !check_cuda(cudaMemcpy(check_bias, device_bias, bias_bytes, cudaMemcpyDeviceToHost), "download GELU bias"))
+                       &result.algo, NULL, 0, stream), "epilogue matmul") ||
+        !check_cuda(cudaStreamSynchronize(stream), "epilogue stream sync") ||
+        !check_cuda(cudaMemcpy(host_d, device_d, d_bytes, cudaMemcpyDeviceToHost), "download epilogue D") ||
+        !check_cuda(cudaMemcpy(check_a, device_a, a_bytes, cudaMemcpyDeviceToHost), "download epilogue A") ||
+        !check_cuda(cudaMemcpy(check_b, device_b, b_bytes, cudaMemcpyDeviceToHost), "download epilogue B") ||
+        !check_cuda(cudaMemcpy(check_c, device_c, c_bytes, cudaMemcpyDeviceToHost), "download epilogue C") ||
+        !check_cuda(cudaMemcpy(check_bias, device_bias, bias_bytes, cudaMemcpyDeviceToHost), "download epilogue bias"))
         goto cleanup;
     if (memcmp(host_a, check_a, a_bytes) != 0 ||
         memcmp(host_b, check_b, b_bytes) != 0 ||
@@ -963,8 +981,16 @@ static int run_epilogue_case(cublasLtHandle_t handle, cudaStream_t stream,
                                   matrix_index(c->order, ldd, row, col);
                 float value = c->alpha * sum +
                     c->beta * load_value(host_c, c->output_type, ci) + bias_value;
-                if (c->epilogue == CUBLASLT_EPILOGUE_GELU || is_biased)
+                if (is_gelu)
                     value = 0.5f * value * (1.0f + erff(value * 0.7071067811865475f));
+                else if (is_relu) {
+                    if (value < 0.0f)
+                        saw_negative_relu_input = 1;
+                    else
+                        saw_nonnegative_relu_input = 1;
+                    if (value < 0.0f)
+                        value = 0.0f;
+                }
                 const float actual = load_value(host_d, c->output_type, di);
                 const float tolerance = c->output_type == CUDA_R_32F ? 6.0e-5f :
                     (c->output_type == CUDA_R_16F ? 2.5e-3f : 1.5e-2f);
@@ -975,6 +1001,11 @@ static int run_epilogue_case(cublasLtHandle_t handle, cudaStream_t stream,
                 }
             }
         }
+    }
+    if (is_relu && (!saw_negative_relu_input || !saw_nonnegative_relu_input)) {
+        fprintf(stderr, "%s: input values did not exercise both ReLU branches\n",
+                c->name);
+        goto cleanup;
     }
     for (size_t index = 0; index < d_count; index++) {
         int active = 0;
@@ -996,8 +1027,7 @@ static int run_epilogue_case(cublasLtHandle_t handle, cudaStream_t stream,
             goto cleanup;
         }
     }
-    puts(is_biased ? "PASS cuBLASLt GELU_BIAS alpha/beta/type/layout/batch" :
-                     "PASS cuBLASLt GELU alpha/beta/type/layout");
+    printf("PASS cuBLASLt %s alpha/beta/type/layout/batch\n", c->name);
     passed = 1;
 
 cleanup:
@@ -1072,6 +1102,33 @@ int main(void)
         },
     };
     EpilogueCase epilogue_cases[] = {
+        {
+            .name = "relu-f32-row-major",
+            .m = 7, .n = 5, .k = 4, .batches = 1,
+            .order = CUBLASLT_ORDER_ROW,
+            .input_type = CUDA_R_32F, .output_type = CUDA_R_32F,
+            .bias_type = CUDA_R_32F, .epilogue = CUBLASLT_EPILOGUE_RELU,
+            .alpha = -0.83f, .beta = 0.37f,
+        },
+        {
+            .name = "bias-f16-row-major-batched",
+            .m = 7, .n = 5, .k = 4, .batches = 2,
+            .order = CUBLASLT_ORDER_ROW,
+            .input_type = CUDA_R_16F, .output_type = CUDA_R_16F,
+            .bias_type = CUDA_R_16F,
+            .epilogue = CUBLASLT_EPILOGUE_BIAS,
+            .bias_batch_stride = 10,
+            .alpha = 0.67f, .beta = -0.42f,
+        },
+        {
+            .name = "relu-bias-bf16-column-major-broadcast",
+            .m = 7, .n = 5, .k = 4, .batches = 2,
+            .order = CUBLASLT_ORDER_COL,
+            .input_type = CUDA_R_16BF, .output_type = CUDA_R_16BF,
+            .bias_type = CUDA_R_16BF,
+            .epilogue = CUBLASLT_EPILOGUE_RELU_BIAS,
+            .alpha = 0.91f, .beta = -0.23f,
+        },
         {
             .name = "gelu-f32-column-major",
             .m = 7, .n = 5, .k = 4, .batches = 1,

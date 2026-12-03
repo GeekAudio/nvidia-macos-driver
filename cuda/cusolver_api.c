@@ -5,6 +5,7 @@
 #include "kernels/cusolver/cholesky_abi.h"
 #include "kernels/cusolver/geqrf_abi.h"
 #include "kernels/cusolver/lu_abi.h"
+#include "kernels/cusolver/orgqr_abi.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -18,11 +19,12 @@
 
 enum solver_kernel {
     FACTOR_F32, FACTOR_F64, SOLVE_F32, SOLVE_F64, QR_F32, QR_F64,
+    QR_COPY_F32, QR_COPY_F64, QR_ORGQR_F32, QR_ORGQR_F64,
     SOLVER_KERNEL_COUNT
 };
 
 enum solver_image {
-    CHOLESKY_IMAGE, LU_IMAGE, QR_IMAGE, SOLVER_IMAGE_COUNT
+    CHOLESKY_IMAGE, LU_IMAGE, QR_IMAGE, ORGQR_IMAGE, SOLVER_IMAGE_COUNT
 };
 
 static const struct {
@@ -44,6 +46,12 @@ static const struct {
     [QR_IMAGE] = {
         "NVK_CUSOLVER_GEQRF_CUBIN", "geqrf.sm_86.cubin", NVK_CUSOLVER_GEQRF_THREADS,
         {NULL, NULL, NULL, NULL, "nvk_cusolver_sgeqrf", "nvk_cusolver_dgeqrf"}
+    },
+    [ORGQR_IMAGE] = {
+        "NVK_CUSOLVER_ORGQR_CUBIN", "orgqr.sm_86.cubin", NVK_CUSOLVER_ORGQR_THREADS,
+        {NULL, NULL, NULL, NULL, NULL, NULL,
+         "nvk_cusolver_sorgqr_copy", "nvk_cusolver_dorgqr_copy",
+         "nvk_cusolver_sorgqr", "nvk_cusolver_dorgqr"}
     }
 };
 
@@ -959,3 +967,140 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##geqrf( \
 DEFINE_REAL_GEQRF(S, float, CUDA_R_32F)
 DEFINE_REAL_GEQRF(D, double, CUDA_R_64F)
 #undef DEFINE_REAL_GEQRF
+
+static int orgqr_shape_error(int m, int n, int k, int lda)
+{
+    if (m < 0)
+        return 2;
+    if (n < 0 || n > m)
+        return 3;
+    if (k < 0 || k > n)
+        return 4;
+    if (lda < (m ? m : 1))
+        return 6;
+    return 0;
+}
+
+static bool orgqr_workspace_elements(int m, int k, size_t *elements)
+{
+    if (m && (size_t)k > SIZE_MAX / (size_t)m)
+        return false;
+    *elements = (size_t)m * (size_t)k;
+    return *elements <= INT_MAX;
+}
+
+static cusolverStatus_t orgqr_buffer_size(cusolverDnHandle_t handle,
+                                          int m, int n, int k, int lda,
+                                          int *lwork)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    if (orgqr_shape_error(m, n, k, lda))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    size_t elements = 0;
+    if (!orgqr_workspace_elements(m, k, &elements))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    *lwork = (int)elements;
+    return CUSOLVER_STATUS_SUCCESS;
+}
+
+static cusolverStatus_t orgqr(cusolverDnHandle_t handle, int m, int n, int k,
+                              void *a, int lda, const void *tau,
+                              void *workspace, int lwork, cudaDataType type,
+                              int *info)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    const int argument = orgqr_shape_error(m, n, k, lda);
+    if (argument)
+        return invalid_argument(handle, info, argument, a, tau, workspace);
+    if (lwork < 0)
+        return invalid_argument(handle, info, 9, a, tau, workspace);
+
+    const size_t width = scalar_width(type);
+    if (!width)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+    if (!device_span(info, sizeof(*info), _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    size_t required_elements = 0;
+    if (!orgqr_workspace_elements(m, k, &required_elements) ||
+        (size_t)lwork < required_elements)
+        return invalid_argument(handle, info, 9, a, tau, workspace);
+
+    size_t matrix_bytes = 0;
+    size_t tau_bytes = 0;
+    if (m && n && !matrix_span(a, m, n, lda, width, &matrix_bytes))
+        return invalid_argument(handle, info, 5, a, tau, workspace);
+    if (k) {
+        tau_bytes = (size_t)k * width;
+        if (!device_span(tau, tau_bytes, width))
+            return invalid_argument(handle, info, 7, a, tau, workspace);
+    }
+    const size_t workspace_bytes = (size_t)lwork * width;
+    if (!device_span(workspace, workspace_bytes, width))
+        return invalid_argument(handle, info, 8, a, tau, workspace);
+    if (overlaps(a, matrix_bytes, tau, tau_bytes) ||
+        overlaps(info, sizeof(*info), a, matrix_bytes) ||
+        overlaps(info, sizeof(*info), tau, tau_bytes) ||
+        overlaps(info, sizeof(*info), workspace, workspace_bytes) ||
+        overlaps(workspace, workspace_bytes, a, matrix_bytes) ||
+        overlaps(workspace, workspace_bytes, tau, tau_bytes))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    if (required_elements) {
+        nvk_cusolver_orgqr_copy_params copy_params = {
+            .source = (uintptr_t)a,
+            .destination = (uintptr_t)workspace,
+            .rows = (uint32_t)m,
+            .columns = (uint32_t)k,
+            .lda = (uint32_t)lda
+        };
+        const unsigned int copy_blocks = (unsigned int)(
+            (required_elements + NVK_CUSOLVER_ORGQR_THREADS - 1) /
+            NVK_CUSOLVER_ORGQR_THREADS);
+        status = launch(handle, ORGQR_IMAGE,
+                        type == CUDA_R_32F ? QR_COPY_F32 : QR_COPY_F64,
+                        copy_blocks, &copy_params);
+        if (status != CUSOLVER_STATUS_SUCCESS)
+            return status;
+    }
+
+    nvk_cusolver_orgqr_params params = {
+        .a = (uintptr_t)a,
+        .tau = (uintptr_t)tau,
+        .reflectors = (uintptr_t)workspace,
+        .info = (uintptr_t)info,
+        .m = (uint32_t)m,
+        .n = (uint32_t)n,
+        .k = (uint32_t)k,
+        .lda = (uint32_t)lda
+    };
+    return launch(handle, ORGQR_IMAGE,
+                  type == CUDA_R_32F ? QR_ORGQR_F32 : QR_ORGQR_F64,
+                  n ? (unsigned int)n : 1u, &params);
+}
+
+#define DEFINE_REAL_ORGQR(prefix, scalar, type) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##orgqr_bufferSize( \
+    cusolverDnHandle_t handle, int m, int n, int k, scalar *a, int lda, \
+    scalar *tau, int *lwork) \
+{ \
+    (void)a; \
+    (void)tau; \
+    if (!lwork) \
+        return CUSOLVER_STATUS_INVALID_VALUE; \
+    return orgqr_buffer_size(handle, m, n, k, lda, lwork); \
+} \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##orgqr( \
+    cusolverDnHandle_t handle, int m, int n, int k, scalar *a, int lda, \
+    const scalar *tau, scalar *workspace, int lwork, int *info) \
+{ \
+    return orgqr(handle, m, n, k, a, lda, tau, workspace, lwork, type, info); \
+}
+
+DEFINE_REAL_ORGQR(S, float, CUDA_R_32F)
+DEFINE_REAL_ORGQR(D, double, CUDA_R_64F)
+#undef DEFINE_REAL_ORGQR

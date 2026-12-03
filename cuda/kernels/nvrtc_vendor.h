@@ -27,6 +27,14 @@ enum nvk_nvrtc_transport_status
 nvk_nvrtc_vendor_query_supported_archs(
     struct nvk_nvrtc_vendor_context *context,
     struct nvk_nvrtc_reply *reply);
+enum nvk_nvrtc_transport_status
+nvk_nvrtc_vendor_query_pch_heap_size(
+    struct nvk_nvrtc_vendor_context *context,
+    struct nvk_nvrtc_reply *reply);
+enum nvk_nvrtc_transport_status
+nvk_nvrtc_vendor_set_pch_heap_size(
+    struct nvk_nvrtc_vendor_context *context, size_t size,
+    struct nvk_nvrtc_reply *reply);
 
 enum nvk_nvrtc_transport_status
 nvk_nvrtc_vendor_compile(struct nvk_nvrtc_vendor_context *context,

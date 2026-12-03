@@ -66,6 +66,10 @@ nvrtcResult nvrtcGetOptiXIR(nvrtcProgram prog, char *optixir);
 nvrtcResult nvrtcGetPCHCreateStatus(nvrtcProgram prog);
 nvrtcResult nvrtcGetPCHHeapSizeRequired(nvrtcProgram prog, size_t *size);
 
+/* CUDA 12.9 process-wide PCH heap policy. */
+nvrtcResult nvrtcGetPCHHeapSize(size_t *size);
+nvrtcResult nvrtcSetPCHHeapSize(size_t size);
+
 #ifdef __cplusplus
 }
 #endif

@@ -66,8 +66,8 @@ main(void)
                          CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
                          0),
                      CUDA_SUCCESS, "VMM attribute") ||
-        cooperative_launch != 0 || vmm_supported != 0) {
-        fprintf(stderr, "unsupported CUDA facilities must report zero\n");
+        cooperative_launch != 0 || (vmm_supported != 0 && vmm_supported != 1)) {
+        fprintf(stderr, "unexpected CUDA cooperative-launch or VMM capability\n");
         return 1;
     }
 
@@ -90,7 +90,7 @@ main(void)
         return 1;
     }
 
-    printf("device attributes passed: SMs=%d cooperative=0 VMM=0\n",
-           properties.multiProcessorCount);
+    printf("device attributes passed: SMs=%d cooperative=0 VMM=%d\n",
+           properties.multiProcessorCount, vmm_supported);
     return 0;
 }

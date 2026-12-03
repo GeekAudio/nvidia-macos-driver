@@ -99,6 +99,18 @@ cusolverStatus_t CUSOLVERAPI cusolverDnSgeqrf(
 cusolverStatus_t CUSOLVERAPI cusolverDnDgeqrf(
     cusolverDnHandle_t handle, int m, int n, double *a, int lda, double *tau,
     double *workspace, int lwork, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnSorgqr_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, int k, float *a, int lda,
+    float *tau, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnDorgqr_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, int k, double *a, int lda,
+    double *tau, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnSorgqr(
+    cusolverDnHandle_t handle, int m, int n, int k, float *a, int lda,
+    const float *tau, float *workspace, int lwork, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnDorgqr(
+    cusolverDnHandle_t handle, int m, int n, int k, double *a, int lda,
+    const double *tau, double *workspace, int lwork, int *info);
 
 cusolverStatus_t CUSOLVERAPI cusolverDnXgetrf_bufferSize(
     cusolverDnHandle_t handle, cusolverDnParams_t params, int64_t m, int64_t n,

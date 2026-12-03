@@ -13,9 +13,10 @@ from that tree for the three external C10 dependencies.
 | cpuinfo | 5e3d2445e6a84d9599bee2bf78edbb4d80865e1d |
 
 Apply the Darwin patch to a scratch copy of the pinned PyTorch source.
-The patch disables optional Linux CUDA Driver/NVML and IPC paths. It
-accepts the SDK's priority range of zero to zero. Both C10 allocation
-backends use their upstream implementations.
+The patch disables Linux NVML and IPC paths, accepts the SDK's priority range
+and connects the native expandable allocator to CUDA virtual memory.
+Expandable segments use device-local allocations and cap each VA arena to
+the selected NVK renderer's buffer limit.
 
 Set PATCH to the path of pytorch-v2.8.0-darwin.patch, PYTORCH_SOURCE to
 the scratch tree, and FMT_SOURCE, JSON_SOURCE and CPUINFO_SOURCE to the
@@ -36,9 +37,11 @@ PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync \
   "$C10_BUILD/c10_cuda_smoke" "$CUDA_SDK/cuda/kernels/vector_add.sm_86.cubin" --async
 PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync \
   "$C10_BUILD/c10_cuda_smoke" "$CUDA_SDK/cuda/kernels/vector_add.sm_86.cubin" --async-graph
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  "$C10_BUILD/c10_cuda_smoke" "$CUDA_SDK/cuda/kernels/vector_add.sm_86.cubin" --expandable
 ```
 
-All three modes exercise C10 CUDA device and stream guards, pooled streams
+All four modes exercise C10 CUDA device and stream guards, pooled streams
 and event-ordered readback. Each checks 258 vector-add results and output
 guard words. The native allocator uses a private graph pool. The direct
 asynchronous mode releases allocations used by multiple streams before
@@ -47,4 +50,7 @@ The asynchronous graph mode captures allocations for a scratch buffer
 and an output buffer. It frees the scratch buffer in the graph and replays
 twice with automatic free for the surviving output. Graph reserved bytes
 return to zero after the final replay, executable destruction and output
-release. ATen dispatch and Python CUDA integration remain open.
+release. The expandable mode requires a compatible sparse NVK renderer. It
+checks that C10 grows one segment across two physical mappings, runs the same
+GPU workload and returns cached bytes to zero. Python CUDA integration
+remains open.

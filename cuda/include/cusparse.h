@@ -94,6 +94,30 @@ typedef enum {
     CUSPARSE_SPMM_BSR_ALG1 = 14
 } cusparseSpMMAlg_t;
 
+typedef enum {
+    CUSPARSE_FILL_MODE_LOWER = 0,
+    CUSPARSE_FILL_MODE_UPPER = 1
+} cusparseFillMode_t;
+
+typedef enum {
+    CUSPARSE_DIAG_TYPE_NON_UNIT = 0,
+    CUSPARSE_DIAG_TYPE_UNIT = 1
+} cusparseDiagType_t;
+
+typedef enum {
+    CUSPARSE_SPMAT_FILL_MODE = 0,
+    CUSPARSE_SPMAT_DIAG_TYPE = 1
+} cusparseSpMatAttribute_t;
+
+typedef enum {
+    CUSPARSE_SPSV_ALG_DEFAULT = 0
+} cusparseSpSVAlg_t;
+
+typedef enum {
+    CUSPARSE_SPSV_UPDATE_GENERAL = 0,
+    CUSPARSE_SPSV_UPDATE_DIAGONAL = 1
+} cusparseSpSVUpdate_t;
+
 typedef struct cusparseContext *cusparseHandle_t;
 typedef struct cusparseSpMatDescr *cusparseSpMatDescr_t;
 typedef const struct cusparseSpMatDescr *cusparseConstSpMatDescr_t;
@@ -101,6 +125,7 @@ typedef struct cusparseDnVecDescr *cusparseDnVecDescr_t;
 typedef const struct cusparseDnVecDescr *cusparseConstDnVecDescr_t;
 typedef struct cusparseDnMatDescr *cusparseDnMatDescr_t;
 typedef const struct cusparseDnMatDescr *cusparseConstDnMatDescr_t;
+typedef struct cusparseSpSVDescr *cusparseSpSVDescr_t;
 
 cusparseStatus_t CUSPARSEAPI cusparseCreate(cusparseHandle_t *handle);
 cusparseStatus_t CUSPARSEAPI cusparseDestroy(cusparseHandle_t handle);
@@ -150,6 +175,10 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMatGetValues(cusparseSpMatDescr_t matrix,
 cusparseStatus_t CUSPARSEAPI cusparseConstSpMatGetValues(cusparseConstSpMatDescr_t matrix,
     const void **values);
 cusparseStatus_t CUSPARSEAPI cusparseSpMatSetValues(cusparseSpMatDescr_t matrix, void *values);
+cusparseStatus_t CUSPARSEAPI cusparseSpMatGetAttribute(cusparseConstSpMatDescr_t matrix,
+    cusparseSpMatAttribute_t attribute, void *data, size_t data_size);
+cusparseStatus_t CUSPARSEAPI cusparseSpMatSetAttribute(cusparseSpMatDescr_t matrix,
+    cusparseSpMatAttribute_t attribute, void *data, size_t data_size);
 cusparseStatus_t CUSPARSEAPI cusparseCsrGet(cusparseSpMatDescr_t matrix,
     int64_t *rows, int64_t *cols, int64_t *nnz, void **offsets, void **indices,
     void **values, cusparseIndexType_t *offset_type, cusparseIndexType_t *index_type,
@@ -246,6 +275,33 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMM(
     const void *alpha, cusparseConstSpMatDescr_t a, cusparseConstDnMatDescr_t b,
     const void *beta, cusparseDnMatDescr_t c, cudaDataType compute,
     cusparseSpMMAlg_t algorithm, void *workspace);
+
+/* Implemented SpSV subset: square CSR with FP32/FP64 values, 32/64-bit indices,
+ * zero/one index bases, lower/upper and unit/non-unit diagonal attributes, and
+ * real N/T/C operations. Only ALG_DEFAULT is accepted. The current kernel is
+ * a single-work-item serial solve intended for small matrices. It uses no
+ * workspace, does not report zero pivots, supports UPDATE_GENERAL as a values
+ * pointer replacement, and returns NOT_SUPPORTED for UPDATE_DIAGONAL. */
+cusparseStatus_t CUSPARSEAPI cusparseSpSV_createDescr(cusparseSpSVDescr_t *descriptor);
+cusparseStatus_t CUSPARSEAPI cusparseSpSV_destroyDescr(cusparseSpSVDescr_t descriptor);
+cusparseStatus_t CUSPARSEAPI cusparseSpSV_bufferSize(
+    cusparseHandle_t handle, cusparseOperation_t op_a, const void *alpha,
+    cusparseConstSpMatDescr_t matrix, cusparseConstDnVecDescr_t x,
+    cusparseDnVecDescr_t y, cudaDataType compute_type, cusparseSpSVAlg_t algorithm,
+    cusparseSpSVDescr_t descriptor, size_t *bytes);
+cusparseStatus_t CUSPARSEAPI cusparseSpSV_analysis(
+    cusparseHandle_t handle, cusparseOperation_t op_a, const void *alpha,
+    cusparseConstSpMatDescr_t matrix, cusparseConstDnVecDescr_t x,
+    cusparseDnVecDescr_t y, cudaDataType compute_type, cusparseSpSVAlg_t algorithm,
+    cusparseSpSVDescr_t descriptor, void *workspace);
+cusparseStatus_t CUSPARSEAPI cusparseSpSV_solve(
+    cusparseHandle_t handle, cusparseOperation_t op_a, const void *alpha,
+    cusparseConstSpMatDescr_t matrix, cusparseConstDnVecDescr_t x,
+    cusparseDnVecDescr_t y, cudaDataType compute_type, cusparseSpSVAlg_t algorithm,
+    cusparseSpSVDescr_t descriptor);
+cusparseStatus_t CUSPARSEAPI cusparseSpSV_updateMatrix(
+    cusparseHandle_t handle, cusparseSpSVDescr_t descriptor, void *new_values,
+    cusparseSpSVUpdate_t update_part);
 
 #ifdef __cplusplus
 }

@@ -1,12 +1,14 @@
 # PyTorch 2.8 ATen CUDA Hardshrink validation
 
-This harness uses the unmodified PyTorch v2.8.0 CUDA implementation of
-`hardshrink`, from commit `ba56102387ef21a3b04b357e5b183d48f0afefc7`.
-The installed NVK SDK compiles the translation unit into an x86-64 Mach-O
-object with the matching NVIDIA `sm_86` image embedded. The build checks the
-source SHA-256, the correspondence between host CUDA registration, PTX and
-cubin, and the compiled object's CUDA Runtime imports against the selected SDK.
+This harness uses the unmodified PyTorch v2.8.0 CUDA implementations of
+`hardshrink` and its backward operator, from commit
+`ba56102387ef21a3b04b357e5b183d48f0afefc7`. The installed NVK SDK compiles
+the translation units into x86-64 Mach-O objects with the matching NVIDIA
+`sm_86` image embedded. The build checks source SHA-256 values, the
+correspondence between host CUDA registration, PTX and cubin, and the compiled
+objects' CUDA Runtime imports against the selected SDK.
 [Upstream implementation](https://github.com/pytorch/pytorch/blob/ba56102387ef21a3b04b357e5b183d48f0afefc7/aten/src/ATen/native/cuda/ActivationHardshrinkKernel.cu)
+[Backward implementation](https://github.com/pytorch/pytorch/blob/ba56102387ef21a3b04b357e5b183d48f0afefc7/aten/src/ATen/native/cuda/ActivationSoftshrinkKernel.cu)
 
 ## Build
 
@@ -32,10 +34,12 @@ directories. The ATen CUDA context header imports these declarations.
 bash cuda/tests/pytorch-aten/build-kernel.sh
 ```
 
-The outputs in `BUILD_OUT/kernel` include `hardshrink.o`, `device.ptx`,
-`device.sm_86.cubin` and `runtime-imports.txt`. The compiler needs the same
-half-precision preprocessor flags as PyTorch's CUDA build to avoid ambiguous
-`c10::Half` comparisons with the official CUDA headers.
+The outputs in `BUILD_OUT/kernel` include `hardshrink.o`,
+`shrink_backward.o`, `hardshrink/` and `shrink_backward/` image directories,
+and `runtime-imports.txt`. Each image directory keeps its own `device.ptx` and
+`device.sm_86.cubin`. The compiler needs the same half-precision preprocessor
+flags as PyTorch's CUDA build to avoid ambiguous `c10::Half` comparisons with
+the official CUDA headers.
 
 ## Run the public ATen operation
 
@@ -48,6 +52,7 @@ and SDK libraries.
 ```sh
 bash cuda/tests/pytorch-aten/build-host-slice.sh
 "${HOST_BUILD:-$BUILD_OUT/host}/hardshrink_smoke"
+"${HOST_BUILD:-$BUILD_OUT/host}/hardshrink_backward_smoke"
 ```
 
 The C++ executable wraps preallocated CUDA storage as ATen tensors and calls
@@ -58,6 +63,15 @@ The executable checks every output against the CPU reference and checks the
 prefix, suffix and stride gaps in the allocation. The tested form uses a
 provided output tensor. The allocating form, autograd and the Python bindings
 remain to be verified.
+
+`hardshrink_backward_smoke` calls the public C++
+`at::hardshrink_backward_out` API, which dispatches through the generated CUDA
+registration and upstream `shrink_backward_stub`. It checks an existing output
+tensor for contiguous and stride-2 FP32 inputs, threshold edges, NaN and infinity
+values, and untouched storage guards. This validates the backward-out operator
+only: it does not invoke PyTorch autograd or validate backward graph construction.
+The separately allocating backward overload and Python bindings remain to be
+verified.
 
 ## Check the device image through the Driver API
 
@@ -71,22 +85,23 @@ clang -arch x86_64 -std=c11 -I"$CUDA_RUNTIME_INCLUDE" -I"$CUDA_CRT_INCLUDE" \
     -o "$BUILD_OUT/device_image_probe"
 entry=$(awk '/^\.visible \.entry.*vectorized_elementwise_kernelILi4E.*EUlfE/ {
     sub(/\(.*/, "", $3); print $3; exit
-}' "$BUILD_OUT/kernel/device.ptx")
+}' "$BUILD_OUT/kernel/hardshrink/device.ptx")
 test -n "$entry"
-"$BUILD_OUT/device_image_probe" "$BUILD_OUT/kernel/device.sm_86.cubin" "$entry"
+"$BUILD_OUT/device_image_probe" "$BUILD_OUT/kernel/hardshrink/device.sm_86.cubin" "$entry"
 ```
 
 ## Results on the RTX 3080
 
-The versioned SDK built from `785732d0dcdfdb43362ba116f36002ad3b97dfa5` and
-LLVM 21.1.8 compiled the kernel twice. All 28 host registration names matched
-PTX entries and cubin text sections. The SDK provided all seven CUDA Runtime
-imports used by the object. The public `at::hardshrink_out` smoke passed in
-FP32 on the RTX 3080 with 1,025 contiguous values and 129 values at stride 2.
-All guard slots retained their sentinels. The Driver API control matched all
-129 reference values. The rebuilt C10 control matched 258 guarded results,
-including native allocator and CUDA Graph replay as described by the C10
-harness.
+The versioned SDK and LLVM 21.1.8 compiled both upstream CUDA kernels. The
+forward object had 28 host registration names matched to PTX entries and cubin
+text sections; the backward object had 56. The SDK provided all seven CUDA
+Runtime imports used by these objects. The public `at::hardshrink_out` and
+`at::hardshrink_backward_out` smokes passed in FP32 on the RTX 3080 with 1,025
+contiguous values and 129 values at stride 2. All guard slots retained their
+sentinels. The backward smoke covers the public backward-out operator, not
+autograd. The Driver API control matched all 129 reference values. The rebuilt
+C10 control matched 258 guarded results, including native allocator and CUDA
+Graph replay as described by the C10 harness.
 
 ## Full PyTorch build and integration gaps
 
@@ -113,11 +128,10 @@ endif()
 In stock ATen, `LazyNVRTC.cpp` looks for `libcuda.so.1` and `libnvrtc.so.12`
 on this platform. The SDK provides Mach-O `libcuda_nvk.dylib` and
 `libnvrtc_nvk.dylib`. Standard CUDAHooks device-guard and Jiterator use need
-Darwin library selection. A cuDNN-enabled `CUDAHooks::showConfig()` also
-imports `cudnnGetCudartVersion`, which is missing from the tested SDK.
-The FP32 `hardshrink_out` test uses the SDK directly through C10.
+Darwin library selection. The SDK now exports `cudnnGetCudartVersion`;
+a complete cuDNN-enabled CUDAHooks build remains unverified. The FP32 tests
+use the SDK directly through C10.
 
-The Darwin C10 configuration uses the standard caching allocator without
-expandable segments. Enabling that separate upstream allocator mode would
-require Driver VMM exports such as `cuMemAddressReserve`, `cuMemCreate`,
-`cuMemMap` and `cuMemSetAccess`.
+The sibling C10 harness also validates `expandable_segments:True` on the
+RTX 3080 with the SDK's sparse virtual memory implementation.
+[C10 allocator test](../pytorch-c10/README.md)

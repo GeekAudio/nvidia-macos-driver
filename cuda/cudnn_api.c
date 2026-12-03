@@ -18,6 +18,8 @@
 #include "kernels/cudnn/norm_backward_abi.h"
 #include "kernels/cudnn/softmax_f32_abi.h"
 #include "kernels/cudnn/op_tensor_f32_abi.h"
+#include "kernels/cudnn/tensor_fill_f32_abi.h"
+#include "kernels/cudnn/tensor_update_f32_abi.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -43,6 +45,8 @@
 #define CUDNN_POOLING_KERNEL_ENV "NVK_CUDNN_POOLING_CUBIN"
 #define CUDNN_OP_TENSOR_KERNEL_NAME "nvk_cudnn_op_tensor_f32"
 #define CUDNN_OP_TENSOR_KERNEL_ENV "NVK_CUDNN_OP_TENSOR_CUBIN"
+#define CUDNN_TENSOR_FILL_KERNEL_NAME "nvk_cudnn_tensor_fill_f32"
+#define CUDNN_TENSOR_UPDATE_KERNEL_NAME "nvk_cudnn_tensor_update_f32"
 
 struct cudnnTensorStruct {
   int rank;
@@ -116,6 +120,8 @@ struct cudnnContext {
   CUfunction pooling_function;
   CUmodule op_tensor_module;
   CUfunction op_tensor_function;
+  CUfunction tensor_fill_function;
+  CUfunction tensor_update_function;
   CUmodule resample_modules[2];
   CUfunction resample_functions[2][3];
   CUmodule bn_inference_module;
@@ -841,6 +847,40 @@ static cudnnStatus_t ensure_op_tensor_kernel(cudnnHandle_t handle) {
   return CUDNN_STATUS_SUCCESS;
 }
 
+static cudnnStatus_t ensure_tensor_fill_kernel(cudnnHandle_t handle) {
+  cudnnStatus_t status = ensure_op_tensor_kernel(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!handle->tensor_fill_function) {
+    CUfunction function = NULL;
+    CUresult result = load_single_parameter_kernel(
+        handle->op_tensor_module, CUDNN_TENSOR_FILL_KERNEL_NAME,
+        sizeof(nvk_cudnn_tensor_fill_f32_params), &function);
+    if (result != CUDA_SUCCESS)
+      return result == CUDA_ERROR_NOT_FOUND ? CUDNN_STATUS_NOT_SUPPORTED
+                                             : map_driver_error(result);
+    handle->tensor_fill_function = function;
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t ensure_tensor_update_kernel(cudnnHandle_t handle) {
+  cudnnStatus_t status = ensure_op_tensor_kernel(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!handle->tensor_update_function) {
+    CUfunction function = NULL;
+    CUresult result = load_single_parameter_kernel(
+        handle->op_tensor_module, CUDNN_TENSOR_UPDATE_KERNEL_NAME,
+        sizeof(nvk_cudnn_tensor_update_f32_params), &function);
+    if (result != CUDA_SUCCESS)
+      return result == CUDA_ERROR_NOT_FOUND ? CUDNN_STATUS_NOT_SUPPORTED
+                                             : map_driver_error(result);
+    handle->tensor_update_function = function;
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
 static void unlink_handle(cudnnHandle_t handle) {
   cudnnHandle_t *link = &g_handles;
   while (*link && *link != handle)
@@ -1490,6 +1530,218 @@ cudnnOpTensor(cudnnHandle_t candidate,
       (CUstream)handle->stream, kernel_params, NULL));
 done:
   nvk_cudnn_error_record(status, "cudnnOpTensor", NULL);
+  return status;
+}
+
+static cudnnStatus_t prepare_tensor_update(
+    cudnnTensorDescriptor_t x_desc, const void *x,
+    cudnnTensorDescriptor_t y_desc, void *y, uint32_t operation,
+    float alpha, float beta, nvk_cudnn_tensor_update_f32_params *params) {
+  if (!x_desc || !x_desc->configured || !y_desc || !y_desc->configured ||
+      !x || !y || !params)
+    return CUDNN_STATUS_BAD_PARAM;
+  if (x_desc->data_type != CUDNN_DATA_FLOAT ||
+      y_desc->data_type != CUDNN_DATA_FLOAT)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (x_desc->rank < 4 || x_desc->rank > 5 ||
+      y_desc->rank != x_desc->rank ||
+      x_desc->format == CUDNN_TENSOR_NCHW_VECT_C ||
+      y_desc->format == CUDNN_TENSOR_NCHW_VECT_C)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  int dimensions[5] = {1, 1, 1, 1, 1};
+  int x_dimensions[5] = {1, 1, 1, 1, 1};
+  int x_strides[5] = {0}, y_strides[5] = {0};
+  tensor_shape(y_desc, dimensions, y_strides);
+  tensor_shape(x_desc, x_dimensions, x_strides);
+  size_t elements = 1;
+  for (int axis = 0; axis < y_desc->rank; ++axis) {
+    if (dimensions[axis] <= 0 || x_dimensions[axis] <= 0 ||
+        (uint64_t)dimensions[axis] > CUDNN_TENSOR_MAX_ELEMENTS / elements)
+      return CUDNN_STATUS_BAD_PARAM;
+    elements *= (size_t)dimensions[axis];
+    if (operation == NVK_CUDNN_TENSOR_UPDATE_ADD &&
+        x_dimensions[axis] != 1 && x_dimensions[axis] != dimensions[axis])
+      return CUDNN_STATUS_BAD_PARAM;
+    if (operation == NVK_CUDNN_TENSOR_UPDATE_ADD &&
+        x_dimensions[axis] == 1 && dimensions[axis] != 1)
+      x_strides[axis] = 0;
+  }
+
+  size_t x_bytes = 0, y_bytes = 0;
+  cudnnStatus_t status = tensor_span_bytes(x_desc, false, &x_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = tensor_span_bytes(y_desc, true, &y_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = checked_span_for_device_pointer(x, x_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = checked_span_for_device_pointer(y, y_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (device_ranges_overlap(x, x_bytes, y, y_bytes) &&
+      (x != y || !op_tensor_same_layout(x_desc, y_desc)))
+    return CUDNN_STATUS_BAD_PARAM;
+
+  memset(params, 0, sizeof(*params));
+  params->x = (uint64_t)(uintptr_t)x;
+  params->y = (uint64_t)(uintptr_t)y;
+  params->count = (uint32_t)elements;
+  params->rank = (uint32_t)y_desc->rank;
+  params->operation = operation;
+  params->alpha = alpha;
+  params->beta = beta;
+  for (int axis = 0; axis < y_desc->rank; ++axis) {
+    params->dimensions[axis] = (uint32_t)dimensions[axis];
+    params->x_strides[axis] = (uint32_t)x_strides[axis];
+    params->y_strides[axis] = (uint32_t)y_strides[axis];
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t launch_tensor_update(
+    cudnnHandle_t handle,
+    const nvk_cudnn_tensor_update_f32_params *params) {
+  cudnnStatus_t status = ensure_tensor_update_kernel(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  void *kernel_params[] = {(void *)params};
+  const unsigned int blocks =
+      (unsigned int)(((uint64_t)params->count + 127u) / 128u);
+  return map_driver_error(cuLaunchKernel(
+      handle->tensor_update_function, blocks, 1, 1, 128, 1, 1, 0,
+      (CUstream)handle->stream, kernel_params, NULL));
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnAddTensor(cudnnHandle_t candidate, const void *alpha,
+               const cudnnTensorDescriptor_t a_candidate, const void *a,
+               const void *beta, const cudnnTensorDescriptor_t c_candidate,
+               void *c) {
+  cudnnHandle_t handle = NULL;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  cudnnTensorDescriptor_t a_desc =
+      find_tensor((cudnnTensorDescriptor_t)a_candidate);
+  cudnnTensorDescriptor_t c_desc =
+      find_tensor((cudnnTensorDescriptor_t)c_candidate);
+  if (!a_desc || !a_desc->configured || !c_desc || !c_desc->configured ||
+      !alpha || !a || !beta || !c) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+
+  float alpha_value, beta_value;
+  memcpy(&alpha_value, alpha, sizeof(alpha_value));
+  memcpy(&beta_value, beta, sizeof(beta_value));
+  nvk_cudnn_tensor_update_f32_params params;
+  status = prepare_tensor_update(a_desc, a, c_desc, c,
+                                 NVK_CUDNN_TENSOR_UPDATE_ADD, alpha_value,
+                                 beta_value, &params);
+  if (status == CUDNN_STATUS_SUCCESS)
+    status = launch_tensor_update(handle, &params);
+done:
+  nvk_cudnn_error_record(status, "cudnnAddTensor", NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnScaleTensor(cudnnHandle_t candidate,
+                 const cudnnTensorDescriptor_t y_candidate, void *y,
+                 const void *alpha) {
+  cudnnHandle_t handle = NULL;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  cudnnTensorDescriptor_t y_desc =
+      find_tensor((cudnnTensorDescriptor_t)y_candidate);
+  if (!y_desc || !y_desc->configured || !alpha || !y) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+
+  float alpha_value;
+  memcpy(&alpha_value, alpha, sizeof(alpha_value));
+  nvk_cudnn_tensor_update_f32_params params;
+  status = prepare_tensor_update(y_desc, y, y_desc, y,
+                                 NVK_CUDNN_TENSOR_UPDATE_SCALE,
+                                 alpha_value, 0.0f, &params);
+  if (status == CUDNN_STATUS_SUCCESS)
+    status = launch_tensor_update(handle, &params);
+done:
+  nvk_cudnn_error_record(status, "cudnnScaleTensor", NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnSetTensor(cudnnHandle_t candidate,
+               const cudnnTensorDescriptor_t y_candidate, void *y,
+               const void *value) {
+  cudnnHandle_t handle = NULL;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  cudnnTensorDescriptor_t y_desc =
+      find_tensor((cudnnTensorDescriptor_t)y_candidate);
+  if (!y_desc || !y_desc->configured || !value || !y) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+  if (y_desc->data_type != CUDNN_DATA_FLOAT) {
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+  if (y_desc->rank < 4 || y_desc->rank > 5 ||
+      y_desc->format == CUDNN_TENSOR_NCHW_VECT_C) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto done;
+  }
+
+  size_t y_bytes = 0;
+  status = tensor_span_bytes(y_desc, true, &y_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  status = checked_span_for_device_pointer(y, y_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+
+  int dimensions[5] = {1, 1, 1, 1, 1};
+  int strides[5] = {0};
+  tensor_shape(y_desc, dimensions, strides);
+  size_t elements = 1;
+  for (int axis = 0; axis < y_desc->rank; ++axis) {
+    if (dimensions[axis] <= 0 ||
+        (uint64_t)dimensions[axis] > CUDNN_TENSOR_MAX_ELEMENTS / elements) {
+      status = CUDNN_STATUS_BAD_PARAM;
+      goto done;
+    }
+    elements *= (size_t)dimensions[axis];
+  }
+
+  nvk_cudnn_tensor_fill_f32_params params = {0};
+  params.y = (uint64_t)(uintptr_t)y;
+  params.count = (uint32_t)elements;
+  params.rank = (uint32_t)y_desc->rank;
+  memcpy(&params.value, value, sizeof(params.value));
+  for (int axis = 0; axis < y_desc->rank; ++axis) {
+    params.dimensions[axis] = (uint32_t)dimensions[axis];
+    params.strides[axis] = (uint32_t)strides[axis];
+  }
+
+  status = ensure_tensor_fill_kernel(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto done;
+  void *kernel_params[] = {&params};
+  const unsigned int blocks =
+      (unsigned int)(((uint64_t)params.count + 127u) / 128u);
+  status = map_driver_error(cuLaunchKernel(
+      handle->tensor_fill_function, blocks, 1, 1, 128, 1, 1, 0,
+      (CUstream)handle->stream, kernel_params, NULL));
+done:
+  nvk_cudnn_error_record(status, "cudnnSetTensor", NULL);
   return status;
 }
 
@@ -2171,6 +2423,13 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionForward(
 
 CUDNNAPI size_t CUDNNWINAPI cudnnGetVersion(void) {
   return 92801; /* cuDNN 9.28.1 public ABI */
+}
+
+CUDNNAPI size_t CUDNNWINAPI cudnnGetCudartVersion(void) {
+  int version = 0;
+  if (cudaRuntimeGetVersion(&version) != cudaSuccess || version <= 0)
+    return 0;
+  return (size_t)version;
 }
 
 CUDNNAPI const char *CUDNNWINAPI cudnnGetErrorString(cudnnStatus_t status) {

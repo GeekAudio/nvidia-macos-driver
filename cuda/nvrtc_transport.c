@@ -118,6 +118,8 @@ validate_request(const struct nvk_nvrtc_compile_request *request,
          !request->program_name) ||
         request->program_name_size > NVK_NVRTC_MAX_PROGRAM_NAME_BYTES)
         return transport_error(reply, "invalid NVRTC request");
+    if ((size_t)(uint64_t)request->pch_heap_size != request->pch_heap_size)
+        return transport_error(reply, "NVRTC PCH heap size exceeds wire range");
 
     if (!add_u64(&total, (uint64_t)request->source_size) ||
         !add_u64(&total, (uint64_t)request->program_name_size))
@@ -176,8 +178,14 @@ write_request_file(FILE *file,
         !nvk_nvrtc_wire_write_u64(file, request_size))
         return false;
     if (operation == NVK_NVRTC_OPERATION_QUERY_VERSION ||
-        operation == NVK_NVRTC_OPERATION_QUERY_SUPPORTED_ARCHS)
+        operation == NVK_NVRTC_OPERATION_QUERY_SUPPORTED_ARCHS ||
+        operation == NVK_NVRTC_OPERATION_QUERY_PCH_HEAP_SIZE)
         return fflush(file) == 0;
+    if (operation == NVK_NVRTC_OPERATION_SET_PCH_HEAP_SIZE)
+        return request &&
+               nvk_nvrtc_wire_write_u64(file,
+                                        (uint64_t)request->pch_heap_size) &&
+               fflush(file) == 0;
     if (!request ||
         !nvk_nvrtc_wire_write_u32(file, (uint32_t)request->header_count) ||
         !nvk_nvrtc_wire_write_u32(file, (uint32_t)request->option_count) ||
@@ -189,6 +197,7 @@ write_request_file(FILE *file,
         !nvk_nvrtc_wire_write_u32(file,
                                   (uint32_t)request->program_name_size) ||
         !nvk_nvrtc_wire_write_u32(file, 0) ||
+        !nvk_nvrtc_wire_write_u64(file, (uint64_t)request->pch_heap_size) ||
         !nvk_nvrtc_wire_write_bytes(file, request->source,
                                     request->source_size) ||
         !nvk_nvrtc_wire_write_bytes(file, request->program_name,
@@ -675,6 +684,18 @@ parse_response(FILE *file,
             reply->version_major = major;
             reply->version_minor = minor;
         }
+    } else if (operation == NVK_NVRTC_OPERATION_QUERY_PCH_HEAP_SIZE ||
+               operation == NVK_NVRTC_OPERATION_SET_PCH_HEAP_SIZE) {
+        if (reply->status == NVRTC_SUCCESS) {
+            uint64_t heap_size = 0;
+            if (actual_size != NVK_NVRTC_WIRE_RESPONSE_HEADER_SIZE + 8u ||
+                !nvk_nvrtc_wire_read_u64(file, &heap_size) ||
+                heap_size > SIZE_MAX)
+                return false;
+            reply->pch_heap_size = (size_t)heap_size;
+        } else if (actual_size != NVK_NVRTC_WIRE_RESPONSE_HEADER_SIZE) {
+            return false;
+        }
     } else if (operation == NVK_NVRTC_OPERATION_QUERY_SUPPORTED_ARCHS) {
         int32_t count_status;
         int32_t list_status;
@@ -954,8 +975,15 @@ invoke_worker(enum nvk_nvrtc_operation operation,
         } else {
             return transport_error(reply, "unknown NVRTC operation");
         }
+    } else if (operation == NVK_NVRTC_OPERATION_SET_PCH_HEAP_SIZE) {
+        if (!request ||
+            (size_t)(uint64_t)request->pch_heap_size !=
+                request->pch_heap_size)
+            return transport_error(reply, "invalid PCH heap size setter request");
+        request_size += 8u;
     } else if (operation != NVK_NVRTC_OPERATION_QUERY_VERSION &&
-               operation != NVK_NVRTC_OPERATION_QUERY_SUPPORTED_ARCHS) {
+               operation != NVK_NVRTC_OPERATION_QUERY_SUPPORTED_ARCHS &&
+               operation != NVK_NVRTC_OPERATION_QUERY_PCH_HEAP_SIZE) {
         return transport_error(reply, "unknown NVRTC operation");
     }
     if (!worker_path(worker, sizeof(worker)))
@@ -1088,6 +1116,22 @@ enum nvk_nvrtc_transport_status
 nvk_nvrtc_backend_query_supported_archs(struct nvk_nvrtc_reply *reply)
 {
     return invoke_worker(NVK_NVRTC_OPERATION_QUERY_SUPPORTED_ARCHS, NULL, reply);
+}
+
+enum nvk_nvrtc_transport_status
+nvk_nvrtc_backend_query_pch_heap_size(struct nvk_nvrtc_reply *reply)
+{
+    return invoke_worker(NVK_NVRTC_OPERATION_QUERY_PCH_HEAP_SIZE, NULL, reply);
+}
+
+enum nvk_nvrtc_transport_status
+nvk_nvrtc_backend_set_pch_heap_size(size_t size,
+                                    struct nvk_nvrtc_reply *reply)
+{
+    struct nvk_nvrtc_compile_request request = {0};
+    request.pch_heap_size = size;
+    return invoke_worker(NVK_NVRTC_OPERATION_SET_PCH_HEAP_SIZE, &request,
+                         reply);
 }
 
 enum nvk_nvrtc_transport_status

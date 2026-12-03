@@ -12,6 +12,7 @@
 /* Status-returning operations return zero on success and -1 on error. */
 typedef struct CudaVkContext CudaVkContext;
 typedef struct CudaVkBuffer CudaVkBuffer;
+typedef struct CudaVkSparseMemory CudaVkSparseMemory;
 typedef struct CudaVkModule CudaVkModule;
 typedef struct CudaVkFunction CudaVkFunction;
 typedef struct CudaVkTimestamp CudaVkTimestamp;
@@ -67,6 +68,7 @@ int cuda_vk_device_identity(
 int nvkCuDeviceGetVulkanInfo(VkPhysicalDeviceProperties *properties,
                              VkPhysicalDeviceMemoryProperties *memory_properties);
 int nvkCuDeviceGetShaderSMCount(uint32_t *sm_count);
+int nvkCuDeviceSupportsSparseVmm(void);
 int nvkCuGetDeviceIdentity(
     VkPhysicalDeviceIDProperties *id_properties,
     VkPhysicalDevicePCIBusInfoPropertiesEXT *pci_bus_info,
@@ -117,6 +119,25 @@ int cuda_vk_record_timestamp(CudaVkContext *context, CudaVkTimestamp **timestamp
 void cuda_vk_timestamp_release(CudaVkTimestamp *timestamp);
 VkResult cuda_vk_elapsed_time(const CudaVkTimestamp *start,
                               const CudaVkTimestamp *end, float *milliseconds);
+
+/* Sparse device-address buffers reserve VA independently of their physical pages. */
+enum { CUDA_VK_SPARSE_PAGE_SIZE = 65536 };
+int cuda_vk_sparse_vmm_supported(const CudaVkContext *context);
+int cuda_vk_sparse_alias_supported(const CudaVkContext *context);
+VkResult cuda_vk_sparse_buffer_create(CudaVkContext *context, size_t size,
+                                      CudaVkBuffer **out);
+VkResult cuda_vk_sparse_memory_create(CudaVkContext *context, size_t size,
+                                      CudaVkSparseMemory **out);
+void cuda_vk_sparse_memory_destroy(CudaVkSparseMemory *memory);
+
+typedef struct CudaVkSparseBinding {
+    size_t offset;
+    size_t size;
+    CudaVkSparseMemory *memory;
+} CudaVkSparseBinding;
+VkResult cuda_vk_sparse_buffer_bind(CudaVkBuffer *buffer,
+                                    const CudaVkSparseBinding *bindings,
+                                    uint32_t count);
 
 /* Device-address buffers use host-visible memory so CPU copies are simple and
  * synchronous. Upload and download perform the Vulkan visibility operations. */

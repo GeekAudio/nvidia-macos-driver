@@ -5,6 +5,7 @@
 
 #include <dlfcn.h>
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -312,7 +313,9 @@ static curandStatus_t validate_output_span(const void *output, size_t bytes) {
 }
 
 static curandStatus_t generate(curandGenerator_t candidate, void *output,
-                               size_t num, uint32_t mode) {
+                               size_t num, uint32_t mode, size_t element_bytes,
+                               uint32_t words_per_output, float mean,
+                               float stddev) {
   if (!candidate)
     return CURAND_STATUS_NOT_INITIALIZED;
   pthread_mutex_lock(&g_generator_mutex);
@@ -330,17 +333,34 @@ static curandStatus_t generate(curandGenerator_t candidate, void *output,
     pthread_mutex_unlock(&g_generator_mutex);
     return CURAND_STATUS_TYPE_ERROR;
   }
+  if (mode == NVK_CURAND_PHILOX_MODE_NORMAL_F32) {
+    if (num & 1u) {
+      pthread_mutex_unlock(&g_generator_mutex);
+      return CURAND_STATUS_LENGTH_NOT_MULTIPLE;
+    }
+    if (!isfinite(mean) || !isfinite(stddev) || stddev < 0.0f) {
+      pthread_mutex_unlock(&g_generator_mutex);
+      return CURAND_STATUS_OUT_OF_RANGE;
+    }
+  }
   if (num == 0) {
     pthread_mutex_unlock(&g_generator_mutex);
     return CURAND_STATUS_SUCCESS;
   }
-  if (!output || num > SIZE_MAX / sizeof(uint32_t) ||
-      (unsigned long long)num > ULLONG_MAX - generator->offset) {
+  if (!output || element_bytes == 0 || words_per_output == 0 ||
+      num > SIZE_MAX / element_bytes ||
+      (unsigned long long)num > ULLONG_MAX / words_per_output) {
+    pthread_mutex_unlock(&g_generator_mutex);
+    return CURAND_STATUS_OUT_OF_RANGE;
+  }
+  const unsigned long long word_count =
+      (unsigned long long)num * words_per_output;
+  if (word_count > ULLONG_MAX - generator->offset) {
     pthread_mutex_unlock(&g_generator_mutex);
     return CURAND_STATUS_OUT_OF_RANGE;
   }
 
-  status = validate_output_span(output, num * sizeof(uint32_t));
+  status = validate_output_span(output, num * element_bytes);
   if (status != CURAND_STATUS_SUCCESS) {
     pthread_mutex_unlock(&g_generator_mutex);
     return status;
@@ -373,6 +393,8 @@ static curandStatus_t generate(curandGenerator_t candidate, void *output,
                        NVK_CURAND_PHILOX_BLOCK_SIZE;
   if (max_chunk > UINT32_MAX)
     max_chunk = UINT32_MAX;
+  if (mode == NVK_CURAND_PHILOX_MODE_NORMAL_F32)
+    max_chunk &= ~UINT64_C(1);
 
   size_t completed = 0;
   while (completed < num) {
@@ -381,13 +403,16 @@ static curandStatus_t generate(curandGenerator_t candidate, void *output,
                                                   : (uint32_t)remaining;
     nvk_curand_philox_params params = {
         .output = (uint64_t)(uintptr_t)((unsigned char *)output +
-                                       completed * sizeof(uint32_t)),
+                                       completed * element_bytes),
         .seed = generator->seed,
         .offset = generator->offset,
         .count = chunk,
-        .mode = mode};
+        .mode = mode,
+        .mean = mean,
+        .stddev = stddev};
+    const uint64_t work_items = chunk;
     const unsigned int grid_x = (unsigned int)(
-        ((uint64_t)chunk + NVK_CURAND_PHILOX_BLOCK_SIZE - 1u) /
+        (work_items + NVK_CURAND_PHILOX_BLOCK_SIZE - 1u) /
         NVK_CURAND_PHILOX_BLOCK_SIZE);
     void *kernel_params[] = {&params};
     result = cuLaunchKernel(generator->function, grid_x, 1, 1,
@@ -398,7 +423,7 @@ static curandStatus_t generate(curandGenerator_t candidate, void *output,
       break;
     }
     completed += chunk;
-    generator->offset += chunk;
+    generator->offset += (unsigned long long)chunk * words_per_output;
   }
   pthread_mutex_unlock(&g_generator_mutex);
   return status;
@@ -406,11 +431,28 @@ static curandStatus_t generate(curandGenerator_t candidate, void *output,
 
 curandStatus_t CURANDAPI curandGenerate(curandGenerator_t generator,
                                         unsigned int *outputPtr, size_t num) {
-  return generate(generator, outputPtr, num, NVK_CURAND_PHILOX_MODE_U32);
+  return generate(generator, outputPtr, num, NVK_CURAND_PHILOX_MODE_U32,
+                  sizeof(*outputPtr), 1, 0.0f, 0.0f);
 }
 
 curandStatus_t CURANDAPI curandGenerateUniform(curandGenerator_t generator,
                                                float *outputPtr, size_t num) {
   return generate(generator, outputPtr, num,
-                  NVK_CURAND_PHILOX_MODE_UNIFORM_F32);
+                  NVK_CURAND_PHILOX_MODE_UNIFORM_F32, sizeof(*outputPtr), 1,
+                  0.0f, 0.0f);
+}
+
+curandStatus_t CURANDAPI curandGenerateUniformDouble(
+    curandGenerator_t generator, double *outputPtr, size_t num) {
+  return generate(generator, outputPtr, num,
+                  NVK_CURAND_PHILOX_MODE_UNIFORM_F64, sizeof(*outputPtr), 2,
+                  0.0f, 0.0f);
+}
+
+curandStatus_t CURANDAPI curandGenerateNormal(curandGenerator_t generator,
+                                              float *outputPtr, size_t n,
+                                              float mean, float stddev) {
+  return generate(generator, outputPtr, n,
+                  NVK_CURAND_PHILOX_MODE_NORMAL_F32, sizeof(*outputPtr), 1,
+                  mean, stddev);
 }

@@ -21,6 +21,7 @@ void setHasPrimaryContext(bool (*query)(DeviceIndex));
 
 namespace at::native {
 REGISTER_NO_CPU_DISPATCH(hardshrink_stub);
+REGISTER_NO_CPU_DISPATCH(shrink_backward_stub);
 } // namespace at::native
 
 namespace {

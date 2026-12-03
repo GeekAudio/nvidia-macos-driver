@@ -5,6 +5,7 @@
 
 #include "cuda_subset.h"
 #include "kernels/cublas/strsm_batched_abi.h"
+#include "kernels/cublas/reductions_abi.h"
 #include "kernels/cublas/vectors_abi.h"
 #include "kernels/cublaslt/gemm_batched_ptrarray_abi.h"
 
@@ -26,6 +27,9 @@
 #define CUBLAS_STRSM_BATCHED_CUBIN_ENV "NVK_CUBLAS_STRSM_BATCHED_CUBIN"
 #define CUBLAS_STRSM_BATCHED_KERNEL_NAME "nvk_cublas_strsm_batched"
 #define CUBLAS_VECTORS_CUBIN_ENV "NVK_CUBLAS_VECTORS_CUBIN"
+#define CUBLAS_REDUCTIONS_CUBIN_ENV "NVK_CUBLAS_REDUCTIONS_CUBIN"
+#define CUBLAS_REDUCE_PARTIAL_KERNEL_NAME "nvk_cublas_reduce_f32_partial"
+#define CUBLAS_REDUCE_FINAL_KERNEL_NAME "nvk_cublas_reduce_f32_final"
 #define CUBLAS_VECTOR_HOST_KERNEL_NAME "nvk_cublas_vector_f32_host"
 #define CUBLAS_VECTOR_DEVICE_KERNEL_NAME "nvk_cublas_vector_f32_device"
 #define CUBLAS_GEMV_HOST_KERNEL_NAME "nvk_cublas_gemv_f32_host"
@@ -45,6 +49,11 @@ struct cublasContext {
     CUfunction vector_f32_device;
     CUfunction gemv_f32_host;
     CUfunction gemv_f32_device;
+    CUmodule reductions_module;
+    CUfunction reduce_f32_partial;
+    CUfunction reduce_f32_final;
+    float *reductions_scratch;
+    bool reductions_pending;
     pthread_t owner;
     cublasPointerMode_t pointer_mode;
     cublasMath_t math_mode;
@@ -104,6 +113,20 @@ map_driver_error(CUresult result)
     if (result == CUDA_ERROR_INVALID_VALUE || result == CUDA_ERROR_INVALID_HANDLE ||
         result == CUDA_ERROR_INVALID_CONTEXT || result == CUDA_ERROR_INVALID_DEVICE)
         return CUBLAS_STATUS_INVALID_VALUE;
+    return CUBLAS_STATUS_EXECUTION_FAILED;
+}
+
+static cublasStatus_t
+map_runtime_error(cudaError_t result)
+{
+    if (result == cudaSuccess)
+        return CUBLAS_STATUS_SUCCESS;
+    if (result == cudaErrorMemoryAllocation)
+        return CUBLAS_STATUS_ALLOC_FAILED;
+    if (result == cudaErrorInvalidValue || result == cudaErrorInvalidDevicePointer)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    if (result == cudaErrorNotSupported)
+        return CUBLAS_STATUS_NOT_SUPPORTED;
     return CUBLAS_STATUS_EXECUTION_FAILED;
 }
 
@@ -338,6 +361,47 @@ find_vectors_cubin(char *path, size_t capacity)
 }
 
 static bool
+find_reductions_cubin(char *path, size_t capacity)
+{
+    static const char *const relatives[] = {
+        "../cuda/kernels/cublas/reductions.sm_86.cubin",
+        "../kernels/cublas/reductions.sm_86.cubin",
+        "kernels/cublas/reductions.sm_86.cubin",
+        "../share/nvk-cuda/kernels/cublas/reductions.sm_86.cubin"
+    };
+    const char *override = getenv(CUBLAS_REDUCTIONS_CUBIN_ENV);
+    Dl_info library_info;
+    char library_path[PATH_MAX];
+    char *slash;
+
+    if (override && override[0] != '\0') {
+        if (strlen(override) >= capacity)
+            return false;
+        memcpy(path, override, strlen(override) + 1);
+        return access(path, R_OK) == 0;
+    }
+
+    if (dladdr((const void *)(uintptr_t)cublasCreate_v2, &library_info) == 0 ||
+        !library_info.dli_fname || strlen(library_info.dli_fname) >= sizeof(library_path))
+        return false;
+    memcpy(library_path, library_info.dli_fname, strlen(library_info.dli_fname) + 1);
+    slash = strrchr(library_path, '/');
+    if (!slash)
+        return false;
+    *slash = '\0';
+
+    for (size_t index = 0; index < sizeof(relatives) / sizeof(relatives[0]); ++index) {
+        int length = snprintf(path, capacity, "%s/%s",
+                              library_path, relatives[index]);
+        if (length < 0 || (size_t)length >= capacity)
+            continue;
+        if (access(path, R_OK) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool
 find_strsm_batched_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
@@ -478,6 +542,49 @@ ensure_vectors_kernels(cublasHandle_t handle)
     return CUBLAS_STATUS_SUCCESS;
 }
 
+static cublasStatus_t
+ensure_reduction_kernels(cublasHandle_t handle)
+{
+    char cubin_path[PATH_MAX];
+    CUmodule module = NULL;
+    CUfunction partial = NULL;
+    CUfunction final = NULL;
+    CUresult result;
+
+    if (handle->reduce_f32_partial && handle->reduce_f32_final)
+        return CUBLAS_STATUS_SUCCESS;
+    if (!find_reductions_cubin(cubin_path, sizeof(cubin_path)))
+        return CUBLAS_STATUS_NOT_INITIALIZED;
+
+    result = cuModuleLoad(&module, cubin_path);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&partial, module,
+                                     CUBLAS_REDUCE_PARTIAL_KERNEL_NAME);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&final, module,
+                                     CUBLAS_REDUCE_FINAL_KERNEL_NAME);
+    if (result != CUDA_SUCCESS) {
+        if (module)
+            (void)cuModuleUnload(module);
+        return map_driver_error(result);
+    }
+
+    handle->reductions_module = module;
+    handle->reduce_f32_partial = partial;
+    handle->reduce_f32_final = final;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t
+ensure_reduction_scratch(cublasHandle_t handle)
+{
+    const size_t count = NVK_CUBLAS_REDUCE_MAX_BLOCKS;
+    const size_t bytes = (count * 3 + 1) * sizeof(float);
+    if (handle->reductions_scratch)
+        return CUBLAS_STATUS_SUCCESS;
+    return map_runtime_error(cudaMalloc((void **)&handle->reductions_scratch, bytes));
+}
+
 static const char *
 status_name(cublasStatus_t status)
 {
@@ -583,6 +690,23 @@ cublasDestroy_v2(cublasHandle_t candidate)
         handle->gemv_f32_device = NULL;
     }
 
+    if (handle->reductions_scratch) {
+        cudaError_t runtime_result = cudaFree(handle->reductions_scratch);
+        if (runtime_result != cudaSuccess)
+            return map_runtime_error(runtime_result);
+        handle->reductions_scratch = NULL;
+        handle->reductions_pending = false;
+    }
+
+    if (handle->reductions_module) {
+        CUresult module_result = cuModuleUnload(handle->reductions_module);
+        if (module_result != CUDA_SUCCESS)
+            return map_driver_error(module_result);
+        handle->reductions_module = NULL;
+        handle->reduce_f32_partial = NULL;
+        handle->reduce_f32_final = NULL;
+    }
+
     CUresult result = cuModuleUnload(handle->module);
     if (result != CUDA_SUCCESS)
         return map_driver_error(result);
@@ -636,6 +760,12 @@ cublasSetStream_v2(cublasHandle_t candidate, cudaStream_t stream)
         CUresult result = cuStreamGetFlags((CUstream)stream, &flags);
         if (result != CUDA_SUCCESS)
             return map_driver_error(result);
+    }
+    if (handle->reductions_pending && handle->stream != stream) {
+        CUresult result = cuStreamSynchronize((CUstream)handle->stream);
+        if (result != CUDA_SUCCESS)
+            return map_driver_error(result);
+        handle->reductions_pending = false;
     }
     handle->stream = stream;
     /* NVIDIA documents this as unconditional, including when the same stream
@@ -1518,6 +1648,156 @@ cublasSgemv_v2(cublasHandle_t candidate,
                                    (CUstream)handle->stream,
                                    kernel_parameters, NULL);
     return map_driver_error(driver_result);
+}
+
+static cublasStatus_t
+cublas_reduce_f32(cublasHandle_t candidate,
+                  int n,
+                  const float *x,
+                  int incx,
+                  const float *y,
+                  int incy,
+                  float *result,
+                  uint32_t mode)
+{
+    cublasHandle_t handle = NULL;
+    cublasStatus_t status = validate_handle(candidate, &handle);
+    CUdeviceptr device_x = (CUdeviceptr)(uintptr_t)x;
+    CUdeviceptr device_y = (CUdeviceptr)(uintptr_t)y;
+    CUdeviceptr result_pointer = (CUdeviceptr)(uintptr_t)result;
+    uint64_t partial_sums;
+    uint64_t partial_scales;
+    uint64_t partial_ssqs;
+    uint64_t device_result;
+    size_t partial_bytes;
+    unsigned int partial_count;
+    nvk_cublas_reduce_f32_partial_params partial_parameters;
+    nvk_cublas_reduce_f32_final_params final_parameters;
+    void *kernel_parameters[1];
+    CUresult driver_result;
+
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    if (n < 0 || incx == 0 ||
+        (mode == NVK_CUBLAS_REDUCE_DOT && incy == 0) || !result)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    if (n == 0) {
+        if (handle->pointer_mode == CUBLAS_POINTER_MODE_HOST) {
+            *result = 0.0f;
+            return CUBLAS_STATUS_SUCCESS;
+        }
+        if ((result_pointer & 3u) != 0 ||
+            !device_range_contains(result_pointer, sizeof(float)))
+            return CUBLAS_STATUS_INVALID_VALUE;
+        return map_runtime_error(cudaMemsetAsync(result, 0, sizeof(float),
+                                                  handle->stream));
+    }
+
+    status = validate_float_vector(device_x, n, incx);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    if (mode == NVK_CUBLAS_REDUCE_DOT) {
+        status = validate_float_vector(device_y, n, incy);
+        if (status != CUBLAS_STATUS_SUCCESS)
+            return status;
+    }
+    if (handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE &&
+        ((result_pointer & 3u) != 0 ||
+         !device_range_contains(result_pointer, sizeof(float))))
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    status = ensure_reduction_kernels(handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    status = ensure_reduction_scratch(handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+
+    partial_count = ((unsigned int)n + NVK_CUBLAS_REDUCE_BLOCK_SIZE - 1u) /
+                    NVK_CUBLAS_REDUCE_BLOCK_SIZE;
+    if (partial_count > NVK_CUBLAS_REDUCE_MAX_BLOCKS)
+        partial_count = NVK_CUBLAS_REDUCE_MAX_BLOCKS;
+    partial_bytes = (size_t)NVK_CUBLAS_REDUCE_MAX_BLOCKS * sizeof(float);
+    partial_sums = (uint64_t)(uintptr_t)handle->reductions_scratch;
+    partial_scales = partial_sums + partial_bytes;
+    partial_ssqs = partial_scales + partial_bytes;
+    device_result = handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE
+        ? (uint64_t)result_pointer
+        : partial_ssqs + partial_bytes;
+
+    memset(&partial_parameters, 0, sizeof(partial_parameters));
+    partial_parameters.x = (uint64_t)device_x;
+    partial_parameters.y = (uint64_t)device_y;
+    partial_parameters.partial_sums = partial_sums;
+    partial_parameters.partial_scales = partial_scales;
+    partial_parameters.partial_ssqs = partial_ssqs;
+    partial_parameters.n = (uint32_t)n;
+    partial_parameters.incx = incx;
+    partial_parameters.incy = mode == NVK_CUBLAS_REDUCE_DOT ? incy : 1;
+    partial_parameters.mode = mode;
+    kernel_parameters[0] = &partial_parameters;
+    driver_result = cuLaunchKernel(handle->reduce_f32_partial,
+                                   partial_count, 1, 1,
+                                   NVK_CUBLAS_REDUCE_BLOCK_SIZE, 1, 1, 0,
+                                   (CUstream)handle->stream,
+                                   kernel_parameters, NULL);
+    if (driver_result != CUDA_SUCCESS)
+        return map_driver_error(driver_result);
+    handle->reductions_pending = true;
+
+    memset(&final_parameters, 0, sizeof(final_parameters));
+    final_parameters.partial_sums = partial_sums;
+    final_parameters.partial_scales = partial_scales;
+    final_parameters.partial_ssqs = partial_ssqs;
+    final_parameters.result = device_result;
+    final_parameters.partial_count = partial_count;
+    final_parameters.mode = mode;
+    kernel_parameters[0] = &final_parameters;
+    driver_result = cuLaunchKernel(handle->reduce_f32_final,
+                                   1, 1, 1,
+                                   NVK_CUBLAS_REDUCE_BLOCK_SIZE, 1, 1, 0,
+                                   (CUstream)handle->stream,
+                                   kernel_parameters, NULL);
+    if (driver_result != CUDA_SUCCESS)
+        return map_driver_error(driver_result);
+
+    if (handle->pointer_mode == CUBLAS_POINTER_MODE_HOST) {
+        driver_result = cuStreamSynchronize((CUstream)handle->stream);
+        if (driver_result != CUDA_SUCCESS)
+            return map_driver_error(driver_result);
+        handle->reductions_pending = false;
+        cudaError_t runtime_result = cudaMemcpy(result,
+            (const void *)(uintptr_t)device_result, sizeof(float),
+            cudaMemcpyDeviceToHost);
+        if (runtime_result != cudaSuccess)
+            return map_runtime_error(runtime_result);
+    }
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasSdot_v2(cublasHandle_t handle, int n,
+              const float *x, int incx,
+              const float *y, int incy, float *result)
+{
+    return cublas_reduce_f32(handle, n, x, incx, y, incy, result,
+                             NVK_CUBLAS_REDUCE_DOT);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasSnrm2_v2(cublasHandle_t handle, int n,
+               const float *x, int incx, float *result)
+{
+    return cublas_reduce_f32(handle, n, x, incx, NULL, 1, result,
+                             NVK_CUBLAS_REDUCE_NRM2);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasSasum_v2(cublasHandle_t handle, int n,
+               const float *x, int incx, float *result)
+{
+    return cublas_reduce_f32(handle, n, x, incx, NULL, 1, result,
+                             NVK_CUBLAS_REDUCE_ASUM);
 }
 
 CUBLASAPI cublasStatus_t CUBLASWINAPI

@@ -4,14 +4,16 @@
 #include <stdint.h>
 #include <stdio.h>
 
-/* Private nvrtc_compile request/response protocol v3. Integers are little-endian;
+/* Private nvrtc_compile request/response protocol v4. Integers are little-endian;
  * no native structs, pointers, or enum storage is written to the files.
  *
- * Request: magic[8], u32 version, u32 operation, u64 total_size. Version and
- * supported-architecture queries have no payload. A compile or add-expression
+ * Request: magic[8], u32 version, u32 operation, u64 total_size. Version,
+ * supported-architecture, and PCH-size queries have no payload.
+ * A PCH-size setter carries one u64 desired size. A compile or add-expression
  * request then has u32 header_count,
  * u32 option_count, u32 expression_count, u32 program_name_is_null,
- * u64 source_size, u32 program_name_size, u32 reserved, source bytes,
+ * u64 source_size, u32 program_name_size, u32 reserved, u64 PCH heap policy,
+ * source bytes,
  * program-name bytes, ordered headers, options, and name expressions.
  * Each header is u32 name_size, u64 source_size, name bytes, source bytes.
  * Each option/expression is u32 size followed by its bytes. Sizes exclude NUL.
@@ -22,7 +24,8 @@
  * query appends i32 count status, i32 list status, i32 reported count,
  * u32 stored count, then stored_count i32 architecture values. Its top-level
  * status mirrors GetNumSupportedArchs; the list status is independent. An
- * add-expression response has no payload. A compile response appends ten i32
+ * add-expression response has no payload. PCH-size responses append u64
+ * actual size on success and no payload on failure. A compile response appends ten i32
  * per-artifact size/get nvrtcResults (PTX, CUBIN, log, LTO IR, deprecated
  * NVVM IR, OptiX IR), i32 PCH create status, i32 PCH required-size status,
  * u32 lowered_name_count, u32 reserved, and thirteen u64 values (size and
@@ -34,13 +37,13 @@
  * status -1 means the vendor call was not reached. The record count equals
  * the requested expression count, preserving order.
  */
-#define NVK_NVRTC_WIRE_VERSION 3u
-#define NVK_NVRTC_WIRE_REQUEST_MAGIC "NVRTCRQ3"
-#define NVK_NVRTC_WIRE_RESPONSE_MAGIC "NVRTCRS3"
+#define NVK_NVRTC_WIRE_VERSION 4u
+#define NVK_NVRTC_WIRE_REQUEST_MAGIC "NVRTCRQ4"
+#define NVK_NVRTC_WIRE_RESPONSE_MAGIC "NVRTCRS4"
 #define NVK_NVRTC_WIRE_MAGIC_SIZE 8u
 #define NVK_NVRTC_WIRE_REQUEST_HEADER_SIZE 24u
 #define NVK_NVRTC_WIRE_RESPONSE_HEADER_SIZE 28u
-#define NVK_NVRTC_WIRE_COMPILE_REQUEST_FIXED_SIZE 32u
+#define NVK_NVRTC_WIRE_COMPILE_REQUEST_FIXED_SIZE 40u
 #define NVK_NVRTC_WIRE_QUERY_ARCHS_RESPONSE_FIXED_SIZE 16u
 #define NVK_NVRTC_WIRE_COMPILE_RESPONSE_FIXED_SIZE 168u
 
@@ -48,7 +51,9 @@ enum nvk_nvrtc_wire_operation {
     NVK_NVRTC_WIRE_QUERY_VERSION = 0,
     NVK_NVRTC_WIRE_COMPILE = 1,
     NVK_NVRTC_WIRE_ADD_NAME_EXPRESSION = 2,
-    NVK_NVRTC_WIRE_QUERY_SUPPORTED_ARCHS = 3
+    NVK_NVRTC_WIRE_QUERY_SUPPORTED_ARCHS = 3,
+    NVK_NVRTC_WIRE_QUERY_PCH_HEAP_SIZE = 4,
+    NVK_NVRTC_WIRE_SET_PCH_HEAP_SIZE = 5
 };
 
 static inline int nvk_nvrtc_wire_read_bytes(FILE *file,

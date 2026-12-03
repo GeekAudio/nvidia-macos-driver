@@ -15,7 +15,9 @@ host_cxx="${CXX:-/usr/bin/clang++}"
 host_python="${PYTHON:-python3}"
 generated="$BUILD_OUT/generated"
 kernel_object="$BUILD_OUT/kernel/hardshrink.o"
-if [[ ! -f "$kernel_object" || ! -f "$generated/ATen/RegisterSchema.cpp" ]]; then
+backward_kernel_object="$BUILD_OUT/kernel/shrink_backward.o"
+if [[ ! -f "$kernel_object" || ! -f "$backward_kernel_object" ||
+      ! -f "$generated/ATen/RegisterSchema.cpp" ]]; then
     printf 'Run build-kernel.sh before building the host executable\n' >&2
     exit 1
 fi
@@ -36,6 +38,7 @@ flags=(
 operator_wrappers=(
     _indices _local_scalar_dense _values as_strided_ contiguous copy_ dequantize_self
     empty_like empty_memory_format empty_strided eq_Tensor expand fill__Scalar hardshrink_out
+    hardshrink_backward_grad_input
     is_nonzero q_per_channel_axis q_per_channel_scales q_per_channel_zero_points q_scale
     q_zero_point qscheme resize_ resize_as_ result_type_Scalar select_int set__source_Storage
     set__source_Storage_storage_offset to_dense to_device to_dtype to_dtype_layout zero_
@@ -45,12 +48,12 @@ registration="$host_build/obj/RegisterHardshrinkCUDA.cpp"
 "$host_python" "$script_dir/select-generated-ops.py" "$generated/ATen" \
     "${operator_wrappers[@]}" > "$selected_ops"
 "$host_python" "$script_dir/select-generated-ops.py" "$generated/ATen" \
-    --hardshrink-cuda > "$registration"
+    --cuda-registration hardshrink hardshrink_backward > "$registration"
 
 aten_sources=(
     Context.cpp DeviceAccelerator.cpp EmptyTensor.cpp ExpandUtils.cpp
     MemoryOverlap.cpp NamedTensorUtils.cpp SequenceNumber.cpp TensorIterator.cpp
-    core/BackendSelectFallbackKernel.cpp core/Dict.cpp core/Dimname.cpp
+    core/BackendSelectFallbackKernel.cpp core/Dict.cpp core/Dimname.cpp core/adaption.cpp
     core/Formatting.cpp core/List.cpp core/NamedTensor.cpp core/Tensor.cpp
     core/boxing/KernelFunction.cpp core/custom_class.cpp
     core/dispatch/DispatchKeyExtractor.cpp core/dispatch/Dispatcher.cpp
@@ -85,18 +88,33 @@ for source in "${frontend_sources[@]}"; do
     compile_object "$PYTORCH_SOURCE/torch/csrc/jit/frontend/$source" "jit_${source%.cpp}"
 done
 for source in "$selected_ops" "$registration" "$generated/ATen/RegisterSchema.cpp" \
-    "$generated/ATen/core/TensorMethods.cpp" "$script_dir/hardshrink_smoke.cpp"; do
+    "$generated/ATen/core/TensorMethods.cpp"; do
     object_name="${source##*/}"
     compile_object "$source" "${object_name%.cpp}"
 done
 
+forward_test_object="$host_build/obj/hardshrink_smoke.o"
+backward_test_object="$host_build/obj/hardshrink_backward_smoke.o"
+"$host_cxx" "${flags[@]}" -c "$script_dir/hardshrink_smoke.cpp" -o "$forward_test_object"
+"$host_cxx" "${flags[@]}" -c "$script_dir/hardshrink_backward_smoke.cpp" -o "$backward_test_object"
+
 "$host_cxx" -arch x86_64 -Wl,-undefined,error -Wl,-dead_strip \
     -Wl,-rpath,"$C10_BUILD/c10" -Wl,-rpath,"$C10_BUILD/c10/cuda" \
     -Wl,-rpath,"$C10_BUILD/cpuinfo" -Wl,-rpath,"$CUDA_SDK/bin" \
-    "${objects[@]}" "$kernel_object" \
+    "${objects[@]}" "$forward_test_object" "$kernel_object" \
     "$C10_BUILD/c10/cuda/libc10_cuda.dylib" "$C10_BUILD/c10/libc10.dylib" \
     "$C10_BUILD/cpuinfo/libcpuinfo.dylib" \
     "$CUDA_SDK/bin/libcudart_nvk.dylib" "$CUDA_SDK/bin/libcuda_nvk.dylib" \
     -o "$host_build/hardshrink_smoke"
 
+"$host_cxx" -arch x86_64 -Wl,-undefined,error -Wl,-dead_strip \
+    -Wl,-rpath,"$C10_BUILD/c10" -Wl,-rpath,"$C10_BUILD/c10/cuda" \
+    -Wl,-rpath,"$C10_BUILD/cpuinfo" -Wl,-rpath,"$CUDA_SDK/bin" \
+    "${objects[@]}" "$backward_test_object" "$kernel_object" "$backward_kernel_object" \
+    "$C10_BUILD/c10/cuda/libc10_cuda.dylib" "$C10_BUILD/c10/libc10.dylib" \
+    "$C10_BUILD/cpuinfo/libcpuinfo.dylib" \
+    "$CUDA_SDK/bin/libcudart_nvk.dylib" "$CUDA_SDK/bin/libcuda_nvk.dylib" \
+    -o "$host_build/hardshrink_backward_smoke"
+
 file "$host_build/hardshrink_smoke"
+file "$host_build/hardshrink_backward_smoke"

@@ -25,6 +25,23 @@
 #define CUDA_CUBIN_MAX_SIZE (256u * 1024u * 1024u)
 #define CUDA_KERNEL_MAX_PARAMETERS 256u
 
+struct CudaVmmPhysical {
+    CUmemGenericAllocationHandle handle;
+    CudaVkSparseMemory *memory;
+    CUmemAllocationProp properties;
+    size_t size;
+    size_t references;
+    size_t mappings;
+    struct CudaVmmPhysical *next;
+};
+
+struct CudaVmmMapping {
+    CUdeviceptr address;
+    struct CudaVmmPhysical *physical;
+    bool writable;
+    struct CudaVmmMapping *next;
+};
+
 struct CUctx_st {
     CUcontext handle;
     CudaVkContext *vk;
@@ -36,6 +53,7 @@ struct CUctx_st {
     uint64_t default_submission;
     uint64_t per_thread_submission;
     uint64_t legacy_barrier;
+    struct CudaVmmPhysical *vmm_physical;
 };
 
 struct CUstream_st {
@@ -113,6 +131,9 @@ struct CudaAllocation {
     size_t graph_references;
     bool validation_set;
     bool validation_live;
+    bool vmm_reserved;
+    size_t vmm_offset;
+    struct CudaVmmMapping *vmm_mappings;
     struct CudaAllocation *next;
 };
 
@@ -1633,6 +1654,23 @@ static bool device_allocation_live(const struct CudaAllocation *allocation)
     return allocation->live;
 }
 
+static bool vmm_range_writable(const struct CudaAllocation *allocation,
+                               CUdeviceptr ptr, size_t bytes)
+{
+    CUdeviceptr cursor = ptr;
+    for (const struct CudaVmmMapping *m = allocation->vmm_mappings; m; m = m->next) {
+        CUdeviceptr end = m->address + m->physical->size;
+        if (cursor >= end)
+            continue;
+        if (cursor < m->address || !m->writable)
+            return false;
+        if (ptr + bytes <= end)
+            return true;
+        cursor = end;
+    }
+    return false;
+}
+
 static CUresult find_buffer_range_scoped(CUcontext context, CUdeviceptr device_pointer,
                                          size_t bytes, struct CudaAllocation **allocation,
                                          size_t *offset, CUgraph capture, bool query)
@@ -1647,13 +1685,15 @@ static CUresult find_buffer_range_scoped(CUcontext context, CUdeviceptr device_p
         const uint64_t range_offset = device_pointer - candidate->address;
         if (!add_size_is_in_bounds(range_offset, bytes, candidate->size))
             continue;
+        if (candidate->vmm_reserved && !query && !vmm_range_writable(candidate, device_pointer, bytes))
+            return CUDA_ERROR_INVALID_VALUE;
         if (!cuda_vk_context_device_address_is_guarded(
                 context->vk, device_pointer, bytes))
             return CUDA_ERROR_INVALID_VALUE;
         if (allocation)
             *allocation = candidate;
         if (offset)
-            *offset = (size_t)range_offset;
+            *offset = (size_t)range_offset + candidate->vmm_offset;
         return CUDA_SUCCESS;
     }
     for (struct CudaHostAllocation *candidate = g_host_allocations;
@@ -2211,6 +2251,12 @@ nvkCudaDeviceGetMaxAllocationSize(size_t *bytes, CUdevice device)
 
     *bytes = (size_t)limit;
     return CUDA_SUCCESS;
+}
+
+int nvkCuDeviceSupportsSparseVmm(void)
+{
+    return nvkCuDeviceGetVulkanInfo(NULL, NULL) == CUDA_SUCCESS &&
+           cuda_vk_sparse_vmm_supported(g_vk_context);
 }
 
 int nvkCuDeviceGetShaderSMCount(uint32_t *sm_count)
@@ -3418,6 +3464,377 @@ static void register_allocation(struct CudaAllocation *allocation)
     g_allocations = allocation;
 }
 
+static CUresult get_vmm_context(CUcontext *context, bool mutates)
+{
+    CUresult result = require_owner_thread();
+    if (result == CUDA_SUCCESS)
+        result = current_context(context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!cuda_vk_sparse_vmm_supported((*context)->vk))
+        return CUDA_ERROR_NOT_SUPPORTED;
+    return mutates ? nvk_graph_check_context((*context)->handle, true) : CUDA_SUCCESS;
+}
+
+static CUresult validate_vmm_properties(const CUmemAllocationProp *prop)
+{
+    if (!prop || prop->win32HandleMetaData ||
+        memcmp(prop->allocFlags.reserved, (unsigned char[4]){0}, 4) != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (prop->type != CU_MEM_ALLOCATION_TYPE_PINNED ||
+        prop->location.type != CU_MEM_LOCATION_TYPE_DEVICE ||
+        prop->requestedHandleTypes != CU_MEM_HANDLE_TYPE_NONE ||
+        prop->allocFlags.compressionType || prop->allocFlags.gpuDirectRDMACapable ||
+        prop->allocFlags.usage)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    return valid_device(prop->location.id) ? CUDA_SUCCESS : CUDA_ERROR_INVALID_DEVICE;
+}
+
+static CUresult vmm_backend_result(VkResult result)
+{
+    switch (result) {
+    case VK_SUCCESS: return CUDA_SUCCESS;
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+    case VK_ERROR_OUT_OF_HOST_MEMORY: return CUDA_ERROR_OUT_OF_MEMORY;
+    case VK_ERROR_FEATURE_NOT_PRESENT: return CUDA_ERROR_NOT_SUPPORTED;
+    default: return CUDA_ERROR_UNKNOWN;
+    }
+}
+
+static struct CudaAllocation **find_vmm_reservation(CUcontext context, CUdeviceptr ptr,
+                                                    size_t size)
+{
+    for (struct CudaAllocation **link = &g_allocations; *link; link = &(*link)->next) {
+        struct CudaAllocation *entry = *link;
+        if (entry->vmm_reserved && entry->context == context && ptr >= entry->address &&
+            ptr - entry->address < entry->size &&
+            size <= entry->size - (ptr - entry->address))
+            return link;
+    }
+    return NULL;
+}
+
+static struct CudaVmmPhysical *find_vmm_physical(CUcontext context,
+                                                 CUmemGenericAllocationHandle handle)
+{
+    for (struct CudaVmmPhysical *p = context->vmm_physical; p; p = p->next)
+        if (p->handle == handle)
+            return p;
+    return NULL;
+}
+
+static void destroy_vmm_physical(CUcontext context, struct CudaVmmPhysical *physical)
+{
+    struct CudaVmmPhysical **link = &context->vmm_physical;
+    while (*link != physical)
+        link = &(*link)->next;
+    *link = physical->next;
+    cuda_vk_sparse_memory_destroy(physical->memory);
+    free(physical);
+}
+
+static struct CudaVmmMapping **find_vmm_mapping_link(struct CudaAllocation *allocation,
+                                                     CUdeviceptr ptr)
+{
+    struct CudaVmmMapping **link = &allocation->vmm_mappings;
+    while (*link && (*link)->address + (*link)->physical->size <= ptr)
+        link = &(*link)->next;
+    return link;
+}
+
+CUresult cuMemGetAllocationGranularity(size_t *granularity, const CUmemAllocationProp *prop,
+                                        CUmemAllocationGranularity_flags option)
+{
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!granularity || (option != CU_MEM_ALLOC_GRANULARITY_MINIMUM &&
+                         option != CU_MEM_ALLOC_GRANULARITY_RECOMMENDED))
+        return CUDA_ERROR_INVALID_VALUE;
+    result = validate_vmm_properties(prop);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = ensure_vulkan_context();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!cuda_vk_sparse_vmm_supported(g_vk_context))
+        return CUDA_ERROR_NOT_SUPPORTED;
+    *granularity = CUDA_VK_SPARSE_PAGE_SIZE;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemAddressReserve(CUdeviceptr *ptr, size_t size, size_t alignment,
+                             CUdeviceptr addr, unsigned long long flags)
+{
+    CUcontext context;
+    CUresult result = get_vmm_context(&context, true);
+    if (result != CUDA_SUCCESS)
+        return result;
+    const size_t page = (size_t)getpagesize();
+    if (!ptr || !size || size % page || addr % page || flags ||
+        (alignment && (alignment & (alignment - 1))))
+        return CUDA_ERROR_INVALID_VALUE;
+
+    if (alignment < CUDA_VK_SPARSE_PAGE_SIZE)
+        alignment = CUDA_VK_SPARSE_PAGE_SIZE;
+    size_t padding = alignment - CUDA_VK_SPARSE_PAGE_SIZE;
+    if (size > SIZE_MAX - padding - (CUDA_VK_SPARSE_PAGE_SIZE - 1))
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    size_t rounded = (size + CUDA_VK_SPARSE_PAGE_SIZE - 1) & ~(size_t)(CUDA_VK_SPARSE_PAGE_SIZE - 1);
+    struct CudaAllocation *allocation = calloc(1, sizeof(*allocation));
+    if (!allocation)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    result = vmm_backend_result(cuda_vk_sparse_buffer_create(context->vk, rounded + padding,
+                                                            &allocation->vk));
+    if (result != CUDA_SUCCESS) {
+        free(allocation);
+        return result;
+    }
+    CUdeviceptr base = cuda_vk_buffer_address(allocation->vk);
+    size_t offset = (alignment - (base & (alignment - 1))) & (alignment - 1);
+    allocation->address = base + offset;
+    allocation->size = size;
+    allocation->context = context;
+    allocation->vmm_offset = offset;
+    allocation->vmm_reserved = true;
+    allocation->live = true;
+    register_allocation(allocation);
+    *ptr = allocation->address;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemAddressFree(CUdeviceptr ptr, size_t size)
+{
+    CUcontext context;
+    CUresult result = get_vmm_context(&context, true);
+    if (result != CUDA_SUCCESS)
+        return result;
+    struct CudaAllocation **link = find_vmm_reservation(context, ptr, size);
+    if (!link || (*link)->address != ptr || (*link)->size != size || (*link)->vmm_mappings)
+        return CUDA_ERROR_INVALID_VALUE;
+    struct CudaAllocation *allocation = *link;
+    *link = allocation->next;
+    cuda_vk_buffer_destroy(allocation->vk);
+    free(allocation);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
+                     const CUmemAllocationProp *prop, unsigned long long flags)
+{
+    CUcontext context;
+    CUresult result = get_vmm_context(&context, true);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!handle || !size || size % CUDA_VK_SPARSE_PAGE_SIZE || flags)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = validate_vmm_properties(prop);
+    if (result != CUDA_SUCCESS)
+        return result;
+    struct CudaVmmPhysical *physical = calloc(1, sizeof(*physical));
+    if (!physical)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    physical->handle = (CUmemGenericAllocationHandle)(uintptr_t)nvk_cuda_handle_token();
+    if (!physical->handle) {
+        free(physical);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    result = vmm_backend_result(cuda_vk_sparse_memory_create(context->vk, size,
+                                                            &physical->memory));
+    if (result != CUDA_SUCCESS) {
+        free(physical);
+        return result;
+    }
+    physical->properties = *prop;
+    physical->size = size;
+    physical->references = 1;
+    physical->next = context->vmm_physical;
+    context->vmm_physical = physical;
+    *handle = physical->handle;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemGetAllocationPropertiesFromHandle(CUmemAllocationProp *prop,
+                                                 CUmemGenericAllocationHandle handle)
+{
+    CUcontext context;
+    CUresult result = get_vmm_context(&context, false);
+    if (result != CUDA_SUCCESS)
+        return result;
+    struct CudaVmmPhysical *physical = find_vmm_physical(context, handle);
+    if (!prop || !physical || !physical->references)
+        return CUDA_ERROR_INVALID_VALUE;
+    *prop = physical->properties;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemRelease(CUmemGenericAllocationHandle handle)
+{
+    CUcontext context;
+    CUresult result = get_vmm_context(&context, true);
+    if (result != CUDA_SUCCESS)
+        return result;
+    struct CudaVmmPhysical *physical = find_vmm_physical(context, handle);
+    if (!physical || !physical->references)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (--physical->references == 0 && !physical->mappings)
+        destroy_vmm_physical(context, physical);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemMap(CUdeviceptr ptr, size_t size, size_t offset,
+                  CUmemGenericAllocationHandle handle, unsigned long long flags)
+{
+    CUcontext context;
+    CUresult result = get_vmm_context(&context, true);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (ptr % CUDA_VK_SPARSE_PAGE_SIZE || !size || size % CUDA_VK_SPARSE_PAGE_SIZE || offset || flags)
+        return CUDA_ERROR_INVALID_VALUE;
+    struct CudaAllocation **reservation = find_vmm_reservation(context, ptr, size);
+    struct CudaVmmPhysical *physical = find_vmm_physical(context, handle);
+    if (!reservation || !physical || !physical->references || size != physical->size)
+        return CUDA_ERROR_INVALID_VALUE;
+    struct CudaVmmMapping **link = find_vmm_mapping_link(*reservation, ptr);
+    if (*link && (*link)->address < ptr + size)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (physical->mappings && !cuda_vk_sparse_alias_supported(context->vk))
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (physical->mappings == SIZE_MAX)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+
+    struct CudaVmmMapping *mapping = calloc(1, sizeof(*mapping));
+    if (!mapping)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    mapping->address = ptr;
+    mapping->physical = physical;
+    mapping->next = *link;
+    *link = mapping;
+    physical->mappings++;
+    return CUDA_SUCCESS;
+}
+
+static CUresult set_vmm_access(struct CudaAllocation *allocation, CUdeviceptr ptr,
+                               size_t size, bool writable)
+{
+    struct CudaVmmMapping *first = *find_vmm_mapping_link(allocation, ptr);
+    uint32_t count = 0;
+    CUdeviceptr cursor = ptr;
+    struct CudaVmmMapping *mapping = first;
+    while (cursor < ptr + size) {
+        if (!mapping || mapping->address > cursor)
+            return CUDA_ERROR_INVALID_VALUE;
+        if (mapping->address != cursor || mapping->physical->size > ptr + size - cursor)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        if (mapping->writable != writable)
+            count++;
+        cursor += mapping->physical->size;
+        mapping = mapping->next;
+    }
+    if (!count)
+        return CUDA_SUCCESS;
+    CudaVkSparseBinding *bindings = calloc(count, sizeof(*bindings));
+    if (!bindings)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    uint32_t index = 0;
+    for (mapping = first; mapping && mapping->address < cursor; mapping = mapping->next) {
+        if (mapping->writable == writable)
+            continue;
+        bindings[index++] = (CudaVkSparseBinding){
+            .offset = allocation->vmm_offset + mapping->address - allocation->address,
+            .size = mapping->physical->size,
+            .memory = writable ? mapping->physical->memory : NULL,
+        };
+    }
+    CUresult result = vmm_backend_result(cuda_vk_sparse_buffer_bind(allocation->vk, bindings, count));
+    free(bindings);
+    if (result == CUDA_SUCCESS)
+        for (mapping = first; mapping && mapping->address < cursor; mapping = mapping->next)
+            mapping->writable = writable;
+    return result;
+}
+
+CUresult cuMemSetAccess(CUdeviceptr ptr, size_t size, const CUmemAccessDesc *desc, size_t count)
+{
+    CUcontext context;
+    CUresult result = get_vmm_context(&context, true);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!desc || count != 1 || !size || ptr % CUDA_VK_SPARSE_PAGE_SIZE || size % CUDA_VK_SPARSE_PAGE_SIZE)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (desc->location.type != CU_MEM_LOCATION_TYPE_DEVICE || desc->location.id != 0 ||
+        (desc->flags != CU_MEM_ACCESS_FLAGS_PROT_NONE &&
+         desc->flags != CU_MEM_ACCESS_FLAGS_PROT_READWRITE))
+        return CUDA_ERROR_NOT_SUPPORTED;
+    struct CudaAllocation **reservation = find_vmm_reservation(context, ptr, size);
+    return reservation ? set_vmm_access(*reservation, ptr, size,
+                                        desc->flags == CU_MEM_ACCESS_FLAGS_PROT_READWRITE)
+                       : CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult cuMemGetAccess(unsigned long long *flags, const CUmemLocation *location, CUdeviceptr ptr)
+{
+    CUcontext context;
+    CUresult result = get_vmm_context(&context, false);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!flags || !location || location->type != CU_MEM_LOCATION_TYPE_DEVICE || location->id != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    struct CudaAllocation **reservation = find_vmm_reservation(context, ptr, 1);
+    if (!reservation)
+        return CUDA_ERROR_INVALID_VALUE;
+    *flags = vmm_range_writable(*reservation, ptr, 1) ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+                                                    : CU_MEM_ACCESS_FLAGS_PROT_NONE;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle *handle, void *ptr)
+{
+    CUcontext context;
+    CUresult result = get_vmm_context(&context, false);
+    if (result != CUDA_SUCCESS)
+        return result;
+    const CUdeviceptr address = (CUdeviceptr)(uintptr_t)ptr;
+    struct CudaAllocation **reservation = find_vmm_reservation(context, address, 1);
+    if (!handle || !reservation)
+        return CUDA_ERROR_INVALID_VALUE;
+    struct CudaVmmMapping *mapping = *find_vmm_mapping_link(*reservation, address);
+    if (!mapping || address < mapping->address)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (mapping->physical->references == SIZE_MAX)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    mapping->physical->references++;
+    *handle = mapping->physical->handle;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemUnmap(CUdeviceptr ptr, size_t size)
+{
+    CUcontext context;
+    CUresult result = get_vmm_context(&context, true);
+    if (result != CUDA_SUCCESS)
+        return result;
+    struct CudaAllocation **reservation = find_vmm_reservation(context, ptr, size);
+    if (!size || !reservation)
+        return CUDA_ERROR_INVALID_VALUE;
+    struct CudaVmmMapping **link = find_vmm_mapping_link(*reservation, ptr);
+    struct CudaVmmMapping *mapping = *link;
+    if (!mapping || mapping->address != ptr || mapping->physical->size != size)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = set_vmm_access(*reservation, ptr, size, false);
+    if (result != CUDA_SUCCESS)
+        return result;
+    struct CudaVmmPhysical *physical = mapping->physical;
+    physical->mappings--;
+    *link = mapping->next;
+    free(mapping);
+    if (!physical->references && !physical->mappings)
+        destroy_vmm_physical(context, physical);
+    return CUDA_SUCCESS;
+}
+
 CUresult cuMemAlloc_v2(CUdeviceptr *device_pointer, size_t bytes)
 {
     CUcontext context;
@@ -3594,7 +4011,7 @@ CUresult cuMemFreeAsync(CUdeviceptr address, CUstream stream)
         return nvk_graph_capture_free(capture, address);
     for (struct CudaAllocation *a = g_allocations; a; a = a->next) {
         if (a->live && a->context == context && a->address == address) {
-            if (a->free_node_owner == a->graph_owner && a->free_node_owner)
+            if (a->vmm_reserved || (a->free_node_owner == a->graph_owner && a->free_node_owner))
                 return CUDA_ERROR_INVALID_VALUE;
             retire_device_allocation(a, stream);
             return CUDA_SUCCESS;
@@ -4111,6 +4528,8 @@ CUresult cuMemFree_v2(CUdeviceptr device_pointer)
         struct CudaAllocation *allocation = *link;
         if (!allocation->live || allocation->context != context || allocation->address != device_pointer)
             continue;
+        if (allocation->vmm_reserved)
+            return CUDA_ERROR_INVALID_VALUE;
         if (allocation->pool || allocation->graph_owner) {
             if (allocation->free_node_owner == allocation->graph_owner && allocation->free_node_owner)
                 return CUDA_ERROR_INVALID_VALUE;
@@ -5223,8 +5642,15 @@ static CUresult destroy_context_resources(CUcontext context,
                 g_graph_used -= allocation->size;
         }
         cuda_vk_buffer_destroy(allocation->vk);
+        while (allocation->vmm_mappings) {
+            struct CudaVmmMapping *mapping = allocation->vmm_mappings;
+            allocation->vmm_mappings = mapping->next;
+            free(mapping);
+        }
         free(allocation);
     }
+    while (context->vmm_physical)
+        destroy_vmm_physical(context, context->vmm_physical);
     collect_destroyed_pools();
 
     context->vk = NULL;

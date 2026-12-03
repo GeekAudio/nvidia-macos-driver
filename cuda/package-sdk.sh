@@ -342,6 +342,8 @@ required_build_files=(
     nvvm_vector
     driver_link
     driver_proc_address
+    driver_vmm
+    runtime_graph_dependencies
     nvrtc_compile_run
     nvrtc_extended_abi
     nvrtc_lto
@@ -354,6 +356,7 @@ required_build_files=(
     cublas_gemm_batched_ex
     cublas_strsm_batched
     cublas_vectors
+    cublas_reductions
     cublaslt_matmul
     blas_handle
     default_stream_handles
@@ -392,14 +395,18 @@ required_build_files=(
     graph_memory
     fft
     fft_double
+    fft_plan_many
     cudnn_op_tensor
+    cudnn_tensor_utilities
     curand_philox
     cusparse_spmv
     cusparse_spmm
     cusparse_coo
+    cusparse_spsv
     cusolver_cholesky
     cusolver_lu
     cusolver_qr
+    cusolver_orgqr
     make_nvfatbin
     host_register
 )
@@ -486,6 +493,7 @@ copy_source cuda/tests/gemm_ex.c tests/gemm_ex.c
 copy_source cuda/tests/cublas_gemm_batched_ex.c tests/cublas_gemm_batched_ex.c
 copy_source cuda/tests/cublas_strsm_batched.c tests/cublas_strsm_batched.c
 copy_source cuda/tests/cublas_vectors.c tests/cublas_vectors.c
+copy_source cuda/tests/cublas_reductions.c tests/cublas_reductions.c
 copy_source cuda/tests/cublaslt_matmul.c tests/cublaslt_matmul.c
 for component in blas_handle default_stream_handles pitched_copy pitched_copy3d pitched_alloc device_attributes device_pci device_flags; do
     copy_source "cuda/tests/$component.c" "tests/$component.c"
@@ -541,6 +549,8 @@ copy_source cuda/tests/nvvm_vector.c tests/nvvm_vector.c
 copy_source cuda/tests/driver_link.c tests/driver_link.c
 copy_source cuda/driver_entrypoints.c cuda/driver_entrypoints.c
 copy_source cuda/tests/driver_proc_address.c tests/driver_proc_address.c
+copy_source cuda/tests/driver_vmm.c tests/driver_vmm.c
+copy_source cuda/tests/runtime_graph_dependencies.c tests/runtime_graph_dependencies.c
 copy_source cuda/tests/device_reset.c tests/device_reset.c
 copy_source cuda/tests/nvrtc_compile_run.c tests/nvrtc_compile_run.c
 copy_source cuda/tests/nvrtc_extended_abi.c tests/nvrtc_extended_abi.c
@@ -560,7 +570,8 @@ copy_source cuda/tests/cuda_graph.c tests/cuda_graph.c
 for file in CMakeLists.txt README.md c10_cuda_smoke.cpp pytorch-v2.8.0-darwin.patch; do
     copy_source "cuda/tests/pytorch-c10/$file" "tests/pytorch-c10/$file"
 done
-for file in README.md device_image_probe.c hardshrink_smoke.cpp select-generated-ops.py; do
+for file in README.md device_image_probe.c hardshrink_smoke.cpp hardshrink_backward_smoke.cpp \
+    select-generated-ops.py; do
     copy_source "cuda/tests/pytorch-aten/$file" "tests/pytorch-aten/$file"
 done
 for script in build-kernel.sh build-host-slice.sh; do
@@ -574,15 +585,19 @@ copy_source cuda/tests/memory_pools.c tests/memory_pools.c
 copy_source cuda/tests/graph_memory.c tests/graph_memory.c
 copy_source cuda/tests/fft.c tests/fft.c
 copy_source cuda/tests/fft_double.c tests/fft_double.c
+copy_source cuda/tests/fft_plan_many.c tests/fft_plan_many.c
 copy_source cuda/tests/cudnn_op_tensor.c tests/cudnn_op_tensor.c
+copy_source cuda/tests/cudnn_tensor_utilities.c tests/cudnn_tensor_utilities.c
 copy_source cuda/tests/cusparse_spmv.c tests/cusparse_spmv.c
 copy_source cuda/tests/cusparse_spmm.c tests/cusparse_spmm.c
 copy_source cuda/tests/cusparse_coo.c tests/cusparse_coo.c
+copy_source cuda/tests/cusparse_spsv.c tests/cusparse_spsv.c
 copy_source cuda/tests/cusparse_test_util.h tests/cusparse_test_util.h
 copy_source cuda/cusparse_api.c cuda/cusparse_api.c
 copy_source cuda/tests/cusolver_cholesky.c tests/cusolver_cholesky.c
 copy_source cuda/tests/cusolver_lu.c tests/cusolver_lu.c
 copy_source cuda/tests/cusolver_qr.c tests/cusolver_qr.c
+copy_source cuda/tests/cusolver_orgqr.c tests/cusolver_orgqr.c
 copy_source cuda/cusolver_api.c cuda/cusolver_api.c
 copy_source cuda/tests/clang_host_compat.h tests/clang_host_compat.h
 copy_source cuda/tests/make_nvfatbin.c tests/make_nvfatbin.c
@@ -600,10 +615,11 @@ done
 
 for component in README.md strsm_batched_abi.h strsm_batched.cu \
     strsm_batched.ptx strsm_batched.sm_86.cubin vectors.cu vectors_abi.h \
-    vectors.ptx vectors.sm_86.cubin; do
+    vectors.ptx vectors.sm_86.cubin reductions.cu reductions_abi.h \
+    reductions.ptx reductions.sm_86.cubin; do
     copy_source "cuda/kernels/cublas/$component" "cuda/kernels/cublas/$component"
 done
-for component in build_strsm_ptx.sh build_strsm_cubin.sh rebuild_strsm.sh build_vectors.sh; do
+for component in build_strsm_ptx.sh build_strsm_cubin.sh rebuild_strsm.sh build_vectors.sh build_reductions.sh; do
     copy_source "cuda/kernels/cublas/$component" "cuda/kernels/cublas/$component" 755
 done
 
@@ -678,7 +694,8 @@ done
 copy_source cuda/kernels/cudnn/rebuild-norm-backward.sh \
     cuda/kernels/cudnn/rebuild-norm-backward.sh 755
 copy_source cuda/kernels/philox4x32.h cuda/kernels/philox4x32.h
-for file in op_tensor_f32.cu op_tensor_f32.ptx op_tensor_f32.sm_86.cubin op_tensor_f32_abi.h; do
+for file in op_tensor_f32.cu op_tensor_f32.ptx op_tensor_f32.sm_86.cubin op_tensor_f32_abi.h \
+    tensor_fill_f32_abi.h tensor_update_f32_abi.h; do
     copy_source "cuda/kernels/cudnn/$file" "cuda/kernels/cudnn/$file"
 done
 for script in build_op_tensor_ptx.sh build_op_tensor_cubin.sh; do
@@ -738,6 +755,10 @@ for file in coo_abi.h spmv_coo.cu spmv_coo.ptx spmv_coo.sm_86.cubin \
     copy_source "cuda/kernels/cusparse/$file" "cuda/kernels/cusparse/$file"
 done
 copy_source cuda/kernels/cusparse/rebuild-coo.sh cuda/kernels/cusparse/rebuild-coo.sh 755
+for file in spsv_abi.h spsv.cu spsv.ptx spsv.sm_86.cubin; do
+    copy_source "cuda/kernels/cusparse/$file" "cuda/kernels/cusparse/$file"
+done
+copy_source cuda/kernels/cusparse/rebuild-spsv.sh cuda/kernels/cusparse/rebuild-spsv.sh 755
 for component in cholesky_abi.h cholesky.cu cholesky.ptx cholesky.sm_86.cubin README.md; do
     copy_source "cuda/kernels/cusolver/$component" "cuda/kernels/cusolver/$component"
 done
@@ -747,11 +768,14 @@ for component in lu_abi.h lu.cu lu.ptx lu.sm_86.cubin; do
     copy_source "cuda/kernels/cusolver/$component" "cuda/kernels/cusolver/$component"
 done
 copy_source cuda/kernels/cusolver/rebuild-lu.sh cuda/kernels/cusolver/rebuild-lu.sh 755
-for component in geqrf_abi.h geqrf.cu geqrf.ptx geqrf.sm_86.cubin; do
+for component in geqrf_abi.h geqrf.cu geqrf.ptx geqrf.sm_86.cubin \
+    orgqr_abi.h orgqr.cu orgqr.ptx orgqr.sm_86.cubin; do
     copy_source "cuda/kernels/cusolver/$component" "cuda/kernels/cusolver/$component"
 done
 copy_source cuda/kernels/cusolver/rebuild-geqrf.sh \
     cuda/kernels/cusolver/rebuild-geqrf.sh 755
+copy_source cuda/kernels/cusolver/rebuild-orgqr.sh \
+    cuda/kernels/cusolver/rebuild-orgqr.sh 755
 copy_source dlss/elfhost.c dlss/elfhost.c
 copy_source dlss/elfhost.h dlss/elfhost.h
 copy_source dlss/lnxlibc.c dlss/lnxlibc.c
@@ -1073,11 +1097,22 @@ for fixture in vector_f32_host:40 vector_f32_device:40 gemv_f32_host:56 gemv_f32
         --ptx "$vectors_fixture.ptx" --cubin "$vectors_fixture.sm_86.cubin" ||
         fail "cuBLAS $kernel PTX/cubin ABI verification failed"
 done
+reductions_fixture="$REPO_ROOT/cuda/kernels/cublas/reductions"
+verify_sha256 "$reductions_fixture.ptx" cf677e5b29bdc8029e0c5c5ac3ea687f863d3d253aa0d218a06ff5c49f445e5f
+verify_sha256 "$reductions_fixture.sm_86.cubin" fff57b2022688ecd8411603e2d654bd7dc41588c98d758e63fb471b3da381a2a
+for fixture in partial:56 final:40; do
+    kernel="nvk_cublas_reduce_f32_${fixture%:*}"
+    verify_nvptx_fixture "$reductions_fixture.ptx" "$kernel"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$kernel" --parameter-size "${fixture#*:}" \
+        --ptx "$reductions_fixture.ptx" --cubin "$reductions_fixture.sm_86.cubin" ||
+        fail "cuBLAS $kernel PTX/cubin ABI verification failed"
+done
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cublaslt/gemm.ptx" nvk_cublaslt_gemm 8
 verify_sha256 "$REPO_ROOT/cuda/kernels/cublaslt/gemm.ptx" \
-    71cb26c86f18fa7a97d9358fefdf9de16340cb168e520ed4e2cc162478f056c2
+    d952865e1cc42adac72829600a765f046cbc4b0ac86c481780496eeae69f686c
 verify_sha256 "$REPO_ROOT/cuda/kernels/cublaslt/gemm.sm_86.cubin" \
-    072cdad8811019bc76c691895a0b6b7771d686a71cb84ae42915386fcc574330
+    afba6e888cc7a3ef18426581678d3a42e4cf85122a077e424d109fe7c4dc2e28
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cublaslt_gemm --parameter-size 192 \
     --ptx "$REPO_ROOT/cuda/kernels/cublaslt/gemm.ptx" \
@@ -1341,6 +1376,16 @@ for fixture in spmv_coo:120 spmm_coo:200; do
         --ptx "$coo_fixtures/$kernel.ptx" --cubin "$coo_fixtures/$kernel.sm_86.cubin" ||
         fail "cuSPARSE $kernel PTX/cubin ABI verification failed"
 done
+spsv_fixture="$REPO_ROOT/cuda/kernels/cusparse/spsv"
+verify_sha256 "$spsv_fixture.ptx" 7a028a7b8a38b4aeaba9e51b3e8d9875cdce73b7e07ea24c99caaab60bdda138
+verify_sha256 "$spsv_fixture.sm_86.cubin" 597d9b246ecc652ecad0e07eb39d2e7f775b8e14cdd74da575830270b318c313
+for mode in host device; do
+    verify_nvptx_fixture "$spsv_fixture.ptx" "nvk_cusparse_spsv_$mode"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "nvk_cusparse_spsv_$mode" --parameter-size 96 \
+        --ptx "$spsv_fixture.ptx" --cubin "$spsv_fixture.sm_86.cubin" ||
+        fail "cuSPARSE SpSV $mode PTX/cubin ABI verification failed"
+done
 cusolver_fixture="$REPO_ROOT/cuda/kernels/cusolver/cholesky"
 verify_sha256 "$cusolver_fixture.ptx" 449892547c2ec557aa76dcffcf611b0cf06fc34ee2df2d09fa5430853cbd03ef
 verify_sha256 "$cusolver_fixture.sm_86.cubin" 2803bfe5225bbb7a920e338e1ccefbef66e38f473705cedd014d01e59bf155ef
@@ -1381,12 +1426,25 @@ for precision in s d; do
         --ptx "$geqrf_fixture.ptx" --cubin "$geqrf_fixture.sm_86.cubin" ||
         fail "cuSOLVER ${precision}geqrf PTX/cubin ABI verification failed"
 done
+orgqr_fixture="$REPO_ROOT/cuda/kernels/cusolver/orgqr"
+verify_sha256 "$orgqr_fixture.ptx" 9de16ae400717442b31b422ce179405796f907a969cba1e6d7ed0a122796a4d7
+verify_sha256 "$orgqr_fixture.sm_86.cubin" 0ade5da2932296749af8b58d852664004b4fec11effd5a82989a784278fc929f
+for precision in s d; do
+    for fixture in orgqr_copy:32 orgqr:48; do
+        kernel="nvk_cusolver_${precision}${fixture%:*}"
+        verify_nvptx_fixture "$orgqr_fixture.ptx" "$kernel" 8
+        python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+            --entry "$kernel" --parameter-size "${fixture#*:}" \
+            --ptx "$orgqr_fixture.ptx" --cubin "$orgqr_fixture.sm_86.cubin" ||
+            fail "cuSOLVER $kernel PTX/cubin ABI verification failed"
+    done
+done
 curand_fixture="$REPO_ROOT/cuda/kernels/curand/curand_philox"
 verify_nvptx_fixture "$curand_fixture.ptx" nvk_curand_philox_generate
-verify_sha256 "$curand_fixture.ptx" 6f269298aab369a1e1f2739935e9c1dcb1c24be480a39038aa16421514cb8bcc
-verify_sha256 "$curand_fixture.sm_86.cubin" 325dd0a8fe75777137b31f0343996f136b07484596750f48de7e5f42ea779996
+verify_sha256 "$curand_fixture.ptx" d56b5344c2d33375ebe107dee8591d81525e057113a886b718ac59895bd34d48
+verify_sha256 "$curand_fixture.sm_86.cubin" dc96ba2ecf61bfcce6f23a017803b1bc7e57166e308927400eec366c0aa6aa2d
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
-    --entry nvk_curand_philox_generate --parameter-size 32 \
+    --entry nvk_curand_philox_generate --parameter-size 40 \
     --ptx "$curand_fixture.ptx" --cubin "$curand_fixture.sm_86.cubin" ||
     fail 'cuRAND Philox PTX/cubin ABI verification failed'
 
@@ -1398,12 +1456,22 @@ verify_sha256 "$fft_fixture.ptx" 227e4e79715a89764594427356003ba244c87ddbc60e2b1
 verify_sha256 "$fft_fixture.sm_86.cubin" 504b95e830547fae3737c9f5c65c0ce50c0bba567ccbbec1bb247209bec24285
 op_tensor_fixture="$REPO_ROOT/cuda/kernels/cudnn/op_tensor_f32"
 verify_nvptx_fixture "$op_tensor_fixture.ptx" nvk_cudnn_op_tensor_f32
-verify_sha256 "$op_tensor_fixture.ptx" 440a171ca2179f495b62520a05836c6f6a1b27500b63c3336f6c0d99495e57ab
-verify_sha256 "$op_tensor_fixture.sm_86.cubin" 1a9cd0acb46b75a7ba920cf389ba91b9dbfee4bca69faca79164889226042fc9
+verify_sha256 "$op_tensor_fixture.ptx" 9a8128187ed6c1dd7d170ba598f2db2c7875749cf8f5876aecbac3e37e76e567
+verify_sha256 "$op_tensor_fixture.sm_86.cubin" 58a9aeed819a4b81b49ad87d45df709e0bfc746c2d2eda444ffb5372ca10f0a3
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_op_tensor_f32 --parameter-size 136 \
     --ptx "$op_tensor_fixture.ptx" --cubin "$op_tensor_fixture.sm_86.cubin" ||
     fail 'cuDNN OpTensor PTX/cubin ABI verification failed'
+verify_nvptx_fixture "$op_tensor_fixture.ptx" nvk_cudnn_tensor_update_f32
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_tensor_update_f32 --parameter-size 96 \
+    --ptx "$op_tensor_fixture.ptx" --cubin "$op_tensor_fixture.sm_86.cubin" ||
+    fail 'cuDNN tensor update PTX/cubin ABI verification failed'
+verify_nvptx_fixture "$op_tensor_fixture.ptx" nvk_cudnn_tensor_fill_f32
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_tensor_fill_f32 --parameter-size 64 \
+    --ptx "$op_tensor_fixture.ptx" --cubin "$op_tensor_fixture.sm_86.cubin" ||
+    fail 'cuDNN tensor fill PTX/cubin ABI verification failed'
 
 if [[ -n $RENDERER_ARCHIVE ]]; then
     include_renderer
@@ -1503,6 +1571,8 @@ From this extracted directory, run:
   ./bin/device_reset ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/runtime_capabilities
   ./bin/driver_proc_address ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/driver_vmm ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/runtime_graph_dependencies ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cache-nvrtc
   ./bin/cache-nvrtc --verify
   ./bin/cache-nvjitlink --verify
@@ -1542,13 +1612,18 @@ From this extracted directory, run:
   ./bin/cusparse_spmv
   ./bin/cusparse_spmm
   ./bin/cusparse_coo
+  ./bin/cusparse_spsv
   ./bin/cusolver_cholesky
   ./bin/cusolver_lu
   ./bin/cusolver_qr
+  ./bin/cusolver_orgqr
   ./bin/curand_philox
   ./bin/cublas_vectors
+  ./bin/cublas_reductions
   ./bin/fft_double
+  ./bin/fft_plan_many
   ./bin/cudnn_op_tensor
+  ./bin/cudnn_tensor_utilities
   ./bin/host_register ./cuda/kernels/vector_add.sm_86.cubin
 
 Each executable has an @loader_path runpath to the libraries in ./bin.
@@ -2069,6 +2144,8 @@ for relative_file in \
     bin/nvvm_vector \
     bin/driver_link \
     bin/driver_proc_address \
+    bin/driver_vmm \
+    bin/runtime_graph_dependencies \
     bin/cuda_graph \
     bin/memory_pools \
     tests/memory_pools.c \
@@ -2091,12 +2168,19 @@ for relative_file in \
     tests/cublas_gemm_batched_ex.c \
     tests/cublas_strsm_batched.c \
     bin/cublas_vectors \
+    bin/cublas_reductions \
     tests/cublas_vectors.c \
+    tests/cublas_reductions.c \
     cuda/kernels/cublas/vectors.cu \
     cuda/kernels/cublas/vectors_abi.h \
     cuda/kernels/cublas/vectors.ptx \
     cuda/kernels/cublas/vectors.sm_86.cubin \
     cuda/kernels/cublas/build_vectors.sh \
+    cuda/kernels/cublas/reductions_abi.h \
+    cuda/kernels/cublas/reductions.cu \
+    cuda/kernels/cublas/reductions.ptx \
+    cuda/kernels/cublas/reductions.sm_86.cubin \
+    cuda/kernels/cublas/build_reductions.sh \
     include/cublasLt.h \
     bin/libcusparse_nvk.dylib \
     bin/cusparse_spmv \
@@ -2116,6 +2200,13 @@ for relative_file in \
     cuda/kernels/cusparse/spmm_coo.ptx \
     cuda/kernels/cusparse/spmm_coo.sm_86.cubin \
     cuda/kernels/cusparse/rebuild-coo.sh \
+    bin/cusparse_spsv \
+    tests/cusparse_spsv.c \
+    cuda/kernels/cusparse/spsv_abi.h \
+    cuda/kernels/cusparse/spsv.cu \
+    cuda/kernels/cusparse/spsv.ptx \
+    cuda/kernels/cusparse/spsv.sm_86.cubin \
+    cuda/kernels/cusparse/rebuild-spsv.sh \
     cuda/cusparse_api.c \
     cuda/kernels/cusparse/spmv.cu \
     cuda/kernels/cusparse/spmv_abi.h \
@@ -2147,11 +2238,13 @@ for relative_file in \
     bin/cusolver_cholesky \
     bin/cusolver_lu \
     bin/cusolver_qr \
+    bin/cusolver_orgqr \
     include/cusolver_common.h \
     include/cusolverDn.h \
     tests/cusolver_cholesky.c \
     tests/cusolver_lu.c \
     tests/cusolver_qr.c \
+    tests/cusolver_orgqr.c \
     cuda/cusolver_api.c \
     cuda/kernels/cusolver/cholesky.cu \
     cuda/kernels/cusolver/cholesky_abi.h \
@@ -2169,6 +2262,11 @@ for relative_file in \
     cuda/kernels/cusolver/geqrf.ptx \
     cuda/kernels/cusolver/geqrf.sm_86.cubin \
     cuda/kernels/cusolver/rebuild-geqrf.sh \
+    cuda/kernels/cusolver/orgqr_abi.h \
+    cuda/kernels/cusolver/orgqr.cu \
+    cuda/kernels/cusolver/orgqr.ptx \
+    cuda/kernels/cusolver/orgqr.sm_86.cubin \
+    cuda/kernels/cusolver/rebuild-orgqr.sh \
     include/cublas_v2.h \
     cuda/kernels/cublaslt/README.md \
     cuda/kernels/cublaslt/gemm.cu \
@@ -2214,6 +2312,8 @@ for relative_file in \
     tests/driver_link.c \
     cuda/driver_entrypoints.c \
     tests/driver_proc_address.c \
+    tests/driver_vmm.c \
+    tests/runtime_graph_dependencies.c \
     tests/cuda_graph.c \
     cuda/cuda_graph.c \
     cuda/cuda_graph_internal.h \
@@ -2265,14 +2365,20 @@ for relative_file in \
     cuda/kernels/cudnn/norm_backward.sm_86.cubin \
     cuda/kernels/cudnn/norm_backward_abi.h \
     bin/fft_double \
+    bin/fft_plan_many \
     tests/fft_double.c \
+    tests/fft_plan_many.c \
     cuda/kernels/cufft/fft64_abi.h \
     bin/cudnn_op_tensor \
+    bin/cudnn_tensor_utilities \
     tests/cudnn_op_tensor.c \
+    tests/cudnn_tensor_utilities.c \
     cuda/kernels/cudnn/op_tensor_f32.cu \
     cuda/kernels/cudnn/op_tensor_f32.ptx \
     cuda/kernels/cudnn/op_tensor_f32.sm_86.cubin \
     cuda/kernels/cudnn/op_tensor_f32_abi.h \
+    cuda/kernels/cudnn/tensor_fill_f32_abi.h \
+    cuda/kernels/cudnn/tensor_update_f32_abi.h \
     cuda/kernels/cudnn/build_op_tensor_ptx.sh \
     cuda/kernels/cudnn/build_op_tensor_cubin.sh \
     cuda/kernels/cudnn/sdpa_forward.cu \
@@ -2293,6 +2399,7 @@ for relative_file in \
     tests/pytorch-aten/README.md \
     tests/pytorch-aten/device_image_probe.c \
     tests/pytorch-aten/hardshrink_smoke.cpp \
+    tests/pytorch-aten/hardshrink_backward_smoke.cpp \
     tests/pytorch-aten/select-generated-ops.py \
     tests/pytorch-aten/build-kernel.sh \
     tests/pytorch-aten/build-host-slice.sh \

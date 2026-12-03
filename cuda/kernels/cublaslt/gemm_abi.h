@@ -6,6 +6,9 @@
 #include "gemm_type_codes.h"
 
 #define NVK_CUBLASLT_EPILOGUE_DEFAULT 1u
+#define NVK_CUBLASLT_EPILOGUE_RELU 2u
+#define NVK_CUBLASLT_EPILOGUE_BIAS 4u
+#define NVK_CUBLASLT_EPILOGUE_RELU_BIAS 6u
 #define NVK_CUBLASLT_EPILOGUE_GELU 32u
 #define NVK_CUBLASLT_EPILOGUE_GELU_BIAS 36u
 
@@ -17,7 +20,7 @@
  * these strides. Any input stride may be zero for broadcast; C row/column
  * stride zero broadcasts that axis. Output aliases/overlap are host-validated.
  * The optional bias vector has D.rows elements and broadcasts across columns;
- * its batch stride is in elements. Bias is added before the selected GELU.
+ * its batch stride is in elements. Bias is added before ReLU or GELU.
  */
 typedef struct nvk_cublaslt_gemm_params {
     uint64_t a;

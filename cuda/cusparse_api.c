@@ -4,6 +4,7 @@
 #include "kernels/cusparse/spmv_abi.h"
 #include "kernels/cusparse/spmm_abi.h"
 #include "kernels/cusparse/coo_abi.h"
+#include "kernels/cusparse/spsv_abi.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -16,7 +17,8 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { SPMV_KERNEL, SPMM_KERNEL, SPMV_COO_KERNEL, SPMM_COO_KERNEL, SPARSE_KERNEL_COUNT };
+enum { SPMV_KERNEL, SPMM_KERNEL, SPMV_COO_KERNEL, SPMM_COO_KERNEL,
+       SPSV_HOST_KERNEL, SPSV_DEVICE_KERNEL, SPARSE_KERNEL_COUNT };
 enum { SPARSE_MAX_BATCHES = 65535 };
 
 typedef struct {
@@ -43,6 +45,8 @@ struct cusparseSpMatDescr {
     cusparseFormat_t format;
     cudaDataType type;
     bool read_only;
+    cusparseFillMode_t fill_mode;
+    cusparseDiagType_t diagonal_type;
     struct cusparseSpMatDescr *next;
 };
 
@@ -64,10 +68,32 @@ struct cusparseDnMatDescr {
     struct cusparseDnMatDescr *next;
 };
 
+struct cusparseSpSVDescr {
+    CUcontext context;
+    unsigned long long context_id;
+    bool analyzed;
+    cusparseHandle_t handle;
+    cusparseSpMatDescr_t matrix;
+    cusparseDnVecDescr_t x, y;
+    cusparseOperation_t operation;
+    cudaDataType compute_type;
+    cusparseSpSVAlg_t algorithm;
+    const void *analysis_offsets, *analysis_indices, *analysis_values;
+    const void *solve_values;
+    bool values_updated;
+    int64_t rows, nnz;
+    cusparseIndexType_t offset_type, index_type;
+    cusparseIndexBase_t base;
+    cusparseFillMode_t fill_mode;
+    cusparseDiagType_t diagonal_type;
+    struct cusparseSpSVDescr *next;
+};
+
 static cusparseHandle_t handles;
 static cusparseSpMatDescr_t matrices;
 static cusparseDnVecDescr_t vectors;
 static cusparseDnMatDescr_t dense_matrices;
+static cusparseSpSVDescr_t spsv_descriptors;
 
 static cusparseStatus_t from_driver(CUresult result)
 {
@@ -198,6 +224,14 @@ cusparseStatus_t CUSPARSEAPI cusparseDestroy(cusparseHandle_t candidate)
         }
     } else if (result != CUDA_SUCCESS && result != CUDA_ERROR_INVALID_CONTEXT) {
         return from_driver(result);
+    }
+    for (cusparseSpSVDescr_t descriptor = spsv_descriptors; descriptor;
+         descriptor = descriptor->next) {
+        if (descriptor->handle == candidate) {
+            descriptor->analyzed = false;
+            descriptor->handle = NULL;
+            descriptor->values_updated = false;
+        }
     }
     *link = candidate->next;
     free(candidate);
@@ -330,7 +364,9 @@ static cusparseStatus_t create_matrix(cusparseSpMatDescr_t *out,
         .rows = rows, .columns = columns, .nnz = nnz, .batch_count = 1,
         .offsets = offsets, .indices = indices,
         .values = values, .offset_type = offset_type, .index_type = index_type,
-        .base = base, .format = format, .type = type, .read_only = read_only, .next = matrices};
+        .base = base, .format = format, .type = type, .read_only = read_only,
+        .fill_mode = CUSPARSE_FILL_MODE_LOWER,
+        .diagonal_type = CUSPARSE_DIAG_TYPE_NON_UNIT, .next = matrices};
     matrices = matrix;
     *out = matrix;
     return CUSPARSE_STATUS_SUCCESS;
@@ -440,6 +476,64 @@ cusparseStatus_t CUSPARSEAPI cusparseSpMatSetValues(cusparseSpMatDescr_t candida
         return CUSPARSE_STATUS_INVALID_VALUE;
     matrix->values = values;
     return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpMatGetAttribute(
+    cusparseConstSpMatDescr_t candidate, cusparseSpMatAttribute_t attribute,
+    void *data, size_t data_size)
+{
+    REQUIRE_OWNER();
+    cusparseSpMatDescr_t matrix = matrix_record(candidate);
+    if (!matrix || !data)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    switch (attribute) {
+    case CUSPARSE_SPMAT_FILL_MODE:
+        if (data_size != sizeof(matrix->fill_mode))
+            return CUSPARSE_STATUS_INVALID_VALUE;
+        memcpy(data, &matrix->fill_mode, sizeof(matrix->fill_mode));
+        return CUSPARSE_STATUS_SUCCESS;
+    case CUSPARSE_SPMAT_DIAG_TYPE:
+        if (data_size != sizeof(matrix->diagonal_type))
+            return CUSPARSE_STATUS_INVALID_VALUE;
+        memcpy(data, &matrix->diagonal_type, sizeof(matrix->diagonal_type));
+        return CUSPARSE_STATUS_SUCCESS;
+    default:
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    }
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpMatSetAttribute(
+    cusparseSpMatDescr_t candidate, cusparseSpMatAttribute_t attribute,
+    void *data, size_t data_size)
+{
+    REQUIRE_OWNER();
+    cusparseSpMatDescr_t matrix = matrix_record(candidate);
+    if (!matrix || !data || matrix->read_only)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    switch (attribute) {
+    case CUSPARSE_SPMAT_FILL_MODE: {
+        if (data_size != sizeof(cusparseFillMode_t))
+            return CUSPARSE_STATUS_INVALID_VALUE;
+        cusparseFillMode_t value;
+        memcpy(&value, data, sizeof(value));
+        if (value != CUSPARSE_FILL_MODE_LOWER && value != CUSPARSE_FILL_MODE_UPPER)
+            return CUSPARSE_STATUS_INVALID_VALUE;
+        matrix->fill_mode = value;
+        return CUSPARSE_STATUS_SUCCESS;
+    }
+    case CUSPARSE_SPMAT_DIAG_TYPE: {
+        if (data_size != sizeof(cusparseDiagType_t))
+            return CUSPARSE_STATUS_INVALID_VALUE;
+        cusparseDiagType_t value;
+        memcpy(&value, data, sizeof(value));
+        if (value != CUSPARSE_DIAG_TYPE_NON_UNIT && value != CUSPARSE_DIAG_TYPE_UNIT)
+            return CUSPARSE_STATUS_INVALID_VALUE;
+        matrix->diagonal_type = value;
+        return CUSPARSE_STATUS_SUCCESS;
+    }
+    default:
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    }
 }
 
 static cusparseStatus_t set_matrix_pointers(cusparseSpMatDescr_t candidate,
@@ -776,7 +870,11 @@ static cusparseStatus_t prepare_kernel(cusparseHandle_t handle, int index)
         [SPMV_COO_KERNEL] = {"NVK_CUSPARSE_SPMV_COO_CUBIN", "spmv_coo.sm_86.cubin",
                              "nvk_cusparse_spmv_coo"},
         [SPMM_COO_KERNEL] = {"NVK_CUSPARSE_SPMM_COO_CUBIN", "spmm_coo.sm_86.cubin",
-                             "nvk_cusparse_spmm_coo"}};
+                             "nvk_cusparse_spmm_coo"},
+        [SPSV_HOST_KERNEL] = {"NVK_CUSPARSE_SPSV_CUBIN", "spsv.sm_86.cubin",
+                              "nvk_cusparse_spsv_host"},
+        [SPSV_DEVICE_KERNEL] = {"NVK_CUSPARSE_SPSV_CUBIN", "spsv.sm_86.cubin",
+                                "nvk_cusparse_spsv_device"}};
     SparseKernel *kernel = &handle->kernels[index];
     if (kernel->function)
         return CUSPARSE_STATUS_SUCCESS;
@@ -840,6 +938,340 @@ static cusparseStatus_t launch_sparse_kernel(cusparseHandle_t handle, int kernel
     return from_driver(cuLaunchKernel(handle->kernels[kernel].function, blocks,
                                       1, 1, NVK_SPMV_THREADS, 1, 1,
                                       0, (CUstream)handle->stream, args, NULL));
+}
+
+typedef struct {
+    cusparseSpMatDescr_t matrix;
+    cusparseDnVecDescr_t x, y;
+    size_t x_span, y_span;
+    const void *values;
+    bool device_alpha;
+    union {
+        nvk_cusparse_spsv_host_params host;
+        nvk_cusparse_spsv_device_params device;
+    } parameters;
+} SpSV;
+
+static bool spsv_descriptor_context(cusparseSpSVDescr_t descriptor,
+                                    unsigned long long *context_id)
+{
+    cusparseSpSVDescr_t *link;
+    FIND_LINK(link, spsv_descriptors, descriptor);
+    if (!*link)
+        return false;
+    CUcontext current = NULL;
+    unsigned long long id = 0;
+    if (cuCtxGetCurrent(&current) != CUDA_SUCCESS || current != descriptor->context ||
+        cuCtxGetId(current, &id) != CUDA_SUCCESS || id != descriptor->context_id)
+        return false;
+    if (context_id)
+        *context_id = id;
+    return true;
+}
+
+static cusparseStatus_t validate_spsv(cusparseHandle_t handle,
+    cusparseOperation_t operation, const void *alpha,
+    cusparseConstSpMatDescr_t matrix_candidate, cusparseConstDnVecDescr_t x_candidate,
+    cusparseDnVecDescr_t y_candidate, cudaDataType compute_type,
+    cusparseSpSVAlg_t algorithm, cusparseSpSVDescr_t descriptor, SpSV *call)
+{
+    cusparseStatus_t status = validate_handle(handle);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    if (!alpha || !descriptor ||
+        operation < CUSPARSE_OPERATION_NON_TRANSPOSE ||
+        operation > CUSPARSE_OPERATION_CONJUGATE_TRANSPOSE)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    unsigned long long context_id = 0;
+    if (!spsv_descriptor_context(descriptor, &context_id) ||
+        context_id != handle->context_id)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (algorithm != CUSPARSE_SPSV_ALG_DEFAULT)
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+
+    call->matrix = matrix_record(matrix_candidate);
+    call->x = vector_record(x_candidate);
+    call->y = vector_record(y_candidate);
+    if (!call->matrix || !call->x || !call->y || call->y->read_only)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (call->matrix->format != CUSPARSE_FORMAT_CSR ||
+        call->matrix->batch_count != 1 ||
+        call->matrix->rows != call->matrix->columns)
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+    if ((compute_type != CUDA_R_32F && compute_type != CUDA_R_64F) ||
+        call->matrix->type != compute_type || call->x->type != compute_type ||
+        call->y->type != compute_type)
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+    if (call->matrix->offset_type != CUSPARSE_INDEX_32I &&
+        call->matrix->offset_type != CUSPARSE_INDEX_64I)
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+    if (call->matrix->index_type != CUSPARSE_INDEX_32I &&
+        call->matrix->index_type != CUSPARSE_INDEX_64I)
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+    if (call->matrix->rows < 0 || call->matrix->nnz < 0 ||
+        call->x->size != call->matrix->rows || call->y->size != call->matrix->rows)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if ((call->matrix->fill_mode != CUSPARSE_FILL_MODE_LOWER &&
+         call->matrix->fill_mode != CUSPARSE_FILL_MODE_UPPER) ||
+        (call->matrix->diagonal_type != CUSPARSE_DIAG_TYPE_NON_UNIT &&
+         call->matrix->diagonal_type != CUSPARSE_DIAG_TYPE_UNIT))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+
+    const uint64_t rows = (uint64_t)call->matrix->rows;
+    const uint64_t nonzeros = (uint64_t)call->matrix->nnz;
+    const size_t width = scalar_size(compute_type);
+    const size_t offset_width = index_size(call->matrix->offset_type);
+    const size_t index_width = index_size(call->matrix->index_type);
+    size_t offset_span = 0, index_span = 0, value_span = 0;
+    if (rows && (!device_span(call->matrix->offsets, rows + 1, offset_width,
+                              &offset_span) ||
+                 !device_span(call->x->values, rows, width, &call->x_span) ||
+                 !device_span(call->y->values, rows, width, &call->y_span)))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (!rows) {
+        call->x_span = call->y_span = 0;
+    }
+    if (nonzeros &&
+        (!device_span(call->matrix->indices, nonzeros, index_width, &index_span) ||
+         !device_span(call->matrix->values, nonzeros, width, &value_span)))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (overlaps(call->matrix->offsets, offset_span, call->y->values, call->y_span) ||
+        overlaps(call->matrix->indices, index_span, call->y->values, call->y_span) ||
+        overlaps(call->matrix->values, value_span, call->y->values, call->y_span) ||
+        (call->x->values != call->y->values &&
+         overlaps(call->x->values, call->x_span, call->y->values, call->y_span)))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+
+    call->values = call->matrix->values;
+    call->device_alpha = handle->pointer_mode == CUSPARSE_POINTER_MODE_DEVICE;
+    if (call->device_alpha) {
+        size_t alpha_span = 0;
+        if (!device_span(alpha, 1, width, &alpha_span) ||
+            overlaps(alpha, alpha_span, call->y->values, call->y_span))
+            return CUSPARSE_STATUS_INVALID_VALUE;
+    } else {
+        double ignored;
+        if (!read_host_scalar(alpha, compute_type, &ignored))
+            return CUSPARSE_STATUS_INVALID_VALUE;
+    }
+
+    if (call->device_alpha) {
+        call->parameters.device = (nvk_cusparse_spsv_device_params){
+            .row_offsets = (uintptr_t)call->matrix->offsets,
+            .column_indices = (uintptr_t)call->matrix->indices,
+            .values = (uintptr_t)call->values,
+            .x = (uintptr_t)call->x->values, .y = (uintptr_t)call->y->values,
+            .alpha = (uintptr_t)alpha, .rows = rows, .nonzeros = nonzeros,
+            .offsets_64 = call->matrix->offset_type == CUSPARSE_INDEX_64I,
+            .indices_64 = call->matrix->index_type == CUSPARSE_INDEX_64I,
+            .index_base = call->matrix->base, .use_fp64 = compute_type == CUDA_R_64F,
+            .fill_mode = call->matrix->fill_mode,
+            .diagonal_type = call->matrix->diagonal_type,
+            .transpose = operation != CUSPARSE_OPERATION_NON_TRANSPOSE};
+    } else {
+        double host_alpha = 0;
+        if (!read_host_scalar(alpha, compute_type, &host_alpha))
+            return CUSPARSE_STATUS_INVALID_VALUE;
+        call->parameters.host = (nvk_cusparse_spsv_host_params){
+            .row_offsets = (uintptr_t)call->matrix->offsets,
+            .column_indices = (uintptr_t)call->matrix->indices,
+            .values = (uintptr_t)call->values,
+            .x = (uintptr_t)call->x->values, .y = (uintptr_t)call->y->values,
+            .alpha = host_alpha, .rows = rows, .nonzeros = nonzeros,
+            .offsets_64 = call->matrix->offset_type == CUSPARSE_INDEX_64I,
+            .indices_64 = call->matrix->index_type == CUSPARSE_INDEX_64I,
+            .index_base = call->matrix->base, .use_fp64 = compute_type == CUDA_R_64F,
+            .fill_mode = call->matrix->fill_mode,
+            .diagonal_type = call->matrix->diagonal_type,
+            .transpose = operation != CUSPARSE_OPERATION_NON_TRANSPOSE};
+    }
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpSV_createDescr(cusparseSpSVDescr_t *out)
+{
+    if (!out)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    *out = NULL;
+    REQUIRE_OWNER();
+    CUcontext context = NULL;
+    unsigned long long context_id = 0;
+    CUresult result = cuCtxGetCurrent(&context);
+    if (result != CUDA_SUCCESS || !context)
+        return CUSPARSE_STATUS_NOT_INITIALIZED;
+    result = cuCtxGetId(context, &context_id);
+    if (result != CUDA_SUCCESS)
+        return from_driver(result);
+    cusparseSpSVDescr_t descriptor = calloc(1, sizeof(*descriptor));
+    if (!descriptor)
+        return CUSPARSE_STATUS_ALLOC_FAILED;
+    descriptor->context = context;
+    descriptor->context_id = context_id;
+    descriptor->next = spsv_descriptors;
+    spsv_descriptors = descriptor;
+    *out = descriptor;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpSV_destroyDescr(cusparseSpSVDescr_t candidate)
+{
+    REQUIRE_OWNER();
+    cusparseSpSVDescr_t *link;
+    FIND_LINK(link, spsv_descriptors, candidate);
+    if (!*link || !spsv_descriptor_context(candidate, NULL))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    *link = candidate->next;
+    free(candidate);
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpSV_bufferSize(cusparseHandle_t handle,
+    cusparseOperation_t operation, const void *alpha,
+    cusparseConstSpMatDescr_t matrix, cusparseConstDnVecDescr_t x,
+    cusparseDnVecDescr_t y, cudaDataType compute_type, cusparseSpSVAlg_t algorithm,
+    cusparseSpSVDescr_t descriptor, size_t *bytes)
+{
+    if (!bytes)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    SpSV call = {0};
+    cusparseStatus_t status = validate_spsv(handle, operation, alpha, matrix, x, y,
+                                             compute_type, algorithm, descriptor, &call);
+    if (status == CUSPARSE_STATUS_SUCCESS)
+        *bytes = 0;
+    return status;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpSV_analysis(cusparseHandle_t handle,
+    cusparseOperation_t operation, const void *alpha,
+    cusparseConstSpMatDescr_t matrix, cusparseConstDnVecDescr_t x,
+    cusparseDnVecDescr_t y, cudaDataType compute_type, cusparseSpSVAlg_t algorithm,
+    cusparseSpSVDescr_t descriptor, void *workspace)
+{
+    (void)workspace; // This implementation has no scratch or cached matrix preprocessing.
+    SpSV call = {0};
+    cusparseStatus_t status = validate_spsv(handle, operation, alpha, matrix, x, y,
+                                             compute_type, algorithm, descriptor, &call);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    unsigned flags;
+    CUresult result = cuStreamGetFlags((CUstream)handle->stream, &flags);
+    if (result != CUDA_SUCCESS)
+        return from_driver(result);
+    status = prepare_kernel(handle, call.device_alpha ? SPSV_DEVICE_KERNEL : SPSV_HOST_KERNEL);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+
+    descriptor->analyzed = true;
+    descriptor->handle = handle;
+    descriptor->matrix = call.matrix;
+    descriptor->x = call.x;
+    descriptor->y = call.y;
+    descriptor->operation = operation;
+    descriptor->compute_type = compute_type;
+    descriptor->algorithm = algorithm;
+    descriptor->analysis_offsets = call.matrix->offsets;
+    descriptor->analysis_indices = call.matrix->indices;
+    descriptor->analysis_values = call.matrix->values;
+    descriptor->solve_values = call.matrix->values;
+    descriptor->values_updated = false;
+    descriptor->rows = call.matrix->rows;
+    descriptor->nnz = call.matrix->nnz;
+    descriptor->offset_type = call.matrix->offset_type;
+    descriptor->index_type = call.matrix->index_type;
+    descriptor->base = call.matrix->base;
+    descriptor->fill_mode = call.matrix->fill_mode;
+    descriptor->diagonal_type = call.matrix->diagonal_type;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpSV_solve(cusparseHandle_t handle,
+    cusparseOperation_t operation, const void *alpha,
+    cusparseConstSpMatDescr_t matrix, cusparseConstDnVecDescr_t x,
+    cusparseDnVecDescr_t y, cudaDataType compute_type, cusparseSpSVAlg_t algorithm,
+    cusparseSpSVDescr_t descriptor)
+{
+    SpSV call = {0};
+    cusparseStatus_t status = validate_spsv(handle, operation, alpha, matrix, x, y,
+                                             compute_type, algorithm, descriptor, &call);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    if (!descriptor->analyzed || descriptor->handle != handle ||
+        descriptor->matrix != call.matrix || descriptor->x != call.x ||
+        descriptor->y != call.y || descriptor->operation != operation ||
+        descriptor->compute_type != compute_type || descriptor->algorithm != algorithm ||
+        descriptor->analysis_offsets != call.matrix->offsets ||
+        descriptor->analysis_indices != call.matrix->indices ||
+        descriptor->rows != call.matrix->rows || descriptor->nnz != call.matrix->nnz ||
+        descriptor->offset_type != call.matrix->offset_type ||
+        descriptor->index_type != call.matrix->index_type ||
+        descriptor->base != call.matrix->base ||
+        descriptor->fill_mode != call.matrix->fill_mode ||
+        descriptor->diagonal_type != call.matrix->diagonal_type ||
+        (!descriptor->solve_values && descriptor->nnz) ||
+        (!descriptor->values_updated &&
+         call.matrix->values != descriptor->analysis_values))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    call.values = descriptor->solve_values;
+    if (call.device_alpha)
+        call.parameters.device.values = (uintptr_t)call.values;
+    else
+        call.parameters.host.values = (uintptr_t)call.values;
+    if (!call.matrix->rows)
+        return CUSPARSE_STATUS_SUCCESS;
+
+    const size_t width = scalar_size(compute_type);
+    size_t value_span = 0;
+    if (call.matrix->nnz &&
+        (!device_span(call.values, (uint64_t)call.matrix->nnz, width, &value_span) ||
+         overlaps(call.values, value_span, call.y->values, call.y_span)))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    unsigned flags;
+    CUresult result = cuStreamGetFlags((CUstream)handle->stream, &flags);
+    if (result != CUDA_SUCCESS)
+        return from_driver(result);
+    const int kernel = call.device_alpha ? SPSV_DEVICE_KERNEL : SPSV_HOST_KERNEL;
+    status = prepare_kernel(handle, kernel);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    void *parameters[] = {call.device_alpha ? (void *)&call.parameters.device
+                                            : (void *)&call.parameters.host};
+    return from_driver(cuLaunchKernel(handle->kernels[kernel].function, 1, 1, 1,
+        1, 1, 1, 0, (CUstream)handle->stream, parameters, NULL));
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseSpSV_updateMatrix(cusparseHandle_t handle,
+    cusparseSpSVDescr_t descriptor, void *new_values, cusparseSpSVUpdate_t update_part)
+{
+    cusparseStatus_t status = validate_handle(handle);
+    if (status != CUSPARSE_STATUS_SUCCESS)
+        return status;
+    if (!descriptor || !spsv_descriptor_context(descriptor, NULL) ||
+        descriptor->handle != handle || !descriptor->analyzed)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (update_part == CUSPARSE_SPSV_UPDATE_DIAGONAL)
+        return CUSPARSE_STATUS_NOT_SUPPORTED;
+    if (update_part != CUSPARSE_SPSV_UPDATE_GENERAL)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (!matrix_record(descriptor->matrix) || !vector_record(descriptor->x) ||
+        !vector_record(descriptor->y))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (descriptor->nnz && !new_values)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    size_t span = 0;
+    const size_t width = scalar_size(descriptor->compute_type);
+    if (descriptor->nnz &&
+        !device_span(new_values, (uint64_t)descriptor->nnz, width, &span))
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    if (descriptor->nnz) {
+        size_t output_span = 0;
+        if (!device_span(descriptor->y->values, (uint64_t)descriptor->rows,
+                         width, &output_span) ||
+            overlaps(new_values, span, descriptor->y->values, output_span))
+            return CUSPARSE_STATUS_INVALID_VALUE;
+    }
+    descriptor->solve_values = new_values;
+    descriptor->values_updated = true;
+    return CUSPARSE_STATUS_SUCCESS;
 }
 
 cusparseStatus_t CUSPARSEAPI cusparseSpMV(cusparseHandle_t handle,

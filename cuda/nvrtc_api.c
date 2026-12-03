@@ -9,6 +9,10 @@
 
 #define NVK_NVRTC_PROGRAM_MAGIC UINT64_C(0x4e564b4e56525443)
 
+static pthread_mutex_t g_pch_heap_mutex = PTHREAD_MUTEX_INITIALIZER;
+static bool g_pch_heap_initialized;
+static size_t g_pch_heap_size;
+
 struct nvk_nvrtc_blob {
     nvrtcResult size_status;
     nvrtcResult data_status;
@@ -97,6 +101,27 @@ reply_result(enum nvk_nvrtc_transport_status transport,
         valid_result(reply->status))
         return reply->status;
     return transport_result(transport);
+}
+
+static void initialize_reply(struct nvk_nvrtc_reply *reply);
+
+static nvrtcResult
+load_pch_heap_size_locked(void)
+{
+    if (g_pch_heap_initialized)
+        return NVRTC_SUCCESS;
+
+    struct nvk_nvrtc_reply reply;
+    initialize_reply(&reply);
+    enum nvk_nvrtc_transport_status transport =
+        nvk_nvrtc_backend_query_pch_heap_size(&reply);
+    nvrtcResult result = reply_result(transport, &reply);
+    if (result == NVRTC_SUCCESS) {
+        g_pch_heap_size = reply.pch_heap_size;
+        g_pch_heap_initialized = true;
+    }
+    nvk_nvrtc_backend_free_reply(&reply);
+    return result;
 }
 
 static void
@@ -505,6 +530,41 @@ nvrtcVersion(int *major, int *minor)
 }
 
 nvrtcResult
+nvrtcGetPCHHeapSize(size_t *size_out)
+{
+    if (!size_out)
+        return NVRTC_ERROR_INVALID_INPUT;
+    if (pthread_mutex_lock(&g_pch_heap_mutex) != 0)
+        return NVRTC_ERROR_INTERNAL_ERROR;
+
+    nvrtcResult result = load_pch_heap_size_locked();
+    if (result == NVRTC_SUCCESS)
+        *size_out = g_pch_heap_size;
+    (void)pthread_mutex_unlock(&g_pch_heap_mutex);
+    return result;
+}
+
+nvrtcResult
+nvrtcSetPCHHeapSize(size_t size)
+{
+    if (pthread_mutex_lock(&g_pch_heap_mutex) != 0)
+        return NVRTC_ERROR_INTERNAL_ERROR;
+
+    struct nvk_nvrtc_reply reply;
+    initialize_reply(&reply);
+    enum nvk_nvrtc_transport_status transport =
+        nvk_nvrtc_backend_set_pch_heap_size(size, &reply);
+    nvrtcResult result = reply_result(transport, &reply);
+    if (result == NVRTC_SUCCESS) {
+        g_pch_heap_size = reply.pch_heap_size;
+        g_pch_heap_initialized = true;
+    }
+    nvk_nvrtc_backend_free_reply(&reply);
+    (void)pthread_mutex_unlock(&g_pch_heap_mutex);
+    return result;
+}
+
+nvrtcResult
 nvrtcGetNumSupportedArchs(int *num_archs)
 {
     if (!num_archs)
@@ -774,6 +834,23 @@ nvrtcCompileProgram(nvrtcProgram program, int num_options,
     request.options = option_copies;
     request.option_sizes = option_sizes;
     request.option_count = (size_t)num_options;
+    nvrtcResult heap_result = nvrtcGetPCHHeapSize(&request.pch_heap_size);
+    if (heap_result != NVRTC_SUCCESS) {
+        struct nvk_nvrtc_reply failure_reply;
+        initialize_reply(&failure_reply);
+        failure_reply.status = heap_result;
+        program->compile_status = heap_result;
+        store_compile_reply(program, &failure_reply, heap_result, false);
+        nvk_nvrtc_backend_free_reply(&failure_reply);
+        free(expressions);
+        free(expression_sizes);
+        for (int index = 0; index < num_options; ++index)
+            free((void *)option_copies[index]);
+        free(option_copies);
+        free(option_sizes);
+        unlock_program(program);
+        return heap_result;
+    }
 
     struct nvk_nvrtc_reply reply;
     initialize_reply(&reply);

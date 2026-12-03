@@ -4,6 +4,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -46,8 +47,10 @@ int main(int argc, char** argv)
     const bool async_graph = argc == 3 && std::strcmp(argv[2], "--async-graph") == 0;
     const bool async_direct = argc == 3 && std::strcmp(argv[2], "--async") == 0;
     const bool async = async_direct || async_graph;
-    const bool use_graph = !async_direct;
-    require(argc == 2 || async, "pass the SDK vector-add cubin and optional --async or --async-graph");
+    const bool expandable = argc == 3 && std::strcmp(argv[2], "--expandable") == 0;
+    const bool use_graph = !async_direct && !expandable;
+    require(argc == 2 || async || expandable,
+            "pass the SDK vector-add cubin and optional --async, --async-graph or --expandable");
     DR(cuInit(0));
     c10::cuda::_internal::setHasPrimaryContext(has_primary_context);
     const auto count = c10::cuda::device_count();
@@ -100,6 +103,18 @@ int main(int argc, char** argv)
             RT(cudaStreamBeginCapture(compute.stream(), cudaStreamCaptureModeGlobal));
         }
         auto output = allocator->allocate(AllocationBytes);
+        if (expandable) {
+            std::vector<c10::DataPtr> held;
+            constexpr size_t unit = 768 * 1024;
+            for (unsigned i = 0; i < 4; ++i)
+                held.push_back(allocator->allocate(unit));
+            const auto snapshot = allocator->snapshot();
+            require(std::any_of(snapshot.segments.begin(), snapshot.segments.end(),
+                    [](const auto& segment) {
+                        return segment.is_expandable && segment.total_size >= 4 * 1024 * 1024;
+                    }), "C10 grew an expandable segment to two physical mappings");
+        }
+
         auto device_a = reinterpret_cast<CUdeviceptr>(a.get());
         auto device_b = reinterpret_cast<CUdeviceptr>(b.get());
         const auto launch = [&](void* destination) {
@@ -153,7 +168,7 @@ int main(int argc, char** argv)
             a_host[Elements] = a_host[Elements + 1] = b_host[Elements] = b_host[Elements + 1] = 0;
             RT(cudaMemcpyAsync(a.get(), a_host, AllocationBytes, cudaMemcpyHostToDevice, compute.stream()));
             RT(cudaMemcpyAsync(b.get(), b_host, AllocationBytes, cudaMemcpyHostToDevice, compute.stream()));
-            if (async_direct)
+            if (!use_graph)
                 launch(output.get());
             else
                 RT(cudaGraphLaunch(executable, compute.stream()));
@@ -208,6 +223,8 @@ int main(int argc, char** argv)
         RT(cudaDeviceGetGraphMemAttribute(0, cudaGraphMemAttrReservedMemCurrent, &reserved));
         require(reserved == 0, "graph allocations retired");
         puts("PASS PyTorch C10 cudaMallocAsync CUDA Graph replay and automatic free, 258 guarded GPU values");
+    } else if (expandable) {
+        puts("PASS PyTorch C10 expandable segments, two physical mappings and 258 guarded GPU values");
     } else {
         puts(async
             ? "PASS PyTorch C10 cudaMallocAsync, cross-stream retirement and trim, 258 guarded GPU values"

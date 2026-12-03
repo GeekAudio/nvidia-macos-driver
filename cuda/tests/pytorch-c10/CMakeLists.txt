@@ -28,6 +28,8 @@ set_target_properties(torch::cudart PROPERTIES
     INTERFACE_INCLUDE_DIRECTORIES "${CUDA_TOOLKIT_HEADERS}")
 set(USE_CUDA ON)
 add_subdirectory("${PYTORCH_SOURCE}/c10" c10)
+target_compile_definitions(c10_cuda PUBLIC PYTORCH_C10_NVK_VMM)
+target_link_libraries(c10_cuda PRIVATE "${CUDA_SDK_BIN}/libcuda_nvk.dylib")
 target_link_options(c10_cuda PRIVATE "LINKER:-undefined,error")
 
 add_executable(c10_cuda_smoke c10_cuda_smoke.cpp)

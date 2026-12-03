@@ -183,6 +183,23 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemv_v2(cublasHandle_t handle,
                                                      const float *beta,
                                                      float *y,
                                                      int incy);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSdot_v2(cublasHandle_t handle,
+                                                    int n,
+                                                    const float *x,
+                                                    int incx,
+                                                    const float *y,
+                                                    int incy,
+                                                    float *result);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSnrm2_v2(cublasHandle_t handle,
+                                                     int n,
+                                                     const float *x,
+                                                     int incx,
+                                                     float *result);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSasum_v2(cublasHandle_t handle,
+                                                     int n,
+                                                     const float *x,
+                                                     int incx,
+                                                     float *result);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemmBatched(
     cublasHandle_t handle,
     cublasOperation_t transa,
@@ -309,6 +326,9 @@ CUBLASAPI const char *CUBLASWINAPI cublasGetStatusString(cublasStatus_t status);
 #define cublasSaxpy cublasSaxpy_v2
 #define cublasSscal cublasSscal_v2
 #define cublasSgemv cublasSgemv_v2
+#define cublasSdot cublasSdot_v2
+#define cublasSnrm2 cublasSnrm2_v2
+#define cublasSasum cublasSasum_v2
 #define cublasSetPointerMode cublasSetPointerMode_v2
 #define cublasGetPointerMode cublasGetPointerMode_v2
 #define cublasSetStream cublasSetStream_v2

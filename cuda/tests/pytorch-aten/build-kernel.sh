@@ -17,15 +17,26 @@ if [[ ${actual%% *} != "$expected" ]]; then
     printf 'ActivationHardshrinkKernel.cu differs from the PyTorch v2.8.0 input\n' >&2
     exit 1
 fi
+backward_kernel="$aten/native/cuda/ActivationSoftshrinkKernel.cu"
+backward_expected=f494ebf1e635c27e6e2f23e7e935a7d0899e3b8ff528b883a79ac6e92eae4b98
+backward_actual=$(shasum -a 256 "$backward_kernel")
+if [[ ${backward_actual%% *} != "$backward_expected" ]]; then
+    printf 'ActivationSoftshrinkKernel.cu differs from the PyTorch v2.8.0 input\n' >&2
+    exit 1
+fi
 
 generated="$BUILD_OUT/generated"
-mkdir -p "$generated/ATen/cuda" "$generated/aoti" "$BUILD_OUT/kernel" "$BUILD_OUT/tmp"
+hardshrink_temps="$BUILD_OUT/kernel/hardshrink"
+backward_temps="$BUILD_OUT/kernel/shrink_backward"
+mkdir -p "$generated/ATen/cuda" "$generated/aoti" "$BUILD_OUT/kernel" \
+    "$hardshrink_temps" "$backward_temps" "$BUILD_OUT/tmp"
 export TMPDIR="$BUILD_OUT/tmp"
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PYTORCH_SOURCE${PYTHONPATH:+:$PYTHONPATH}" \
     "${PYTHON:-python3}" -m torchgen.gen --source-path "$aten" \
     --install-dir "$generated/ATen" --aoti-install-dir "$generated/aoti" \
     --per-operator-headers --backend-whitelist CUDA \
-    --op-registration-whitelist aten::hardshrink --generate headers sources
+    --op-registration-whitelist aten::hardshrink aten::hardshrink_backward \
+    --generate headers sources
 
 # Configure headers for this source slice. No optional CPU or CUDA math library
 # is linked by the operation itself. Its transitive CUDA headers still need
@@ -35,20 +46,28 @@ sed -E -e 's/@AT_PARALLEL_NATIVE@/1/' -e 's/@[A-Z0-9_]+@/0/g' \
 sed -E -e 's/@NVCC_FLAGS_EXTRA@//' -e 's/@[A-Z0-9_]+@/0/g' \
     "$aten/cuda/CUDAConfig.h.in" > "$generated/ATen/cuda/CUDAConfig.h"
 
-NVK_SAVE_COMPILE_TEMPS="$BUILD_OUT/kernel" "$CUDA_SDK/bin/compile-cu-object" \
+NVK_SAVE_COMPILE_TEMPS="$hardshrink_temps" "$CUDA_SDK/bin/compile-cu-object" \
     -std=c++17 -O2 -DNDEBUG -DUSE_CUDA -DAT_PER_OPERATOR_HEADERS \
     -D__CUDA_NO_HALF_OPERATORS__ -D__CUDA_NO_HALF_CONVERSIONS__ \
     -D__CUDA_NO_HALF2_OPERATORS__ -D__CUDA_NO_BFLOAT16_CONVERSIONS__ \
     -I"$generated" -I"$C10_BUILD" -I"$PYTORCH_SOURCE" -I"$PYTORCH_SOURCE/aten/src" \
     -isystem "$CUBLAS_INCLUDE" -isystem "$CUSPARSE_INCLUDE" -isystem "$CUSOLVER_INCLUDE" \
     -c "$kernel" -o "$BUILD_OUT/kernel/hardshrink.o"
+NVK_SAVE_COMPILE_TEMPS="$backward_temps" "$CUDA_SDK/bin/compile-cu-object" \
+    -std=c++17 -O2 -DNDEBUG -DUSE_CUDA -DAT_PER_OPERATOR_HEADERS \
+    -D__CUDA_NO_HALF_OPERATORS__ -D__CUDA_NO_HALF_CONVERSIONS__ \
+    -D__CUDA_NO_HALF2_OPERATORS__ -D__CUDA_NO_BFLOAT16_CONVERSIONS__ \
+    -I"$generated" -I"$C10_BUILD" -I"$PYTORCH_SOURCE" -I"$PYTORCH_SOURCE/aten/src" \
+    -isystem "$CUBLAS_INCLUDE" -isystem "$CUSPARSE_INCLUDE" -isystem "$CUSOLVER_INCLUDE" \
+    -c "$backward_kernel" -o "$BUILD_OUT/kernel/shrink_backward.o"
 
 file "$BUILD_OUT/kernel/hardshrink.o"
+file "$BUILD_OUT/kernel/shrink_backward.o"
 
 # Check the compiled object against the installed Runtime, including compiler ABI
 # exports that do not appear in CUDA's public Runtime header.
-LC_ALL=C nm -uj "$BUILD_OUT/kernel/hardshrink.o" | LC_ALL=C sort -u |
-    awk '/^_+cuda/ { print }' > "$BUILD_OUT/kernel/runtime-imports.txt"
+LC_ALL=C nm -uj "$BUILD_OUT/kernel/hardshrink.o" "$BUILD_OUT/kernel/shrink_backward.o" \
+    | LC_ALL=C sort -u | awk '/^_+cuda/ { print }' > "$BUILD_OUT/kernel/runtime-imports.txt"
 if [[ ! -s "$BUILD_OUT/kernel/runtime-imports.txt" ]]; then
     printf 'The Hardshrink object has no CUDA Runtime imports\n' >&2
     exit 1

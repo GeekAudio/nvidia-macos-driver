@@ -55,6 +55,10 @@ curandStatus_t CURANDAPI curandCreateGenerator(curandGenerator_t *generator,
 curandStatus_t CURANDAPI curandDestroyGenerator(curandGenerator_t generator);
 curandStatus_t CURANDAPI curandSetPseudoRandomGeneratorSeed(
     curandGenerator_t generator, unsigned long long seed);
+/* This Philox subset measures offsets in 32-bit output-word slots. Calls
+ * advance by the consumed slots; double-uniform consumes two per result and
+ * normal consumes one per result (with an even-length requirement). The local
+ * deterministic sequence is not claimed to match NVIDIA cuRAND bit-for-bit. */
 curandStatus_t CURANDAPI curandSetGeneratorOffset(
     curandGenerator_t generator, unsigned long long offset);
 curandStatus_t CURANDAPI curandSetStream(curandGenerator_t generator,
@@ -63,6 +67,11 @@ curandStatus_t CURANDAPI curandGenerate(curandGenerator_t generator,
                                         unsigned int *outputPtr, size_t num);
 curandStatus_t CURANDAPI curandGenerateUniform(curandGenerator_t generator,
                                                float *outputPtr, size_t num);
+curandStatus_t CURANDAPI curandGenerateUniformDouble(
+    curandGenerator_t generator, double *outputPtr, size_t num);
+curandStatus_t CURANDAPI curandGenerateNormal(curandGenerator_t generator,
+                                              float *outputPtr, size_t n,
+                                              float mean, float stddev);
 
 #ifdef __cplusplus
 }

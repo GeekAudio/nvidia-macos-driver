@@ -78,6 +78,22 @@ cufftResult CUFFTAPI cufftPlan1d(cufftHandle *plan,
                                  int nx,
                                  cufftType type,
                                  int batch);
+cufftResult CUFFTAPI cufftCreate(cufftHandle *plan);
+cufftResult CUFFTAPI cufftPlanMany(cufftHandle *plan,
+                                   int rank,
+                                   int *n,
+                                   int *inembed, int istride, int idist,
+                                   int *onembed, int ostride, int odist,
+                                   cufftType type,
+                                   int batch);
+cufftResult CUFFTAPI cufftMakePlanMany(cufftHandle plan,
+                                       int rank,
+                                       int *n,
+                                       int *inembed, int istride, int idist,
+                                       int *onembed, int ostride, int odist,
+                                       cufftType type,
+                                       int batch,
+                                       size_t *workSize);
 cufftResult CUFFTAPI cufftSetStream(cufftHandle plan,
                                     cudaStream_t stream);
 cufftResult CUFFTAPI cufftDestroy(cufftHandle plan);

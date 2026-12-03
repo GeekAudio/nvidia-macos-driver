@@ -312,6 +312,9 @@ build_plan(const nvk_cublaslt_matmul_snapshot *snapshot,
     return CUBLAS_STATUS_NOT_SUPPORTED;
 
   if (snapshot->epilogue != CUBLASLT_EPILOGUE_DEFAULT &&
+      snapshot->epilogue != CUBLASLT_EPILOGUE_RELU &&
+      snapshot->epilogue != CUBLASLT_EPILOGUE_BIAS &&
+      snapshot->epilogue != CUBLASLT_EPILOGUE_RELU_BIAS &&
       snapshot->epilogue != CUBLASLT_EPILOGUE_GELU &&
       snapshot->epilogue != CUBLASLT_EPILOGUE_GELU_BIAS)
     return CUBLAS_STATUS_NOT_SUPPORTED;
@@ -373,7 +376,9 @@ build_plan(const nvk_cublaslt_matmul_snapshot *snapshot,
       !convert_dimension(a_k, &plan->k))
     return CUBLAS_STATUS_INVALID_VALUE;
   plan->batch_count = (uint32_t)snapshot->d.batch_count;
-  plan->read_bias = snapshot->epilogue == CUBLASLT_EPILOGUE_GELU_BIAS;
+  plan->read_bias = snapshot->epilogue == CUBLASLT_EPILOGUE_BIAS ||
+                    snapshot->epilogue == CUBLASLT_EPILOGUE_RELU_BIAS ||
+                    snapshot->epilogue == CUBLASLT_EPILOGUE_GELU_BIAS;
   if (plan->read_bias) {
     cudaDataType bias_data_type = snapshot->bias_data_type == -1
                                       ? snapshot->d.type

@@ -17,9 +17,9 @@ VERIFY="$SCRIPT_DIR/../cublaslt/verify_cubin.py"
 # from shadowing macOS dependencies of ptxjit.
 DYLD_LIBRARY_PATH= "$PTXJIT" "$NVJITLINK" "$PTX_INPUT" "$OUTPUT"
 python3 "$VERIFY" \
-    --entry nvk_cudnn_gnn_agg_simple_forward_f32_v1 --parameter-size 136 \
+    --entry nvk_cudnn_gnn_agg_simple_forward_f32_v1 --parameter-size 144 \
     --ptx "$PTX_INPUT" --cubin "$OUTPUT"
 python3 "$VERIFY" \
-    --entry nvk_cudnn_gnn_agg_simple_backward_f32_v1 --parameter-size 136 \
+    --entry nvk_cudnn_gnn_agg_simple_backward_f32_v1 --parameter-size 144 \
     --ptx "$PTX_INPUT" --cubin "$OUTPUT"
 shasum -a 256 "$OUTPUT"

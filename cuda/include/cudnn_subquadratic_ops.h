@@ -1,0 +1,42 @@
+#ifndef NVK_CUDNN_SUBQUADRATIC_OPS_H
+#define NVK_CUDNN_SUBQUADRATIC_OPS_H
+
+#include <cuda_runtime_api.h>
+#include <cudnn.h>
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+typedef enum {
+  CUDNN_CAUSAL_CONV1D_ACTIVATION_IDENTITY = 0,
+  CUDNN_CAUSAL_CONV1D_ACTIVATION_SILU = 1
+} cudnnCausalConv1dActivation_t;
+
+/* This entry point requires the matching cuDNN 9.28.1 subquadratic ABI. */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSubquadraticOpsVersionCheck(void);
+
+/*
+ * Contiguous NHW depthwise causal convolution; bias is required. This local
+ * implementation accepts FP32 and kernel sizes 2-8, 16, 32, 64, 128, 256.
+ */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCausalConv1dForward(
+    cudaStream_t stream, const void *x, const void *weight, const void *bias,
+    void *y, int batch, int dim, int seqLen, int kernelSize,
+    cudnnDataType_t dataType, cudnnCausalConv1dActivation_t activation);
+
+/*
+ * FP32 backward. dweight and dbias are accumulated into caller-provided device
+ * buffers, matching the documented subquadratic API semantics.
+ */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCausalConv1dBackward(
+    cudaStream_t stream, const void *x, const void *weight, const void *bias,
+    const void *dy, void *dx, void *dweight, void *dbias, int batch, int dim,
+    int seqLen, int kernelSize, cudnnDataType_t dataType,
+    cudnnDataType_t dwDataType, cudnnCausalConv1dActivation_t activation);
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif

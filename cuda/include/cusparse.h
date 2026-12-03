@@ -182,6 +182,15 @@ cusparseStatus_t CUSPARSEAPI cusparseCreateIdentityPermutation(
 cusparseStatus_t CUSPARSEAPI cusparseXcoo2csr(
     cusparseHandle_t handle, const int *cooRowInd, int nnz, int m,
     int *csrSortedRowPtr, cusparseIndexBase_t idxBase);
+cusparseStatus_t CUSPARSEAPI cusparseXcoosort_bufferSizeExt(
+    cusparseHandle_t handle, int m, int n, int nnz, const int *cooRows,
+    const int *cooCols, size_t *pBufferSizeInBytes);
+cusparseStatus_t CUSPARSEAPI cusparseXcoosortByRow(
+    cusparseHandle_t handle, int m, int n, int nnz, int *cooRows,
+    int *cooCols, int *P, void *pBuffer);
+cusparseStatus_t CUSPARSEAPI cusparseXcoosortByColumn(
+    cusparseHandle_t handle, int m, int n, int nnz, int *cooRows,
+    int *cooCols, int *P, void *pBuffer);
 
 cusparseStatus_t CUSPARSEAPI cusparseCreateCsr(
     cusparseSpMatDescr_t *matrix, int64_t rows, int64_t cols, int64_t nnz,

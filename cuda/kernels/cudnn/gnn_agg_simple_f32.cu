@@ -18,6 +18,14 @@ static __device__ __forceinline__ void graph_atomic_add(float *address,
                : "memory");
 }
 
+static __device__ __forceinline__ void graph_store_index(
+    uint64_t address, uint64_t position, uint32_t index_width, int64_t value) {
+  if (index_width == 4)
+    ((int32_t *)(uintptr_t)address)[position] = (int32_t)value;
+  else
+    ((int64_t *)(uintptr_t)address)[position] = value;
+}
+
 extern "C" __global__ void nvk_cudnn_gnn_agg_simple_forward_f32_v1(
     const nvk_cudnn_gnn_agg_params params) {
   const uint64_t output_width = params.node_feat_dim +
@@ -44,6 +52,11 @@ extern "C" __global__ void nvk_cudnn_gnn_agg_simple_forward_f32_v1(
       const uint64_t reduced_feature =
           node_feature ? feature : feature - params.node_feat_dim;
       float sum = 0.0f;
+      float best = params.aggregation == 2u ? -__builtin_inff()
+                                           : __builtin_inff();
+      int64_t best_position = -1;
+      bool has_value = false;
+      bool has_nan = false;
       for (int64_t edge = begin; edge < end; ++edge) {
         const int64_t graph_row =
             node_feature
@@ -61,12 +74,42 @@ extern "C" __global__ void nvk_cudnn_gnn_agg_simple_forward_f32_v1(
                                            : params.edge_features;
         const uint32_t width = node_feature ? params.node_feat_dim
                                             : params.edge_feat_dim;
-        sum += ((const float *)(uintptr_t)base)
+        const float value = ((const float *)(uintptr_t)base)
             [(uint64_t)graph_row * width + reduced_feature];
+        if (params.aggregation == 2u || params.aggregation == 3u) {
+          /* SDK tie policy: the earliest CSC slot wins. A NaN is propagated;
+           * the first NaN slot is retained for backward. NVIDIA tie/NaN
+           * behavior has not been runtime-compared on this backend. */
+          if (value != value) {
+            if (!has_nan) {
+              best = value;
+              best_position = edge;
+              has_nan = true;
+            }
+          } else if (!has_nan &&
+                     (!has_value || (params.aggregation == 2u
+                                         ? value > best
+                                         : value < best))) {
+            best = value;
+            best_position = edge;
+            has_value = true;
+          }
+        } else {
+          sum += value;
+        }
       }
-      if (params.aggregation == 1u)
-        sum /= (float)(end - begin);
-      ((float *)(uintptr_t)params.output)[linear] = sum;
+      if (params.aggregation == 2u || params.aggregation == 3u) {
+        const float result = has_value || has_nan ? best : __builtin_nanf("");
+        ((float *)(uintptr_t)params.output)[linear] = result;
+        graph_store_index(params.out_positions,
+                          destination * (params.node_feat_dim +
+                                         params.edge_feat_dim) + feature,
+                          params.index_width, best_position);
+      } else {
+        if (params.aggregation == 1u)
+          sum /= (float)(end - begin);
+        ((float *)(uintptr_t)params.output)[linear] = sum;
+      }
       continue;
     }
 
@@ -86,14 +129,57 @@ extern "C" __global__ void nvk_cudnn_gnn_agg_simple_backward_f32_v1(
   const uint64_t reduce_width = params.node_feat_dim + params.edge_feat_dim;
   const uint64_t edge_tasks =
       (uint64_t)params.n_indices * reduce_width;
+  const bool is_max_min = params.aggregation == 2u || params.aggregation == 3u;
+  const uint64_t aggregation_tasks = is_max_min
+      ? (uint64_t)params.n_dst_nodes * reduce_width
+      : edge_tasks;
   const uint64_t concat_tasks =
       (uint64_t)params.n_dst_nodes * params.concat_feat_dim;
-  const uint64_t total = edge_tasks + concat_tasks;
+  const uint64_t total = aggregation_tasks + concat_tasks;
   const uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
 
   for (uint64_t linear = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
        linear < total; linear += stride) {
-    if (linear < edge_tasks) {
+    if (linear < aggregation_tasks) {
+      if (is_max_min) {
+        const uint64_t destination = linear / reduce_width;
+        const uint64_t feature = linear % reduce_width;
+        const int64_t begin = graph_index(params.offsets, destination,
+                                          params.index_width);
+        const int64_t end = graph_index(params.offsets, destination + 1u,
+                                        params.index_width);
+        const int64_t edge = graph_index(
+            params.out_positions, destination * reduce_width + feature,
+            params.index_width);
+        if (begin < 0 || end < begin || end > params.n_indices ||
+            edge < begin || edge >= end)
+          continue;
+        const float contribution =
+            ((const float *)(uintptr_t)params.grad_output)
+                [destination * output_width + feature];
+        if (feature < params.node_feat_dim) {
+          const int64_t source = graph_index(params.indices, (uint64_t)edge,
+                                             params.index_width);
+          if (source >= 0 && source < params.n_src_nodes)
+            graph_atomic_add(
+                &((float *)(uintptr_t)params.grad_node_features)
+                    [(uint64_t)source * params.node_feat_dim + feature],
+                contribution);
+        } else {
+          const int64_t edge_row =
+              params.map_csc_to_coo
+                  ? graph_index(params.map_csc_to_coo, (uint64_t)edge,
+                                params.index_width)
+                  : edge;
+          if (edge_row >= 0 && edge_row < params.n_indices)
+            graph_atomic_add(
+                &((float *)(uintptr_t)params.grad_edge_features)
+                    [(uint64_t)edge_row * params.edge_feat_dim +
+                     feature - params.node_feat_dim],
+                contribution);
+        }
+        continue;
+      }
       const uint64_t edge = linear / reduce_width;
       const uint64_t feature = linear % reduce_width;
       // CSC offsets are nondecreasing. Find the first end offset greater than
@@ -150,7 +236,7 @@ extern "C" __global__ void nvk_cudnn_gnn_agg_simple_backward_f32_v1(
       continue;
     }
 
-    const uint64_t concat_linear = linear - edge_tasks;
+    const uint64_t concat_linear = linear - aggregation_tasks;
     const uint64_t destination = concat_linear / params.concat_feat_dim;
     const uint64_t feature = concat_linear % params.concat_feat_dim;
     ((float *)(uintptr_t)params.grad_concat_features)

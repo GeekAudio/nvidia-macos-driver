@@ -57,16 +57,26 @@ _Static_assert(offsetof(cudnnGnnCscGraph_t, cscOffsets) == 0 &&
                "cuDNN GNN CSC descriptor ABI");
 #endif
 
-/* This backend implements FP32 SUM and MEAN with int32/int64 CSC indices on
- * SM 8.6-compatible devices. Features and output are dense row-major arrays.
- * For SUM/MEAN, outPositions must be NULL. The graph must contain valid CSC
- * offsets: offsets[0] == 0, offsets[nDstNodes] == nIndices, and offsets must
- * be nondecreasing. A graph with destination nodes but no edges is rejected
- * to match the cuDNN GNN backend contract; zero-degree destinations are
- * accepted when the graph contains edges for other destinations.
- * For zero-degree destinations, SUM is zero and MEAN follows IEEE-754 division
- * (zero divided by zero produces NaN).
- */
+/* This backend implements FP32 SUM, MEAN, MAX, and MIN with int32/int64 CSC
+ * indices on SM 8.6-compatible devices. Features and output are dense row-major
+ * arrays. SUM/MEAN require outPositions == NULL. MAX/MIN require an integer
+ * outPositions device array with graph.idxType and
+ * [nDstNodes * (nodeFeatDim + edgeFeatDim)] elements. Each value is the
+ * zero-based CSC slot selected for that destination and reduced feature; edge
+ * feature gradients apply mapCscToCoo to this slot.
+ *
+ * The graph must contain valid CSC offsets: offsets[0] == 0,
+ * offsets[nDstNodes] == nIndices, and offsets must be nondecreasing. A graph
+ * with destination nodes but no edges is rejected; zero-degree destinations
+ * are accepted when other destinations have edges. For those rows, SUM is
+ * zero, MEAN/MAX/MIN produce NaN, MAX/MIN positions are -1, and their backward
+ * contributes no gradient.
+ *
+ * SDK behavior where NVIDIA's tie/NaN policy is undocumented: MAX/MIN retain
+ * the first CSC slot on ties; the first NaN is propagated and its CSC slot is
+ * stored. The implementation has not been runtime-compared against NVIDIA for
+ * tie or NaN inputs. Backward uses FP32 atomic adds for shared feature rows, so
+ * gradient accumulation order is nondeterministic. */
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGnnAggSimpleForward(
     cudaStream_t stream, const cudnnGnnCscGraph_t *graph,
     const void *nodeFeatures, const void *edgeFeatures,

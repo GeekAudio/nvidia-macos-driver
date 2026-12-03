@@ -107,8 +107,7 @@ replay after destroying the source. Graphs with allocation or free nodes
 are rejected by clone. Child graph embedding remains open.
 [Graph clone regression](tests/cuda_graph_clone.c)
 
-The Driver
-and Runtime also expose explicit record and wait nodes and capture them
+The Driver and Runtime also expose explicit record and wait nodes and capture them
 through the external event flags on a capturing stream. A record node
 refreshes the event's timestamp on each replay. A wait node uses the latest
 record submission on the shared device queue, including events from the other
@@ -345,6 +344,14 @@ base attributes. `cusparseXcoo2csr` computes CSR row offsets from sorted
 zero-based identity indices. Tests use an explicit stream and cover zero
 and one bases, empty rows, duplicates, short buffers, and a partially
 overlapping allocation. [Legacy cuSPARSE test](tests/cusparse_legacy_gpu.c)
+
+COO sort orders signed 32-bit coordinates by row then column, or column
+then row. It preserves the ordering of equal coordinates and optionally
+reorders the caller's permutation alongside the keys. The RTX 3080 test
+uses the official cuSPARSE headers and checks both orders, duplicate keys,
+signed coordinates, and rejected misaligned and short buffers. The caller
+provides the workspace returned by the buffer-size query.
+[COO sort regression](tests/cusparse_legacy_sort_gpu.c)
 
 ### cuSPARSE CSR SpGEMM
 
@@ -618,7 +625,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 195 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. RNN training, the remaining GNN modes and subquadratic operations remain open. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 198 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. RNN training, GNN graph attention and the remaining subquadratic entry points remain open. [Export audit](tests/audit-cudnn-exports.py)
 
 `cudnnBackendPopulateCudaGraph` records a finalized plan into an empty CUDA
 graph. `cudnnBackendUpdateCudaGraph` replaces captured pointers for the same
@@ -652,11 +659,21 @@ match a CPU oracle that enumerates valid CTC paths, cover repeated labels
 and varying input lengths, and verify v8 CUDA Graph replay and output
 guards. [CTC regression](tests/cudnn_ctc_gpu_regression.c) · [NVIDIA CTC API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.1/api/cudnn-adv-library.html#cudnnctcloss-v8)
 
-GNN AggSimple supports FP32 SUM and MEAN forward and backward with CSC
-graphs and 32- or 64-bit indices. The RTX 3080 regression uses different
-source and destination counts, node, edge and concatenated features, and
-checks input and output guards. MAX, MIN and graph attention remain open.
-[GNN regression](tests/cudnn_gnn_agg_simple_cuda.c)
+GNN AggSimple supports FP32 SUM, MEAN, MAX and MIN forward and backward
+with CSC graphs and 32- or 64-bit indices. The MAX/MIN path saves winning
+positions for the backward pass and handles node, edge and concatenated
+features. This SDK chooses the first CSC position for ties, propagates
+the first NaN and uses position −1 for empty neighborhoods. These position
+and edge-case policies have no vendor-library comparison.
+[SUM/MEAN regression](tests/cudnn_gnn_agg_simple_cuda.c) · [MAX/MIN regression](tests/cudnn_gnn_agg_maxmin_cuda.c)
+
+The subquadratic library supports contiguous FP32 depthwise causal Conv1d
+forward and backward in NHW order, with bias and identity or SiLU activation.
+Supported kernel sizes are 2–8, 16, 32, 64, 128 and 256. Backward accumulates
+weight and bias gradients. The NVIDIA-header RTX 3080 regression compares
+forward results and input, weight and bias gradients to a CPU reference.
+It uses two explicit streams and checks guard values and rejected calls.
+[Causal convolution regression](tests/cudnn_causal_conv1d_gpu_regression.c)
 
 Legacy RNN descriptor creation, configuration, clip settings and queries
 support host-side metadata for FP16, FP32 and FP64 data descriptors.

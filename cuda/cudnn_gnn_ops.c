@@ -209,6 +209,22 @@ static bool gnn_checked_product(int64_t rows, uint64_t columns,
   return true;
 }
 
+static bool gnn_checked_position_product(int64_t rows, uint64_t columns,
+                                         size_t index_width,
+                                         uint64_t *elements, size_t *bytes) {
+  if (!elements || !bytes || rows < 0 || index_width == 0)
+    return false;
+  const uint64_t row_count = (uint64_t)rows;
+  if (columns && row_count > NVK_GNN_AGG_MAX_ELEMENTS / columns)
+    return false;
+  const uint64_t count = row_count * columns;
+  if (count > NVK_GNN_AGG_MAX_ELEMENTS || count > SIZE_MAX / index_width)
+    return false;
+  *elements = count;
+  *bytes = (size_t)count * index_width;
+  return true;
+}
+
 static cudnnStatus_t gnn_validate_device_region(
     const void *pointer, size_t bytes, size_t alignment, CUcontext context) {
   if (bytes == 0)
@@ -302,9 +318,8 @@ static cudnnStatus_t gnn_validate_common(
     size_t *indices_bytes, size_t *map_bytes) {
   if (data_type != CUDNN_DATA_FLOAT)
     return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
-  if (agg_op != CUDNN_GNN_AGG_SUM && agg_op != CUDNN_GNN_AGG_MEAN) {
-    if (agg_op == CUDNN_GNN_AGG_MAX || agg_op == CUDNN_GNN_AGG_MIN)
-      return CUDNN_STATUS_NOT_SUPPORTED;
+  if (agg_op != CUDNN_GNN_AGG_SUM && agg_op != CUDNN_GNN_AGG_MEAN &&
+      agg_op != CUDNN_GNN_AGG_MAX && agg_op != CUDNN_GNN_AGG_MIN) {
     return CUDNN_STATUS_BAD_PARAM;
   }
   if (node_feat_dim < 0 || edge_feat_dim < 0 || concat_feat_dim < 0 ||
@@ -408,7 +423,20 @@ static cudnnStatus_t gnn_forward_impl(
       (edge_feat_dim == 0) != (edge_features == NULL) ||
       (concat_feat_dim == 0) != (concat_features == NULL))
     return CUDNN_STATUS_BAD_PARAM;
-  if (out_positions)
+  const bool is_max_min = agg_op == CUDNN_GNN_AGG_MAX ||
+                          agg_op == CUDNN_GNN_AGG_MIN;
+  const uint64_t reduce_width = (uint64_t)node_feat_dim +
+                                (uint64_t)edge_feat_dim;
+  uint64_t position_elements = 0;
+  size_t position_bytes = 0;
+  if (!gnn_checked_position_product(graph->nDstNodes, reduce_width,
+                                    index_width, &position_elements,
+                                    &position_bytes))
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  if (!is_max_min)
+    position_bytes = 0;
+  if ((!is_max_min && out_positions) ||
+      (is_max_min && position_elements != 0 && !out_positions))
     return CUDNN_STATUS_BAD_PARAM;
 
   uint64_t node_elements = 0, edge_elements = 0, concat_elements = 0;
@@ -443,6 +471,9 @@ static cudnnStatus_t gnn_forward_impl(
   if (status == CUDNN_STATUS_SUCCESS)
     status = gnn_validate_write_pointer(output, output_elements, output_bytes,
                                         context);
+  if (status == CUDNN_STATUS_SUCCESS && position_bytes)
+    status = gnn_validate_device_region(out_positions, position_bytes,
+                                       index_width, context);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
 
@@ -455,6 +486,13 @@ static cudnnStatus_t gnn_forward_impl(
       {concat_features, concat_bytes}};
   if (gnn_write_overlaps_reads((nvk_gnn_agg_region){output, output_bytes},
                                reads, sizeof(reads) / sizeof(reads[0])))
+    return CUDNN_STATUS_BAD_PARAM;
+  if (gnn_regions_overlap((nvk_gnn_agg_region){output, output_bytes},
+                          (nvk_gnn_agg_region){out_positions,
+                                               position_bytes}) ||
+      gnn_write_overlaps_reads(
+          (nvk_gnn_agg_region){out_positions, position_bytes}, reads,
+          sizeof(reads) / sizeof(reads[0])))
     return CUDNN_STATUS_BAD_PARAM;
   if (graph->nDstNodes == 0)
     return CUDNN_STATUS_SUCCESS;
@@ -473,6 +511,7 @@ static cudnnStatus_t gnn_forward_impl(
       .edge_features = (uint64_t)(uintptr_t)edge_features,
       .concat_features = (uint64_t)(uintptr_t)concat_features,
       .output = (uint64_t)(uintptr_t)output,
+      .out_positions = (uint64_t)(uintptr_t)out_positions,
       .n_src_nodes = graph->nSrcNodes,
       .n_dst_nodes = graph->nDstNodes,
       .n_indices = graph->nIndices,
@@ -505,11 +544,24 @@ static cudnnStatus_t gnn_backward_impl(
       (edge_feat_dim == 0) != (grad_edge_features == NULL) ||
       (concat_feat_dim == 0) != (grad_concat_features == NULL))
     return CUDNN_STATUS_BAD_PARAM;
-  if (out_positions)
+  const bool is_max_min = agg_op == CUDNN_GNN_AGG_MAX ||
+                          agg_op == CUDNN_GNN_AGG_MIN;
+  const uint64_t reduce_width = (uint64_t)node_feat_dim +
+                                (uint64_t)edge_feat_dim;
+  uint64_t position_elements = 0;
+  size_t position_bytes = 0;
+  if (!gnn_checked_position_product(graph->nDstNodes, reduce_width,
+                                    index_width, &position_elements,
+                                    &position_bytes))
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  if (!is_max_min)
+    position_bytes = 0;
+  if ((!is_max_min && out_positions) ||
+      (is_max_min && position_elements != 0 && !out_positions))
     return CUDNN_STATUS_BAD_PARAM;
 
   uint64_t node_elements = 0, edge_elements = 0, concat_elements = 0;
-  uint64_t output_elements = 0, reduce_width = 0, edge_tasks = 0;
+  uint64_t output_elements = 0, edge_tasks = 0;
   uint64_t concat_tasks = 0;
   size_t node_bytes = 0, edge_bytes = 0, concat_bytes = 0, output_bytes = 0;
   if (!gnn_checked_count(graph->nSrcNodes, node_feat_dim, &node_elements,
@@ -521,13 +573,16 @@ static cudnnStatus_t gnn_backward_impl(
       !gnn_checked_product(graph->nDstNodes, output_width,
                            &output_elements, &output_bytes))
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-  reduce_width = (uint64_t)node_feat_dim + (uint64_t)edge_feat_dim;
-  if (reduce_width &&
-      (uint64_t)graph->nIndices > NVK_GNN_AGG_MAX_ELEMENTS / reduce_width)
-    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-  edge_tasks = (uint64_t)graph->nIndices * reduce_width;
+  uint64_t aggregation_tasks = position_elements;
+  if (!is_max_min) {
+    if (reduce_width &&
+        (uint64_t)graph->nIndices > NVK_GNN_AGG_MAX_ELEMENTS / reduce_width)
+      return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    edge_tasks = (uint64_t)graph->nIndices * reduce_width;
+    aggregation_tasks = edge_tasks;
+  }
   if (concat_elements > NVK_GNN_AGG_MAX_ELEMENTS ||
-      edge_tasks > NVK_GNN_AGG_MAX_ELEMENTS - concat_elements)
+      aggregation_tasks > NVK_GNN_AGG_MAX_ELEMENTS - concat_elements)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
   concat_tasks = concat_elements;
 
@@ -541,6 +596,9 @@ static cudnnStatus_t gnn_backward_impl(
   if (status == CUDNN_STATUS_SUCCESS)
     status = gnn_validate_feature_pointer(grad_output, output_elements,
                                           output_bytes, context);
+  if (status == CUDNN_STATUS_SUCCESS && position_bytes)
+    status = gnn_validate_device_region(out_positions, position_bytes,
+                                        index_width, context);
   if (status == CUDNN_STATUS_SUCCESS)
     status = gnn_validate_write_pointer(grad_node_features, node_elements,
                                         node_bytes, context);
@@ -557,7 +615,8 @@ static cudnnStatus_t gnn_backward_impl(
       {graph->cscOffsets, offsets_bytes},
       {graph->cscIndices, indices_bytes},
       {graph->mapCscToCoo, map_bytes},
-      {grad_output, output_bytes}};
+      {grad_output, output_bytes},
+      {out_positions, position_bytes}};
   const nvk_gnn_agg_region writes[] = {
       {grad_node_features, node_bytes},
       {grad_edge_features, edge_bytes},
@@ -584,6 +643,7 @@ static cudnnStatus_t gnn_backward_impl(
       .offsets = (uint64_t)(uintptr_t)graph->cscOffsets,
       .indices = (uint64_t)(uintptr_t)graph->cscIndices,
       .map_csc_to_coo = (uint64_t)(uintptr_t)graph->mapCscToCoo,
+      .out_positions = (uint64_t)(uintptr_t)out_positions,
       .grad_output = (uint64_t)(uintptr_t)grad_output,
       .grad_node_features = (uint64_t)(uintptr_t)grad_node_features,
       .grad_edge_features = (uint64_t)(uintptr_t)grad_edge_features,
@@ -597,8 +657,8 @@ static cudnnStatus_t gnn_backward_impl(
       .index_width = (uint32_t)index_width,
       .aggregation = (uint32_t)agg_op,
       .operation = NVK_CUDNN_GNN_AGG_BACKWARD};
-  return gnn_launch(backward, stream, &params, edge_tasks + concat_tasks,
-                    device);
+  return gnn_launch(backward, stream, &params,
+                    aggregation_tasks + concat_tasks, device);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGnnAggSimpleForward(

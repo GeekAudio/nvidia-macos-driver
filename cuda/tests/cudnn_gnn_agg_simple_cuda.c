@@ -476,7 +476,8 @@ static void run_api_error_cases(void) {
   expect_status(cudnnGnnAggSimpleForward(
                     NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1, 0, 0,
                     CUDNN_DATA_FLOAT, CUDNN_GNN_AGG_MAX),
-                CUDNN_STATUS_NOT_SUPPORTED, "unsupported MAX aggregation");
+                CUDNN_STATUS_BAD_PARAM_NULL_POINTER,
+                "MAX requires a valid graph");
   expect_status(cudnnGnnAggSimpleForward(
                     NULL, NULL, NULL, NULL, NULL, NULL, NULL, -1, 0, 0,
                     CUDNN_DATA_FLOAT, CUDNN_GNN_AGG_SUM),
@@ -497,6 +498,13 @@ static void run_api_error_cases(void) {
                     NULL, &graph, &dummy, NULL, NULL, &dummy, &dummy, 1, 0, 0,
                     CUDNN_DATA_FLOAT, CUDNN_GNN_AGG_SUM),
                 CUDNN_STATUS_BAD_PARAM, "SUM with non-NULL outPositions");
+  for (cudnnGnnAggOp_t op = CUDNN_GNN_AGG_MAX; op <= CUDNN_GNN_AGG_MIN;
+       op = (cudnnGnnAggOp_t)(op + 1))
+    expect_status(cudnnGnnAggSimpleForward(
+                      NULL, &graph, &dummy, NULL, NULL, &dummy, NULL, 1, 0, 0,
+                      CUDNN_DATA_FLOAT, op),
+                  CUDNN_STATUS_BAD_PARAM,
+                  "MAX/MIN without required outPositions");
   expect_status(cudnnGnnAggSimpleForward(
                     NULL, &graph, NULL, NULL, NULL, &dummy, NULL, 1, 0, 0,
                     CUDNN_DATA_FLOAT, CUDNN_GNN_AGG_SUM),

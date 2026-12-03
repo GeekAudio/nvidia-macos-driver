@@ -1364,9 +1364,10 @@ cudnnCTCLoss_v8(
     void *costs, const cudnnTensorDescriptor_t gradients_desc,
     void *gradients, size_t workspace_size_in_bytes, void *workspace);
 
-/* cuDNN 9 exposes the graph API from the master header. Keep the same direct
- * include behavior while retaining cudnn_graph.h as an independent entrypoint. */
+/* Match the cuDNN 9 master header's direct component includes. */
 #include "cudnn_graph.h"
+#include "cudnn_subquadratic_ops.h"
+#include "cudnn_gnn_ops.h"
 
 #ifdef __cplusplus
 }

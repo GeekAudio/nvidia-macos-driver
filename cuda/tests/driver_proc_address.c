@@ -268,6 +268,38 @@ static void check_event_timing(CUevent disabled)
     OK(cuStreamDestroy(first));
 }
 
+static void check_legacy_primary_context(CUdevice device)
+{
+    BIND(set_flags, cuDevicePrimaryCtxSetFlags_v2, "cuDevicePrimaryCtxSetFlags", 7000, 0);
+    BIND(release_legacy, cuDevicePrimaryCtxRelease_v2, "cuDevicePrimaryCtxRelease", 7000, 0);
+    check((void *)set_flags != resolve("cuDevicePrimaryCtxSetFlags", 11000, 0),
+          "legacy and current primary context flag entrypoints differ");
+    check((void *)release_legacy != resolve("cuDevicePrimaryCtxRelease", 11000, 0),
+          "legacy and current primary context release entrypoints differ");
+
+    unsigned int flags;
+    int active;
+    CUcontext primary, current;
+    OK(cuDevicePrimaryCtxGetState(device, &flags, &active));
+    check(!active, "primary context starts inactive");
+    OK(set_flags(device, CU_CTX_SCHED_YIELD));
+    OK(cuDevicePrimaryCtxRetain(&primary, device));
+    check(set_flags(device, CU_CTX_SCHED_BLOCKING_SYNC) == CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE,
+          "legacy flags reject active primary context");
+    OK(cuDevicePrimaryCtxSetFlags_v2(device, CU_CTX_SCHED_BLOCKING_SYNC));
+    OK(cuDevicePrimaryCtxGetState(device, &flags, &active));
+    check(active && (flags & CU_CTX_SCHED_MASK) == CU_CTX_SCHED_BLOCKING_SYNC,
+          "current flags update active primary context");
+
+    OK(cuCtxPushCurrent(primary));
+    OK(release_legacy(device));
+    OK(cuCtxGetCurrent(&current));
+    check(!current, "legacy release destroys last retained context even when current");
+    OK(cuDevicePrimaryCtxGetState(device, &flags, &active));
+    check(!active, "primary context is inactive after legacy release");
+    puts("PASS CUDA 7 primary context release and flags ABI and lifecycle");
+}
+
 int main(int argc, char **argv)
 {
     check(argc == 2, "supply the sm_86 vector_add cubin");
@@ -401,6 +433,7 @@ int main(int argc, char **argv)
     OK(release(b));
     OK(release(a));
     OK(destroy(context));
+    check_legacy_primary_context(device);
     puts("PASS versioned CUDA Driver/Runtime lookup, 3 context ABIs, 2 stream context ABIs, "
          "PTDS kernel and event, 65 values and 2 guards");
     return EXIT_SUCCESS;

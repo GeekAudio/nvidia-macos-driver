@@ -2125,7 +2125,7 @@ CUresult nvkCuRuntimeReset(CUdevice device, CUcontext *reset_context,
     return result;
 }
 
-CUresult cuDevicePrimaryCtxRelease_v2(CUdevice device)
+static CUresult release_primary_context(CUdevice device, bool keep_current)
 {
     CUresult owner_result = require_owner_thread();
     if (owner_result != CUDA_SUCCESS)
@@ -2142,7 +2142,7 @@ CUresult cuDevicePrimaryCtxRelease_v2(CUdevice device)
         g_primary_context->primary_retain_count--;
         return CUDA_SUCCESS;
     }
-    if (context_stack_contains(g_primary_context)) {
+    if (keep_current && context_stack_contains(g_primary_context)) {
         g_primary_context->primary_retain_count = 0;
         g_runtime_primary_retained = false;
         return CUDA_SUCCESS;
@@ -2158,7 +2158,27 @@ CUresult cuDevicePrimaryCtxRelease_v2(CUdevice device)
     return result;
 }
 
-CUresult cuDevicePrimaryCtxSetFlags_v2(CUdevice device, unsigned int flags)
+CUresult cuDevicePrimaryCtxRelease_v2(CUdevice device)
+{
+    return release_primary_context(device, true);
+}
+
+#undef cuDevicePrimaryCtxRelease
+CUresult cuDevicePrimaryCtxRelease(CUdevice device)
+{
+    return release_primary_context(device, false);
+}
+#define cuDevicePrimaryCtxRelease cuDevicePrimaryCtxRelease_v2
+
+static bool primary_context_is_active(void)
+{
+    return g_primary_context && g_primary_context->live &&
+           (g_primary_context->primary_retain_count != 0 ||
+            context_stack_contains(g_primary_context));
+}
+
+static CUresult set_primary_context_flags(CUdevice device, unsigned int flags,
+                                          bool allow_active)
 {
     CUresult owner_result = require_owner_thread();
     if (owner_result != CUDA_SUCCESS)
@@ -2169,6 +2189,8 @@ CUresult cuDevicePrimaryCtxSetFlags_v2(CUdevice device, unsigned int flags)
         return CUDA_ERROR_INVALID_DEVICE;
     if (!valid_context_flags(flags))
         return CUDA_ERROR_INVALID_VALUE;
+    if (!allow_active && primary_context_is_active())
+        return CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE;
 
     g_primary_context_flags = flags;
     if (g_primary_context && g_primary_context->live) {
@@ -2179,6 +2201,18 @@ CUresult cuDevicePrimaryCtxSetFlags_v2(CUdevice device, unsigned int flags)
     }
     return CUDA_SUCCESS;
 }
+
+CUresult cuDevicePrimaryCtxSetFlags_v2(CUdevice device, unsigned int flags)
+{
+    return set_primary_context_flags(device, flags, true);
+}
+
+#undef cuDevicePrimaryCtxSetFlags
+CUresult cuDevicePrimaryCtxSetFlags(CUdevice device, unsigned int flags)
+{
+    return set_primary_context_flags(device, flags, false);
+}
+#define cuDevicePrimaryCtxSetFlags cuDevicePrimaryCtxSetFlags_v2
 
 CUresult cuDevicePrimaryCtxGetState(CUdevice device,
                                     unsigned int *flags,
@@ -2196,9 +2230,7 @@ CUresult cuDevicePrimaryCtxGetState(CUdevice device,
 
     *flags = g_primary_context && g_primary_context->live
                  ? g_primary_context->flags : g_primary_context_flags;
-    *active = g_primary_context && g_primary_context->live &&
-              (g_primary_context->primary_retain_count != 0 ||
-               context_stack_contains(g_primary_context));
+    *active = primary_context_is_active();
     return CUDA_SUCCESS;
 }
 

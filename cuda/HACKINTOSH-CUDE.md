@@ -8,7 +8,7 @@ Experimental CUDA and cuDNN compatibility SDK for Intel macOS with NVIDIA `sm_86
 
 | 组件 | 已验证范围 |
 | --- | --- |
-| CUDA Driver／Runtime | 显存、流、事件、CUDA Graph 捕获／回放、图节点删除、可执行图的事件更新及同一上下文内的异签名内核替换、源图与可执行图的子图参数更新、子图嵌套、克隆与 DOT 导出、`sm_86` 内核加载、跨模块设备函数调用，以及 `__device__`／`__constant__` 符号查询和拷贝。符号回归覆盖传统默认流与每线程默认流。 |
+| CUDA Driver／Runtime | 显存、流、事件、CUDA 7／11 主上下文标志与释放接口、CUDA Graph 捕获／回放、图节点删除、可执行图的事件更新及同一上下文内的异签名内核替换、源图与可执行图的子图参数更新、子图嵌套、克隆与 DOT 导出、`sm_86` 内核加载、跨模块设备函数调用，以及 `__device__`／`__constant__` 符号查询和拷贝。符号回归覆盖传统默认流与每线程默认流。 |
 | cuDNN 9.28.1 | 公开 C API 导出 **237 / 239**，剩余 DivNorm 前向与反向。RTX 3080 已验证 FP32 折叠卷积描述符和二维 FFT 反向卷积、FP32／FP64／FP16／BF16 FFT 因果一维卷积前向和 FP32 反向、FP32 长 FFT 前后向、传统 FusedOps 的 FP32 BN 推理统计合成、传统 MHA 的 FP32 推理及单 beam 下带 Q/K/V 投影的训练，以及 FP32 TANH RNN 和 LSTM 推理与训练、动态编译的 FP32 TANH 推理、GNN、CTC 和二维 Spatial Transformer 的部分配置。具体范围见兼容性矩阵。 |
 | CUDA 数学库与编译接口 | 已验证 cuBLAS FP64 与 C32／C64 GEMM、跨步批处理、复数点积和 GEMV、实数与复数 TRSM，以及四种精度的批量 LU、QR 和最小二乘，cuSOLVER 实数和复数 QR（含通用接口、显式 Q 构造以及应用 Q）、LU、Cholesky（含批量接口）和四种精度的对称／厄米特征分解（含 `Xsyevd`、Jacobi 和批量接口），以及四种精度的 `gesvd` 与 `gesvdaStridedBatched`，cuFFT Xt 单设备 FP32／FP64 变换，以及 cuSPARSE CSRGEAM2、四种精度的 BSRMM 与 BSRMV、四种精度的 BSRsv2、SDDMM、SpSM、CSR／COO 稳定排序和 COO 转 CSR 行偏移。另有 cuBLASLt、cuRAND、NVRTC、NVVM 和 nvJitLink 的部分接口。 |
 | llama.cpp | Qwen3-8B Q4_K_M 的 **37 / 37 层**在 RTX 3080 上运行。中文和英文测试分别完成 81 和 69 次 CUDA Graph 启动，生成文本与各自关闭 CUDA Graph 的对照一致。 |

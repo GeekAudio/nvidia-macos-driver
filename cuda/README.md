@@ -151,6 +151,19 @@ Backend checks. The SDK loads the bundled norm cubin by default.
 gradient checks. Its image override is `NVK_CUDNN_NORM_BACKWARD_CUBIN`.
 [Normalization graph support](COMPATIBILITY.md#cudnn-layernorm-and-rmsnorm-forward)
 
+### cuDNN scaled dot-product attention
+
+The unified SDPA forward operation uses FP32 accumulation with FP32, FP16,
+or BF16 tensor storage. It supports dense and grouped-query attention,
+optional device sequence lengths for padding, a host or device attention
+scale, and FP32 softmax statistics. The operation runs on the handle
+stream and supports CUDA Graph capture.
+
+Use `make -C cuda test-cudnn-sdpa` or the SDK's `bin/cudnn_sdpa` for the
+Backend test. Use `make -C cuda test-cudnn-sdpa-frontend` with the official
+include flags below for the NVIDIA Frontend test.
+[SDPA graph coverage](COMPATIBILITY.md#cudnn-scaled-dot-product-attention-forward)
+
 ### Using the NVIDIA cuDNN C++ Frontend
 
 The [native C++ example](tests/cudnn_frontend.cpp) uses NVIDIA cuDNN Frontend v1.33.0 to validate and execute FP32 convolution+bias+ReLU, FP16/BF16 2D and 3D convolution forward and gradients, and FP32 batched matmul+bias+ReLU through heuristic plans. It selects the macOS Runtime and cuDNN libraries linked to the application through the Frontend's dynamic-loading interface. The CUDA Runtime and cuDNN version queries identify the reference ABIs (12.9 and 9.28.1). Supported features are listed in [the compatibility matrix](COMPATIBILITY.md). It also captures mixed precision convolution, bias ADD, broadcast MUL and ReLU as four CUDA Graph nodes. The same client exercises `Graph::batchnorm_inference` with four-dimensional FP32 data feeding ReLU and standalone five-dimensional FP32 data. It also verifies `Graph::batchnorm` training forward, optional running statistics and `Graph::batchnorm_backward` consuming saved statistics in the same plan.

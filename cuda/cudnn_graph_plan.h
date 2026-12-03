@@ -24,7 +24,8 @@ typedef enum nvk_cudnn_graph_op_kind {
     NVK_CUDNN_GRAPH_RESAMPLE_FORWARD = 9,
     NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD = 10,
     NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD = 11,
-    NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD = 12
+    NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD = 12,
+    NVK_CUDNN_GRAPH_SDPA_FORWARD = 13
 } nvk_cudnn_graph_op_kind;
 
 typedef struct nvk_cudnn_tensor_view {
@@ -120,6 +121,15 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_tensor_view normalization_dbias;
     nvk_cudnn_tensor_view resample_index;
 
+    /* SDPA uses x, b, w for Q, K, V and y for O. */
+    nvk_cudnn_tensor_view sdpa_stats;
+    nvk_cudnn_tensor_view sdpa_max;
+    nvk_cudnn_tensor_view sdpa_sum_exp;
+    nvk_cudnn_tensor_view sdpa_scale;
+    nvk_cudnn_tensor_view sdpa_seq_q;
+    nvk_cudnn_tensor_view sdpa_seq_kv;
+    bool sdpa_stats_log2;
+
     nvk_cudnn_convolution_view convolution;
     nvk_cudnn_matmul_view matmul;
     nvk_cudnn_resample_view resample;
@@ -142,6 +152,12 @@ enum {
     NVK_CUDNN_GRAPH_NORM_DSCALE,
     NVK_CUDNN_GRAPH_NORM_DBIAS,
     NVK_CUDNN_GRAPH_RESAMPLE_INDEX,
+    NVK_CUDNN_GRAPH_SDPA_STATS,
+    NVK_CUDNN_GRAPH_SDPA_MAX,
+    NVK_CUDNN_GRAPH_SDPA_SUM_EXP,
+    NVK_CUDNN_GRAPH_SDPA_SCALE,
+    NVK_CUDNN_GRAPH_SDPA_SEQ_Q,
+    NVK_CUDNN_GRAPH_SDPA_SEQ_KV,
     NVK_CUDNN_GRAPH_TENSOR_ROLES
 };
 
@@ -153,7 +169,8 @@ static inline nvk_cudnn_tensor_view *nvk_cudnn_graph_tensor_at(
         &node->epsilon, &node->momentum, &node->previous_mean, &node->previous_variance,
         &node->running_mean, &node->running_variance,
         &node->normalization_dy, &node->normalization_dscale, &node->normalization_dbias,
-        &node->resample_index};
+        &node->resample_index, &node->sdpa_stats, &node->sdpa_max, &node->sdpa_sum_exp,
+        &node->sdpa_scale, &node->sdpa_seq_q, &node->sdpa_seq_kv};
     return roles[role];
 }
 

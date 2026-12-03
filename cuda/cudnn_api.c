@@ -13,6 +13,7 @@
 #include "kernels/cudnn/conv_bias_abi.h"
 #include "kernels/cublaslt/gemm_type_codes.h"
 #include "kernels/cudnn/norm_forward_abi.h"
+#include "kernels/cudnn/sdpa_forward_abi.h"
 #include "kernels/cudnn/norm_backward_abi.h"
 #include "kernels/cudnn/softmax_f32_abi.h"
 
@@ -109,6 +110,8 @@ struct cudnnContext {
   CUfunction bn_training_function;
   CUmodule bn_graph_module;
   CUfunction bn_graph_function;
+  CUmodule sdpa_forward_module;
+  CUfunction sdpa_forward_function;
   CUmodule norm_forward_module;
   CUfunction norm_forward_function;
   CUmodule norm_backward_module;
@@ -895,6 +898,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
                                   : CUDA_SUCCESS;
   CUresult graph_bn_cleanup = handle->bn_graph_module
       ? cuModuleUnload(handle->bn_graph_module) : CUDA_SUCCESS;
+  CUresult sdpa_forward_cleanup = handle->sdpa_forward_module
+      ? cuModuleUnload(handle->sdpa_forward_module) : CUDA_SUCCESS;
   CUresult norm_forward_cleanup = handle->norm_forward_module
       ? cuModuleUnload(handle->norm_forward_module) : CUDA_SUCCESS;
   CUresult norm_backward_cleanup = handle->norm_backward_module
@@ -929,6 +934,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
     return map_driver_error(training_cleanup);
   if (graph_bn_cleanup != CUDA_SUCCESS)
     return map_driver_error(graph_bn_cleanup);
+  if (sdpa_forward_cleanup != CUDA_SUCCESS)
+    return map_driver_error(sdpa_forward_cleanup);
   if (norm_forward_cleanup != CUDA_SUCCESS)
     return map_driver_error(norm_forward_cleanup);
   if (norm_backward_cleanup != CUDA_SUCCESS)
@@ -2109,6 +2116,41 @@ cudnnStatus_t nvk_cudnn_graph_batchnorm_launch(
   void *args[] = {(void *)params};
   return map_driver_error(cuLaunchKernel(handle->bn_graph_function, blocks,
       1, 1, threads, 1, 1, 0, (CUstream)handle->stream, args, NULL));
+}
+
+cudnnStatus_t nvk_cudnn_graph_sdpa_forward_prepare(cudnnHandle_t candidate) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS || handle->sdpa_forward_function)
+    return status;
+  static const char *const candidates[] = {
+      "../kernels/cudnn/sdpa_forward.sm_86.cubin",
+      "../cuda/kernels/cudnn/sdpa_forward.sm_86.cubin",
+      "kernels/cudnn/sdpa_forward.sm_86.cubin",
+      "../share/nvk-cuda/kernels/cudnn/sdpa_forward.sm_86.cubin"};
+  char path[PATH_MAX];
+  if (!find_library_kernel_path(path, sizeof(path),
+                                "NVK_CUDNN_SDPA_FORWARD_CUBIN", candidates,
+                                sizeof(candidates) / sizeof(candidates[0]), true))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  return load_tensor_kernel(&handle->sdpa_forward_module,
+                            &handle->sdpa_forward_function, path,
+                            "nvk_cudnn_sdpa_forward", sizeof(nvk_cudnn_sdpa_forward_params));
+}
+
+cudnnStatus_t nvk_cudnn_graph_sdpa_forward_launch(
+    cudnnHandle_t candidate, const nvk_cudnn_sdpa_forward_params *params, uint32_t rows) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!handle->sdpa_forward_function)
+    return CUDNN_STATUS_NOT_INITIALIZED;
+  const unsigned columns = 1 + (params->value_depth - 1) / NVK_CUDNN_SDPA_THREADS;
+  void *args[] = {(void *)params};
+  return map_driver_error(cuLaunchKernel(
+      handle->sdpa_forward_function, rows, columns, 1,
+      NVK_CUDNN_SDPA_THREADS, 1, 1, 0, (CUstream)handle->stream, args, NULL));
 }
 
 cudnnStatus_t nvk_cudnn_graph_norm_forward_prepare(cudnnHandle_t candidate) {

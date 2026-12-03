@@ -375,6 +375,7 @@ required_build_files=(
     cudnn_batchnorm
     cudnn_norm
     cudnn_norm_backward
+    cudnn_sdpa
     clang_host_vector_add
     runtime_launch_config
     legacy_argument_sizes
@@ -505,6 +506,7 @@ copy_source cuda/tests/cudnn_backward.c tests/cudnn_backward.c
 copy_source cuda/tests/cudnn_graph.c tests/cudnn_graph.c
 copy_source cuda/tests/cudnn_norm.c tests/cudnn_norm.c
 copy_source cuda/tests/cudnn_norm_backward.c tests/cudnn_norm_backward.c
+copy_source cuda/tests/cudnn_sdpa.cpp tests/cudnn_sdpa.cpp
 copy_source cuda/tests/cudnn_softmax.c tests/cudnn_softmax.c
 copy_source cuda/tests/cudnn_activation.c tests/cudnn_activation.c
 copy_source cuda/runtime_host_register.c cuda/runtime_host_register.c
@@ -651,6 +653,11 @@ for norm_backward_file in norm_backward.cu norm_backward.ptx norm_backward.sm_86
 done
 copy_source cuda/kernels/cudnn/rebuild-norm-backward.sh \
     cuda/kernels/cudnn/rebuild-norm-backward.sh 755
+for sdpa_file in sdpa_forward.cu sdpa_forward.ptx sdpa_forward.sm_86.cubin sdpa_forward_abi.h; do
+    copy_source "cuda/kernels/cudnn/$sdpa_file" "cuda/kernels/cudnn/$sdpa_file"
+done
+copy_source cuda/kernels/cudnn/rebuild-sdpa-forward.sh \
+    cuda/kernels/cudnn/rebuild-sdpa-forward.sh 755
 for pointwise_file in pointwise_f32.cu pointwise_f32.ptx pointwise_f32.sm_86.cubin pointwise_abi.h; do
     copy_source "cuda/kernels/cudnn/$pointwise_file" "cuda/kernels/cudnn/$pointwise_file"
 done
@@ -1168,6 +1175,25 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --ptx "$norm_backward_fixture.ptx" --cubin "$norm_backward_fixture.sm_86.cubin" ||
     fail 'cuDNN norm backward affine PTX/cubin ABI verification failed'
 
+sdpa_fixture="$REPO_ROOT/cuda/kernels/cudnn/sdpa_forward"
+verify_nvptx_fixture "$sdpa_fixture.ptx" nvk_cudnn_sdpa_forward
+grep -Fqx '.version 7.1' "$sdpa_fixture.ptx" ||
+    fail 'cuDNN SDPA PTX fixture version changed'
+verify_sha256 "${sdpa_fixture}.cu" \
+    031856495692ffb2181d0965502914620686bb748763ce373e735b11a8a7c7ad
+verify_sha256 "${sdpa_fixture}.ptx" \
+    712609232e09872d387c99dbbf4d67e54c50c632f75c1e83893306a8592d5677
+verify_sha256 "${sdpa_fixture}.sm_86.cubin" \
+    ce9ca692f9f4e9a9038b918e2cffdcf48830e752bdcd7f82d560a4649d49a315
+verify_sha256 "${sdpa_fixture}_abi.h" \
+    5efe86a525ec553ec2a7908ddcd3004e294cbd9c45b449a7ac317c0b88e5e8a2
+verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/rebuild-sdpa-forward.sh" \
+    f95db3ffeb1f7e3420c204d0b4d2c1b9606bf2036575baba5c4661b67ad16783
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_sdpa_forward --parameter-size 384 \
+    --ptx "$sdpa_fixture.ptx" --cubin "$sdpa_fixture.sm_86.cubin" ||
+    fail 'cuDNN SDPA PTX/cubin ABI verification failed'
+
 
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
     nvk_cudnn_activation_f32_v2 7
@@ -1357,6 +1383,7 @@ From this extracted directory, run:
   NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin \
     NVK_CUDNN_NORM_BACKWARD_CUBIN=./cuda/kernels/cudnn/norm_backward.sm_86.cubin \
     ./bin/cudnn_norm_backward
+  ./bin/cudnn_sdpa
   NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin \
     NVK_CUDNN_BACKWARD_CUBIN=./cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin \
     ./bin/cudnn_backward
@@ -1547,6 +1574,10 @@ official include directories through `CUDNN_FRONTEND_CPPFLAGS` and run:
 The official Frontend backward normalization example is included as
 `tests/cudnn_norm_backward_frontend.cpp`; build it with the same official
 include flags using `make -C cuda test-cudnn-norm-backward-frontend`.
+
+Run `bin/cudnn_sdpa` for the Backend SDPA regression. The same source
+exercises NVIDIA Frontend with `-DNVK_TEST_FRONTEND` and the official
+headers, or through `make -C cuda test-cudnn-sdpa-frontend`.
 
 The version queries identify this SDK's reference ABIs. The bundled headers
 declare its supported entry points.
@@ -1896,6 +1927,7 @@ for relative_file in \
     bin/cudnn_batchnorm \
     bin/cudnn_norm \
     bin/cudnn_norm_backward \
+    bin/cudnn_sdpa \
     bin/cudnn_pooling \
     bin/libcublasLt_nvk.dylib \
     bin/libcublasLt.dylib \
@@ -2015,6 +2047,7 @@ for relative_file in \
     tests/cudnn_graph.c \
     tests/cudnn_norm.c \
     tests/cudnn_norm_backward.c \
+    tests/cudnn_sdpa.cpp \
     tests/cudnn_softmax.c \
     tests/cudnn_activation.c \
     cuda/cudnn_pooling.c \
@@ -2042,6 +2075,11 @@ for relative_file in \
     cuda/kernels/cudnn/norm_backward.ptx \
     cuda/kernels/cudnn/norm_backward.sm_86.cubin \
     cuda/kernels/cudnn/norm_backward_abi.h \
+    cuda/kernels/cudnn/sdpa_forward.cu \
+    cuda/kernels/cudnn/sdpa_forward.ptx \
+    cuda/kernels/cudnn/sdpa_forward.sm_86.cubin \
+    cuda/kernels/cudnn/sdpa_forward_abi.h \
+    cuda/kernels/cudnn/rebuild-sdpa-forward.sh \
     cuda/kernels/cudnn/rebuild-norm-backward.sh \
     tests/cudnn_pooling.c \
     cuda/cudnn_api.c \

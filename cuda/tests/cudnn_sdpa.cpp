@@ -1,0 +1,384 @@
+#include <cuda_runtime_api.h>
+#include <cudnn.h>
+#include <cudnn_backend.h>
+#include "cudnn_test_float16.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <unordered_map>
+#include <vector>
+
+#ifdef NVK_TEST_FRONTEND
+#include <dlfcn.h>
+#define NV_CUDNN_FRONTEND_USE_DYNAMIC_LOADING
+#include <cudnn_frontend.h>
+
+namespace cudnn_frontend {
+void *cudnn_dlhandle = nullptr;
+}
+#endif
+
+namespace {
+using Shape = std::array<int64_t, 4>;
+enum Role { Q, K, V, O, STATS, SCALE, SEQ_Q, SEQ_KV, MAX, SUM_EXP, ROLE_COUNT };
+constexpr int B = 2, H = 4, HK = 1, HV = 2, SQ = 5, SK = 257, D = 32;
+constexpr int guard = 32;
+constexpr unsigned char canary = 0xa5;
+
+void require(bool condition, const char *message) {
+    if (!condition) throw std::runtime_error(message);
+}
+void check(cudaError_t status) { require(status == cudaSuccess, cudaGetErrorString(status)); }
+void check(cudnnStatus_t status) { require(status == CUDNN_STATUS_SUCCESS, cudnnGetErrorString(status)); }
+
+struct Buffer {
+    void *data{};
+    explicit Buffer(size_t bytes) { if (bytes) check(cudaMalloc(&data, bytes)); }
+    ~Buffer() { if (data) cudaFree(data); }
+    Buffer(const Buffer &) = delete;
+    Buffer &operator=(const Buffer &) = delete;
+};
+
+struct Tensor {
+    Shape dim, stride;
+    cudnnDataType_t type;
+    size_t width;
+    std::vector<unsigned char> host, expected;
+    Buffer buffer;
+
+    Tensor(Shape shape, cudnnDataType_t data_type, size_t element_bytes)
+        : Tensor(shape, data_type, element_bytes, ((shape[3] + 7) / 8) * 8 + 8) {}
+
+    Tensor(Shape shape, cudnnDataType_t data_type, size_t element_bytes, int64_t row_stride)
+        : dim(shape), stride{shape[1] * shape[2] * row_stride,
+                             shape[2] * row_stride, row_stride, 1},
+          type(data_type), width(element_bytes),
+          host(2 * guard + stride[0] * dim[0] * width, canary), expected(host),
+          buffer(host.size()) {}
+    void *data() const { return static_cast<unsigned char *>(buffer.data) + guard; }
+    size_t offset(int b, int h, int s, int d) const {
+        return guard + width * (b * stride[0] + h * stride[1] + s * stride[2] + d);
+    }
+    void write(std::vector<unsigned char> &bytes, size_t at, float value) const {
+        if (type == CUDNN_DATA_FLOAT)
+            std::memcpy(&bytes[at], &value, sizeof(value));
+        else {
+            const uint16_t bits = cudnn_test_encode16(type, value);
+            std::memcpy(&bytes[at], &bits, sizeof(bits));
+        }
+    }
+    float read(const std::vector<unsigned char> &bytes, size_t at) const {
+        if (type == CUDNN_DATA_FLOAT) {
+            float value;
+            std::memcpy(&value, &bytes[at], sizeof(value));
+            return value;
+        }
+        uint16_t bits;
+        std::memcpy(&bits, &bytes[at], sizeof(bits));
+        return cudnn_test_decode16(type, bits);
+    }
+    void upload() { check(cudaMemcpy(buffer.data, host.data(), host.size(), cudaMemcpyHostToDevice)); }
+    void verify(bool output) const {
+        std::vector<unsigned char> actual(host.size());
+        check(cudaMemcpy(actual.data(), buffer.data, actual.size(), cudaMemcpyDeviceToHost));
+        if (!output) {
+            require(actual == host, "input or padding was overwritten");
+            return;
+        }
+        auto comparison = actual;
+        for (int b = 0; b < dim[0]; ++b)
+            for (int h = 0; h < dim[1]; ++h)
+                for (int s = 0; s < dim[2]; ++s)
+                    for (int d = 0; d < dim[3]; ++d) {
+                        const size_t at = offset(b, h, s, d);
+                        const float got = read(actual, at), want = read(expected, at);
+                        if (got != want && !(std::abs(got - want) < 2e-4f + 2e-5f * std::abs(want))) {
+                            std::fprintf(stderr, "output (%d,%d,%d,%d) got %.9g expected %.9g\n",
+                                         b, h, s, d, got, want);
+                            throw std::runtime_error("attention numerical mismatch");
+                        }
+                        std::copy_n(expected.begin() + at, width, comparison.begin() + at);
+                    }
+        require(comparison == expected, "output padding was overwritten");
+    }
+};
+
+struct Session {
+    cudaStream_t stream{};
+    cudnnHandle_t handle{};
+    Session() {
+        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        check(cudnnCreate(&handle));
+        check(cudnnSetStream(handle, stream));
+    }
+    ~Session() { cudnnDestroy(handle); cudaStreamDestroy(stream); }
+};
+
+struct Data {
+    const bool stats, padding, log2, scale_on_device, score_stats;
+    const float scale;
+    const int dv;
+    const std::array<int32_t, B> q_len{SQ, SQ - 2};
+    const std::array<int64_t, B> kv_len{213, 179};
+    Tensor q, k, v, o, stats_out, scale_in, q_lengths, kv_lengths, max_out, sum_out;
+    const std::array<Tensor *, ROLE_COUNT> tensors;
+
+    Data(cudnnDataType_t storage, int value_depth, float scale_value, bool generate_stats,
+         bool mask_padding, bool log2_stats, bool device_scale, bool score_outputs = false)
+        : stats(generate_stats), padding(mask_padding), log2(log2_stats),
+          scale_on_device(device_scale), score_stats(score_outputs), scale(scale_value), dv(value_depth),
+          q({B, H, SQ, D}, storage, storage == CUDNN_DATA_FLOAT ? 4 : 2),
+          k({B, HK, SK, D}, storage, q.width), v({B, HV, SK, dv}, storage, q.width),
+          o({B, H, SQ, dv}, storage, q.width), stats_out({B, H, SQ, 1}, CUDNN_DATA_FLOAT, 4),
+          scale_in({1, 1, 1, 1}, CUDNN_DATA_FLOAT, 4),
+          q_lengths({B, 1, 1, 1}, CUDNN_DATA_INT32, 4),
+          kv_lengths({B, 1, 1, 1}, CUDNN_DATA_INT64, 8),
+          max_out({B, H, SQ, 1}, CUDNN_DATA_FLOAT, 4), sum_out({B, H, SQ, 1}, CUDNN_DATA_FLOAT, 4),
+          tensors{&q, &k, &v, &o, &stats_out, &scale_in, &q_lengths, &kv_lengths, &max_out, &sum_out} {
+        for (int role : {Q, K, V}) {
+            auto &tensor = *tensors[role];
+            for (int b = 0; b < tensor.dim[0]; ++b)
+                for (int h = 0; h < tensor.dim[1]; ++h)
+                    for (int s = 0; s < tensor.dim[2]; ++s)
+                        for (int d = 0; d < tensor.dim[3]; ++d) {
+                            const int sample = (b * 17 + h * 31 + s * 23 + d * 19 + role * 43) % 211;
+                            const float value = (sample - 105) * (role == V ? 0.01f : 0.0625f) +
+                                                (role == V ? 0.0f : 3.0f);
+                            tensor.write(tensor.host, tensor.offset(b, h, s, d), value);
+                        }
+        }
+        for (int b = 0; b < B; ++b) {
+            std::memcpy(&q_lengths.host[q_lengths.offset(b, 0, 0, 0)], &q_len[b], sizeof(q_len[b]));
+            std::memcpy(&kv_lengths.host[kv_lengths.offset(b, 0, 0, 0)], &kv_len[b], sizeof(kv_len[b]));
+        }
+        scale_in.write(scale_in.host, scale_in.offset(0, 0, 0, 0), scale);
+        for (auto *tensor : tensors) tensor->upload();
+
+        for (int b = 0; b < B; ++b)
+            for (int h = 0; h < H; ++h)
+                for (int s = 0; s < SQ; ++s) {
+                    const int keys = !padding ? SK : s < q_len[b] ? static_cast<int>(kv_len[b]) : 0;
+                    std::array<double, SK> scores{};
+                    double maximum = -std::numeric_limits<double>::infinity();
+                    for (int key = 0; key < keys; ++key) {
+                        for (int d = 0; d < D; ++d) {
+                            const double a = q.read(q.host, q.offset(b, h, s, d));
+                            const double z = k.read(k.host, k.offset(b, h / (H / HK), key, d));
+                            scores[key] += a * z;
+                        }
+                        scores[key] *= scale;
+                        maximum = std::max(maximum, scores[key]);
+                    }
+                    double sum = 0.0;
+                    for (int key = 0; key < keys; ++key) {
+                        scores[key] = std::exp(scores[key] - maximum);
+                        sum += scores[key];
+                    }
+                    double lse = maximum + std::log(sum);
+                    if (log2) lse *= std::log2(std::exp(1.0));
+                    stats_out.write(stats_out.expected, stats_out.offset(b, h, s, 0), (float)lse);
+                    max_out.write(max_out.expected, max_out.offset(b, h, s, 0), (float)maximum);
+                    sum_out.write(sum_out.expected, sum_out.offset(b, h, s, 0), (float)sum);
+                    for (int d = 0; d < dv; ++d) {
+                        double value = 0.0;
+                        for (int key = 0; key < keys; ++key)
+                            value += scores[key] * v.read(v.host, v.offset(b, h / (H / HV), key, d));
+                        o.write(o.expected, o.offset(b, h, s, d), keys ? (float)(value / sum) : 0.0f);
+                    }
+                }
+    }
+    bool present(int role) const {
+        return role < STATS || (role == STATS && stats) || (role == SCALE && scale_on_device) ||
+               (role >= SEQ_Q && role <= SEQ_KV && padding);
+    }
+    void verify() const {
+        for (int role = 0; role < ROLE_COUNT; ++role)
+            tensors[role]->verify(role == O || (role == STATS && stats) ||
+                                  ((role == MAX || role == SUM_EXP) && score_stats));
+    }
+};
+
+template <class Execute>
+void execute_and_capture(const Session &session, Data &data, Execute execute) {
+    execute();
+    check(cudaStreamSynchronize(session.stream));
+    data.verify();
+    data.o.upload();
+    data.stats_out.upload();
+    data.max_out.upload();
+    data.sum_out.upload();
+    cudaGraph_t graph{};
+    cudaGraphExec_t exec{};
+    check(cudaStreamBeginCapture(session.stream, cudaStreamCaptureModeThreadLocal));
+    execute();
+    check(cudaStreamEndCapture(session.stream, &graph));
+    check(cudaGraphInstantiate(&exec, graph, 0));
+    check(cudaGraphLaunch(exec, session.stream));
+    check(cudaStreamSynchronize(session.stream));
+    check(cudaGraphExecDestroy(exec));
+    check(cudaGraphDestroy(graph));
+    data.verify();
+}
+
+#ifndef NVK_TEST_FRONTEND
+struct Descriptor {
+    cudnnBackendDescriptor_t value{};
+    ~Descriptor() { if (value) cudnnBackendDestroyDescriptor(value); }
+    void create(cudnnBackendDescriptorType_t type) {
+        check(cudnnBackendCreateDescriptor(type, &value));
+    }
+    void set(cudnnBackendAttributeName_t name, cudnnBackendAttributeType_t type,
+             const void *element, int64_t count = 1) {
+        check(cudnnBackendSetAttribute(value, name, type, count, element));
+    }
+    void finalize() { check(cudnnBackendFinalize(value)); }
+};
+
+void run_backend(const Session &session, Data &data) {
+    std::array<Descriptor, ROLE_COUNT> tensors;
+    std::vector<void *> addresses;
+    std::vector<int64_t> uids;
+    const std::array<cudnnBackendAttributeName_t, SEQ_KV + 1> names{
+        CUDNN_ATTR_OPERATION_SDPA_FWD_QDESC, CUDNN_ATTR_OPERATION_SDPA_FWD_KDESC,
+        CUDNN_ATTR_OPERATION_SDPA_FWD_VDESC, CUDNN_ATTR_OPERATION_SDPA_FWD_ODESC,
+        CUDNN_ATTR_OPERATION_SDPA_FWD_STATSDESC, CUDNN_ATTR_OPERATION_SDPA_FWD_SCALEDESC,
+        CUDNN_ATTR_OPERATION_SDPA_FWD_SEQ_LEN_QDESC, CUDNN_ATTR_OPERATION_SDPA_FWD_SEQ_LEN_KVDESC};
+    Descriptor op, graph, engine, config, plan, pack;
+    op.create(CUDNN_BACKEND_OPERATION_SDPA_FWD_DESCRIPTOR);
+    require(cudnnBackendFinalize(op.value) != CUDNN_STATUS_SUCCESS, "missing Q/K/V/O accepted");
+    for (int role = 0; role < ROLE_COUNT; ++role) {
+        if (!data.present(role)) continue;
+        const auto &t = *data.tensors[role];
+        auto &desc = tensors[role];
+        const int64_t uid = 100 + role, alignment = 16;
+        desc.create(CUDNN_BACKEND_TENSOR_DESCRIPTOR);
+        desc.set(CUDNN_ATTR_TENSOR_DATA_TYPE, CUDNN_TYPE_DATA_TYPE, &t.type);
+        desc.set(CUDNN_ATTR_TENSOR_DIMENSIONS, CUDNN_TYPE_INT64, t.dim.data(), 4);
+        desc.set(CUDNN_ATTR_TENSOR_STRIDES, CUDNN_TYPE_INT64, t.stride.data(), 4);
+        desc.set(CUDNN_ATTR_TENSOR_UNIQUE_ID, CUDNN_TYPE_INT64, &uid);
+        desc.set(CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT, CUDNN_TYPE_INT64, &alignment);
+        desc.finalize();
+        op.set(names[role], CUDNN_TYPE_BACKEND_DESCRIPTOR, &desc.value);
+        addresses.push_back(t.data());
+        uids.push_back(uid);
+    }
+    op.finalize();
+    graph.create(CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR);
+    graph.set(CUDNN_ATTR_OPERATIONGRAPH_OPS, CUDNN_TYPE_BACKEND_DESCRIPTOR, &op.value);
+    graph.set(CUDNN_ATTR_OPERATIONGRAPH_HANDLE, CUDNN_TYPE_HANDLE, &session.handle);
+    graph.finalize();
+    const int64_t index = 0;
+    engine.create(CUDNN_BACKEND_ENGINE_DESCRIPTOR);
+    engine.set(CUDNN_ATTR_ENGINE_OPERATION_GRAPH, CUDNN_TYPE_BACKEND_DESCRIPTOR, &graph.value);
+    engine.set(CUDNN_ATTR_ENGINE_GLOBAL_INDEX, CUDNN_TYPE_INT64, &index);
+    engine.finalize();
+    config.create(CUDNN_BACKEND_ENGINECFG_DESCRIPTOR);
+    config.set(CUDNN_ATTR_ENGINECFG_ENGINE, CUDNN_TYPE_BACKEND_DESCRIPTOR, &engine.value);
+    config.finalize();
+    plan.create(CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
+    plan.set(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG, CUDNN_TYPE_BACKEND_DESCRIPTOR, &config.value);
+    plan.set(CUDNN_ATTR_EXECUTION_PLAN_HANDLE, CUDNN_TYPE_HANDLE, &session.handle);
+    plan.finalize();
+    pack.create(CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR);
+    pack.set(CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, addresses.data(), addresses.size());
+    pack.set(CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, uids.data(), uids.size());
+    pack.finalize();
+    execute_and_capture(session, data, [&] { check(cudnnBackendExecute(session.handle, plan.value, pack.value)); });
+    std::printf("PASS cuDNN Backend SDPA FP32, Dv=%d, %s\n",
+                data.dv, data.padding ? "padding, device scale, LSE and graph replay" : "default scale and graph replay");
+}
+#else
+namespace fe = cudnn_frontend;
+void check(fe::error_t status) {
+    if (status.is_bad()) throw std::runtime_error(status.get_message());
+}
+void select_libraries() {
+    Dl_info info{};
+    require(dladdr(reinterpret_cast<const void *>(&cudaRuntimeGetVersion), &info) &&
+            setenv("CUDNN_FRONTEND_CUDART_LIB_NAME", info.dli_fname, 0) == 0, "CUDA runtime lookup failed");
+    require(dladdr(reinterpret_cast<const void *>(&cudnnCreate), &info) &&
+            (fe::cudnn_dlhandle = dlopen(info.dli_fname, RTLD_NOW)), "cuDNN library lookup failed");
+}
+void run_frontend(const Session &session, Data &data, fe::DataType_t type) {
+    fe::graph::Graph graph;
+    graph.set_io_data_type(type).set_intermediate_data_type(fe::DataType_t::FLOAT)
+         .set_compute_data_type(fe::DataType_t::FLOAT);
+    std::unordered_map<int64_t, void *> bindings;
+    auto set_layout = [](fe::graph::Tensor_attributes &attr, const Tensor &t, fe::DataType_t dtype, int role) {
+        attr.set_data_type(dtype).set_dim({t.dim.begin(), t.dim.end()})
+            .set_stride({t.stride.begin(), t.stride.end()}).set_uid(100 + role);
+    };
+    auto input = [&](int role, fe::DataType_t dtype) {
+        const auto &tensor = *data.tensors[role];
+        fe::graph::Tensor_attributes attributes;
+        set_layout(attributes, tensor, dtype, role);
+        bindings[100 + role] = tensor.data();
+        return graph.tensor(attributes);
+    };
+    auto options = fe::graph::SDPA_attributes().set_name("attention").set_attn_scale(data.scale)
+        .set_generate_stats(data.stats).set_stats_use_log2(data.log2);
+    if (data.padding) {
+        options.set_padding_mask(true).set_seq_len_q(input(SEQ_Q, fe::DataType_t::INT32))
+            .set_seq_len_kv(input(SEQ_KV, fe::DataType_t::INT64));
+    }
+    if (data.score_stats) {
+        auto max = input(MAX, fe::DataType_t::FLOAT);
+        max->set_output(true);
+        auto sum = input(SUM_EXP, fe::DataType_t::FLOAT);
+        sum->set_output(true);
+        options.set_logit_max(max).set_score_sum_exp(sum);
+    }
+    auto [o, stats] = graph.sdpa(input(Q, type), input(K, type), input(V, type), options);
+    set_layout(o->set_output(true), data.o, type, O);
+    bindings[100 + O] = data.o.data();
+    if (data.stats) {
+        set_layout(stats->set_output(true), data.stats_out, fe::DataType_t::FLOAT, STATS);
+        bindings[100 + STATS] = data.stats_out.data();
+    }
+    check(graph.validate());
+    check(graph.build_operation_graph(session.handle));
+    check(graph.create_execution_plans({fe::HeurMode_t::A}));
+    check(graph.check_support());
+    check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
+    int64_t bytes = 0;
+    check(graph.get_workspace_size(bytes));
+    require(bytes == 0, "fused SDPA unexpectedly requested workspace");
+    execute_and_capture(session, data, [&] { check(graph.execute(session.handle, bindings, nullptr)); });
+    std::printf("PASS NVIDIA Frontend SDPA %s, %s%s and graph replay\n",
+                type == fe::DataType_t::HALF ? "FP16" : "BF16",
+                data.padding ? "padding, " : "",
+                data.stats ? (data.log2 ? "base-2 LSE" : "natural LSE") :
+                data.score_stats ? "row maximum and sum of exponentials" : "inference");
+}
+#endif
+} // namespace
+
+int main() {
+    try {
+        const Session session;
+#ifndef NVK_TEST_FRONTEND
+        Data dense(CUDNN_DATA_FLOAT, 144, 1.0f, false, false, false, false);
+        run_backend(session, dense);
+        Data masked(CUDNN_DATA_FLOAT, 33, -0.37f, true, true, false, true);
+        run_backend(session, masked);
+#else
+        select_libraries();
+        Data f16(CUDNN_DATA_HALF, D, 0.375f, false, false, false, false);
+        run_frontend(session, f16, fe::DataType_t::HALF);
+        Data padded(CUDNN_DATA_HALF, D, 0.1875f, true, true, false, false);
+        run_frontend(session, padded, fe::DataType_t::HALF);
+        Data bf16(CUDNN_DATA_BFLOAT16, D, -0.25f, true, false, true, false);
+        run_frontend(session, bf16, fe::DataType_t::BFLOAT16);
+        Data score_stats(CUDNN_DATA_BFLOAT16, D, 0.00390625f, false, false, false, false, true);
+        run_frontend(session, score_stats, fe::DataType_t::BFLOAT16);
+#endif
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "SDPA: %s\n", error.what());
+        return 1;
+    }
+}

@@ -244,3 +244,19 @@ checked 72 FP16/BF16 forward and gradient values.
 | `conv2d_backward_f32.sm_86.cubin` | `a5f22c6041ac5e629f762989bbd145d7e6f13f336d147ca86650430f0ce35bf4` |
 | `conv2d_f32_abi.h` | `e10a31219ca5a72751dfd5d9c1f0897a1300c056be016100930996134c4d9e55` |
 | `conv2d_device.h` | `38c9767a11b9f00296dff24cf0513e16e92d3e1b241c0794d5581f1e1ff8dea9` |
+
+
+## Unified SDPA forward
+
+`nvk_cudnn_sdpa_forward` takes one 384-byte parameter block defined in
+`sdpa_forward_abi.h`. A 128-thread block handles one query row and one tile
+of value columns. It computes the attention probabilities from Q and K
+and merges key tiles using online log-sum-exp before storing the weighted
+V result. Optional row statistics are written by the first column tile.
+The per-row key tile uses fixed shared storage independent of sequence length.
+
+Run `./cuda/kernels/cudnn/rebuild-sdpa-forward.sh` with LLVM NVPTX, the
+`ptxjit` worker and nvJitLink. The script checks for sm_86, PTX 7.1, the
+parameter ABI, and reproducible PTX/cubin bytes. The SDK packager verifies
+the fixture hashes and ABI. `NVK_CUDNN_SDPA_FORWARD_CUBIN` can override the
+bundled cubin for local tests.

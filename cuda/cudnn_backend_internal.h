@@ -5,6 +5,7 @@
 #include "cuda_subset.h"
 #include "kernels/cudnn/norm_backward_abi.h"
 #include "kernels/cudnn/norm_forward_abi.h"
+#include "kernels/cudnn/sdpa_forward_abi.h"
 
 #include <pthread.h>
 #include <stdbool.h>
@@ -69,6 +70,10 @@ cudnnStatus_t nvk_cudnn_graph_get_attribute(
     void *array_of_elements);
 cudnnStatus_t nvk_cudnn_graph_destroy_descriptor(
     cudnnBackendDescriptor_t descriptor);
+
+cudnnStatus_t nvk_cudnn_graph_sdpa_forward_prepare(cudnnHandle_t candidate);
+cudnnStatus_t nvk_cudnn_graph_sdpa_forward_launch(
+    cudnnHandle_t handle, const nvk_cudnn_sdpa_forward_params *params, uint32_t rows);
 
 cudnnStatus_t nvk_cudnn_graph_norm_forward_prepare(cudnnHandle_t candidate);
 cudnnStatus_t nvk_cudnn_graph_norm_forward_launch(

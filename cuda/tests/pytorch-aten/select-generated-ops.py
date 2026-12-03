@@ -7,8 +7,14 @@ import re
 
 
 def print_cuda_registrations(generated_aten: Path, operators: list[str]) -> None:
+    unstructured_wrappers = {
+        "empty": "wrapper_CUDA_memory_format_empty",
+        "empty_strided": "wrapper_CUDA__empty_strided",
+    }
     markers = {
-        operator: f"struct structured_{operator}_out_functional final"
+        operator: (f"at::Tensor {unstructured_wrappers[operator]}("
+                   if operator in unstructured_wrappers
+                   else f"struct structured_{operator}_out_functional final")
         for operator in operators
     }
     shards = [
@@ -45,8 +51,9 @@ def print_cuda_registrations(generated_aten: Path, operators: list[str]) -> None
         operator_start = shard.rindex("namespace at {", helpers_end, operator)
         operator_end = shard.index("namespace at {", operator)
         registration = shard[operator_start:operator_end]
-        if f'wrapper_CUDA_{operation}' not in registration:
-            raise ValueError(f"missing generated CUDA wrapper for aten::{operation}")
+        wrapper_name = unstructured_wrappers.get(operation, f"wrapper_CUDA_{operation}")
+        if wrapper_name not in registration or "TORCH_LIBRARY_IMPL(" not in registration:
+            raise ValueError(f"missing generated CUDA registration for aten::{operation}")
         print(registration, end="")
 
 

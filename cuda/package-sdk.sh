@@ -571,10 +571,10 @@ for file in CMakeLists.txt README.md c10_cuda_smoke.cpp pytorch-v2.8.0-darwin.pa
     copy_source "cuda/tests/pytorch-c10/$file" "tests/pytorch-c10/$file"
 done
 for file in README.md device_image_probe.c hardshrink_smoke.cpp hardshrink_backward_smoke.cpp \
-    select-generated-ops.py; do
+    jiterator_smoke.cpp lazy-nvrtc-darwin.patch verify-jiterator.py select-generated-ops.py; do
     copy_source "cuda/tests/pytorch-aten/$file" "tests/pytorch-aten/$file"
 done
-for script in build-kernel.sh build-host-slice.sh; do
+for script in build-kernel.sh build-host-slice.sh build-jiterator.sh; do
     copy_source "cuda/tests/pytorch-aten/$script" "tests/pytorch-aten/$script" 755
 done
 copy_source cuda/cuda_graph.c cuda/cuda_graph.c
@@ -2403,6 +2403,10 @@ for relative_file in \
     tests/pytorch-aten/select-generated-ops.py \
     tests/pytorch-aten/build-kernel.sh \
     tests/pytorch-aten/build-host-slice.sh \
+    tests/pytorch-aten/build-jiterator.sh \
+    tests/pytorch-aten/jiterator_smoke.cpp \
+    tests/pytorch-aten/lazy-nvrtc-darwin.patch \
+    tests/pytorch-aten/verify-jiterator.py \
     tests/cudnn_frontend.cpp \
     tests/cudnn_norm_frontend.cpp \
     tests/cudnn_norm_backward_frontend.cpp \

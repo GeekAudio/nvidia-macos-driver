@@ -103,6 +103,31 @@ autograd. The Driver API control matched all 129 reference values. The rebuilt
 C10 control matched 258 guarded results, including native allocator and CUDA
 Graph replay as described by the C10 harness.
 
+## Validate ATen Jiterator
+
+After building the host slice, set `NVRTC_INCLUDE` to the matching NVIDIA
+NVRTC header directory. Install the matching vendor compiler and builtins
+with the SDK's `bin/cache-nvrtc`. Build and run the validation with the
+same C10 and SDK inputs:
+
+```sh
+bash cuda/tests/pytorch-aten/build-jiterator.sh
+"${PYTHON:-python3}" cuda/tests/pytorch-aten/verify-jiterator.py \
+  "$BUILD_OUT/jiterator/jiterator_smoke"
+```
+
+The build uses PyTorch's `CompileAndLaunchKernel`, TensorIterator, code
+generator, CUDA tensor allocator and generated allocation registrations.
+The Darwin patch selects the SDK's Mach-O Driver and NVRTC libraries in
+LazyNVRTC. The test provides the CUDA hooks needed by this slice.
+
+A cold process compiles contiguous, pitched and multi-output programs to
+`sm_86` cubins. The RTX 3080 run checks 1,055 contiguous values and 133
+pitched values with a broadcast row over two passes, then two outputs of
+137 values. A second process checks the same results and verifies that all
+three files in the isolated cache retain their contents and modification
+times. The inputs and pitch guards are checked after execution.
+
 ## Full PyTorch build and integration gaps
 
 Unmodified PyTorch CMake CUDA discovery fails even with
@@ -127,10 +152,9 @@ endif()
 
 In stock ATen, `LazyNVRTC.cpp` looks for `libcuda.so.1` and `libnvrtc.so.12`
 on this platform. The SDK provides Mach-O `libcuda_nvk.dylib` and
-`libnvrtc_nvk.dylib`. Standard CUDAHooks device-guard and Jiterator use need
-Darwin library selection. The SDK now exports `cudnnGetCudartVersion`;
-a complete cuDNN-enabled CUDAHooks build remains unverified. The FP32 tests
-use the SDK directly through C10.
+`libnvrtc_nvk.dylib`. The Jiterator slice above verifies the Darwin lookup and the CUDA client
+path through C10. A cuDNN-enabled CUDAHooks build and the Python Jiterator
+binding still require full PyTorch build and runtime validation.
 
 The sibling C10 harness also validates `expandable_segments:True` on the
 RTX 3080 with the SDK's sparse virtual memory implementation.

@@ -1,0 +1,24 @@
+--- a/aten/src/ATen/cuda/detail/LazyNVRTC.cpp
++++ b/aten/src/ATen/cuda/detail/LazyNVRTC.cpp
+@@ -12,6 +12,8 @@
+ at::DynamicLibrary& getCUDALibrary() {
+ #if defined(_WIN32)
+   static at::DynamicLibrary lib("nvcuda.dll");
++#elif defined(__APPLE__)
++  static at::DynamicLibrary lib("@rpath/libcuda_nvk.dylib");
+ #else
+   static at::DynamicLibrary lib("libcuda.so.1");
+ #endif
+@@ -76,8 +78,12 @@
+ }
+
+ at::DynamicLibrary& getNVRTCLibrary() {
++#if defined(__APPLE__)
++  static at::DynamicLibrary lib("@rpath/libnvrtc_nvk.dylib");
++#else
+   static std::string libname = getLibName();
+   static std::string alt_libname = getAltLibName();
+   static at::DynamicLibrary lib(libname.c_str(), alt_libname.empty() ? nullptr : alt_libname.c_str());
++#endif
+   return lib;
+ }

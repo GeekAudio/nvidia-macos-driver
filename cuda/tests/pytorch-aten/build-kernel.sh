@@ -35,7 +35,7 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PYTORCH_SOURCE${PYTHONPATH:+:$PYTHONPATH}
     "${PYTHON:-python3}" -m torchgen.gen --source-path "$aten" \
     --install-dir "$generated/ATen" --aoti-install-dir "$generated/aoti" \
     --per-operator-headers --backend-whitelist CUDA \
-    --op-registration-whitelist aten::hardshrink aten::hardshrink_backward \
+    --op-registration-whitelist aten::hardshrink aten::hardshrink_backward aten::empty aten::empty_strided \
     --generate headers sources
 
 # Configure headers for this source slice. No optional CPU or CUDA math library

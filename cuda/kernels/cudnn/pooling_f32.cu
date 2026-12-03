@@ -1,8 +1,6 @@
 #include "pooling_f32_abi.h"
 
-#include <stdint.h>
-
-#define NVK_DEVICE_INLINE __attribute__((device, always_inline)) static inline
+#include "../cublaslt/gemm_device_helpers.h"
 
 NVK_DEVICE_INLINE uint64_t
 pooling_offset(uint32_t n, uint32_t c, uint32_t h, uint32_t w,
@@ -24,7 +22,7 @@ pooling_floor_div(int64_t numerator, int64_t denominator)
 
 NVK_DEVICE_INLINE float
 pooling_max_window(const nvk_cudnn_pooling_params *params,
-                   const float *x,
+                   uint32_t storage_type,
                    uint32_t n, uint32_t c, uint32_t oh, uint32_t ow,
                    int32_t *winner_h, int32_t *winner_w)
 {
@@ -47,7 +45,7 @@ pooling_max_window(const nvk_cudnn_pooling_params *params,
 
             const uint64_t x_offset = pooling_offset(
                 n, c, (uint32_t)ih, (uint32_t)iw, params->x_strides);
-            const float value = x[x_offset];
+            const float value = nvk_gemm_load(params->x, x_offset, storage_type);
             if (value != value) {
                 if (params->nan_propagation && !found_nan) {
                     maximum = value;
@@ -95,7 +93,7 @@ pooling_valid_count(const nvk_cudnn_pooling_params *params,
 NVK_DEVICE_INLINE void
 pooling_execute(const nvk_cudnn_pooling_params *params,
                 uint64_t indices, const uint32_t index_strides[4],
-                uint32_t index_width)
+                uint32_t index_width, uint32_t storage_type)
 {
     const uint64_t linear_index = (uint64_t)blockIdx.x * blockDim.x +
                                   threadIdx.x;
@@ -111,8 +109,6 @@ pooling_execute(const nvk_cudnn_pooling_params *params,
     const uint64_t channel_index = linear_index / plane;
     const uint32_t c = (uint32_t)(channel_index % params->c);
     const uint32_t n = (uint32_t)(channel_index / params->c);
-    const float *x = (const float *)(uintptr_t)params->x;
-    const float *dy = (const float *)(uintptr_t)params->dy;
 
     if (is_forward) {
         const uint32_t h = (uint32_t)((linear_index / spatial_w) % spatial_h);
@@ -124,7 +120,7 @@ pooling_execute(const nvk_cudnn_pooling_params *params,
             params->mode == NVK_CUDNN_POOLING_MAX_DETERMINISTIC) {
             int32_t winner_h;
             int32_t winner_w;
-            pooled = pooling_max_window(params, x, n, c, h, w,
+            pooled = pooling_max_window(params, storage_type, n, c, h, w,
                                         &winner_h, &winner_w);
             if (index_width) {
                 const int64_t kh = winner_h - ((int64_t)h * params->stride_h - params->pad_h);
@@ -155,7 +151,7 @@ pooling_execute(const nvk_cudnn_pooling_params *params,
                     const uint64_t x_offset = pooling_offset(
                         n, c, (uint32_t)ih, (uint32_t)iw,
                         params->x_strides);
-                    sum += x[x_offset];
+                    sum += nvk_gemm_load(params->x, x_offset, storage_type);
                 }
             }
 
@@ -167,11 +163,9 @@ pooling_execute(const nvk_cudnn_pooling_params *params,
             pooled = sum / (float)divisor;
         }
 
-        float *y = (float *)(uintptr_t)params->y;
-        const float old_y = params->beta == 0.0f
-                                ? 0.0f
-                                : params->beta * y[y_offset];
-        y[y_offset] = params->alpha * pooled + old_y;
+        const float old_y = params->beta == 0.0f ? 0.0f
+            : params->beta * nvk_gemm_load(params->y, y_offset, storage_type);
+        nvk_gemm_store(params->y, y_offset, storage_type, params->alpha * pooled + old_y);
         return;
     }
 
@@ -219,7 +213,7 @@ pooling_execute(const nvk_cudnn_pooling_params *params,
                     } else {
                         int32_t winner_h;
                         int32_t winner_w;
-                        (void)pooling_max_window(params, x, n, c,
+                        (void)pooling_max_window(params, storage_type, n, c,
                                                  (uint32_t)oh, (uint32_t)ow,
                                                  &winner_h, &winner_w);
                         selected = winner_h == (int32_t)h && winner_w == (int32_t)w;
@@ -228,7 +222,7 @@ pooling_execute(const nvk_cudnn_pooling_params *params,
                         const uint64_t dy_offset = pooling_offset(
                             n, c, (uint32_t)oh, (uint32_t)ow,
                             params->dy_strides);
-                        gradient += dy[dy_offset];
+                        gradient += nvk_gemm_load(params->dy, dy_offset, storage_type);
                     }
                 }
             }
@@ -245,17 +239,15 @@ pooling_execute(const nvk_cudnn_pooling_params *params,
                     const uint64_t dy_offset = pooling_offset(
                         n, c, (uint32_t)oh, (uint32_t)ow,
                         params->dy_strides);
-                    gradient += dy[dy_offset] / (float)divisor;
+                    gradient += nvk_gemm_load(params->dy, dy_offset, storage_type) / (float)divisor;
                 }
             }
         }
     }
 
-    float *dx = (float *)(uintptr_t)params->dx;
-    const float old_dx = params->beta == 0.0f
-                             ? 0.0f
-                             : params->beta * dx[dx_offset];
-    dx[dx_offset] = params->alpha * gradient + old_dx;
+    const float old_dx = params->beta == 0.0f ? 0.0f
+        : params->beta * nvk_gemm_load(params->dx, dx_offset, storage_type);
+    nvk_gemm_store(params->dx, dx_offset, storage_type, params->alpha * gradient + old_dx);
 }
 
 
@@ -263,12 +255,27 @@ pooling_execute(const nvk_cudnn_pooling_params *params,
 extern "C" __global__ void
 nvk_cudnn_resample_f32(nvk_cudnn_resample_params args)
 {
-    pooling_execute(&args.pooling, args.indices, args.index_strides, args.index_width);
+    pooling_execute(&args.pooling, args.indices, args.index_strides,
+                    args.index_width, NVK_GEMM_TYPE_F32);
+}
+
+extern "C" __global__ void
+nvk_cudnn_resample_f16(nvk_cudnn_resample_params args)
+{
+    pooling_execute(&args.pooling, args.indices, args.index_strides,
+                    args.index_width, NVK_GEMM_TYPE_F16);
+}
+
+extern "C" __global__ void
+nvk_cudnn_resample_bf16(nvk_cudnn_resample_params args)
+{
+    pooling_execute(&args.pooling, args.indices, args.index_strides,
+                    args.index_width, NVK_GEMM_TYPE_BF16);
 }
 #else
 extern "C" __global__ void
 nvk_cudnn_pooling_f32(nvk_cudnn_pooling_params args)
 {
-    pooling_execute(&args, 0, nullptr, 0);
+    pooling_execute(&args, 0, nullptr, 0, NVK_GEMM_TYPE_F32);
 }
 #endif

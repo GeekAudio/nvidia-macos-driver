@@ -2,6 +2,7 @@
 // The executable links only the macOS SDK libraries.
 #include <cuda_runtime_api.h>
 #include <cudnn.h>
+#include "cudnn_test_float16.h"
 #include <dlfcn.h>
 #define NV_CUDNN_FRONTEND_USE_DYNAMIC_LOADING
 #include <cudnn_frontend.h>
@@ -598,13 +599,17 @@ void run_batchnorm_training(Handle &handle, bool running) {
                 executions, max_error, static_cast<long long>(workspace_bytes));
 }
 
-void run_resample(Handle &handle, cudnn_frontend::ResampleMode_t mode) {
+void run_resample(Handle &handle, cudnn_frontend::ResampleMode_t mode,
+                  cudnnDataType_t type = CUDNN_DATA_FLOAT) {
     namespace fe = cudnn_frontend;
     constexpr int C = 2, H = 3, W = 4, OH = 2, OW = 2;
     constexpr int span = 32;
     const bool max_pool = mode == fe::ResampleMode_t::MAXPOOL;
+    const bool narrow = type != CUDNN_DATA_FLOAT;
+    const fe::DataType_t storage = type == CUDNN_DATA_HALF ? fe::DataType_t::HALF :
+        type == CUDNN_DATA_BFLOAT16 ? fe::DataType_t::BFLOAT16 : fe::DataType_t::FLOAT;
     fe::graph::Graph graph;
-    graph.set_io_data_type(fe::DataType_t::FLOAT)
+    graph.set_io_data_type(storage)
          .set_intermediate_data_type(fe::DataType_t::FLOAT)
          .set_compute_data_type(fe::DataType_t::FLOAT);
     const std::vector<int64_t> output_dims{1, C, OH, OW}, output_strides{8, 1, 4, 2};
@@ -619,15 +624,20 @@ void run_resample(Handle &handle, cudnn_frontend::ResampleMode_t mode) {
     if (max_pool)
         index->set_output(true).set_data_type(fe::DataType_t::INT8)
              .set_dim(output_dims).set_stride(output_strides);
-    auto y = graph.pointwise(pool, fe::graph::Pointwise_attributes().set_mode(fe::PointwiseMode_t::RELU_FWD));
-    y->set_output(true).set_dim(output_dims).set_stride({8, 4, 2, 1});
+    auto y = pool;
+    if (!narrow) {
+        y = graph.pointwise(pool, fe::graph::Pointwise_attributes().set_mode(fe::PointwiseMode_t::RELU_FWD));
+        y->set_dim(output_dims).set_stride({8, 4, 2, 1});
+    }
+    y->set_output(true).set_data_type(storage);
     check(graph.validate());
     check(graph.build_operation_graph(handle.value));
     check(graph.create_execution_plans({fe::HeurMode_t::A}));
     check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
     int64_t workspace_bytes = 0;
     check(graph.get_workspace_size(workspace_bytes));
-    if (workspace_bytes <= 0) throw std::runtime_error("expected workspace for pooled activation");
+    if ((!narrow && workspace_bytes <= 0) || (narrow && workspace_bytes != 0))
+        throw std::runtime_error("unexpected Resample workspace");
 
     std::array<float, span> input{};
     std::array<float, C * OH * OW> actual{};
@@ -636,14 +646,26 @@ void run_resample(Handle &handle, cudnn_frontend::ResampleMode_t mode) {
         for (int w = 0; w < W; ++w)
             for (int c = 0; c < C; ++c)
                 input[h * 10 + w * 2 + c] = static_cast<float>((7 * h + 3 * w) % 5 + c * 4 - 5);
-    Buffer d_input(sizeof(input)), d_output(sizeof(actual));
+    std::array<uint16_t, span> packed_input{};
+    std::array<uint16_t, C * OH * OW> packed_output{};
+    if (narrow) {
+        for (size_t i = 0; i < input.size(); ++i) {
+            packed_input[i] = cudnn_test_encode16(type, input[i] + 0.0013f);
+            input[i] = cudnn_test_decode16(type, packed_input[i]);
+        }
+    }
+    const size_t input_bytes = narrow ? sizeof(packed_input) : sizeof(input);
+    const size_t output_bytes = narrow ? sizeof(packed_output) : sizeof(actual);
+    Buffer d_input(input_bytes), d_output(output_bytes);
     Buffer d_index(max_pool ? sizeof(winners) : 0), workspace(static_cast<size_t>(workspace_bytes));
-    check(cudaMemcpy(d_input.ptr, input.data(), sizeof(input), cudaMemcpyHostToDevice));
+    const void *upload = narrow ? static_cast<const void *>(packed_input.data()) : input.data();
+    check(cudaMemcpy(d_input.ptr, upload, input_bytes, cudaMemcpyHostToDevice));
     std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void *> bindings{
         {x, d_input.ptr}, {y, d_output.ptr}};
     if (max_pool) bindings.emplace(index, d_index.ptr);
     check(graph.execute(handle.value, bindings, workspace.ptr));
-    check(cudaMemcpy(actual.data(), d_output.ptr, sizeof(actual), cudaMemcpyDeviceToHost));
+    void *download = narrow ? static_cast<void *>(packed_output.data()) : actual.data();
+    check(cudaMemcpy(download, d_output.ptr, output_bytes, cudaMemcpyDeviceToHost));
     if (max_pool)
         check(cudaMemcpy(winners.data(), d_index.ptr, sizeof(winners), cudaMemcpyDeviceToHost));
 
@@ -666,15 +688,20 @@ void run_resample(Handle &handle, cudnn_frontend::ResampleMode_t mode) {
                         count++;
                     }
                 const int divisor = mode == fe::ResampleMode_t::AVGPOOL_INCLUDE_PADDING ? 4 : count;
-                const double expected = std::max(0.0, max_pool ? static_cast<double>(maximum) : sum / divisor);
+                const double expected = max_pool ? static_cast<double>(maximum) : sum / divisor;
                 const int output_offset = c * 4 + oh * 2 + ow;
                 const int index_offset = oh * 4 + ow * 2 + c;
-                if (!(std::fabs(actual[output_offset] - expected) <= 1e-6) ||
-                    (max_pool && winners[index_offset] != winner))
+                const bool matches = narrow
+                    ? packed_output[index_offset] == cudnn_test_encode16(type, static_cast<float>(expected))
+                    : std::fabs(actual[output_offset] - std::max(0.0, expected)) <= 1e-6;
+                if (!matches || (max_pool && winners[index_offset] != winner))
                     throw std::runtime_error("cuDNN Frontend resample disagrees with CPU oracle");
             }
-    std::printf("PASS cuDNN Frontend Resample mode %d + ReLU, eight outputs%s\n",
-                static_cast<int>(mode), max_pool ? " and eight max indices" : "");
+    const char *format = type == CUDNN_DATA_HALF ? "FP16" :
+                         type == CUDNN_DATA_BFLOAT16 ? "BF16" : "FP32";
+    std::printf("PASS cuDNN Frontend Resample %s mode %d%s, eight outputs%s\n",
+                format, static_cast<int>(mode), narrow ? "" : " + ReLU",
+                max_pool ? " and eight max indices" : "");
 }
 
 void run() {
@@ -684,6 +711,11 @@ void run() {
     run_resample(handle, cudnn_frontend::ResampleMode_t::MAXPOOL);
     run_resample(handle, cudnn_frontend::ResampleMode_t::AVGPOOL_INCLUDE_PADDING);
     run_resample(handle, cudnn_frontend::ResampleMode_t::AVGPOOL_EXCLUDE_PADDING);
+    for (const auto type : {CUDNN_DATA_HALF, CUDNN_DATA_BFLOAT16}) {
+        run_resample(handle, cudnn_frontend::ResampleMode_t::MAXPOOL, type);
+        run_resample(handle, cudnn_frontend::ResampleMode_t::AVGPOOL_INCLUDE_PADDING, type);
+        run_resample(handle, cudnn_frontend::ResampleMode_t::AVGPOOL_EXCLUDE_PADDING, type);
+    }
     run_batched_projection(handle);
     run_batchnorm_inference(handle, true);
     run_batchnorm_inference(handle, false);

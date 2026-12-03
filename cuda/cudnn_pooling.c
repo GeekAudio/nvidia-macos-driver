@@ -100,7 +100,7 @@ static cudnnStatus_t pooling_validate_tensor(
       nvk_cudnn_pooling_internal_tensor_view(desc, view);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  if (view->data_type != CUDNN_DATA_FLOAT)
+  if (!nvk_cudnn_float_storage_bytes(view->data_type))
     return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
   if (view->format != CUDNN_TENSOR_NCHW &&
       view->format != CUDNN_TENSOR_NHWC)
@@ -113,10 +113,12 @@ static cudnnStatus_t pooling_validate_tensor(
 }
 
 static cudnnStatus_t pooling_validate_device_pointer(const void *pointer,
-                                                     size_t span) {
+                                                     size_t span,
+                                                     cudnnDataType_t storage_type) {
   if (!pointer)
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
-  if (((uintptr_t)pointer & (sizeof(float) - 1u)) != 0)
+  const size_t alignment = nvk_cudnn_float_storage_bytes(storage_type);
+  if (((uintptr_t)pointer & (alignment - 1u)) != 0)
     return CUDNN_STATUS_BAD_PARAM_MISALIGNED_POINTER;
   return nvk_cudnn_pooling_internal_validate_device_span(pointer, span);
 }
@@ -354,10 +356,10 @@ cudnnPoolingForward(cudnnHandle_t handle,
     goto done;
   }
 
-  status = pooling_validate_device_pointer(x, x_span);
+  status = pooling_validate_device_pointer(x, x_span, xv.data_type);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = pooling_validate_device_pointer(y, y_span);
+  status = pooling_validate_device_pointer(y, y_span, yv.data_type);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   status = pooling_validate_no_overlap(y, y_span, x, x_span);
@@ -393,7 +395,7 @@ cudnnPoolingForward(cudnnHandle_t handle,
       pool->nan_propagation == CUDNN_PROPAGATE_NAN ? 1u : 0u;
   memcpy(&params.alpha, alpha, sizeof(params.alpha));
   memcpy(&params.beta, beta, sizeof(params.beta));
-  status = nvk_cudnn_pooling_internal_launch(handle, &params, work_items);
+  status = nvk_cudnn_pooling_internal_launch(handle, &params, xv.data_type, work_items);
 done:
   nvk_cudnn_error_record(status, "cudnnPoolingForward", NULL);
   return status;
@@ -484,19 +486,19 @@ cudnnPoolingBackward(cudnnHandle_t handle,
     goto done;
   }
 
-  status = pooling_validate_device_pointer(dy, dy_span);
+  status = pooling_validate_device_pointer(dy, dy_span, dyv.data_type);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = pooling_validate_device_pointer(dx, dx_span);
+  status = pooling_validate_device_pointer(dx, dx_span, dxv.data_type);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   if (x) {
-    status = pooling_validate_device_pointer(x, x_span);
+    status = pooling_validate_device_pointer(x, x_span, xv.data_type);
     if (status != CUDNN_STATUS_SUCCESS)
       goto done;
   }
   if (y) {
-    status = pooling_validate_device_pointer(y, y_span);
+    status = pooling_validate_device_pointer(y, y_span, yv.data_type);
     if (status != CUDNN_STATUS_SUCCESS)
       goto done;
   }
@@ -547,7 +549,7 @@ cudnnPoolingBackward(cudnnHandle_t handle,
       pool->nan_propagation == CUDNN_PROPAGATE_NAN ? 1u : 0u;
   memcpy(&params.alpha, alpha, sizeof(params.alpha));
   memcpy(&params.beta, beta, sizeof(params.beta));
-  status = nvk_cudnn_pooling_internal_launch(handle, &params, work_items);
+  status = nvk_cudnn_pooling_internal_launch(handle, &params, dxv.data_type, work_items);
 done:
   nvk_cudnn_error_record(status, "cudnnPoolingBackward", NULL);
   return status;

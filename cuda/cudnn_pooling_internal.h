@@ -15,6 +15,15 @@ typedef struct nvk_cudnn_pooling_tensor_view {
   cudnnTensorFormat_t format;
 } nvk_cudnn_pooling_tensor_view;
 
+static inline size_t nvk_cudnn_float_storage_bytes(cudnnDataType_t type) {
+  switch (type) {
+  case CUDNN_DATA_FLOAT: return sizeof(float);
+  case CUDNN_DATA_HALF:
+  case CUDNN_DATA_BFLOAT16: return sizeof(uint16_t);
+  default: return 0;
+  }
+}
+
 cudnnStatus_t nvk_cudnn_pooling_internal_require_owner(void);
 cudnnStatus_t nvk_cudnn_pooling_internal_validate_handle(cudnnHandle_t handle);
 cudnnStatus_t nvk_cudnn_pooling_internal_tensor_view(
@@ -30,6 +39,6 @@ bool nvk_cudnn_pooling_internal_ranges_overlap(const void *left,
                                                size_t right_size);
 cudnnStatus_t nvk_cudnn_pooling_internal_launch(
     cudnnHandle_t handle, const nvk_cudnn_pooling_params *params,
-    uint64_t work_items);
+    cudnnDataType_t storage_type, uint64_t work_items);
 
 #endif

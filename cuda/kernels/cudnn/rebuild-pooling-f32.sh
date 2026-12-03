@@ -11,15 +11,15 @@ case "${1:-pooling}" in
     pooling)
         NAME=pooling_f32
         PARAMETER_BYTES=168
-        EXPECTED_PTX_SHA256=fa7a01eddd67d8956e311585828fe6689d2b1cfb57fae52be4fec4726cc776f1
+        EXPECTED_PTX_SHA256=d04ddbfbb7cfc1152f16f0477dc358d8000f0503f20e9b262d8c078a3945bb0b
         EXPECTED_CUBIN_SHA256=b231e0e5b722e1abd258707649106c7c5d66d35ec349426ea397f05e1481823a
         ;;
     resample)
         NAME=resample_f32
         PARAMETER_BYTES=200
         set -- -DNVK_CUDNN_RESAMPLE
-        EXPECTED_PTX_SHA256=19e1df82b7c04a79dba3a8ef4103f15146f39e9a0536347de874b1ac27d24245
-        EXPECTED_CUBIN_SHA256=1917d7b7f30f2cab7faea23eb135bd8f358f7dc4619f90bf74ff2bc95ecfa900
+        EXPECTED_PTX_SHA256=c17218553ed7eccba81528c654179b3e3b8407a55d967496f2678efdcfb2fae8
+        EXPECTED_CUBIN_SHA256=36f04810c43e6f6e8ec122299e28731e633757bbebb724554a81c3224442f066
         ;;
     *)
         echo "usage: $0 [pooling|resample]" >&2

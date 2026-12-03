@@ -15,7 +15,7 @@ def fail(message):
 
 
 def verify_ptx(path, entry=ENTRY, parameter_size=PARAM_SIZE):
-    text = Path(path).read_text()
+    text = re.sub(r"//[^\n]*", "", Path(path).read_text())
     if not re.search(r"^\s*\.target\s+sm_86\s*$", text, re.MULTILINE):
         fail("PTX target is not sm_86")
     match = re.search(

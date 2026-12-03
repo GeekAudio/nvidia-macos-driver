@@ -1,7 +1,9 @@
 #include <cuda_runtime_api.h>
 #include <cudnn.h>
+#include "cudnn_test_float16.h"
 
 #include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -260,19 +262,24 @@ static int compare_span(const GuardedTensor *actual, const float *expected,
   return 1;
 }
 
-static cudnnStatus_t make_tensor_descriptor(const TensorSpec *spec,
-                                            cudnnTensorDescriptor_t *desc) {
+static cudnnStatus_t make_typed_descriptor(const TensorSpec *spec, cudnnDataType_t type,
+                                           cudnnTensorDescriptor_t *desc) {
   cudnnStatus_t status = cudnnCreateTensorDescriptor(desc);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   if (spec->nhwc_strided) {
     return cudnnSetTensor4dDescriptorEx(
-        *desc, CUDNN_DATA_FLOAT, spec->n, spec->c, spec->h, spec->w,
+        *desc, type, spec->n, spec->c, spec->h, spec->w,
         spec->n_stride, spec->c_stride, spec->h_stride, spec->w_stride);
   }
   return cudnnSetTensor4dDescriptor(*desc, CUDNN_TENSOR_NCHW,
-                                    CUDNN_DATA_FLOAT, spec->n, spec->c,
+                                    type, spec->n, spec->c,
                                     spec->h, spec->w);
+}
+
+static cudnnStatus_t make_tensor_descriptor(const TensorSpec *spec,
+                                            cudnnTensorDescriptor_t *desc) {
+  return make_typed_descriptor(spec, CUDNN_DATA_FLOAT, desc);
 }
 
 static int make_pool_descriptor(cudnnPoolingDescriptor_t *desc,
@@ -577,6 +584,164 @@ cleanup:
   return passed;
 }
 
+static int run_16bit_case(cudnnHandle_t handle, cudaStream_t producer,
+                          cudaStream_t consumer, cudaEvent_t dependency,
+                          cudnnDataType_t type, cudnnPoolingMode_t mode) {
+  enum { X, Y, DY, DX, Tensors, MaxSpan = 128 };
+  const bool exclude = mode == CUDNN_POOLING_AVERAGE_COUNT_EXCLUDE_PADDING;
+  const PoolCase test = {
+      .name = "16-bit padded NHWC pooling",
+      .mode = mode, .nan_option = CUDNN_PROPAGATE_NAN,
+      .x = make_padded_nhwc(1, 2, 4, 5),
+      .window_h = 2, .window_w = 2, .pad_h = 1, .stride_h = 1, .stride_w = 1,
+      .alpha_forward = 1.25f, .beta_forward = exclude ? 0.0f : 0.25f,
+      .alpha_backward = 0.75f, .beta_backward = exclude ? 0.0f : -0.5f
+  };
+  const TensorSpec out = with_spatial_size(&test.x, 5, 4);
+  const TensorSpec *specs[Tensors] = {&test.x, &out, &out, &test.x};
+  const uint16_t guard = UINT16_C(0x35a5);
+  cudnnPoolingDescriptor_t pool = NULL;
+  cudnnTensorDescriptor_t descriptors[Tensors] = {0}, wrong = NULL;
+  uint16_t *device[Tensors] = {0};
+  float source[Tensors][MaxSpan], expected_y[MaxSpan], expected_dx[MaxSpan];
+  uint16_t packed[Tensors][MaxSpan + 2], actual[MaxSpan + 2];
+  size_t spans[Tensors];
+  int passed = 0;
+  if (!make_pool_descriptor(&pool, &test))
+    goto cleanup;
+
+  fill_source(source[X], &test.x, 0);
+  fill_source(source[DY], &out, 1);
+  fill_destination(source[Y], &out, 3, exclude);
+  fill_destination(source[DX], &test.x, 11, exclude);
+  for (size_t i = 0; i < Tensors; ++i) {
+    spans[i] = tensor_span(specs[i]);
+    if (spans[i] > MaxSpan)
+      goto cleanup;
+    CHECK_CUDNN(make_typed_descriptor(specs[i], type, &descriptors[i]));
+    size_t tensor_bytes = 0;
+    CHECK_CUDNN(cudnnGetTensorSizeInBytes(descriptors[i], &tensor_bytes));
+    if (tensor_bytes != spans[i] * sizeof(uint16_t))
+      goto cleanup;
+    packed[i][0] = packed[i][spans[i] + 1] = guard;
+    for (size_t j = 0; j < spans[i]; ++j) {
+      packed[i][j + 1] = cudnn_test_encode16(type, source[i][j]);
+      source[i][j] = cudnn_test_decode16(type, packed[i][j + 1]);
+    }
+    const size_t bytes = (spans[i] + 2) * sizeof(uint16_t);
+    CHECK_CUDA(cudaMalloc((void **)&device[i], bytes));
+    CHECK_CUDA(cudaMemcpy(device[i], packed[i], bytes, cudaMemcpyHostToDevice));
+  }
+  reference_forward(&test, &out, source[X], source[Y], expected_y);
+  if (!reference_backward(&test, &out, source[X], source[DY], source[DX], expected_dx))
+    goto cleanup;
+
+  CHECK_CUDNN(cudnnSetStream(handle, producer));
+  if (type == CUDNN_DATA_BFLOAT16 && mode == CUDNN_POOLING_MAX) {
+    CHECK_CUDNN(make_typed_descriptor(&out, CUDNN_DATA_HALF, &wrong));
+    if (cudnnPoolingForward(handle, pool, &test.alpha_forward, descriptors[X], device[X] + 1,
+                            &test.beta_forward, wrong, device[Y] + 1) !=
+        CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH)
+      goto cleanup;
+    const size_t bytes = (spans[Y] + 2) * sizeof(uint16_t);
+    CHECK_CUDA(cudaMemcpy(actual, device[Y], bytes, cudaMemcpyDeviceToHost));
+    if (memcmp(actual, packed[Y], bytes) != 0)
+      goto cleanup;
+  }
+  CHECK_CUDNN(cudnnPoolingForward(handle, pool, &test.alpha_forward, descriptors[X], device[X] + 1,
+                                  &test.beta_forward, descriptors[Y], device[Y] + 1));
+  CHECK_CUDA(cudaEventRecord(dependency, producer));
+  CHECK_CUDA(cudaStreamWaitEvent(consumer, dependency, 0));
+  CHECK_CUDNN(cudnnSetStream(handle, consumer));
+  CHECK_CUDNN(cudnnPoolingBackward(handle, pool, &test.alpha_backward,
+                                    exclude ? NULL : descriptors[Y], exclude ? NULL : device[Y] + 1,
+                                    descriptors[DY], device[DY] + 1,
+                                    exclude ? NULL : descriptors[X], exclude ? NULL : device[X] + 1,
+                                    &test.beta_backward, descriptors[DX], device[DX] + 1));
+  CHECK_CUDA(cudaStreamSynchronize(consumer));
+
+  for (size_t i = 0; i < Tensors; ++i) {
+    const size_t bytes = (spans[i] + 2) * sizeof(uint16_t);
+    CHECK_CUDA(cudaMemcpy(actual, device[i], bytes, cudaMemcpyDeviceToHost));
+    const float *expected = i == Y ? expected_y : i == DX ? expected_dx : NULL;
+    if (!expected) {
+      if (memcmp(actual, packed[i], bytes) != 0)
+        goto cleanup;
+      continue;
+    }
+    if (actual[0] != guard || actual[spans[i] + 1] != guard)
+      goto cleanup;
+    for (size_t j = 0; j < spans[i]; ++j) {
+      uint16_t want = cudnn_test_encode16(type, expected[j]);
+      if (actual[j + 1] != want) {
+        fprintf(stderr, "16-bit pooling buffer %zu offset %zu got %04x, expected %04x\n",
+                i, j, actual[j + 1], want);
+        goto cleanup;
+      }
+    }
+  }
+  printf("PASS cuDNN legacy %s pooling mode %d, 80 guarded forward and gradient values\n",
+         type == CUDNN_DATA_HALF ? "FP16" : "BF16", mode);
+  passed = 1;
+cleanup:
+  if (!passed)
+    fprintf(stderr, "16-bit legacy pooling failed for data type %d and mode %d\n", type, mode);
+  if (wrong)
+    (void)cudnnDestroyTensorDescriptor(wrong);
+  for (size_t i = 0; i < Tensors; ++i) {
+    (void)cudaFree(device[i]);
+    if (descriptors[i])
+      (void)cudnnDestroyTensorDescriptor(descriptors[i]);
+  }
+  if (pool)
+    (void)cudnnDestroyPoolingDescriptor(pool);
+  return passed;
+}
+
+static int check_16bit_rounding(cudnnHandle_t handle, cudaStream_t stream,
+                                cudnnDataType_t type) {
+  const uint16_t unit = type == CUDNN_DATA_HALF ? UINT16_C(0x3c00) : UINT16_C(0x3f80);
+  const uint16_t source[] = {unit, unit + 1, unit + 1, unit + 2, 2, 0};
+  const uint16_t expected[] = {unit, unit + 2, 1};
+  uint16_t actual[3];
+  uint16_t *x = NULL, *y = NULL;
+  cudnnPoolingDescriptor_t pool = NULL;
+  cudnnTensorDescriptor_t x_desc = NULL, y_desc = NULL;
+  const TensorSpec x_spec = make_nchw(1, 1, 1, 6), y_spec = make_nchw(1, 1, 1, 3);
+  const float alpha = 1.0f, beta = 0.0f;
+  int passed = 0;
+  CHECK_CUDNN(make_typed_descriptor(&x_spec, type, &x_desc));
+  CHECK_CUDNN(make_typed_descriptor(&y_spec, type, &y_desc));
+  CHECK_CUDNN(cudnnCreatePoolingDescriptor(&pool));
+  CHECK_CUDNN(cudnnSetPooling2dDescriptor(pool, CUDNN_POOLING_AVERAGE_COUNT_INCLUDE_PADDING,
+                                         CUDNN_PROPAGATE_NAN, 1, 2, 0, 0, 1, 2));
+  CHECK_CUDA(cudaMalloc((void **)&x, sizeof(source)));
+  CHECK_CUDA(cudaMalloc((void **)&y, sizeof(actual)));
+  CHECK_CUDA(cudaMemcpy(x, source, sizeof(source), cudaMemcpyHostToDevice));
+  CHECK_CUDNN(cudnnSetStream(handle, stream));
+  CHECK_CUDNN(cudnnPoolingForward(handle, pool, &alpha, x_desc, x, &beta, y_desc, y));
+  CHECK_CUDA(cudaStreamSynchronize(stream));
+  CHECK_CUDA(cudaMemcpy(actual, y, sizeof(actual), cudaMemcpyDeviceToHost));
+  if (memcmp(actual, expected, sizeof(actual)) != 0) {
+    fprintf(stderr, "Pooling rounding for type %d got %04x %04x %04x, expected %04x %04x %04x\n",
+            type, actual[0], actual[1], actual[2], expected[0], expected[1], expected[2]);
+    goto cleanup;
+  }
+  printf("PASS cuDNN legacy %s pooling ties-to-even and minimum subnormal\n",
+         type == CUDNN_DATA_HALF ? "FP16" : "BF16");
+  passed = 1;
+cleanup:
+  (void)cudaFree(x);
+  (void)cudaFree(y);
+  if (x_desc)
+    (void)cudnnDestroyTensorDescriptor(x_desc);
+  if (y_desc)
+    (void)cudnnDestroyTensorDescriptor(y_desc);
+  if (pool)
+    (void)cudnnDestroyPoolingDescriptor(pool);
+  return passed;
+}
+
 static int run_nan_case(cudnnHandle_t handle, cudaStream_t stream,
                         cudnnPoolingMode_t mode,
                         cudnnNanPropagation_t nan_option,
@@ -852,6 +1017,17 @@ int main(void) {
 
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
     if (!run_case(handle, producer, consumer, dependency, &cases[i]))
+      goto cleanup;
+  }
+  const cudnnDataType_t small_types[] = {CUDNN_DATA_HALF, CUDNN_DATA_BFLOAT16};
+  for (size_t i = 0; i < sizeof(small_types) / sizeof(small_types[0]); ++i) {
+    const cudnnDataType_t type = small_types[i];
+    if (!run_16bit_case(handle, producer, consumer, dependency, type, CUDNN_POOLING_MAX) ||
+        !run_16bit_case(handle, producer, consumer, dependency, type,
+                        CUDNN_POOLING_AVERAGE_COUNT_INCLUDE_PADDING) ||
+        !run_16bit_case(handle, producer, consumer, dependency, type,
+                        CUDNN_POOLING_AVERAGE_COUNT_EXCLUDE_PADDING) ||
+        !check_16bit_rounding(handle, serial, type))
       goto cleanup;
   }
   if (!run_nan_case(handle, serial, CUDNN_POOLING_MAX, CUDNN_PROPAGATE_NAN,

@@ -1,6 +1,7 @@
 #include <cudnn.h>
 #include <cudnn_backend.h>
 #include <cuda_runtime_api.h>
+#include "cudnn_test_float16.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -2669,8 +2670,8 @@ static void resample_reference(cudnnResampleMode_t mode, const float x[ResampleS
             }
 }
 
-static int run_resample_graph(cudnnResampleMode_t mode, size_t index_width,
-                              bool capture)
+static int run_resample_graph(cudnnDataType_t type, cudnnResampleMode_t mode,
+                              size_t index_width, bool capture)
 {
     GraphResources resources = {0};
     cudnnHandle_t handle = NULL;
@@ -2684,6 +2685,12 @@ static int run_resample_graph(cudnnResampleMode_t mode, size_t index_width,
     float x[ResampleStorage], dy[ResampleStorage], y[ResampleStorage], dx[ResampleStorage];
     float expected_y[ResampleStorage], expected_dx[ResampleStorage];
     int32_t expected_idx[ResampleStorage];
+    uint16_t packed[kIndex][ResampleStorage + 2];
+    const bool narrow = type != CUDNN_DATA_FLOAT;
+    const size_t guard_bytes = narrow ? sizeof(uint16_t) : 0;
+    const size_t data_bytes = narrow ? sizeof(packed[0]) : sizeof(x);
+    const int64_t alignment = narrow ? 2 : 4;
+    const uint16_t guard = UINT16_C(0x2c35);
     unsigned char indices[ResampleStorage * sizeof(int64_t) + 2];
     const size_t index_guard = index_width == 1 ? 1 : 0;
     const size_t index_bytes = ResampleStorage * index_width + 2 * index_guard;
@@ -2693,10 +2700,10 @@ static int run_resample_graph(cudnnResampleMode_t mode, size_t index_width,
     CHECK_CUDNN(cudnnCreate(&handle));
     CHECK_CUDNN(cudnnSetStream(handle, stream));
     cudnnBackendDescriptor_t tensors[5] = {
-        make_tensor(&resources, uids[kX], resample_x_dims, resample_x_strides, false),
-        make_tensor(&resources, uids[kY], resample_y_dims, resample_y_strides, false),
-        make_tensor(&resources, uids[kDY], resample_y_dims, resample_y_strides, false),
-        make_tensor(&resources, uids[kDX], resample_x_dims, resample_dx_strides, false),
+        make_tensor_typed(&resources, uids[kX], resample_x_dims, resample_x_strides, 4, false, type, alignment),
+        make_tensor_typed(&resources, uids[kY], resample_y_dims, resample_y_strides, 4, false, type, alignment),
+        make_tensor_typed(&resources, uids[kDY], resample_y_dims, resample_y_strides, 4, false, type, alignment),
+        make_tensor_typed(&resources, uids[kDX], resample_x_dims, resample_dx_strides, 4, false, type, alignment),
         NULL};
     if (index_width) {
         const cudnnDataType_t index_type = index_width == 1 ? CUDNN_DATA_INT8
@@ -2756,13 +2763,15 @@ static int run_resample_graph(cudnnResampleMode_t mode, size_t index_width,
         goto cleanup;
 
     for (int64_t i = 0; i < binding_count; ++i)
-        CHECK_CUDA(cudaMalloc(&device[i], i == kIndex ? index_bytes : sizeof(x)));
-    void *bindings[] = {device[kX], device[kY], device[kDY], device[kDX], NULL};
+        CHECK_CUDA(cudaMalloc(&device[i], i == kIndex ? index_bytes : data_bytes));
+    void *bindings[] = {NULL, NULL, NULL, NULL, NULL};
+    for (size_t i = 0; i < kIndex; ++i)
+        bindings[i] = (unsigned char *)device[i] + guard_bytes;
     if (index_width)
         bindings[kIndex] = (unsigned char *)device[kIndex] + index_guard;
     CHECK_CUDNN(create_graph_variant_pack(&resources, uids, bindings, binding_count, NULL, &pack));
     cudnnBackendDescriptor_t bad_pack = NULL;
-    if (index_width == 1) {
+    if (index_width == 1 && !narrow) {
         bindings[kIndex] = (unsigned char *)device[kIndex] + index_bytes - 1;
         CHECK_CUDNN(create_graph_variant_pack(
             &resources, uids, bindings, binding_count, NULL, &bad_pack));
@@ -2775,13 +2784,24 @@ static int run_resample_graph(cudnnResampleMode_t mode, size_t index_width,
             dy[i] = (float)((int)(i % 9) - 5) * 0.25f;
             y[i] = dx[i] = expected_y[i] = expected_dx[i] = sentinel;
             expected_idx[i] = -77;
+            if (narrow) {
+                x[i] = cudnn_test_decode16(type, cudnn_test_encode16(type, x[i] + 0.0013f));
+                dy[i] = cudnn_test_decode16(type, cudnn_test_encode16(type, dy[i]));
+            }
         }
         memset(indices, 0x59, sizeof(indices));
         resample_reference(mode, x, dy, expected_y, expected_dx, expected_idx);
-        CHECK_CUDA(cudaMemcpy(device[kX], x, sizeof(x), cudaMemcpyHostToDevice));
-        CHECK_CUDA(cudaMemcpy(device[kDY], dy, sizeof(dy), cudaMemcpyHostToDevice));
-        CHECK_CUDA(cudaMemcpy(device[kY], y, sizeof(y), cudaMemcpyHostToDevice));
-        CHECK_CUDA(cudaMemcpy(device[kDX], dx, sizeof(dx), cudaMemcpyHostToDevice));
+        const float *host[kIndex] = {x, y, dy, dx};
+        for (size_t i = 0; i < kIndex; ++i) {
+            const void *upload = host[i];
+            if (narrow) {
+                packed[i][0] = packed[i][ResampleStorage + 1] = guard;
+                for (size_t j = 0; j < ResampleStorage; ++j)
+                    packed[i][j + 1] = cudnn_test_encode16(type, host[i][j]);
+                upload = packed[i];
+            }
+            CHECK_CUDA(cudaMemcpy(device[i], upload, data_bytes, cudaMemcpyHostToDevice));
+        }
         if (index_width)
             CHECK_CUDA(cudaMemcpy(device[kIndex], indices, index_bytes, cudaMemcpyHostToDevice));
         if (run == 0) {
@@ -2799,16 +2819,33 @@ static int run_resample_graph(cudnnResampleMode_t mode, size_t index_width,
             CHECK_CUDA(cudaGraphLaunch(executable, stream));
         }
         CHECK_CUDA(cudaStreamSynchronize(stream));
-        CHECK_CUDA(cudaMemcpy(y, device[kY], sizeof(y), cudaMemcpyDeviceToHost));
-        CHECK_CUDA(cudaMemcpy(dx, device[kDX], sizeof(dx), cudaMemcpyDeviceToHost));
-        for (size_t i = 0; i < ResampleStorage; ++i) {
-            double y_error = fabs((double)y[i] - expected_y[i]);
-            double dx_error = fabs((double)dx[i] - expected_dx[i]);
-            if (!(y_error <= 1e-6 && dx_error <= 1e-6)) {
-                fprintf(stderr, "Resample tensor offset %zu errors y=%.9g dx=%.9g\n", i, y_error, dx_error);
+        if (narrow) {
+            CHECK_CUDA(cudaMemcpy(packed[kY], device[kY], data_bytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(packed[kDX], device[kDX], data_bytes, cudaMemcpyDeviceToHost));
+            if (packed[kY][0] != guard || packed[kDX][0] != guard ||
+                packed[kY][ResampleStorage + 1] != guard || packed[kDX][ResampleStorage + 1] != guard)
                 goto cleanup;
+            for (size_t i = 0; i < ResampleStorage; ++i) {
+                const uint16_t wanted_y = cudnn_test_encode16(type, expected_y[i]);
+                const uint16_t wanted_dx = cudnn_test_encode16(type, expected_dx[i]);
+                if (packed[kY][i + 1] != wanted_y || packed[kDX][i + 1] != wanted_dx) {
+                    fprintf(stderr, "Resample storage type %d offset %zu y %04x/%04x dx %04x/%04x\n",
+                            type, i, packed[kY][i + 1], wanted_y, packed[kDX][i + 1], wanted_dx);
+                    goto cleanup;
+                }
             }
-            max_error = fmax(max_error, fmax(y_error, dx_error));
+        } else {
+            CHECK_CUDA(cudaMemcpy(y, device[kY], sizeof(y), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(dx, device[kDX], sizeof(dx), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < ResampleStorage; ++i) {
+                double y_error = fabs((double)y[i] - expected_y[i]);
+                double dx_error = fabs((double)dx[i] - expected_dx[i]);
+                if (!(y_error <= 1e-6 && dx_error <= 1e-6)) {
+                    fprintf(stderr, "Resample tensor offset %zu errors y=%.9g dx=%.9g\n", i, y_error, dx_error);
+                    goto cleanup;
+                }
+                max_error = fmax(max_error, fmax(y_error, dx_error));
+            }
         }
         if (index_width) {
             CHECK_CUDA(cudaMemcpy(indices, device[kIndex], index_bytes, cudaMemcpyDeviceToHost));
@@ -2829,8 +2866,10 @@ static int run_resample_graph(cudnnResampleMode_t mode, size_t index_width,
             }
         }
     }
-    printf("PASS cuDNN Resample forward/backward mode %d index bytes %zu, %d outputs and gradients, max error %.9g%s\n",
-           mode, index_width, capture ? 104 : 52, max_error, capture ? ", CUDA Graph replay" : "");
+    const char *format = type == CUDNN_DATA_HALF ? "FP16" :
+                         type == CUDNN_DATA_BFLOAT16 ? "BF16" : "FP32";
+    printf("PASS cuDNN Resample %s mode %d index bytes %zu, %d outputs and gradients, max storage error %.9g%s\n",
+           format, mode, index_width, capture ? 104 : 52, max_error, capture ? ", CUDA Graph replay" : "");
     passed = 1;
 cleanup:
     if (!passed)
@@ -2851,13 +2890,22 @@ cleanup:
 
 int main(void)
 {
-    if (!run_resample_graph(CUDNN_RESAMPLE_MAXPOOL, 1, true) ||
-        !run_resample_graph(CUDNN_RESAMPLE_MAXPOOL, 4, false) ||
-        !run_resample_graph(CUDNN_RESAMPLE_MAXPOOL, 8, false) ||
-        !run_resample_graph(CUDNN_RESAMPLE_MAXPOOL, 0, false) ||
-        !run_resample_graph(CUDNN_RESAMPLE_AVGPOOL_INCLUDE_PADDING, 0, false) ||
-        !run_resample_graph(CUDNN_RESAMPLE_AVGPOOL_EXCLUDE_PADDING, 0, false))
+    if (!run_resample_graph(CUDNN_DATA_FLOAT, CUDNN_RESAMPLE_MAXPOOL, 1, true) ||
+        !run_resample_graph(CUDNN_DATA_FLOAT, CUDNN_RESAMPLE_MAXPOOL, 4, false) ||
+        !run_resample_graph(CUDNN_DATA_FLOAT, CUDNN_RESAMPLE_MAXPOOL, 8, false) ||
+        !run_resample_graph(CUDNN_DATA_FLOAT, CUDNN_RESAMPLE_MAXPOOL, 0, false) ||
+        !run_resample_graph(CUDNN_DATA_FLOAT, CUDNN_RESAMPLE_AVGPOOL_INCLUDE_PADDING, 0, false) ||
+        !run_resample_graph(CUDNN_DATA_FLOAT, CUDNN_RESAMPLE_AVGPOOL_EXCLUDE_PADDING, 0, false))
         return 1;
+    const cudnnDataType_t small_types[] = {CUDNN_DATA_HALF, CUDNN_DATA_BFLOAT16};
+    for (size_t i = 0; i < sizeof(small_types) / sizeof(small_types[0]); ++i) {
+        const cudnnDataType_t type = small_types[i];
+        if (!run_resample_graph(type, CUDNN_RESAMPLE_MAXPOOL, 1, true) ||
+            !run_resample_graph(type, CUDNN_RESAMPLE_MAXPOOL, 0, false) ||
+            !run_resample_graph(type, CUDNN_RESAMPLE_AVGPOOL_INCLUDE_PADDING, 0, false) ||
+            !run_resample_graph(type, CUDNN_RESAMPLE_AVGPOOL_EXCLUDE_PADDING, 0, false))
+            return 1;
+    }
 
     static const MatmulCase rank2_matmul = {
         .name = "rank2 standalone matmul",

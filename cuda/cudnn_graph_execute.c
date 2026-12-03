@@ -1098,7 +1098,9 @@ static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
     }
     if (node.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_FORWARD ||
         node.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD) {
-      status = nvk_cudnn_graph_resample_prepare(handle);
+      cudnnDataType_t type = node.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_FORWARD
+          ? node.x.data_type : node.dx.data_type;
+      status = nvk_cudnn_graph_resample_prepare(handle, type);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
@@ -1224,7 +1226,7 @@ static cudnnStatus_t execute_resample(cudnnHandle_t handle,
     params.index_strides[axis] = (uint32_t)node->resample_index.strides[axis];
     count *= (uint64_t)(backwards ? input->dimensions[axis] : output->dimensions[axis]);
   }
-  return nvk_cudnn_graph_resample_launch(handle, &params, count);
+  return nvk_cudnn_graph_resample_launch(handle, &params, input->data_type, count);
 }
 
 static cudnnStatus_t execute_node(cudnnHandle_t handle,

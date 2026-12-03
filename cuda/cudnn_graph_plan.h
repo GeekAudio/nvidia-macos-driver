@@ -162,9 +162,11 @@ cudnnStatus_t nvk_cudnn_plan_get_node(cudnnBackendDescriptor_t plan,
                                       size_t index,
                                       nvk_cudnn_graph_node_view *view);
 
-cudnnStatus_t nvk_cudnn_graph_resample_prepare(cudnnHandle_t candidate);
+cudnnStatus_t nvk_cudnn_graph_resample_prepare(cudnnHandle_t candidate,
+                                               cudnnDataType_t storage_type);
 cudnnStatus_t nvk_cudnn_graph_resample_launch(
-    cudnnHandle_t handle, const nvk_cudnn_resample_params *params, uint64_t work_items);
+    cudnnHandle_t handle, const nvk_cudnn_resample_params *params,
+    cudnnDataType_t storage_type, uint64_t work_items);
 
 cudnnStatus_t nvk_cudnn_graph_batchnorm_prepare(cudnnHandle_t candidate);
 cudnnStatus_t nvk_cudnn_graph_batchnorm_launch(

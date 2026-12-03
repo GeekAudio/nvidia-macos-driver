@@ -14,7 +14,8 @@ snapshot=$(git -C "$repo" rev-parse --verify --end-of-options "${3:-$commit}^{co
 if [[ $snapshot != "$commit" ]]; then
   git -C "$repo" merge-base --is-ancestor "$commit" "$snapshot" &&
     git -C "$repo" diff --quiet "$commit" "$snapshot" -- . \
-      ':!cuda/HACKINTOSH-CUDE.md' ':!cuda/README.md' ':!cuda/push-validated-sdk.sh' ||
+      ':!cuda/HACKINTOSH-CUDE.md' ':!cuda/README.md' ':!cuda/COMPATIBILITY.md' \
+      ':!cuda/push-validated-sdk.sh' ||
     fail 'Use the exact validated commit when CUDA build inputs change.'
 fi
 (

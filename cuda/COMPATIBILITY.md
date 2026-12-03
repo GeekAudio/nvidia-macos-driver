@@ -555,7 +555,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 86 distinct names from the 239 public C functions in the six audited cuDNN 9.28.1 component headers. This count measures symbol availability. For example, the same Backend descriptor API accepts the tested convolution, matmul and pointwise graphs while other operation types remain unsupported. The ADV, GNN and subquadratic component functions remain outside this subset.
+The x86_64 library exports 95 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented below. ADV, GNN and subquadratic component functions are unimplemented in this snapshot.
 
 `cudnnGetTensorSizeInBytes` returns the address span of a configured FP32 tensor, including gaps between rows or channels. `cudnnSetTensor4dDescriptorEx` checks the dimensions and strides before changing the descriptor. Softmax forward and backward passed with tight and padded NHWC layouts.
 

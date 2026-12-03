@@ -1100,7 +1100,7 @@ static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
         node.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD) {
       cudnnDataType_t type = node.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_FORWARD
           ? node.x.data_type : node.dx.data_type;
-      status = nvk_cudnn_graph_resample_prepare(handle, type);
+      status = nvk_cudnn_graph_resample_prepare(handle, type, node.resample.spatial_rank == 3);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
@@ -1193,6 +1193,8 @@ static cudnnStatus_t execute_resample(cudnnHandle_t handle,
   const bool backwards = node->op_kind == NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD;
   const nvk_cudnn_tensor_view *input = backwards ? &node->dx : &node->x;
   const nvk_cudnn_tensor_view *output = backwards ? &node->b : &node->y;
+  const int h = input->rank - 2;
+  const int w = h + 1;
   nvk_cudnn_resample_params params = {
       .pooling = {
           .x = (uintptr_t)resolve_tensor(bindings, binding_count, &node->x),
@@ -1201,32 +1203,49 @@ static cudnnStatus_t execute_resample(cudnnHandle_t handle,
           .dx = (uintptr_t)resolve_tensor(bindings, binding_count, &node->dx),
           .n = (uint32_t)input->dimensions[0],
           .c = (uint32_t)input->dimensions[1],
-          .x_h = (uint32_t)input->dimensions[2],
-          .x_w = (uint32_t)input->dimensions[3],
-          .y_h = (uint32_t)output->dimensions[2],
-          .y_w = (uint32_t)output->dimensions[3],
-          .window_h = node->resample.window[0],
-          .window_w = node->resample.window[1],
-          .pad_h = node->resample.pre_padding[0],
-          .pad_w = node->resample.pre_padding[1],
-          .stride_h = node->resample.stride[0],
-          .stride_w = node->resample.stride[1],
+          .x_h = (uint32_t)input->dimensions[h],
+          .x_w = (uint32_t)input->dimensions[w],
+          .y_h = (uint32_t)output->dimensions[h],
+          .y_w = (uint32_t)output->dimensions[w],
+          .window_h = node->resample.window[1],
+          .window_w = node->resample.window[2],
+          .pad_h = node->resample.pre_padding[1],
+          .pad_w = node->resample.pre_padding[2],
+          .stride_h = node->resample.stride[1],
+          .stride_w = node->resample.stride[2],
           .mode = (uint32_t)node->resample.mode,
           .direction = backwards ? NVK_CUDNN_POOLING_BACKWARD : NVK_CUDNN_POOLING_FORWARD,
           .nan_propagation = node->nan_propagation == CUDNN_PROPAGATE_NAN,
           .alpha = node->alpha, .beta = node->beta},
       .indices = (uintptr_t)resolve_tensor(bindings, binding_count, &node->resample_index),
       .index_width = (uint32_t)nvk_cudnn_index_width(node->resample_index.data_type)};
-  uint64_t count = 1;
-  for (int axis = 0; axis < 4; ++axis) {
-    params.pooling.x_strides[axis] = (uint32_t)node->x.strides[axis];
-    params.pooling.y_strides[axis] = (uint32_t)node->y.strides[axis];
-    params.pooling.dy_strides[axis] = (uint32_t)node->b.strides[axis];
-    params.pooling.dx_strides[axis] = (uint32_t)node->dx.strides[axis];
-    params.index_strides[axis] = (uint32_t)node->resample_index.strides[axis];
-    count *= (uint64_t)(backwards ? input->dimensions[axis] : output->dimensions[axis]);
+  const int axes[] = {0, 1, h, w};
+  for (int i = 0; i < 4; ++i) {
+    const int axis = axes[i];
+    params.pooling.x_strides[i] = (uint32_t)node->x.strides[axis];
+    params.pooling.y_strides[i] = (uint32_t)node->y.strides[axis];
+    params.pooling.dy_strides[i] = (uint32_t)node->b.strides[axis];
+    params.pooling.dx_strides[i] = (uint32_t)node->dx.strides[axis];
+    params.index_strides[i] = (uint32_t)node->resample_index.strides[axis];
   }
-  return nvk_cudnn_graph_resample_launch(handle, &params, input->data_type, count);
+  const nvk_cudnn_tensor_view *destination = backwards ? input : output;
+  uint64_t count = 1;
+  for (int axis = 0; axis < destination->rank; ++axis)
+    count *= (uint64_t)destination->dimensions[axis];
+
+  const nvk_cudnn_pooling_depth depth = {
+      .input = (uint32_t)input->dimensions[2],
+      .output = (uint32_t)output->dimensions[2],
+      .x_stride = (uint32_t)node->x.strides[2],
+      .y_stride = (uint32_t)node->y.strides[2],
+      .dy_stride = (uint32_t)node->b.strides[2],
+      .dx_stride = (uint32_t)node->dx.strides[2],
+      .index_stride = (uint32_t)node->resample_index.strides[2],
+      .window = node->resample.window[0],
+      .pad = node->resample.pre_padding[0],
+      .stride = node->resample.stride[0]};
+  return nvk_cudnn_graph_resample_launch(handle, &params, input->data_type, count,
+                                         input->rank == 5 ? &depth : NULL);
 }
 
 static cudnnStatus_t execute_node(cudnnHandle_t handle,

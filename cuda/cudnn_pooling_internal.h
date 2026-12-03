@@ -9,8 +9,10 @@
 #include <stdint.h>
 
 typedef struct nvk_cudnn_pooling_tensor_view {
-  int dimensions[4];
-  int strides[4];
+  /* Canonical NCDHW. A 2D view has depth 1 and depth stride 0. */
+  int rank;
+  int dimensions[5];
+  int strides[5];
   cudnnDataType_t data_type;
   cudnnTensorFormat_t format;
 } nvk_cudnn_pooling_tensor_view;
@@ -39,6 +41,6 @@ bool nvk_cudnn_pooling_internal_ranges_overlap(const void *left,
                                                size_t right_size);
 cudnnStatus_t nvk_cudnn_pooling_internal_launch(
     cudnnHandle_t handle, const nvk_cudnn_pooling_params *params,
-    cudnnDataType_t storage_type, uint64_t work_items);
+    cudnnDataType_t storage_type, uint64_t work_items, const nvk_cudnn_pooling_depth *depth);
 
 #endif

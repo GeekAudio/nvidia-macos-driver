@@ -628,7 +628,7 @@ done
 copy_source cuda/cudnn_pooling.c cuda/cudnn_pooling.c
 copy_source cuda/cudnn_pooling_internal.h cuda/cudnn_pooling_internal.h
 for pooling_file in pooling_f32_abi.h pooling_f32.cu pooling_f32.ptx pooling_f32.sm_86.cubin \
-    resample_f32.ptx resample_f32.sm_86.cubin; do
+    resample_f32.ptx resample_f32.sm_86.cubin resample3d_f32.ptx resample3d_f32.sm_86.cubin; do
     copy_source "cuda/kernels/cudnn/$pooling_file" "cuda/kernels/cudnn/$pooling_file"
 done
 copy_source cuda/kernels/cudnn/rebuild-pooling-f32.sh \
@@ -1007,9 +1007,9 @@ verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.sm_86.cubin" \
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.ptx" \
     nvk_cudnn_pooling_f32
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.ptx" \
-    d04ddbfbb7cfc1152f16f0477dc358d8000f0503f20e9b262d8c078a3945bb0b
+    6debfb44b1691acccd480a7616d1a34a6ffd4c53d78fd59fd61d803af6809a1f
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.sm_86.cubin" \
-    b231e0e5b722e1abd258707649106c7c5d66d35ec349426ea397f05e1481823a
+    9fc5767e7d60ac52db20ae404fd31bd4980f2815ad45145a7357fd6f4ec7bd19
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_pooling_f32 --parameter-size 168 \
     --ptx "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.ptx" \
@@ -1017,13 +1017,24 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     fail 'cuDNN pooling PTX/cubin ABI verification failed'
 resample_fixture="$REPO_ROOT/cuda/kernels/cudnn/resample_f32"
 verify_nvptx_fixture "$resample_fixture.ptx" nvk_cudnn_resample_f32
-verify_sha256 "$resample_fixture.ptx" c17218553ed7eccba81528c654179b3e3b8407a55d967496f2678efdcfb2fae8
-verify_sha256 "$resample_fixture.sm_86.cubin" 36f04810c43e6f6e8ec122299e28731e633757bbebb724554a81c3224442f066
+verify_sha256 "$resample_fixture.ptx" 36639fef9949810d6ffa2a6bf084609aadb13a33165008556c1e1739ca6a4514
+verify_sha256 "$resample_fixture.sm_86.cubin" 2cc374bc9b60b4f6aa1beca0a0bd1c683bd9b3adea12a970781a45aa9b7616d9
 for format in f32 f16 bf16; do
     python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
         --entry "nvk_cudnn_resample_$format" --parameter-size 200 \
         --ptx "$resample_fixture.ptx" --cubin "$resample_fixture.sm_86.cubin" ||
         fail "cuDNN Resample $format PTX/cubin ABI verification failed"
+done
+
+resample3d_fixture="$REPO_ROOT/cuda/kernels/cudnn/resample3d_f32"
+verify_nvptx_fixture "$resample3d_fixture.ptx" nvk_cudnn_resample3d_f32
+verify_sha256 "$resample3d_fixture.ptx" 9b9b15f4760ef5322da47cbf24f3ae1b80d66a33182ff12ff61298b946c77976
+verify_sha256 "$resample3d_fixture.sm_86.cubin" dfb3735f78098796343c152357b9f8eaa75add6de1becc1480682cfdf83a8f37
+for format in f32 f16 bf16; do
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "nvk_cudnn_resample3d_$format" --parameter-size 240 \
+        --ptx "$resample3d_fixture.ptx" --cubin "$resample3d_fixture.sm_86.cubin" ||
+        fail "cuDNN volumetric Resample $format PTX/cubin ABI verification failed"
 done
 
 bn_fixture="$REPO_ROOT/cuda/kernels/cudnn/batchnorm_inference_f32"
@@ -1290,8 +1301,8 @@ remain device-resident and are consumed in the selected stream. See
 The cuDNN subset
 provides FP32 NCHW/OIHW forward convolution and backward-data / backward-filter
 operations using ALGO_1, plus FP32 softmax forward/backward for INSTANCE and
-CHANNEL modes, FP32/FP16/BF16 pooling forward/backward and FP32 rank-4 batch normalization inference and training with input and parameter gradients. The Backend API executes FP32 convolution, matrix
-multiplication, pointwise operations, FP32/FP16/BF16 2D Resample pooling and batch normalization inference and training graphs. See tests/cudnn_graph.c for
+CHANNEL modes, FP32/FP16/BF16 2D and 3D pooling forward/backward and FP32 rank-4 batch normalization inference and training with input and parameter gradients. The Backend API executes FP32 convolution, matrix
+multiplication, pointwise operations, FP32/FP16/BF16 2D and 3D Resample pooling and batch normalization inference and training graphs. See tests/cudnn_graph.c for
 examples of batch broadcasting, pitched matrices and virtual intermediates.
 The kernel rebuild script verifies the sm_86 legacy pooling and Backend
 Resample PTX/cubin fixtures. From the SDK root, supply LLVM, NVIDIA's Linux
@@ -1302,7 +1313,7 @@ nvJitLink library and the SDK's bundled `ptxjit` helper.
     ./cuda/kernels/cudnn/rebuild-pooling-f32.sh
 
 Pass `resample` to the same command to build the FP32, FP16 and BF16 Resample entries. The script
-checks the 168-byte pooling and 200-byte Resample parameter blocks, ELF64 CUDA
+checks the 168-byte legacy pooling, 200-byte 2D Resample and 240-byte 3D Resample parameter blocks, ELF64 CUDA
 ABI and sm_86 target, device symbols, and the pinned PTX/cubin hashes.
 The Runtime `cudaLaunchKernelExC` path accepts no launch attributes or
 `cudaLaunchAttributeIgnore`; other known attributes return not-supported, and
@@ -1837,6 +1848,8 @@ for relative_file in \
     cuda/kernels/cudnn/pooling_f32.sm_86.cubin \
     cuda/kernels/cudnn/resample_f32.ptx \
     cuda/kernels/cudnn/resample_f32.sm_86.cubin \
+    cuda/kernels/cudnn/resample3d_f32.ptx \
+    cuda/kernels/cudnn/resample3d_f32.sm_86.cubin \
     cuda/kernels/cudnn/rebuild-pooling-f32.sh \
     bin/clang_host_vector_add \
     bin/runtime_launch_config \

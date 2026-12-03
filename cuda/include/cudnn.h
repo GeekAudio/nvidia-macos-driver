@@ -209,6 +209,15 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensor4dDescriptor(
     const cudnnTensorDescriptor_t tensor_desc, cudnnDataType_t *data_type,
     int *n, int *c, int *h, int *w, int *n_stride, int *c_stride, int *h_stride,
     int *w_stride);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensorNdDescriptor(
+    cudnnTensorDescriptor_t tensor_desc, cudnnDataType_t data_type,
+    int rank, const int dimensions[], const int strides[]);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensorNdDescriptorEx(
+    cudnnTensorDescriptor_t tensor_desc, cudnnTensorFormat_t format,
+    cudnnDataType_t data_type, int rank, const int dimensions[]);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensorNdDescriptor(
+    const cudnnTensorDescriptor_t tensor_desc, int capacity,
+    cudnnDataType_t *data_type, int *rank, int dimensions[], int strides[]);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensorSizeInBytes(
     const cudnnTensorDescriptor_t tensor_desc, size_t *size);
 
@@ -289,6 +298,17 @@ cudnnGetPooling2dDescriptor(
     cudnnNanPropagation_t *maxpooling_nan_opt, int *window_height,
     int *window_width, int *vertical_padding, int *horizontal_padding,
     int *vertical_stride, int *horizontal_stride);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetPoolingNdDescriptor(
+    cudnnPoolingDescriptor_t pooling_desc, cudnnPoolingMode_t mode,
+    cudnnNanPropagation_t nan, int spatial_rank,
+    const int window[], const int padding[], const int strides[]);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetPoolingNdDescriptor(
+    const cudnnPoolingDescriptor_t pooling_desc, int capacity,
+    cudnnPoolingMode_t *mode, cudnnNanPropagation_t *nan, int *spatial_rank,
+    int window[], int padding[], int strides[]);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetPoolingNdForwardOutputDim(
+    const cudnnPoolingDescriptor_t pooling_desc,
+    const cudnnTensorDescriptor_t input_desc, int rank, int output_dimensions[]);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnGetPooling2dForwardOutputDim(
     const cudnnPoolingDescriptor_t pooling_desc,

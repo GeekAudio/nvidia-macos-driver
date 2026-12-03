@@ -103,6 +103,29 @@ NVK_CUDNN_POOLING_STATIC_ASSERT(sizeof(nvk_cudnn_resample_params) == 200,
 NVK_CUDNN_POOLING_STATIC_ASSERT(offsetof(nvk_cudnn_resample_params, indices) == 168,
                                 "cuDNN resample index pointer offset");
 
+typedef struct nvk_cudnn_pooling_depth {
+    uint32_t input;
+    uint32_t output;
+    uint32_t x_stride;
+    uint32_t y_stride;
+    uint32_t dy_stride;
+    uint32_t dx_stride;
+    uint32_t index_stride;
+    int32_t window;
+    int32_t pad;
+    int32_t stride;
+} nvk_cudnn_pooling_depth;
+
+typedef struct nvk_cudnn_resample3d_params {
+    nvk_cudnn_resample_params resample;
+    nvk_cudnn_pooling_depth depth;
+} nvk_cudnn_resample3d_params;
+
+NVK_CUDNN_POOLING_STATIC_ASSERT(sizeof(nvk_cudnn_resample3d_params) == 240,
+                                "cuDNN volumetric resample parameter ABI size");
+NVK_CUDNN_POOLING_STATIC_ASSERT(offsetof(nvk_cudnn_resample3d_params, depth) == 200,
+                                "cuDNN volumetric resample depth parameter offset");
+
 #undef NVK_CUDNN_POOLING_STATIC_ASSERT
 
 #endif

@@ -34,8 +34,9 @@
 #define CUDNN_POOLING_KERNEL_ENV "NVK_CUDNN_POOLING_CUBIN"
 
 struct cudnnTensorStruct {
-  int n, c, h, w;
-  int n_stride, c_stride, h_stride, w_stride;
+  int rank;
+  int n, c, d, h, w;
+  int n_stride, c_stride, d_stride, h_stride, w_stride;
   cudnnDataType_t data_type;
   cudnnTensorFormat_t format;
   bool configured;
@@ -84,8 +85,8 @@ struct cudnnContext {
   CUfunction activation_function;
   CUmodule pooling_module;
   CUfunction pooling_function;
-  CUmodule resample_module;
-  CUfunction resample_functions[3];
+  CUmodule resample_modules[2];
+  CUfunction resample_functions[2][3];
   CUmodule bn_inference_module;
   CUfunction bn_inference_function;
   CUmodule bn_training_module;
@@ -192,47 +193,42 @@ static bool checked_tensor_elements(int n, int c, int h, int w,
   return true;
 }
 
-static cudnnStatus_t checked_tensor4d_span_elements(
-    int n, int c, int h, int w, int ns, int cs, int hs, int ws,
-    uint64_t *span_elements) {
-  const int dimensions[4] = {n, c, h, w};
-  const int strides[4] = {ns, cs, hs, ws};
+static cudnnStatus_t checked_tensor_span(int rank, const int dimensions[],
+                                         const int strides[], uint64_t *span_elements) {
   uint64_t max_offset = 0;
-
-  if (!span_elements)
-    return CUDNN_STATUS_BAD_PARAM;
-  for (size_t axis = 0; axis < 4; ++axis) {
+  uint64_t count = 1;
+  for (int axis = 0; axis < rank; ++axis) {
     if (dimensions[axis] <= 0 || strides[axis] < 0)
       return CUDNN_STATUS_BAD_PARAM;
-    uint64_t count = (uint64_t)(dimensions[axis] - 1);
-    uint64_t stride = (uint64_t)strides[axis];
-    if (count != 0 && stride > (UINT64_MAX - max_offset) / count)
+    const uint64_t extent = (uint64_t)dimensions[axis];
+    const uint64_t stride = (uint64_t)strides[axis];
+    if (count > CUDNN_TENSOR_MAX_ELEMENTS / extent ||
+        ((extent - 1) && stride > (UINT64_MAX - max_offset) / (extent - 1)))
       return CUDNN_STATUS_NOT_SUPPORTED;
-    max_offset += count * stride;
+    count *= extent;
+    max_offset += (extent - 1) * stride;
   }
-
-  if (max_offset == UINT64_MAX || max_offset + 1u > CUDNN_TENSOR_MAX_ELEMENTS ||
-      max_offset + 1u > SIZE_MAX / sizeof(float))
+  if (max_offset >= CUDNN_TENSOR_MAX_ELEMENTS)
     return CUDNN_STATUS_NOT_SUPPORTED;
   *span_elements = max_offset + 1u;
   return CUDNN_STATUS_SUCCESS;
 }
 
-static cudnnStatus_t checked_contiguous_tensor4d_elements(
-    int n, int c, int h, int w, uint64_t *elements) {
-  const int dimensions[4] = {n, c, h, w};
-  uint64_t value = 1u;
-  if (!elements)
-    return CUDNN_STATUS_BAD_PARAM;
-  for (size_t axis = 0; axis < 4; ++axis) {
-    if (dimensions[axis] <= 0)
-      return CUDNN_STATUS_BAD_PARAM;
-    if (value > CUDNN_TENSOR_MAX_ELEMENTS / (uint64_t)dimensions[axis])
-      return CUDNN_STATUS_NOT_SUPPORTED;
-    value *= (uint64_t)dimensions[axis];
+static void tensor_shape(const cudnnTensorDescriptor_t desc,
+                         int dimensions[5], int strides[5]) {
+  dimensions[0] = desc->n;
+  dimensions[1] = desc->c;
+  strides[0] = desc->n_stride;
+  strides[1] = desc->c_stride;
+  const int h = desc->rank - 2;
+  if (desc->rank == 5) {
+    dimensions[2] = desc->d;
+    strides[2] = desc->d_stride;
   }
-  *elements = value;
-  return CUDNN_STATUS_SUCCESS;
+  dimensions[h] = desc->h;
+  dimensions[h + 1] = desc->w;
+  strides[h] = desc->h_stride;
+  strides[h + 1] = desc->w_stride;
 }
 
 static cudnnStatus_t checked_span_for_device_pointer(const void *pointer,
@@ -274,8 +270,8 @@ static bool device_ranges_overlap(const void *left, size_t left_size,
 
 static bool softmax_dimensions_equal(const cudnnTensorDescriptor_t left,
                                      const cudnnTensorDescriptor_t right) {
-  return left->n == right->n && left->c == right->c &&
-         left->h == right->h && left->w == right->w;
+  return left->rank == 4 && right->rank == 4 &&
+         left->n == right->n && left->c == right->c && left->h == right->h && left->w == right->w;
 }
 
 static bool softmax_strides_equal(const cudnnTensorDescriptor_t left,
@@ -293,75 +289,60 @@ static bool softmax_descriptors_equal(const cudnnTensorDescriptor_t left,
          left->data_type == right->data_type && left->format == right->format;
 }
 
-static cudnnStatus_t tensor4d_span_bytes(
+static cudnnStatus_t tensor_span_bytes(
     const cudnnTensorDescriptor_t desc, bool require_nonoverlapping,
     size_t *span_bytes) {
-  if (!desc || !desc->configured || !span_bytes || desc->n <= 0 ||
-      desc->c <= 0 || desc->h <= 0 || desc->w <= 0 || desc->n_stride <= 0 ||
-      desc->c_stride <= 0 || desc->h_stride <= 0 || desc->w_stride <= 0)
+  if (!desc || !desc->configured || !span_bytes)
     return CUDNN_STATUS_BAD_PARAM;
+  int dimensions[5], strides[5];
+  tensor_shape(desc, dimensions, strides);
+  uint64_t span;
+  cudnnStatus_t status = checked_tensor_span(desc->rank, dimensions, strides, &span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
   const size_t width = nvk_cudnn_float_storage_bytes(desc->data_type);
-  if (!width)
-    return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
-  size_t logical_elements = 0;
-  if (!checked_tensor_elements(desc->n, desc->c, desc->h, desc->w,
-                               &logical_elements))
-    return CUDNN_STATUS_BAD_PARAM;
-
-  const int dimensions[4] = {desc->n, desc->c, desc->h, desc->w};
-  const int strides[4] = {desc->n_stride, desc->c_stride, desc->h_stride,
-                          desc->w_stride};
-  uint64_t max_offset = 0;
-  struct TensorStrideAxis {
-    uint32_t stride;
-    uint32_t dimension;
-  } axes[4];
-  size_t axis_count = 0;
-  for (size_t axis = 0; axis < 4; ++axis) {
-    uint64_t count = (uint32_t)(dimensions[axis] - 1);
-    uint64_t stride = (uint32_t)strides[axis];
-    if (count && stride > (UINT64_MAX - max_offset) / count)
+  if (!width || span > SIZE_MAX / width)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  int axes[5];
+  int axis_count = 0;
+  for (int axis = 0; axis < desc->rank; ++axis) {
+    if (strides[axis] <= 0)
       return CUDNN_STATUS_BAD_PARAM;
-    max_offset += count * stride;
-    if (dimensions[axis] > 1) {
-      size_t position = axis_count;
-      while (position > 0 &&
-             axes[position - 1].stride > (uint32_t)strides[axis]) {
+    if (require_nonoverlapping && dimensions[axis] > 1) {
+      int position = axis_count;
+      while (position > 0 && strides[axes[position - 1]] > strides[axis]) {
         axes[position] = axes[position - 1];
         --position;
       }
-      axes[position].stride = (uint32_t)strides[axis];
-      axes[position].dimension = (uint32_t)dimensions[axis];
+      axes[position] = axis;
       ++axis_count;
     }
   }
-  if (max_offset >= CUDNN_DEVICE_INDEX_LIMIT ||
-      max_offset + 1u > SIZE_MAX / width)
-    return CUDNN_STATUS_BAD_PARAM;
-
-  if (require_nonoverlapping) {
-    uint64_t covered_span = 1u;
-    for (size_t axis = 0; axis < axis_count; ++axis) {
-      if (axes[axis].stride < covered_span)
-        return CUDNN_STATUS_BAD_PARAM;
-      uint64_t count = (uint64_t)axes[axis].dimension - 1u;
-      uint64_t stride = axes[axis].stride;
-      if (count && stride > (UINT64_MAX - covered_span) / count)
-        return CUDNN_STATUS_BAD_PARAM;
-      covered_span += count * stride;
-    }
+  uint64_t covered_span = 1;
+  for (int i = 0; i < axis_count; ++i) {
+    const int axis = axes[i];
+    const uint64_t stride = (uint64_t)strides[axis];
+    if (stride < covered_span)
+      return CUDNN_STATUS_BAD_PARAM;
+    covered_span += (uint64_t)(dimensions[axis] - 1) * stride;
   }
-
-  *span_bytes = (size_t)(max_offset + 1u) * width;
-  (void)logical_elements;
+  *span_bytes = (size_t)span * width;
   return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t tensor4d_span_bytes(
+    const cudnnTensorDescriptor_t desc, bool require_nonoverlapping,
+    size_t *span_bytes) {
+  if (!desc || desc->rank != 4)
+    return CUDNN_STATUS_BAD_PARAM;
+  return tensor_span_bytes(desc, require_nonoverlapping, span_bytes);
 }
 
 static bool has_contiguous_nchw_strides(const cudnnTensorDescriptor_t desc) {
   int64_t h_stride = desc->w;
   int64_t c_stride = h_stride * desc->h;
   int64_t n_stride = c_stride * desc->c;
-  return desc->format == CUDNN_TENSOR_NCHW && desc->w_stride == 1 &&
+  return desc->rank == 4 && desc->format == CUDNN_TENSOR_NCHW && desc->w_stride == 1 &&
          desc->h_stride == h_stride && desc->c_stride == c_stride &&
          desc->n_stride == n_stride && n_stride <= INT_MAX;
 }
@@ -454,7 +435,7 @@ compute_output_dims(const cudnnConvolutionDescriptor_t conv_candidate,
   if (!conv || !input || !filter || !conv->configured || !input->configured ||
       !filter->configured)
     return CUDNN_STATUS_BAD_PARAM;
-  if (input->data_type != CUDNN_DATA_FLOAT ||
+  if (input->rank != 4 || input->data_type != CUDNN_DATA_FLOAT ||
       filter->data_type != CUDNN_DATA_FLOAT ||
       conv->compute_type != CUDNN_DATA_FLOAT)
     return CUDNN_STATUS_NOT_SUPPORTED;
@@ -740,8 +721,14 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
                                   : CUDA_SUCCESS;
   CUresult graph_bn_cleanup = handle->bn_graph_module
       ? cuModuleUnload(handle->bn_graph_module) : CUDA_SUCCESS;
-  CUresult resample_cleanup = handle->resample_module
-      ? cuModuleUnload(handle->resample_module) : CUDA_SUCCESS;
+  CUresult resample_cleanup = CUDA_SUCCESS;
+  for (size_t i = 0; i < sizeof(handle->resample_modules) / sizeof(handle->resample_modules[0]); ++i) {
+    if (handle->resample_modules[i]) {
+      CUresult result = cuModuleUnload(handle->resample_modules[i]);
+      if (resample_cleanup == CUDA_SUCCESS)
+        resample_cleanup = result;
+    }
+  }
   unlink_handle(handle);
   handle->magic = 0;
   CUresult module_result = cuModuleUnload(handle->module);
@@ -825,78 +812,109 @@ cudnnDestroyTensorDescriptor(cudnnTensorDescriptor_t candidate) {
   return CUDNN_STATUS_SUCCESS;
 }
 
-CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensor4dDescriptor(
+static cudnnStatus_t set_tensor_nd(cudnnTensorDescriptor_t desc,
+                                   cudnnTensorFormat_t format, cudnnDataType_t data_type,
+                                   int rank, const int dimensions[], const int strides[]) {
+  if (!desc || !dimensions || !strides || rank < 4)
+    return CUDNN_STATUS_BAD_PARAM;
+  if (rank > 5 || !nvk_cudnn_float_storage_bytes(data_type))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  uint64_t span;
+  cudnnStatus_t status = checked_tensor_span(rank, dimensions, strides, &span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  const int h = rank - 2;
+  desc->rank = rank;
+  desc->n = dimensions[0];
+  desc->c = dimensions[1];
+  desc->d = rank == 5 ? dimensions[2] : 1;
+  desc->h = dimensions[h];
+  desc->w = dimensions[h + 1];
+  desc->n_stride = strides[0];
+  desc->c_stride = strides[1];
+  desc->d_stride = rank == 5 ? strides[2] : 0;
+  desc->h_stride = strides[h];
+  desc->w_stride = strides[h + 1];
+  desc->data_type = data_type;
+  desc->format = format;
+  desc->configured = true;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensorNdDescriptor(
+    cudnnTensorDescriptor_t candidate, cudnnDataType_t data_type,
+    int rank, const int dimensions[], const int strides[]) {
+  cudnnStatus_t status = require_owner();
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  return set_tensor_nd(find_tensor(candidate), CUDNN_TENSOR_NCHW,
+                       data_type, rank, dimensions, strides);
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensorNdDescriptorEx(
     cudnnTensorDescriptor_t candidate, cudnnTensorFormat_t format,
-    cudnnDataType_t data_type, int n, int c, int h, int w) {
+    cudnnDataType_t data_type, int rank, const int dimensions[]) {
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   cudnnTensorDescriptor_t desc = find_tensor(candidate);
-  if (!desc || n <= 0 || c <= 0 || h <= 0 || w <= 0)
+  if (!desc || !dimensions || rank < 4)
     return CUDNN_STATUS_BAD_PARAM;
-  if (format != CUDNN_TENSOR_NCHW && format != CUDNN_TENSOR_NHWC)
+  if (rank > 5 || (format != CUDNN_TENSOR_NCHW && format != CUDNN_TENSOR_NHWC))
     return CUDNN_STATUS_NOT_SUPPORTED;
-  if (!nvk_cudnn_float_storage_bytes(data_type))
-    return CUDNN_STATUS_NOT_SUPPORTED;
-  uint64_t elements = 0;
-  status = checked_contiguous_tensor4d_elements(n, c, h, w, &elements);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  int64_t hw = (int64_t)h * w;
-  int64_t chw = hw * c;
-  if (hw > INT_MAX || chw > INT_MAX)
-    return CUDNN_STATUS_NOT_SUPPORTED;
-  desc->n = n;
-  desc->c = c;
-  desc->h = h;
-  desc->w = w;
-  desc->data_type = data_type;
-  desc->format = format;
-  if (format == CUDNN_TENSOR_NCHW) {
-    desc->n_stride = (int)chw;
-    desc->c_stride = (int)hw;
-    desc->h_stride = w;
-    desc->w_stride = 1;
-  } else {
-    desc->n_stride = (int)chw;
-    desc->c_stride = 1;
-    desc->h_stride = (int)((int64_t)w * c);
-    desc->w_stride = c;
+
+  int order[5] = {0, 1, 2, 3, 4};
+  if (format == CUDNN_TENSOR_NHWC) {
+    for (int i = 1; i < rank - 1; ++i)
+      order[i] = i + 1;
+    order[rank - 1] = 1;
   }
-  desc->configured = true;
-  (void)elements;
-  return CUDNN_STATUS_SUCCESS;
+  int strides[5];
+  uint64_t stride = 1;
+  for (int i = rank - 1; i >= 0; --i) {
+    const int axis = order[i];
+    if (dimensions[axis] <= 0)
+      return CUDNN_STATUS_BAD_PARAM;
+    if (stride > INT_MAX || stride > CUDNN_TENSOR_MAX_ELEMENTS / (uint64_t)dimensions[axis])
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    strides[axis] = (int)stride;
+    stride *= (uint64_t)dimensions[axis];
+  }
+  return set_tensor_nd(desc, format, data_type, rank, dimensions, strides);
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensor4dDescriptor(
+    cudnnTensorDescriptor_t candidate, cudnnTensorFormat_t format,
+    cudnnDataType_t data_type, int n, int c, int h, int w) {
+  const int dimensions[] = {n, c, h, w};
+  return cudnnSetTensorNdDescriptorEx(candidate, format, data_type, 4, dimensions);
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensor4dDescriptorEx(
     cudnnTensorDescriptor_t candidate, cudnnDataType_t data_type, int n, int c,
     int h, int w, int ns, int cs, int hs, int ws) {
+  const int dimensions[] = {n, c, h, w};
+  const int strides[] = {ns, cs, hs, ws};
+  return cudnnSetTensorNdDescriptor(candidate, data_type, 4, dimensions, strides);
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensorNdDescriptor(
+    const cudnnTensorDescriptor_t candidate, int capacity,
+    cudnnDataType_t *data_type, int *rank, int dimensions[], int strides[]) {
   cudnnStatus_t status = require_owner();
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   cudnnTensorDescriptor_t desc = find_tensor(candidate);
-  if (!desc || n <= 0 || c <= 0 || h <= 0 || w <= 0 || ns < 0 || cs < 0 ||
-      hs < 0 || ws < 0)
+  if (!desc || !desc->configured || capacity <= 0 || !rank || !data_type ||
+      !dimensions || !strides)
     return CUDNN_STATUS_BAD_PARAM;
-  if (!nvk_cudnn_float_storage_bytes(data_type))
-    return CUDNN_STATUS_NOT_SUPPORTED;
-  uint64_t span_elements = 0;
-  status = checked_tensor4d_span_elements(n, c, h, w, ns, cs, hs, ws,
-                                          &span_elements);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  desc->n = n;
-  desc->c = c;
-  desc->h = h;
-  desc->w = w;
-  desc->n_stride = ns;
-  desc->c_stride = cs;
-  desc->h_stride = hs;
-  desc->w_stride = ws;
-  desc->data_type = data_type;
-  desc->format = CUDNN_TENSOR_NCHW;
-  desc->configured = true;
-  (void)span_elements;
+  int dims[5], steps[5];
+  tensor_shape(desc, dims, steps);
+  const int count = capacity < desc->rank ? capacity : desc->rank;
+  memcpy(dimensions, dims, (size_t)count * sizeof(int));
+  memcpy(strides, steps, (size_t)count * sizeof(int));
+  *rank = desc->rank;
+  *data_type = desc->data_type;
   return CUDNN_STATUS_SUCCESS;
 }
 
@@ -908,7 +926,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetTensor4dDescriptor(
     return status;
   cudnnTensorDescriptor_t desc =
       find_tensor((cudnnTensorDescriptor_t)candidate);
-  if (!desc || !desc->configured)
+  if (!desc || !desc->configured || desc->rank != 4)
     return CUDNN_STATUS_BAD_PARAM;
   if (data_type)
     *data_type = desc->data_type;
@@ -942,10 +960,10 @@ cudnnGetTensorSizeInBytes(const cudnnTensorDescriptor_t candidate,
   if (!desc || !desc->configured || !size)
     return CUDNN_STATUS_BAD_PARAM;
 
-  uint64_t span_elements = 0;
-  status = checked_tensor4d_span_elements(
-      desc->n, desc->c, desc->h, desc->w, desc->n_stride, desc->c_stride,
-      desc->h_stride, desc->w_stride, &span_elements);
+  int dimensions[5], strides[5];
+  tensor_shape(desc, dimensions, strides);
+  uint64_t span_elements;
+  status = checked_tensor_span(desc->rank, dimensions, strides, &span_elements);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   *size = (size_t)span_elements * nvk_cudnn_float_storage_bytes(desc->data_type);
@@ -1576,7 +1594,8 @@ static int resample_kernel_index(cudnnDataType_t storage_type) {
 }
 
 cudnnStatus_t nvk_cudnn_graph_resample_prepare(cudnnHandle_t candidate,
-                                               cudnnDataType_t storage_type) {
+                                               cudnnDataType_t storage_type,
+                                               bool volumetric) {
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -1585,24 +1604,32 @@ cudnnStatus_t nvk_cudnn_graph_resample_prepare(cudnnHandle_t candidate,
   if (index < 0)
     return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
 
-  CUfunction *function = &handle->resample_functions[index];
+  CUmodule *module = &handle->resample_modules[volumetric];
+  CUfunction *function = &handle->resample_functions[volumetric][index];
   if (*function)
     return CUDNN_STATUS_SUCCESS;
-  static const char *const entries[] = {
-      "nvk_cudnn_resample_f32", "nvk_cudnn_resample_f16", "nvk_cudnn_resample_bf16"};
-  if (handle->resample_module)
-    return map_driver_error(cuModuleGetFunction(function, handle->resample_module, entries[index]));
+  static const char *const entries[][3] = {
+      {"nvk_cudnn_resample_f32", "nvk_cudnn_resample_f16", "nvk_cudnn_resample_bf16"},
+      {"nvk_cudnn_resample3d_f32", "nvk_cudnn_resample3d_f16", "nvk_cudnn_resample3d_bf16"}};
+  const char *entry = entries[volumetric][index];
+  if (*module)
+    return map_driver_error(cuModuleGetFunction(function, *module, entry));
 
-  static const char *const candidates[] = {
+  static const char *const candidates[][4] = {{
       "../kernels/cudnn/resample_f32.sm_86.cubin",
       "../cuda/kernels/cudnn/resample_f32.sm_86.cubin",
       "kernels/cudnn/resample_f32.sm_86.cubin",
-      "../share/nvk-cuda/kernels/cudnn/resample_f32.sm_86.cubin"};
+      "../share/nvk-cuda/kernels/cudnn/resample_f32.sm_86.cubin"}, {
+      "../kernels/cudnn/resample3d_f32.sm_86.cubin",
+      "../cuda/kernels/cudnn/resample3d_f32.sm_86.cubin",
+      "kernels/cudnn/resample3d_f32.sm_86.cubin",
+      "../share/nvk-cuda/kernels/cudnn/resample3d_f32.sm_86.cubin"}};
+  const char *variable = volumetric ? "NVK_CUDNN_RESAMPLE3D_CUBIN" : "NVK_CUDNN_RESAMPLE_CUBIN";
   char path[PATH_MAX];
-  if (!find_library_kernel_path(path, sizeof(path), "NVK_CUDNN_RESAMPLE_CUBIN",
-                                candidates, sizeof(candidates) / sizeof(candidates[0]), true))
+  if (!find_library_kernel_path(path, sizeof(path), variable, candidates[volumetric],
+                                sizeof(candidates[0]) / sizeof(candidates[0][0]), true))
     return CUDNN_STATUS_NOT_SUPPORTED;
-  return load_tensor_kernel(&handle->resample_module, function, path, entries[index]);
+  return load_tensor_kernel(module, function, path, entry);
 }
 
 static cudnnStatus_t ensure_bn_inference_state(cudnnHandle_t handle) {
@@ -1720,14 +1747,17 @@ cudnnStatus_t nvk_cudnn_pooling_internal_tensor_view(
   cudnnTensorDescriptor_t desc = find_tensor(candidate);
   if (!desc || !desc->configured)
     return CUDNN_STATUS_BAD_PARAM;
+  view->rank = desc->rank;
   view->dimensions[0] = desc->n;
   view->dimensions[1] = desc->c;
-  view->dimensions[2] = desc->h;
-  view->dimensions[3] = desc->w;
+  view->dimensions[2] = desc->d;
+  view->dimensions[3] = desc->h;
+  view->dimensions[4] = desc->w;
   view->strides[0] = desc->n_stride;
   view->strides[1] = desc->c_stride;
-  view->strides[2] = desc->h_stride;
-  view->strides[3] = desc->w_stride;
+  view->strides[2] = desc->d_stride;
+  view->strides[3] = desc->h_stride;
+  view->strides[4] = desc->w_stride;
   view->data_type = desc->data_type;
   view->format = desc->format;
   return CUDNN_STATUS_SUCCESS;
@@ -1739,7 +1769,7 @@ cudnnStatus_t nvk_cudnn_pooling_internal_tensor_span(
   cudnnTensorDescriptor_t desc = find_tensor(candidate);
   if (!desc || !desc->configured)
     return CUDNN_STATUS_BAD_PARAM;
-  return tensor4d_span_bytes(desc, require_nonoverlapping, span_bytes);
+  return tensor_span_bytes(desc, require_nonoverlapping, span_bytes);
 }
 
 cudnnStatus_t nvk_cudnn_pooling_internal_validate_device_span(
@@ -1796,15 +1826,15 @@ static cudnnStatus_t launch_pooling_kernel(cudnnHandle_t handle, CUfunction func
 }
 cudnnStatus_t nvk_cudnn_pooling_internal_launch(
     cudnnHandle_t candidate, const nvk_cudnn_pooling_params *params,
-    cudnnDataType_t storage_type, uint64_t work_items) {
+    cudnnDataType_t storage_type, uint64_t work_items, const nvk_cudnn_pooling_depth *depth) {
   if (!params)
     return CUDNN_STATUS_BAD_PARAM;
-  if (storage_type != CUDNN_DATA_FLOAT) {
-    cudnnStatus_t status = nvk_cudnn_graph_resample_prepare(candidate, storage_type);
+  if (depth || storage_type != CUDNN_DATA_FLOAT) {
+    cudnnStatus_t status = nvk_cudnn_graph_resample_prepare(candidate, storage_type, depth != NULL);
     if (status != CUDNN_STATUS_SUCCESS)
       return status;
     const nvk_cudnn_resample_params typed = {.pooling = *params};
-    return nvk_cudnn_graph_resample_launch(candidate, &typed, storage_type, work_items);
+    return nvk_cudnn_graph_resample_launch(candidate, &typed, storage_type, work_items, depth);
   }
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
@@ -1818,11 +1848,16 @@ cudnnStatus_t nvk_cudnn_pooling_internal_launch(
 
 cudnnStatus_t nvk_cudnn_graph_resample_launch(
     cudnnHandle_t handle, const nvk_cudnn_resample_params *params,
-    cudnnDataType_t storage_type, uint64_t work_items) {
+    cudnnDataType_t storage_type, uint64_t work_items, const nvk_cudnn_pooling_depth *depth) {
   const int index = resample_kernel_index(storage_type);
   if (index < 0)
     return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
-  return launch_pooling_kernel(handle, handle->resample_functions[index], params, work_items);
+  CUfunction function = handle->resample_functions[depth != NULL][index];
+  if (depth) {
+    const nvk_cudnn_resample3d_params args = {.resample = *params, .depth = *depth};
+    return launch_pooling_kernel(handle, function, &args, work_items);
+  }
+  return launch_pooling_kernel(handle, function, params, work_items);
 }
 
 static cudnnStatus_t softmax_launch_geometry(
@@ -2159,7 +2194,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDeriveBNTensorDescriptor(
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (x->data_type != CUDNN_DATA_FLOAT) {
+  if (x->rank != 4 || x->data_type != CUDNN_DATA_FLOAT) {
     status = CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
     goto done;
   }

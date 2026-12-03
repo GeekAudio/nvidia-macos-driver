@@ -61,10 +61,11 @@ typedef struct nvk_cudnn_matmul_view {
 
 typedef struct nvk_cudnn_resample_view {
     cudnnPoolingMode_t mode;
-    int32_t window[2];
-    int32_t stride[2];
-    int32_t pre_padding[2];
-    int32_t post_padding[2];
+    int spatial_rank;
+    int32_t window[3];
+    int32_t stride[3];
+    int32_t pre_padding[3];
+    int32_t post_padding[3];
 } nvk_cudnn_resample_view;
 
 static inline size_t nvk_cudnn_index_width(cudnnDataType_t type)
@@ -163,10 +164,11 @@ cudnnStatus_t nvk_cudnn_plan_get_node(cudnnBackendDescriptor_t plan,
                                       nvk_cudnn_graph_node_view *view);
 
 cudnnStatus_t nvk_cudnn_graph_resample_prepare(cudnnHandle_t candidate,
-                                               cudnnDataType_t storage_type);
+                                               cudnnDataType_t storage_type,
+                                               bool volumetric);
 cudnnStatus_t nvk_cudnn_graph_resample_launch(
     cudnnHandle_t handle, const nvk_cudnn_resample_params *params,
-    cudnnDataType_t storage_type, uint64_t work_items);
+    cudnnDataType_t storage_type, uint64_t work_items, const nvk_cudnn_pooling_depth *depth);
 
 cudnnStatus_t nvk_cudnn_graph_batchnorm_prepare(cudnnHandle_t candidate);
 cudnnStatus_t nvk_cudnn_graph_batchnorm_launch(

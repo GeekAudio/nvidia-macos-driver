@@ -11,18 +11,25 @@ case "${1:-pooling}" in
     pooling)
         NAME=pooling_f32
         PARAMETER_BYTES=168
-        EXPECTED_PTX_SHA256=d04ddbfbb7cfc1152f16f0477dc358d8000f0503f20e9b262d8c078a3945bb0b
-        EXPECTED_CUBIN_SHA256=b231e0e5b722e1abd258707649106c7c5d66d35ec349426ea397f05e1481823a
+        EXPECTED_PTX_SHA256=6debfb44b1691acccd480a7616d1a34a6ffd4c53d78fd59fd61d803af6809a1f
+        EXPECTED_CUBIN_SHA256=9fc5767e7d60ac52db20ae404fd31bd4980f2815ad45145a7357fd6f4ec7bd19
         ;;
     resample)
         NAME=resample_f32
         PARAMETER_BYTES=200
         set -- -DNVK_CUDNN_RESAMPLE
-        EXPECTED_PTX_SHA256=c17218553ed7eccba81528c654179b3e3b8407a55d967496f2678efdcfb2fae8
-        EXPECTED_CUBIN_SHA256=36f04810c43e6f6e8ec122299e28731e633757bbebb724554a81c3224442f066
+        EXPECTED_PTX_SHA256=36639fef9949810d6ffa2a6bf084609aadb13a33165008556c1e1739ca6a4514
+        EXPECTED_CUBIN_SHA256=2cc374bc9b60b4f6aa1beca0a0bd1c683bd9b3adea12a970781a45aa9b7616d9
+        ;;
+    resample3d)
+        NAME=resample3d_f32
+        PARAMETER_BYTES=240
+        set -- -DNVK_CUDNN_RESAMPLE_3D
+        EXPECTED_PTX_SHA256=9b9b15f4760ef5322da47cbf24f3ae1b80d66a33182ff12ff61298b946c77976
+        EXPECTED_CUBIN_SHA256=dfb3735f78098796343c152357b9f8eaa75add6de1becc1480682cfdf83a8f37
         ;;
     *)
-        echo "usage: $0 [pooling|resample]" >&2
+        echo "usage: $0 [pooling|resample|resample3d]" >&2
         exit 2
         ;;
 esac

@@ -586,7 +586,7 @@ static cudnnStatus_t read_operation_alpha_beta(
 
 static cudnnStatus_t read_resample_axis_values(cudnnBackendDescriptor_t descriptor,
                                                cudnnBackendAttributeName_t attr,
-                                               int32_t output[2])
+                                               int rank, int32_t *output)
 {
     const void *values = NULL;
     int64_t count = 0;
@@ -595,9 +595,9 @@ static cudnnStatus_t read_resample_axis_values(cudnnBackendDescriptor_t descript
     bool fractional = status == CUDNN_STATUS_SUCCESS;
     if (!fractional)
         status = get_required_attribute(descriptor, attr, CUDNN_TYPE_INT64, &values, &count);
-    if (status != CUDNN_STATUS_SUCCESS || count != 2)
+    if (status != CUDNN_STATUS_SUCCESS || count != rank)
         return CUDNN_STATUS_BAD_PARAM;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < rank; ++i) {
         int64_t value;
         if (fractional) {
             const cudnnFraction_t *fractions = values;
@@ -643,8 +643,11 @@ static cudnnStatus_t read_resample(cudnnBackendDescriptor_t descriptor,
         return CUDNN_STATUS_BAD_PARAM;
     int64_t spatial_rank = 0;
     status = get_optional_int64(descriptor, CUDNN_ATTR_RESAMPLE_SPATIAL_DIMS, 0, &spatial_rank);
-    if (status != CUDNN_STATUS_SUCCESS || spatial_rank != 2)
+    if (status != CUDNN_STATUS_SUCCESS || (spatial_rank != 2 && spatial_rank != 3))
         return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    node->resample.spatial_rank = (int)spatial_rank;
+    node->resample.window[0] = 1;
+    node->resample.stride[0] = 1;
     cudnnResampleMode_t mode = CUDNN_RESAMPLE_NEAREST;
     cudnnPaddingMode_t padding = CUDNN_ZERO_PAD;
     cudnnDataType_t compute = CUDNN_DATA_FLOAT;
@@ -687,13 +690,19 @@ static cudnnStatus_t read_resample(cudnnBackendDescriptor_t descriptor,
         {CUDNN_ATTR_RESAMPLE_PRE_PADDINGS, node->resample.pre_padding},
         {CUDNN_ATTR_RESAMPLE_POST_PADDINGS, node->resample.post_padding}};
     for (size_t i = 0; i < sizeof(axes) / sizeof(axes[0]); ++i) {
-        status = read_resample_axis_values(descriptor, axes[i].attr, axes[i].values);
+        status = read_resample_axis_values(descriptor, axes[i].attr, (int)spatial_rank,
+                                           axes[i].values + 3 - spatial_rank);
         if (status != CUDNN_STATUS_SUCCESS)
             return status;
     }
-    for (size_t i = 0; i < 2; ++i)
+    uint64_t window_count = 1;
+    for (size_t i = 0; i < 3; ++i) {
         if (node->resample.window[i] <= 0 || node->resample.stride[i] <= 0)
             return CUDNN_STATUS_BAD_PARAM;
+        if (window_count > (uint64_t)INT64_MAX / (uint32_t)node->resample.window[i])
+            return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+        window_count *= (uint32_t)node->resample.window[i];
+    }
     return CUDNN_STATUS_SUCCESS;
 }
 
@@ -745,13 +754,13 @@ static cudnnStatus_t read_resample_operation(cudnnBackendDescriptor_t descriptor
     return CUDNN_STATUS_SUCCESS;
 }
 
-static bool valid_resample_tensor(const nvk_cudnn_tensor_view *view)
+static bool valid_resample_tensor(const nvk_cudnn_tensor_view *view, int rank)
 {
-    if (view->rank != 4 || !tensor_has_nonoverlapping_positive_strides(view))
+    if (view->rank != rank || !tensor_has_nonoverlapping_positive_strides(view))
         return false;
     const uint64_t maximum = UINT64_C(0x80000000);
     uint64_t count = 1;
-    for (int axis = 0; axis < 4; ++axis) {
+    for (int axis = 0; axis < rank; ++axis) {
         if (view->dimensions[axis] > INT32_MAX || view->strides[axis] > UINT32_MAX ||
             count > maximum / (uint64_t)view->dimensions[axis])
             return false;
@@ -766,7 +775,10 @@ static cudnnStatus_t validate_resample_node(const nvk_cudnn_graph_node_view *nod
     const nvk_cudnn_tensor_view *input = backward ? &node->dx : &node->x;
     const nvk_cudnn_tensor_view *output = backward ? &node->b : &node->y;
     const nvk_cudnn_tensor_view *destination = backward ? input : output;
-    if (!valid_resample_tensor(input) || !valid_resample_tensor(output))
+    const int spatial_rank = node->resample.spatial_rank;
+    const int rank = spatial_rank + 2;
+    const size_t shape_bytes = (size_t)rank * sizeof(int64_t);
+    if (!valid_resample_tensor(input, rank) || !valid_resample_tensor(output, rank))
         return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
     if (input->data_type != output->data_type)
         return CUDNN_STATUS_BAD_PARAM;
@@ -774,13 +786,14 @@ static cudnnStatus_t validate_resample_node(const nvk_cudnn_graph_node_view *nod
         return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
     if (destination->is_virtual && node->beta != 0.0f)
         return CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < spatial_rank; ++i) {
+        const int axis = i + 3 - spatial_rank;
         const int64_t in = input->dimensions[i + 2];
         const int64_t out = output->dimensions[i + 2];
-        const int64_t window = node->resample.window[i];
-        const int64_t stride = node->resample.stride[i];
-        const int64_t pre = node->resample.pre_padding[i];
-        const int64_t post = node->resample.post_padding[i];
+        const int64_t window = node->resample.window[axis];
+        const int64_t stride = node->resample.stride[axis];
+        const int64_t pre = node->resample.pre_padding[axis];
+        const int64_t post = node->resample.post_padding[axis];
         const int64_t numerator = in + pre + post - window;
         if (numerator < 0 || numerator / stride + 1 != out)
             return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
@@ -793,11 +806,12 @@ static cudnnStatus_t validate_resample_node(const nvk_cudnn_graph_node_view *nod
     const nvk_cudnn_tensor_view *indices = &node->resample_index;
     if (indices->present) {
         const uint64_t window_size =
-            (uint64_t)node->resample.window[0] * (uint64_t)node->resample.window[1];
+            (uint64_t)node->resample.window[0] * (uint64_t)node->resample.window[1] *
+            (uint64_t)node->resample.window[2];
         if (!max)
             return CUDNN_STATUS_NOT_SUPPORTED;
-        if (!valid_resample_tensor(indices) ||
-            memcmp(indices->dimensions, output->dimensions, 4 * sizeof(int64_t)) != 0)
+        if (!valid_resample_tensor(indices, rank) ||
+            memcmp(indices->dimensions, output->dimensions, shape_bytes) != 0)
             return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
         const size_t width = nvk_cudnn_index_width(indices->data_type);
         if ((width == 1 && window_size > (uint64_t)INT8_MAX + 1) ||
@@ -814,8 +828,8 @@ static cudnnStatus_t validate_resample_node(const nvk_cudnn_graph_node_view *nod
                 continue;
             if (provided[i]->data_type != expected[i]->data_type)
                 return CUDNN_STATUS_BAD_PARAM;
-            if (!valid_resample_tensor(provided[i]) ||
-                memcmp(provided[i]->dimensions, expected[i]->dimensions, 4 * sizeof(int64_t)) != 0)
+            if (!valid_resample_tensor(provided[i], rank) ||
+                memcmp(provided[i]->dimensions, expected[i]->dimensions, shape_bytes) != 0)
                 return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
         }
     }

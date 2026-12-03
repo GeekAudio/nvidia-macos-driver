@@ -704,6 +704,102 @@ void run_resample(Handle &handle, cudnn_frontend::ResampleMode_t mode,
                 max_pool ? " and eight max indices" : "");
 }
 
+void run_resample_volume(Handle &handle, cudnnDataType_t type,
+                         cudnn_frontend::ResampleMode_t mode) {
+    namespace fe = cudnn_frontend;
+    constexpr int C = 2, D = 3, H = 3, W = 4, OH = 2, OW = 2;
+    constexpr int input_span = 3 * 36, output_span = D * OH * OW * C;
+    const bool narrow = type != CUDNN_DATA_FLOAT;
+    const bool max_pool = mode == fe::ResampleMode_t::MAXPOOL;
+    const auto storage = type == CUDNN_DATA_HALF ? fe::DataType_t::HALF :
+        type == CUDNN_DATA_BFLOAT16 ? fe::DataType_t::BFLOAT16 : fe::DataType_t::FLOAT;
+    fe::graph::Graph graph;
+    graph.set_io_data_type(storage).set_compute_data_type(fe::DataType_t::FLOAT);
+    auto x = graph.tensor(fe::graph::Tensor_attributes().set_name("input_volume")
+        .set_dim({1, C, D, H, W}).set_stride({input_span, 1, 36, 10, 2}));
+    auto [y, indices] = graph.resample(
+        x, fe::graph::Resample_attributes().set_generate_index(max_pool)
+            .set_resampling_mode(mode)
+            .set_padding_mode(max_pool ? fe::PaddingMode_t::NEG_INF_PAD : fe::PaddingMode_t::ZERO_PAD)
+            .set_window({2, 2, 2}).set_stride({1, 2, 2})
+            .set_pre_padding({1, 1, 0}).set_post_padding({0, 0, 0}));
+    y->set_output(true);
+    if (max_pool)
+        indices->set_output(true).set_data_type(fe::DataType_t::INT8);
+    check(graph.validate());
+    if (y->get_dim() != std::vector<int64_t>{1, C, D, OH, OW} ||
+        y->get_stride() != std::vector<int64_t>{output_span, 1, OH * OW * C, OW * C, C})
+        throw std::runtime_error("unexpected inferred volumetric Resample layout");
+    check(graph.build_operation_graph(handle.value));
+    check(graph.create_execution_plans({fe::HeurMode_t::A}));
+    check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
+    int64_t workspace_bytes = 0;
+    check(graph.get_workspace_size(workspace_bytes));
+    if (workspace_bytes != 0)
+        throw std::runtime_error("unexpected volumetric Resample workspace");
+
+    std::array<float, input_span> input{};
+    std::array<float, output_span> output{};
+    std::array<int8_t, output_span> index_values{};
+    std::array<uint16_t, input_span> input16{};
+    std::array<uint16_t, output_span> output16{};
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = static_cast<float>(static_cast<int>((i * 3) % 13) - 6);
+        if (narrow)
+            input16[i] = cudnn_test_encode16(type, input[i]);
+    }
+    const size_t input_bytes = narrow ? sizeof(input16) : sizeof(input);
+    const size_t output_bytes = narrow ? sizeof(output16) : sizeof(output);
+    Buffer d_input(input_bytes), d_output(output_bytes);
+    Buffer d_index(max_pool ? sizeof(index_values) : 0);
+    const void *upload = narrow ? static_cast<const void *>(input16.data()) : input.data();
+    check(cudaMemcpy(d_input.ptr, upload, input_bytes, cudaMemcpyHostToDevice));
+    std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void *> bindings{
+        {x, d_input.ptr}, {y, d_output.ptr}};
+    if (max_pool)
+        bindings.emplace(indices, d_index.ptr);
+    check(graph.execute(handle.value, bindings, nullptr));
+    void *download = narrow ? static_cast<void *>(output16.data()) : output.data();
+    check(cudaMemcpy(download, d_output.ptr, output_bytes, cudaMemcpyDeviceToHost));
+    if (max_pool)
+        check(cudaMemcpy(index_values.data(), d_index.ptr, sizeof(index_values), cudaMemcpyDeviceToHost));
+
+    for (int d = 0; d < D; ++d)
+        for (int h = 0; h < OH; ++h)
+            for (int w = 0; w < OW; ++w)
+                for (int c = 0; c < C; ++c) {
+                    float maximum = -INFINITY;
+                    int winner = -1, count = 0;
+                    double sum = 0;
+                    for (int kd = 0; kd < 2; ++kd)
+                        for (int kh = 0; kh < 2; ++kh)
+                            for (int kw = 0; kw < 2; ++kw) {
+                                const int id = d + kd - 1, ih = h * 2 + kh - 1, iw = w * 2 + kw;
+                                if (id < 0 || ih < 0)
+                                    continue;
+                                const float value = input[id * 36 + ih * 10 + iw * 2 + c];
+                                if (value > maximum) {
+                                    winner = (kd * 2 + kh) * 2 + kw;
+                                    maximum = value;
+                                }
+                                sum += value;
+                                ++count;
+                            }
+                    const int divisor = mode == fe::ResampleMode_t::AVGPOOL_INCLUDE_PADDING ? 8 : count;
+                    const float expected = max_pool ? maximum : static_cast<float>(sum / divisor);
+                    const int offset = ((d * OH + h) * OW + w) * C + c;
+                    const bool matches = narrow
+                        ? output16[offset] == cudnn_test_encode16(type, expected)
+                        : std::fabs(output[offset] - expected) <= 1e-6f;
+                    if (!matches || (max_pool && index_values[offset] != winner))
+                        throw std::runtime_error("cuDNN Frontend volumetric Resample disagrees with CPU oracle");
+                }
+    const char *format = type == CUDNN_DATA_HALF ? "FP16" :
+                         type == CUDNN_DATA_BFLOAT16 ? "BF16" : "FP32";
+    std::printf("PASS cuDNN Frontend 3D Resample %s mode %d, %d outputs%s\n",
+                format, static_cast<int>(mode), output_span, max_pool ? " and 24 indices" : "");
+}
+
 void run() {
     open_libraries();
     Handle handle;
@@ -715,6 +811,11 @@ void run() {
         run_resample(handle, cudnn_frontend::ResampleMode_t::MAXPOOL, type);
         run_resample(handle, cudnn_frontend::ResampleMode_t::AVGPOOL_INCLUDE_PADDING, type);
         run_resample(handle, cudnn_frontend::ResampleMode_t::AVGPOOL_EXCLUDE_PADDING, type);
+    }
+    for (const auto type : {CUDNN_DATA_FLOAT, CUDNN_DATA_HALF, CUDNN_DATA_BFLOAT16}) {
+        run_resample_volume(handle, type, cudnn_frontend::ResampleMode_t::MAXPOOL);
+        run_resample_volume(handle, type, cudnn_frontend::ResampleMode_t::AVGPOOL_INCLUDE_PADDING);
+        run_resample_volume(handle, type, cudnn_frontend::ResampleMode_t::AVGPOOL_EXCLUDE_PADDING);
     }
     run_batched_projection(handle);
     run_batchnorm_inference(handle, true);

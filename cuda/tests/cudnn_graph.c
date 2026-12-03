@@ -2888,8 +2888,358 @@ cleanup:
     return passed;
 }
 
+enum { VolumeSpan = 256 };
+enum { VolumeX = 0, VolumeY, VolumeDY, VolumeDX, VolumeIndex, VolumeBindings };
+
+typedef struct VolumeSpec {
+    int x[5], y[5], xs[5], ys[5], is[5];
+    int window[3], pre[3], post[3], steps[3];
+} VolumeSpec;
+
+static size_t volume_offset(const int strides[5], int c, int d, int h, int w)
+{
+    return (size_t)(c * strides[1] + d * strides[2] + h * strides[3] + w * strides[4]);
+}
+
+static void volume_reference(const VolumeSpec *spec, cudnnResampleMode_t mode,
+                             const float *x, const float *dy, float *y, float *dx,
+                             int8_t *indices)
+{
+    double gradients[VolumeSpan] = {0};
+    const int wd = spec->window[0], wh = spec->window[1], ww = spec->window[2];
+    for (int c = 0; c < spec->y[1]; ++c)
+        for (int d = 0; d < spec->y[2]; ++d)
+            for (int h = 0; h < spec->y[3]; ++h)
+                for (int w = 0; w < spec->y[4]; ++w) {
+                    const int d0 = d * spec->steps[0] - spec->pre[0];
+                    const int h0 = h * spec->steps[1] - spec->pre[1];
+                    const int w0 = w * spec->steps[2] - spec->pre[2];
+                    const size_t out = volume_offset(spec->ys, c, d, h, w);
+                    float best = -INFINITY;
+                    double sum = 0;
+                    int winner = -1, count = 0;
+                    size_t offsets[12], winner_offset = 0;
+                    for (int kd = 0; kd < wd; ++kd)
+                        for (int kh = 0; kh < wh; ++kh)
+                            for (int kw = 0; kw < ww; ++kw) {
+                                int id = d0 + kd, ih = h0 + kh, iw = w0 + kw;
+                                if (id < 0 || id >= spec->x[2] || ih < 0 || ih >= spec->x[3] ||
+                                    iw < 0 || iw >= spec->x[4])
+                                    continue;
+                                const size_t at = volume_offset(spec->xs, c, id, ih, iw);
+                                offsets[count++] = at;
+                                sum += x[at];
+                                if (winner < 0 || x[at] > best) {
+                                    best = x[at];
+                                    winner = (kd * wh + kh) * ww + kw;
+                                    winner_offset = at;
+                                }
+                            }
+                    if (mode == CUDNN_RESAMPLE_MAXPOOL) {
+                        y[out] = best;
+                        indices[volume_offset(spec->is, c, d, h, w)] = (int8_t)winner;
+                        if (winner >= 0)
+                            gradients[winner_offset] += dy[out];
+                    } else {
+                        const double divisor = mode == CUDNN_RESAMPLE_AVGPOOL_INCLUDE_PADDING
+                            ? wd * wh * ww : count;
+                        y[out] = (float)(sum / divisor);
+                        for (int i = 0; i < count; ++i)
+                            gradients[offsets[i]] += dy[out] / divisor;
+                    }
+                }
+    for (int c = 0; c < spec->x[1]; ++c)
+        for (int d = 0; d < spec->x[2]; ++d)
+            for (int h = 0; h < spec->x[3]; ++h)
+                for (int w = 0; w < spec->x[4]; ++w) {
+                    size_t at = volume_offset(spec->xs, c, d, h, w);
+                    dx[at] = (float)gradients[at];
+                }
+}
+
+static int make_volume_plan(GraphResources *resources, cudnnHandle_t handle,
+                            const VolumeSpec *spec, cudnnDataType_t type,
+                            cudnnResampleMode_t mode, int64_t uids[VolumeBindings],
+                            cudnnBackendDescriptor_t *plan)
+{
+    cudnnBackendDescriptor_t tensors[VolumeBindings] = {0};
+    const int index = mode == CUDNN_RESAMPLE_MAXPOOL;
+    const int64_t alignment = type == CUDNN_DATA_FLOAT ? 4 : 2;
+    for (int i = 0; i < VolumeBindings; ++i) {
+        if (i == VolumeIndex && !index)
+            continue;
+        const bool input = i == VolumeX || i == VolumeDX;
+        const int *shape = input ? spec->x : spec->y;
+        const int *strides = input ? spec->xs : i == VolumeIndex ? spec->is : spec->ys;
+        int64_t dimensions[5], steps[5];
+        for (int axis = 0; axis < 5; ++axis) {
+            dimensions[axis] = shape[axis];
+            steps[axis] = strides[axis];
+        }
+        tensors[i] = make_tensor_typed(resources, uids[i], dimensions, steps, 5, false,
+                                        i == VolumeIndex ? CUDNN_DATA_INT8 : type,
+                                        i == VolumeIndex ? 1 : alignment);
+        if (!tensors[i])
+            return 0;
+    }
+
+    cudnnBackendDescriptor_t resample = NULL, fwd = NULL, bwd = NULL, graph = NULL;
+    int64_t spatial_rank = 3;
+    int64_t window[3], pre[3], post[3], stride[3];
+    for (int axis = 0; axis < 3; ++axis) {
+        window[axis] = spec->window[axis];
+        pre[axis] = spec->pre[axis];
+        post[axis] = spec->post[axis];
+        stride[axis] = spec->steps[axis];
+    }
+    cudnnPaddingMode_t padding = index ? CUDNN_NEG_INF_PAD : CUDNN_ZERO_PAD;
+    CHECK_CUDNN(create_descriptor(resources, CUDNN_BACKEND_RESAMPLE_DESCRIPTOR, &resample));
+    SET_ATTRIBUTE(resample, CUDNN_ATTR_RESAMPLE_MODE, CUDNN_TYPE_RESAMPLE_MODE, 1, &mode);
+    SET_ATTRIBUTE(resample, CUDNN_ATTR_RESAMPLE_PADDING_MODE, CUDNN_TYPE_PADDING_MODE, 1, &padding);
+    SET_ATTRIBUTE(resample, CUDNN_ATTR_RESAMPLE_SPATIAL_DIMS, CUDNN_TYPE_INT64, 1, &spatial_rank);
+    SET_ATTRIBUTE(resample, CUDNN_ATTR_RESAMPLE_WINDOW_DIMS, CUDNN_TYPE_INT64, 3, window);
+    SET_ATTRIBUTE(resample, CUDNN_ATTR_RESAMPLE_PRE_PADDINGS, CUDNN_TYPE_INT64, 3, pre);
+    SET_ATTRIBUTE(resample, CUDNN_ATTR_RESAMPLE_POST_PADDINGS, CUDNN_TYPE_INT64, 3, post);
+    SET_ATTRIBUTE(resample, CUDNN_ATTR_RESAMPLE_STRIDES, CUDNN_TYPE_INT64, 3, stride);
+    FINALIZE(resample);
+
+    CHECK_CUDNN(create_descriptor(resources, CUDNN_BACKEND_OPERATION_RESAMPLE_FWD_DESCRIPTOR, &fwd));
+    CHECK_CUDNN(create_descriptor(resources, CUDNN_BACKEND_OPERATION_RESAMPLE_BWD_DESCRIPTOR, &bwd));
+    SET_ATTRIBUTE(fwd, CUDNN_ATTR_OPERATION_RESAMPLE_FWD_DESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &resample);
+    SET_ATTRIBUTE(fwd, CUDNN_ATTR_OPERATION_RESAMPLE_FWD_XDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[VolumeX]);
+    SET_ATTRIBUTE(fwd, CUDNN_ATTR_OPERATION_RESAMPLE_FWD_YDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[VolumeY]);
+    SET_ATTRIBUTE(bwd, CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &resample);
+    SET_ATTRIBUTE(bwd, CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DYDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[VolumeDY]);
+    SET_ATTRIBUTE(bwd, CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DXDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[VolumeDX]);
+    if (index) {
+        SET_ATTRIBUTE(fwd, CUDNN_ATTR_OPERATION_RESAMPLE_FWD_IDXDESC,
+                      CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[VolumeIndex]);
+        SET_ATTRIBUTE(bwd, CUDNN_ATTR_OPERATION_RESAMPLE_BWD_IDXDESC,
+                      CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[VolumeIndex]);
+    }
+    FINALIZE(fwd);
+    FINALIZE(bwd);
+    CHECK_CUDNN(create_descriptor(resources, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, &graph));
+    cudnnBackendDescriptor_t operations[] = {bwd, fwd};
+    SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_HANDLE, CUDNN_TYPE_HANDLE, 1, &handle);
+    SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_OPS, CUDNN_TYPE_BACKEND_DESCRIPTOR, 2, operations);
+    FINALIZE(graph);
+    size_t workspace;
+    CHECK_CUDNN(create_engine_zero_plan(resources, handle, graph, plan, &workspace));
+    return workspace == 0;
+cleanup:
+    return 0;
+}
+
+static int run_pooling_volume(cudnnHandle_t handle, cudaStream_t stream,
+                               cudnnDataType_t type, cudnnResampleMode_t mode,
+                               bool backend)
+{
+    const bool packed = type != CUDNN_DATA_BFLOAT16 && !backend;
+    const cudnnTensorFormat_t format = type == CUDNN_DATA_HALF
+        ? CUDNN_TENSOR_NHWC : CUDNN_TENSOR_NCHW;
+    const bool max = mode == CUDNN_RESAMPLE_MAXPOOL;
+    const bool small = type != CUDNN_DATA_FLOAT;
+    const bool indexed = backend && max;
+    const size_t bytes = VolumeSpan * (small ? sizeof(uint16_t) : sizeof(float));
+    const int64_t count = indexed ? VolumeBindings : VolumeIndex;
+    VolumeSpec spec = {
+        .x = {1, 2, 3, 4, 5}, .y = {1, 2, backend ? 3 : 4, 2, 3},
+        .xs = {256, 1, 66, 14, 2}, .ys = {128, 1, 22, 8, 2}, .is = {128, 1, 26, 9, 2},
+        .window = {2, 2, 3}, .pre = {1, 0, 1}, .post = {backend ? 0 : 1, 0, 1},
+        .steps = {1, 2, 2}
+    };
+    if (packed) {
+        const int xs[] = {120, 60, 20, 5, 1}, ys[] = {48, 24, 6, 3, 1};
+        const int xs_last[] = {120, 1, 40, 10, 2}, ys_last[] = {48, 1, 12, 6, 2};
+        memcpy(spec.xs, format == CUDNN_TENSOR_NHWC ? xs_last : xs, sizeof(xs));
+        memcpy(spec.ys, format == CUDNN_TENSOR_NHWC ? ys_last : ys, sizeof(ys));
+    }
+    GraphResources resources = {0};
+    cudnnPoolingDescriptor_t pool = NULL;
+    cudnnTensorDescriptor_t tensor[VolumeIndex] = {0};
+    cudnnBackendDescriptor_t plan = NULL, pack = NULL;
+    cudaGraph_t captured = NULL;
+    cudaGraphExec_t exec = NULL;
+    void *device[VolumeBindings] = {0};
+    const int64_t fixed_uids[] = {901, 902, 903, 904, 905};
+    int64_t uids[VolumeBindings];
+    memcpy(uids, fixed_uids, sizeof(uids));
+    float source[VolumeIndex][VolumeSpan], expected_y[VolumeSpan], expected_dx[VolumeSpan];
+    uint16_t encoded[VolumeIndex][VolumeSpan], narrow[VolumeSpan];
+    int8_t expected_index[VolumeSpan], indices[VolumeSpan];
+    float actual[VolumeSpan];
+    const float sentinel = -123.0f;
+    int result = 0;
+    CHECK_CUDNN(cudnnSetStream(handle, stream));
+    for (int64_t i = 0; i < count; ++i)
+        CHECK_CUDA(cudaMalloc(&device[i], i == VolumeIndex ? sizeof(indices) : bytes));
+    if (backend) {
+        if (!make_volume_plan(&resources, handle, &spec, type, mode, uids, &plan))
+            goto cleanup;
+        CHECK_CUDNN(create_graph_variant_pack(&resources, uids, device, count, NULL, &pack));
+    } else {
+        const cudnnPoolingMode_t legacy_mode = max ? CUDNN_POOLING_MAX_DETERMINISTIC :
+            mode == CUDNN_RESAMPLE_AVGPOOL_INCLUDE_PADDING ? CUDNN_POOLING_AVERAGE_COUNT_INCLUDE_PADDING :
+                                                               CUDNN_POOLING_AVERAGE_COUNT_EXCLUDE_PADDING;
+        CHECK_CUDNN(cudnnCreatePoolingDescriptor(&pool));
+        CHECK_CUDNN(cudnnSetPoolingNdDescriptor(pool, legacy_mode, CUDNN_NOT_PROPAGATE_NAN,
+                                               3, spec.window, spec.pre, spec.steps));
+        for (int i = 0; i < VolumeIndex; ++i) {
+            const bool input = i == VolumeX || i == VolumeDX;
+            const int *dims = input ? spec.x : spec.y, *strides = input ? spec.xs : spec.ys;
+            CHECK_CUDNN(cudnnCreateTensorDescriptor(&tensor[i]));
+            if (packed) {
+                CHECK_CUDNN(cudnnSetTensorNdDescriptorEx(tensor[i], format, type, 5, dims));
+            } else {
+                CHECK_CUDNN(cudnnSetTensorNdDescriptor(tensor[i], type, 5, dims, strides));
+            }
+            cudnnDataType_t actual_type;
+            int rank, dims_read[5], strides_read[5];
+            CHECK_CUDNN(cudnnGetTensorNdDescriptor(tensor[i], 5, &actual_type, &rank, dims_read, strides_read));
+            if (rank != 5 || actual_type != type || memcmp(dims_read, dims, sizeof(dims_read)) ||
+                memcmp(strides_read, strides, sizeof(strides_read)))
+                goto cleanup;
+            size_t reported_bytes;
+            CHECK_CUDNN(cudnnGetTensorSizeInBytes(tensor[i], &reported_bytes));
+            size_t elements = volume_offset(strides, dims[1] - 1, dims[2] - 1, dims[3] - 1, dims[4] - 1) + 1;
+            if (reported_bytes != elements * (small ? sizeof(uint16_t) : sizeof(float)))
+                goto cleanup;
+        }
+        int output[5], rank, win[3], pad[3], steps[3];
+        cudnnPoolingMode_t returned_mode;
+        cudnnNanPropagation_t returned_nan;
+        int rejected[4] = {17, 17, 17, 17};
+        if (cudnnGetTensor4dDescriptor(tensor[VolumeX], NULL, NULL, NULL, NULL, NULL,
+                                      NULL, NULL, NULL, NULL) != CUDNN_STATUS_BAD_PARAM ||
+            cudnnGetPoolingNdForwardOutputDim(pool, tensor[VolumeX], 4, rejected) != CUDNN_STATUS_BAD_PARAM)
+            goto cleanup;
+        for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); ++i)
+            if (rejected[i] != 17)
+                goto cleanup;
+        CHECK_CUDNN(cudnnGetPoolingNdForwardOutputDim(pool, tensor[VolumeX], 5, output));
+        CHECK_CUDNN(cudnnGetPoolingNdDescriptor(pool, 3, &returned_mode, &returned_nan,
+                                               &rank, win, pad, steps));
+        if (memcmp(output, spec.y, sizeof(output)) || rank != 3 || returned_mode != legacy_mode ||
+            returned_nan != CUDNN_NOT_PROPAGATE_NAN || memcmp(win, spec.window, sizeof(win)) ||
+            memcmp(pad, spec.pre, sizeof(pad)) || memcmp(steps, spec.steps, sizeof(steps)))
+            goto cleanup;
+    }
+
+    for (int run = 0; run < (indexed ? 2 : 1); ++run) {
+        for (size_t i = 0; i < VolumeSpan; ++i) {
+            source[VolumeX][i] = (float)((int)((i * 7 + run) % 17) - 10) * 0.5f;
+            source[VolumeDY][i] = (float)((int)(i % 11) - 5) * 0.25f;
+            source[VolumeY][i] = source[VolumeDX][i] = expected_y[i] = expected_dx[i] = sentinel;
+            expected_index[i] = indices[i] = -93;
+        }
+        volume_reference(&spec, mode, source[VolumeX], source[VolumeDY], expected_y, expected_dx, expected_index);
+        for (size_t i = 0; i < VolumeIndex; ++i) {
+            const void *upload = source[i];
+            if (small) {
+                for (size_t j = 0; j < VolumeSpan; ++j)
+                    encoded[i][j] = cudnn_test_encode16(type, source[i][j]);
+                upload = encoded[i];
+            }
+            CHECK_CUDA(cudaMemcpy(device[i], upload, bytes, cudaMemcpyHostToDevice));
+        }
+        if (indexed)
+            CHECK_CUDA(cudaMemcpy(device[VolumeIndex], indices, sizeof(indices), cudaMemcpyHostToDevice));
+
+        if (!backend) {
+            const float one = 1, zero = 0;
+            CHECK_CUDNN(cudnnPoolingForward(handle, pool, &one, tensor[VolumeX], device[VolumeX], &zero,
+                                            tensor[VolumeY], device[VolumeY]));
+            CHECK_CUDNN(cudnnPoolingBackward(handle, pool, &one, tensor[VolumeY], device[VolumeY],
+                                              tensor[VolumeDY], device[VolumeDY], tensor[VolumeX],
+                                              device[VolumeX], &zero, tensor[VolumeDX], device[VolumeDX]));
+        } else if (run == 0) {
+            CHECK_CUDNN(cudnnBackendExecute(handle, plan, pack));
+        } else {
+            CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+            CHECK_CUDNN(cudnnBackendExecute(handle, plan, pack));
+            CHECK_CUDA(cudaStreamEndCapture(stream, &captured));
+            CHECK_CUDA(cudaGraphInstantiateWithFlags(&exec, captured, 0));
+            CHECK_CUDA(cudaGraphLaunch(exec, stream));
+        }
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        const float *wants[] = {expected_y, expected_dx};
+        for (int output = 0; output < 2; ++output) {
+            const int binding = output == 0 ? VolumeY : VolumeDX;
+            CHECK_CUDA(cudaMemcpy(small ? (void *)narrow : (void *)actual, device[binding],
+                                  bytes, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < VolumeSpan; ++i) {
+                bool equal = small ? narrow[i] == cudnn_test_encode16(type, wants[output][i])
+                                   : fabsf(actual[i] - wants[output][i]) <= 1e-6f;
+                if (!equal) {
+                    float value = small ? cudnn_test_decode16(type, narrow[i]) : actual[i];
+                    fprintf(stderr, "3D pooling output %d offset %zu was %.9g, expected %.9g\n",
+                            binding, i, value, wants[output][i]);
+                    goto cleanup;
+                }
+            }
+        }
+        if (indexed) {
+            CHECK_CUDA(cudaMemcpy(indices, device[VolumeIndex], sizeof(indices), cudaMemcpyDeviceToHost));
+            if (memcmp(indices, expected_index, sizeof(indices)) != 0)
+                goto cleanup;
+        }
+    }
+    const char *precision = type == CUDNN_DATA_HALF ? "FP16" :
+                            type == CUDNN_DATA_BFLOAT16 ? "BF16" : "FP32";
+    printf("PASS cuDNN 3D pooling %s %s mode %d, %d outputs and gradients%s\n",
+           backend ? "Backend" : "legacy", precision, mode,
+           (120 + (backend ? 36 : 48)) * (indexed ? 2 : 1),
+           indexed ? ", indices and CUDA Graph replay" : "");
+    result = 1;
+cleanup:
+    if (!result)
+        fprintf(stderr, "3D pooling failed for API %d type %d mode %d\n", backend, type, mode);
+    if (exec)
+        (void)cudaGraphExecDestroy(exec);
+    if (captured)
+        (void)cudaGraphDestroy(captured);
+    for (int64_t i = 0; i < count; ++i)
+        (void)cudaFree(device[i]);
+    for (int i = 0; i < VolumeIndex; ++i)
+        if (tensor[i])
+            (void)cudnnDestroyTensorDescriptor(tensor[i]);
+    if (pool)
+        (void)cudnnDestroyPoolingDescriptor(pool);
+    destroy_descriptors(&resources);
+    return result;
+}
+
+static int test_pooling_volumes(void)
+{
+    cudnnHandle_t handle = NULL;
+    cudaStream_t stream = NULL;
+    int passed = 0;
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CHECK_CUDNN(cudnnCreate(&handle));
+    const cudnnDataType_t types[] = {CUDNN_DATA_FLOAT, CUDNN_DATA_HALF, CUDNN_DATA_BFLOAT16};
+    const cudnnResampleMode_t modes[] = {
+        CUDNN_RESAMPLE_MAXPOOL, CUDNN_RESAMPLE_AVGPOOL_INCLUDE_PADDING,
+        CUDNN_RESAMPLE_AVGPOOL_EXCLUDE_PADDING};
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i)
+        for (size_t j = 0; j < sizeof(modes) / sizeof(modes[0]); ++j)
+            if (!run_pooling_volume(handle, stream, types[i], modes[j], false) ||
+                !run_pooling_volume(handle, stream, types[i], modes[j], true))
+                goto cleanup;
+    passed = 1;
+cleanup:
+    if (handle)
+        (void)cudnnDestroy(handle);
+    if (stream)
+        (void)cudaStreamDestroy(stream);
+    return passed;
+}
+
 int main(void)
 {
+    if (!test_pooling_volumes())
+        return 1;
+
     if (!run_resample_graph(CUDNN_DATA_FLOAT, CUDNN_RESAMPLE_MAXPOOL, 1, true) ||
         !run_resample_graph(CUDNN_DATA_FLOAT, CUDNN_RESAMPLE_MAXPOOL, 4, false) ||
         !run_resample_graph(CUDNN_DATA_FLOAT, CUDNN_RESAMPLE_MAXPOOL, 8, false) ||

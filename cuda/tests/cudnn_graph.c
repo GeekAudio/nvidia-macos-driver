@@ -2428,6 +2428,126 @@ cleanup:
     return passed;
 }
 
+static int run_batchnorm_backward_recompute(void)
+{
+    GraphResources resources = {0};
+    cudnnHandle_t handle = NULL;
+    cudaStream_t stream = NULL;
+    cudnnBackendDescriptor_t op = NULL, graph = NULL, plan = NULL, pack = NULL;
+    enum { x, dy, scale, dx, dscale, dbias, epsilon, tensor_count };
+    const int64_t uids[tensor_count] = {1001, 1003, 1005, 1007, 1009, 1011, 1013};
+    const int64_t dims[] = {1, 2, 1, 4}, stride[] = {8, 4, 4, 1};
+    const int64_t params[] = {1, 2, 1, 1}, param_stride[] = {2, 1, 1, 1};
+    const int64_t one = 1, scalar_uid = uids[epsilon];
+    const bool by_value = true;
+    const cudnnDataType_t type = CUDNN_DATA_FLOAT;
+    const float initial[epsilon][8] = {
+        {-2, 1, 3, -3, -1, 2, 4, 0}, {1, -2, .5, 4, -2, 4, .5, 1},
+        {2, -.5}, {0}, {0}, {0}};
+    void *pointers[tensor_count] = {0};
+    cudnnBackendDescriptor_t tensors[tensor_count] = {0};
+    float eps = 0.125f;
+    size_t workspace_size = 0;
+    int passed = 0;
+
+    CHECK_CUDNN(cudnnCreate(&handle));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CHECK_CUDNN(cudnnSetStream(handle, stream));
+    for (int i = 0; i < epsilon; ++i) {
+        const bool data = i == x || i == dy || i == dx;
+        tensors[i] = make_tensor_ranked(&resources, uids[i], data ? dims : params,
+                                        data ? stride : param_stride, 4, false);
+        if (!tensors[i])
+            goto cleanup;
+        CHECK_CUDA(cudaMalloc(&pointers[i], sizeof(initial[i])));
+        CHECK_CUDA(cudaMemcpy(pointers[i], initial[i], sizeof(initial[i]), cudaMemcpyHostToDevice));
+    }
+    CHECK_CUDNN(create_descriptor(&resources, CUDNN_BACKEND_TENSOR_DESCRIPTOR, &tensors[epsilon]));
+    SET_ATTRIBUTE(tensors[epsilon], CUDNN_ATTR_TENSOR_UNIQUE_ID, CUDNN_TYPE_INT64, 1, &scalar_uid);
+    SET_ATTRIBUTE(tensors[epsilon], CUDNN_ATTR_TENSOR_DIMENSIONS, CUDNN_TYPE_INT64, 1, &one);
+    SET_ATTRIBUTE(tensors[epsilon], CUDNN_ATTR_TENSOR_STRIDES, CUDNN_TYPE_INT64, 1, &one);
+    SET_ATTRIBUTE(tensors[epsilon], CUDNN_ATTR_TENSOR_DATA_TYPE, CUDNN_TYPE_DATA_TYPE, 1, &type);
+    SET_ATTRIBUTE(tensors[epsilon], CUDNN_ATTR_TENSOR_IS_BY_VALUE, CUDNN_TYPE_BOOLEAN, 1, &by_value);
+    FINALIZE(tensors[epsilon]);
+    pointers[epsilon] = &eps;
+
+    CHECK_CUDNN(create_descriptor(&resources, CUDNN_BACKEND_OPERATION_NORM_BACKWARD_DESCRIPTOR, &op));
+    const cudnnBackendNormMode_t mode = CUDNN_BATCH_NORM;
+    SET_ATTRIBUTE(op, CUDNN_ATTR_OPERATION_NORM_BWD_MODE, CUDNN_TYPE_NORM_MODE, 1, &mode);
+    const cudnnBackendAttributeName_t attributes[] = {
+        CUDNN_ATTR_OPERATION_NORM_BWD_XDESC, CUDNN_ATTR_OPERATION_NORM_BWD_DYDESC,
+        CUDNN_ATTR_OPERATION_NORM_BWD_SCALE_DESC, CUDNN_ATTR_OPERATION_NORM_BWD_DXDESC,
+        CUDNN_ATTR_OPERATION_NORM_BWD_DSCALE_DESC, CUDNN_ATTR_OPERATION_NORM_BWD_DBIAS_DESC};
+    for (size_t i = 0; i < sizeof(attributes) / sizeof(attributes[0]); ++i)
+        SET_ATTRIBUTE(op, attributes[i], CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[i]);
+    if (cudnnBackendFinalize(op) != CUDNN_STATUS_BAD_PARAM)
+        goto cleanup;
+    SET_ATTRIBUTE(op, CUDNN_ATTR_OPERATION_NORM_BWD_EPSILON_DESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1,
+                  &tensors[epsilon]);
+    FINALIZE(op);
+
+    CHECK_CUDNN(create_descriptor(&resources, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, &graph));
+    SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_OPS, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &op);
+    SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_HANDLE, CUDNN_TYPE_HANDLE, 1, &handle);
+    FINALIZE(graph);
+    CHECK_CUDNN(create_engine_zero_plan(&resources, handle, graph, &plan, &workspace_size));
+    if (workspace_size != 0)
+        goto cleanup;
+    CHECK_CUDNN(create_graph_variant_pack(&resources, uids, pointers, tensor_count, NULL, &pack));
+    eps = -0.125f;
+    if (cudnnBackendExecute(handle, plan, pack) != CUDNN_STATUS_BAD_PARAM ||
+        !device_buffer_matches_host(pointers[dx], initial[dx], 8, "invalid epsilon dx"))
+        goto cleanup;
+    eps = 0.125f;
+    CHECK_CUDNN(cudnnBackendExecute(handle, plan, pack));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    float expected_dx[8], expected_scale[8] = {0}, expected_bias[8] = {0};
+    for (int c = 0; c < 2; ++c) {
+        const int start = 4 * c;
+        double mean = 0, variance = 0;
+        for (int i = start; i < start + 4; ++i)
+            mean += initial[x][i] / 4.0;
+        for (int i = start; i < start + 4; ++i) {
+            const double delta = initial[x][i] - mean;
+            variance += delta * delta / 4.0;
+        }
+        const double inverse = 1 / sqrt(variance + eps);
+        double sd = 0, sb = 0;
+        for (int i = start; i < start + 4; ++i) {
+            sd += initial[dy][i] * (initial[x][i] - mean) * inverse;
+            sb += initial[dy][i];
+        }
+        expected_scale[c] = (float)sd;
+        expected_bias[c] = (float)sb;
+        for (int i = start; i < start + 4; ++i) {
+            const double normalized = (initial[x][i] - mean) * inverse;
+            expected_dx[i] = (float)(initial[scale][c] * inverse *
+                                    (initial[dy][i] - (sb + normalized * sd) / 4));
+        }
+    }
+
+    const float *expected[] = {expected_dx, expected_scale, expected_bias};
+    for (int j = 0; j < 3; ++j) {
+        float actual[8];
+        CHECK_CUDA(cudaMemcpy(actual, pointers[dx + j], sizeof(actual), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < 8; ++i)
+            if (!(fabsf(actual[i] - expected[j][i]) <= 1e-6f))
+                goto cleanup;
+    }
+    puts("PASS cuDNN Backend batchnorm backward without saved statistics, 12 gradients");
+    passed = 1;
+cleanup:
+    destroy_descriptors(&resources);
+    if (handle) cudnnDestroy(handle);
+    if (stream) cudaStreamDestroy(stream);
+    for (int i = 0; i < epsilon; ++i)
+        if (pointers[i]) cudaFree(pointers[i]);
+    if (!passed)
+        fprintf(stderr, "batchnorm backward recompute test failed\n");
+    return passed;
+}
+
 int main(void)
 {
     static const MatmulCase rank2_matmul = {
@@ -2490,6 +2610,7 @@ int main(void)
     };
 
     if (!run_batchnorm_graph() ||
+        !run_batchnorm_backward_recompute() ||
         !run_fused_conv_bias_relu() ||
         !run_backward_graph_case(true) ||
         !run_backward_graph_case(false) ||

@@ -377,6 +377,13 @@ void run_batchnorm_training(Handle &handle, bool running) {
         options.set_previous_running_stats(previous_mean, previous_variance, momentum);
     auto [y, mean, inverse, next_mean, next_variance] = graph.batchnorm(x, scale, bias, options);
     y->set_output(true).set_dim(dims).set_stride(y_strides);
+    auto dy_tensor = graph.tensor(Tensor().set_name("upstream_gradient").set_dim(dims).set_stride(y_strides));
+    auto backward = fe::graph::Batchnorm_backward_attributes().set_name("training_backward")
+        .set_saved_mean_and_inv_variance(mean, inverse);
+    auto [dx_output, dscale_output, dbias_output] = graph.batchnorm_backward(dy_tensor, x, scale, backward);
+    dx_output->set_output(true).set_dim(dims).set_stride(x_strides);
+    dscale_output->set_output(true).set_dim(pdims).set_stride(parameter_stride(3));
+    dbias_output->set_output(true).set_dim(pdims).set_stride(parameter_stride(7));
     std::shared_ptr<Tensor> replay;
     if (running) {
         mean->set_output(true).set_dim(pdims).set_stride(parameter_stride(4));
@@ -404,16 +411,22 @@ void run_batchnorm_training(Handle &handle, bool running) {
     const size_t spatial = elements / 6, samples = spatial * 2;
     auto channel = [spatial](size_t index) { return (index / spatial) % 3; };
     std::vector<float> inputs(elements);
+    std::vector<float> upstream(elements + 2 * padding, guard);
+    for (size_t i = 0; i < elements; ++i)
+        upstream[padding + i] = (static_cast<int>((i * 7) % 29) - 14) * 0.03125f;
+    auto x_offset = [&](size_t index) {
+        size_t offset = padding;
+        for (size_t axis = dims.size(); axis-- > 0;) {
+            offset += (index % dims[axis]) * x_strides[axis];
+            index /= dims[axis];
+        }
+        return offset;
+    };
     std::array<double, 3> means{}, variances{};
     for (size_t i = 0; i < elements; ++i) {
         const size_t c = channel(i);
         inputs[i] = (static_cast<int>((i * 19) % 43) - 21) * 0.125f + static_cast<float>(c);
-        size_t offset = padding, remaining = i;
-        for (size_t axis = dims.size(); axis-- > 0;) {
-            offset += (remaining % dims[axis]) * x_strides[axis];
-            remaining /= dims[axis];
-        }
-        host_x[offset] = inputs[i];
+        host_x[x_offset(i)] = inputs[i];
         means[c] += inputs[i] / static_cast<double>(samples);
     }
     for (size_t i = 0; i < elements; ++i) {
@@ -423,6 +436,10 @@ void run_batchnorm_training(Handle &handle, bool running) {
     }
 
     Buffer dx(sizeof(host_x)), dy((elements + 2 * padding) * sizeof(float));
+    Buffer upstream_device(upstream.size() * sizeof(float)), input_gradient(sizeof(host_x));
+    Buffer scale_gradient(128), bias_gradient(128);
+    check(cudaMemcpy(upstream_device.ptr, upstream.data(),
+                     upstream.size() * sizeof(float), cudaMemcpyHostToDevice));
     Buffer replay_device(running ? (elements + 2 * padding) * sizeof(float) : 0);
     const std::array<std::shared_ptr<Tensor>, 8> parameter_tensors{
         scale, bias, previous_mean, previous_variance, mean, inverse, next_mean, next_variance};
@@ -444,6 +461,18 @@ void run_batchnorm_training(Handle &handle, bool running) {
         check(cudaMemcpy(parameters[i].ptr, initial.data(), sizeof(initial), cudaMemcpyHostToDevice));
         bindings.emplace(parameter_tensors[i], static_cast<float *>(parameters[i].ptr) + padding);
     }
+    bindings.emplace(dy_tensor, static_cast<float *>(upstream_device.ptr) + padding);
+    bindings.emplace(dx_output, static_cast<float *>(input_gradient.ptr) + padding);
+    bindings.emplace(dscale_output, static_cast<float *>(scale_gradient.ptr) + padding);
+    bindings.emplace(dbias_output, static_cast<float *>(bias_gradient.ptr) + padding);
+    std::array<float, 1024> expected_dx;
+    std::array<float, 32> expected_dscale, expected_dbias;
+    expected_dx.fill(guard);
+    expected_dscale.fill(guard);
+    expected_dbias.fill(guard);
+    check(cudaMemcpy(input_gradient.ptr, expected_dx.data(), sizeof(expected_dx), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(scale_gradient.ptr, expected_dscale.data(), sizeof(expected_dscale), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(bias_gradient.ptr, expected_dbias.data(), sizeof(expected_dbias), cudaMemcpyHostToDevice));
     float epsilon_value = 0.015625f, momentum_value = 0.25f;
     if (running) {
         bindings.emplace(epsilon, &epsilon_value);
@@ -483,6 +512,47 @@ void run_batchnorm_training(Handle &handle, bool running) {
             max_error = std::max(max_error, difference);
         }
     };
+    // Differentiate the CPU loss formed from the forward formula and upstream
+    // weights. Evaluate each channel independently to avoid cancellation from
+    // unrelated groups in the difference of two nearly equal losses.
+    const double step = 1e-5;
+    for (size_t c = 0; c < 3; ++c) {
+        std::vector<size_t> positions;
+        std::vector<double> channel_x, channel_dy;
+        for (size_t i = 0; i < elements; ++i) {
+            if (channel(i) != c) continue;
+            positions.push_back(i);
+            channel_x.push_back(inputs[i]);
+            channel_dy.push_back(upstream[padding + i]);
+        }
+        auto loss = [&](double scale_value, double bias_value) {
+            double mean_value = 0, variance_value = 0, loss_value = 0;
+            for (double value : channel_x) mean_value += value / samples;
+            for (double value : channel_x) {
+                const double delta = value - mean_value;
+                variance_value += delta * delta / samples;
+            }
+            const double deviation = std::sqrt(variance_value + epsilon_value);
+            for (size_t i = 0; i < positions.size(); ++i)
+                loss_value += channel_dy[i] *
+                    ((channel_x[i] - mean_value) / deviation * scale_value + bias_value);
+            return loss_value;
+        };
+        const double gamma = values[0][c], beta = values[1][c];
+        expected_dscale[padding + c * 3] = static_cast<float>(
+            (loss(gamma + step, beta) - loss(gamma - step, beta)) / (2 * step));
+        expected_dbias[padding + c * 7] = static_cast<float>(
+            (loss(gamma, beta + step) - loss(gamma, beta - step)) / (2 * step));
+        for (size_t i = 0; i < positions.size(); ++i) {
+            const double original = channel_x[i];
+            channel_x[i] = original + step;
+            const double plus = loss(gamma, beta);
+            channel_x[i] = original - step;
+            const double minus = loss(gamma, beta);
+            channel_x[i] = original;
+            expected_dx[x_offset(positions[i])] = static_cast<float>((plus - minus) / (2 * step));
+        }
+    }
     const std::array<float, 3> factors{0.25f, 0.0f, 1.0f};
     const size_t executions = running ? factors.size() : 1;
     for (size_t execution = 0; execution < executions; ++execution) {
@@ -495,6 +565,14 @@ void run_batchnorm_training(Handle &handle, bool running) {
         }
         check(cudaMemcpy(result.data(), dy.ptr, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
         check_output(result, expected);
+        std::array<float, 1024> actual_dx;
+        std::array<float, 32> actual_dscale, actual_dbias;
+        check(cudaMemcpy(actual_dx.data(), input_gradient.ptr, sizeof(actual_dx), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(actual_dscale.data(), scale_gradient.ptr, sizeof(actual_dscale), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(actual_dbias.data(), bias_gradient.ptr, sizeof(actual_dbias), cudaMemcpyDeviceToHost));
+        check_output(actual_dx, expected_dx);
+        check_output(actual_dscale, expected_dscale);
+        check_output(actual_dbias, expected_dbias);
         if (!running) continue;
         // Validate the consumer using saved statistics and its own output guards.
         check(cudaMemcpy(result.data(), replay_device.ptr, result.size() * sizeof(float),
@@ -515,8 +593,8 @@ void run_batchnorm_training(Handle &handle, bool running) {
             check_output(stats, reference);
         }
     }
-    std::printf("PASS NVIDIA cuDNN Frontend rank-%zu batchnorm training, %zu data values per execution, "
-                "%zu executions, max abs error %.9g, %lld workspace bytes\n", dims.size(), elements,
+    std::printf("PASS NVIDIA cuDNN Frontend rank-%zu batchnorm forward/backward, %zu data values and %zu gradients per execution, "
+                "%zu executions, max abs error %.9g, %lld workspace bytes\n", dims.size(), elements, elements + 6,
                 executions, max_error, static_cast<long long>(workspace_bytes));
 }
 

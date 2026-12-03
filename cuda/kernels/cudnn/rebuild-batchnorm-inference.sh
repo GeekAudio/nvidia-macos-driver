@@ -8,7 +8,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/nvk-batchnorm.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 case ${2:-inference} in
   inference) base=batchnorm_inference_f32; size=128 ;;
-  training) base=batchnorm_training_f32; size=272; entry_suffix=_v2 ;;
+  training) base=batchnorm_training_f32; size=272; entry_suffix=_v3 ;;
   graph) base=batchnorm_graph_f32; size=128 ;;
   *) echo "expected inference, training or graph" >&2; exit 2 ;;
 esac

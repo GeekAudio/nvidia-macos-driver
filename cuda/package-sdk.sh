@@ -986,11 +986,11 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     fail 'cuDNN batchnorm PTX/cubin ABI verification failed'
 
 bn_training_fixture="$REPO_ROOT/cuda/kernels/cudnn/batchnorm_training_f32"
-verify_nvptx_fixture "$bn_training_fixture.ptx" nvk_cudnn_batchnorm_training_f32_v2
-verify_sha256 "$bn_training_fixture.ptx" 2c64ab42c7ccb09113a6607c3835133f8a40250790ff7aeed1934e48eda4d0da
-verify_sha256 "$bn_training_fixture.sm_86.cubin" 31db3b312e73c4caf50d9db8c3aabc78bcfc77c49ed5d0c623621ea538658a11
+verify_nvptx_fixture "$bn_training_fixture.ptx" nvk_cudnn_batchnorm_training_f32_v3
+verify_sha256 "$bn_training_fixture.ptx" 06bb91bb81115c9589b92513af39470e2818f093c298f48c9e49977aa70b822f
+verify_sha256 "$bn_training_fixture.sm_86.cubin" 486ccbca37390b637c4c34bafa0a8310f05692d3075bae9f3ff05ad50cc50476
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
-    --entry nvk_cudnn_batchnorm_training_f32_v2 --parameter-size 272 \
+    --entry nvk_cudnn_batchnorm_training_f32_v3 --parameter-size 272 \
     --ptx "$bn_training_fixture.ptx" --cubin "$bn_training_fixture.sm_86.cubin" ||
     fail 'cuDNN batchnorm training PTX/cubin ABI verification failed'
 bn_graph_fixture="$REPO_ROOT/cuda/kernels/cudnn/batchnorm_graph_f32"
@@ -1214,7 +1214,7 @@ The cuDNN subset
 provides FP32 NCHW/OIHW forward convolution and backward-data / backward-filter
 operations using ALGO_1, plus FP32 softmax forward/backward for INSTANCE and
 CHANNEL modes, FP32 pooling forward/backward and FP32 rank-4 batch normalization inference and training with input and parameter gradients. The Backend API executes FP32 convolution, matrix
-multiplication, pointwise operations and batch normalization inference and training-forward graphs. See tests/cudnn_graph.c for
+multiplication, pointwise operations and batch normalization inference and training graphs. See tests/cudnn_graph.c for
 examples of batch broadcasting, pitched matrices and virtual intermediates.
 The checked-in pooling kernel rebuild script compiles and verifies its sm_86
 PTX/cubin ABI and fixture hashes. From the SDK root, supply LLVM and NVIDIA's

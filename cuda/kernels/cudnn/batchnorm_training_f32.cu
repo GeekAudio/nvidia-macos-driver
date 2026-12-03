@@ -55,7 +55,7 @@ DEVICE void update_average(float *dst, const float *prior, double statistic, dou
 }
 
 extern "C" __global__ void
-nvk_cudnn_batchnorm_training_f32_v2(nvk_cudnn_bn_training_params p) {
+nvk_cudnn_batchnorm_training_f32_v3(nvk_cudnn_bn_training_params p) {
   __attribute__((shared)) double scratch[NVK_CUDNN_BATCHNORM_BLOCK_SIZE];
   const uint64_t spatial_size = (uint64_t)p.dimensions[2] * p.dimensions[3] * p.dimensions[4];
   const uint64_t group_count = p.dimensions[1] * (p.spatial ? 1 : spatial_size);
@@ -153,8 +153,10 @@ nvk_cudnn_batchnorm_training_f32_v2(nvk_cudnn_bn_training_params p) {
       const double dscale = block_sum(scale_sum, scratch);
       const double dbias = block_sum(bias_sum, scratch);
       if (threadIdx.x == 0) {
-        blend(parameter_result + k, (float)dscale, p.alpha_parameter, p.beta_parameter);
-        blend((float *)p.dbias + k, (float)dbias, p.alpha_parameter, p.beta_parameter);
+        const uint64_t dscale_index = k + parameter.c * p.channel_stride[BN_DSCALE_STRIDE];
+        const uint64_t dbias_index = k + parameter.c * p.channel_stride[BN_DBIAS_STRIDE];
+        blend(parameter_result + dscale_index, (float)dscale, p.alpha_parameter, p.beta_parameter);
+        blend((float *)p.dbias + dbias_index, (float)dbias, p.alpha_parameter, p.beta_parameter);
       }
       const double avg_scale = dscale / (double)sample_count;
       const double avg_bias = dbias / (double)sample_count;

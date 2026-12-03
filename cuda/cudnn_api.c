@@ -1579,7 +1579,7 @@ cudnnStatus_t nvk_cudnn_batchnorm_training_prepare(cudnnHandle_t candidate) {
                                 candidates, sizeof(candidates) / sizeof(candidates[0]), true))
     return CUDNN_STATUS_NOT_SUPPORTED;
   return load_tensor_kernel(&handle->bn_training_module, &handle->bn_training_function,
-                            path, "nvk_cudnn_batchnorm_training_f32_v2");
+                            path, "nvk_cudnn_batchnorm_training_f32_v3");
 }
 
 cudnnStatus_t nvk_cudnn_graph_batchnorm_prepare(cudnnHandle_t candidate) {

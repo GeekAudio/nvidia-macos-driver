@@ -1034,6 +1034,7 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
     }
   case NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE:
   case NVK_CUDNN_GRAPH_BATCHNORM_TRAINING:
+  case NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD:
     return CUDNN_STATUS_SUCCESS; // All tensor geometry was checked at plan creation.
   case NVK_CUDNN_GRAPH_MATMUL:
     return make_matmul_arguments(node, &prepared->matmul);
@@ -1088,7 +1089,8 @@ static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
-    if (node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING) {
+    if (node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING ||
+        node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD) {
       status = nvk_cudnn_batchnorm_training_prepare(handle);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
@@ -1135,11 +1137,13 @@ static cudnnStatus_t execute_batchnorm_training(
 {
   nvk_cudnn_bn_training_params p = {
       .epsilon = prepared->epsilon, .average_factor = prepared->momentum,
-      .alpha_data = 1.0f, .spatial = 1};
+      .alpha_data = 1.0f, .alpha_parameter = 1.0f, .spatial = 1,
+      .backward = node->op_kind == NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD};
   p.x = (uintptr_t)resolve_tensor(bindings, binding_count, &node->x);
   p.output = (uintptr_t)resolve_tensor(bindings, binding_count, &node->y);
   p.scale = (uintptr_t)resolve_tensor(bindings, binding_count, &node->b);
-  p.bias_or_dscale = (uintptr_t)resolve_tensor(bindings, binding_count, &node->w);
+  p.bias_or_dscale = (uintptr_t)resolve_tensor(bindings, binding_count,
+      p.backward ? &node->normalization_dscale : &node->w);
   p.saved_mean = (uintptr_t)resolve_tensor(bindings, binding_count, &node->dx);
   p.saved_inverse = (uintptr_t)resolve_tensor(bindings, binding_count, &node->dw);
   p.previous_mean = (uintptr_t)resolve_tensor(bindings, binding_count, &node->previous_mean);
@@ -1155,12 +1159,19 @@ static cudnnStatus_t execute_batchnorm_training(
       [BN_RUNNING_VARIANCE_STRIDE] = &node->running_variance};
   for (size_t i = 0; i < BN_CHANNEL_STRIDE_COUNT; ++i)
     p.channel_stride[i] = (uint32_t)channel_parameters[i]->strides[1];
+  if (p.backward) {
+    p.dy = (uintptr_t)resolve_tensor(bindings, binding_count, &node->normalization_dy);
+    p.dbias = (uintptr_t)resolve_tensor(bindings, binding_count, &node->normalization_dbias);
+    p.channel_stride[BN_DSCALE_STRIDE] = (uint32_t)node->normalization_dscale.strides[1];
+    p.channel_stride[BN_DBIAS_STRIDE] = (uint32_t)node->normalization_dbias.strides[1];
+  }
   for (int axis = 0; axis < 5; ++axis)
     p.dimensions[axis] = 1;
   for (int axis = 0; axis < node->x.rank; ++axis) {
     p.dimensions[axis] = (uint32_t)node->x.dimensions[axis];
     p.x_stride[axis] = (uint32_t)node->x.strides[axis];
     p.output_stride[axis] = (uint32_t)node->y.strides[axis];
+    p.dy_stride[axis] = (uint32_t)node->normalization_dy.strides[axis];
   }
   return nvk_cudnn_batchnorm_training_launch(handle, &p);
 }
@@ -1222,6 +1233,7 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
   case NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE:
     return execute_batchnorm_inference(handle, node, bindings, binding_count);
   case NVK_CUDNN_GRAPH_BATCHNORM_TRAINING:
+  case NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD:
     return execute_batchnorm_training(handle, node, prepared, bindings, binding_count);
   case NVK_CUDNN_GRAPH_MATMUL:
     return execute_matmul(blas, node, &prepared->matmul, bindings,
@@ -1356,7 +1368,7 @@ static cudnnStatus_t nvk_cudnn_backend_execute_impl(
     status = prepare_node(handle, &node, &prepared[index]);
     if (status != CUDNN_STATUS_SUCCESS)
       goto cleanup;
-    if (node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING) {
+    if (node.epsilon.present) {
       float epsilon = resolve_host_scalar(bindings, binding_count, &node.epsilon);
       float momentum = node.momentum.present
           ? resolve_host_scalar(bindings, binding_count, &node.momentum) : 0.0f;

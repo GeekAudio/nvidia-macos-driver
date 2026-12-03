@@ -17,7 +17,8 @@ typedef enum nvk_cudnn_graph_op_kind {
     NVK_CUDNN_GRAPH_POINTWISE = 4,
     NVK_CUDNN_GRAPH_MATMUL = 5,
     NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE = 6,
-    NVK_CUDNN_GRAPH_BATCHNORM_TRAINING = 7
+    NVK_CUDNN_GRAPH_BATCHNORM_TRAINING = 7,
+    NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD = 8
 } nvk_cudnn_graph_op_kind;
 
 typedef struct nvk_cudnn_tensor_view {
@@ -60,7 +61,9 @@ typedef struct nvk_cudnn_graph_node_view {
 
     /* Forward uses x, w -> y. Backward-data uses b, w -> dx. Backward-filter
      * uses x, b -> dw. Pointwise uses x, optional b -> y. Batchnorm uses
-     * x, scale (b), bias (w), mean (dx), inverse stddev (dw) -> y. */
+     * x, scale (b), bias (w), mean (dx), inverse stddev (dw) -> y.
+     * Batchnorm backward uses y for dx and the normalization_* views for
+     * dy, dscale, and dbias. */
     nvk_cudnn_tensor_view x;
     nvk_cudnn_tensor_view b;
     nvk_cudnn_tensor_view w;
@@ -73,6 +76,9 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_tensor_view previous_variance;
     nvk_cudnn_tensor_view running_mean;
     nvk_cudnn_tensor_view running_variance;
+    nvk_cudnn_tensor_view normalization_dy;
+    nvk_cudnn_tensor_view normalization_dscale;
+    nvk_cudnn_tensor_view normalization_dbias;
 
     nvk_cudnn_convolution_view convolution;
     nvk_cudnn_matmul_view matmul;
@@ -92,7 +98,12 @@ typedef struct nvk_cudnn_graph_node_view {
     size_t workspace_size;
 } nvk_cudnn_graph_node_view;
 
-#define NVK_CUDNN_GRAPH_TENSOR_ROLES 12u
+enum {
+    NVK_CUDNN_GRAPH_NORM_DY = 12,
+    NVK_CUDNN_GRAPH_NORM_DSCALE,
+    NVK_CUDNN_GRAPH_NORM_DBIAS,
+    NVK_CUDNN_GRAPH_TENSOR_ROLES
+};
 
 static inline nvk_cudnn_tensor_view *nvk_cudnn_graph_tensor_at(
     nvk_cudnn_graph_node_view *node, size_t role)
@@ -100,7 +111,8 @@ static inline nvk_cudnn_tensor_view *nvk_cudnn_graph_tensor_at(
     nvk_cudnn_tensor_view *roles[NVK_CUDNN_GRAPH_TENSOR_ROLES] = {
         &node->x, &node->b, &node->w, &node->y, &node->dx, &node->dw,
         &node->epsilon, &node->momentum, &node->previous_mean, &node->previous_variance,
-        &node->running_mean, &node->running_variance};
+        &node->running_mean, &node->running_variance,
+        &node->normalization_dy, &node->normalization_dscale, &node->normalization_dbias};
     return roles[role];
 }
 

@@ -1082,6 +1082,34 @@ cudaError_t CUDARTAPI cudaGraphExecUpdate(cudaGraphExec_t exec, cudaGraph_t grap
 }
 #undef DRIVER_GRAPH_CALL
 
+cudaError_t CUDARTAPI cudaMemcpyAsync_ptsz(void *dst, const void *src, size_t bytes,
+                                           cudaMemcpyKind kind, cudaStream_t stream)
+{
+    return cudaMemcpyAsync(dst, src, bytes, kind, stream ? stream : cudaStreamPerThread);
+}
+
+cudaError_t CUDARTAPI cudaMemsetAsync_ptsz(void *pointer, int value, size_t bytes,
+                                           cudaStream_t stream)
+{
+    return cudaMemsetAsync(pointer, value, bytes, stream ? stream : cudaStreamPerThread);
+}
+
+cudaError_t CUDARTAPI cudaStreamSynchronize_ptsz(cudaStream_t stream)
+{
+    return cudaStreamSynchronize(stream ? stream : cudaStreamPerThread);
+}
+
+cudaError_t CUDARTAPI cudaEventRecord_ptsz(cudaEvent_t event, cudaStream_t stream)
+{
+    return cudaEventRecord(event, stream ? stream : cudaStreamPerThread);
+}
+
+cudaError_t CUDARTAPI cudaStreamWaitEvent_ptsz(cudaStream_t stream, cudaEvent_t event,
+                                               unsigned int flags)
+{
+    return cudaStreamWaitEvent(stream ? stream : cudaStreamPerThread, event, flags);
+}
+
 cudaError_t CUDARTAPI cudaStreamBeginCapture_ptsz(cudaStream_t stream, enum cudaStreamCaptureMode mode)
 {
     return cudaStreamBeginCapture(stream ? stream : cudaStreamPerThread, mode);

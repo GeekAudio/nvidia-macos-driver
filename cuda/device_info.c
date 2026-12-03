@@ -186,6 +186,13 @@ cuDeviceGetAttribute(int *value, CUdevice_attribute attribute, CUdevice device)
         /* This backend does not implement unified/managed allocation. */
         *value = 0;
         return CUDA_SUCCESS;
+    case CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED:
+        *value = 1;
+        return CUDA_SUCCESS;
+    case CU_DEVICE_ATTRIBUTE_MEMPOOL_SUPPORTED_HANDLE_TYPES:
+    case CU_DEVICE_ATTRIBUTE_HOST_NUMA_MEMORY_POOLS_SUPPORTED:
+        *value = 0;
+        return CUDA_SUCCESS;
     case CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED:
         /* CUDA VMM entry points (cuMemAddressReserve/cuMemMap) are absent. */
         *value = 0;
@@ -426,6 +433,7 @@ nvkCuDeviceGetRuntimeProperties(struct cudaDeviceProp *output, int device)
     /* Cooperative launches are not implemented, so retain the zero default
      * shared with cudaDevAttrCooperativeLaunch. */
     properties.cooperativeLaunch = 0;
+    properties.memoryPoolsSupported = 1;
     if (vk_properties.deviceID == 0x2206) {
         properties.regsPerBlock = 65536;
         properties.regsPerMultiprocessor = 65536;

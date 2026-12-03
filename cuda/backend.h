@@ -137,6 +137,10 @@ int cuda_vk_buffer_host_invalidate(CudaVkBuffer *buffer,
                                    char *error,
                                    size_t error_capacity);
 void cuda_vk_buffer_destroy(CudaVkBuffer *buffer);
+/* Releases an unused or retired buffer without waiting for unrelated work. */
+int cuda_vk_buffer_destroy_completed(CudaVkBuffer *buffer, uint64_t last_use);
+uint64_t cuda_vk_buffer_reserved_bytes(const CudaVkBuffer *buffer);
+uint64_t cuda_vk_submitted_serial(const CudaVkContext *context);
 uint64_t cuda_vk_buffer_address(const CudaVkBuffer *buffer);
 size_t cuda_vk_buffer_size(const CudaVkBuffer *buffer);
 /* Pageable uploads copy into an owned, mapped staging buffer before returning.

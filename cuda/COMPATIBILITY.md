@@ -159,26 +159,44 @@ The standalone legacy activation calls support FP32 sigmoid, ReLU, tanh, clipped
 
 ### Versioned Driver lookup
 
-The two Driver entry-point ABIs and the Runtime query share 106 versioned entries for 94 base names. The version thresholds match the published CUDA 12.9 function-pointer typedefs. For every entry, the resolved legacy and per-thread function pointers matched the exported symbols. The tested CUDA 12.9 client resolves the correct regular context and stream query signatures across version boundaries, launches a kernel using the per-thread default stream and checks 65 values and two guard words. The same client passed with the bundled and NVIDIA headers, each compiled for legacy and per-thread default streams. Queries for unavailable features and newer API versions return a null function pointer. From API version 12.4, `cuFuncGetParamInfo` reports parameter offsets and sizes from the loaded cubin. The Driver supports offset-only queries. The matching Runtime call resolves registered host functions. RTX 3080 checks read the vector kernel’s four parameters, the 1-, 2-, 3-, 4-, 5- and 8-byte arguments of the legacy launch fixture, and the pooling kernel’s 168-byte argument.
+The two Driver entry-point ABIs and the Runtime query share 119 versioned entries for 107 base names. The version thresholds match the published CUDA 12.9 function-pointer typedefs. For every entry, the resolved legacy and per-thread function pointers matched the exported symbols. The tested CUDA 12.9 client resolves the correct regular context and stream query signatures across version boundaries, launches a kernel using the per-thread default stream and checks 65 values and two guard words. The same client passed with the bundled and NVIDIA headers, each compiled for legacy and per-thread default streams. Queries for unavailable features and newer API versions return a null function pointer. From API version 12.4, `cuFuncGetParamInfo` reports parameter offsets and sizes from the loaded cubin. The Driver supports offset-only queries. The matching Runtime call resolves registered host functions. RTX 3080 checks read the vector kernel’s four parameters, the 1-, 2-, 3-, 4-, 5- and 8-byte arguments of the legacy launch fixture, and the pooling kernel’s 168-byte argument.
+
+### Stream-ordered memory pools
+
+The Driver and Runtime support default and custom pools on device 0,
+stream-ordered allocation and free, per-pool reuse controls, reserved and used
+byte accounting and trimming. Cached blocks are Vulkan device allocations.
+Submitted work and deferred retirement use the shared NVK queue's serials.
+The underlying GPU memory stays allocated until the last possible use has completed.
+Explicit trimming and stream/event synchronization reclaim already
+completed frees. The Runtime and Driver expose 13 pool calls each, including
+the CUDA 11.2 Driver lookup versions and per-thread default stream variants.
+
+On the RTX 3080, a standalone client checked 16,384 GPU-filled bytes with
+same-stream reuse, event-ordered cross-stream reuse and ordinary allocation
+retirement. It also checked pool selection, reuse controls, reserved memory
+after trimming, high-water marks, and cleanup after destroying a pool with
+a live allocation. The bundled header build and the NVIDIA CUDA 12.9 header
+builds for legacy and per-thread stream modes passed. Pool IPC, host NUMA
+pools, and allocation and free nodes inside CUDA Graph capture remain open.
+[Memory pool API](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-runtime-api/group__CUDART__MEMORY__POOLS.html) · [Hardware test](tests/memory_pools.c)
 
 ### PyTorch C10 on Intel macOS
 
 PyTorch 2.8.0's CMake CUDA discovery expects nvcc and a CUDA Toolkit layout.
 The C10 validation project imports the SDK's Runtime library and uses
-PyTorch's own C10 targets to build Mach-O libc10 and libc10_cuda. Its Darwin
-patch accepts the documented single-priority device range and excludes
-Linux driver/NVML integration, CUDA IPC, and the optional stream-ordered
-allocator for this platform. PyTorch's native caching allocator, guard
-implementation, stream pool and graph private pools are built from
-upstream C10. CUDA peer-copy calls can name device 0 at both ends and
-use the ordinary ordered device-to-device path.
+PyTorch's C10 targets to build Mach-O libc10 and libc10_cuda. Its Darwin
+patch accepts the single-priority device range and excludes Linux driver/NVML
+integration and CUDA IPC. Both upstream C10 allocation backends build with
+the official CUDA headers.
 
-On the RTX 3080, the test used two C10 streams, C10 CUDA device allocations
-and a C10 graph memory pool. It captured a fill and kernel, replayed twice
-with different inputs, ordered readback by event, and checked 258 GPU
-values and both guard words in each replay. The CUDA Driver and Runtime
-report priority range zero to zero. The C10 test covers the native allocator
-and streams. ATen CUDA operators and Python torch.cuda remain open.
+On the RTX 3080, the native caching allocator used a graph private pool
+and replayed a vector kernel twice. The `cudaMallocAsync` backend used
+C10's cross-stream event dependencies, released allocations before the
+final readback synchronization, and trimmed reserved memory to zero. Each
+mode verified 258 GPU results with guard words. The asynchronous backend
+was exercised outside graph capture. ATen CUDA operators and Python
+torch.cuda remain open.
 [PyTorch C10 validation](tests/pytorch-c10/README.md) · [NVIDIA stream priorities](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-driver-api/group__CUDA__CTX.html)
 
 ### Runtime launch and function-attribute boundary

@@ -83,12 +83,28 @@ struct CUfunc_st {
     char name[];
 };
 
+struct CUmemoryPool_st {
+    CUmemoryPool handle;
+    CUmemoryPool next;
+    uint64_t reserved;
+    uint64_t reserved_high;
+    uint64_t used_high;
+    uint64_t release_threshold;
+    uint64_t limit;
+    int reuse_follow_events;
+    int reuse_opportunistic;
+    int reuse_internal_dependencies;
+};
+
 struct CudaAllocation {
     CUcontext context;
     CUdeviceptr address;
     size_t size;
     CudaVkBuffer *vk;
     bool live;
+    CUmemoryPool pool;
+    uint64_t release_serial;
+    CUstream release_stream;
     struct CudaAllocation *next;
 };
 
@@ -121,6 +137,15 @@ static size_t g_current_context_stack_capacity;
 static CUmodule g_modules;
 static CUfunction g_functions;
 static struct CudaAllocation *g_allocations;
+static size_t g_pending_frees;
+static CUmemoryPool g_pools;
+static struct CUmemoryPool_st g_default_pool = {
+    .limit = UINT64_MAX,
+    .reuse_follow_events = 1,
+    .reuse_opportunistic = 1,
+    .reuse_internal_dependencies = 1
+};
+static CUmemoryPool g_current_pool;
 static struct CudaHostAllocation *g_host_allocations;
 static CUstream g_streams;
 static CUevent g_events;
@@ -132,6 +157,8 @@ static CUresult stream_get_last_submission(CUstream stream,
 static uint64_t record_stream_operation(CUcontext context,
                                        CUstream handle,
                                        uint64_t dependency);
+static CUresult reap_memory_pools(CUmemoryPool trim_pool, uint64_t keep,
+                                 bool apply_threshold, uint64_t *completed);
 static CUresult release_inactive_primary_context(void);
 static CUresult destroy_context_resources(CUcontext context);
 static bool host_allocation_context_matches(
@@ -2326,7 +2353,7 @@ CUresult cuCtxSynchronize(void)
         return result;
     if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0)
         return CUDA_ERROR_UNKNOWN;
-    return CUDA_SUCCESS;
+    return reap_memory_pools(NULL, 0, true, NULL);
 }
 
 CUresult cuCtxGetStreamPriorityRange(int *least_priority, int *greatest_priority)
@@ -2449,7 +2476,9 @@ CUresult cuStreamSynchronize(CUstream candidate)
     result = nvk_graph_check_stream(context->handle, candidate);
     if (result != CUDA_SUCCESS)
         return result;
-    return wait_for_submission(context, serial);
+    result = wait_for_submission(context, serial);
+    return result == CUDA_SUCCESS
+        ? reap_memory_pools(NULL, 0, true, NULL) : result;
 }
 
 CUresult cuStreamGetFlags(CUstream candidate, unsigned int *flags)
@@ -2688,16 +2717,19 @@ CUresult cuEventSynchronize(CUevent candidate)
     result = nvk_graph_check_event(context->handle, candidate);
     if (result != CUDA_SUCCESS)
         return result;
-    if (!event->recorded)
-        return CUDA_SUCCESS;
-    if ((event->flags & CU_EVENT_BLOCKING_SYNC) != 0) {
-        char error[512] = {0};
-        return cuda_vk_wait_serial_with_mode(
-                   context->vk, event->submission, CUDA_VK_WAIT_BLOCKING,
-                   error, sizeof(error)) == 0
-                   ? CUDA_SUCCESS : CUDA_ERROR_UNKNOWN;
+    if (event->recorded) {
+        if ((event->flags & CU_EVENT_BLOCKING_SYNC) != 0) {
+            char error[512] = {0};
+            if (cuda_vk_wait_serial_with_mode(
+                    context->vk, event->submission, CUDA_VK_WAIT_BLOCKING,
+                    error, sizeof(error)) != 0)
+                return CUDA_ERROR_UNKNOWN;
+        } else {
+            result = wait_for_submission(context, event->submission);
+        }
     }
-    return wait_for_submission(context, event->submission);
+    return result == CUDA_SUCCESS
+        ? reap_memory_pools(NULL, 0, true, NULL) : result;
 }
 
 CUresult cuEventElapsedTime(float *milliseconds,
@@ -2801,50 +2833,518 @@ static uint64_t record_stream_operation(CUcontext context,
     return stream->last_submission;
 }
 
+static void collect_destroyed_pools(void)
+{
+    CUmemoryPool *link = &g_pools;
+    while (*link) {
+        CUmemoryPool pool = *link;
+        if (pool->handle || pool->reserved != 0) {
+            link = &pool->next;
+            continue;
+        }
+        *link = pool->next;
+        free(pool);
+    }
+}
+
+static CUresult reap_memory_pools(CUmemoryPool trim_pool, uint64_t keep,
+                                 bool apply_threshold, uint64_t *completed)
+{
+    uint64_t serial = 0;
+    if (g_vk_context && (g_pending_frees || completed) &&
+        cuda_vk_completed_serial(g_vk_context, &serial, NULL, 0) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    if (completed)
+        *completed = serial;
+
+    for (struct CudaAllocation **link = &g_allocations;
+         *link && g_pending_frees;) {
+        struct CudaAllocation *allocation = *link;
+        CUmemoryPool pool = allocation->pool;
+        uint64_t reserved = cuda_vk_buffer_reserved_bytes(allocation->vk);
+        if (allocation->live || allocation->release_serial > serial ||
+            (pool && pool->handle &&
+             !(trim_pool == pool && pool->reserved - reserved >= keep) &&
+             !(apply_threshold && pool->reserved > pool->release_threshold))) {
+            link = &allocation->next;
+            continue;
+        }
+        if (cuda_vk_buffer_destroy_completed(allocation->vk,
+                                             allocation->release_serial) != 0)
+            return CUDA_ERROR_UNKNOWN;
+        if (pool)
+            pool->reserved -= reserved;
+        *link = allocation->next;
+        free(allocation);
+        g_pending_frees--;
+    }
+    collect_destroyed_pools();
+    return CUDA_SUCCESS;
+}
+
+static CUresult validate_pool_device(CUdevice device)
+{
+    CUresult result = require_owner_thread();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!g_initialized)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    return device == 0 ? CUDA_SUCCESS : CUDA_ERROR_INVALID_DEVICE;
+}
+
+static CUresult get_default_pool(CUdevice device)
+{
+    CUresult result = validate_pool_device(device);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!g_default_pool.handle) {
+        g_default_pool.handle = nvk_cuda_handle_token();
+        if (!g_default_pool.handle)
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        g_current_pool = &g_default_pool;
+    }
+    return CUDA_SUCCESS;
+}
+
+static CUresult find_memory_pool(CUmemoryPool handle, CUmemoryPool *out)
+{
+    CUresult result = validate_pool_device(0);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (handle && handle == g_default_pool.handle) {
+        *out = &g_default_pool;
+        return CUDA_SUCCESS;
+    }
+    for (CUmemoryPool pool = g_pools; handle && pool; pool = pool->next) {
+        if (pool->handle == handle) {
+            *out = pool;
+            return CUDA_SUCCESS;
+        }
+    }
+    return CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult cuDeviceGetDefaultMemPool(CUmemoryPool *out, CUdevice device)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult result = get_default_pool(device);
+    if (result == CUDA_SUCCESS)
+        *out = g_default_pool.handle;
+    return result;
+}
+
+CUresult cuDeviceGetMemPool(CUmemoryPool *out, CUdevice device)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult result = get_default_pool(device);
+    if (result == CUDA_SUCCESS)
+        *out = g_current_pool->handle;
+    return result;
+}
+
+CUresult cuDeviceSetMemPool(CUdevice device, CUmemoryPool handle)
+{
+    CUmemoryPool pool;
+    CUresult result = get_default_pool(device);
+    if (result == CUDA_SUCCESS)
+        result = find_memory_pool(handle, &pool);
+    if (result == CUDA_SUCCESS)
+        g_current_pool = pool;
+    return result;
+}
+
+CUresult cuMemPoolCreate(CUmemoryPool *out, const CUmemPoolProps *props)
+{
+    if (!out || !props || props->allocType != CU_MEM_ALLOCATION_TYPE_PINNED)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (props->location.type != CU_MEM_LOCATION_TYPE_DEVICE ||
+        props->handleTypes != CU_MEM_HANDLE_TYPE_NONE ||
+        props->win32SecurityAttributes || props->usage)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    const unsigned char zero[sizeof(props->reserved)] = {0};
+    if (memcmp(props->reserved, zero, sizeof(zero)) != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    CUresult result = get_default_pool(props->location.id);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUmemoryPool pool = calloc(1, sizeof(*pool));
+    if (!pool)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    pool->handle = nvk_cuda_handle_token();
+    if (!pool->handle) {
+        free(pool);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    pool->limit = props->maxSize ? props->maxSize : UINT64_MAX;
+    pool->reuse_follow_events = 1;
+    pool->reuse_opportunistic = 1;
+    pool->reuse_internal_dependencies = 1;
+    pool->next = g_pools;
+    g_pools = pool;
+    *out = pool->handle;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemPoolDestroy(CUmemoryPool handle)
+{
+    CUmemoryPool pool;
+    CUresult result = find_memory_pool(handle, &pool);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (pool == &g_default_pool)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (g_current_pool == pool)
+        g_current_pool = &g_default_pool;
+    pool->handle = NULL;
+    return reap_memory_pools(NULL, 0, false, NULL);
+}
+
+CUresult cuMemPoolTrimTo(CUmemoryPool handle, size_t keep)
+{
+    CUmemoryPool pool;
+    CUresult result = find_memory_pool(handle, &pool);
+    return result == CUDA_SUCCESS
+        ? reap_memory_pools(pool, keep, false, NULL) : result;
+}
+
+static uint64_t pool_used_bytes(CUmemoryPool pool, uint64_t completed)
+{
+    uint64_t used = 0;
+    for (struct CudaAllocation *a = g_allocations; a; a = a->next) {
+        if (a->pool == pool && (a->live || a->release_serial > completed))
+            used += a->size;
+    }
+    return used;
+}
+
+static int *pool_reuse_flag(CUmemoryPool pool, CUmemPool_attribute attribute)
+{
+    switch (attribute) {
+    case CU_MEMPOOL_ATTR_REUSE_FOLLOW_EVENT_DEPENDENCIES:
+        return &pool->reuse_follow_events;
+    case CU_MEMPOOL_ATTR_REUSE_ALLOW_OPPORTUNISTIC:
+        return &pool->reuse_opportunistic;
+    case CU_MEMPOOL_ATTR_REUSE_ALLOW_INTERNAL_DEPENDENCIES:
+        return &pool->reuse_internal_dependencies;
+    default:
+        return NULL;
+    }
+}
+
+CUresult cuMemPoolGetAttribute(CUmemoryPool handle, CUmemPool_attribute attr, void *value)
+{
+    CUmemoryPool pool;
+    CUresult result = find_memory_pool(handle, &pool);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!value)
+        return CUDA_ERROR_INVALID_VALUE;
+    int *flag = pool_reuse_flag(pool, attr);
+    if (flag) {
+        memcpy(value, flag, sizeof(*flag));
+        return CUDA_SUCCESS;
+    }
+    uint64_t bytes;
+    switch (attr) {
+    case CU_MEMPOOL_ATTR_RELEASE_THRESHOLD:
+        bytes = pool->release_threshold;
+        break;
+    case CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT:
+        bytes = pool->reserved;
+        break;
+    case CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH:
+        bytes = pool->reserved_high;
+        break;
+    case CU_MEMPOOL_ATTR_USED_MEM_CURRENT: {
+        uint64_t completed;
+        result = reap_memory_pools(NULL, 0, false, &completed);
+        if (result != CUDA_SUCCESS)
+            return result;
+        bytes = pool_used_bytes(pool, completed);
+        break;
+    }
+    case CU_MEMPOOL_ATTR_USED_MEM_HIGH:
+        bytes = pool->used_high;
+        break;
+    default:
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    memcpy(value, &bytes, sizeof(bytes));
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemPoolSetAttribute(CUmemoryPool handle, CUmemPool_attribute attr, void *value)
+{
+    CUmemoryPool pool;
+    CUresult result = find_memory_pool(handle, &pool);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!value)
+        return CUDA_ERROR_INVALID_VALUE;
+    int *flag = pool_reuse_flag(pool, attr);
+    if (flag) {
+        int enabled;
+        memcpy(&enabled, value, sizeof(enabled));
+        if (enabled != 0 && enabled != 1)
+            return CUDA_ERROR_INVALID_VALUE;
+        *flag = enabled;
+        return CUDA_SUCCESS;
+    }
+    if (attr != CU_MEMPOOL_ATTR_RELEASE_THRESHOLD &&
+        attr != CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH && attr != CU_MEMPOOL_ATTR_USED_MEM_HIGH)
+        return CUDA_ERROR_INVALID_VALUE;
+    uint64_t bytes;
+    memcpy(&bytes, value, sizeof(bytes));
+    if (attr == CU_MEMPOOL_ATTR_RELEASE_THRESHOLD) {
+        pool->release_threshold = bytes;
+        return CUDA_SUCCESS;
+    }
+    if (bytes != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (attr == CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH) {
+        pool->reserved_high = pool->reserved;
+    } else {
+        result = cuMemPoolGetAttribute(handle, CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
+                                        &pool->used_high);
+    }
+    return result;
+}
+
+CUresult cuMemPoolSetAccess(CUmemoryPool handle, const CUmemAccessDesc *descs, size_t count)
+{
+    CUmemoryPool pool;
+    CUresult result = find_memory_pool(handle, &pool);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (count && !descs)
+        return CUDA_ERROR_INVALID_VALUE;
+    for (size_t i = 0; i < count; ++i) {
+        if (descs[i].location.type != CU_MEM_LOCATION_TYPE_DEVICE ||
+            descs[i].location.id != 0 ||
+            descs[i].flags != CU_MEM_ACCESS_FLAGS_PROT_READWRITE)
+            return CUDA_ERROR_INVALID_VALUE;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemPoolGetAccess(CUmemAccess_flags *flags, CUmemoryPool handle, CUmemLocation *location)
+{
+    CUmemoryPool pool;
+    CUresult result = find_memory_pool(handle, &pool);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!flags || !location || location->type != CU_MEM_LOCATION_TYPE_DEVICE ||
+        location->id != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    *flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    return CUDA_SUCCESS;
+}
+
+static CUresult create_device_allocation(CUcontext context, size_t bytes,
+                                         struct CudaAllocation **out)
+{
+    CudaVkBuffer *buffer = NULL;
+    char error[512] = {0};
+    struct CudaAllocation *allocation = calloc(1, sizeof(*allocation));
+    if (!allocation)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    if (cuda_vk_buffer_create(context->vk, bytes, &buffer, error, sizeof(error)) != 0) {
+        fprintf(stderr, "cuda_subset: device allocation failed: %s\n",
+                error[0] ? error : "unknown Vulkan backend error");
+        free(allocation);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    uint64_t address = cuda_vk_buffer_address(buffer);
+    if (!address || !cuda_vk_buffer_size(buffer)) {
+        cuda_vk_buffer_destroy_completed(buffer, 0);
+        free(allocation);
+        return CUDA_ERROR_UNKNOWN;
+    }
+    allocation->context = context;
+    allocation->address = address;
+    allocation->size = bytes;
+    allocation->vk = buffer;
+    allocation->live = true;
+    *out = allocation;
+    return CUDA_SUCCESS;
+}
+
+static void register_allocation(struct CudaAllocation *allocation)
+{
+    allocation->next = g_allocations;
+    g_allocations = allocation;
+}
+
 CUresult cuMemAlloc_v2(CUdeviceptr *device_pointer, size_t bytes)
 {
     CUcontext context;
-    CudaVkBuffer *buffer = NULL;
-    struct CudaAllocation *allocation;
-    char error[512] = {0};
-    CUresult owner_result = require_owner_thread();
-    if (owner_result != CUDA_SUCCESS)
-        return owner_result;
-    CUresult result = current_context(&context);
-
-    if (result != CUDA_SUCCESS)
-        return result;
-    result = nvk_graph_check_context(context->handle, false);
+    CUresult result = require_owner_thread();
+    if (result == CUDA_SUCCESS)
+        result = current_context(&context);
+    if (result == CUDA_SUCCESS)
+        result = nvk_graph_check_context(context->handle, false);
     if (result != CUDA_SUCCESS)
         return result;
     if (!device_pointer || bytes == 0)
         return CUDA_ERROR_INVALID_VALUE;
+    result = reap_memory_pools(NULL, 0, false, NULL);
+    if (result != CUDA_SUCCESS)
+        return result;
+    struct CudaAllocation *allocation;
+    result = create_device_allocation(context, bytes, &allocation);
+    if (result == CUDA_SUCCESS) {
+        register_allocation(allocation);
+        *device_pointer = allocation->address;
+    }
+    return result;
+}
 
-    if (cuda_vk_buffer_create(context->vk, bytes, &buffer, error, sizeof(error)) != 0) {
-        fprintf(stderr, "cuda_subset: device allocation failed: %s\n",
-                error[0] ? error : "unknown Vulkan backend error");
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    }
+static CUresult get_async_allocation_context(CUcontext *context, CUstream stream)
+{
+    CUresult result = require_owner_thread();
+    if (result == CUDA_SUCCESS)
+        result = current_context(context);
+    if (result == CUDA_SUCCESS)
+        result = validate_stream_for_context(stream, *context);
+    if (result == CUDA_SUCCESS)
+        result = nvk_graph_check_stream((*context)->handle, stream);
+    return result;
+}
 
-    const uint64_t address = cuda_vk_buffer_address(buffer);
-    if (!address || !cuda_vk_buffer_size(buffer)) {
-        cuda_vk_buffer_destroy(buffer);
-        return CUDA_ERROR_UNKNOWN;
+static struct CudaAllocation *find_pool_block(CUmemoryPool pool, CUcontext context,
+                                              CUstream stream, size_t bytes,
+                                              uint64_t completed)
+{
+    uint64_t dependency = record_stream_operation(context, stream, 0);
+    CUstream canonical_stream = stream ? stream : CU_STREAM_LEGACY;
+    struct CudaAllocation *best = NULL;
+    size_t best_capacity = SIZE_MAX;
+    for (struct CudaAllocation *a = g_allocations; a; a = a->next) {
+        if (a->live || a->pool != pool || a->context != context)
+            continue;
+        size_t capacity = cuda_vk_buffer_size(a->vk);
+        if (capacity < bytes || capacity > best_capacity)
+            continue;
+        if (a->release_stream != canonical_stream &&
+            !(pool->reuse_follow_events && a->release_serial <= dependency) &&
+            !(pool->reuse_opportunistic && a->release_serial <= completed) &&
+            !pool->reuse_internal_dependencies)
+            continue;
+        best = a;
+        best_capacity = capacity;
+        if (capacity == bytes)
+            break;
     }
-    allocation = calloc(1, sizeof(*allocation));
-    if (!allocation) {
-        cuda_vk_buffer_destroy(buffer);
+    return best;
+}
+
+static CUresult alloc_from_pool(CUdeviceptr *out, size_t bytes, CUmemoryPool handle,
+                                bool use_current, CUstream stream)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext context;
+    CUresult result = get_async_allocation_context(&context, stream);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUmemoryPool pool;
+    if (use_current) {
+        result = get_default_pool(0);
+        pool = g_current_pool;
+    } else {
+        result = find_memory_pool(handle, &pool);
+    }
+    if (result != CUDA_SUCCESS)
+        return result;
+    *out = 0;
+    if (bytes == 0)
+        return CUDA_SUCCESS;
+    if (bytes > pool->limit)
         return CUDA_ERROR_OUT_OF_MEMORY;
+
+    uint64_t completed;
+    result = reap_memory_pools(NULL, 0, false, &completed);
+    if (result != CUDA_SUCCESS)
+        return result;
+    struct CudaAllocation *allocation = find_pool_block(pool, context, stream,
+                                                        bytes, completed);
+    if (allocation) {
+        record_stream_operation(context, stream, allocation->release_serial);
+        allocation->size = bytes;
+        allocation->live = true;
+        g_pending_frees--;
+    } else {
+        result = create_device_allocation(context, bytes, &allocation);
+        if (result == CUDA_ERROR_OUT_OF_MEMORY) {
+            uint64_t previous = pool->reserved;
+            result = reap_memory_pools(pool, 0, false, &completed);
+            if (result == CUDA_SUCCESS)
+                result = pool->reserved < previous
+                    ? create_device_allocation(context, bytes, &allocation)
+                    : CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        if (result != CUDA_SUCCESS)
+            return result;
+        uint64_t backing_size = cuda_vk_buffer_reserved_bytes(allocation->vk);
+        if (backing_size > pool->limit - pool->reserved) {
+            result = reap_memory_pools(pool, 0, false, &completed);
+            if (result != CUDA_SUCCESS || backing_size > pool->limit - pool->reserved) {
+                cuda_vk_buffer_destroy_completed(allocation->vk, 0);
+                free(allocation);
+                return result == CUDA_SUCCESS ? CUDA_ERROR_OUT_OF_MEMORY : result;
+            }
+        }
+        allocation->pool = pool;
+        pool->reserved += backing_size;
+        if (pool->reserved > pool->reserved_high)
+            pool->reserved_high = pool->reserved;
+        register_allocation(allocation);
     }
-    allocation->context = context;
-    allocation->address = address;
-    allocation->size = cuda_vk_buffer_size(buffer);
-    allocation->vk = buffer;
-    allocation->live = true;
-    allocation->next = g_allocations;
-    g_allocations = allocation;
-    *device_pointer = address;
+    uint64_t used = pool_used_bytes(pool, completed);
+    if (used > pool->used_high)
+        pool->used_high = used;
+    *out = allocation->address;
     return CUDA_SUCCESS;
+}
+
+CUresult cuMemAllocAsync(CUdeviceptr *out, size_t bytes, CUstream stream)
+{
+    return alloc_from_pool(out, bytes, NULL, true, stream);
+}
+
+CUresult cuMemAllocFromPoolAsync(CUdeviceptr *out, size_t bytes, CUmemoryPool pool, CUstream stream)
+{
+    return alloc_from_pool(out, bytes, pool, false, stream);
+}
+
+static void retire_device_allocation(struct CudaAllocation *allocation, CUstream stream)
+{
+    CUcontext context = allocation->context;
+    /* Kernels receive raw device addresses. The single ordered physical queue
+     * lets its last submitted serial cover every earlier use of the address. */
+    uint64_t previous_work = cuda_vk_submitted_serial(context->vk);
+    allocation->release_serial = record_stream_operation(context, stream, previous_work);
+    allocation->release_stream = stream ? stream : CU_STREAM_LEGACY;
+    allocation->live = false;
+    g_pending_frees++;
+}
+
+CUresult cuMemFreeAsync(CUdeviceptr address, CUstream stream)
+{
+    CUcontext context;
+    CUresult result = get_async_allocation_context(&context, stream);
+    if (result != CUDA_SUCCESS || address == 0)
+        return result;
+    for (struct CudaAllocation *a = g_allocations; a; a = a->next) {
+        if (a->live && a->context == context && a->address == address) {
+            retire_device_allocation(a, stream);
+            return CUDA_SUCCESS;
+        }
+    }
+    return CUDA_ERROR_INVALID_VALUE;
 }
 
 CUresult cuMemHostAlloc(void **pointer, size_t bytes, unsigned int flags)
@@ -3179,6 +3679,10 @@ CUresult cuMemFree_v2(CUdeviceptr device_pointer)
         struct CudaAllocation *allocation = *link;
         if (!allocation->live || allocation->context != context || allocation->address != device_pointer)
             continue;
+        if (allocation->pool) {
+            retire_device_allocation(allocation, CU_STREAM_LEGACY);
+            return CUDA_SUCCESS;
+        }
         if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0)
             return CUDA_ERROR_UNKNOWN;
         *link = allocation->next;
@@ -4193,9 +4697,14 @@ static CUresult destroy_context_resources(CUcontext context)
             continue;
         }
         *allocation_link = allocation->next;
+        if (!allocation->live)
+            g_pending_frees--;
+        if (allocation->pool)
+            allocation->pool->reserved -= cuda_vk_buffer_reserved_bytes(allocation->vk);
         cuda_vk_buffer_destroy(allocation->vk);
         free(allocation);
     }
+    collect_destroyed_pools();
 
     context->vk = NULL;
     context->live = false;

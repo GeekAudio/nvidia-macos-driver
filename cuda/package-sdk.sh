@@ -378,6 +378,7 @@ required_build_files=(
     cuda_graph
     library_streams
     async_memory
+    memory_pools
     fft
     cusparse_spmv
     cusparse_spmm
@@ -495,6 +496,7 @@ copy_source cuda/tests/cudnn_graph.c tests/cudnn_graph.c
 copy_source cuda/tests/cudnn_softmax.c tests/cudnn_softmax.c
 copy_source cuda/tests/cudnn_activation.c tests/cudnn_activation.c
 copy_source cuda/runtime_host_register.c cuda/runtime_host_register.c
+copy_source cuda/runtime_memory_pool.c cuda/runtime_memory_pool.c
 copy_source cuda/runtime_internal.h cuda/runtime_internal.h
 copy_source cuda/va_guard.c cuda/va_guard.c
 copy_source cuda/va_guard.h cuda/va_guard.h
@@ -531,6 +533,7 @@ copy_source cuda/cuda_graph.c cuda/cuda_graph.c
 copy_source cuda/cuda_graph_internal.h cuda/cuda_graph_internal.h
 copy_source cuda/tests/library_streams.c tests/library_streams.c
 copy_source cuda/tests/async_memory.cu tests/async_memory.cu
+copy_source cuda/tests/memory_pools.c tests/memory_pools.c
 copy_source cuda/tests/fft.c tests/fft.c
 copy_source cuda/tests/cusparse_spmv.c tests/cusparse_spmv.c
 copy_source cuda/tests/cusparse_spmm.c tests/cusparse_spmm.c
@@ -1184,6 +1187,7 @@ From this extracted directory, run:
   ./bin/cuda_graph ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/library_streams
   ./bin/async_memory
+  ./bin/memory_pools
   ./bin/fft
   ./bin/cusparse_spmv
   ./bin/cusparse_spmm
@@ -1683,6 +1687,8 @@ for relative_file in \
     bin/driver_link \
     bin/driver_proc_address \
     bin/cuda_graph \
+    bin/memory_pools \
+    tests/memory_pools.c \
     bin/cudnn_batchnorm \
     bin/cudnn_pooling \
     bin/libcublasLt_nvk.dylib \
@@ -1832,6 +1838,7 @@ for relative_file in \
     cuda/runtime_occupancy.c \
     tests/host_register.c \
     cuda/runtime_host_register.c \
+    cuda/runtime_memory_pool.c \
     cuda/runtime_internal.h \
     bin/make_nvfatbin \
     tests/clang_host_stub.cu \

@@ -1538,6 +1538,27 @@ cuda_vk_buffer_destroy(CudaVkBuffer *buffer)
     buffer_finalize(buffer);
 }
 
+int
+cuda_vk_buffer_destroy_completed(CudaVkBuffer *buffer, uint64_t last_use)
+{
+    if (!buffer || last_use > buffer->context->completed_serial)
+        return -1;
+    buffer_finalize(buffer);
+    return 0;
+}
+
+uint64_t
+cuda_vk_buffer_reserved_bytes(const CudaVkBuffer *buffer)
+{
+    return buffer ? buffer->allocation_size : 0;
+}
+
+uint64_t
+cuda_vk_submitted_serial(const CudaVkContext *context)
+{
+    return context ? context->submitted_serial : 0;
+}
+
 uint64_t
 cuda_vk_buffer_address(const CudaVkBuffer *buffer)
 {

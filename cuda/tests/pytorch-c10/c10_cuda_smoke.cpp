@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace c10::cuda::_internal {
 void setHasPrimaryContext(bool (*query)(DeviceIndex));
@@ -41,7 +42,8 @@ bool has_primary_context(c10::DeviceIndex device)
 
 int main(int argc, char** argv)
 {
-    require(argc == 2, "pass the SDK vector-add cubin");
+    const bool async = argc == 3 && std::strcmp(argv[2], "--async") == 0;
+    require(argc == 2 || async, "pass the SDK vector-add cubin and optional --async");
     DR(cuInit(0));
     c10::cuda::_internal::setHasPrimaryContext(has_primary_context);
     const auto count = c10::cuda::device_count();
@@ -64,7 +66,8 @@ int main(int argc, char** argv)
     require(c10::cuda::getCurrentCUDAStream() == c10::cuda::getDefaultCUDAStream(),
             "C10 current stream restored");
     auto* allocator = c10::cuda::CUDACachingAllocator::get();
-    require(allocator && allocator->name() == "native", "PyTorch native caching allocator");
+    require(allocator && allocator->name() == (async ? "cudaMallocAsync" : "native"),
+            "selected PyTorch CUDA allocator");
     allocator->init(count);
 
     CUmodule module;
@@ -86,25 +89,33 @@ int main(int argc, char** argv)
         auto read = allocator->allocate(AllocationBytes);
         require(a.device() == c10::Device(c10::DeviceType::CUDA, 0), "C10 allocator device");
         allocator->recordStream(read, readback);
-        allocator->beginAllocateToPool(0, graph_pool, [compute](cudaStream_t stream) {
-            return stream == compute.stream();
-        });
-        RT(cudaStreamBeginCapture(compute.stream(), cudaStreamCaptureModeGlobal));
+        if (!async) {
+            allocator->beginAllocateToPool(0, graph_pool, [compute](cudaStream_t stream) {
+                return stream == compute.stream();
+            });
+            RT(cudaStreamBeginCapture(compute.stream(), cudaStreamCaptureModeGlobal));
+        }
         auto output = allocator->allocate(AllocationBytes);
-        RT(cudaMemsetAsync(output.get(), 0x9e, AllocationBytes, compute.stream()));
+        allocator->recordStream(output, readback);
         auto device_a = reinterpret_cast<CUdeviceptr>(a.get());
         auto device_b = reinterpret_cast<CUdeviceptr>(b.get());
         auto device_out = reinterpret_cast<CUdeviceptr>(output.get()) + sizeof(uint32_t);
         unsigned int elements = Elements;
         void* arguments[] = {&device_a, &device_b, &device_out, &elements};
-        DR(cuLaunchKernel(function, 3, 1, 1, 64, 1, 1, 0, compute.stream(), arguments, nullptr));
-        cudaGraph_t graph;
-        RT(cudaStreamEndCapture(compute.stream(), &graph));
-        allocator->endAllocateToPool(0, graph_pool);
-        require(allocator->getPoolUseCount(0, graph_pool) == 1, "C10 graph pool retained");
-        cudaGraphExec_t executable;
-        RT(cudaGraphInstantiateWithFlags(&executable, graph, 0));
-        RT(cudaGraphDestroy(graph));
+        const auto launch = [&] {
+            RT(cudaMemsetAsync(output.get(), 0x9e, AllocationBytes, compute.stream()));
+            DR(cuLaunchKernel(function, 3, 1, 1, 64, 1, 1, 0, compute.stream(), arguments, nullptr));
+        };
+        cudaGraphExec_t executable = nullptr;
+        if (!async) {
+            launch();
+            cudaGraph_t graph;
+            RT(cudaStreamEndCapture(compute.stream(), &graph));
+            allocator->endAllocateToPool(0, graph_pool);
+            require(allocator->getPoolUseCount(0, graph_pool) == 1, "C10 graph pool retained");
+            RT(cudaGraphInstantiateWithFlags(&executable, graph, 0));
+            RT(cudaGraphDestroy(graph));
+        }
 
         for (uint32_t run = 0; run < 2; ++run) {
             for (uint32_t i = 0; i < Elements; ++i) {
@@ -114,24 +125,41 @@ int main(int argc, char** argv)
             a_host[Elements] = a_host[Elements + 1] = b_host[Elements] = b_host[Elements + 1] = 0;
             RT(cudaMemcpyAsync(a.get(), a_host, AllocationBytes, cudaMemcpyHostToDevice, compute.stream()));
             RT(cudaMemcpyAsync(b.get(), b_host, AllocationBytes, cudaMemcpyHostToDevice, compute.stream()));
-            RT(cudaGraphLaunch(executable, compute.stream()));
+            if (async)
+                launch();
+            else
+                RT(cudaGraphLaunch(executable, compute.stream()));
             RT(cudaEventRecord(finished, compute.stream()));
             RT(cudaStreamWaitEvent(readback.stream(), finished, 0));
             RT(cudaMemcpyPeerAsync(read.get(), 0, output.get(), 0, AllocationBytes, readback.stream()));
             RT(cudaMemcpyAsync(actual, read.get(), AllocationBytes, cudaMemcpyDeviceToHost, readback.stream()));
+            if (async && run == 1) {
+                output.clear();
+                read.clear();
+            }
             readback.synchronize();
             require(readback.query(), "C10 reports completed readback");
             require(actual[0] == Guard && actual[Elements + 1] == Guard, "GPU output guards");
             for (unsigned i = 0; i < Elements; ++i)
                 require(actual[i + 1] == a_host[i] + b_host[i], "GPU vector-add value");
         }
-        require(cudaMemcpyPeerAsync(read.get(), 1, output.get(), 0, 4, readback.stream())
-                    == cudaErrorInvalidDevice,
-                "peer copy rejects an unavailable device");
-        (void)cudaGetLastError();
-        RT(cudaGraphExecDestroy(executable));
-        output.clear();
-        allocator->releasePool(0, graph_pool);
+        if (!async) {
+            require(cudaMemcpyPeerAsync(read.get(), 1, output.get(), 0, 4, readback.stream())
+                        == cudaErrorInvalidDevice,
+                    "peer copy rejects an unavailable device");
+            (void)cudaGetLastError();
+            RT(cudaGraphExecDestroy(executable));
+            output.clear();
+            allocator->releasePool(0, graph_pool);
+        }
+    }
+    if (async) {
+        RT(cudaDeviceSynchronize());
+        const auto cached = allocator->getDeviceStats(0);
+        constexpr auto total = static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
+        require(cached.allocated_bytes[total].current == 0 &&
+                cached.reserved_bytes[total].current >= 4 * AllocationBytes,
+                "C10 reports GPU memory retained in the CUDA pool");
     }
     allocator->emptyCache();
     const auto stats = allocator->getDeviceStats(0);
@@ -144,6 +172,8 @@ int main(int argc, char** argv)
     RT(cudaFreeHost(actual));
     RT(cudaFreeHost(b_host));
     RT(cudaFreeHost(a_host));
-    puts("PASS PyTorch C10 native allocator, pooled streams and CUDA Graph replay, 258 guarded GPU values");
+    puts(async
+        ? "PASS PyTorch C10 cudaMallocAsync, cross-stream retirement and trim, 258 guarded GPU values"
+        : "PASS PyTorch C10 native allocator, pooled streams and CUDA Graph replay, 258 guarded GPU values");
     return 0;
 }

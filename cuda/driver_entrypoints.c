@@ -65,6 +65,22 @@ CUresult cuMemsetD8Async_ptsz(CUdeviceptr dst, unsigned char value, size_t bytes
     return cuMemsetD8Async(dst, value, bytes, per_thread(stream));
 }
 
+CUresult cuMemAllocAsync_ptsz(CUdeviceptr *out, size_t bytes, CUstream stream)
+{
+    return cuMemAllocAsync(out, bytes, per_thread(stream));
+}
+
+CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *out, size_t bytes, CUmemoryPool pool,
+                                      CUstream stream)
+{
+    return cuMemAllocFromPoolAsync(out, bytes, pool, per_thread(stream));
+}
+
+CUresult cuMemFreeAsync_ptsz(CUdeviceptr pointer, CUstream stream)
+{
+    return cuMemFreeAsync(pointer, per_thread(stream));
+}
+
 CUresult cuStreamQuery_ptsz(CUstream stream) { return cuStreamQuery(per_thread(stream)); }
 CUresult cuStreamSynchronize_ptsz(CUstream stream) { return cuStreamSynchronize(per_thread(stream)); }
 
@@ -222,6 +238,9 @@ static const Entry entries[] = {
     API(cuDeviceGet, 2000),
     API(cuDeviceGetAttribute, 2000),
     API(cuDeviceGetByPCIBusId, 4010),
+    API(cuDeviceGetDefaultMemPool, 11020),
+    API(cuDeviceGetMemPool, 11020),
+    API(cuDeviceSetMemPool, 11020),
     API(cuDeviceGetCount, 2000),
     API(cuDeviceGetName, 2000),
     API(cuDeviceGetPCIBusId, 4010),
@@ -271,6 +290,16 @@ static const Entry entries[] = {
     VERSIONED(cuMemAllocHost, cuMemAllocHost_v2, 3020),
     VERSIONED(cuMemAllocPitch, cuMemAllocPitch_v2, 3020),
     VERSIONED(cuMemFree, cuMemFree_v2, 3020),
+    STREAM(cuMemAllocAsync, cuMemAllocAsync, 11020, cuMemAllocAsync_ptsz),
+    STREAM(cuMemAllocFromPoolAsync, cuMemAllocFromPoolAsync, 11020, cuMemAllocFromPoolAsync_ptsz),
+    STREAM(cuMemFreeAsync, cuMemFreeAsync, 11020, cuMemFreeAsync_ptsz),
+    API(cuMemPoolCreate, 11020),
+    API(cuMemPoolDestroy, 11020),
+    API(cuMemPoolGetAccess, 11020),
+    API(cuMemPoolGetAttribute, 11020),
+    API(cuMemPoolSetAccess, 11020),
+    API(cuMemPoolSetAttribute, 11020),
+    API(cuMemPoolTrimTo, 11020),
     API(cuMemFreeHost, 2000),
     VERSIONED(cuMemGetAddressRange, cuMemGetAddressRange_v2, 3020),
     VERSIONED(cuMemGetInfo, cuMemGetInfo_v2, 3020),

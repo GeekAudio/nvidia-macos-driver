@@ -13,10 +13,9 @@ from that tree for the three external C10 dependencies.
 | cpuinfo | 5e3d2445e6a84d9599bee2bf78edbb4d80865e1d |
 
 Apply the Darwin patch to a scratch copy of the pinned PyTorch source.
-The patch retains C10's native caching allocator and disables optional
-Linux CUDA Driver/NVML and IPC paths and the stream-ordered allocator.
-The SDK exposes the single meaningful CUDA stream priority, zero, and
-C10 accepts that range.
+The patch disables optional Linux CUDA Driver/NVML and IPC paths. It
+accepts the SDK's priority range of zero to zero. Both C10 allocation
+backends use their upstream implementations.
 
 Set PATCH to the path of pytorch-v2.8.0-darwin.patch, PYTORCH_SOURCE to
 the scratch tree, and FMT_SOURCE, JSON_SOURCE and CPUINFO_SOURCE to the
@@ -33,12 +32,14 @@ cmake -S . -B "$C10_BUILD" -DCMAKE_BUILD_TYPE=Release \
   -DCUDA_SDK_BIN="$CUDA_SDK/bin" -DCUDA_TOOLKIT_HEADERS="$CUDA_TOOLKIT_HEADERS"
 cmake --build "$C10_BUILD" --target c10_cuda_smoke
 "$C10_BUILD/c10_cuda_smoke" "$CUDA_SDK/cuda/kernels/vector_add.sm_86.cubin"
+PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync \
+  "$C10_BUILD/c10_cuda_smoke" "$CUDA_SDK/cuda/kernels/vector_add.sm_86.cubin" --async
 ```
 
-The client uses the C10 CUDA device and stream guards, pooled streams, native
-caching allocator and a graph private allocation pool. It records and replays
-a GPU vector kernel, orders a cross-stream readback with an event and checks
-258 values and their guard words. The client releases the graph pool and checks
-that the caching allocator returns its reserved bytes. The build and test
-scope is C10. ATen operator dispatch and Python CUDA integration require their
-own build and runtime checks.
+Both modes exercise C10 CUDA device and stream guards, pooled streams and
+event-ordered readback. Each checks 258 vector-add results and output guard
+words. The native allocator uses a private graph pool and replays the graph
+twice. The asynchronous allocator releases allocations used by multiple
+streams before the final readback synchronization and trims the CUDA pool
+with `emptyCache()`. That mode uses direct kernel launches. CUDA Graph
+allocation nodes, ATen dispatch and Python CUDA integration remain open.

@@ -9,29 +9,6 @@
    target_link_libraries(c10_cuda PRIVATE dl)
    target_compile_options(c10_cuda PRIVATE "-DPYTORCH_C10_DRIVER_API_SUPPORTED")
    endif()
---- a/c10/cuda/CUDAMallocAsyncAllocator.cpp
-+++ b/c10/cuda/CUDAMallocAsyncAllocator.cpp
-@@ -14,7 +14,7 @@
- using namespace c10::CachingAllocator;
- using namespace c10::CachingDeviceAllocator;
-
--#if CUDA_VERSION >= 11040 || defined(USE_ROCM)
-+#if (CUDA_VERSION >= 11040 || defined(USE_ROCM)) && !defined(__APPLE__)
- // CUDA device allocator that uses cudaMallocAsync to implement
- // the same interface as CUDACachingAllocator.cpp.
-
-@@ -929,7 +929,11 @@
- #else
- // NOLINTNEXTLINE(misc-use-internal-linkage)
- CUDAAllocator* allocator() {
-+#if defined(__APPLE__)
-+  TORCH_CHECK_NOT_IMPLEMENTED(false, "CUDA stream-ordered memory pools are unavailable in this macOS build.");
-+#else
-   TORCH_CHECK(false, "Cannot use CudaMallocAsyncAllocator with cuda < 11.4.");
-+#endif
-   return nullptr;
- }
-
 --- a/c10/cuda/CUDACachingAllocator.cpp
 +++ b/c10/cuda/CUDACachingAllocator.cpp
 @@ -1705,6 +1705,10 @@

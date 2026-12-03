@@ -376,10 +376,10 @@ $(OUT)/cudnn_sdpa: tests/cudnn_sdpa.cpp tests/cudnn_test_float16.h $(DNN_HEADERS
 test-cudnn-sdpa: $(OUT)/cudnn_sdpa
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_SDPA_FORWARD_CUBIN="$(abspath $(DNN_SDPA_KERNEL))" NVK_CUDNN_SDPA_BACKWARD_CUBIN="$(abspath $(DNN_SDPA_BACKWARD_KERNEL))" "$(OUT)/cudnn_sdpa"
 
-test-cudnn-sdpa-frontend: $(DNN) $(RUNTIME) $(DNN_SDPA_KERNEL) tests/cudnn_sdpa.cpp tests/cudnn_test_float16.h $(DNN_HEADERS)
+test-cudnn-sdpa-frontend: $(DNN) $(RUNTIME) $(DNN_SDPA_KERNEL) $(DNN_SDPA_BACKWARD_KERNEL) tests/cudnn_sdpa.cpp tests/cudnn_test_float16.h $(DNN_HEADERS)
 	$(CXX) $(CPPFLAGS) $(CFLAGS) -std=c++17 $(WARNINGS) -DNVK_TEST_FRONTEND $(CUDNN_FRONTEND_CPPFLAGS) tests/cudnn_sdpa.cpp \
 	    $(LOCAL_LINK) -lcudnn_nvk -lcudart_nvk $(LDFLAGS) -o "$(OUT)/cudnn_sdpa_frontend"
-	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_SDPA_FORWARD_CUBIN="$(abspath $(DNN_SDPA_KERNEL))" "$(OUT)/cudnn_sdpa_frontend"
+	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_SDPA_FORWARD_CUBIN="$(abspath $(DNN_SDPA_KERNEL))" NVK_CUDNN_SDPA_BACKWARD_CUBIN="$(abspath $(DNN_SDPA_BACKWARD_KERNEL))" "$(OUT)/cudnn_sdpa_frontend"
 
 $(OUT)/runtime_vector_add: runtime_vector_add.cpp $(OUT)/libcudart.dylib
 	$(CXX) $(CPPFLAGS) $(CFLAGS) -std=c++17 $(WARNINGS) -Iinclude "$<" \

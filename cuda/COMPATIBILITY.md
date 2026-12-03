@@ -408,7 +408,7 @@ bindings are preserved during CUDA Graph capture and replay. This surface
 covers dense, padding-masked, causal, and sliding-window forward attention.
 Embedded diagonal band masks use by-value bounds and a by-value negative
 infinity fill. Arbitrary score subgraphs, paged or block-sparse attention,
-dropout, FP8, and composite attention remain outside this forward surface.
+dropout, FP8, and composite forward attention remain outside this forward surface.
 
 The RTX 3080 tests compare FP32 Backend and NVIDIA Frontend v1.33.0
 FP16/BF16 results with a double-precision CPU reference built from the
@@ -441,9 +441,22 @@ double-precision reference. The FP32 training graph uses 137 query and
 uses external saved tensors with a causal sliding window. BF16 combines
 forward and backward in one graph with variable lengths, a bottom-right
 window and a 144-wide value tensor. All three check padding canaries and
-CUDA Graph replay with the expected number of kernels. NVIDIA Frontend
-v1.33.0 forward regressions run separately from the public Backend
-backward descriptor tests.
+CUDA Graph replay with the expected number of kernels.
+
+NVIDIA Frontend v1.33.0 applications can call `Graph::sdpa_backward` with
+the cuDNN 9.28.1 headers. The planner checks the expanded graph's operations,
+tensor types, shapes, edges and per-batch matmul limits before lowering the
+supported composition to the three backward kernels. FP32 intermediate
+outputs bound by Frontend are populated, including the row derivative and
+the optional dQ accumulator. The supported training graphs cover FP16 and
+BF16 MHA and GQA, dense and causal attention, bottom-right sliding windows
+and paired device sequence lengths. The four Frontend regressions reuse
+GPU-produced O and natural-log LSE from the official forward entry point.
+They compare dQ/dK/dV against the double-precision CPU reference, then check
+CUDA Graph replay. The BF16 deterministic case also compares the complete
+gradient buffers bit for bit between immediate and captured execution.
+Dropout, additive bias, ragged offsets and arbitrary score modifiers are
+outside this composite surface.
 [SDPA test](tests/cudnn_sdpa.cpp) · [NVIDIA Backend graph API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.0/api/cudnn-graph-library.html#cudnn-backend-operation-sdpa-bwd-descriptor)
 
 ### cuDNN API coverage

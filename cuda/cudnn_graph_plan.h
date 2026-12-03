@@ -137,6 +137,8 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_sdpa_band_view sdpa_bands[NVK_SDPA_BAND_SIDES];
     bool sdpa_stats_log2;
     nvk_cudnn_tensor_view sdpa_dq, sdpa_dk, sdpa_dv, sdpa_dout;
+    nvk_cudnn_tensor_view sdpa_composite_delta, sdpa_composite_dq_accum, sdpa_composite_one;
+    nvk_cudnn_tensor_view sdpa_composite_padding_fill;
 
     nvk_cudnn_convolution_view convolution;
     nvk_cudnn_matmul_view matmul;
@@ -178,6 +180,10 @@ enum {
     NVK_CUDNN_GRAPH_SDPA_DK,
     NVK_CUDNN_GRAPH_SDPA_DV,
     NVK_CUDNN_GRAPH_SDPA_DOUT,
+    NVK_CUDNN_GRAPH_SDPA_COMPOSITE_DELTA,
+    NVK_CUDNN_GRAPH_SDPA_COMPOSITE_DQ_ACCUM,
+    NVK_CUDNN_GRAPH_SDPA_COMPOSITE_ONE,
+    NVK_CUDNN_GRAPH_SDPA_COMPOSITE_PADDING_FILL,
     NVK_CUDNN_GRAPH_TENSOR_ROLES
 };
 
@@ -195,7 +201,9 @@ static inline nvk_cudnn_tensor_view *nvk_cudnn_graph_tensor_at(
         &node->sdpa_bands[NVK_SDPA_BAND_LEFT].seq_q, &node->sdpa_bands[NVK_SDPA_BAND_LEFT].seq_kv,
         &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].fill, &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].bound,
         &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].seq_q, &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].seq_kv,
-        &node->sdpa_dq, &node->sdpa_dk, &node->sdpa_dv, &node->sdpa_dout};
+        &node->sdpa_dq, &node->sdpa_dk, &node->sdpa_dv, &node->sdpa_dout,
+        &node->sdpa_composite_delta, &node->sdpa_composite_dq_accum, &node->sdpa_composite_one,
+        &node->sdpa_composite_padding_fill};
     return roles[role];
 }
 

@@ -163,7 +163,7 @@ handle stream and support CUDA Graph capture.
 
 Use `make -C cuda test-cudnn-sdpa` or the SDK's `bin/cudnn_sdpa` for the
 Backend test. Use `make -C cuda test-cudnn-sdpa-frontend` with the official
-include flags below for the NVIDIA Frontend test.
+include flags below for forward and backward tests through NVIDIA Frontend.
 [SDPA graph coverage](COMPATIBILITY.md#cudnn-scaled-dot-product-attention-forward)
 
 ### Using the NVIDIA cuDNN C++ Frontend

@@ -1206,20 +1206,20 @@ grep -Fqx '.version 7.1' "$sdpa_backward_fixture.ptx" ||
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/sdpa_device.h" \
     7c2241a771627c7ba75837f1009c821cca35065afa9043fadbfef8cc1c9c897c
 verify_sha256 "${sdpa_backward_fixture}.cu" \
-    72dbef0fbcd546f3ff98f1706e276afb13a891d81e97aeb2ad56ff77959b3ea4
+    4ae977e74df001b84053b55779b6fcce851e7c0a2e37aaeeac1cfc236ef60855
 verify_sha256 "${sdpa_backward_fixture}.ptx" \
-    056d1bc0f84e6b534a663929b73e4be2ac00f2615b4fb0531f3363048db093ce
+    fd62ad93322f0bf0af2dc9d69e63f0864dbf77d061a9d93a575d905fcaff7410
 verify_sha256 "${sdpa_backward_fixture}.sm_86.cubin" \
-    507fa4423802e086d3ae0dbfcd6c173a350fa82c3b136d252cdb3f84359d97a9
+    9d4b9873c369fa785e4fd6e22643c8c4e48e7cd9cb85f44993610b50b60e60b8
 verify_sha256 "${sdpa_backward_fixture}_abi.h" \
-    2a5d2db9303ed10b5ea0530f02349e38f325fdf3050f8273c19d84f616d808d9
+    43baf23e7b6dd726a1519ff1c24e2712942f30ead01c2b57e26c463cea5f3a50
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/rebuild-sdpa-backward.sh" \
-    28e631c151aa942f2adaf5bc4236efd6b5cc1f4ce06663843650668a7a26accb
+    603b84a1ff378bde3c8ea118f3768a8fafad1bddca447195e21fbced549377d4
 for gradient in q k v; do
     entry="nvk_cudnn_sdpa_backward_$gradient"
     verify_nvptx_fixture "$sdpa_backward_fixture.ptx" "$entry"
     python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
-        --entry "$entry" --parameter-size 688 \
+        --entry "$entry" --parameter-size 768 \
         --ptx "$sdpa_backward_fixture.ptx" --cubin "$sdpa_backward_fixture.sm_86.cubin" ||
         fail "cuDNN SDPA backward PTX/cubin ABI verification failed: $entry"
 done

@@ -630,6 +630,20 @@ static cudnnStatus_t prepare_sdpa_backward_arguments(
     for (size_t d = 0; d < 4; ++d)
       params->strides[role][d] = (uint64_t)tensor->strides[d];
   }
+  if (node->sdpa_composite_one.present &&
+      resolve_host_scalar(bindings, count, &node->sdpa_composite_one) != 1.0f)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (node->sdpa_composite_padding_fill.present &&
+      resolve_host_scalar(bindings, count, &node->sdpa_composite_padding_fill) != -INFINITY)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  const nvk_cudnn_tensor_view *saved[] = {&node->sdpa_composite_delta, &node->sdpa_composite_dq_accum};
+  for (size_t i = 0; i < NVK_SDPA_SAVED_INTERMEDIATE_COUNT; ++i) {
+    if (!saved[i]->present)
+      continue;
+    params->saved_addresses[i] = (uintptr_t)resolve_tensor(bindings, count, saved[i]);
+    for (size_t d = 0; d < 4; ++d)
+      params->saved_strides[i][d] = (uint64_t)saved[i]->strides[d];
+  }
   return CUDNN_STATUS_SUCCESS;
 }
 

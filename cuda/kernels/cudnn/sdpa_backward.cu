@@ -61,6 +61,15 @@ DEVICE void store_gradient(const nvk_cudnn_sdpa_backward_params &p, unsigned rol
               p.types[role], result);
 }
 
+DEVICE void save_intermediate(const nvk_cudnn_sdpa_backward_params &p, unsigned role,
+                              uint64_t batch, unsigned head, unsigned query,
+                              unsigned column, float value) {
+  const auto &stride = p.saved_strides[role];
+  const uint64_t offset = batch * stride[0] + head * stride[1] +
+                          query * stride[2] + column * stride[3];
+  ((float *)p.saved_addresses[role])[offset] = value;
+}
+
 extern "C" __global__ void
 nvk_cudnn_sdpa_backward_q(nvk_cudnn_sdpa_backward_params p) {
   __attribute__((shared)) float weights[NVK_CUDNN_SDPA_THREADS];
@@ -77,11 +86,14 @@ nvk_cudnn_sdpa_backward_q(nvk_cudnn_sdpa_backward_params p) {
   const float scale = attention_scale(a);
   const uint64_t do_row = gradient_offset(p, NVK_SDPA_DO, batch, head, query);
   float result = 0.0f;
+  if (lane == 0 && (keys.first < keys.last ||
+                    (blockIdx.y == 0 && p.saved_addresses[NVK_SDPA_DELTA]))) {
+    const uint64_t o_row = row_offset(a, NVK_SDPA_O, batch, head, query);
+    delta = output_dot(p, do_row, NVK_SDPA_O, o_row);
+    if (blockIdx.y == 0 && p.saved_addresses[NVK_SDPA_DELTA])
+      save_intermediate(p, NVK_SDPA_DELTA, batch, head, query, 0, delta);
+  }
   if (keys.first < keys.last) {
-    if (lane == 0) {
-      const uint64_t o_row = row_offset(a, NVK_SDPA_O, batch, head, query);
-      delta = output_dot(p, do_row, NVK_SDPA_O, o_row);
-    }
     __syncthreads();
     for (uint64_t tile = keys.first; tile < keys.last; tile += NVK_CUDNN_SDPA_THREADS) {
       const uint64_t key = tile + lane;
@@ -100,8 +112,11 @@ nvk_cudnn_sdpa_backward_q(nvk_cudnn_sdpa_backward_params p) {
       __syncthreads();
     }
   }
-  if (column < a.qk_depth)
+  if (column < a.qk_depth) {
+    if (p.saved_addresses[NVK_SDPA_DQ_ACCUM])
+      save_intermediate(p, NVK_SDPA_DQ_ACCUM, batch, head, query, column, result);
     store_gradient(p, NVK_SDPA_DQ, batch, head, query, column, result);
+  }
 }
 
 template <unsigned Role>

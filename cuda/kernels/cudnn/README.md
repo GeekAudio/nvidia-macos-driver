@@ -267,11 +267,13 @@ bundled cubin for local tests.
 
 ## Unified SDPA backward
 
-The `nvk_cudnn_sdpa_backward_q`, `_k`, and `_v` entries take one 688-byte
+The `nvk_cudnn_sdpa_backward_q`, `_k`, and `_v` entries take one 768-byte
 parameter block defined in `sdpa_backward_abi.h`. Each gradient tile has
 a single owning block. The kernels recompute the probabilities from Q, K
 and saved natural-log LSE. They use saved O and dO for the row-wise
-softmax derivative and reuse the forward padding and band geometry.
+softmax derivative and reuse the forward padding and band geometry. The
+dQ kernel also writes the FP32 row derivative and dQ accumulator when a
+matched Frontend graph exposes those intermediate buffers.
 
 Run `./cuda/kernels/cudnn/rebuild-sdpa-backward.sh` to reproduce the
 PTX 7.1 and sm_86 images with LLVM NVPTX and nvJitLink. The SDK verifies

@@ -129,7 +129,7 @@ struct Data {
     const Band band;
     const bool stats, padding, log2, scale_on_device, score_stats;
     const float scale;
-    const int dv, sq;
+    const int dv, sq, hk, hv;
     const std::array<int32_t, B> q_len;
     const std::array<int64_t, B> kv_len;
     Tensor q, k, v, o, stats_out, scale_in, q_lengths, kv_lengths, max_out, sum_out;
@@ -137,12 +137,14 @@ struct Data {
 
     Data(cudnnDataType_t storage, int value_depth, float scale_value, bool generate_stats,
          bool mask_padding, bool log2_stats, bool device_scale, bool score_outputs = false,
-         Band diagonal = {}, std::array<int64_t, B> lengths = {213, 179}, int queries = SQ)
+         Band diagonal = {}, std::array<int64_t, B> lengths = {213, 179}, int queries = SQ,
+         int key_heads = HK, int value_heads = HV)
         : band(diagonal), stats(generate_stats), padding(mask_padding), log2(log2_stats),
           scale_on_device(device_scale), score_stats(score_outputs), scale(scale_value), dv(value_depth), sq(queries),
+          hk(key_heads), hv(value_heads),
           q_len{sq, sq - 2}, kv_len(lengths),
           q({B, H, sq, D}, storage, storage == CUDNN_DATA_FLOAT ? 4 : 2),
-          k({B, HK, SK, D}, storage, q.width), v({B, HV, SK, dv}, storage, q.width),
+          k({B, hk, SK, D}, storage, q.width), v({B, hv, SK, dv}, storage, q.width),
           o({B, H, sq, dv}, storage, q.width), stats_out({B, H, sq, 1}, CUDNN_DATA_FLOAT, 4),
           scale_in({1, 1, 1, 1}, CUDNN_DATA_FLOAT, 4),
           q_lengths({B, 1, 1, 1}, CUDNN_DATA_INT32, 4),
@@ -177,7 +179,7 @@ struct Data {
                     for (int key = first; key < last; ++key) {
                         for (int d = 0; d < D; ++d) {
                             const double a = q.read(q.host, q.offset(b, h, s, d));
-                            const double z = k.read(k.host, k.offset(b, h / (H / HK), key, d));
+                            const double z = k.read(k.host, k.offset(b, h / (H / hk), key, d));
                             scores[key] += a * z;
                         }
                         scores[key] *= scale;
@@ -196,7 +198,7 @@ struct Data {
                     for (int d = 0; d < dv; ++d) {
                         double value = 0.0;
                         for (int key = first; key < last; ++key)
-                            value += scores[key] * v.read(v.host, v.offset(b, h / (H / HV), key, d));
+                            value += scores[key] * v.read(v.host, v.offset(b, h / (H / hv), key, d));
                         o.write(o.expected, o.offset(b, h, s, d), first < last ? (float)(value / sum) : 0.0f);
                     }
                 }
@@ -249,6 +251,99 @@ void execute_and_capture(const Session &session, TestData &data, Execute execute
     check(cudaGraphDestroy(graph));
     data.verify();
 }
+
+struct Gradients {
+    enum { DQ, DK, DV, DOUT, COUNT };
+    const bool fused;
+    Tensor dq, dk, dv, dout;
+    std::array<Tensor *, COUNT> tensors;
+
+    Gradients(Data &a, bool fused_graph, bool device_saved = false)
+        : fused(fused_graph),
+          dq(a.q.dim, a.q.type, a.q.width, a.q.stride[2] + 8),
+          dk(a.k.dim, a.k.type, a.k.width, a.k.stride[2] + 16),
+          dv(a.v.dim, a.v.type, a.v.width, a.v.stride[2] + 24),
+          dout(a.o.dim, a.o.type, a.o.width, a.o.stride[2] + 8),
+          tensors{&dq, &dk, &dv, &dout} {
+        for (int b = 0; b < B; ++b)
+            for (int h = 0; h < H; ++h)
+                for (int s = 0; s < a.sq; ++s)
+                    for (int d = 0; d < a.dv; ++d) {
+                        const float weight = ((b * 13 + h * 11 + s * 5 + d * 3) % 31 - 15) * 0.03125f;
+                        dout.write(dout.host, dout.offset(b, h, s, d), weight);
+                    }
+        dout.upload();
+        reset_outputs();
+        make_reference(a);
+        if (device_saved) {
+            for (auto *saved : {&a.o, &a.stats_out})
+                check(cudaMemcpy(saved->host.data(), saved->buffer.data, saved->host.size(),
+                                 cudaMemcpyDeviceToHost));
+        } else if (!fused) {
+            a.o.host = a.o.expected;
+            a.stats_out.host = a.stats_out.expected;
+            a.o.upload();
+            a.stats_out.upload();
+        }
+    }
+
+    void make_reference(const Data &a) {
+        std::array<std::vector<double>, DOUT> accum;
+        for (size_t role = 0; role < accum.size(); ++role)
+            accum[role].resize(tensors[role]->host.size() / tensors[role]->width);
+        for (int b = 0; b < B; ++b)
+            for (int h = 0; h < H; ++h)
+                for (int s = 0; s < a.sq; ++s) {
+                    const int kh = h / (H / a.hk), vh = h / (H / a.hv);
+                    const auto [first, last] = a.key_range(b, s);
+                    const double lse = a.stats_out.read(a.stats_out.expected, a.stats_out.offset(b, h, s, 0));
+                    double delta = 0.0;
+                    for (int d = 0; d < a.dv; ++d)
+                        delta += (double)dout.read(dout.host, dout.offset(b, h, s, d)) *
+                                 a.o.read(a.o.expected, a.o.offset(b, h, s, d));
+
+                    for (int t = first; t < last; ++t) {
+                        double score = 0.0, dprob = 0.0;
+                        for (int d = 0; d < D; ++d)
+                            score += (double)a.q.read(a.q.host, a.q.offset(b, h, s, d)) *
+                                     a.k.read(a.k.host, a.k.offset(b, kh, t, d));
+                        const double prob = std::exp(score * a.scale - lse);
+                        for (int d = 0; d < a.dv; ++d) {
+                            const double g = dout.read(dout.host, dout.offset(b, h, s, d));
+                            dprob += g * a.v.read(a.v.host, a.v.offset(b, vh, t, d));
+                            accum[DV][dv.offset(b, vh, t, d) / dv.width] += prob * g;
+                        }
+                        const double dscore = a.scale * prob * (dprob - delta);
+                        for (int d = 0; d < D; ++d) {
+                            accum[DQ][dq.offset(b, h, s, d) / dq.width] +=
+                                dscore * a.k.read(a.k.host, a.k.offset(b, kh, t, d));
+                            accum[DK][dk.offset(b, kh, t, d) / dk.width] +=
+                                dscore * a.q.read(a.q.host, a.q.offset(b, h, s, d));
+                        }
+                    }
+                }
+        for (size_t role = 0; role < accum.size(); ++role) {
+            auto &tensor = *tensors[role];
+            for (int b = 0; b < tensor.dim[0]; ++b)
+                for (int h = 0; h < tensor.dim[1]; ++h)
+                    for (int s = 0; s < tensor.dim[2]; ++s)
+                        for (int d = 0; d < tensor.dim[3]; ++d) {
+                            const size_t at = tensor.offset(b, h, s, d);
+                            tensor.write(tensor.expected, at, (float)accum[role][at / tensor.width]);
+                        }
+        }
+    }
+
+    void reset_outputs() {
+        for (size_t role = 0; role < DOUT; ++role)
+            tensors[role]->upload();
+    }
+
+    void verify() const {
+        for (size_t role = 0; role < tensors.size(); ++role)
+            tensors[role]->verify(role != DOUT);
+    }
+};
 
 #ifndef NVK_TEST_FRONTEND
 struct Descriptor {
@@ -339,95 +434,6 @@ struct BandGraph {
                  CUDNN_TYPE_INT64, &uids.front());
         sdpa.set(backward ? CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH_OUTPUT_UID : CUDNN_ATTR_OPERATION_SDPA_FWD_SUBGRAPH_OUTPUT_UID,
                  CUDNN_TYPE_INT64, &uids.back());
-    }
-};
-
-struct Gradients {
-    enum { DQ, DK, DV, DOUT, COUNT };
-    const bool fused;
-    Tensor dq, dk, dv, dout;
-    std::array<Tensor *, COUNT> tensors;
-
-    Gradients(Data &a, bool fused_graph)
-        : fused(fused_graph),
-          dq(a.q.dim, a.q.type, a.q.width, a.q.stride[2] + 8),
-          dk(a.k.dim, a.k.type, a.k.width, a.k.stride[2] + 16),
-          dv(a.v.dim, a.v.type, a.v.width, a.v.stride[2] + 24),
-          dout(a.o.dim, a.o.type, a.o.width, a.o.stride[2] + 8),
-          tensors{&dq, &dk, &dv, &dout} {
-        for (int b = 0; b < B; ++b)
-            for (int h = 0; h < H; ++h)
-                for (int s = 0; s < a.sq; ++s)
-                    for (int d = 0; d < a.dv; ++d) {
-                        const float weight = ((b * 13 + h * 11 + s * 5 + d * 3) % 31 - 15) * 0.03125f;
-                        dout.write(dout.host, dout.offset(b, h, s, d), weight);
-                    }
-        dout.upload();
-        reset_outputs();
-        make_reference(a);
-        if (!fused) {
-            a.o.host = a.o.expected;
-            a.stats_out.host = a.stats_out.expected;
-            a.o.upload();
-            a.stats_out.upload();
-        }
-    }
-
-    void make_reference(const Data &a) {
-        std::array<std::vector<double>, DOUT> accum;
-        for (size_t role = 0; role < accum.size(); ++role)
-            accum[role].resize(tensors[role]->host.size() / tensors[role]->width);
-        for (int b = 0; b < B; ++b)
-            for (int h = 0; h < H; ++h)
-                for (int s = 0; s < a.sq; ++s) {
-                    const int kh = h / (H / HK), vh = h / (H / HV);
-                    const auto [first, last] = a.key_range(b, s);
-                    const double lse = a.stats_out.read(a.stats_out.expected, a.stats_out.offset(b, h, s, 0));
-                    double delta = 0.0;
-                    for (int d = 0; d < a.dv; ++d)
-                        delta += (double)dout.read(dout.host, dout.offset(b, h, s, d)) *
-                                 a.o.read(a.o.expected, a.o.offset(b, h, s, d));
-
-                    for (int t = first; t < last; ++t) {
-                        double score = 0.0, dprob = 0.0;
-                        for (int d = 0; d < D; ++d)
-                            score += (double)a.q.read(a.q.host, a.q.offset(b, h, s, d)) *
-                                     a.k.read(a.k.host, a.k.offset(b, kh, t, d));
-                        const double prob = std::exp(score * a.scale - lse);
-                        for (int d = 0; d < a.dv; ++d) {
-                            const double g = dout.read(dout.host, dout.offset(b, h, s, d));
-                            dprob += g * a.v.read(a.v.host, a.v.offset(b, vh, t, d));
-                            accum[DV][dv.offset(b, vh, t, d) / dv.width] += prob * g;
-                        }
-                        const double dscore = a.scale * prob * (dprob - delta);
-                        for (int d = 0; d < D; ++d) {
-                            accum[DQ][dq.offset(b, h, s, d) / dq.width] +=
-                                dscore * a.k.read(a.k.host, a.k.offset(b, kh, t, d));
-                            accum[DK][dk.offset(b, kh, t, d) / dk.width] +=
-                                dscore * a.q.read(a.q.host, a.q.offset(b, h, s, d));
-                        }
-                    }
-                }
-        for (size_t role = 0; role < accum.size(); ++role) {
-            auto &tensor = *tensors[role];
-            for (int b = 0; b < tensor.dim[0]; ++b)
-                for (int h = 0; h < tensor.dim[1]; ++h)
-                    for (int s = 0; s < tensor.dim[2]; ++s)
-                        for (int d = 0; d < tensor.dim[3]; ++d) {
-                            const size_t at = tensor.offset(b, h, s, d);
-                            tensor.write(tensor.expected, at, (float)accum[role][at / tensor.width]);
-                        }
-        }
-    }
-
-    void reset_outputs() {
-        for (size_t role = 0; role < DOUT; ++role)
-            tensors[role]->upload();
-    }
-
-    void verify() const {
-        for (size_t role = 0; role < tensors.size(); ++role)
-            tensors[role]->verify(role != DOUT);
     }
 };
 
@@ -648,6 +654,86 @@ void run_frontend(const Session &session, Data &data, fe::DataType_t type) {
                 data.stats ? (data.log2 ? "base-2 LSE" : "natural LSE") :
                 data.score_stats ? "row maximum and sum of exponentials" : "inference");
 }
+void run_frontend_backward(const Session &session, Data &data, Gradients &gradients,
+                           fe::DataType_t storage, bool deterministic) {
+    fe::graph::Graph graph;
+    graph.set_io_data_type(storage).set_intermediate_data_type(fe::DataType_t::FLOAT)
+         .set_compute_data_type(fe::DataType_t::FLOAT);
+    std::unordered_map<int64_t, void *> bindings;
+    auto layout = [](fe::graph::Tensor_attributes &attr, const Tensor &t, fe::DataType_t type, int uid) {
+        attr.set_data_type(type).set_dim({t.dim.begin(), t.dim.end()})
+            .set_stride({t.stride.begin(), t.stride.end()}).set_uid(uid);
+    };
+    auto bind = [&](const Tensor &tensor, fe::DataType_t type, int uid) {
+        fe::graph::Tensor_attributes attributes;
+        layout(attributes, tensor, type, uid);
+        bindings[uid] = tensor.data();
+        return graph.tensor(attributes);
+    };
+    auto q = bind(data.q, storage, 100);
+    auto k = bind(data.k, storage, 101);
+    auto v = bind(data.v, storage, 102);
+    auto o = bind(data.o, storage, 103);
+    auto d_o = bind(gradients.dout, storage, 104);
+    auto stats = bind(data.stats_out, fe::DataType_t::FLOAT, 105);
+    auto options = fe::graph::SDPA_backward_attributes().set_name("attention_backward")
+        .set_deterministic_algorithm(deterministic);
+    if (data.scale_on_device)
+        options.set_attn_scale(bind(data.scale_in, fe::DataType_t::FLOAT, 109));
+    else if (data.scale != 1.0f)
+        options.set_attn_scale(data.scale);
+    options.set_diagonal_alignment(data.band.bottom_right
+        ? fe::DiagonalAlignment_t::BOTTOM_RIGHT : fe::DiagonalAlignment_t::TOP_LEFT);
+    if (data.band.left >= 0) options.set_diagonal_band_left_bound(data.band.left);
+    if (data.band.right >= 0) options.set_diagonal_band_right_bound(data.band.right);
+    if (data.padding) {
+        options.set_padding_mask(true).set_seq_len_q(bind(data.q_lengths, fe::DataType_t::INT32, 110))
+            .set_seq_len_kv(bind(data.kv_lengths, fe::DataType_t::INT64, 111));
+    }
+    auto result = graph.sdpa_backward(q, k, v, o, d_o, stats, options);
+    for (size_t role = 0; role < result.size(); ++role) {
+        const int uid = 106 + (int)role;
+        const auto &tensor = *gradients.tensors[role];
+        layout(result[role]->set_output(true), tensor, storage, uid);
+        bindings[uid] = tensor.data();
+    }
+    check(graph.validate());
+    check(graph.build_operation_graph(session.handle));
+    check(graph.create_execution_plans({fe::HeurMode_t::A}));
+    check(graph.check_support());
+    check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
+    int64_t bytes = 0;
+    check(graph.get_workspace_size(bytes));
+    Buffer workspace((size_t)bytes);
+    const auto execute = [&] { check(graph.execute(session.handle, bindings, workspace.data)); };
+    const auto snapshot_gradients = [&] {
+        std::array<std::vector<unsigned char>, Gradients::DOUT> result;
+        for (size_t role = 0; role < result.size(); ++role) {
+            const auto &tensor = *gradients.tensors[role];
+            result[role].resize(tensor.host.size());
+            check(cudaMemcpy(result[role].data(), tensor.buffer.data, result[role].size(),
+                             cudaMemcpyDeviceToHost));
+        }
+        return result;
+    };
+    if (deterministic) {
+        execute();
+        check(cudaStreamSynchronize(session.stream));
+    }
+    const auto direct = deterministic ? snapshot_gradients() : decltype(snapshot_gradients()){};
+    execute_and_capture(session, gradients, execute, 3);
+    if (deterministic)
+        require(snapshot_gradients() == direct, "deterministic CUDA Graph replay changed gradients");
+    for (const auto *tensor : data.tensors)
+        tensor->verify(false);
+    std::printf("PASS NVIDIA Frontend SDPA backward %s %s %s%s, %sgraph replay\n",
+                storage == fe::DataType_t::HALF ? "FP16" : "BF16",
+                data.hk == H && data.hv == H ? "MHA" : "GQA",
+                data.padding ? "variable lengths, " : "",
+                data.band.left >= 0 ? "sliding window" : data.band.right >= 0 ? "causal" : "dense",
+                deterministic ? "bitwise deterministic " : "");
+}
+
 #endif
 } // namespace
 
@@ -696,6 +782,24 @@ int main() {
         Data shifted(CUDNN_DATA_BFLOAT16, D, 0.25f, false, false, false, false, false,
                      {false, 2, 3});
         run_frontend(session, shifted, fe::DataType_t::BFLOAT16);
+        Data backward(CUDNN_DATA_HALF, D, 0.0078125f, true, false, false, false);
+        run_frontend(session, backward, fe::DataType_t::HALF);
+        Gradients backward_gradients(backward, false, true);
+        run_frontend_backward(session, backward, backward_gradients, fe::DataType_t::HALF, false);
+        Data deterministic(CUDNN_DATA_BFLOAT16, D, 0.03125f, true, false, false, true, false,
+                           {true, 129, 0}, {213, 179}, 17, H, H);
+        run_frontend(session, deterministic, fe::DataType_t::BFLOAT16);
+        Gradients deterministic_gradients(deterministic, false, true);
+        run_frontend_backward(session, deterministic, deterministic_gradients, fe::DataType_t::BFLOAT16, true);
+        Data causal(CUDNN_DATA_HALF, D, 0.015625f, true, false, false, false, false, {false, -1, 0});
+        run_frontend(session, causal, fe::DataType_t::HALF);
+        Gradients causal_gradients(causal, false, true);
+        run_frontend_backward(session, causal, causal_gradients, fe::DataType_t::HALF, false);
+        Data variable(CUDNN_DATA_BFLOAT16, D, 0.0078125f, true, true, false, false, false,
+                      {true, 129, 0}, {213, 2});
+        run_frontend(session, variable, fe::DataType_t::BFLOAT16);
+        Gradients variable_gradients(variable, false, true);
+        run_frontend_backward(session, variable, variable_gradients, fe::DataType_t::BFLOAT16, false);
 #endif
     } catch (const std::exception &error) {
         std::fprintf(stderr, "SDPA: %s\n", error.what());

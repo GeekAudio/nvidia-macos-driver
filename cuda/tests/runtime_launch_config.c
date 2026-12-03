@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 
+#include <math.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -320,9 +321,13 @@ static int launch_vector_add(const char *cubin_path)
         goto cleanup;
 
     float elapsed_ms = -1.0f;
-    if (!check(cudaEventElapsedTime(&elapsed_ms, start, stop), cudaErrorNotSupported,
-               "confirm unsupported event timing"))
+    if (!check(cudaEventElapsedTime(&elapsed_ms, start, stop), cudaSuccess,
+               "measure launch with GPU events"))
         goto cleanup;
+    if (!isfinite(elapsed_ms) || elapsed_ms <= 0.0f) {
+        fprintf(stderr, "invalid launch interval: %f ms\n", elapsed_ms);
+        goto cleanup;
+    }
 
     if (!check(cudaMemcpy(host_output, device_output, sizeof(host_output),
                           cudaMemcpyDeviceToHost), cudaSuccess, "copy output"))
@@ -373,8 +378,8 @@ static int launch_vector_add(const char *cubin_path)
                cudaErrorInvalidConfiguration, "reject zero grid dimension"))
         goto cleanup;
 
-    printf("PASS cudaLaunchKernelExC: %d elements, guards intact, event timing unsupported as expected\n",
-           element_count);
+    printf("PASS cudaLaunchKernelExC: %d elements, guards intact, GPU event interval %.6f ms\n",
+           element_count, elapsed_ms);
     passed = 1;
 
 cleanup:

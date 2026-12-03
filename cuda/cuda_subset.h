@@ -490,6 +490,7 @@ CUresult cuEventRecord(CUevent event, CUstream stream);
 CUresult cuEventQuery(CUevent event);
 CUresult cuEventSynchronize(CUevent event);
 CUresult cuEventElapsedTime(float *milliseconds, CUevent start, CUevent end);
+CUresult cuEventElapsedTime_v2(float *milliseconds, CUevent start, CUevent end);
 
 CUresult cuMemAllocPitch_v2(CUdeviceptr *device_pointer, size_t *pitch,
                             size_t width, size_t height, unsigned int element_size);

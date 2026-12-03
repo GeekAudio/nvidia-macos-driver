@@ -51,6 +51,7 @@ struct CUevent_st {
     CUcontext context;
     unsigned int flags;
     uint64_t submission;
+    CudaVkTimestamp *timestamp;
     bool recorded;
     struct CUevent_st *next;
 };
@@ -2631,7 +2632,7 @@ CUresult cuEventCreate(CUevent *event_out, unsigned int flags)
     if (result != CUDA_SUCCESS)
         return result;
     const unsigned int supported_flags =
-        CU_EVENT_DEFAULT | CU_EVENT_DISABLE_TIMING;
+        CU_EVENT_DEFAULT | CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING;
     const unsigned int recognized_flags =
         CU_EVENT_DEFAULT | CU_EVENT_BLOCKING_SYNC |
         CU_EVENT_DISABLE_TIMING | CU_EVENT_INTERPROCESS;
@@ -2675,6 +2676,7 @@ CUresult cuEventDestroy_v2(CUevent candidate)
         return CUDA_ERROR_INVALID_CONTEXT;
     nvk_graph_destroy_event(context->handle, candidate);
     *link = event->next;
+    cuda_vk_timestamp_release(event->timestamp);
     free(event);
     return CUDA_SUCCESS;
 }
@@ -2699,7 +2701,17 @@ CUresult cuEventRecord(CUevent candidate, CUstream stream_candidate)
     result = nvk_graph_record_event(context->handle, stream_candidate, candidate, &captured);
     if (result != CUDA_SUCCESS || captured)
         return result;
-    event->submission = record_stream_operation(context, stream_candidate, 0);
+    uint64_t serial = 0;
+    if ((event->flags & CU_EVENT_DISABLE_TIMING) == 0 &&
+        cuda_vk_supports_timestamps(context->vk)) {
+        char error[512] = {0};
+        if (cuda_vk_record_timestamp(context->vk, &event->timestamp, &serial,
+                                    error, sizeof(error)) != 0) {
+            fprintf(stderr, "cuda_subset: event timestamp record failed: %s\n", error);
+            return CUDA_ERROR_UNKNOWN;
+        }
+    }
+    event->submission = record_stream_operation(context, stream_candidate, serial);
     event->recorded = true;
     return CUDA_SUCCESS;
 }
@@ -2781,9 +2793,27 @@ CUresult cuEventElapsedTime(float *milliseconds,
         result = nvk_graph_check_event(context->handle, end_candidate);
     if (result != CUDA_SUCCESS)
         return result;
-    (void)start;
-    (void)end;
-    return CUDA_ERROR_NOT_SUPPORTED;
+    if (!start->recorded || !end->recorded ||
+        ((start->flags | end->flags) & CU_EVENT_DISABLE_TIMING) != 0)
+        return CUDA_ERROR_INVALID_HANDLE;
+    if (!start->timestamp || !end->timestamp)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    const uint64_t later = start->submission > end->submission
+                               ? start->submission : end->submission;
+    result = query_submission(context, later);
+    if (result != CUDA_SUCCESS)
+        return result;
+    switch (cuda_vk_elapsed_time(start->timestamp, end->timestamp, milliseconds)) {
+    case VK_SUCCESS: return CUDA_SUCCESS;
+    case VK_NOT_READY: return CUDA_ERROR_NOT_READY;
+    default: return CUDA_ERROR_UNKNOWN;
+    }
+}
+
+CUresult cuEventElapsedTime_v2(float *milliseconds, CUevent start, CUevent end)
+{
+    return cuEventElapsedTime(milliseconds, start, end);
 }
 
 static CUresult validate_stream_handle(CUstream stream, CUcontext context)
@@ -4898,6 +4928,7 @@ static CUresult destroy_context_resources(CUcontext context)
             continue;
         }
         *event_link = event->next;
+        cuda_vk_timestamp_release(event->timestamp);
         free(event);
     }
 

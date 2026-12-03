@@ -540,7 +540,14 @@ int main()
         TRY(cudaEventCreateWithFlags(&dependency, cudaEventDisableTiming));
         TRY(cudaEventCreateWithFlags(&completion, cudaEventDisableTiming));
         TRY(cudaEventCreate(&timed_start));
-        TRY(cudaEventCreate(&timed_stop));
+        TRY(cudaEventCreateWithFlags(&timed_stop, cudaEventBlockingSync));
+        if (cudaEventElapsedTime_v2(&elapsed_ms, timed_start, timed_stop) !=
+            cudaErrorInvalidResourceHandle || elapsed_ms != -1.0f) {
+            std::fprintf(stderr, "unrecorded Runtime events changed the output or status\n");
+            goto cleanup;
+        }
+        if (cudaGetLastError() != cudaErrorInvalidResourceHandle)
+            goto cleanup;
 
         TRY(cudaMalloc(&device_left, sizeof(left)));
         TRY(cudaMalloc(&device_right, sizeof(right)));
@@ -594,10 +601,11 @@ int main()
             if (invalid_stream) (void)cudaStreamDestroy(invalid_stream);
             goto cleanup;
         }
-        if (cudaEventCreateWithFlags(&invalid_event, cudaEventBlockingSync) !=
+        if (cudaEventCreateWithFlags(&invalid_event,
+                                     cudaEventInterprocess | cudaEventDisableTiming) !=
             cudaErrorNotSupported) {
             std::fprintf(stderr,
-                         "event creation did not report unsupported blocking-sync flag\n");
+                         "event creation did not report unsupported interprocess flag\n");
             if (invalid_event) (void)cudaEventDestroy(invalid_event);
             goto cleanup;
         }
@@ -662,11 +670,9 @@ int main()
             goto cleanup;
         }
 
-        error = cudaEventElapsedTime(&elapsed_ms, timed_start, timed_stop);
-        if (error != cudaErrorNotSupported) {
-            std::fprintf(stderr,
-                         "event timing returned %s (%d), expected unsupported\n",
-                         cudaGetErrorString(error), static_cast<int>(error));
+        TRY(cudaEventElapsedTime_v2(&elapsed_ms, timed_start, timed_stop));
+        if (!std::isfinite(elapsed_ms) || elapsed_ms <= 0.0f) {
+            std::fprintf(stderr, "invalid cross-stream interval: %f ms\n", elapsed_ms);
             goto cleanup;
         }
 
@@ -693,7 +699,7 @@ int main()
             }
         }
 
-        if (cudaGetLastError() != cudaErrorNotSupported) {
+        if (cudaGetLastError() != cudaSuccess) {
             std::fprintf(stderr, "unexpected last error after the timing check\n");
             goto cleanup;
         }
@@ -736,8 +742,8 @@ int main()
     if (passed) {
         std::printf("PASS CUDA streams/events: %u dependent elements, event re-record, "
                     "sticky-error-safe polling%s, synchronization, guards, "
-                    "elapsed-time boundary\n", count,
-                    observed_not_ready ? " including NOT_READY" : "");
+                    "GPU cross-stream interval %.6f ms\n", count,
+                    observed_not_ready ? " including NOT_READY" : "", elapsed_ms);
         result = 0;
     }
 

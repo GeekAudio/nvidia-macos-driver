@@ -257,6 +257,8 @@ static const Entry entries[] = {
     API(cuDriverGetVersion, 2020),
     API(cuEventCreate, 2000),
     VERSIONED(cuEventDestroy, cuEventDestroy_v2, 4000),
+    API(cuEventElapsedTime, 2000),
+    VERSIONED(cuEventElapsedTime, cuEventElapsedTime_v2, 12080),
     API(cuEventQuery, 2000),
     STREAM(cuEventRecord, cuEventRecord, 2000, cuEventRecord_ptsz),
     API(cuEventSynchronize, 2000),

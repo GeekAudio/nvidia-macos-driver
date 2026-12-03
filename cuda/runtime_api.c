@@ -1233,12 +1233,20 @@ cudaError_t CUDARTAPI cudaEventElapsedTime(float *milliseconds,
                                            cudaEvent_t start,
                                            cudaEvent_t end)
 {
-    if (!milliseconds || !start || !end)
+    if (!milliseconds)
         return remember_error(cudaErrorInvalidValue);
+    if (!start || !end)
+        return remember_error(cudaErrorInvalidResourceHandle);
     cudaError_t error = cuda_runtime_ensure_context();
     if (error != cudaSuccess)
         return error;
     return remember_error(from_driver(cuEventElapsedTime(milliseconds, start, end)));
+}
+
+cudaError_t CUDARTAPI cudaEventElapsedTime_v2(float *milliseconds, cudaEvent_t start,
+                                             cudaEvent_t end)
+{
+    return cudaEventElapsedTime(milliseconds, start, end);
 }
 
 cudaError_t CUDARTAPI cudaGetLastError(void)

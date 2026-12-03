@@ -14,6 +14,7 @@ typedef struct CudaVkContext CudaVkContext;
 typedef struct CudaVkBuffer CudaVkBuffer;
 typedef struct CudaVkModule CudaVkModule;
 typedef struct CudaVkFunction CudaVkFunction;
+typedef struct CudaVkTimestamp CudaVkTimestamp;
 
 /* Host-side wait strategy used while retiring Vulkan fences. Values match the
  * CUDA context scheduling flags so Driver state can be passed through. */
@@ -107,6 +108,15 @@ int cuda_vk_wait_serial_with_mode(CudaVkContext *context,
                                   int wait_mode,
                                   char *error,
                                   size_t error_capacity);
+
+/* Timed events use timestamp queries on the same queue as CUDA work. The
+ * record owns its query until both the event and all submissions release it. */
+int cuda_vk_supports_timestamps(const CudaVkContext *context);
+int cuda_vk_record_timestamp(CudaVkContext *context, CudaVkTimestamp **timestamp,
+                             uint64_t *serial, char *error, size_t error_capacity);
+void cuda_vk_timestamp_release(CudaVkTimestamp *timestamp);
+VkResult cuda_vk_elapsed_time(const CudaVkTimestamp *start,
+                              const CudaVkTimestamp *end, float *milliseconds);
 
 /* Device-address buffers use host-visible memory so CPU copies are simple and
  * synchronous. Upload and download perform the Vulkan visibility operations. */

@@ -1,10 +1,15 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 
+#include <errno.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static void check(int condition, const char *operation)
 {
@@ -42,6 +47,77 @@ static void check_missing(const char *name, int version, CUdriverProcAddressQuer
 #define BIND(local, declaration, base, version, flags) \
     __typeof__(&declaration) local = (__typeof__(&declaration))resolve(base, version, flags)
 #define OK(expr) check((expr) == CUDA_SUCCESS, #expr)
+
+static void check_event_timing(CUevent disabled)
+{
+    BIND(elapsed, cuEventElapsedTime, "cuEventElapsedTime", 12070, 0);
+    BIND(elapsed_v2, cuEventElapsedTime_v2, "cuEventElapsedTime", 12080, 0);
+    check(elapsed == cuEventElapsedTime && elapsed_v2 == cuEventElapsedTime_v2,
+          "legacy and CUDA 12.8 elapsed-time ABI selection");
+    check(resolve("cuEventElapsedTime_v2", 12090, 0) == (void *)elapsed_v2,
+          "explicit elapsed-time v2 ABI selection");
+    check_missing("cuEventElapsedTime_v2", 12070, CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);
+
+    CUevent start, end, discarded;
+    CUstream first, second;
+    OK(cuStreamCreate(&first, CU_STREAM_NON_BLOCKING));
+    OK(cuStreamCreate(&second, CU_STREAM_NON_BLOCKING));
+    OK(cuEventCreate(&start, CU_EVENT_DEFAULT));
+    OK(cuEventCreate(&end, CU_EVENT_BLOCKING_SYNC));
+    OK(cuEventCreate(&discarded, CU_EVENT_DEFAULT));
+    float milliseconds = -1.0f;
+    check(elapsed(&milliseconds, start, end) == CUDA_ERROR_INVALID_HANDLE &&
+          milliseconds == -1.0f, "unrecorded Driver events preserve output");
+    check(elapsed(&milliseconds, NULL, end) == CUDA_ERROR_INVALID_HANDLE &&
+          milliseconds == -1.0f, "null Driver event preserves output");
+
+    OK(cuEventRecord(start, first));
+    OK(cuEventSynchronize(start));
+    check(elapsed(&milliseconds, disabled, start) == CUDA_ERROR_INVALID_HANDLE &&
+          milliseconds == -1.0f, "timing-disabled Driver event preserves output");
+    struct timespec delay = { .tv_nsec = 20000000 };
+    int sleep_result;
+    do {
+        sleep_result = nanosleep(&delay, &delay);
+    } while (sleep_result != 0 && errno == EINTR);
+    check(sleep_result == 0, "separate device timestamps across submissions");
+
+    const size_t bytes = 32u * 1024 * 1024;
+    CUdeviceptr buffer;
+    OK(cuMemAlloc(&buffer, bytes));
+    for (unsigned i = 0; i < 4; ++i)
+        OK(cuMemsetD8Async(buffer, (unsigned char)i, bytes, first));
+    OK(cuEventRecord(discarded, first));
+    OK(cuEventRecord(discarded, second));
+    OK(cuEventDestroy(discarded));
+    OK(cuEventRecord(end, second));
+    CUresult pending = elapsed_v2(&milliseconds, start, end);
+    check(pending == CUDA_SUCCESS || (pending == CUDA_ERROR_NOT_READY && milliseconds == -1.0f),
+          "pending Driver event query is nonblocking and preserves unfinished output");
+    OK(cuEventSynchronize(end));
+
+    float reversed, identical, modern;
+    OK(elapsed(&milliseconds, start, end));
+    OK(elapsed_v2(&modern, start, end));
+    OK(elapsed_v2(&reversed, end, start));
+    OK(elapsed(&identical, end, end));
+    check(isfinite(milliseconds) && milliseconds >= 10.0f &&
+          reversed == -milliseconds && identical == 0.0f && modern == milliseconds,
+          "elapsed time uses a consistent device clock across submissions and streams");
+    printf("PASS CUDA Driver GPU event timing: %.6f / %.6f ms, same event zero, %s, "
+           "re-record and destroy\n", milliseconds, reversed,
+           pending == CUDA_ERROR_NOT_READY ? "NOT_READY observed" : "already complete");
+
+    OK(cuEventRecord(end, first));
+    OK(cuEventSynchronize(end));
+    OK(elapsed(&modern, start, end));
+    check(modern >= milliseconds, "re-record publishes the latest device timestamp");
+    OK(cuEventDestroy(end));
+    OK(cuEventDestroy(start));
+    OK(cuMemFree(buffer));
+    OK(cuStreamDestroy(second));
+    OK(cuStreamDestroy(first));
+}
 
 int main(int argc, char **argv)
 {
@@ -166,6 +242,7 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < count; ++i)
         check(actual[i + 1] == left[i] + right[i], "resolved launch result");
     check(actual[0] == 0xa5a5a5a5u && actual[N + 1] == 0xa5a5a5a5u, "output guards");
+    check_event_timing(event);
     OK(destroy_event(event));
     OK(unload(module));
     OK(release(output));

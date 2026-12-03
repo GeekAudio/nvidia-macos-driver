@@ -794,6 +794,9 @@ cudaError_t CUDARTAPI cudaEventSynchronize(cudaEvent_t event);
 cudaError_t CUDARTAPI cudaEventElapsedTime(float *milliseconds,
                                            cudaEvent_t start,
                                            cudaEvent_t end);
+cudaError_t CUDARTAPI cudaEventElapsedTime_v2(float *milliseconds,
+                                              cudaEvent_t start,
+                                              cudaEvent_t end);
 
 cudaError_t CUDARTAPI cudaStreamGetFlags(cudaStream_t stream,
                                          unsigned int *flags);

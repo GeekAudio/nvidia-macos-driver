@@ -49,6 +49,11 @@ struct CudaVkFunctions {
     PFN_vkWaitForFences WaitForFences;
     PFN_vkGetFenceStatus GetFenceStatus;
     PFN_vkQueueSubmit QueueSubmit;
+    PFN_vkCreateQueryPool CreateQueryPool;
+    PFN_vkDestroyQueryPool DestroyQueryPool;
+    PFN_vkCmdResetQueryPool CmdResetQueryPool;
+    PFN_vkCmdWriteTimestamp CmdWriteTimestamp;
+    PFN_vkGetQueryPoolResults GetQueryPoolResults;
 
     PFN_vkCreateBuffer CreateBuffer;
     PFN_vkDestroyBuffer DestroyBuffer;
@@ -77,6 +82,7 @@ struct CudaVkContext {
     VkDevice device;
     VkQueue queue;
     uint32_t queue_family;
+    uint32_t timestamp_valid_bits;
     VkCommandPool command_pool;
     VkPhysicalDeviceMemoryProperties memory_properties;
     int memory_budget_available;
@@ -130,6 +136,13 @@ struct CudaVkFunction {
     int destroy_requested;
 };
 
+struct CudaVkTimestamp {
+    CudaVkContext *context;
+    VkQueryPool pool;
+    uint64_t serial;
+    unsigned int references;
+};
+
 struct CudaVkSubmission {
     struct CudaVkSubmission *next;
     CudaVkFunction *function;
@@ -137,6 +150,7 @@ struct CudaVkSubmission {
     VkFence fence;
     uint64_t serial;
     CudaVkBuffer *retained_buffer;
+    CudaVkTimestamp *retained_timestamp;
 };
 
 static int
@@ -292,6 +306,13 @@ load_device_dispatch(CudaVkContext *context, char *error, size_t capacity)
     D(WaitForFences, PFN_vkWaitForFences, "vkWaitForFences");
     D(GetFenceStatus, PFN_vkGetFenceStatus, "vkGetFenceStatus");
     D(QueueSubmit, PFN_vkQueueSubmit, "vkQueueSubmit");
+    if (context->timestamp_valid_bits) {
+        D(CreateQueryPool, PFN_vkCreateQueryPool, "vkCreateQueryPool");
+        D(DestroyQueryPool, PFN_vkDestroyQueryPool, "vkDestroyQueryPool");
+        D(CmdResetQueryPool, PFN_vkCmdResetQueryPool, "vkCmdResetQueryPool");
+        D(CmdWriteTimestamp, PFN_vkCmdWriteTimestamp, "vkCmdWriteTimestamp");
+        D(GetQueryPoolResults, PFN_vkGetQueryPoolResults, "vkGetQueryPoolResults");
+    }
     D(CreateBuffer, PFN_vkCreateBuffer, "vkCreateBuffer");
     D(DestroyBuffer, PFN_vkDestroyBuffer, "vkDestroyBuffer");
     D(GetBufferMemoryRequirements, PFN_vkGetBufferMemoryRequirements, "vkGetBufferMemoryRequirements");
@@ -474,11 +495,14 @@ select_physical_device(CudaVkContext *context, char *error, size_t capacity)
         if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0)
             break;
     }
-    free(families);
-    if (chosen == UINT32_MAX)
+    if (chosen == UINT32_MAX) {
+        free(families);
         return set_error(error, capacity, "NVK device has no compute queue");
+    }
 
     context->queue_family = chosen;
+    context->timestamp_valid_bits = families[chosen].timestampValidBits;
+    free(families);
     context->vk.GetPhysicalDeviceMemoryProperties(context->physical_device,
                                                    &context->memory_properties);
     return 0;
@@ -669,13 +693,14 @@ append_submission(CudaVkContext *context,
         function->live_submissions++;
 }
 
-/* Takes ownership of command_buffer and retained_buffer on every path. A
+/* Takes ownership of the command buffer and retained resources on every path. A
  * device-lost submit is kept in the queue and quarantined with its resources. */
 static int
 submit_recorded_command(CudaVkContext *context,
                         VkCommandBuffer command_buffer,
                         CudaVkFunction *function,
                         CudaVkBuffer *retained_buffer,
+                        CudaVkTimestamp *retained_timestamp,
                         uint64_t *submission_serial,
                         char *error,
                         size_t error_capacity)
@@ -687,6 +712,7 @@ submit_recorded_command(CudaVkContext *context,
         context->vk.FreeCommandBuffers(context->device, context->command_pool,
                                        1, &command_buffer);
         buffer_finalize(retained_buffer);
+        cuda_vk_timestamp_release(retained_timestamp);
         return set_error(error, error_capacity,
                          "out of memory tracking GPU submission");
     }
@@ -702,6 +728,7 @@ submit_recorded_command(CudaVkContext *context,
                                        1, &command_buffer);
         free(submission);
         buffer_finalize(retained_buffer);
+        cuda_vk_timestamp_release(retained_timestamp);
         return vk_error(error, error_capacity, "vkCreateFence", result);
     }
 
@@ -717,6 +744,7 @@ submit_recorded_command(CudaVkContext *context,
                                        1, &command_buffer);
         free(submission);
         buffer_finalize(retained_buffer);
+        cuda_vk_timestamp_release(retained_timestamp);
         return vk_error(error, error_capacity, "vkQueueSubmit", result);
     }
 
@@ -724,6 +752,7 @@ submit_recorded_command(CudaVkContext *context,
     submission->command_buffer = command_buffer;
     submission->fence = fence;
     submission->retained_buffer = retained_buffer;
+    submission->retained_timestamp = retained_timestamp;
     append_submission(context, submission, function);
     if (result == VK_ERROR_DEVICE_LOST) {
         context->poisoned = 1;
@@ -742,6 +771,125 @@ context_release_child(CudaVkContext *context)
     if (context->destroy_requested && context->child_count == 0 &&
         !context->retiring_submissions && !context->finalizing)
         context_finalize(context);
+}
+
+int
+cuda_vk_supports_timestamps(const CudaVkContext *context)
+{
+    return context && context->timestamp_valid_bits > 0 &&
+           context->timestamp_valid_bits <= 64 &&
+           context->properties.limits.timestampPeriod > 0.0f &&
+           context->vk.CreateQueryPool != NULL;
+}
+
+void
+cuda_vk_timestamp_release(CudaVkTimestamp *timestamp)
+{
+    if (!timestamp || --timestamp->references)
+        return;
+    CudaVkContext *context = timestamp->context;
+    if (!context->poisoned)
+        context->vk.DestroyQueryPool(context->device, timestamp->pool, NULL);
+    free(timestamp);
+    context_release_child(context);
+}
+
+int
+cuda_vk_record_timestamp(CudaVkContext *context, CudaVkTimestamp **slot,
+                         uint64_t *serial, char *error, size_t error_capacity)
+{
+    if (!slot || !serial || !cuda_vk_supports_timestamps(context))
+        return set_error(error, error_capacity, "device timestamps are unavailable");
+    if (prepare_submission_slot(context, error, error_capacity) != 0)
+        return -1;
+
+    CudaVkTimestamp *previous = *slot;
+    CudaVkTimestamp *timestamp = previous;
+    /* Re-use a pool only after its last command retired. An in-flight
+     * re-record gets a successor so it cannot reset the earlier query. */
+    if (!timestamp || timestamp->serial > context->completed_serial) {
+        timestamp = calloc(1, sizeof(*timestamp));
+        if (!timestamp)
+            return set_error(error, error_capacity, "out of memory tracking CUDA event");
+        VkQueryPoolCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP,
+            .queryCount = 1,
+        };
+        VkResult result = context->vk.CreateQueryPool(
+            context->device, &info, NULL, &timestamp->pool);
+        if (result != VK_SUCCESS) {
+            free(timestamp);
+            return vk_error(error, error_capacity, "vkCreateQueryPool", result);
+        }
+        timestamp->context = context;
+        timestamp->references = 1;
+        context->child_count++;
+    }
+
+    VkCommandBuffer command = VK_NULL_HANDLE;
+    if (begin_command_buffer(context, &command, error, error_capacity) != 0)
+        goto failed;
+    context->vk.CmdResetQueryPool(command, timestamp->pool, 0, 1);
+    context->vk.CmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                  timestamp->pool, 0);
+    VkResult result = context->vk.EndCommandBuffer(command);
+    if (result != VK_SUCCESS) {
+        context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command);
+        vk_error(error, error_capacity, "vkEndCommandBuffer", result);
+        goto failed;
+    }
+    timestamp->references++;
+    if (submit_recorded_command(context, command, NULL, NULL, timestamp,
+                                serial, error, error_capacity) != 0)
+        goto failed;
+    timestamp->serial = *serial;
+    if (timestamp != previous) {
+        *slot = timestamp;
+        cuda_vk_timestamp_release(previous);
+    }
+    return 0;
+
+failed:
+    if (timestamp != previous)
+        cuda_vk_timestamp_release(timestamp);
+    return -1;
+}
+
+VkResult
+cuda_vk_elapsed_time(const CudaVkTimestamp *start, const CudaVkTimestamp *end,
+                     float *milliseconds)
+{
+    CudaVkContext *context = start->context;
+    if (context->poisoned)
+        return VK_ERROR_DEVICE_LOST;
+    if (start->serial > context->completed_serial ||
+        end->serial > context->completed_serial)
+        return VK_NOT_READY;
+    if (start == end) {
+        *milliseconds = 0.0f;
+        return VK_SUCCESS;
+    }
+
+    uint64_t start_ticks, end_ticks;
+    VkResult result = context->vk.GetQueryPoolResults(
+        context->device, start->pool, 0, 1, sizeof(start_ticks), &start_ticks,
+        sizeof(start_ticks), VK_QUERY_RESULT_64_BIT);
+    if (result == VK_SUCCESS)
+        result = context->vk.GetQueryPoolResults(
+            context->device, end->pool, 0, 1, sizeof(end_ticks), &end_ticks,
+            sizeof(end_ticks), VK_QUERY_RESULT_64_BIT);
+    if (result != VK_SUCCESS)
+        return result;
+
+    const bool reversed = end->serial < start->serial;
+    uint64_t ticks = reversed ? start_ticks - end_ticks : end_ticks - start_ticks;
+    const unsigned int bits = context->timestamp_valid_bits;
+    if (bits < 64)
+        ticks &= (UINT64_C(1) << bits) - 1;
+    const double elapsed = (double)ticks * context->properties.limits.timestampPeriod / 1.0e6;
+    *milliseconds = (float)(reversed ? -elapsed : elapsed);
+    return VK_SUCCESS;
 }
 
 static void
@@ -817,8 +965,10 @@ retire_submission(CudaVkContext *context)
     context->vk.FreeCommandBuffers(context->device, context->command_pool, 1,
                                    &submission->command_buffer);
     CudaVkBuffer *retained_buffer = submission->retained_buffer;
+    CudaVkTimestamp *retained_timestamp = submission->retained_timestamp;
     free(submission);
     buffer_finalize(retained_buffer);
+    cuda_vk_timestamp_release(retained_timestamp);
     if (function && function->live_submissions > 0)
         function->live_submissions--;
     if (function && function->destroy_requested && function->live_submissions == 0)
@@ -1030,10 +1180,20 @@ cuda_vk_context_create(CudaVkContext **out,
         .queueCount = 1,
         .pQueuePriorities = &priority,
     };
-    const char *extensions[2] = { VK_NVX_BINARY_IMPORT_EXTENSION_NAME, NULL };
+    const char *extensions[3] = {VK_NVX_BINARY_IMPORT_EXTENSION_NAME};
     uint32_t extension_count = 1;
     if (context->memory_budget_available)
         extensions[extension_count++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
+    if (context->timestamp_valid_bits) {
+        /* Calibrated timestamp extensions guarantee a device clock across
+         * submissions. NVK's compute queue uses that clock for its queries. */
+        if (device_has_extension(context, context->physical_device,
+                                 VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, NULL, 0) == 1)
+            extensions[extension_count++] = VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+        else if (device_has_extension(context, context->physical_device,
+                                      VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, NULL, 0) == 1)
+            extensions[extension_count++] = VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+    }
     context->address_features = (VkPhysicalDeviceBufferDeviceAddressFeatures) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
         .bufferDeviceAddress = VK_TRUE,
@@ -1691,7 +1851,7 @@ submit_copy_command(CudaVkContext *context,
                         "vkEndCommandBuffer", result);
     }
     return submit_recorded_command(context, command_buffer, NULL,
-                                   retained_buffer,
+                                   retained_buffer, NULL,
                                    submission_serial, error, error_capacity);
 }
 
@@ -1932,7 +2092,7 @@ cuda_vk_buffer_fill_async(CudaVkBuffer *buffer,
                         "vkEndCommandBuffer", result);
     }
     return submit_recorded_command(context, command_buffer, NULL,
-                                   staging,
+                                   staging, NULL,
                                    submission_serial, error, error_capacity);
 }
 
@@ -2328,7 +2488,7 @@ cuda_vk_launch_async(CudaVkFunction *function,
         return vk_error(error, error_capacity, "vkEndCommandBuffer", result);
     }
     return submit_recorded_command(context, command_buffer, function,
-                                   NULL,
+                                   NULL, NULL,
                                    submission_serial, error, error_capacity);
 }
 

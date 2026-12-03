@@ -187,11 +187,6 @@ int main(void)
     RT(cudaStreamSynchronize(NULL));
     assert(attribute(default_pool, cudaMemPoolAttrReservedMemCurrent) == 0);
 
-    RT(cudaStreamBeginCapture(a, cudaStreamCaptureModeGlobal));
-    CHECK(cudaMallocAsync(&reused, Bytes, a), cudaErrorStreamCaptureUnsupported);
-    cudaGraph_t unsupported_graph = NULL;
-    CHECK(cudaStreamEndCapture(a, &unsupported_graph), cudaErrorStreamCaptureInvalidated);
-    assert(unsupported_graph == NULL);
     RT(cudaFreeHost(host));
     RT(cudaEventDestroy(joined));
     RT(cudaStreamDestroy(a));

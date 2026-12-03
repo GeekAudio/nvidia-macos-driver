@@ -159,7 +159,7 @@ The standalone legacy activation calls support FP32 sigmoid, ReLU, tanh, clipped
 
 ### Versioned Driver lookup
 
-The two Driver entry-point ABIs and the Runtime query share 119 versioned entries for 107 base names. The version thresholds match the published CUDA 12.9 function-pointer typedefs. For every entry, the resolved legacy and per-thread function pointers matched the exported symbols. The tested CUDA 12.9 client resolves the correct regular context and stream query signatures across version boundaries, launches a kernel using the per-thread default stream and checks 65 values and two guard words. The same client passed with the bundled and NVIDIA headers, each compiled for legacy and per-thread default streams. Queries for unavailable features and newer API versions return a null function pointer. From API version 12.4, `cuFuncGetParamInfo` reports parameter offsets and sizes from the loaded cubin. The Driver supports offset-only queries. The matching Runtime call resolves registered host functions. RTX 3080 checks read the vector kernel’s four parameters, the 1-, 2-, 3-, 4-, 5- and 8-byte arguments of the legacy launch fixture, and the pooling kernel’s 168-byte argument.
+The two Driver entry-point ABIs and the Runtime query share 126 versioned entries for 114 base names. The version thresholds match the published CUDA 12.9 function-pointer typedefs. For every entry, the resolved legacy and per-thread function pointers matched the exported symbols. The tested CUDA 12.9 client resolves the correct regular context and stream query signatures across version boundaries, launches a kernel using the per-thread default stream and checks 65 values and two guard words. The same client passed with the bundled and NVIDIA headers, each compiled for legacy and per-thread default streams. Queries for unavailable features and newer API versions return a null function pointer. From API version 12.4, `cuFuncGetParamInfo` reports parameter offsets and sizes from the loaded cubin. The Driver supports offset-only queries. The matching Runtime call resolves registered host functions. RTX 3080 checks read the vector kernel’s four parameters, the 1-, 2-, 3-, 4-, 5- and 8-byte arguments of the legacy launch fixture, and the pooling kernel’s 168-byte argument.
 
 ### Stream-ordered memory pools
 
@@ -177,9 +177,32 @@ same-stream reuse, event-ordered cross-stream reuse and ordinary allocation
 retirement. It also checked pool selection, reuse controls, reserved memory
 after trimming, high-water marks, and cleanup after destroying a pool with
 a live allocation. The bundled header build and the NVIDIA CUDA 12.9 header
-builds for legacy and per-thread stream modes passed. Pool IPC, host NUMA
-pools, and allocation and free nodes inside CUDA Graph capture remain open.
+builds for legacy and per-thread stream modes passed. Pool IPC and host NUMA
+pools remain open.
 [Memory pool API](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-runtime-api/group__CUDART__MEMORY__POOLS.html) · [Hardware test](tests/memory_pools.c)
+
+### CUDA Graph memory nodes
+
+Stream capture records allocations and frees from `cudaMallocAsync`,
+`cudaMallocFromPoolAsync` and `cudaFreeAsync`. Applications can also
+construct and inspect the allocation and free nodes through the CUDA
+11.4 Driver and Runtime APIs. A graph allocation has a stable device
+address. The SDK reserves its NVK backing when creating the node and
+changes the address's CUDA liveness in graph execution order. Executables
+keep the backing available after destruction of the source graph.
+Allocations left live at the end of a launch can be read or freed outside
+the graph. A second launch requires a completed logical free or the
+`AutoFreeOnLaunch` flag. Graph trim polls the queue and reclaims inactive
+unreferenced buffers after their last submission. Backing retained for a
+graph's stable addresses stays reserved. Deferred physical mapping and
+physical buffer aliasing across allocations remain open.
+
+The RTX 3080 test verified 16,384 GPU bytes with a cross-stream captured
+graph and an explicit graph that frees another graph's allocation. It
+checked node parameter ownership, validity after dropping the source
+graph, replay with and without automatic free, validation of a missing
+host binding, abort cleanup, and zero reserved bytes after the last free.
+[CUDA Graph API](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-driver-api/group__CUDA__GRAPH.html) · [Hardware test](tests/graph_memory.c)
 
 ### PyTorch C10 on Intel macOS
 
@@ -194,9 +217,11 @@ On the RTX 3080, the native caching allocator used a graph private pool
 and replayed a vector kernel twice. The `cudaMallocAsync` backend used
 C10's cross-stream event dependencies, released allocations before the
 final readback synchronization, and trimmed reserved memory to zero. Each
-mode verified 258 GPU results with guard words. The asynchronous backend
-was exercised outside graph capture. ATen CUDA operators and Python
-torch.cuda remain open.
+mode verified 258 GPU results with guard words. A separate asynchronous
+graph test captured two C10 allocations and one free, used the surviving
+output in two replays with automatic free and verified 258 guarded GPU
+results. Graph reserved bytes returned to zero after C10 released the
+output. ATen CUDA operators and Python torch.cuda remain open.
 [PyTorch C10 validation](tests/pytorch-c10/README.md) · [NVIDIA stream priorities](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-driver-api/group__CUDA__CTX.html)
 
 ### Runtime launch and function-attribute boundary

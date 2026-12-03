@@ -34,12 +34,17 @@ cmake --build "$C10_BUILD" --target c10_cuda_smoke
 "$C10_BUILD/c10_cuda_smoke" "$CUDA_SDK/cuda/kernels/vector_add.sm_86.cubin"
 PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync \
   "$C10_BUILD/c10_cuda_smoke" "$CUDA_SDK/cuda/kernels/vector_add.sm_86.cubin" --async
+PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync \
+  "$C10_BUILD/c10_cuda_smoke" "$CUDA_SDK/cuda/kernels/vector_add.sm_86.cubin" --async-graph
 ```
 
-Both modes exercise C10 CUDA device and stream guards, pooled streams and
-event-ordered readback. Each checks 258 vector-add results and output guard
-words. The native allocator uses a private graph pool and replays the graph
-twice. The asynchronous allocator releases allocations used by multiple
-streams before the final readback synchronization and trims the CUDA pool
-with `emptyCache()`. That mode uses direct kernel launches. CUDA Graph
-allocation nodes, ATen dispatch and Python CUDA integration remain open.
+All three modes exercise C10 CUDA device and stream guards, pooled streams
+and event-ordered readback. Each checks 258 vector-add results and output
+guard words. The native allocator uses a private graph pool. The direct
+asynchronous mode releases allocations used by multiple streams before
+readback synchronization and trims the CUDA pool with `emptyCache()`.
+The asynchronous graph mode captures allocations for a scratch buffer
+and an output buffer. It frees the scratch buffer in the graph and replays
+twice with automatic free for the surviving output. Graph reserved bytes
+return to zero after the final replay, executable destruction and output
+release. ATen dispatch and Python CUDA integration remain open.

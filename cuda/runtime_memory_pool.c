@@ -140,3 +140,92 @@ cudaError_t CUDARTAPI cudaFreeAsync_ptsz(void *pointer, cudaStream_t stream)
 {
     return cudaFreeAsync(pointer, stream ? stream : cudaStreamPerThread);
 }
+
+
+_Static_assert(sizeof(CUDA_MEM_ALLOC_NODE_PARAMS) == sizeof(struct cudaMemAllocNodeParams),
+               "CUDA Driver and Runtime graph allocation parameters share an ABI");
+_Static_assert(sizeof(CUmemAccessDesc) == sizeof(struct cudaMemAccessDesc),
+               "CUDA Driver and Runtime graph access descriptors share an ABI");
+
+cudaError_t CUDARTAPI cudaGraphAddMemAllocNode(cudaGraphNode_t *out, cudaGraph_t graph,
+                                              const cudaGraphNode_t *depends, size_t count,
+                                              struct cudaMemAllocNodeParams *params)
+{
+    if (!params || params->accessDescCount > 1 ||
+        (params->accessDescCount && !params->accessDescs))
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+
+    CUDA_MEM_ALLOC_NODE_PARAMS driver_params = { .bytesize = params->bytesize };
+    memcpy(&driver_params.poolProps, &params->poolProps, sizeof(driver_params.poolProps));
+    CUmemAccessDesc desc;
+    if (params->accessDescCount) {
+        memcpy(&desc, params->accessDescs, sizeof(desc));
+        driver_params.accessDescs = &desc;
+        driver_params.accessDescCount = 1;
+    }
+    CUresult result = cuGraphAddMemAllocNode(out, graph, depends, count, &driver_params);
+    if (result == CUDA_SUCCESS)
+        params->dptr = (void *)(uintptr_t)driver_params.dptr;
+    return nvkCudaRuntimeSetLastError(nvkCudaRuntimeFromDriver(result));
+}
+
+cudaError_t CUDARTAPI cudaGraphAddMemFreeNode(cudaGraphNode_t *out, cudaGraph_t graph,
+                                             const cudaGraphNode_t *depends, size_t count,
+                                             void *pointer)
+{
+    POOL_CALL(cuGraphAddMemFreeNode(out, graph, depends, count, (CUdeviceptr)(uintptr_t)pointer));
+}
+
+cudaError_t CUDARTAPI cudaGraphMemAllocNodeGetParams(cudaGraphNode_t node,
+                                                    struct cudaMemAllocNodeParams *out)
+{
+    if (!out)
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    CUDA_MEM_ALLOC_NODE_PARAMS params;
+    CUresult result = cuGraphMemAllocNodeGetParams(node, &params);
+    if (result == CUDA_SUCCESS) {
+        memcpy(&out->poolProps, &params.poolProps, sizeof(params.poolProps));
+        out->accessDescs = (const struct cudaMemAccessDesc *)(const void *)params.accessDescs;
+        out->accessDescCount = params.accessDescCount;
+        out->bytesize = params.bytesize;
+        out->dptr = (void *)(uintptr_t)params.dptr;
+    }
+    return nvkCudaRuntimeSetLastError(nvkCudaRuntimeFromDriver(result));
+}
+
+cudaError_t CUDARTAPI cudaGraphMemFreeNodeGetParams(cudaGraphNode_t node, void **out)
+{
+    if (!out)
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    CUdeviceptr address;
+    CUresult result = cuGraphMemFreeNodeGetParams(node, &address);
+    if (result == CUDA_SUCCESS)
+        *out = (void *)(uintptr_t)address;
+    return nvkCudaRuntimeSetLastError(nvkCudaRuntimeFromDriver(result));
+}
+
+cudaError_t CUDARTAPI cudaDeviceGraphMemTrim(int device)
+{
+    POOL_CALL(cuDeviceGraphMemTrim(device));
+}
+
+cudaError_t CUDARTAPI cudaDeviceGetGraphMemAttribute(int device, enum cudaGraphMemAttributeType attr,
+                                                     void *value)
+{
+    POOL_CALL(cuDeviceGetGraphMemAttribute(device, (CUgraphMem_attribute)attr, value));
+}
+
+cudaError_t CUDARTAPI cudaDeviceSetGraphMemAttribute(int device, enum cudaGraphMemAttributeType attr,
+                                                     void *value)
+{
+    POOL_CALL(cuDeviceSetGraphMemAttribute(device, (CUgraphMem_attribute)attr, value));
+}

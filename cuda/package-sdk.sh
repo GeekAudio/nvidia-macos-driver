@@ -379,6 +379,7 @@ required_build_files=(
     library_streams
     async_memory
     memory_pools
+    graph_memory
     fft
     cusparse_spmv
     cusparse_spmm
@@ -534,6 +535,7 @@ copy_source cuda/cuda_graph_internal.h cuda/cuda_graph_internal.h
 copy_source cuda/tests/library_streams.c tests/library_streams.c
 copy_source cuda/tests/async_memory.cu tests/async_memory.cu
 copy_source cuda/tests/memory_pools.c tests/memory_pools.c
+copy_source cuda/tests/graph_memory.c tests/graph_memory.c
 copy_source cuda/tests/fft.c tests/fft.c
 copy_source cuda/tests/cusparse_spmv.c tests/cusparse_spmv.c
 copy_source cuda/tests/cusparse_spmm.c tests/cusparse_spmm.c
@@ -1188,6 +1190,7 @@ From this extracted directory, run:
   ./bin/library_streams
   ./bin/async_memory
   ./bin/memory_pools
+  ./bin/graph_memory
   ./bin/fft
   ./bin/cusparse_spmv
   ./bin/cusparse_spmm
@@ -1689,6 +1692,8 @@ for relative_file in \
     bin/cuda_graph \
     bin/memory_pools \
     tests/memory_pools.c \
+    bin/graph_memory \
+    tests/graph_memory.c \
     bin/cudnn_batchnorm \
     bin/cudnn_pooling \
     bin/libcublasLt_nvk.dylib \

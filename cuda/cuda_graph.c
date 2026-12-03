@@ -17,7 +17,13 @@ typedef struct GraphNode {
     union {
         CudaGraphKernel kernel;
         CudaGraphMemory memory;
+        struct {
+            CUDA_MEM_ALLOC_NODE_PARAMS params;
+            CUmemAccessDesc access;
+        } allocation;
+        CUdeviceptr free_address;
     } command;
+    CudaGraphAllocation *allocation;
     void **arguments;
 } GraphNode;
 
@@ -46,6 +52,7 @@ struct CUgraph_st {
     CUstream origin;
     CUstreamCaptureMode mode;
     bool invalidated;
+    bool memory_nodes;
     CapturedEvent *events;
     CUgraph next;
 };
@@ -55,6 +62,9 @@ struct CUgraphExec_st {
     CUcontext context;
     GraphNode **nodes;
     size_t count;
+    CUgraph source_graph;
+    bool memory_nodes;
+    bool auto_free;
     CUgraphExec next;
 };
 
@@ -201,6 +211,8 @@ static void free_node(GraphNode *node)
 {
     if (--node->references)
         return;
+    if (node->allocation)
+        nvk_graph_release_allocation(node->allocation, node->type == CU_GRAPH_NODE_TYPE_MEM_FREE);
     free(node->arguments);
     free(node->dependencies);
     free(node);
@@ -211,6 +223,10 @@ static void end_capture(CUgraph graph)
     if (!graph->streams)
         return;
     active_captures--;
+    if (graph->memory_nodes)
+        for (size_t i = 0; i < graph->count; ++i)
+            if (graph->nodes[i]->type == CU_GRAPH_NODE_TYPE_MEM_ALLOC)
+                nvk_graph_end_allocation_capture(graph->nodes[i]->allocation);
     while (graph->streams) {
         CudaCaptureStream *s = graph->streams;
         graph->streams = s->next;
@@ -325,6 +341,8 @@ static CUresult append_node(CUgraph graph, GraphNode *node,
         return CUDA_ERROR_OUT_OF_MEMORY;
     node->dependency_count = count;
     graph->nodes[graph->count++] = node;
+    if (node->allocation)
+        graph->memory_nodes = true;
     return CUDA_SUCCESS;
 }
 
@@ -353,6 +371,110 @@ static CUresult capture_node(CudaCaptureStream *target, GraphNode *node)
     if (node)
         free_node(node);
     target->graph->invalidated = true;
+    return result;
+}
+
+CUgraph nvk_graph_capture_owner(const CudaCaptureStream *target)
+{
+    return target ? target->graph->handle : NULL;
+}
+
+static CUresult create_alloc_node(CUgraph graph, const CUDA_MEM_ALLOC_NODE_PARAMS *params,
+                                   GraphNode **out)
+{
+    if (!params || !params->bytesize ||
+        params->poolProps.allocType != CU_MEM_ALLOCATION_TYPE_PINNED ||
+        params->accessDescCount > 1 || (params->accessDescCount && !params->accessDescs))
+        return CUDA_ERROR_INVALID_VALUE;
+    const CUmemPoolProps *props = &params->poolProps;
+    if (props->location.type != CU_MEM_LOCATION_TYPE_DEVICE ||
+        props->handleTypes != CU_MEM_HANDLE_TYPE_NONE ||
+        props->win32SecurityAttributes || props->usage)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    const unsigned char zero[sizeof(props->reserved)] = {0};
+    if (props->location.id != 0 || memcmp(props->reserved, zero, sizeof(zero)) != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (props->maxSize && params->bytesize > props->maxSize)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    if (params->accessDescCount) {
+        const CUmemAccessDesc *desc = params->accessDescs;
+        if (desc->location.type != CU_MEM_LOCATION_TYPE_DEVICE || desc->location.id != 0 ||
+            desc->flags != CU_MEM_ACCESS_FLAGS_PROT_READWRITE)
+            return CUDA_ERROR_INVALID_VALUE;
+    }
+    GraphNode *node = new_node(CU_GRAPH_NODE_TYPE_MEM_ALLOC);
+    if (!node)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    node->command.allocation.params = *params;
+    node->command.allocation.params.accessDescs = NULL;
+    if (params->accessDescCount) {
+        node->command.allocation.access = *params->accessDescs;
+        node->command.allocation.params.accessDescs = &node->command.allocation.access;
+    }
+    CUresult result = nvk_graph_reserve_allocation(graph->context, graph->handle,
+                                                  graph->streams != NULL, params->bytesize,
+                                                  &node->allocation,
+                                                  &node->command.allocation.params.dptr);
+    if (result != CUDA_SUCCESS) {
+        free_node(node);
+        return result;
+    }
+    *out = node;
+    return CUDA_SUCCESS;
+}
+
+static CUresult create_free_node(CUgraph graph, CUdeviceptr address, bool capturing,
+                                  GraphNode **out)
+{
+    CudaGraphAllocation *block = nvk_graph_find_allocation(graph->context, address);
+    if (!block)
+        return CUDA_ERROR_INVALID_VALUE;
+    GraphNode *node = new_node(CU_GRAPH_NODE_TYPE_MEM_FREE);
+    if (!node)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    if (!nvk_graph_hold_free(block, graph->handle, capturing)) {
+        free_node(node);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    node->allocation = block;
+    node->command.free_address = address;
+    *out = node;
+    return CUDA_SUCCESS;
+}
+
+CUresult nvk_graph_capture_alloc(CudaCaptureStream *target, size_t bytes, CUdeviceptr *out)
+{
+    const CUDA_MEM_ALLOC_NODE_PARAMS params = {
+        .poolProps = { .allocType = CU_MEM_ALLOCATION_TYPE_PINNED,
+                       .location = { CU_MEM_LOCATION_TYPE_DEVICE, 0 } },
+        .bytesize = bytes
+    };
+    GraphNode *node;
+    CUresult result = create_alloc_node(target->graph, &params, &node);
+    if (result != CUDA_SUCCESS) {
+        target->graph->invalidated = true;
+        return result;
+    }
+    CUdeviceptr address = node->command.allocation.params.dptr;
+    result = capture_node(target, node);
+    if (result == CUDA_SUCCESS)
+        *out = address;
+    return result;
+}
+
+CUresult nvk_graph_capture_free(CudaCaptureStream *target, CUdeviceptr address)
+{
+    GraphNode *node;
+    CUresult result = create_free_node(target->graph, address, true, &node);
+    if (result == CUDA_ERROR_INVALID_VALUE)
+        return nvk_graph_unsupported(target);
+    if (result != CUDA_SUCCESS) {
+        target->graph->invalidated = true;
+        return result;
+    }
+    result = capture_node(target, node);
+    if (result == CUDA_SUCCESS)
+        nvk_graph_end_allocation_capture(node->allocation);
     return result;
 }
 
@@ -828,9 +950,9 @@ CUresult cuGraphGetEdges(CUgraph handle, CUgraphNode *from, CUgraphNode *to, siz
     return cuGraphGetEdges_v2(handle, from, to, NULL, count);
 }
 
-CUresult cuGraphNodeGetType(CUgraphNode handle, CUgraphNodeType *type)
+static CUresult get_graph_node(CUgraphNode handle, GraphNode **out)
 {
-    if (!type || !handle)
+    if (!handle)
         return CUDA_ERROR_INVALID_VALUE;
     CUcontext context;
     CUresult result = graph_context(&context);
@@ -841,11 +963,114 @@ CUresult cuGraphNodeGetType(CUgraphNode handle, CUgraphNodeType *type)
             continue;
         size_t index = node_index(graph, handle);
         if (index != SIZE_MAX) {
-            *type = graph->nodes[index]->type;
+            *out = graph->nodes[index];
             return CUDA_SUCCESS;
         }
     }
     return CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult cuGraphNodeGetType(CUgraphNode handle, CUgraphNodeType *type)
+{
+    if (!type)
+        return CUDA_ERROR_INVALID_VALUE;
+    GraphNode *node;
+    CUresult result = get_graph_node(handle, &node);
+    if (result == CUDA_SUCCESS)
+        *type = node->type;
+    return result;
+}
+
+static CUresult find_graph_for_memory_node(CUgraph handle, CUgraph *out)
+{
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph graph = find_graph(context, handle);
+    if (!graph)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (graph->invalidated)
+        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    *out = graph;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphAddMemAllocNode(CUgraphNode *out, CUgraph handle,
+                                const CUgraphNode *depends, size_t count,
+                                CUDA_MEM_ALLOC_NODE_PARAMS *params)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUgraph graph;
+    CUresult result = find_graph_for_memory_node(handle, &graph);
+    if (result != CUDA_SUCCESS)
+        return result;
+    GraphNode *node;
+    result = create_alloc_node(graph, params, &node);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = append_node(graph, node, depends, count);
+    if (result != CUDA_SUCCESS) {
+        free_node(node);
+        return result;
+    }
+    params->dptr = node->command.allocation.params.dptr;
+    *out = node->handle;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphAddMemFreeNode(CUgraphNode *out, CUgraph handle,
+                               const CUgraphNode *depends, size_t count,
+                               CUdeviceptr address)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUgraph graph;
+    CUresult result = find_graph_for_memory_node(handle, &graph);
+    if (result != CUDA_SUCCESS)
+        return result;
+    GraphNode *node;
+    result = create_free_node(graph, address, false, &node);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = append_node(graph, node, depends, count);
+    if (result != CUDA_SUCCESS) {
+        free_node(node);
+        return result;
+    }
+    if (graph->streams)
+        nvk_graph_end_allocation_capture(node->allocation);
+    *out = node->handle;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphMemAllocNodeGetParams(CUgraphNode handle, CUDA_MEM_ALLOC_NODE_PARAMS *out)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    GraphNode *node;
+    CUresult result = get_graph_node(handle, &node);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (node->type != CU_GRAPH_NODE_TYPE_MEM_ALLOC)
+        return CUDA_ERROR_INVALID_VALUE;
+    *out = node->command.allocation.params;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphMemFreeNodeGetParams(CUgraphNode handle, CUdeviceptr *out)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    GraphNode *node;
+    CUresult result = get_graph_node(handle, &node);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (node->type != CU_GRAPH_NODE_TYPE_MEM_FREE)
+        return CUDA_ERROR_INVALID_VALUE;
+    *out = node->command.free_address;
+    return CUDA_SUCCESS;
 }
 
 CUresult cuGraphKernelNodeGetAttribute(CUgraphNode node, CUkernelNodeAttrID attribute,
@@ -878,7 +1103,7 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec *out, CUgraph handle, unsigned 
     if (!out)
         return CUDA_ERROR_INVALID_VALUE;
     *out = NULL;
-    if (flags)
+    if (flags & ~CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
         return CUDA_ERROR_NOT_SUPPORTED;
     CUcontext context;
     CUresult result = graph_context(&context);
@@ -889,6 +1114,10 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec *out, CUgraph handle, unsigned 
         return CUDA_ERROR_INVALID_VALUE;
     if (graph->streams)
         return CUDA_ERROR_ILLEGAL_STATE;
+    if (graph->memory_nodes)
+        for (CUgraphExec exec = executables; exec; exec = exec->next)
+            if (exec->source_graph == handle)
+                return CUDA_ERROR_NOT_SUPPORTED;
     CUgraphExec exec = calloc(1, sizeof(*exec));
     if (!exec)
         return CUDA_ERROR_OUT_OF_MEMORY;
@@ -906,6 +1135,9 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec *out, CUgraph handle, unsigned 
     }
     exec->count = graph->count;
     exec->context = context;
+    exec->source_graph = handle;
+    exec->memory_nodes = graph->memory_nodes;
+    exec->auto_free = (flags & CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH) != 0;
     exec->next = executables;
     executables = exec;
     *out = exec->handle;
@@ -917,8 +1149,12 @@ CudaGraphReplayPhase nvk_graph_replay_phase(void)
     return replay_phase;
 }
 
-static CUresult replay_node(const GraphNode *node, CUstream stream)
+static CUresult replay_node(const GraphNode *node, CUstream stream, bool auto_free)
 {
+    if (node->type == CU_GRAPH_NODE_TYPE_MEM_ALLOC)
+        return nvk_graph_allocate_on_launch(node->allocation, stream, auto_free);
+    if (node->type == CU_GRAPH_NODE_TYPE_MEM_FREE)
+        return nvk_graph_free_on_launch(node->allocation, stream);
     if (node->type == CU_GRAPH_NODE_TYPE_KERNEL) {
         const CudaGraphKernel *k = &node->command.kernel;
         if (replay_phase == GRAPH_REPLAY_VALIDATE && !nvk_graph_kernel_live(k->function, k->identity))
@@ -960,17 +1196,20 @@ CUresult cuGraphLaunch(CUgraphExec handle, CUstream stream)
     /* The supported driver streams share one ordered GPU queue. Submit graph
      * nodes in topological order and associate completions with the launch
      * stream. Revalidate resources before any submission from this launch. */
-    for (replay_phase = GRAPH_REPLAY_VALIDATE; replay_phase <= GRAPH_REPLAY_ENQUEUE; ++replay_phase) {
-        for (size_t i = 0; i < exec->count; ++i) {
-            result = replay_node(exec->nodes[i], stream);
-            if (result != CUDA_SUCCESS) {
-                replay_phase = GRAPH_REPLAY_NONE;
-                return result;
-            }
-        }
+    replay_phase = GRAPH_REPLAY_VALIDATE;
+    for (size_t i = 0; result == CUDA_SUCCESS && i < exec->count; ++i)
+        result = replay_node(exec->nodes[i], stream, exec->auto_free);
+    if (exec->memory_nodes)
+        for (size_t i = 0; i < exec->count; ++i)
+            if (exec->nodes[i]->allocation)
+                nvk_graph_clear_allocation_validation(exec->nodes[i]->allocation);
+    if (result == CUDA_SUCCESS) {
+        replay_phase = GRAPH_REPLAY_ENQUEUE;
+        for (size_t i = 0; result == CUDA_SUCCESS && i < exec->count; ++i)
+            result = replay_node(exec->nodes[i], stream, exec->auto_free);
     }
     replay_phase = GRAPH_REPLAY_NONE;
-    return CUDA_SUCCESS;
+    return result;
 }
 
 CUresult cuGraphExecDestroy(CUgraphExec handle)
@@ -1000,6 +1239,8 @@ CUresult cuGraphExecUpdate_v2(CUgraphExec exec_handle, CUgraph graph_handle,
     CUgraph graph = find_graph(context, graph_handle);
     if (!exec || !graph || graph->streams)
         return CUDA_ERROR_INVALID_VALUE;
+    if (exec->memory_nodes || graph->memory_nodes)
+        return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
     if (exec->count != graph->count) {
         info->result = CU_GRAPH_EXEC_UPDATE_ERROR_TOPOLOGY_CHANGED;
         return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;

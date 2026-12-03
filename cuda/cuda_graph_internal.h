@@ -6,6 +6,7 @@
 #include <stdbool.h>
 
 typedef struct CudaCaptureStream CudaCaptureStream;
+typedef struct CudaAllocation CudaGraphAllocation;
 
 typedef enum {
     GRAPH_EMPTY,
@@ -44,6 +45,20 @@ bool nvk_graph_kernel_live(CUfunction function, const void *identity);
 CudaGraphReplayPhase nvk_graph_replay_phase(void);
 CUresult nvk_graph_capture_target(CUcontext context, CUstream stream,
                                   CudaCaptureStream **target);
+CUgraph nvk_graph_capture_owner(const CudaCaptureStream *target);
+CUresult nvk_graph_capture_alloc(CudaCaptureStream *target, size_t bytes, CUdeviceptr *out);
+CUresult nvk_graph_capture_free(CudaCaptureStream *target, CUdeviceptr address);
+CUresult nvk_graph_reserve_allocation(CUcontext context, CUgraph owner,
+                                      bool capturing, size_t bytes,
+                                      CudaGraphAllocation **out, CUdeviceptr *address);
+CudaGraphAllocation *nvk_graph_find_allocation(CUcontext context, CUdeviceptr address);
+bool nvk_graph_hold_free(CudaGraphAllocation *block, CUgraph graph, bool capturing);
+void nvk_graph_release_allocation(CudaGraphAllocation *block, bool free_node);
+void nvk_graph_end_allocation_capture(CudaGraphAllocation *block);
+void nvk_graph_clear_allocation_validation(CudaGraphAllocation *block);
+CUresult nvk_graph_allocate_on_launch(CudaGraphAllocation *block, CUstream stream,
+                                      bool auto_free);
+CUresult nvk_graph_free_on_launch(CudaGraphAllocation *block, CUstream stream);
 CUresult nvk_graph_capture_memory(CudaCaptureStream *target,
                                   const CudaGraphMemory *command);
 CUresult nvk_graph_capture_kernel(CudaCaptureStream *target,

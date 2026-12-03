@@ -105,6 +105,12 @@ struct CudaAllocation {
     CUmemoryPool pool;
     uint64_t release_serial;
     CUstream release_stream;
+    CUgraph graph_owner;
+    CUgraph capture_owner;
+    CUgraph free_node_owner;
+    size_t graph_references;
+    bool validation_set;
+    bool validation_live;
     struct CudaAllocation *next;
 };
 
@@ -138,6 +144,8 @@ static CUmodule g_modules;
 static CUfunction g_functions;
 static struct CudaAllocation *g_allocations;
 static size_t g_pending_frees;
+static uint64_t g_graph_used, g_graph_used_high;
+static uint64_t g_graph_reserved, g_graph_reserved_high;
 static CUmemoryPool g_pools;
 static struct CUmemoryPool_st g_default_pool = {
     .limit = UINT64_MAX,
@@ -1588,14 +1596,23 @@ static CUfunction find_live_function(CUfunction function)
     return NULL;
 }
 
-static CUresult find_buffer_range(CUcontext context,
-                                  CUdeviceptr device_pointer,
-                                  size_t bytes,
-                                  struct CudaAllocation **allocation,
-                                  size_t *offset)
+static bool device_allocation_live(const struct CudaAllocation *allocation)
+{
+    if (allocation->validation_set && nvk_graph_replay_phase() == GRAPH_REPLAY_VALIDATE)
+        return allocation->validation_live;
+    return allocation->live;
+}
+
+static CUresult find_buffer_range_scoped(CUcontext context, CUdeviceptr device_pointer,
+                                         size_t bytes, struct CudaAllocation **allocation,
+                                         size_t *offset, CUgraph capture, bool query)
 {
     for (struct CudaAllocation *candidate = g_allocations; candidate; candidate = candidate->next) {
-        if (!candidate->live || candidate->context != context || device_pointer < candidate->address)
+        if (candidate->context != context || device_pointer < candidate->address)
+            continue;
+        bool capture_visible = candidate->capture_owner &&
+            (query || capture == candidate->capture_owner);
+        if (!capture_visible && !device_allocation_live(candidate))
             continue;
         const uint64_t range_offset = device_pointer - candidate->address;
         if (!add_size_is_in_bounds(range_offset, bytes, candidate->size))
@@ -1634,6 +1651,12 @@ static CUresult find_buffer_range(CUcontext context,
         return CUDA_SUCCESS;
     }
     return CUDA_ERROR_INVALID_VALUE;
+}
+
+static CUresult find_buffer_range(CUcontext context, CUdeviceptr pointer, size_t bytes,
+                                  struct CudaAllocation **allocation, size_t *offset)
+{
+    return find_buffer_range_scoped(context, pointer, bytes, allocation, offset, NULL, false);
 }
 
 static bool host_range_wraps(const void *pointer, size_t bytes)
@@ -2862,7 +2885,7 @@ static CUresult reap_memory_pools(CUmemoryPool trim_pool, uint64_t keep,
         struct CudaAllocation *allocation = *link;
         CUmemoryPool pool = allocation->pool;
         uint64_t reserved = cuda_vk_buffer_reserved_bytes(allocation->vk);
-        if (allocation->live || allocation->release_serial > serial ||
+        if (allocation->live || allocation->graph_references || allocation->release_serial > serial ||
             (pool && pool->handle &&
              !(trim_pool == pool && pool->reserved - reserved >= keep) &&
              !(apply_threshold && pool->reserved > pool->release_threshold))) {
@@ -2874,6 +2897,8 @@ static CUresult reap_memory_pools(CUmemoryPool trim_pool, uint64_t keep,
             return CUDA_ERROR_UNKNOWN;
         if (pool)
             pool->reserved -= reserved;
+        if (allocation->graph_owner)
+            g_graph_reserved -= reserved;
         *link = allocation->next;
         free(allocation);
         g_pending_frees--;
@@ -3209,8 +3234,6 @@ static CUresult get_async_allocation_context(CUcontext *context, CUstream stream
         result = current_context(context);
     if (result == CUDA_SUCCESS)
         result = validate_stream_for_context(stream, *context);
-    if (result == CUDA_SUCCESS)
-        result = nvk_graph_check_stream((*context)->handle, stream);
     return result;
 }
 
@@ -3250,6 +3273,10 @@ static CUresult alloc_from_pool(CUdeviceptr *out, size_t bytes, CUmemoryPool han
     CUresult result = get_async_allocation_context(&context, stream);
     if (result != CUDA_SUCCESS)
         return result;
+    CudaCaptureStream *capture;
+    result = nvk_graph_capture_target(context->handle, stream, &capture);
+    if (result != CUDA_SUCCESS)
+        return result;
     CUmemoryPool pool;
     if (use_current) {
         result = get_default_pool(0);
@@ -3264,6 +3291,9 @@ static CUresult alloc_from_pool(CUdeviceptr *out, size_t bytes, CUmemoryPool han
         return CUDA_SUCCESS;
     if (bytes > pool->limit)
         return CUDA_ERROR_OUT_OF_MEMORY;
+
+    if (capture)
+        return nvk_graph_capture_alloc(capture, bytes, out);
 
     uint64_t completed;
     result = reap_memory_pools(NULL, 0, false, &completed);
@@ -3329,22 +3359,209 @@ static void retire_device_allocation(struct CudaAllocation *allocation, CUstream
     allocation->release_serial = record_stream_operation(context, stream, previous_work);
     allocation->release_stream = stream ? stream : CU_STREAM_LEGACY;
     allocation->live = false;
-    g_pending_frees++;
+    if (allocation->graph_owner)
+        g_graph_used -= allocation->size;
+    if (!allocation->graph_references)
+        g_pending_frees++;
 }
 
 CUresult cuMemFreeAsync(CUdeviceptr address, CUstream stream)
 {
     CUcontext context;
     CUresult result = get_async_allocation_context(&context, stream);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CudaCaptureStream *capture;
+    result = nvk_graph_capture_target(context->handle, stream, &capture);
     if (result != CUDA_SUCCESS || address == 0)
         return result;
+    if (capture)
+        return nvk_graph_capture_free(capture, address);
     for (struct CudaAllocation *a = g_allocations; a; a = a->next) {
         if (a->live && a->context == context && a->address == address) {
+            if (a->free_node_owner == a->graph_owner && a->free_node_owner)
+                return CUDA_ERROR_INVALID_VALUE;
             retire_device_allocation(a, stream);
             return CUDA_SUCCESS;
         }
     }
     return CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult nvk_graph_reserve_allocation(CUcontext handle, CUgraph owner,
+                                      bool capturing, size_t bytes,
+                                      CudaGraphAllocation **out, CUdeviceptr *address)
+{
+    CUcontext context = find_context_by_handle(handle);
+    if (!context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    CUresult result = reap_memory_pools(NULL, 0, false, NULL);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CudaGraphAllocation *allocation;
+    result = create_device_allocation(context, bytes, &allocation);
+    if (result != CUDA_SUCCESS)
+        return result;
+    uint64_t backing = cuda_vk_buffer_reserved_bytes(allocation->vk);
+    if (backing > UINT64_MAX - g_graph_reserved) {
+        cuda_vk_buffer_destroy_completed(allocation->vk, 0);
+        free(allocation);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    /* A graph node exposes its pointer before launch. Hold the NVK buffer at
+     * that address for the node's lifetime; publish its CUDA liveness only
+     * when the allocation node executes. */
+    allocation->live = false;
+    allocation->graph_owner = owner;
+    allocation->capture_owner = capturing ? owner : NULL;
+    allocation->graph_references = 1;
+    g_graph_reserved += backing;
+    if (g_graph_reserved > g_graph_reserved_high)
+        g_graph_reserved_high = g_graph_reserved;
+    register_allocation(allocation);
+    *address = allocation->address;
+    *out = allocation;
+    return CUDA_SUCCESS;
+}
+
+CudaGraphAllocation *nvk_graph_find_allocation(CUcontext context, CUdeviceptr address)
+{
+    for (CudaGraphAllocation *a = g_allocations; a; a = a->next)
+        if (a->context->handle == context && a->address == address &&
+            a->graph_owner && (a->graph_references || a->live))
+            return a;
+    return NULL;
+}
+
+bool nvk_graph_hold_free(CudaGraphAllocation *block, CUgraph graph, bool capturing)
+{
+    if (!block || block->free_node_owner ||
+        (block->capture_owner ? block->capture_owner != graph : capturing))
+        return false;
+    block->free_node_owner = graph;
+    block->graph_references++;
+    return true;
+}
+
+void nvk_graph_release_allocation(CudaGraphAllocation *block, bool free_node)
+{
+    if (free_node)
+        block->free_node_owner = NULL;
+    if (--block->graph_references == 0 && !block->live) {
+        g_pending_frees++;
+        (void)reap_memory_pools(NULL, 0, false, NULL);
+    }
+}
+
+void nvk_graph_end_allocation_capture(CudaGraphAllocation *block)
+{
+    block->capture_owner = NULL;
+}
+
+void nvk_graph_clear_allocation_validation(CudaGraphAllocation *block)
+{
+    block->validation_set = false;
+}
+
+static void graph_allocation_live(CudaGraphAllocation *block, bool live)
+{
+    if (nvk_graph_replay_phase() == GRAPH_REPLAY_VALIDATE) {
+        block->validation_set = true;
+        block->validation_live = live;
+        return;
+    }
+    block->live = live;
+    if (live) {
+        g_graph_used += block->size;
+        if (g_graph_used > g_graph_used_high)
+            g_graph_used_high = g_graph_used;
+    } else {
+        g_graph_used -= block->size;
+    }
+}
+
+CUresult nvk_graph_allocate_on_launch(CudaGraphAllocation *block, CUstream stream,
+                                      bool auto_free)
+{
+    if (device_allocation_live(block)) {
+        if (!auto_free)
+            return CUDA_ERROR_INVALID_VALUE;
+        /* The old lifetime ends before the new work on the shared submit
+         * queue. The reserved buffer retains its address across launches. */
+        return CUDA_SUCCESS;
+    }
+    graph_allocation_live(block, true);
+    if (nvk_graph_replay_phase() == GRAPH_REPLAY_ENQUEUE)
+        record_stream_operation(block->context, stream, block->release_serial);
+    return CUDA_SUCCESS;
+}
+
+CUresult nvk_graph_free_on_launch(CudaGraphAllocation *block, CUstream stream)
+{
+    if (!device_allocation_live(block))
+        return CUDA_ERROR_INVALID_VALUE;
+    if (nvk_graph_replay_phase() == GRAPH_REPLAY_VALIDATE)
+        graph_allocation_live(block, false);
+    else
+        retire_device_allocation(block, stream);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDeviceGraphMemTrim(CUdevice device)
+{
+    CUresult result = validate_pool_device(device);
+    return result == CUDA_SUCCESS ? reap_memory_pools(NULL, 0, false, NULL) : result;
+}
+
+CUresult cuDeviceGetGraphMemAttribute(CUdevice device, CUgraphMem_attribute attr, void *value)
+{
+    CUresult result = validate_pool_device(device);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!value)
+        return CUDA_ERROR_INVALID_VALUE;
+    uint64_t bytes;
+    switch (attr) {
+    case CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT:
+        bytes = g_graph_used;
+        break;
+    case CU_GRAPH_MEM_ATTR_USED_MEM_HIGH:
+        bytes = g_graph_used_high;
+        break;
+    case CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT:
+        bytes = g_graph_reserved;
+        break;
+    case CU_GRAPH_MEM_ATTR_RESERVED_MEM_HIGH:
+        bytes = g_graph_reserved_high;
+        break;
+    default:
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    memcpy(value, &bytes, sizeof(bytes));
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDeviceSetGraphMemAttribute(CUdevice device, CUgraphMem_attribute attr, void *value)
+{
+    CUresult result = validate_pool_device(device);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!value)
+        return CUDA_ERROR_INVALID_VALUE;
+    uint64_t reset;
+    memcpy(&reset, value, sizeof(reset));
+    if (reset != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    switch (attr) {
+    case CU_GRAPH_MEM_ATTR_USED_MEM_HIGH:
+        g_graph_used_high = g_graph_used;
+        return CUDA_SUCCESS;
+    case CU_GRAPH_MEM_ATTR_RESERVED_MEM_HIGH:
+        g_graph_reserved_high = g_graph_reserved;
+        return CUDA_SUCCESS;
+    default:
+        return CUDA_ERROR_INVALID_VALUE;
+    }
 }
 
 CUresult cuMemHostAlloc(void **pointer, size_t bytes, unsigned int flags)
@@ -3592,7 +3809,7 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
     case CU_POINTER_ATTRIBUTE_CONTEXT: {
         struct CudaAllocation *device_allocation = NULL;
         size_t offset = 0;
-        if (find_buffer_range(context, pointer, 1, &device_allocation, &offset) ==
+        if (find_buffer_range_scoped(context, pointer, 1, &device_allocation, &offset, NULL, true) ==
             CUDA_SUCCESS) {
             (void)device_allocation;
             (void)offset;
@@ -3611,7 +3828,7 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
     }
     case CU_POINTER_ATTRIBUTE_MEMORY_TYPE: {
         struct CudaAllocation *device_allocation = NULL;
-        if (find_buffer_range(context, pointer, 1, &device_allocation, NULL) ==
+        if (find_buffer_range_scoped(context, pointer, 1, &device_allocation, NULL, NULL, true) ==
             CUDA_SUCCESS) {
             *(unsigned int *)data = CU_MEMORYTYPE_DEVICE;
             return CUDA_SUCCESS;
@@ -3632,7 +3849,7 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
         struct CudaHostAllocation *host_allocation = NULL;
         uint64_t base = 0;
         size_t size = 0;
-        if (find_buffer_range(context, pointer, 1, &device_allocation, NULL) ==
+        if (find_buffer_range_scoped(context, pointer, 1, &device_allocation, NULL, NULL, true) ==
             CUDA_SUCCESS) {
             base = device_allocation->address;
             size = device_allocation->size;
@@ -3679,7 +3896,9 @@ CUresult cuMemFree_v2(CUdeviceptr device_pointer)
         struct CudaAllocation *allocation = *link;
         if (!allocation->live || allocation->context != context || allocation->address != device_pointer)
             continue;
-        if (allocation->pool) {
+        if (allocation->pool || allocation->graph_owner) {
+            if (allocation->free_node_owner == allocation->graph_owner && allocation->free_node_owner)
+                return CUDA_ERROR_INVALID_VALUE;
             retire_device_allocation(allocation, CU_STREAM_LEGACY);
             return CUDA_SUCCESS;
         }
@@ -3857,8 +4076,13 @@ CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination,
     if (host_range_wraps(source, bytes))
         return CUDA_ERROR_INVALID_VALUE;
 
-    result = find_buffer_range(context, destination, bytes,
-                               &device_allocation, &device_offset);
+    CudaCaptureStream *capture;
+    result = nvk_graph_capture_target(context->handle, stream, &capture);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph owner = nvk_graph_capture_owner(capture);
+    result = find_buffer_range_scoped(context, destination, bytes,
+                               &device_allocation, &device_offset, owner, false);
     if (result != CUDA_SUCCESS)
         return result;
     if (host_pointer_intersects_device(context, source, bytes))
@@ -3875,10 +4099,6 @@ CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination,
     if (host_allocation)
         host_offset = (uintptr_t)source - (uintptr_t)host_allocation->pointer;
 
-    CudaCaptureStream *capture;
-    result = nvk_graph_capture_target(context->handle, stream, &capture);
-    if (result != CUDA_SUCCESS)
-        return result;
     CudaGraphReplayPhase phase = nvk_graph_replay_phase();
     if ((capture || phase != GRAPH_REPLAY_NONE) && (!host_allocation || !host_allocation->vk))
         return capture ? nvk_graph_unsupported(capture) : CUDA_ERROR_INVALID_VALUE;
@@ -3928,8 +4148,13 @@ CUresult cuMemcpyDtoHAsync_v2(void *destination,
     if (host_range_wraps(destination, bytes))
         return CUDA_ERROR_INVALID_VALUE;
 
-    result = find_buffer_range(context, source, bytes,
-                               &device_allocation, &device_offset);
+    CudaCaptureStream *capture;
+    result = nvk_graph_capture_target(context->handle, stream, &capture);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph owner = nvk_graph_capture_owner(capture);
+    result = find_buffer_range_scoped(context, source, bytes,
+                               &device_allocation, &device_offset, owner, false);
     if (result != CUDA_SUCCESS)
         return result;
     if (host_pointer_intersects_device(context, destination, bytes))
@@ -3946,10 +4171,6 @@ CUresult cuMemcpyDtoHAsync_v2(void *destination,
         if (!host_range_has_protection(destination, bytes, VM_PROT_WRITE))
             return CUDA_ERROR_INVALID_VALUE;
     }
-    CudaCaptureStream *capture;
-    result = nvk_graph_capture_target(context->handle, stream, &capture);
-    if (result != CUDA_SUCCESS)
-        return result;
     CudaGraphReplayPhase phase = nvk_graph_replay_phase();
     if ((capture || phase != GRAPH_REPLAY_NONE) && (!host_allocation || !host_allocation->vk))
         return capture ? nvk_graph_unsupported(capture) : CUDA_ERROR_INVALID_VALUE;
@@ -4010,12 +4231,17 @@ CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr destination,
     if (!destination || !source)
         return CUDA_ERROR_INVALID_VALUE;
 
-    result = find_buffer_range(context, destination, bytes,
-                               &destination_allocation, &destination_offset);
+    CudaCaptureStream *capture;
+    result = nvk_graph_capture_target(context->handle, stream, &capture);
     if (result != CUDA_SUCCESS)
         return result;
-    result = find_buffer_range(context, source, bytes,
-                               &source_allocation, &source_offset);
+    CUgraph owner = nvk_graph_capture_owner(capture);
+    result = find_buffer_range_scoped(context, destination, bytes,
+                               &destination_allocation, &destination_offset, owner, false);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = find_buffer_range_scoped(context, source, bytes,
+                               &source_allocation, &source_offset, owner, false);
     if (result != CUDA_SUCCESS)
         return result;
     if (destination_allocation == source_allocation &&
@@ -4023,10 +4249,6 @@ CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr destination,
         source_offset < destination_offset + bytes)
         return CUDA_ERROR_INVALID_VALUE;
 
-    CudaCaptureStream *capture;
-    result = nvk_graph_capture_target(context->handle, stream, &capture);
-    if (result != CUDA_SUCCESS)
-        return result;
     CudaGraphReplayPhase phase = nvk_graph_replay_phase();
     if (capture)
         return nvk_graph_capture_memory(capture, &(CudaGraphMemory){
@@ -4065,14 +4287,15 @@ CUresult cuMemsetD8Async(CUdeviceptr destination,
         return CUDA_SUCCESS;
     if (!destination)
         return CUDA_ERROR_INVALID_VALUE;
-    result = find_buffer_range(context, destination, bytes, &allocation, &offset);
-    if (result != CUDA_SUCCESS)
-        return result;
-
     CudaCaptureStream *capture;
     result = nvk_graph_capture_target(context->handle, stream, &capture);
     if (result != CUDA_SUCCESS)
         return result;
+    CUgraph owner = nvk_graph_capture_owner(capture);
+    result = find_buffer_range_scoped(context, destination, bytes, &allocation, &offset, owner, false);
+    if (result != CUDA_SUCCESS)
+        return result;
+
     CudaGraphReplayPhase phase = nvk_graph_replay_phase();
     if (capture)
         return nvk_graph_capture_memory(capture, &(CudaGraphMemory){
@@ -4144,7 +4367,7 @@ CUresult cuMemGetAddressRange_v2(CUdeviceptr *base, size_t *size, CUdeviceptr po
         return result;
     if ((!base && !size) || !pointer)
         return CUDA_ERROR_INVALID_VALUE;
-    result = find_buffer_range(context, pointer, 1, &allocation, NULL);
+    result = find_buffer_range_scoped(context, pointer, 1, &allocation, NULL, NULL, true);
     if (result != CUDA_SUCCESS)
         return CUDA_ERROR_INVALID_VALUE;
     if (base)
@@ -4701,6 +4924,11 @@ static CUresult destroy_context_resources(CUcontext context)
             g_pending_frees--;
         if (allocation->pool)
             allocation->pool->reserved -= cuda_vk_buffer_reserved_bytes(allocation->vk);
+        if (allocation->graph_owner) {
+            g_graph_reserved -= cuda_vk_buffer_reserved_bytes(allocation->vk);
+            if (allocation->live)
+                g_graph_used -= allocation->size;
+        }
         cuda_vk_buffer_destroy(allocation->vk);
         free(allocation);
     }

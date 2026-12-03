@@ -121,6 +121,8 @@ struct CudaAllocation {
     CUdeviceptr address;
     size_t size;
     CudaVkBuffer *vk;
+    size_t buffer_offset;
+    CUmodule module_owner;
     bool live;
     CUmemoryPool pool;
     uint64_t release_serial;
@@ -132,7 +134,6 @@ struct CudaAllocation {
     bool validation_set;
     bool validation_live;
     bool vmm_reserved;
-    size_t vmm_offset;
     struct CudaVmmMapping *vmm_mappings;
     struct CudaAllocation *next;
 };
@@ -1693,7 +1694,7 @@ static CUresult find_buffer_range_scoped(CUcontext context, CUdeviceptr device_p
         if (allocation)
             *allocation = candidate;
         if (offset)
-            *offset = (size_t)range_offset + candidate->vmm_offset;
+            *offset = (size_t)range_offset + candidate->buffer_offset;
         return CUDA_SUCCESS;
     }
     for (struct CudaHostAllocation *candidate = g_host_allocations;
@@ -3597,7 +3598,7 @@ CUresult cuMemAddressReserve(CUdeviceptr *ptr, size_t size, size_t alignment,
     allocation->address = base + offset;
     allocation->size = size;
     allocation->context = context;
-    allocation->vmm_offset = offset;
+    allocation->buffer_offset = offset;
     allocation->vmm_reserved = true;
     allocation->live = true;
     register_allocation(allocation);
@@ -3743,7 +3744,7 @@ static CUresult set_vmm_access(struct CudaAllocation *allocation, CUdeviceptr pt
         if (mapping->writable == writable)
             continue;
         bindings[index++] = (CudaVkSparseBinding){
-            .offset = allocation->vmm_offset + mapping->address - allocation->address,
+            .offset = allocation->buffer_offset + mapping->address - allocation->address,
             .size = mapping->physical->size,
             .memory = writable ? mapping->physical->memory : NULL,
         };
@@ -4011,7 +4012,8 @@ CUresult cuMemFreeAsync(CUdeviceptr address, CUstream stream)
         return nvk_graph_capture_free(capture, address);
     for (struct CudaAllocation *a = g_allocations; a; a = a->next) {
         if (a->live && a->context == context && a->address == address) {
-            if (a->vmm_reserved || (a->free_node_owner == a->graph_owner && a->free_node_owner))
+            if (a->module_owner || a->vmm_reserved ||
+                (a->free_node_owner == a->graph_owner && a->free_node_owner))
                 return CUDA_ERROR_INVALID_VALUE;
             retire_device_allocation(a, stream);
             return CUDA_SUCCESS;
@@ -4528,7 +4530,7 @@ CUresult cuMemFree_v2(CUdeviceptr device_pointer)
         struct CudaAllocation *allocation = *link;
         if (!allocation->live || allocation->context != context || allocation->address != device_pointer)
             continue;
-        if (allocation->vmm_reserved)
+        if (allocation->module_owner || allocation->vmm_reserved)
             return CUDA_ERROR_INVALID_VALUE;
         if (allocation->pool || allocation->graph_owner) {
             if (allocation->free_node_owner == allocation->graph_owner && allocation->free_node_owner)
@@ -5315,6 +5317,64 @@ CUresult nvkCuModuleLoadCubin(CUmodule *module,
     return CUDA_SUCCESS;
 }
 
+CUresult cuModuleGetGlobal_v2(CUdeviceptr *address, size_t *size,
+                               CUmodule module, const char *name)
+{
+    CUcontext context;
+    CUresult result = require_owner_thread();
+    if (result == CUDA_SUCCESS)
+        result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if ((!address && !size) || !name || !*name)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUmodule live_module = find_live_module(module);
+    if (!live_module)
+        return CUDA_ERROR_INVALID_HANDLE;
+    if (live_module->context != context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+
+    CudaVkModuleGlobal global;
+    CudaVkModuleGlobalStatus status = cuda_vk_module_global(live_module->vk, name,
+                                                            &global);
+    if (status == CUDA_VK_MODULE_GLOBAL_NOT_FOUND)
+        return CUDA_ERROR_NOT_FOUND;
+    if (status == CUDA_VK_MODULE_GLOBAL_UNAVAILABLE)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (status != CUDA_VK_MODULE_GLOBAL_FOUND)
+        return CUDA_ERROR_UNKNOWN;
+
+    if (address) {
+        struct CudaAllocation *record = g_allocations;
+        for (; record; record = record->next) {
+            if (record->module_owner == live_module &&
+                record->address == global.address && record->size == global.size)
+                break;
+        }
+        if (!record) {
+            record = calloc(1, sizeof(*record));
+            if (!record)
+                return CUDA_ERROR_OUT_OF_MEMORY;
+            record->vk = cuda_vk_module_global_buffer(live_module->vk, &global);
+            if (!record->vk) {
+                free(record);
+                return CUDA_ERROR_OUT_OF_MEMORY;
+            }
+            record->context = context;
+            record->address = global.address;
+            record->size = global.size;
+            record->buffer_offset = global.section_offset;
+            record->module_owner = live_module;
+            record->live = true;
+            register_allocation(record);
+        }
+        *address = global.address;
+    }
+    if (size)
+        *size = global.size;
+    return CUDA_SUCCESS;
+}
+
 CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *name)
 {
     CUcontext context;
@@ -5593,6 +5653,19 @@ CUresult cuLaunchKernel(CUfunction function,
 
 static void unload_module(CUmodule module)
 {
+    /* Both callers synchronized the queue before retiring the module. The
+     * ICD owns the physical storage and its VkBuffer views. */
+    struct CudaAllocation **global_link = &g_allocations;
+    while (*global_link) {
+        struct CudaAllocation *global = *global_link;
+        if (global->module_owner != module) {
+            global_link = &global->next;
+            continue;
+        }
+        *global_link = global->next;
+        cuda_vk_buffer_destroy_completed(global->vk, 0);
+        free(global);
+    }
     CUfunction *function_link = &g_functions;
     while (*function_link) {
         CUfunction function = *function_link;

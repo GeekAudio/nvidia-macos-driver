@@ -346,6 +346,7 @@ static const Entry entries[] = {
     STREAM(cuMemsetD8, cuMemsetD8_v2, 3020, cuMemsetD8_v2_ptds),
     STREAM(cuMemsetD8Async, cuMemsetD8Async, 3020, cuMemsetD8Async_ptsz),
     API(cuModuleGetFunction, 2000),
+    VERSIONED(cuModuleGetGlobal, cuModuleGetGlobal_v2, 3020),
     API(cuModuleLoad, 2000),
     API(cuModuleLoadData, 2000),
     API(cuModuleLoadDataEx, 2010),

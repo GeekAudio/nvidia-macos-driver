@@ -76,6 +76,14 @@ void CUDARTAPI __cudaRegisterFunction(void **fat_binary_handle,
                                      dim3 *block_dimension,
                                      dim3 *grid_dimension,
                                      int *warp_size);
+void CUDARTAPI __cudaRegisterVar(void **fat_binary_handle,
+                                char *host_variable,
+                                char *device_address,
+                                const char *device_name,
+                                int external,
+                                size_t size,
+                                int constant,
+                                int global);
 
 #ifdef __cplusplus
 }

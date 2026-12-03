@@ -748,6 +748,8 @@ CUresult nvkCuMemcpy3DPreflight(CUstream stream,
                                 size_t bytes,
                                 int asynchronous);
 CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *name);
+CUresult cuModuleGetGlobal_v2(CUdeviceptr *address, size_t *size,
+                               CUmodule module, const char *name);
 CUresult cuFuncSetAttribute(CUfunction function, CUfunction_attribute attribute, int value);
 CUresult cuFuncGetAttribute(int *value,
                             CUfunction_attribute attribute,
@@ -872,6 +874,7 @@ static inline CUresult cuGetProcAddress_v2_ptsz(const char *symbol, void **funct
 #define cuMemHostRegister cuMemHostRegister_v2
 #define cuMemHostGetDevicePointer cuMemHostGetDevicePointer_v2
 #define cuMemGetAddressRange cuMemGetAddressRange_v2
+#define cuModuleGetGlobal cuModuleGetGlobal_v2
 #define cuMemGetInfo cuMemGetInfo_v2
 #define cuIpcOpenMemHandle cuIpcOpenMemHandle_v2
 #define cuDeviceTotalMem cuDeviceTotalMem_v2

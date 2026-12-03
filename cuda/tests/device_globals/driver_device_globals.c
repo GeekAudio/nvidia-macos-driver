@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static int report_cuda_error(CUresult result, const char *operation)
 {
@@ -81,10 +82,72 @@ static int check_values(const unsigned int *actual, unsigned int writable,
     return 1;
 }
 
+typedef CUresult (*get_global_fn)(CUdeviceptr *, size_t *, CUmodule,
+                                  const char *);
+
+static int check_global_addresses(CUmodule module, CUdeviceptr output,
+                                  CUdeviceptr *writable, unsigned *initial)
+{
+    void *entrypoint = NULL;
+    CUdriverProcAddressQueryResult query;
+    DRIVER_CHECK(cuGetProcAddress_v2("cuModuleGetGlobal", &entrypoint, 12090,
+                                   CU_GET_PROC_ADDRESS_DEFAULT, &query));
+    if (!entrypoint || query != CU_GET_PROC_ADDRESS_SUCCESS) {
+        fputs("cuModuleGetGlobal is unavailable\n", stderr);
+        return 0;
+    }
+    get_global_fn get_global = (get_global_fn)entrypoint;
+
+    size_t size = 0;
+    DRIVER_CHECK(get_global(NULL, &size, module, "writable_value"));
+    if (size != sizeof(uint32_t))
+        return 0;
+    DRIVER_CHECK(get_global(writable, NULL, module, "writable_value"));
+    CUdeviceptr constant = 0;
+    DRIVER_CHECK(get_global(&constant, &size, module, "constant_value"));
+    if (!*writable || !constant || *writable == constant ||
+        size != sizeof(uint32_t))
+        return 0;
+
+    CUdeviceptr missing = *writable;
+    if (get_global(&missing, &size, module, "missing_symbol") !=
+            CUDA_ERROR_NOT_FOUND ||
+        missing != *writable || size != sizeof(uint32_t)) {
+        fputs("missing symbol lookup changed an output or returned the wrong status\n", stderr);
+        return 0;
+    }
+    if (cuMemFree_v2(*writable) != CUDA_ERROR_INVALID_VALUE) {
+        fputs("cuMemFree accepted borrowed module storage\n", stderr);
+        return 0;
+    }
+
+    unsigned value = 0;
+    DRIVER_CHECK(cuMemcpyDtoH_v2(&value, *writable, sizeof(value)));
+    if (value != 7)
+        return 0;
+    DRIVER_CHECK(cuMemcpyDtoD_v2(output, constant, sizeof(value)));
+    DRIVER_CHECK(cuMemcpyDtoH_v2(&value, output, sizeof(value)));
+    if (value != 5)
+        return 0;
+
+    value = 19;
+    DRIVER_CHECK(cuMemcpyHtoD_v2(*writable, &value, sizeof(value)));
+    const uint8_t second_byte = 1;
+    DRIVER_CHECK(cuMemcpyHtoD_v2(*writable + 1, &second_byte, sizeof(second_byte)));
+    *initial = 275;
+    DRIVER_CHECK(cuMemcpyDtoH_v2(&value, *writable, sizeof(value)));
+    if (value != *initial)
+        return 0;
+    return 1;
+
+cleanup:
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 2) {
-        fprintf(stderr, "usage: driver_device_globals <device_globals.sm_86.cubin>\n");
+    if (argc < 2 || argc > 3 || (argc == 3 && strcmp(argv[2], "--address-api"))) {
+        fprintf(stderr, "usage: driver_device_globals <device_globals.sm_86.cubin> [--address-api]\n");
         return 2;
     }
 
@@ -95,6 +158,8 @@ int main(int argc, char **argv)
     CUmodule module = NULL;
     CUfunction function = NULL;
     CUdeviceptr device_output = 0;
+    CUdeviceptr writable = 0;
+    unsigned initial = 7;
     int exit_status = EXIT_FAILURE;
 
     if (!read_cubin(argv[1], &cubin, &cubin_size))
@@ -104,8 +169,12 @@ int main(int argc, char **argv)
     DRIVER_CHECK(cuDeviceGet(&device, 0));
     DRIVER_CHECK(cuCtxCreate_v2(&context, 0, device));
     DRIVER_CHECK(cuModuleLoadData(&module, cubin));
-    DRIVER_CHECK(cuModuleGetFunction(&function, module, "device_globals_probe"));
     DRIVER_CHECK(cuMemAlloc_v2(&device_output, 3 * sizeof(unsigned int)));
+    if (argc == 3 && !check_global_addresses(module, device_output, &writable, &initial)) {
+        fputs("Driver global address and copy checks failed\n", stderr);
+        goto cleanup;
+    }
+    DRIVER_CHECK(cuModuleGetFunction(&function, module, "device_globals_probe"));
 
     void *arguments[] = {&device_output};
     for (unsigned int launch = 0; launch < 2; ++launch) {
@@ -115,10 +184,20 @@ int main(int argc, char **argv)
 
         unsigned int output[3] = {0, 0, 0};
         DRIVER_CHECK(cuMemcpyDtoH_v2(output, device_output, sizeof(output)));
-        if (!check_values(output, 7 + launch, 5, 8 + launch, launch))
+        if (!check_values(output, initial + launch, 5, initial + launch + 1, launch))
             goto cleanup;
     }
 
+    if (writable) {
+        DRIVER_CHECK(cuModuleUnload(module));
+        module = NULL;
+        unsigned value = 0;
+        if (cuMemcpyDtoH_v2(&value, writable, sizeof(value)) != CUDA_ERROR_INVALID_VALUE) {
+            fputs("unloaded module still exposes its global storage\n", stderr);
+            goto cleanup;
+        }
+        puts("PASS Driver global addresses: writable and constant copies, partial writes, and module lifetime");
+    }
     puts("PASS Driver cubin globals: initial data and persistent mutation across two launches");
     exit_status = EXIT_SUCCESS;
 

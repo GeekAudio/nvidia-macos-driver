@@ -17,6 +17,21 @@ typedef struct CudaVkModule CudaVkModule;
 typedef struct CudaVkFunction CudaVkFunction;
 typedef struct CudaVkTimestamp CudaVkTimestamp;
 
+typedef struct CudaVkModuleGlobal {
+    VkBuffer section;
+    uint64_t address;
+    size_t size;
+    size_t section_offset;
+    size_t section_size;
+} CudaVkModuleGlobal;
+
+typedef enum CudaVkModuleGlobalStatus {
+    CUDA_VK_MODULE_GLOBAL_FOUND,
+    CUDA_VK_MODULE_GLOBAL_NOT_FOUND,
+    CUDA_VK_MODULE_GLOBAL_UNAVAILABLE,
+    CUDA_VK_MODULE_GLOBAL_INVALID
+} CudaVkModuleGlobalStatus;
+
 /* Host-side wait strategy used while retiring Vulkan fences. Values match the
  * CUDA context scheduling flags so Driver state can be passed through. */
 enum {
@@ -257,6 +272,14 @@ int cuda_vk_module_create(CudaVkContext *context,
                           char *error,
                           size_t error_capacity);
 void cuda_vk_module_destroy(CudaVkModule *module);
+/* The section is owned by the ICD's module allocation and may be used with
+ * ordinary Vulkan copies until module teardown. Drop any wrapper after
+ * synchronizing the queue and before destroying the module. */
+CudaVkModuleGlobalStatus cuda_vk_module_global(CudaVkModule *module,
+                                                const char *name,
+                                                CudaVkModuleGlobal *global);
+CudaVkBuffer *cuda_vk_module_global_buffer(CudaVkModule *module,
+                                           const CudaVkModuleGlobal *global);
 int cuda_vk_function_create(CudaVkModule *module,
                             const char *name,
                             CudaVkFunction **out,

@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
@@ -59,6 +60,9 @@ int main()
     unsigned int synchronous_constant_result = 0;
     unsigned int async_writable = 21;
     unsigned int async_constant = 23;
+    unsigned int unregistered_value = 0;
+    void *unregistered_address = reinterpret_cast<void *>(std::uintptr_t{0x1234});
+    size_t unregistered_size = 17;
     int exit_status = EXIT_FAILURE;
 
     if (!check(cudaGetSymbolAddress(&writable_address, writable_value),
@@ -91,6 +95,31 @@ int main()
         !check_value(initial_writable[1], 9, "writable initializer offset") ||
         !check_value(initial_constant[0], 5, "constant initializer") ||
         !check_value(initial_constant[1], 6, "constant initializer offset"))
+        goto cleanup;
+
+    if (cudaGetSymbolAddress(&unregistered_address, unregistered_value) !=
+            cudaErrorInvalidSymbol ||
+        cudaGetSymbolSize(&unregistered_size, unregistered_value) !=
+            cudaErrorInvalidSymbol ||
+        unregistered_address != reinterpret_cast<void *>(std::uintptr_t{0x1234}) ||
+        unregistered_size != 17) {
+        std::fprintf(stderr, "unregistered symbol lookup violated its error contract\n");
+        goto cleanup;
+    }
+    (void)cudaGetLastError();
+
+    if (cudaMemcpyToSymbol(writable_value, &synchronous_writable,
+                           sizeof(synchronous_writable), writable_size,
+                           cudaMemcpyHostToDevice) != cudaErrorInvalidValue) {
+        std::fprintf(stderr, "out-of-range synchronous symbol copy was accepted\n");
+        goto cleanup;
+    }
+    (void)cudaGetLastError();
+    if (!check(cudaMemcpyFromSymbol(initial_writable, writable_value,
+                                    sizeof(initial_writable)),
+               "cudaMemcpyFromSymbol after rejected range") ||
+        !check_value(initial_writable[0], 7, "rejected range left symbol unchanged") ||
+        !check_value(initial_writable[1], 9, "rejected range left symbol tail unchanged"))
         goto cleanup;
 
     if (!check(cudaMemcpy(&addressed_writable, writable_address,
@@ -141,6 +170,14 @@ int main()
     if (!check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
                "cudaStreamCreateWithFlags"))
         goto cleanup;
+
+    if (cudaMemcpyToSymbolAsync(writable_value, &async_writable,
+                                sizeof(async_writable), writable_size,
+                                cudaMemcpyHostToDevice, stream) != cudaErrorInvalidValue) {
+        std::fprintf(stderr, "out-of-range asynchronous symbol copy was accepted\n");
+        goto cleanup;
+    }
+    (void)cudaGetLastError();
 
     pinned_input[0] = async_writable;
     pinned_input[1] = async_constant;

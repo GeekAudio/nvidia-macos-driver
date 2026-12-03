@@ -49,6 +49,7 @@ typedef enum cudaError {
     cudaErrorInvalidValue = 1,
     cudaErrorInvalidConfiguration = 9,
     cudaErrorInvalidPitchValue = 12,
+    cudaErrorInvalidSymbol = 13,
     cudaErrorMemoryAllocation = 2,
     cudaErrorInitializationError = 3,
     cudaErrorCudartUnloading = 4,
@@ -97,6 +98,8 @@ enum cudaDriverEntryPointQueryResult {
 static_assert(cudaErrorNotReady == 600, "CUDA Runtime cudaErrorNotReady ABI");
 static_assert(cudaErrorInvalidConfiguration == 9,
               "CUDA Runtime cudaErrorInvalidConfiguration ABI");
+static_assert(cudaErrorInvalidSymbol == 13,
+              "CUDA Runtime cudaErrorInvalidSymbol ABI");
 static_assert(cudaErrorPeerAccessAlreadyEnabled == 704 &&
               cudaErrorPeerAccessNotEnabled == 705,
               "CUDA Runtime peer access error ABI");
@@ -106,6 +109,8 @@ static_assert(cudaErrorLossyQuery == 402,
 _Static_assert(cudaErrorNotReady == 600, "CUDA Runtime cudaErrorNotReady ABI");
 _Static_assert(cudaErrorInvalidConfiguration == 9,
                "CUDA Runtime cudaErrorInvalidConfiguration ABI");
+_Static_assert(cudaErrorInvalidSymbol == 13,
+               "CUDA Runtime cudaErrorInvalidSymbol ABI");
 _Static_assert(cudaErrorPeerAccessAlreadyEnabled == 704 &&
                cudaErrorPeerAccessNotEnabled == 705,
                "CUDA Runtime peer access error ABI");
@@ -766,6 +771,37 @@ cudaError_t CUDARTAPI cudaMemcpy(void *destination,
                                  cudaMemcpyKind kind);
 cudaError_t CUDARTAPI cudaMemcpy_ptds(void *destination, const void *source,
                                       size_t bytes, cudaMemcpyKind kind);
+#if defined(__cplusplus)
+#define NVK_CUDART_SYMBOL_OFFSET = 0
+#define NVK_CUDART_SYMBOL_TO_KIND = cudaMemcpyHostToDevice
+#define NVK_CUDART_SYMBOL_FROM_KIND = cudaMemcpyDeviceToHost
+#else
+#define NVK_CUDART_SYMBOL_OFFSET
+#define NVK_CUDART_SYMBOL_TO_KIND
+#define NVK_CUDART_SYMBOL_FROM_KIND
+#endif
+cudaError_t CUDARTAPI cudaGetSymbolAddress(void **device_pointer,
+                                           const void *symbol);
+cudaError_t CUDARTAPI cudaGetSymbolSize(size_t *size, const void *symbol);
+cudaError_t CUDARTAPI cudaMemcpyToSymbol(const void *symbol, const void *source,
+                                         size_t count,
+                                         size_t offset NVK_CUDART_SYMBOL_OFFSET,
+                                         cudaMemcpyKind kind NVK_CUDART_SYMBOL_TO_KIND);
+cudaError_t CUDARTAPI cudaMemcpyToSymbol_ptds(
+    const void *symbol, const void *source, size_t count,
+    size_t offset NVK_CUDART_SYMBOL_OFFSET,
+    cudaMemcpyKind kind NVK_CUDART_SYMBOL_TO_KIND);
+cudaError_t CUDARTAPI cudaMemcpyFromSymbol(void *destination, const void *symbol,
+                                           size_t count,
+                                           size_t offset NVK_CUDART_SYMBOL_OFFSET,
+                                           cudaMemcpyKind kind NVK_CUDART_SYMBOL_FROM_KIND);
+cudaError_t CUDARTAPI cudaMemcpyFromSymbol_ptds(
+    void *destination, const void *symbol, size_t count,
+    size_t offset NVK_CUDART_SYMBOL_OFFSET,
+    cudaMemcpyKind kind NVK_CUDART_SYMBOL_FROM_KIND);
+#undef NVK_CUDART_SYMBOL_OFFSET
+#undef NVK_CUDART_SYMBOL_TO_KIND
+#undef NVK_CUDART_SYMBOL_FROM_KIND
 #ifdef __cplusplus
 #define NVK_CUDART_DEFAULT_STREAM = nullptr
 #define NVK_CUDART_DEFAULT_FLAGS = 0
@@ -805,6 +841,50 @@ cudaError_t CUDARTAPI cudaMemcpyAsync(void *destination,
 cudaError_t CUDARTAPI cudaMemcpyAsync_ptsz(void *destination, const void *source, size_t bytes,
                                            cudaMemcpyKind kind,
                                            cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaMemcpyToSymbolAsync(
+    const void *symbol, const void *source, size_t count,
+    size_t offset
+#if defined(__cplusplus)
+        = 0
+#endif
+    , cudaMemcpyKind kind
+#if defined(__cplusplus)
+        = cudaMemcpyHostToDevice
+#endif
+    , cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaMemcpyToSymbolAsync_ptsz(
+    const void *symbol, const void *source, size_t count,
+    size_t offset
+#if defined(__cplusplus)
+        = 0
+#endif
+    , cudaMemcpyKind kind
+#if defined(__cplusplus)
+        = cudaMemcpyHostToDevice
+#endif
+    , cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaMemcpyFromSymbolAsync(
+    void *destination, const void *symbol, size_t count,
+    size_t offset
+#if defined(__cplusplus)
+        = 0
+#endif
+    , cudaMemcpyKind kind
+#if defined(__cplusplus)
+        = cudaMemcpyDeviceToHost
+#endif
+    , cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaMemcpyFromSymbolAsync_ptsz(
+    void *destination, const void *symbol, size_t count,
+    size_t offset
+#if defined(__cplusplus)
+        = 0
+#endif
+    , cudaMemcpyKind kind
+#if defined(__cplusplus)
+        = cudaMemcpyDeviceToHost
+#endif
+    , cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
 cudaError_t CUDARTAPI cudaMemcpyPeerAsync(void *destination, int destination_device,
                                           const void *source, int source_device,
                                           size_t bytes, cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
@@ -1025,7 +1105,11 @@ cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion_ptsz(
 
 #if defined(CUDA_API_PER_THREAD_DEFAULT_STREAM)
 #define cudaMemcpy cudaMemcpy_ptds
+#define cudaMemcpyToSymbol cudaMemcpyToSymbol_ptds
+#define cudaMemcpyFromSymbol cudaMemcpyFromSymbol_ptds
 #define cudaMemcpyAsync cudaMemcpyAsync_ptsz
+#define cudaMemcpyToSymbolAsync cudaMemcpyToSymbolAsync_ptsz
+#define cudaMemcpyFromSymbolAsync cudaMemcpyFromSymbolAsync_ptsz
 #define cudaMemcpy2D cudaMemcpy2D_ptds
 #define cudaMemcpy2DAsync cudaMemcpy2DAsync_ptsz
 #define cudaMemcpy3D cudaMemcpy3D_ptds
@@ -1060,6 +1144,59 @@ inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t *exec, cudaGraph_t graph
     if (log && log_size)
         log[0] = 0;
     return ::cudaGraphInstantiate(exec, graph, 0);
+}
+
+template <typename T>
+inline cudaError_t cudaGetSymbolAddress(void **device_pointer, const T &symbol)
+{
+    return ::cudaGetSymbolAddress(device_pointer,
+                                  reinterpret_cast<const void *>(&symbol));
+}
+
+template <typename T>
+inline cudaError_t cudaGetSymbolSize(size_t *size, const T &symbol)
+{
+    return ::cudaGetSymbolSize(size, reinterpret_cast<const void *>(&symbol));
+}
+
+template <typename T>
+inline cudaError_t cudaMemcpyToSymbol(
+    const T &symbol, const void *source, size_t count, size_t offset = 0,
+    cudaMemcpyKind kind = cudaMemcpyHostToDevice)
+{
+    return ::cudaMemcpyToSymbol(reinterpret_cast<const void *>(&symbol), source,
+                                count, offset, kind);
+}
+
+template <typename T>
+inline cudaError_t cudaMemcpyFromSymbol(
+    void *destination, const T &symbol, size_t count, size_t offset = 0,
+    cudaMemcpyKind kind = cudaMemcpyDeviceToHost)
+{
+    return ::cudaMemcpyFromSymbol(destination,
+                                  reinterpret_cast<const void *>(&symbol),
+                                  count, offset, kind);
+}
+
+template <typename T>
+inline cudaError_t cudaMemcpyToSymbolAsync(
+    const T &symbol, const void *source, size_t count, size_t offset = 0,
+    cudaMemcpyKind kind = cudaMemcpyHostToDevice,
+    cudaStream_t stream = nullptr)
+{
+    return ::cudaMemcpyToSymbolAsync(reinterpret_cast<const void *>(&symbol),
+                                     source, count, offset, kind, stream);
+}
+
+template <typename T>
+inline cudaError_t cudaMemcpyFromSymbolAsync(
+    void *destination, const T &symbol, size_t count, size_t offset = 0,
+    cudaMemcpyKind kind = cudaMemcpyDeviceToHost,
+    cudaStream_t stream = nullptr)
+{
+    return ::cudaMemcpyFromSymbolAsync(destination,
+                                       reinterpret_cast<const void *>(&symbol),
+                                       count, offset, kind, stream);
 }
 
 template <typename T>

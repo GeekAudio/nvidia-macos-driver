@@ -1,0 +1,632 @@
+diff --git a/nvk/dlss/link_selftest.c b/nvk/dlss/link_selftest.c
+index cb42bf56..09b32457 100644
+--- a/nvk/dlss/link_selftest.c
++++ b/nvk/dlss/link_selftest.c
+@@ -9,32 +9,201 @@
+ #include <stdbool.h>
+ #include <inttypes.h>
+ typedef int VkResult;
++typedef uintptr_t VkBuffer;
++typedef uintptr_t VkDevice;
++typedef uintptr_t VkCuModuleNVX;
++#define VK_NULL_HANDLE 0
+ #define VK_SUCCESS 0
+ #define VK_ERROR_INITIALIZATION_FAILED (-3)
+ #define VK_ERROR_OUT_OF_HOST_MEMORY (-1)
+ #define NVKMD_MEM_LOCAL 1
+ #define NVKMD_MEM_MAP_WR 2
++#define VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO 12
++#define VK_BUFFER_USAGE_TRANSFER_SRC_BIT (1u << 0)
++#define VK_BUFFER_USAGE_TRANSFER_DST_BIT (1u << 1)
++#define VK_BUFFER_USAGE_STORAGE_BUFFER_BIT (1u << 2)
++#define VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT (1u << 3)
++#define VK_SHARING_MODE_EXCLUSIVE 0
+ #define MAX2(a,b) ((a)>(b)?(a):(b))
+ static inline uint64_t align64(uint64_t v, uint64_t a){return (v+a-1)&~(a-1);}
+ struct va { uint64_t addr; };
+ struct nvkmd_mem { void *map; struct va *va; };
+ struct nv_cubin_module { uint32_t sm; };
+-struct nvk_device { void *nvkmd; struct { int base; } vk; };
++struct vk_device { int base; };
++struct vk_object_base { struct vk_device *device; };
++struct nvk_device { void *nvkmd; struct vk_device vk; };
++typedef struct VkBufferCreateInfo { int sType; uint64_t size; uint32_t usage; int sharingMode; } VkBufferCreateInfo;
++struct nvk_buffer { struct { uint64_t size; uint64_t device_address; } vk; };
++struct nvk_cubin_global_symbol { char *name; uint32_t link_index; uint64_t address; uint64_t size; };
+ struct nvk_cubin_module {
+-   struct nv_cubin_module *info; void *owned_data;
++   struct vk_object_base base; struct nv_cubin_module *info; void *owned_data;
+    struct nvkmd_mem *link_mem; uint32_t link_count; char **link_name; uint64_t *link_addr; uint64_t *link_size;
++   VkBuffer *link_view; uint64_t link_alloc_size; uint32_t global_count;
++   struct nvk_cubin_global_symbol *globals;
+    uint64_t bank_addr[8]; uint32_t bank_size[8];
+ };
++#define VK_FROM_HANDLE(type, name, handle) struct type *name = (struct type *)(uintptr_t)(handle)
+ static char errbuf[512];
+ #define vk_errorf(dev, code, ...) (snprintf(errbuf, sizeof errbuf, __VA_ARGS__), code)
+ static uint64_t next_va = 0x7000000000ull;
+ static VkResult nvkmd_dev_alloc_mapped_mem(void *d, void *b, uint64_t size, uint64_t al, int a, int m, struct nvkmd_mem **out){
+   struct nvkmd_mem *mm = calloc(1,sizeof *mm); mm->map = calloc(1,size); mm->va = malloc(sizeof *mm->va);
+   mm->va->addr = next_va; next_va += align64(size,0x10000); *out = mm; return VK_SUCCESS; }
++static void *vk_buffer_create(struct vk_device *device, const struct VkBufferCreateInfo *info,
++                              const void *allocator, size_t size) {
++  (void)device; (void)allocator;
++  struct nvk_buffer *buffer = calloc(1, size);
++  if (buffer) buffer->vk.size = info->size;
++  return buffer;
++}
++static VkBuffer nvk_buffer_to_handle(struct nvk_buffer *buffer) {
++  return (VkBuffer)(uintptr_t)buffer;
++}
++static void nvkmd_mem_unref(struct nvkmd_mem *memory) {
++  if (!memory) return;
++  free(memory->map); free(memory->va); free(memory);
++}
+ #include "link_fn.inc"
+ static uint8_t *rd(const char *p, size_t *n){FILE*f=fopen(p,"rb");if(!f)return 0;fseek(f,0,SEEK_END);*n=ftell(f);rewind(f);uint8_t*b=malloc(*n);fread(b,1,*n,f);fclose(f);return b;}
++static void put16(uint8_t *p, uint16_t v){memcpy(p,&v,sizeof v);}
++static void put32(uint8_t *p, uint32_t v){memcpy(p,&v,sizeof v);}
++static void put64(uint8_t *p, uint64_t v){memcpy(p,&v,sizeof v);}
++static uint32_t str_off(const char *table, size_t table_size, const char *name){
++  for (size_t i = 0; i < table_size; ) {
++    if (strcmp(table + i, name) == 0) return (uint32_t)i;
++    i += strlen(table + i) + 1;
++  }
++  return UINT32_MAX;
++}
++static void set_shdr(uint8_t *h, uint32_t name, uint32_t type, uint64_t flags,
++                     uint64_t addr, uint64_t offset, uint64_t size,
++                     uint32_t link, uint32_t info, uint64_t align, uint64_t entsize){
++  put32(h + 0, name); put32(h + 4, type); put64(h + 8, flags);
++  put64(h + 16, addr); put64(h + 24, offset); put64(h + 32, size);
++  put32(h + 40, link); put32(h + 44, info); put64(h + 48, align); put64(h + 56, entsize);
++}
++static uint8_t *make_global_fixture(size_t *size, int bad_range, int bad_entsize){
++  static const char strtab[] = "\0writable_value\0constant_value\0";
++  static const char shstrtab[] = "\0.nv.global\0.nv.constant3\0.strtab\0.shstrtab\0.symtab\0";
++  const size_t global_off = 64, constant_off = 80, str_offs = 88;
++  const size_t sym_off = str_offs + sizeof(strtab);
++  const size_t shstr_off = sym_off + 3 * 24;
++  const size_t shoff = (shstr_off + sizeof(shstrtab) + 7) & ~(size_t)7;
++  const size_t total = shoff + 6 * 64;
++  uint8_t *b = calloc(1, total);
++  if (!b) return NULL;
++  b[0] = 0x7f; b[1] = 'E'; b[2] = 'L'; b[3] = 'F';
++  b[4] = 2; b[5] = 1; b[6] = 1;
++  put16(b + 0x10, 1); put16(b + 0x12, 190); put32(b + 0x14, 1);
++  put64(b + 0x28, shoff); put16(b + 0x34, 64); put16(b + 0x3a, 64);
++  put16(b + 0x3c, 6); put16(b + 0x3e, 4);
++  uint32_t writable = 7, constant = 9;
++  memcpy(b + global_off + 4, &writable, sizeof writable);
++  memcpy(b + constant_off + 2, &constant, sizeof constant);
++  memcpy(b + str_offs, strtab, sizeof strtab);
++  memcpy(b + shstr_off, shstrtab, sizeof shstrtab);
++  uint8_t *sym = b + sym_off + 24;
++  put32(sym + 0, str_off(strtab, sizeof strtab, "writable_value")); sym[4] = 0x11;
++  put16(sym + 6, 1); put64(sym + 8, 0x104); put64(sym + 16, bad_range ? 17 : 4);
++  sym += 24;
++  put32(sym + 0, str_off(strtab, sizeof strtab, "constant_value")); sym[4] = 0x11;
++  put16(sym + 6, 2); put64(sym + 8, 0x202); put64(sym + 16, 4);
++  uint8_t *sh = b + shoff;
++  set_shdr(sh + 1 * 64, str_off(shstrtab, sizeof shstrtab, ".nv.global"), 1, 3, 0x100, global_off, 16, 0, 0, 16, 0);
++  set_shdr(sh + 2 * 64, str_off(shstrtab, sizeof shstrtab, ".nv.constant3"), 1, 2, 0x200, constant_off, 8, 0, 0, 8, 0);
++  set_shdr(sh + 3 * 64, str_off(shstrtab, sizeof shstrtab, ".strtab"), 3, 0, 0, str_offs, sizeof strtab, 0, 0, 1, 0);
++  set_shdr(sh + 4 * 64, str_off(shstrtab, sizeof shstrtab, ".shstrtab"), 3, 0, 0, shstr_off, sizeof shstrtab, 0, 0, 1, 0);
++  set_shdr(sh + 5 * 64, str_off(shstrtab, sizeof shstrtab, ".symtab"), 2, 0, 0, sym_off, 3 * 24, 3, 1, 8, bad_entsize ? 8 : 24);
++  *size = total;
++  return b;
++}
++static void cleanup_module(struct nvk_cubin_module *m){
++  for (uint32_t i = 0; i < m->link_count; i++) {
++    if (m->link_name) free(m->link_name[i]);
++    if (m->link_view) free((void *)(uintptr_t)m->link_view[i]);
++  }
++  for (uint32_t i = 0; i < m->global_count; i++) free(m->globals[i].name);
++  free(m->link_name); free(m->link_addr); free(m->link_size); free(m->link_view); free(m->globals);
++  nvkmd_mem_unref(m->link_mem);
++  memset(m, 0, sizeof *m);
++}
++static int test_global_fixture(int bad_range, int bad_entsize){
++  size_t n = 0; uint8_t *b = make_global_fixture(&n, bad_range, bad_entsize);
++  if (!b) { puts("GLOBAL_FIXTURE: allocation failed"); return 1; }
++  struct nv_cubin_module info = { .sm = 86 };
++  struct nvk_cubin_module m = { .info = &info };
++  struct nvk_device dev = {0};
++  m.base.device = &dev.vk;
++  errbuf[0] = 0;
++  VkResult result = nvk_cubin_module_link(&dev, &m, b, n);
++  int failures = 0;
++  if (bad_range || bad_entsize) {
++    if (result != VK_ERROR_INITIALIZATION_FAILED) {
++      printf("GLOBAL_FIXTURE: malformed ELF accepted (range=%d entsize=%d)\n", bad_range, bad_entsize);
++      failures++;
++    }
++  } else if (result != VK_SUCCESS || !m.link_mem || m.link_count != 2 || m.global_count != 2) {
++    printf("GLOBAL_FIXTURE: link failed: %s (links=%u globals=%u)\n", errbuf, m.link_count, m.global_count);
++    failures++;
++  } else {
++    uint64_t address = 0, symbol_size = 0, offset = 0, view_size = 0;
++    VkBuffer view = 0;
++    int found = nvmtl_nvk_cuda_module_global_v1((VkDevice)(uintptr_t)&dev,
++          (VkCuModuleNVX)(uintptr_t)&m, "writable_value", &address, &symbol_size,
++          &view, &offset, &view_size);
++    struct nvk_buffer *buffer = (void *)(uintptr_t)view;
++    uint32_t initial = 0;
++    memcpy(&initial, (uint8_t *)m.link_mem->map + (address - m.link_mem->va->addr), sizeof initial);
++    if (found != 0 || address != m.link_addr[0] + 4 || symbol_size != 4 ||
++        offset != 4 || view_size != 16 || !buffer ||
++        buffer->vk.device_address != m.link_addr[0] || buffer->vk.size != view_size || initial != 7) {
++      printf("GLOBAL_FIXTURE: writable lookup failed (rc=%d addr=0x%llx size=%llu off=%llu view=%llu)\n",
++             found, (unsigned long long)address, (unsigned long long)symbol_size,
++             (unsigned long long)offset, (unsigned long long)view_size);
++      failures++;
++    }
++    found = nvmtl_nvk_cuda_module_global_v1((VkDevice)(uintptr_t)&dev,
++          (VkCuModuleNVX)(uintptr_t)&m, "constant_value", &address, &symbol_size,
++          &view, &offset, &view_size);
++    buffer = (void *)(uintptr_t)view;
++    memcpy(&initial, (uint8_t *)m.link_mem->map + (address - m.link_mem->va->addr), sizeof initial);
++    if (found != 0 || address != m.link_addr[1] + 2 || symbol_size != 4 ||
++        offset != 2 || view_size != 8 || !buffer ||
++        buffer->vk.device_address != m.link_addr[1] || buffer->vk.size != view_size || initial != 9) {
++      printf("GLOBAL_FIXTURE: constant lookup failed (rc=%d addr=0x%llx size=%llu off=%llu view=%llu)\n",
++             found, (unsigned long long)address, (unsigned long long)symbol_size,
++             (unsigned long long)offset, (unsigned long long)view_size);
++      failures++;
++    }
++    if (nvmtl_nvk_cuda_module_global_v1((VkDevice)(uintptr_t)&dev,
++          (VkCuModuleNVX)(uintptr_t)&m, "missing_value", &address, &symbol_size,
++          &view, &offset, &view_size) != 1) {
++      puts("GLOBAL_FIXTURE: missing name did not return not-found");
++      failures++;
++    }
++    struct nvk_device other = {0};
++    if (nvmtl_nvk_cuda_module_global_v1((VkDevice)(uintptr_t)&other,
++          (VkCuModuleNVX)(uintptr_t)&m, "writable_value", &address, &symbol_size,
++          &view, &offset, &view_size) != -2) {
++      puts("GLOBAL_FIXTURE: cross-device module was accepted");
++      failures++;
++    }
++    if (nvmtl_nvk_cuda_module_global_v1((VkDevice)(uintptr_t)&dev,
++          (VkCuModuleNVX)(uintptr_t)&m, NULL, &address, &symbol_size,
++          &view, &offset, &view_size) != -1) {
++      puts("GLOBAL_FIXTURE: null symbol name was accepted");
++      failures++;
++    }
++  }
++  cleanup_module(&m); free(b);
++  if (!failures && !bad_range && !bad_entsize) puts("GLOBAL_FIXTURE: writable and constant symbols pass");
++  return failures;
++}
+ int main(int argc, char **argv){
+   int ok=0, fail=0, linked=0, stubbed=0;
++  fail += test_global_fixture(0, 0);
++  fail += test_global_fixture(1, 0);
++  fail += test_global_fixture(0, 1);
+   for (int i=1;i<argc;i++){
+     size_t n; uint8_t *b = rd(argv[i], &n); if(!b){puts("read fail");return 2;}
+     uint32_t fl; memcpy(&fl,b+0x30,4);
+@@ -42,9 +211,9 @@ int main(int argc, char **argv){
+     struct nvk_cubin_module m; memset(&m,0,sizeof m); m.info=&info; struct nvk_device dev;
+     errbuf[0]=0;
+     VkResult r = nvk_cubin_module_link(&dev,&m,b,n);
+-    if (r!=VK_SUCCESS){ fail++; printf("FAIL %s sm%u: %s\n",argv[i],info.sm,errbuf); continue; }
++    if (r!=VK_SUCCESS){ fail++; printf("FAIL %s sm%u: %s\n",argv[i],info.sm,errbuf); cleanup_module(&m); free(b); continue; }
+     ok++;
+-    if (!m.link_mem) continue;
++    if (!m.link_mem) { cleanup_module(&m); free(b); continue; }
+     linked++;
+     if (getenv("DUMP")) { uint8_t *map=m.link_mem->map; uint64_t base=m.link_mem->va->addr;
+       printf("%s sm%u base=0x%llx\n",argv[i],info.sm,(unsigned long long)base);
+@@ -59,6 +228,8 @@ int main(int argc, char **argv){
+         else { /* classify */ if (v >= base + (m.link_addr[m.link_count-1]-base)) {} }
+       }
+     }
++    cleanup_module(&m);
++    free(b);
+   }
+   printf("ok %d fail %d linked %d\n",ok,fail,linked);
+   return fail?1:0;
+diff --git a/nvk/dlss/link_selftest.sh b/nvk/dlss/link_selftest.sh
+index bc92a96b..e92b0a5e 100755
+--- a/nvk/dlss/link_selftest.sh
++++ b/nvk/dlss/link_selftest.sh
+@@ -7,7 +7,7 @@ python3 -I - "$T/src/nouveau/vulkan/nvk_cubin.c" "$D/link_fn.inc" <<'PY'
+ import sys
+ s = open(sys.argv[1]).read()
+ a = s.index('/* Raw ELF64 reads')
+-b = s.index('static bool\nnvk_cubin_link_find')
++b = s.index('static VkResult\nnvk_cubin_module_init')
+ open(sys.argv[2], 'w').write(s[a:b])
+ PY
+ cp "$(dirname "$0")/link_selftest.c" "$D/"
+diff --git a/nvk/dlss/patch_dlss_cache.py b/nvk/dlss/patch_dlss_cache.py
+index 93256e68..879eb62f 100644
+--- a/nvk/dlss/patch_dlss_cache.py
++++ b/nvk/dlss/patch_dlss_cache.py
+@@ -80,7 +80,19 @@ edit("src/nouveau/vulkan/nvk_cubin.h",
+      "struct nvk_cubin_module {\n   struct vk_object_base base;\n\n   struct nv_cubin_module *info;\n};",
+      "struct nvk_cubin_module {\n   struct vk_object_base base;\n\n   struct nv_cubin_module *info;\n"
+      "   /* Bytes read from the DLSS kernel cache; the parsed module points into them, so they live as long as it. */\n"
+-     "   void *owned_data;\n};")
++     "   void *owned_data;\n\n"
++     "   /* A linked module (relocations or constant banks 2/3): its code, globals and banks in one GPU allocation. */\n"
++     "   struct nvkmd_mem *link_mem;\n"
++     "   uint32_t link_count;\n"
++     "   char **link_name;          /* section names placed in link_mem */\n"
++     "   uint64_t *link_addr;\n"
++     "   uint64_t *link_size;\n"
++     "   VkBuffer *link_view;        /* borrowed buffer views over placed global/constant sections */\n"
++     "   uint64_t link_alloc_size;\n"
++     "   uint32_t global_count;\n"
++     "   struct nvk_cubin_global_symbol *globals;\n"
++     "   uint64_t bank_addr[8];     /* module-wide .nv.constant<N> (N = 1, 3..7), bound as bank N */\n"
++     "   uint32_t bank_size[8];\n};")
+ edit("src/nouveau/vulkan/nvk_cubin.c",
+      """   if (module->info) {
+       nv_cubin_module_fini(module->info);
+@@ -92,8 +104,24 @@ edit("src/nouveau/vulkan/nvk_cubin.c",
+       vk_free2(&dev->vk.alloc, pAllocator, module->info);
+    }
+    free(module->owned_data);
++   for (uint32_t k = 0; k < module->link_count; k++)
++      free(module->link_name[k]);
++   if (module->link_view) {
++      for (uint32_t k = 0; k < module->link_count; k++) {
++         if (!module->link_view[k])
++            continue;
++         VK_FROM_HANDLE(nvk_buffer, view, module->link_view[k]);
++         vk_buffer_destroy(&dev->vk, NULL, &view->vk);
++      }
++   }
++   free(module->link_name); free(module->link_addr); free(module->link_size);
++   free(module->link_view);
++   for (uint32_t k = 0; k < module->global_count; k++)
++      free(module->globals[k].name);
++   free(module->globals);
++   if (module->link_mem)
++      nvkmd_mem_unref(module->link_mem);
+    vk_object_free(&dev->vk, pAllocator, module);""")
+-
+ # 3. the fallback
+ edit("src/nouveau/vulkan/nvk_cubin.c",
+      '#include "util/u_process.h"',
+@@ -262,10 +290,23 @@ edit("src/nouveau/vulkan/nvk_cubin.h",
+    char **link_name;          /* section names placed in link_mem */
+    uint64_t *link_addr;
+    uint64_t *link_size;
++   VkBuffer *link_view;        /* borrowed buffer views over placed global/constant sections */
++   uint64_t link_alloc_size;
++   uint32_t global_count;
++   struct nvk_cubin_global_symbol *globals;
+    uint64_t bank_addr[8];     /* module-wide .nv.constant<N> (N = 1, 3..7), bound as bank N */
+    uint32_t bank_size[8];
+ };
+ """)
++edit("src/nouveau/vulkan/nvk_cubin.h",
++     "struct nvk_cubin_module {\n",
++     "struct nvk_cubin_global_symbol {\n"
++     "   char *name;\n"
++     "   uint32_t link_index;\n"
++     "   uint64_t address;\n"
++     "   uint64_t size;\n"
++     "};\n\n"
++     "struct nvk_cubin_module {\n")
+ edit("src/nouveau/vulkan/nvk_cubin.h",
+      """   uint32_t max_warps_per_sm;
+ };
+@@ -276,6 +317,14 @@ edit("src/nouveau/vulkan/nvk_cubin.h",
+    uint32_t cb2_size;
+ };
+ """)
++edit("src/nouveau/vulkan/nvk_cubin.h",
++     "#endif\n",
++     "/* Private dlsym ABI for the CUDA runtime's module-global bridge. */\n"
++     "__attribute__((visibility(\"default\"))) int\n"
++     "nvmtl_nvk_cuda_module_global_v1(VkDevice device, VkCuModuleNVX module, const char *name,\n"
++     "                                uint64_t *address, uint64_t *symbol_size, VkBuffer *section_view,\n"
++     "                                uint64_t *symbol_offset, uint64_t *view_size);\n\n"
++     "#endif\n")
+ edit("src/nouveau/vulkan/nvk_shader.h",
+      """   /* Address of the start of the shader data section */
+    uint64_t data_addr;
+@@ -307,7 +356,8 @@ edit("src/nouveau/vulkan/nvk_cmd_dispatch.c",
+ edit("src/nouveau/vulkan/nvk_cubin.c",
+      """#include <fcntl.h>
+ """,
+-     """#include "nvkmd/nvkmd.h"
++     """#include "nvk_buffer.h"
++#include "nvkmd/nvkmd.h"
+ #include "util/u_math.h"
+ 
+ #include <fcntl.h>
+@@ -321,6 +371,7 @@ struct nvk_link_shdr {
+    uint32_t name, type;
+    uint64_t flags, addr, offset, size;
+    uint32_t link, info;
++   uint64_t entsize;
+ };
+ 
+ #define NVK_LINK_PLACE_ALIGN 0x100   /* CALL.ABS targets and constant banks */
+@@ -340,15 +391,17 @@ nvk_cubin_module_link(struct nvk_device *dev, struct nvk_cubin_module *module,
+ 
+    struct nvk_link_shdr *sh = calloc(shnum, sizeof(*sh));
+    uint64_t *place = calloc(shnum, sizeof(*place));   /* offset in link_mem + 1; 0 = not placed */
++   uint32_t *section_link = calloc(shnum, sizeof(*section_link)); /* link section index + 1; 0 = not placed */
+    const char **names = calloc(shnum, sizeof(*names));
+    VkResult result = VK_SUCCESS;
+-   if (!sh || !place || !names) { result = VK_ERROR_OUT_OF_HOST_MEMORY; goto out; }
++   if (!sh || !place || !section_link || !names) { result = VK_ERROR_OUT_OF_HOST_MEMORY; goto out; }
+ 
+    for (uint32_t i = 0; i < shnum; i++) {
+       const uint8_t *h = b + shoff + (uint64_t)i * 64;
+       memcpy(&sh[i].name, h + 0, 4); memcpy(&sh[i].type, h + 4, 4); memcpy(&sh[i].flags, h + 8, 8);
+       memcpy(&sh[i].addr, h + 16, 8); memcpy(&sh[i].offset, h + 24, 8); memcpy(&sh[i].size, h + 32, 8);
+       memcpy(&sh[i].link, h + 40, 4); memcpy(&sh[i].info, h + 44, 4);
++      memcpy(&sh[i].entsize, h + 56, 8);
+       if (sh[i].type != 8 /* NOBITS */ && (sh[i].offset > n || sh[i].size > n - sh[i].offset)) {
+          result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED, "cubin link: section %u out of bounds", i);
+          goto out;
+@@ -372,10 +425,15 @@ nvk_cubin_module_link(struct nvk_device *dev, struct nvk_cubin_module *module,
+                           names[i][12] != '2' && names[i][13] == 0 ? names[i][12] - '0' : 0)   /* module-wide bank N */
+ #define NVK_LINK_IS_DATA(i) (!strncmp(names[i], ".nv.global", 10) || !strncmp(names[i], ".nv.constant2.", 14) || \\
+                              NVK_LINK_BANK(i))
++   #define NVK_LINK_GLOBAL_VIEW(i) (!strncmp(names[i], ".nv.global", 10) || NVK_LINK_BANK(i))
+    bool need = false;
+    for (uint32_t i = 0; i < shnum; i++) {
+       if (!strncmp(names[i], ".nv.constant2.", 14) || NVK_LINK_BANK(i))
+          need = true;
++      if (!strncmp(names[i], ".nv.global", 10))
++         need = true;  /* exportable globals need storage even when no relocation references them */
++      if (!strncmp(names[i], ".nv.global", 10))
++         need = true;  /* exportable globals need storage even when no relocation references them */
+       if ((sh[i].type == 4 /* RELA */ || sh[i].type == 9 /* REL */) && sh[i].size && sh[i].info < shnum) {
+          if (NVK_LINK_IS_TEXT(sh[i].info) || NVK_LINK_IS_DATA(sh[i].info))
+             need = true;
+@@ -536,7 +594,8 @@ nvk_cubin_module_link(struct nvk_device *dev, struct nvk_cubin_module *module,
+    module->link_name = calloc(count, sizeof(char *));
+    module->link_addr = calloc(count, sizeof(uint64_t));
+    module->link_size = calloc(count, sizeof(uint64_t));
+-   if (!module->link_name || !module->link_addr || !module->link_size) {
++   module->link_view = calloc(count, sizeof(VkBuffer));
++   if (!module->link_name || !module->link_addr || !module->link_size || !module->link_view) {
+       result = VK_ERROR_OUT_OF_HOST_MEMORY;
+       goto out;
+    }
+@@ -544,6 +603,7 @@ nvk_cubin_module_link(struct nvk_device *dev, struct nvk_cubin_module *module,
+       if (!place[i])
+          continue;
+       const uint32_t k = module->link_count++;
++      section_link[i] = k + 1;
+       module->link_name[k] = strdup(names[i]);
+       module->link_addr[k] = base + place[i] - 1;
+       module->link_size[k] = sh[i].size;
+@@ -554,11 +614,128 @@ nvk_cubin_module_link(struct nvk_device *dev, struct nvk_cubin_module *module,
+          module->bank_size[bank] = (uint32_t)sh[i].size;
+       }
+    }
++   module->link_alloc_size = total;
++
++   /* These borrowed VkBuffers view the actual nvkmd module allocation. NVK's copy commands lower handles to
++    * device-address ranges, so no VkDeviceMemory object is required here. Keep each view section-bounded. */
++   for (uint32_t i = 0; i < shnum; i++) {
++      if (!section_link[i] || !NVK_LINK_GLOBAL_VIEW(i) || sh[i].size == 0)
++         continue;
++      const uint32_t k = section_link[i] - 1;
++      VkBufferCreateInfo view_info = {
++         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++         .size = sh[i].size,
++         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
++                  VK_BUFFER_USAGE_TRANSFER_DST_BIT |
++                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
++                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
++         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++      };
++      struct nvk_buffer *view = (struct nvk_buffer *)
++         vk_buffer_create(&dev->vk, &view_info, NULL, sizeof(*view));
++      if (!view) {
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++         goto out;
++      }
++      view->vk.device_address = module->link_addr[k];
++      module->link_view[k] = nvk_buffer_to_handle(view);
++   }
++
++   /* Retain exported object symbols backed by placed module data, validating ELF and allocation bounds. */
++   for (uint32_t sy = 0; sy < shnum; sy++) {
++      if (sh[sy].type != 2 /* SYMTAB */ && sh[sy].type != 11 /* DYNSYM */)
++         continue;
++      if (sh[sy].entsize != 24 || sh[sy].size % 24 != 0 ||
++          sh[sy].link >= shnum || sh[sh[sy].link].type != 3 /* STRTAB */ ||
++          sh[sh[sy].link].size == 0) {
++         result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED, "cubin globals: malformed symbol table %u", sy);
++         goto out;
++      }
++      const struct nvk_link_shdr *strtab = &sh[sh[sy].link];
++      for (uint64_t e = 0; e < sh[sy].size; e += 24) {
++         const uint8_t *sym = b + sh[sy].offset + e;
++         uint32_t name_offset;
++         uint8_t info;
++         uint16_t shndx;
++         uint64_t value, size;
++         memcpy(&name_offset, sym, 4); info = sym[4]; memcpy(&shndx, sym + 6, 2);
++         memcpy(&value, sym + 8, 8); memcpy(&size, sym + 16, 8);
++         const uint8_t bind = info >> 4, type = info & 0xf;
++         if ((bind != 1 /* GLOBAL */ && bind != 2 /* WEAK */) ||
++             (type != 0 /* NOTYPE */ && type != 1 /* OBJECT */) ||
++             shndx == 0 || shndx >= shnum || !section_link[shndx] ||
++             !NVK_LINK_GLOBAL_VIEW(shndx) || size == 0)
++            continue;
++         if (name_offset >= strtab->size ||
++             !memchr(b + strtab->offset + name_offset, 0, strtab->size - name_offset)) {
++            result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED, "cubin globals: bad symbol name in table %u", sy);
++            goto out;
++         }
++         const char *name = (const char *)b + strtab->offset + name_offset;
++         if (name[0] == 0)
++            continue;
++         const struct nvk_link_shdr *section = &sh[shndx];
++         if (value < section->addr || value - section->addr > section->size ||
++             size > section->size - (value - section->addr)) {
++            result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
++                               "cubin globals: symbol %s exceeds section %s", name, names[shndx]);
++            goto out;
++         }
++         const uint32_t k = section_link[shndx] - 1;
++         const uint64_t offset = value - section->addr;
++         if (module->link_addr[k] < base || module->link_addr[k] > UINT64_MAX - offset) {
++            result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
++                               "cubin globals: symbol %s address overflows", name);
++            goto out;
++         }
++         const uint64_t section_offset = module->link_addr[k] - base;
++         if (!module->link_view[k] || offset > module->link_size[k] ||
++             size > module->link_size[k] - offset || section_offset > total ||
++             offset > total - section_offset || size > total - section_offset - offset) {
++            result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
++                               "cubin globals: symbol %s is outside linked storage", name);
++            goto out;
++         }
++         const uint64_t address = module->link_addr[k] + offset;
++         bool duplicate = false;
++         for (uint32_t g = 0; g < module->global_count; g++) {
++            if (strcmp(module->globals[g].name, name) != 0)
++               continue;
++            if (module->globals[g].address != address || module->globals[g].size != size ||
++                module->globals[g].link_index != k) {
++               result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
++                                  "cubin globals: ambiguous symbol %s", name);
++               goto out;
++            }
++            duplicate = true;
++            break;
++         }
++         if (duplicate)
++            continue;
++         struct nvk_cubin_global_symbol *globals = realloc(
++            module->globals, (module->global_count + 1) * sizeof(*globals));
++         if (!globals) {
++            result = VK_ERROR_OUT_OF_HOST_MEMORY;
++            goto out;
++         }
++         module->globals = globals;
++         module->globals[module->global_count].name = strdup(name);
++         if (!module->globals[module->global_count].name) {
++            result = VK_ERROR_OUT_OF_HOST_MEMORY;
++            goto out;
++         }
++         module->globals[module->global_count].link_index = k;
++         module->globals[module->global_count].address = address;
++         module->globals[module->global_count].size = size;
++         module->global_count++;
++      }
++   }
+ #undef NVK_LINK_IS_TEXT
+ #undef NVK_LINK_IS_DATA
++#undef NVK_LINK_GLOBAL_VIEW
+ #undef NVK_LINK_BANK
+ out:
+-   free(sh); free(place); free(names);
++   free(sh); free(place); free(section_link); free(names);
+    return result;   /* on failure the module destroy frees whatever was made */
+ }
+ 
+@@ -578,6 +755,78 @@ nvk_cubin_link_find(const struct nvk_cubin_module *module, const char *prefix, c
+    return false;
+ }
+ 
++/* 0 success, 1 missing symbol, -1 invalid arguments, -3 unsupported/unlinked module, -4 broken bounds. */
++static int
++nvk_cubin_module_get_global(const struct nvk_cubin_module *module, const char *name,
++                            uint64_t *address, uint64_t *symbol_size, VkBuffer *section_view,
++                            uint64_t *symbol_offset, uint64_t *view_size)
++{
++   if (!module || !name || name[0] == 0 || !address || !symbol_size ||
++       !section_view || !symbol_offset || !view_size)
++      return -1;
++   if (!module->link_mem || module->link_alloc_size == 0)
++      return -3;
++   if (!module->link_mem->va || !module->link_view ||
++       (module->global_count != 0 && !module->globals))
++      return -4;
++
++   const uint64_t alloc_base = module->link_mem->va->addr;
++   for (uint32_t i = 0; i < module->global_count; i++) {
++      const struct nvk_cubin_global_symbol *global = &module->globals[i];
++      if (strcmp(global->name, name) != 0)
++         continue;
++      if (global->link_index >= module->link_count ||
++          !module->link_addr || !module->link_size ||
++          !module->link_view[global->link_index])
++         return -4;
++      const uint64_t section_base = module->link_addr[global->link_index];
++      const uint64_t section_size = module->link_size[global->link_index];
++      if (global->address < section_base || section_base < alloc_base ||
++          global->address < alloc_base)
++         return -4;
++      const uint64_t symbol_offset_in_view = global->address - section_base;
++      const uint64_t symbol_offset_in_allocation = global->address - alloc_base;
++      if (symbol_offset_in_view > section_size ||
++          global->size > section_size - symbol_offset_in_view ||
++          section_base - alloc_base > module->link_alloc_size ||
++          symbol_offset_in_allocation > module->link_alloc_size ||
++          global->size > module->link_alloc_size - symbol_offset_in_allocation)
++         return -4;
++
++      *address = global->address;
++      *symbol_size = global->size;
++      *section_view = module->link_view[global->link_index];
++      *symbol_offset = symbol_offset_in_view;
++      *view_size = section_size;
++      return 0;
++   }
++   return 1;
++}
++
++/* Private dlsym ABI v1. Returned device addresses and VkBuffer views are borrowed from the module.
++ * The caller must keep the module loaded until every queued operation using a view has completed. */
++__attribute__((visibility("default"))) int
++nvmtl_nvk_cuda_module_global_v1(VkDevice _device, VkCuModuleNVX _module, const char *name,
++                                uint64_t *address, uint64_t *symbol_size, VkBuffer *section_view,
++                                uint64_t *symbol_offset, uint64_t *view_size)
++{
++   if (_device == VK_NULL_HANDLE || _module == VK_NULL_HANDLE || !name ||
++       !address || !symbol_size || !section_view || !symbol_offset || !view_size)
++      return -1;
++   *address = 0;
++   *symbol_size = 0;
++   *section_view = VK_NULL_HANDLE;
++   *symbol_offset = 0;
++   *view_size = 0;
++
++   VK_FROM_HANDLE(nvk_device, dev, _device);
++   VK_FROM_HANDLE(nvk_cubin_module, module, _module);
++   if (!module || module->base.device != &dev->vk)
++      return -2;
++   return nvk_cubin_module_get_global(module, name, address, symbol_size,
++                                      section_view, symbol_offset, view_size);
++}
++
+ static VkResult
+ nvk_cubin_module_init(struct nvk_device *dev, struct nvk_cubin_module *module,""")
+ edit("src/nouveau/vulkan/nvk_cubin.c",
+@@ -598,7 +847,19 @@ edit("src/nouveau/vulkan/nvk_cubin.c",
+      """   free(module->owned_data);
+    for (uint32_t k = 0; k < module->link_count; k++)
+       free(module->link_name[k]);
++   if (module->link_view) {
++      for (uint32_t k = 0; k < module->link_count; k++) {
++         if (!module->link_view[k])
++            continue;
++         VK_FROM_HANDLE(nvk_buffer, view, module->link_view[k]);
++         vk_buffer_destroy(&dev->vk, NULL, &view->vk);
++      }
++   }
+    free(module->link_name); free(module->link_addr); free(module->link_size);
++   free(module->link_view);
++   for (uint32_t k = 0; k < module->global_count; k++)
++      free(module->globals[k].name);
++   free(module->globals);
+    if (module->link_mem)
+       nvkmd_mem_unref(module->link_mem);
+    vk_object_free(&dev->vk, pAllocator, module);""")

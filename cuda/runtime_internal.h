@@ -42,6 +42,10 @@ CUresult nvkCuRuntimeEnsureMapHost(void);
 cudaError_t nvkCudaRuntimeWithFunction(const void *host_function,
                                        cudaError_t (*operation)(CUfunction, void *),
                                        void *data);
+cudaError_t nvkCudaRuntimeWithGlobal(
+    const void *host_variable,
+    cudaError_t (*operation)(CUdeviceptr address, size_t size, void *data),
+    void *data);
 cudaError_t nvkCudaRuntimeResetLaunchState(CUcontext context, bool unload_modules);
 /* Internal bridge exported by libcuda_nvk for its Runtime companion. */
 cudaError_t nvkCuDeviceGetRuntimeProperties(struct cudaDeviceProp *properties,

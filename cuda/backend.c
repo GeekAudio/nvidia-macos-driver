@@ -122,6 +122,7 @@ struct CudaVkBuffer {
     VkMemoryPropertyFlags memory_flags;
     size_t size;
     int host_pinned;
+    bool borrowed;
     uint32_t sparse_memory_types;
 };
 
@@ -579,7 +580,7 @@ buffer_finalize(CudaVkBuffer *buffer)
     if (!buffer)
         return;
     CudaVkContext *context = buffer->context;
-    if (!context->poisoned) {
+    if (!context->poisoned && !buffer->borrowed) {
         if (buffer->mapped)
             context->vk.UnmapMemory(context->device, buffer->memory);
         if (buffer->buffer != VK_NULL_HANDLE)
@@ -2071,7 +2072,7 @@ async_copy_buffers(CudaVkBuffer *destination,
         buffer_finalize(retained_buffer);
         return 0;
     }
-    if (source == destination) {
+    if (source->buffer == destination->buffer) {
         if (source_offset == destination_offset) {
             buffer_finalize(retained_buffer);
             return 0;
@@ -2380,7 +2381,7 @@ cuda_vk_buffer_upload(CudaVkBuffer *buffer,
         return context_unavailable_error(buffer->context, error, error_capacity);
 
 
-    if (buffer->sparse_memory_types) {
+    if (buffer->sparse_memory_types || buffer->borrowed) {
         uint64_t serial;
         int result = cuda_vk_buffer_upload_async(buffer, offset, source, size, &serial,
                                                 error, error_capacity);
@@ -2422,7 +2423,7 @@ cuda_vk_buffer_download(CudaVkBuffer *buffer,
         return context_unavailable_error(buffer->context, error, error_capacity);
 
 
-    if (buffer->sparse_memory_types) {
+    if (buffer->sparse_memory_types || buffer->borrowed) {
         uint64_t serial;
         return size == 0 ? 0 : cuda_vk_buffer_download_staged(buffer, offset, destination, size,
                                                               &serial, error, error_capacity);
@@ -2471,7 +2472,8 @@ cuda_vk_buffer_copy(CudaVkBuffer *destination,
         (destination == source && destination_offset == source_offset))
         return 0;
 
-    if (source->sparse_memory_types || destination->sparse_memory_types) {
+    if (source->sparse_memory_types || destination->sparse_memory_types ||
+        source->borrowed || destination->borrowed) {
         uint64_t serial;
         int result = cuda_vk_buffer_copy_async(destination, destination_offset, source,
                                               source_offset, size, &serial, error, error_capacity);
@@ -2535,7 +2537,7 @@ cuda_vk_buffer_fill(CudaVkBuffer *buffer,
     if (size == 0)
         return 0;
 
-    if (buffer->sparse_memory_types) {
+    if (buffer->sparse_memory_types || buffer->borrowed) {
         uint64_t serial;
         int result = cuda_vk_buffer_fill_async(buffer, offset, value, size, &serial,
                                               error, error_capacity);
@@ -2605,6 +2607,63 @@ cuda_vk_module_destroy(CudaVkModule *module)
     module->destroy_requested = 1;
     if (module->live_functions == 0)
         module_finalize(module);
+}
+
+CudaVkModuleGlobalStatus
+cuda_vk_module_global(CudaVkModule *module, const char *name,
+                      CudaVkModuleGlobal *global)
+{
+    /* This is a private, versioned ICD ABI, not a VK_NVX_binary_import command. */
+    typedef int (*NvkCudaModuleGlobalV1)(VkDevice, VkCuModuleNVX, const char *,
+                                         uint64_t *, uint64_t *, VkBuffer *,
+                                         uint64_t *, uint64_t *);
+    CudaVkContext *context = module->context;
+    if (context->poisoned || context->destroy_requested || module->destroy_requested)
+        return CUDA_VK_MODULE_GLOBAL_INVALID;
+    NvkCudaModuleGlobalV1 query = (NvkCudaModuleGlobalV1)
+        dlsym(context->icd_library, "nvmtl_nvk_cuda_module_global_v1");
+    if (!query)
+        return CUDA_VK_MODULE_GLOBAL_UNAVAILABLE;
+
+    uint64_t address = 0, size = 0, offset = 0, view_size = 0;
+    VkBuffer view = VK_NULL_HANDLE;
+    int status = query(context->device, module->handle, name, &address, &size,
+                       &view, &offset, &view_size);
+    if (status == 1)
+        return CUDA_VK_MODULE_GLOBAL_NOT_FOUND;
+    if (status == -3)
+        return CUDA_VK_MODULE_GLOBAL_UNAVAILABLE;
+    if (status != 0 || view == VK_NULL_HANDLE || !size || address <= offset ||
+        offset > view_size || size > view_size - offset ||
+        view_size > UINT64_MAX - (address - offset))
+        return CUDA_VK_MODULE_GLOBAL_INVALID;
+    if (!cuda_vk_context_device_address_is_guarded(context, address - offset,
+                                                    view_size))
+        return CUDA_VK_MODULE_GLOBAL_UNAVAILABLE;
+
+    *global = (CudaVkModuleGlobal){
+        .section = view,
+        .address = address,
+        .size = size,
+        .section_offset = offset,
+        .section_size = view_size,
+    };
+    return CUDA_VK_MODULE_GLOBAL_FOUND;
+}
+
+CudaVkBuffer *
+cuda_vk_module_global_buffer(CudaVkModule *module, const CudaVkModuleGlobal *global)
+{
+    CudaVkBuffer *buffer = calloc(1, sizeof(*buffer));
+    if (!buffer)
+        return NULL;
+    buffer->context = module->context;
+    buffer->buffer = global->section;
+    buffer->address = global->address - global->section_offset;
+    buffer->size = global->section_size;
+    buffer->borrowed = true;
+    buffer->context->child_count++;
+    return buffer;
 }
 
 int

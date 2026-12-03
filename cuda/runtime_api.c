@@ -696,6 +696,298 @@ cudaError_t CUDARTAPI cudaMemcpy_ptds(void *destination, const void *source,
     return memcpy_default_stream(destination, source, bytes, kind, true);
 }
 
+struct CudaRuntimeSymbolAddressQuery {
+    void **device_pointer;
+};
+
+static cudaError_t query_symbol_address(CUdeviceptr address, size_t size, void *data)
+{
+    struct CudaRuntimeSymbolAddressQuery *query = data;
+    (void)size;
+    *query->device_pointer = (void *)(uintptr_t)address;
+    return cudaSuccess;
+}
+
+cudaError_t CUDARTAPI cudaGetSymbolAddress(void **device_pointer,
+                                           const void *symbol)
+{
+    if (!device_pointer)
+        return remember_error(cudaErrorInvalidValue);
+    if (!symbol)
+        return remember_error(cudaErrorInvalidSymbol);
+    struct CudaRuntimeSymbolAddressQuery query = {
+        .device_pointer = device_pointer
+    };
+    return remember_error(nvkCudaRuntimeWithGlobal(symbol, query_symbol_address,
+                                                    &query));
+}
+
+struct CudaRuntimeSymbolSizeQuery {
+    size_t *size;
+};
+
+static cudaError_t query_symbol_size(CUdeviceptr address, size_t size, void *data)
+{
+    struct CudaRuntimeSymbolSizeQuery *query = data;
+    (void)address;
+    *query->size = size;
+    return cudaSuccess;
+}
+
+cudaError_t CUDARTAPI cudaGetSymbolSize(size_t *size, const void *symbol)
+{
+    if (!size)
+        return remember_error(cudaErrorInvalidValue);
+    if (!symbol)
+        return remember_error(cudaErrorInvalidSymbol);
+    struct CudaRuntimeSymbolSizeQuery query = {.size = size};
+    return remember_error(nvkCudaRuntimeWithGlobal(symbol, query_symbol_size,
+                                                    &query));
+}
+
+typedef struct CudaRuntimeSymbolCopy {
+    bool to_symbol;
+    bool asynchronous;
+    bool per_thread_default;
+    void *destination;
+    const void *source;
+    size_t count;
+    size_t offset;
+    cudaMemcpyKind kind;
+    cudaStream_t stream;
+} CudaRuntimeSymbolCopy;
+
+static cudaError_t submit_symbol_copy(CUdeviceptr symbol_address,
+                                      size_t symbol_size,
+                                      void *data)
+{
+    CudaRuntimeSymbolCopy *copy = data;
+    if (copy->offset > symbol_size || copy->count > symbol_size - copy->offset)
+        return cudaErrorInvalidValue;
+    if (copy->count == 0)
+        return cudaSuccess;
+    if (copy->offset > UINT64_MAX - symbol_address)
+        return cudaErrorInvalidValue;
+
+    CUdeviceptr symbol_range = symbol_address + copy->offset;
+    CUdeviceptr destination_device = copy->to_symbol
+        ? symbol_range : (CUdeviceptr)(uintptr_t)copy->destination;
+    CUdeviceptr source_device = copy->to_symbol
+        ? (CUdeviceptr)(uintptr_t)copy->source : symbol_range;
+    CUresult result;
+
+    if (symbol_range > UINT64_MAX - copy->count)
+        return cudaErrorInvalidValue;
+
+    if (copy->kind == cudaMemcpyDeviceToDevice) {
+        if (source_device > UINT64_MAX - copy->count ||
+            destination_device > UINT64_MAX - copy->count)
+            return cudaErrorInvalidValue;
+        if (source_device < destination_device + copy->count &&
+            destination_device < source_device + copy->count)
+            return cudaErrorInvalidValue;
+    }
+
+    if (copy->asynchronous) {
+        switch (copy->kind) {
+        case cudaMemcpyHostToDevice:
+            result = cuMemcpyHtoDAsync_v2(destination_device, copy->source,
+                                           copy->count, copy->stream);
+            break;
+        case cudaMemcpyDeviceToHost:
+            result = cuMemcpyDtoHAsync_v2(copy->destination, source_device,
+                                           copy->count, copy->stream);
+            break;
+        case cudaMemcpyDeviceToDevice:
+            result = cuMemcpyDtoDAsync_v2(destination_device, source_device,
+                                           copy->count, copy->stream);
+            break;
+        default:
+            return cudaErrorInvalidMemcpyDirection;
+        }
+    } else {
+        switch (copy->kind) {
+        case cudaMemcpyHostToDevice:
+            result = copy->per_thread_default
+                ? cuMemcpyHtoD_v2_ptds(destination_device, copy->source, copy->count)
+                : cuMemcpyHtoD_v2(destination_device, copy->source, copy->count);
+            break;
+        case cudaMemcpyDeviceToHost:
+            result = copy->per_thread_default
+                ? cuMemcpyDtoH_v2_ptds(copy->destination, source_device, copy->count)
+                : cuMemcpyDtoH_v2(copy->destination, source_device, copy->count);
+            break;
+        case cudaMemcpyDeviceToDevice:
+            result = copy->per_thread_default
+                ? cuMemcpyDtoD_v2_ptds(destination_device, source_device, copy->count)
+                : cuMemcpyDtoD_v2(destination_device, source_device, copy->count);
+            break;
+        default:
+            return cudaErrorInvalidMemcpyDirection;
+        }
+    }
+    return from_driver(result);
+}
+
+static cudaError_t memcpy_symbol_default_stream(void *destination,
+                                                 const void *source,
+                                                 const void *symbol,
+                                                 size_t count,
+                                                 size_t offset,
+                                                 cudaMemcpyKind kind,
+                                                 cudaStream_t stream,
+                                                 bool to_symbol,
+                                                 bool asynchronous,
+                                                 bool per_thread_default)
+{
+    RuntimeCopyPointerInfo other_info;
+    RuntimeCopyPointerInfo symbol_info = {.type = RUNTIME_COPY_DEVICE};
+    cudaError_t error;
+
+    if (!symbol)
+        return remember_error(cudaErrorInvalidSymbol);
+    if (kind < cudaMemcpyHostToHost || kind > cudaMemcpyDefault)
+        return remember_error(cudaErrorInvalidMemcpyDirection);
+    if (count != 0 && (to_symbol ? !source : !destination))
+        return remember_error(cudaErrorInvalidValue);
+
+    cudaMemcpyKind resolved_kind = kind;
+    if (count == 0) {
+        if (resolved_kind == cudaMemcpyDefault)
+            resolved_kind = to_symbol ? cudaMemcpyHostToDevice
+                                      : cudaMemcpyDeviceToHost;
+        if (to_symbol && resolved_kind != cudaMemcpyHostToDevice &&
+            resolved_kind != cudaMemcpyDeviceToDevice)
+            return remember_error(cudaErrorInvalidMemcpyDirection);
+        if (!to_symbol && resolved_kind != cudaMemcpyDeviceToHost &&
+            resolved_kind != cudaMemcpyDeviceToDevice)
+            return remember_error(cudaErrorInvalidMemcpyDirection);
+    } else {
+        error = cuda_runtime_ensure_context();
+        if (error != cudaSuccess)
+            return error;
+
+        error = nvkRuntimeClassifyCopyPointer(to_symbol ? source : destination,
+                                               &other_info);
+        if (error != cudaSuccess)
+            return remember_error(error);
+
+        if (to_symbol) {
+            error = nvkRuntimeResolveCopyKind(&symbol_info, &other_info,
+                                              &resolved_kind);
+            if (error != cudaSuccess)
+                return remember_error(error);
+            if (resolved_kind != cudaMemcpyHostToDevice &&
+                resolved_kind != cudaMemcpyDeviceToDevice)
+                return remember_error(cudaErrorInvalidMemcpyDirection);
+            if (resolved_kind == cudaMemcpyHostToDevice) {
+                error = nvkRuntimeValidateHostCopyEndpoint(source, count, false,
+                                                            &other_info, false);
+                if (error != cudaSuccess)
+                    return remember_error(error);
+            }
+        } else {
+            error = nvkRuntimeResolveCopyKind(&other_info, &symbol_info,
+                                              &resolved_kind);
+            if (error != cudaSuccess)
+                return remember_error(error);
+            if (resolved_kind != cudaMemcpyDeviceToHost &&
+                resolved_kind != cudaMemcpyDeviceToDevice)
+                return remember_error(cudaErrorInvalidMemcpyDirection);
+            if (resolved_kind == cudaMemcpyDeviceToHost) {
+                error = nvkRuntimeValidateHostCopyEndpoint(destination, count, true,
+                                                            &other_info, false);
+                if (error != cudaSuccess)
+                    return remember_error(error);
+            }
+        }
+    }
+
+    if (asynchronous && count != 0) {
+        error = cuda_runtime_ensure_context();
+        if (error != cudaSuccess)
+            return error;
+        unsigned int ignored_flags = 0;
+        CUresult result = cuStreamGetFlags(stream, &ignored_flags);
+        if (result != CUDA_SUCCESS)
+            return remember_error(from_driver(result));
+    }
+
+    CudaRuntimeSymbolCopy copy = {
+        .to_symbol = to_symbol,
+        .asynchronous = asynchronous,
+        .per_thread_default = per_thread_default,
+        .destination = destination,
+        .source = source,
+        .count = count,
+        .offset = offset,
+        .kind = resolved_kind,
+        .stream = stream
+    };
+    return remember_error(nvkCudaRuntimeWithGlobal(symbol, submit_symbol_copy,
+                                                    &copy));
+}
+
+cudaError_t CUDARTAPI cudaMemcpyToSymbol(const void *symbol, const void *source,
+                                         size_t count, size_t offset,
+                                         cudaMemcpyKind kind)
+{
+    return memcpy_symbol_default_stream(NULL, source, symbol, count, offset,
+                                        kind, NULL, true, false, false);
+}
+
+cudaError_t CUDARTAPI cudaMemcpyToSymbol_ptds(const void *symbol,
+                                               const void *source,
+                                               size_t count,
+                                               size_t offset,
+                                               cudaMemcpyKind kind)
+{
+    return memcpy_symbol_default_stream(NULL, source, symbol, count, offset,
+                                        kind, NULL, true, false, true);
+}
+
+cudaError_t CUDARTAPI cudaMemcpyFromSymbol(void *destination,
+                                           const void *symbol,
+                                           size_t count,
+                                           size_t offset,
+                                           cudaMemcpyKind kind)
+{
+    return memcpy_symbol_default_stream(destination, NULL, symbol, count, offset,
+                                        kind, NULL, false, false, false);
+}
+
+cudaError_t CUDARTAPI cudaMemcpyFromSymbol_ptds(void *destination,
+                                                const void *symbol,
+                                                size_t count,
+                                                size_t offset,
+                                                cudaMemcpyKind kind)
+{
+    return memcpy_symbol_default_stream(destination, NULL, symbol, count, offset,
+                                        kind, NULL, false, false, true);
+}
+
+cudaError_t CUDARTAPI cudaMemcpyToSymbolAsync(const void *symbol,
+                                              const void *source,
+                                              size_t count,
+                                              size_t offset,
+                                              cudaMemcpyKind kind,
+                                              cudaStream_t stream)
+{
+    return memcpy_symbol_default_stream(NULL, source, symbol, count, offset,
+                                        kind, stream, true, true, false);
+}
+
+cudaError_t CUDARTAPI cudaMemcpyFromSymbolAsync(void *destination,
+                                                const void *symbol,
+                                                size_t count,
+                                                size_t offset,
+                                                cudaMemcpyKind kind,
+                                                cudaStream_t stream)
+{
+    return memcpy_symbol_default_stream(destination, NULL, symbol, count, offset,
+                                        kind, stream, false, true, false);
+}
+
 cudaError_t CUDARTAPI cudaMemcpyAsync(void *destination,
                                       const void *source,
                                       size_t bytes,
@@ -1253,6 +1545,22 @@ cudaError_t CUDARTAPI cudaMemcpyAsync_ptsz(void *dst, const void *src, size_t by
     return cudaMemcpyAsync(dst, src, bytes, kind, stream ? stream : cudaStreamPerThread);
 }
 
+cudaError_t CUDARTAPI cudaMemcpyToSymbolAsync_ptsz(
+    const void *symbol, const void *source, size_t count, size_t offset,
+    cudaMemcpyKind kind, cudaStream_t stream)
+{
+    return cudaMemcpyToSymbolAsync(symbol, source, count, offset, kind,
+                                   stream ? stream : cudaStreamPerThread);
+}
+
+cudaError_t CUDARTAPI cudaMemcpyFromSymbolAsync_ptsz(
+    void *destination, const void *symbol, size_t count, size_t offset,
+    cudaMemcpyKind kind, cudaStream_t stream)
+{
+    return cudaMemcpyFromSymbolAsync(destination, symbol, count, offset, kind,
+                                     stream ? stream : cudaStreamPerThread);
+}
+
 cudaError_t CUDARTAPI cudaMemsetAsync_ptsz(void *pointer, int value, size_t bytes,
                                            cudaStream_t stream)
 {
@@ -1458,6 +1766,7 @@ const char *CUDARTAPI cudaGetErrorName(cudaError_t error)
     switch (error) {
     case cudaSuccess: return "cudaSuccess";
     case cudaErrorInvalidValue: return "cudaErrorInvalidValue";
+    case cudaErrorInvalidSymbol: return "cudaErrorInvalidSymbol";
     case cudaErrorInvalidConfiguration: return "cudaErrorInvalidConfiguration";
     case cudaErrorInvalidPitchValue: return "cudaErrorInvalidPitchValue";
     case cudaErrorMemoryAllocation: return "cudaErrorMemoryAllocation";
@@ -1497,6 +1806,7 @@ const char *CUDARTAPI cudaGetErrorString(cudaError_t error)
     switch (error) {
     case cudaSuccess: return "no error";
     case cudaErrorInvalidValue: return "one or more arguments are outside the supported range";
+    case cudaErrorInvalidSymbol: return "the requested device symbol is not registered";
     case cudaErrorInvalidConfiguration: return "invalid configuration argument";
     case cudaErrorInvalidPitchValue: return "invalid pitch argument";
     case cudaErrorMemoryAllocation: return "device memory allocation failed";

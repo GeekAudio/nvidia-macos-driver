@@ -13,6 +13,8 @@ See [COMPATIBILITY.md](COMPATIBILITY.md) for the implemented API ranges, hardwar
 
 The SDK loads its optional `renderer/libvulkan_nouveau.dylib` in the calling process. SDKs without that file use `/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib`. Set `CUDA_VK_ICD_LIBRARY` to an absolute dylib path to override either choice. The Vulkan implementation must expose an NVIDIA device, buffer device addresses, and `VK_NVX_binary_import`.
 
+CUDA module-global address and symbol copies require the NVK module-global bridge. The [renderer patch](renderer/nvk-module-globals.patch) applies to HighDelay/nvidia-macos-driver-nvk at `ba557f12bf1d53748a5167f1bdc46b970c906e74`. Build it from that driver checkout, then select the resulting renderer when running the [device-global regressions](tests/device_globals/README.md).
+
 ## Build and run
 
 ```sh

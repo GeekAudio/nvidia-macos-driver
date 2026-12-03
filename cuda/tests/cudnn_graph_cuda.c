@@ -1,5 +1,6 @@
 #include <cudnn.h>
 #include <cudnn_backend.h>
+#include <cuda.h>
 #include <cuda_runtime_api.h>
 
 #include <math.h>
@@ -29,6 +30,15 @@ typedef struct descriptor_list {
     if (result_ != cudaSuccess) { \
         fprintf(stderr, "%s: %s (%d) at line %d\n", #call, \
                 cudaGetErrorString(result_), (int)result_, __LINE__); \
+        goto cleanup; \
+    } \
+} while (0)
+
+#define CHECK_DRIVER(call) do { \
+    CUresult result_ = (call); \
+    if (result_ != CUDA_SUCCESS) { \
+        fprintf(stderr, "%s returned driver error %d at line %d\n", #call, \
+                (int)result_, __LINE__); \
         goto cleanup; \
     } \
 } while (0)
@@ -188,8 +198,10 @@ int main(void)
     descriptor_list descriptors = {0};
     cudnnHandle_t handle = NULL;
     cudaStream_t stream = NULL;
-    cudaGraph_t graph = NULL, failed_populate_graph = NULL;
-    cudaGraphExec_t executable = NULL;
+    cudaGraph_t graph = NULL, cloned_graph = NULL, cloned_graph2 = NULL;
+    cudaGraph_t failed_populate_graph = NULL;
+    cudaGraphExec_t executable = NULL, cloned_executable = NULL;
+    cudaGraphExec_t cloned_executable2 = NULL;
     cudnnBackendDescriptor_t x_desc = NULL, bias_desc = NULL;
     cudnnBackendDescriptor_t middle_desc = NULL, y_desc = NULL;
     cudnnBackendDescriptor_t add_desc = NULL, relu_desc = NULL;
@@ -362,7 +374,7 @@ int main(void)
     cudaGraphNode_t nodes_before[2] = {0};
     CHECK_CUDA(cudaGraphGetNodes(graph, nodes_before, &node_count));
     for (size_t i = 0; i < node_count; ++i) {
-        cudaGraphNodeType type;
+        enum cudaGraphNodeType type;
         CHECK_CUDA(cudaGraphNodeGetType(nodes_before[i], &type));
         REQUIRE(type == cudaGraphNodeTypeKernel,
                 "populated node is a GPU kernel");
@@ -404,6 +416,68 @@ int main(void)
     REQUIRE(update_info.result == cudaGraphExecUpdateSuccess,
             "updated graph executable accepts new parameters");
 
+    /* Clone through the Driver ABI. The cloned graph must keep the cuDNN
+     * execution-plan owner and accept a graph update using that plan key. */
+    CUgraph driver_clone = NULL;
+    CHECK_DRIVER(cuGraphClone(&driver_clone, (CUgraph)graph));
+    cloned_graph = (cudaGraph_t)driver_clone;
+    REQUIRE(cloned_graph && cloned_graph != graph,
+            "Driver graph clone returns an independent graph handle");
+    cudaGraphNode_t cloned_nodes[2] = {NULL, NULL};
+    node_count = 2;
+    CHECK_CUDA(cudaGraphGetNodes(cloned_graph, cloned_nodes, &node_count));
+    REQUIRE(node_count == 2 && cloned_nodes[0] != nodes_before[0] &&
+            cloned_nodes[1] != nodes_before[1],
+            "Driver clone creates independent cuDNN kernel node handles");
+    for (size_t i = 0; i < 2; ++i) {
+        CUgraphNode mapped = NULL;
+        CHECK_DRIVER(cuGraphNodeFindInClone(
+            &mapped, (CUgraphNode)nodes_before[i], driver_clone));
+        REQUIRE(mapped == (CUgraphNode)cloned_nodes[i],
+                "Driver node mapping locates cloned cuDNN node");
+    }
+    CHECK_CUDNN(cudnnBackendUpdateCudaGraph(
+        handle, plan, pack_a, cloned_graph));
+    node_count = 2;
+    CHECK_CUDA(cudaGraphGetNodes(cloned_graph, cloned_nodes, &node_count));
+    REQUIRE(node_count == 2,
+            "cuDNN update preserves cloned node mapping entries");
+    for (size_t i = 0; i < 2; ++i) {
+        CUgraphNode mapped = NULL;
+        CHECK_DRIVER(cuGraphNodeFindInClone(
+            &mapped, (CUgraphNode)nodes_before[i], driver_clone));
+        REQUIRE(mapped == (CUgraphNode)cloned_nodes[i],
+                "updated cuDNN clone still maps original node token");
+    }
+
+    CUgraph driver_clone2 = NULL;
+    CHECK_DRIVER(cuGraphClone(&driver_clone2, (CUgraph)cloned_graph));
+    cloned_graph2 = (cudaGraph_t)driver_clone2;
+    REQUIRE(cloned_graph2 && cloned_graph2 != cloned_graph,
+            "second Driver clone has its own graph token");
+    cudaGraphNode_t cloned_nodes2[2] = {NULL, NULL};
+    node_count = 2;
+    CHECK_CUDA(cudaGraphGetNodes(cloned_graph2, cloned_nodes2, &node_count));
+    REQUIRE(node_count == 2 && cloned_nodes2[0] != cloned_nodes[0] &&
+            cloned_nodes2[1] != cloned_nodes[1],
+            "second clone owns independent cuDNN node tokens");
+    for (size_t i = 0; i < 2; ++i) {
+        CUgraphNode mapped = NULL;
+        CHECK_DRIVER(cuGraphNodeFindInClone(
+            &mapped, (CUgraphNode)cloned_nodes[i], driver_clone2));
+        REQUIRE(mapped == (CUgraphNode)cloned_nodes2[i],
+                "second-generation node mapping uses its immediate source");
+    }
+    CHECK_CUDNN(cudnnBackendUpdateCudaGraph(
+        handle, plan, pack_b, cloned_graph2));
+    for (size_t i = 0; i < 2; ++i) {
+        CUgraphNode mapped = NULL;
+        CHECK_DRIVER(cuGraphNodeFindInClone(
+            &mapped, (CUgraphNode)cloned_nodes[i], driver_clone2));
+        REQUIRE(mapped == (CUgraphNode)cloned_nodes2[i],
+                "second-generation cuDNN update preserves mapping");
+    }
+
     cudnnBackendDescriptor_t retained_plan = plan;
     CHECK_CUDNN(cudnnBackendDestroyDescriptor(retained_plan));
     plan = NULL;
@@ -412,6 +486,11 @@ int main(void)
             descriptors.values[i] = NULL;
     CHECK_CUDA(cudaGraphDestroy(graph));
     graph = NULL;
+    /* Instantiate after the plan's client reference and source graph are gone:
+     * the clone itself must have retained the plan and its kernel resources. */
+    CHECK_CUDA(cudaGraphInstantiateWithFlags(&cloned_executable, cloned_graph, 0));
+    CHECK_CUDA(cudaGraphDestroy(cloned_graph));
+    cloned_graph = NULL;
     CHECK_CUDA(cudaGraphLaunch(executable, stream));
     CHECK_CUDA(cudaStreamSynchronize(stream));
     CHECK_CUDA(cudaMemcpy(actual, y_b_device, sizeof(actual),
@@ -419,8 +498,31 @@ int main(void)
     REQUIRE(check_result(actual, x_b, bias_b),
             "retained executable launches updated graph after plan/graph destroy");
 
+    CHECK_CUDA(cudaGraphLaunch(cloned_executable, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK_CUDA(cudaMemcpy(actual, y_a_device, sizeof(actual),
+                          cudaMemcpyDeviceToHost));
+    REQUIRE(check_result(actual, x_a, bias_a),
+            "cloned graph retains its cuDNN plan and independent variant-pack parameters");
+
+    /* Drop every source/first-generation owner before using generation two.
+     * This proves the second clone retained the plan independently. */
     CHECK_CUDA(cudaGraphExecDestroy(executable));
     executable = NULL;
+    CHECK_CUDA(cudaGraphExecDestroy(cloned_executable));
+    cloned_executable = NULL;
+    CHECK_CUDA(cudaGraphInstantiateWithFlags(&cloned_executable2, cloned_graph2, 0));
+    CHECK_CUDA(cudaGraphDestroy(cloned_graph2));
+    cloned_graph2 = NULL;
+    CHECK_CUDA(cudaGraphLaunch(cloned_executable2, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK_CUDA(cudaMemcpy(actual, y_b_device, sizeof(actual),
+                          cudaMemcpyDeviceToHost));
+    REQUIRE(check_result(actual, x_b, bias_b),
+            "second-generation clone retains the plan after its ancestors are destroyed");
+
+    CHECK_CUDA(cudaGraphExecDestroy(cloned_executable2));
+    cloned_executable2 = NULL;
     CHECK_CUDA(cudaFree(x_a_device)); x_a_device = NULL;
     CHECK_CUDA(cudaFree(bias_a_device)); bias_a_device = NULL;
     CHECK_CUDA(cudaFree(y_a_device)); y_a_device = NULL;
@@ -434,8 +536,16 @@ int main(void)
 cleanup:
     if (failed_populate_graph)
         (void)cudaGraphDestroy(failed_populate_graph);
+    if (cloned_executable)
+        (void)cudaGraphExecDestroy(cloned_executable);
+    if (cloned_executable2)
+        (void)cudaGraphExecDestroy(cloned_executable2);
     if (executable)
         (void)cudaGraphExecDestroy(executable);
+    if (cloned_graph)
+        (void)cudaGraphDestroy(cloned_graph);
+    if (cloned_graph2)
+        (void)cudaGraphDestroy(cloned_graph2);
     if (graph)
         (void)cudaGraphDestroy(graph);
     if (x_a_device) (void)cudaFree(x_a_device);

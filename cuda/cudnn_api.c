@@ -5,6 +5,7 @@
 #include "cudnn_graph_plan.h"
 #include "cudnn_matmul_internal.h"
 #include "cudnn_pooling_internal.h"
+#include "cudnn_reorder_internal.h"
 #include "kernels/cudnn/activation_f32_abi.h"
 #include "kernels/cudnn/batchnorm_inference_f32_abi.h"
 #include "kernels/cudnn/batchnorm_training_f32_abi.h"
@@ -2404,13 +2405,23 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetFilterNdDescriptor(
   cudnnFilterDescriptor_t desc = find_filter(candidate);
   if (!desc || !dimensions || rank <= 0)
     return CUDNN_STATUS_BAD_PARAM;
+  const bool int8x32_filter =
+      data_type == CUDNN_DATA_INT8x32 &&
+      format == CUDNN_TENSOR_NCHW_VECT_C && rank == 4;
   if ((rank != 4 && rank != 5) ||
-      (format != CUDNN_TENSOR_NCHW && format != CUDNN_TENSOR_NHWC) ||
-      !nvk_cudnn_float_storage_bytes(data_type))
+      (!int8x32_filter &&
+       ((format != CUDNN_TENSOR_NCHW && format != CUDNN_TENSOR_NHWC) ||
+        !nvk_cudnn_float_storage_bytes(data_type))))
     return CUDNN_STATUS_NOT_SUPPORTED;
   size_t elements;
   if (!checked_elements(rank, dimensions, &elements))
     return CUDNN_STATUS_BAD_PARAM;
+  if (int8x32_filter) {
+    size_t bytes = 0;
+    if (!nvk_cudnn_int8x32_filter_bytes(dimensions, &bytes) ||
+        bytes != elements)
+      return CUDNN_STATUS_BAD_PARAM;
+  }
 
   desc->rank = rank;
   desc->elements = elements;
@@ -2495,7 +2506,72 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFilterSizeInBytes(
   cudnnFilterDescriptor_t desc = find_filter(candidate);
   if (!desc || !desc->configured || !bytes)
     return CUDNN_STATUS_BAD_PARAM;
-  *bytes = desc->elements * nvk_cudnn_float_storage_bytes(desc->data_type);
+  size_t storage_bytes = nvk_cudnn_float_storage_bytes(desc->data_type);
+  if (desc->data_type == CUDNN_DATA_INT8x32) {
+    if (desc->rank != 4 ||
+        desc->format != CUDNN_TENSOR_NCHW_VECT_C ||
+        !nvk_cudnn_int8x32_filter_bytes(desc->dimensions, &storage_bytes))
+      return CUDNN_STATUS_BAD_PARAM;
+    *bytes = storage_bytes;
+    return CUDNN_STATUS_SUCCESS;
+  }
+  if (storage_bytes == 0 || desc->elements > SIZE_MAX / storage_bytes)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  *bytes = desc->elements * storage_bytes;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnReorderFilterAndBias(
+    cudnnHandle_t candidate, const cudnnFilterDescriptor_t filter_candidate,
+    cudnnReorderType_t reorder_type, const void *filter_data,
+    void *reordered_filter_data, int reorder_bias, const void *bias_data,
+    void *reordered_bias_data) {
+  if (!candidate || !filter_candidate || !filter_data ||
+      !reordered_filter_data ||
+      (reorder_bias > 0 && (!bias_data || !reordered_bias_data)))
+    return CUDNN_STATUS_BAD_PARAM;
+  if (reorder_type != CUDNN_DEFAULT_REORDER &&
+      reorder_type != CUDNN_NO_REORDER)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  cudnnHandle_t handle = NULL;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  cudnnFilterDescriptor_t filter = find_filter(filter_candidate);
+  if (!filter || !filter->configured)
+    return CUDNN_STATUS_BAD_PARAM;
+  if (filter->rank != 4)
+    return CUDNN_STATUS_BAD_PARAM;
+  if (filter->data_type != CUDNN_DATA_INT8x32 ||
+      filter->format != CUDNN_TENSOR_NCHW_VECT_C)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+
+  /* The documented NCHW_VECT_C descriptor stores 32 INT8 channel lanes as
+   * ordinary bytes in its expanded dimensions. This compatibility subset
+   * supports the explicit no-reorder case only; the IMMA channel permutation
+   * and bias element width are not specified here. */
+  if (reorder_type != CUDNN_NO_REORDER || reorder_bias > 0)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  size_t bytes = 0;
+  if (!nvk_cudnn_int8x32_filter_bytes(filter->dimensions, &bytes) ||
+      bytes != filter->elements)
+    return CUDNN_STATUS_BAD_PARAM;
+  if (!nvk_cudnn_copy_ranges_are_safe(filter_data, reordered_filter_data,
+                                       bytes))
+    return CUDNN_STATUS_BAD_PARAM;
+  status = nvk_cudnn_pooling_internal_validate_device_span(filter_data, bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = nvk_cudnn_pooling_internal_validate_device_span(reordered_filter_data,
+                                                          bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (filter_data != reordered_filter_data)
+    return map_cuda_error(cudaMemcpyAsync(
+        reordered_filter_data, filter_data, bytes, cudaMemcpyDeviceToDevice,
+        handle->stream));
   return CUDNN_STATUS_SUCCESS;
 }
 

@@ -12,6 +12,7 @@ typedef struct {
 
 typedef struct GraphNode {
     CUgraphNode handle;
+    CUgraphNode cloned_from;
     CUgraphNodeType type;
     size_t references;
     union {
@@ -29,6 +30,7 @@ typedef struct GraphNode {
     size_t *argument_sizes;
     size_t argument_bytes;
     void *retained_owner;
+    CudaGraphOwnerRetainFn retain_owner;
     CudaGraphOwnerReleaseFn release_owner;
 } GraphNode;
 
@@ -1146,7 +1148,80 @@ static CUresult clone_kernel_node(const GraphNode *source, CUgraphNode handle,
             return result;
         }
         clone->retained_owner = owner;
+        clone->retain_owner = retain_owner;
         clone->release_owner = release_owner;
+    }
+    *out = clone;
+    return CUDA_SUCCESS;
+}
+
+static CUresult retain_cloned_node_owner(const GraphNode *source, GraphNode *clone)
+{
+    if (!source->retained_owner && !source->retain_owner && !source->release_owner)
+        return CUDA_SUCCESS;
+    if (!source->retained_owner || !source->retain_owner || !source->release_owner)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult result = source->retain_owner(source->retained_owner);
+    if (result != CUDA_SUCCESS)
+        return result;
+    clone->retained_owner = source->retained_owner;
+    clone->retain_owner = source->retain_owner;
+    clone->release_owner = source->release_owner;
+    return CUDA_SUCCESS;
+}
+
+static CUresult clone_graph_node(const GraphNode *source, GraphNode **out)
+{
+    if (!source || !out)
+        return CUDA_ERROR_INVALID_VALUE;
+    *out = NULL;
+
+    CUgraphNode handle = nvk_cuda_handle_token();
+    if (!handle)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+
+    if (source->type == CU_GRAPH_NODE_TYPE_KERNEL) {
+        GraphNode *clone = NULL;
+        CUresult result = clone_kernel_node(source, handle, NULL, NULL, NULL, &clone);
+        if (result != CUDA_SUCCESS)
+            return result;
+        result = retain_cloned_node_owner(source, clone);
+        if (result != CUDA_SUCCESS) {
+            free_node(clone);
+            return result;
+        }
+        clone->cloned_from = source->handle;
+        *out = clone;
+        return CUDA_SUCCESS;
+    }
+
+    GraphNode *clone = new_node(source->type);
+    if (!clone)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    clone->handle = handle;
+    clone->cloned_from = source->handle;
+    switch (source->type) {
+    case CU_GRAPH_NODE_TYPE_MEMCPY:
+    case CU_GRAPH_NODE_TYPE_MEMSET:
+        clone->command.memory = source->command.memory;
+        break;
+    case CU_GRAPH_NODE_TYPE_EMPTY:
+        break;
+    case CU_GRAPH_NODE_TYPE_WAIT_EVENT:
+    case CU_GRAPH_NODE_TYPE_EVENT_RECORD:
+        clone->command.event = source->command.event;
+        break;
+    case CU_GRAPH_NODE_TYPE_MEM_ALLOC:
+    case CU_GRAPH_NODE_TYPE_MEM_FREE:
+    default:
+        free_node(clone);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+
+    CUresult result = retain_cloned_node_owner(source, clone);
+    if (result != CUDA_SUCCESS) {
+        free_node(clone);
+        return result;
     }
     *out = clone;
     return CUDA_SUCCESS;
@@ -1159,8 +1234,98 @@ static void clear_graph_owner(GraphNode *node)
     CudaGraphOwnerReleaseFn release = node->release_owner;
     void *owner = node->retained_owner;
     node->release_owner = NULL;
+    node->retain_owner = NULL;
     node->retained_owner = NULL;
     release(owner);
+}
+
+CUresult cuGraphClone(CUgraph *out, CUgraph original_handle)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    *out = NULL;
+
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph original = find_graph(context, original_handle);
+    if (!original || original->streams || original->invalidated)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    /* CUDA specifies that allocation/free nodes cannot be cloned. */
+    if (original->memory_nodes)
+        return CUDA_ERROR_INVALID_VALUE;
+    for (size_t i = 0; i < original->count; ++i)
+        if (original->nodes[i]->type == CU_GRAPH_NODE_TYPE_MEM_ALLOC ||
+            original->nodes[i]->type == CU_GRAPH_NODE_TYPE_MEM_FREE)
+            return CUDA_ERROR_INVALID_VALUE;
+
+    if (original->count > SIZE_MAX / sizeof(GraphNode *) ||
+        original->edge_count > SIZE_MAX / sizeof(GraphEdge))
+        return CUDA_ERROR_OUT_OF_MEMORY;
+
+    CUgraph clone = new_graph(context);
+    if (!clone)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    clone->owner_key = original->owner_key;
+    if (original->count) {
+        clone->nodes = malloc(original->count * sizeof(*clone->nodes));
+        if (!clone->nodes) {
+            delete_graph(clone);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        clone->capacity = original->count;
+    }
+    if (original->edge_count) {
+        clone->edges = malloc(original->edge_count * sizeof(*clone->edges));
+        if (!clone->edges) {
+            delete_graph(clone);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        memcpy(clone->edges, original->edges,
+               original->edge_count * sizeof(*clone->edges));
+        clone->edge_count = clone->edge_capacity = original->edge_count;
+    }
+
+    for (size_t i = 0; i < original->count; ++i) {
+        GraphNode *node = NULL;
+        result = clone_graph_node(original->nodes[i], &node);
+        if (result != CUDA_SUCCESS) {
+            delete_graph(clone);
+            return result;
+        }
+        clone->nodes[clone->count++] = node;
+    }
+
+    *out = clone->handle;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphNodeFindInClone(CUgraphNode *out, CUgraphNode original_node,
+                                CUgraph cloned_handle)
+{
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    *out = NULL;
+    if (!original_node)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph clone = find_graph(context, cloned_handle);
+    if (!clone)
+        return CUDA_ERROR_INVALID_VALUE;
+    for (size_t i = 0; i < clone->count; ++i) {
+        GraphNode *node = clone->nodes[i];
+        if (node->cloned_from == original_node) {
+            *out = node->handle;
+            return CUDA_SUCCESS;
+        }
+    }
+    return CUDA_ERROR_INVALID_VALUE;
 }
 
 CUresult nvk_cuda_graph_validate_replace(CUgraph target_handle,
@@ -1224,6 +1389,7 @@ CUresult nvk_cuda_graph_replace(CUgraph target_handle, CUgraph source_handle,
                 if (result != CUDA_SUCCESS)
                     break;
                 source->nodes[retained]->retained_owner = owner;
+                source->nodes[retained]->retain_owner = retain_owner;
                 source->nodes[retained]->release_owner = release_owner;
             }
             if (result != CUDA_SUCCESS) {
@@ -1282,6 +1448,7 @@ CUresult nvk_cuda_graph_replace(CUgraph target_handle, CUgraph source_handle,
             free(replacements);
             return result;
         }
+        replacements[i]->cloned_from = target->nodes[i]->cloned_from;
     }
     for (size_t i = 0; i < target->count; ++i) {
         GraphNode *old = target->nodes[i];
@@ -1712,6 +1879,7 @@ static CUresult replace_node_event(GraphNode **slot, CUevent event)
     if (!copy)
         return CUDA_ERROR_OUT_OF_MEMORY;
     copy->handle = original->handle;
+    copy->cloned_from = original->cloned_from;
     *slot = copy;
     free_node(original);
     return CUDA_SUCCESS;

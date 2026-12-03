@@ -380,6 +380,7 @@ required_build_files=(
     gemm_ex
     cublas_gemm_batched_ex
     cublas_strsm_batched
+    cublas_dgemm_double_gpu
     cublas_vectors
     cublas_vectors_double
     cublas_reductions
@@ -408,6 +409,8 @@ required_build_files=(
     cudnn_activation
     cudnn_metadata
     cudnn_rnn_descriptor
+    cudnn_rnn_lstm_f32_cuda
+    cudnn_reorder_filter_gpu
     cudnn_graph_cuda
     cudnn_spatial_transformer_gpu
     cudnn_runtime_error
@@ -435,6 +438,7 @@ required_build_files=(
     legacy_argument_sizes
     stream_events
     cuda_graph
+    cuda_graph_clone
     graph_dot
     library_streams
     async_memory
@@ -548,6 +552,8 @@ copy_source cuda/tests/runtime_matmul.c tests/runtime_matmul.c
 copy_source cuda/tests/gemm_ex.c tests/gemm_ex.c
 copy_source cuda/tests/cublas_gemm_batched_ex.c tests/cublas_gemm_batched_ex.c
 copy_source cuda/tests/cublas_strsm_batched.c tests/cublas_strsm_batched.c
+copy_source cuda/tests/cublas_dgemm_double_gpu.c tests/cublas_dgemm_double_gpu.c
+copy_source cuda/tests/cublas_dgemm_double_abi.c tests/cublas_dgemm_double_abi.c
 copy_source cuda/tests/cublas_vectors.c tests/cublas_vectors.c
 copy_source cuda/tests/cublas_vectors_double.c tests/cublas_vectors_double.c
 copy_source cuda/tests/cublas_reductions.c tests/cublas_reductions.c
@@ -591,6 +597,16 @@ copy_source cuda/tests/cudnn_metadata.c tests/cudnn_metadata.c
 copy_source cuda/tests/cudnn_rnn_descriptor.c tests/cudnn_rnn_descriptor.c
 copy_source cuda/tests/cudnn_graph_cuda.c tests/cudnn_graph_cuda.c
 copy_source cuda/cudnn_rnn_descriptor.c cuda/cudnn_rnn_descriptor.c
+copy_source cuda/cudnn_rnn_execute.c cuda/cudnn_rnn_execute.c
+copy_source cuda/cudnn_reorder_internal.h cuda/cudnn_reorder_internal.h
+copy_source cuda/tests/cudnn_reorder_filter_gpu.c tests/cudnn_reorder_filter_gpu.c
+copy_source cuda/tests/cudnn_reorder_filter_abi.c tests/cudnn_reorder_filter_abi.c
+copy_source cuda/tests/cudnn_reorder_filter_no_reorder_oracle.c tests/cudnn_reorder_filter_no_reorder_oracle.c
+for file in cudnn_rnn_lstm_f32_cuda.c cudnn_rnn_lstm_f32_official_abi.c \
+    cudnn_rnn_lstm_f32_oracle.c cudnn_rnn_lstm_f32_oracle.h \
+    cudnn_rnn_lstm_f32_oracle_test.c cudnn_rnn_lstm_f32_test_data.h; do
+    copy_source "cuda/tests/$file" "tests/$file"
+done
 copy_source cuda/tests/cudnn_spatial_transformer_gpu.c tests/cudnn_spatial_transformer_gpu.c
 copy_source cuda/tests/cudnn_spatial_transformer_oracle.c tests/cudnn_spatial_transformer_oracle.c
 copy_source cuda/tests/cudnn_spatial_transformer_official_abi.c tests/cudnn_spatial_transformer_official_abi.c
@@ -671,6 +687,7 @@ copy_source cuda/kernels/legacy_argument_sizes.sm_86.nvfatbin cuda/kernels/legac
 copy_source cuda/kernels/rebuild-legacy-argument-sizes.sh cuda/kernels/rebuild-legacy-argument-sizes.sh 755
 copy_source cuda/tests/stream_events.cu tests/stream_events.cu
 copy_source cuda/tests/cuda_graph.c tests/cuda_graph.c
+copy_source cuda/tests/cuda_graph_clone.c tests/cuda_graph_clone.c
 copy_source cuda/tests/graph_dot.c tests/graph_dot.c
 for file in CMakeLists.txt README.md c10_cuda_smoke.cpp pytorch-v2.8.0-darwin.patch; do
     copy_source "cuda/tests/pytorch-c10/$file" "tests/pytorch-c10/$file"
@@ -743,10 +760,11 @@ for component in README.md strsm_batched_abi.h strsm_batched.cu \
     strsm_batched.ptx strsm_batched.sm_86.cubin vectors.cu vectors_abi.h \
     vectors.ptx vectors.sm_86.cubin vectors_double.cu vectors_double_abi.h \
     vectors_double.ptx vectors_double.sm_86.cubin reductions.cu reductions_abi.h \
-    reductions.ptx reductions.sm_86.cubin; do
+    reductions.ptx reductions.sm_86.cubin gemm_double.cu gemm_double_abi.h \
+    gemm_double.ptx gemm_double.sm_86.cubin; do
     copy_source "cuda/kernels/cublas/$component" "cuda/kernels/cublas/$component"
 done
-for component in build_strsm_ptx.sh build_strsm_cubin.sh rebuild_strsm.sh build_vectors.sh build_vectors_double.sh build_reductions.sh; do
+for component in build_strsm_ptx.sh build_strsm_cubin.sh rebuild_strsm.sh build_vectors.sh build_vectors_double.sh build_reductions.sh build_gemm_double.sh; do
     copy_source "cuda/kernels/cublas/$component" "cuda/kernels/cublas/$component" 755
 done
 
@@ -807,6 +825,12 @@ for im2col_script in build_im2col_f32_ptx.sh build_im2col_f32_cubin.sh; do
 done
 for spatial_file in spatial_transformer_f32.cu spatial_transformer_f32.ptx spatial_transformer_f32.sm_86.cubin spatial_transformer_f32_abi.h; do
     copy_source "cuda/kernels/cudnn/$spatial_file" "cuda/kernels/cudnn/$spatial_file"
+done
+for file in rnn_lstm_f32.cu rnn_lstm_f32.ptx rnn_lstm_f32.sm_86.cubin rnn_lstm_f32_abi.h; do
+    copy_source "cuda/kernels/cudnn/$file" "cuda/kernels/cudnn/$file"
+done
+for script in build_rnn_lstm_f32_ptx.sh build_rnn_lstm_f32_cubin.sh; do
+    copy_source "cuda/kernels/cudnn/$script" "cuda/kernels/cudnn/$script" 755
 done
 for spatial_script in build_spatial_transformer_f32_ptx.sh build_spatial_transformer_f32_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$spatial_script" "cuda/kernels/cudnn/$spatial_script" 755
@@ -1350,6 +1374,15 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --ptx "$REPO_ROOT/cuda/kernels/cublas/strsm_batched.ptx" \
     --cubin "$REPO_ROOT/cuda/kernels/cublas/strsm_batched.sm_86.cubin" ||
     fail 'batched STRSM PTX/cubin ABI verification failed'
+double_gemm_fixture="$REPO_ROOT/cuda/kernels/cublas/gemm_double"
+verify_sha256 "$double_gemm_fixture.ptx" 1cc55e691cff9e3583684c48651f9b42738799b9ee4cbdee828bd6213f37b9ae
+verify_sha256 "$double_gemm_fixture.sm_86.cubin" 2a7c28c3731907e0867af72312c62b4cbe691b890e9629d96d1af41851e9907e
+verify_nvptx_fixture "$double_gemm_fixture.ptx" nvk_cublas_gemm_f64
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cublas_gemm_f64 --parameter-size 144 \
+    --ptx "$double_gemm_fixture.ptx" --cubin "$double_gemm_fixture.sm_86.cubin" ||
+    fail 'cuBLAS FP64 GEMM PTX/cubin ABI verification failed'
+
 conv_fixture="$REPO_ROOT/cuda/kernels/cudnn/conv2d_f32"
 conv_backward_fixture="$REPO_ROOT/cuda/kernels/cudnn/conv2d_backward_f32"
 verify_sha256 "$conv_fixture.ptx" ddc2ebb52da6176afecd7cd6a28119d28f71fbca5ba2b862100d93153e3c938f
@@ -1604,6 +1637,21 @@ for spec in preprocess:32 loss:96; do
         --entry "$entry" --parameter-size "${spec##*:}" \
         --ptx "$ctc_fixture.ptx" --cubin "$ctc_fixture.sm_86.cubin" ||
         fail "cuDNN CTC PTX/cubin ABI verification failed: $entry"
+done
+
+rnn_fixture="$REPO_ROOT/cuda/kernels/cudnn/rnn_lstm_f32"
+verify_sha256 "$rnn_fixture.ptx" cc124ef9930f13deb5062db1d5b94870b7092162ffe13bd749dbdab1451be18c
+verify_sha256 "$rnn_fixture.sm_86.cubin" 824716a43024a69f57d48395986c6a1138163c8c6d0796d68cbded4dcde08176
+if grep -Eq '(^|[[:space:]])\.local([[:space:]]|$)|%SP([^[:alnum:]_]|$)' "$rnn_fixture.ptx"; then
+    fail 'cuDNN RNN LSTM PTX has unsupported local stack storage'
+fi
+for spec in init:80 step:120; do
+    entry="nvk_cudnn_rnn_lstm_${spec%%:*}_f32_v1"
+    verify_nvptx_fixture "$rnn_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size "${spec##*:}" \
+        --ptx "$rnn_fixture.ptx" --cubin "$rnn_fixture.sm_86.cubin" ||
+        fail "cuDNN RNN LSTM PTX/cubin ABI verification failed: $entry"
 done
 
 lrn_fixture="$REPO_ROOT/cuda/kernels/cudnn/lrn_f32"
@@ -1956,6 +2004,7 @@ From this extracted directory, run:
   ./bin/clang_host_vector_add
   ./bin/stream_events
   ./bin/cuda_graph ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/cuda_graph_clone ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/graph_dot ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/library_streams
   ./bin/async_memory
@@ -1980,6 +2029,7 @@ From this extracted directory, run:
   ./bin/cublas_vectors_double
   ./bin/cublas_reductions
   ./bin/cublas_reductions_double
+  ./bin/cublas_dgemm_double_gpu
   ./bin/fft_double
   ./bin/fft_plan_many
   ./bin/fft_xt_workarea
@@ -1987,6 +2037,8 @@ From this extracted directory, run:
   ./bin/cudnn_tensor_utilities
   ./bin/cudnn_metadata
   ./bin/cudnn_rnn_descriptor
+  ./bin/cudnn_rnn_lstm_f32_cuda
+  ./bin/cudnn_reorder_filter_gpu
   ./bin/cudnn_graph_cuda
   ./bin/cudnn_spatial_transformer_gpu
   ./bin/cudnn_runtime_error
@@ -2532,6 +2584,7 @@ for relative_file in \
     bin/driver_vmm \
     bin/runtime_graph_dependencies \
     bin/cuda_graph \
+    bin/cuda_graph_clone \
     bin/graph_dot \
     bin/memory_pools \
     tests/memory_pools.c \
@@ -2547,12 +2600,15 @@ for relative_file in \
     bin/cublaslt_matmul \
     bin/cublas_gemm_batched_ex \
     bin/cublas_strsm_batched \
+    bin/cublas_dgemm_double_gpu \
     bin/ggml_scale_driver \
     tests/llama-scale/scale.sm_86.cubin \
     tests/llama-scale/LICENSE.llama.cpp \
     tests/cublaslt_matmul.c \
     tests/cublas_gemm_batched_ex.c \
     tests/cublas_strsm_batched.c \
+    tests/cublas_dgemm_double_gpu.c \
+    cuda/kernels/cublas/gemm_double.sm_86.cubin \
     bin/cublas_vectors \
     bin/cublas_reductions \
     bin/cublas_reductions_double \
@@ -2725,6 +2781,8 @@ for relative_file in \
     bin/cudnn_activation \
     bin/cudnn_metadata \
     bin/cudnn_rnn_descriptor \
+    bin/cudnn_rnn_lstm_f32_cuda \
+    bin/cudnn_reorder_filter_gpu \
     bin/cudnn_graph_cuda \
     bin/cudnn_spatial_transformer_gpu \
     bin/cudnn_runtime_error \
@@ -2770,6 +2828,7 @@ for relative_file in \
     tests/driver_vmm.c \
     tests/runtime_graph_dependencies.c \
     tests/cuda_graph.c \
+    tests/cuda_graph_clone.c \
     tests/graph_dot.c \
     cuda/cuda_graph.c \
     cuda/cuda_graph_internal.h \
@@ -2798,6 +2857,9 @@ for relative_file in \
     tests/cudnn_activation.c \
     tests/cudnn_metadata.c \
     tests/cudnn_rnn_descriptor.c \
+    tests/cudnn_rnn_lstm_f32_cuda.c \
+    tests/cudnn_reorder_filter_gpu.c \
+    cuda/kernels/cudnn/rnn_lstm_f32.sm_86.cubin \
     tests/cudnn_graph_cuda.c \
     tests/cudnn_spatial_transformer_gpu.c \
     tests/cudnn_runtime_error.c \

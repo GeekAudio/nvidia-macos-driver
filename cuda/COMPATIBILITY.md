@@ -100,6 +100,14 @@ to or from SDK-allocated pinned host buffers. Captured standard events carry
 dependencies for forks and joins. Graph inspection reports node types,
 dependencies and the default edge annotations. Kernel node queries report
 the supported cluster, cooperative launch and priority attributes. The Driver
+and Runtime clone the supported graph topologies and resolve nodes by
+their immediate source graph. The RTX 3080 checks cover distinct handles,
+copied dependencies and kernel arguments, multi-generation mappings, and
+replay after destroying the source. Graphs with allocation or free nodes
+are rejected by clone. Child graph embedding remains open.
+[Graph clone regression](tests/cuda_graph_clone.c)
+
+The Driver
 and Runtime also expose explicit record and wait nodes and capture them
 through the external event flags on a capturing stream. A record node
 refreshes the event's timestamp on each replay. A wait node uses the latest
@@ -287,6 +295,13 @@ positive and negative increments against CPU expectations.
 FP32 Sdot/Snrm2/Sasum and FP64 Ddot/Dnrm2/Dasum support host and device
 result bindings. RTX 3080 tests cover vector strides, multi-block reductions,
 and stable norms for large and small magnitudes.
+`cublasDgemm_v2` and `cublasDgemmStridedBatched` support real FP64 matrices
+with host or device scalars, transpose, and explicit streams. The RTX 3080
+regression checks the CPU reference, leading-dimension padding, batches
+and buffer guards using the official cuBLAS headers. The kernel uses
+one thread per output with serial accumulation across K.
+[FP64 GEMM test](tests/cublas_dgemm_double_gpu.c)
+
 `cublasDotEx` uses the FP32 and FP64 dot reductions when both operands, the
 result, and the computation use the same supported type. Official-header
 tests use a host FP32 result and a device FP64 result, with unsupported-type
@@ -603,7 +618,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 190 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. RNN execution, the remaining GNN modes and subquadratic operations remain open. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 195 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. RNN training, the remaining GNN modes and subquadratic operations remain open. [Export audit](tests/audit-cudnn-exports.py)
 
 `cudnnBackendPopulateCudaGraph` records a finalized plan into an empty CUDA
 graph. `cudnnBackendUpdateCudaGraph` replaces captured pointers for the same
@@ -611,8 +626,9 @@ plan and topology while preserving graph node handles. Pointwise engines
 advertise native CUDA Graph support. The RTX 3080 test built with the official
 headers replays FP32 add/ReLU, validates a rejected update, and replays with
 changed buffers after destroying the original graph and plan. Keep the
-cuDNN handle and the buffers alive through replay. Graph cloning and child
-graph embedding remain open. [Native graph regression](tests/cudnn_graph_cuda.c)
+cuDNN handle and the buffers alive through replay. The test also updates a
+clone and replays a second-generation clone after the source graph and its
+plan reference have been released. [Native graph regression](tests/cudnn_graph_cuda.c)
 
 Legacy Spatial Transformer supports FP32 2D affine-grid and bilinear-sampler
 forward and backward. The RTX 3080 regression built with the official headers
@@ -647,6 +663,19 @@ support host-side metadata for FP16, FP32 and FP64 data descriptors.
 Rank-three tensor descriptors round-trip dimensions and strides, including
 the time-major shape used by ATen CTC.
 [RNN descriptor regression](tests/cudnn_rnn_descriptor.c) · [Tensor metadata regression](tests/cudnn_metadata.c)
+
+LSTM inference supports FP32, one layer, one direction, double bias, no
+projection, and sequence-major unpacked data. Weight-space and temporary
+workspace queries expose the SDK's packed gate matrices and bias ranges.
+The RTX 3080 test made with the official headers compares the output and
+final hidden/cell states against a CPU oracle with varied sequence lengths.
+[LSTM regression](tests/cudnn_rnn_lstm_f32_cuda.c)
+
+`cudnnReorderFilterAndBias` supports the `CUDNN_NO_REORDER` filter-only
+case for rank-4 INT8x32 NCHW_VECT_C descriptors. The RTX 3080 test checks
+the byte count, explicit-stream copy, output guards, and invalid buffer
+ranges. The default permutation and bias reordering remain open.
+[Filter reorder regression](tests/cudnn_reorder_filter_gpu.c)
 
 `cudnnDeriveNormTensorDescriptor` derives one-group parameter shapes for
 rank-4/5 tensors and promotes FP16 parameters to FP32. `cudnnTransformFilter`

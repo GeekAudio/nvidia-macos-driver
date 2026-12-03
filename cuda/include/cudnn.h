@@ -470,6 +470,46 @@ cudnnRNNGetClip_v9(cudnnRNNDescriptor_t rnn_desc,
                    cudnnRNNClipMode_t *clip_mode, double *left_clip,
                    double *right_clip);
 
+/* cuDNN 9.28.1 RNN forward mode. */
+typedef enum {
+  CUDNN_FWD_MODE_INFERENCE = 0,
+  CUDNN_FWD_MODE_TRAINING = 1
+} cudnnForwardMode_t;
+
+/* Legacy RNN weight queries and inference execution. The current execution
+ * subset accepts FP32, one-layer, unidirectional, unprojected LSTM inference
+ * with the standard algorithm and double bias. Unsupported configurations
+ * return CUDNN_STATUS_NOT_SUPPORTED before writing device outputs. */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetRNNWeightSpaceSize(cudnnHandle_t handle,
+                           cudnnRNNDescriptor_t rnn_desc,
+                           size_t *weight_space_size);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetRNNWeightParams(cudnnHandle_t handle,
+                        cudnnRNNDescriptor_t rnn_desc,
+                        int32_t pseudo_layer, size_t weight_space_size,
+                        const void *weight_space, int32_t linear_layer_id,
+                        cudnnTensorDescriptor_t matrix_desc, void **matrix,
+                        cudnnTensorDescriptor_t bias_desc, void **bias);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetRNNTempSpaceSizes(cudnnHandle_t handle,
+                          cudnnRNNDescriptor_t rnn_desc,
+                          cudnnForwardMode_t forward_mode,
+                          cudnnRNNDataDescriptor_t x_desc,
+                          size_t *work_space_size,
+                          size_t *reserve_space_size);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnRNNForward(cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
+                cudnnForwardMode_t forward_mode,
+                const int32_t device_sequence_lengths[],
+                cudnnRNNDataDescriptor_t x_desc, const void *x,
+                cudnnRNNDataDescriptor_t y_desc, void *y,
+                cudnnTensorDescriptor_t h_desc, const void *hx, void *hy,
+                cudnnTensorDescriptor_t c_desc, const void *cx, void *cy,
+                size_t weight_space_size, const void *weight_space,
+                size_t work_space_size, void *work_space,
+                size_t reserve_space_size, void *reserve_space);
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateTensorDescriptor(cudnnTensorDescriptor_t *tensor_desc);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
@@ -1004,6 +1044,11 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFilterNdDescriptor(
     int *rank, int dimensions[]);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetFilterSizeInBytes(
     const cudnnFilterDescriptor_t filter_desc, size_t *bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnReorderFilterAndBias(
+    cudnnHandle_t handle, const cudnnFilterDescriptor_t filter_desc,
+    cudnnReorderType_t reorder_type, const void *filter_data,
+    void *reordered_filter_data, int reorder_bias, const void *bias_data,
+    void *reordered_bias_data);
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateConvolutionDescriptor(cudnnConvolutionDescriptor_t *conv_desc);

@@ -159,6 +159,20 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemm_v2(cublasHandle_t handle,
                                                      const float *beta,
                                                      float *c,
                                                      int ldc);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasDgemm_v2(cublasHandle_t handle,
+                                                     cublasOperation_t transa,
+                                                     cublasOperation_t transb,
+                                                     int m,
+                                                     int n,
+                                                     int k,
+                                                     const double *alpha,
+                                                     const double *a,
+                                                     int lda,
+                                                     const double *b,
+                                                     int ldb,
+                                                     const double *beta,
+                                                     double *c,
+                                                     int ldc);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSaxpy_v2(cublasHandle_t handle,
                                                      int n,
                                                      const float *alpha,
@@ -313,6 +327,25 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemmStridedBatched(
     int ldc,
     long long int stride_c,
     int batch_count);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasDgemmStridedBatched(
+    cublasHandle_t handle,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int m,
+    int n,
+    int k,
+    const double *alpha,
+    const double *a,
+    int lda,
+    long long int stride_a,
+    const double *b,
+    int ldb,
+    long long int stride_b,
+    const double *beta,
+    double *c,
+    int ldc,
+    long long int stride_c,
+    int batch_count);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasStrsmBatched(
     cublasHandle_t handle,
     cublasSideMode_t side,
@@ -373,6 +406,7 @@ CUBLASAPI const char *CUBLASWINAPI cublasGetStatusString(cublasStatus_t status);
 #define cublasCreate cublasCreate_v2
 #define cublasDestroy cublasDestroy_v2
 #define cublasSgemm cublasSgemm_v2
+#define cublasDgemm cublasDgemm_v2
 #define cublasSaxpy cublasSaxpy_v2
 #define cublasSscal cublasSscal_v2
 #define cublasSgemv cublasSgemv_v2

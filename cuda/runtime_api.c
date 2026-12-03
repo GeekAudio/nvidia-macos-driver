@@ -1327,6 +1327,18 @@ cudaError_t CUDARTAPI cudaGraphDestroy(cudaGraph_t graph)
     DRIVER_GRAPH_CALL(cuGraphDestroy(graph));
 }
 
+cudaError_t CUDARTAPI cudaGraphClone(cudaGraph_t *clone, cudaGraph_t original_graph)
+{
+    DRIVER_GRAPH_CALL(cuGraphClone(clone, original_graph));
+}
+
+cudaError_t CUDARTAPI cudaGraphNodeFindInClone(cudaGraphNode_t *clone_node,
+                                               cudaGraphNode_t original_node,
+                                               cudaGraph_t cloned_graph)
+{
+    DRIVER_GRAPH_CALL(cuGraphNodeFindInClone(clone_node, original_node, cloned_graph));
+}
+
 cudaError_t CUDARTAPI cudaGraphAddEmptyNode(cudaGraphNode_t *node, cudaGraph_t graph,
                                             const cudaGraphNode_t *dependencies, size_t count)
 {

@@ -68,3 +68,27 @@ conjugate-transpose and null pivots. Build its host objects and the official
 cuBLAS ABI assertions with
 `cuda/tests/build_cublas_lu_batched_host_fixtures.sh` after setting the
 official CUDA 12.9 include-directory overrides described by that script.
+
+## Batched QR factorization
+
+`cublasSgeqrfBatched`, `cublasDgeqrfBatched`, `cublasCgeqrfBatched` and
+`cublasZgeqrfBatched` apply Householder QR to each column-major matrix in a
+device-resident `Aarray`. The device-resident `TauArray` contains one pointer
+per matrix, and each vector stores `min(m, n)` reflector coefficients. The
+host `info` scalar reports argument validation (`0` for valid parameters and
+the negative argument position for an invalid one); numerical rank is not
+reported by this API. Rank-deficient and all-zero matrices still receive a QR
+factorization with zero reflectors where appropriate.
+
+The sm_86 kernel launches one block per matrix, reads both pointer tables on
+the handle stream, and preserves column padding. Rebuild the four-entry fixture
+with:
+
+```sh
+cuda/kernels/cublas/rebuild_geqrf_batched.sh
+```
+
+The host fixture compiles against NVIDIA's official cuBLAS/CUDA headers and
+checks the exported ABI. The numerical client reconstructs Q and R for S/D/C/Z
+inputs, including rank-deficient and zero matrices, then verifies padding,
+zero-batch handling and invalid-argument positions.

@@ -512,6 +512,18 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasZtrsmBatched(
     cublasOperation_t trans, cublasDiagType_t diag, int m, int n,
     const cuDoubleComplex *alpha, const cuDoubleComplex *const Aarray[],
     int lda, cuDoubleComplex *const Barray[], int ldb, int batchCount);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgeqrfBatched(
+    cublasHandle_t handle, int m, int n, float *const Aarray[], int lda,
+    float *const TauArray[], int *info, int batchSize);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasDgeqrfBatched(
+    cublasHandle_t handle, int m, int n, double *const Aarray[], int lda,
+    double *const TauArray[], int *info, int batchSize);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasCgeqrfBatched(
+    cublasHandle_t handle, int m, int n, cuComplex *const Aarray[], int lda,
+    cuComplex *const TauArray[], int *info, int batchSize);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasZgeqrfBatched(
+    cublasHandle_t handle, int m, int n, cuDoubleComplex *const Aarray[], int lda,
+    cuDoubleComplex *const TauArray[], int *info, int batchSize);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasGemmStridedBatchedEx(
     cublasHandle_t handle,
     cublasOperation_t transa,

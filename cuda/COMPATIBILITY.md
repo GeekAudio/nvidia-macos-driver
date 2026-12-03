@@ -610,6 +610,15 @@ conjugate-transpose solves using the official header declarations. The
 complex regressions include pivoting and division at large and small scales.
 [Batched LU regression](tests/cublas_lu_batched_gpu.c)
 
+### cuBLAS batched QR
+
+S/D/C/Z `geqrfBatched` factors column-major matrices in place and stores
+the Householder scalars in the device vectors supplied through
+`TauArray`. The RTX 3080 test checks QR reconstruction against CPU
+references for full-rank, rank-deficient, and zero matrices, along with
+leading-dimension padding, zero batches, and argument diagnostics.
+[cuBLAS reference](https://docs.nvidia.com/cuda/archive/12.9.1/cublas/index.html#cublas-t-geqrfbatched) · [Batched QR regression](tests/cublas_geqrf_batched_gpu.c)
+
 ### cuDNN LayerNorm and RMSNorm forward
 
 The cuDNN Backend normalization descriptor accepts LayerNorm and RMSNorm
@@ -1240,9 +1249,9 @@ PyTorch CUDA objects and the Darwin linker for executables, dylibs and
 bundles. The ABI probe matches five `TensorBase::const_data_ptr` references
 against an Apple Clang C++ object. The patched PyTorch discovery probe loads
 the CUDA Runtime and cuDNN and verifies a 513-element GPU vector result.
-The link comparison over 348 fixed CUDA objects resolves six additional
-cuSOLVER references through complex LU factorization and solve. The
-comparison has 115 unresolved symbols remaining.
+The link comparison over 348 fixed CUDA objects resolves four cuBLAS
+batched QR references in addition to the six cuSOLVER complex LU references
+resolved earlier. The link still has 111 unresolved symbols.
 [Build and test](tests/pytorch-toolchain/README.md)
 
 ### PyTorch ATen Hardshrink

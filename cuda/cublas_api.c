@@ -6,6 +6,7 @@
 #include "cuda_subset.h"
 #include "kernels/cublas/strsm_batched_abi.h"
 #include "kernels/cublas/lu_batched_abi.h"
+#include "kernels/cublas/geqrf_batched_abi.h"
 #include "kernels/cublas/trsm_typed_abi.h"
 #include "kernels/cublas/reductions_abi.h"
 #include "kernels/cublas/reductions_double_abi.h"
@@ -48,6 +49,7 @@
 #define CUBLAS_DGETRS_BATCHED_KERNEL_NAME "nvk_cublas_dgetrs_batched"
 #define CUBLAS_CGETRS_BATCHED_KERNEL_NAME "nvk_cublas_cgetrs_batched"
 #define CUBLAS_ZGETRS_BATCHED_KERNEL_NAME "nvk_cublas_zgetrs_batched"
+#define CUBLAS_GEQRF_BATCHED_CUBIN_ENV "NVK_CUBLAS_GEQRF_BATCHED_CUBIN"
 #define CUBLAS_TRSM_TYPED_CUBIN_ENV "NVK_CUBLAS_TRSM_TYPED_CUBIN"
 #define CUBLAS_TRSM_S32_KERNEL_NAME "nvk_cublas_trsm_s32"
 #define CUBLAS_TRSM_D64_KERNEL_NAME "nvk_cublas_trsm_d64"
@@ -101,6 +103,8 @@ struct cublasContext {
     CUfunction dgetrs_batched;
     CUfunction cgetrs_batched;
     CUfunction zgetrs_batched;
+    CUmodule geqrf_batched_module;
+    CUfunction geqrf_batched[4];
     CUmodule trsm_typed_module;
     CUfunction trsm_s32;
     CUfunction trsm_d64;
@@ -769,6 +773,47 @@ find_strsm_batched_cubin(char *path, size_t capacity)
 }
 
 static bool
+find_geqrf_batched_cubin(char *path, size_t capacity)
+{
+    static const char *const relatives[] = {
+        "../cuda/kernels/cublas/geqrf_batched.sm_86.cubin",
+        "../kernels/cublas/geqrf_batched.sm_86.cubin",
+        "kernels/cublas/geqrf_batched.sm_86.cubin",
+        "../share/nvk-cuda/kernels/cublas/geqrf_batched.sm_86.cubin"
+    };
+    const char *override = getenv(CUBLAS_GEQRF_BATCHED_CUBIN_ENV);
+    Dl_info library_info;
+    char library_path[PATH_MAX];
+    char *slash;
+
+    if (override && override[0] != '\0') {
+        if (strlen(override) >= capacity)
+            return false;
+        memcpy(path, override, strlen(override) + 1);
+        return access(path, R_OK) == 0;
+    }
+
+    if (dladdr((const void *)(uintptr_t)cublasCreate_v2, &library_info) == 0 ||
+        !library_info.dli_fname || strlen(library_info.dli_fname) >= sizeof(library_path))
+        return false;
+    memcpy(library_path, library_info.dli_fname, strlen(library_info.dli_fname) + 1);
+    slash = strrchr(library_path, '/');
+    if (!slash)
+        return false;
+    *slash = '\0';
+
+    for (size_t index = 0; index < sizeof(relatives) / sizeof(relatives[0]); ++index) {
+        int length = snprintf(path, capacity, "%s/%s",
+                              library_path, relatives[index]);
+        if (length < 0 || (size_t)length >= capacity)
+            continue;
+        if (access(path, R_OK) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool
 find_trsm_typed_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
@@ -1040,6 +1085,38 @@ ensure_strsm_batched_kernel(cublasHandle_t handle)
 
     handle->strsm_module = module;
     handle->strsm_batched = function;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t
+ensure_geqrf_batched_kernels(cublasHandle_t handle)
+{
+    static const char *const entries[] = {
+        "nvk_cublas_sgeqrf_batched", "nvk_cublas_dgeqrf_batched",
+        "nvk_cublas_cgeqrf_batched", "nvk_cublas_zgeqrf_batched"
+    };
+    char cubin_path[PATH_MAX];
+    CUmodule module = NULL;
+    CUfunction functions[4] = {NULL, NULL, NULL, NULL};
+    CUresult result;
+
+    if (handle->geqrf_batched[0] && handle->geqrf_batched[1] &&
+        handle->geqrf_batched[2] && handle->geqrf_batched[3])
+        return CUBLAS_STATUS_SUCCESS;
+    if (!find_geqrf_batched_cubin(cubin_path, sizeof(cubin_path)))
+        return CUBLAS_STATUS_NOT_INITIALIZED;
+
+    result = cuModuleLoad(&module, cubin_path);
+    for (size_t index = 0; result == CUDA_SUCCESS && index < 4; ++index)
+        result = cuModuleGetFunction(&functions[index], module, entries[index]);
+    if (result != CUDA_SUCCESS) {
+        if (module)
+            (void)cuModuleUnload(module);
+        return map_driver_error(result);
+    }
+
+    handle->geqrf_batched_module = module;
+    memcpy(handle->geqrf_batched, functions, sizeof(functions));
     return CUBLAS_STATUS_SUCCESS;
 }
 
@@ -1426,6 +1503,14 @@ cublasDestroy_v2(cublasHandle_t candidate)
         handle->dgetrs_batched = NULL;
         handle->cgetrs_batched = NULL;
         handle->zgetrs_batched = NULL;
+    }
+
+    if (handle->geqrf_batched_module) {
+        CUresult result = cuModuleUnload(handle->geqrf_batched_module);
+        if (result != CUDA_SUCCESS)
+            return map_driver_error(result);
+        handle->geqrf_batched_module = NULL;
+        memset(handle->geqrf_batched, 0, sizeof(handle->geqrf_batched));
     }
 
     if (handle->trsm_typed_module) {
@@ -4588,6 +4673,164 @@ cublasStrsmBatched(cublasHandle_t candidate,
                                    (CUstream)handle->stream,
                                    kernel_parameters, NULL);
     return map_driver_error(driver_result);
+}
+
+static cublasStatus_t
+cublas_geqrf_batched_impl(cublasHandle_t candidate,
+                          int m,
+                          int n,
+                          const void *a_array,
+                          int lda,
+                          const void *tau_array,
+                          int *info,
+                          int batch_size,
+                          unsigned int type)
+{
+    cublasHandle_t handle = NULL;
+    cublasStatus_t status;
+    CUdeviceptr a_array_address = (CUdeviceptr)(uintptr_t)a_array;
+    CUdeviceptr tau_array_address = (CUdeviceptr)(uintptr_t)tau_array;
+    size_t pointer_array_bytes;
+    int max_grid_x = 0;
+    CUdevice device = 0;
+    nvk_cublas_geqrf_batched_params parameters;
+    void *kernel_parameters[1];
+    CUresult driver_result;
+
+    if (!info)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    *info = 0;
+    status = validate_handle(candidate, &handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+
+    if (m < 0) {
+        *info = -2;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (n < 0) {
+        *info = -3;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (lda < (m > 0 ? m : 1)) {
+        *info = -5;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (batch_size < 0) {
+        *info = -8;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (batch_size == 0 || m == 0 || n == 0)
+        return CUBLAS_STATUS_SUCCESS;
+    if (!a_array) {
+        *info = -4;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (!tau_array) {
+        *info = -6;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (type >= 4 || a_array_address % sizeof(CUdeviceptr) != 0 ||
+        !size_multiply((size_t)batch_size, sizeof(CUdeviceptr),
+                       &pointer_array_bytes) ||
+        !device_range_contains(a_array_address, pointer_array_bytes)) {
+        *info = -4;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (tau_array_address % sizeof(CUdeviceptr) != 0 ||
+        !device_range_contains(tau_array_address, pointer_array_bytes)) {
+        *info = -6;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+
+    driver_result = cuCtxGetDevice(&device);
+    if (driver_result != CUDA_SUCCESS)
+        return map_driver_error(driver_result);
+    driver_result = cuDeviceGetAttribute(&max_grid_x,
+                                         CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
+                                         device);
+    if (driver_result != CUDA_SUCCESS)
+        return map_driver_error(driver_result);
+    if (max_grid_x <= 0 || batch_size > max_grid_x) {
+        *info = -8;
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+
+    status = ensure_geqrf_batched_kernels(handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+
+    memset(&parameters, 0, sizeof(parameters));
+    parameters.a_array = (uint64_t)a_array_address;
+    parameters.tau_array = (uint64_t)tau_array_address;
+    parameters.m = (uint32_t)m;
+    parameters.n = (uint32_t)n;
+    parameters.lda = (uint32_t)lda;
+    parameters.batch_size = (uint32_t)batch_size;
+    kernel_parameters[0] = &parameters;
+
+    driver_result = cuLaunchKernel(handle->geqrf_batched[type],
+                                   (unsigned int)batch_size, 1, 1,
+                                   NVK_CUBLAS_GEQRF_BATCHED_THREADS, 1, 1,
+                                   0, (CUstream)handle->stream,
+                                   kernel_parameters, NULL);
+    return map_driver_error(driver_result);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasSgeqrfBatched(cublasHandle_t handle,
+                    int m,
+                    int n,
+                    float *const a_array[],
+                    int lda,
+                    float *const tau_array[],
+                    int *info,
+                    int batch_size)
+{
+    return cublas_geqrf_batched_impl(handle, m, n, a_array, lda, tau_array,
+                                     info, batch_size, 0);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasDgeqrfBatched(cublasHandle_t handle,
+                    int m,
+                    int n,
+                    double *const a_array[],
+                    int lda,
+                    double *const tau_array[],
+                    int *info,
+                    int batch_size)
+{
+    return cublas_geqrf_batched_impl(handle, m, n, a_array, lda, tau_array,
+                                     info, batch_size, 1);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasCgeqrfBatched(cublasHandle_t handle,
+                    int m,
+                    int n,
+                    cuComplex *const a_array[],
+                    int lda,
+                    cuComplex *const tau_array[],
+                    int *info,
+                    int batch_size)
+{
+    return cublas_geqrf_batched_impl(handle, m, n, a_array, lda, tau_array,
+                                     info, batch_size, 2);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasZgeqrfBatched(cublasHandle_t handle,
+                    int m,
+                    int n,
+                    cuDoubleComplex *const a_array[],
+                    int lda,
+                    cuDoubleComplex *const tau_array[],
+                    int *info,
+                    int batch_size)
+{
+    return cublas_geqrf_batched_impl(handle, m, n, a_array, lda, tau_array,
+                                     info, batch_size, 3);
 }
 
 static cublasStatus_t

@@ -82,6 +82,8 @@ DNN_ATTN_KERNEL = kernels/cudnn/multihead_attn_f32.sm_86.cubin
 DNN_ATTN_TRAINING_KERNEL = kernels/cudnn/mha_training_f32.sm_86.cubin
 DNN_B2B_CAUSAL_KERNEL = kernels/cudnn/b2b_causal_conv1d_f32.sm_86.cubin
 DNN_FFT_CAUSAL_KERNEL = kernels/cudnn/fft_causal_conv1d_f32.sm_86.cubin
+DNN_FFT_CAUSAL_BWD_KERNEL = kernels/cudnn/fft_causal_conv1d_backward_f32.sm_86.cubin
+DNN_BN_FINALIZE_KERNEL = kernels/cudnn/bn_finalize_f32.sm_86.cubin
 DNN_CTC_KERNEL = kernels/cudnn/ctc_f32.sm_86.cubin
 DNN_RNN_LSTM_KERNEL = kernels/cudnn/rnn_lstm_f32.sm_86.cubin
 DNN_RNN_TANH_KERNEL = kernels/cudnn/rnn_tanh_f32.sm_86.cubin
@@ -109,6 +111,7 @@ DNN_SOURCES += cudnn_attn.c cudnn_attn_training.c
 DNN_SOURCES += cudnn_rnn_execute.c cudnn_rnn_backward_execute.c
 DNN_SOURCES += cudnn_subquadratic_ops.c cudnn_b2b_causal_conv1d_fwd.c
 DNN_SOURCES += cudnn_fft_causal_conv1d_fwd.c
+DNN_SOURCES += cudnn_fft_causal_conv1d_bwd.c cudnn_legacy_fusedops.c
 DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h include/library_types.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/pointwise_abi.h kernels/cudnn/batchnorm_inference_f32_abi.h kernels/cudnn/batchnorm_training_f32_abi.h kernels/cudnn/batchnorm_graph_f32_abi.h kernels/cudnn/norm_forward_abi.h kernels/cudnn/tensor_fill_f32_abi.h kernels/cudnn/tensor_update_f32_abi.h kernels/cudnn/op_tensor_f32_abi.h kernels/cudnn/sdpa_forward_abi.h kernels/cudnn/sdpa_backward_abi.h kernels/cudnn/norm_backward_abi.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
 DNN_HEADERS += kernels/cudnn/transform_tensor_abi.h kernels/cudnn/lrn_f32_abi.h kernels/cudnn/reduce_f32_abi.h
 DNN_HEADERS += kernels/cudnn/dropout_f32_abi.h kernels/cudnn/im2col_f32_abi.h
@@ -121,6 +124,8 @@ DNN_HEADERS += include/cudnn_attn.h kernels/cudnn/multihead_attn_f32_abi.h
 DNN_HEADERS += cudnn_attn_training_internal.h kernels/cudnn/mha_training_f32_abi.h
 DNN_HEADERS += include/cudnn_subquadratic_ops.h kernels/cudnn/b2b_causal_conv1d_f32_abi.h
 DNN_HEADERS += include/cudnn_fft_causal_conv1d.h kernels/cudnn/fft_causal_conv1d_f32_abi.h
+DNN_HEADERS += include/cudnn_fft_causal_conv1d_backward.h kernels/cudnn/fft_causal_conv1d_backward_f32_abi.h
+DNN_HEADERS += kernels/cudnn/bn_finalize_f32_abi.h
 DNN_HEADERS += include/cudnn_gnn_mha_gat_v2_backward.h kernels/cudnn/gnn_mha_gat_v2_backward_f32_abi.h
 DNN_HEADERS += kernels/cudnn/ctc_f32_abi.h
 DNN_HEADERS += kernels/cudnn/rnn_lstm_f32_abi.h
@@ -160,6 +165,7 @@ all: $(OUT)/cublas_complex_gemv_gpu $(OUT)/cudnn_gnn_mha_gat_backward_cuda
 all: $(OUT)/cusolver_complex_geqrf_gpu
 all: $(OUT)/cuda_graph_exec_kernel_params $(OUT)/cuda_graph_exec_event_setters $(OUT)/cublas_trsm_typed_gpu $(OUT)/cusolver_complex_ungqr_gpu
 all: $(OUT)/cudnn_fft_causal_conv1d_gpu $(OUT)/cusparse_bsrmm_gpu $(OUT)/cusparse_csrgeam2_gpu
+all: $(OUT)/cudnn_fft_causal_conv1d_backward_gpu $(OUT)/cudnn_legacy_fusedops_bn_finalize_gpu
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
 all: $(OUT)/graph_memory $(OUT)/memory_pools $(OUT)/device_max_allocation_size $(OUT)/cusparse_spmv $(OUT)/cusparse_spmm $(OUT)/cusolver_cholesky $(OUT)/cusolver_lu $(OUT)/device_reset $(OUT)/cuda_graph
@@ -648,6 +654,14 @@ $(OUT)/cudnn_fft_causal_conv1d_gpu: tests/cudnn_fft_causal_conv1d_gpu.c tests/cu
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcudnn $(LDFLAGS) -o "$@"
 
+$(OUT)/cudnn_fft_causal_conv1d_backward_gpu: tests/cudnn_fft_causal_conv1d_backward_gpu.c tests/cudnn_fft_causal_conv1d_backward_cpu_oracle.c $(DNN_HEADERS) $(OUT)/libcudnn.dylib $(OUT)/libcudart.dylib $(DNN_FFT_CAUSAL_BWD_KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcudart -lcudnn $(LDFLAGS) -o "$@"
+
+$(OUT)/cudnn_legacy_fusedops_bn_finalize_gpu: tests/cudnn_legacy_fusedops_bn_finalize_gpu.c $(DNN_HEADERS) $(OUT)/libcudnn.dylib $(OUT)/libcudart.dylib $(DNN_BN_FINALIZE_KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Wno-deprecated-declarations -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcudart -lcudnn $(LDFLAGS) -o "$@"
+
 $(DNN_POOLING_KERNEL): POOLING_FIXTURE = pooling
 $(DNN_RESAMPLE_KERNEL): POOLING_FIXTURE = resample
 $(DNN_RESAMPLE3D_KERNEL): POOLING_FIXTURE = resample3d
@@ -849,6 +863,8 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap
 	NVK_CUDNN_ATTN_F32_CUBIN="$(abspath $(DNN_ATTN_KERNEL))" NVK_CUDNN_MHA_TRAINING_F32_CUBIN="$(abspath $(DNN_ATTN_TRAINING_KERNEL))" "$(OUT)/cudnn_mha_training_f32_gpu_regression"
 	NVK_CUDNN_B2B_CAUSAL_CONV1D_CUBIN="$(abspath $(DNN_B2B_CAUSAL_KERNEL))" "$(OUT)/cudnn_b2b_causal_conv1d_gpu"
 	NVK_CUDNN_FFT_CAUSAL_CONV1D_CUBIN="$(abspath $(DNN_FFT_CAUSAL_KERNEL))" NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/cudnn_fft_causal_conv1d_gpu"
+	NVK_CUDNN_FFT_CAUSAL_CONV1D_BWD_CUBIN="$(abspath $(DNN_FFT_CAUSAL_BWD_KERNEL))" NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/cudnn_fft_causal_conv1d_backward_gpu"
+	NVK_CUDNN_BN_FINALIZE_CUBIN="$(abspath $(DNN_BN_FINALIZE_KERNEL))" "$(OUT)/cudnn_legacy_fusedops_bn_finalize_gpu"
 	NVK_CUDNN_CTC_CUBIN="$(abspath $(DNN_CTC_KERNEL))" "$(OUT)/cudnn_ctc_gpu_regression"
 	NVK_CUDNN_CAUSAL_CONV1D_CUBIN="$(abspath $(DNN_CAUSAL_CONV_KERNEL))" "$(OUT)/cudnn_causal_conv1d_gpu_regression"
 	NVK_CUDNN_CAUSAL_CONV1D_NWH_CUBIN="$(abspath $(DNN_CAUSAL_CONV_NWH_KERNEL))" "$(OUT)/cudnn_causal_conv1d_nwh_gpu_regression"

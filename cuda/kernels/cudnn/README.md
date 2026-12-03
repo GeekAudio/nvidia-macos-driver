@@ -287,3 +287,27 @@ Run `./cuda/kernels/cudnn/rebuild-sdpa-backward.sh` to reproduce the
 PTX 7.1 and sm_86 images with LLVM NVPTX and nvJitLink. The SDK verifies
 all three entry ABIs. `NVK_CUDNN_SDPA_BACKWARD_CUBIN` overrides the
 bundled image for local testing.
+## Legacy FusedOps BN finalize inference
+
+The legacy `cudnnFusedOps*` compatibility surface exports the 12 lifecycle
+functions declared by cuDNN 9.28.1. This implementation currently creates a
+plan only for `CUDNN_FUSED_BN_FINALIZE_STATISTICS_INFERENCE`. It accepts FP32
+rank-4 or rank-5 per-channel tensors in spatial or spatial-persistent mode,
+with independently optional output scale and bias tensors and zero workspace.
+For each channel, it computes `eqscale = scale / sqrt(variance + epsilon)` and
+`eqbias = bias - mean * eqscale`, where epsilon must be at least the official
+minimum (zero in cuDNN 9.28.1). A null output parameter suppresses only that
+output; a null const parameter selects the API's documented default.
+
+`build_bn_finalize_f32_ptx.sh` uses the repository LLVM NVPTX pipeline, and
+`build_bn_finalize_f32_cubin.sh` links the PTX into an sm_86 cubin with the
+project `ptxjit` worker and nvJitLink. `verify_bn_finalize_f32.sh` checks the
+entry ABI and rejects PTX local/stack storage. The static fixture compiles
+against the official header and runs a CPU numerical oracle. The executable
+GPU fixture is `tests/run_cudnn_legacy_fusedops_bn_finalize_gpu.sh`; GPU
+execution remains a separate validation gate.
+
+| File | SHA-256 |
+| --- | --- |
+| `bn_finalize_f32.ptx` | `da842c5b71e9019bc033b668c7957d5d333d2b3326421c066c4ebd153e05c0a4` |
+| `bn_finalize_f32.sm_86.cubin` | `66467f7a4dd5c38ff3297f67a49401bc2797ccc494acf18a41a3bbaa58948662` |

@@ -738,7 +738,16 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 219 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. Broader legacy attention and RNN configurations, fused operations and FFT causal Conv1d backward remain open. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 232 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The seven pending exports belong to dynamic RNN building, folded-convolution descriptors, divisive normalization and long FFT causal Conv1d. The following sections describe operation, type and layout coverage. [Export audit](tests/audit-cudnn-exports.py)
+
+The 12 legacy FusedOps entry points support the plan and parameter-pack
+lifecycle for `CUDNN_FUSED_BN_FINALIZE_STATISTICS_INFERENCE`. The RTX 3080
+fixture compiled with the official headers covers spatial and
+spatial-persistent FP32 per-channel tensors, rank-4 and rank-5 strided
+layouts, independently optional scale and bias outputs, and error paths.
+The operation runs on the handle's stream and requires zero caller
+workspace. Other FusedOps operations remain open.
+[FusedOps GPU regression](tests/cudnn_legacy_fusedops_bn_finalize_gpu.c)
 
 `cudnnBackendPopulateCudaGraph` records a finalized plan into an empty CUDA
 graph. `cudnnBackendUpdateCudaGraph` replaces captured pointers for the same
@@ -853,7 +862,11 @@ RTX 3080 tests checked all eight widths, a multichannel two-stream case,
 and CUDA Graph replay after module and plan initialization. Initialize the
 module and required plan outside capture. Scratch is allocated and released
 in stream order.
-[FFT causal Conv1d regression](tests/cudnn_fft_causal_conv1d_gpu.c)
+The medium FP32 backward overwrites both the input and filter gradients.
+The RTX 3080 fixture built with the official headers checks a multichannel
+case against a CPU oracle, all seven filter widths from 128 through 8,192,
+and both cold-capture rejection and warm-plan replay.
+[Forward regression](tests/cudnn_fft_causal_conv1d_gpu.c) · [Backward regression](tests/cudnn_fft_causal_conv1d_backward_gpu.c) · [NVIDIA FFT causal Conv1d](https://docs.nvidia.com/cudnn/operations/FFTCausalConv1d/)
 
 Legacy RNN descriptor creation, configuration, clip settings and queries
 support host-side metadata for FP16, FP32 and FP64 data descriptors.

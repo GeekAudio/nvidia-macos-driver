@@ -555,7 +555,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 131 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. ADV, GNN and subquadratic component functions are unimplemented in this snapshot. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 141 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The supported data types, layouts, algorithms and operation graphs for those functions are documented here. The ADV exports manage sequence layout metadata. RNN, GNN and subquadratic execution remain outside this snapshot. [Export audit](tests/audit-cudnn-exports.py)
 
 The legacy tensor transform supports rank-4 FP32, FP16 and BF16 with independent strides and alpha/beta scaling. Cross-channel LRN runs FP32 rank-4 forward and backward with independently padded layouts and odd or even windows. FP32 rank-4 fused convolution uses `IMPLICIT_GEMM` and ReLU with either a separate residual or a residual that aliases the output. NVIDIA cuDNN Frontend tests also exercise Backend TANH, SIGMOID, ELU and SWISH with mixed storage. [Tensor transform](tests/cudnn_transform_tensor.c) · [LRN](tests/cudnn_lrn_reference.c) · [Fused convolution](tests/cudnn_convolution_bias_activation.c) · [Frontend](tests/cudnn_frontend.cpp)
 
@@ -564,6 +564,10 @@ FP32 ReduceTensor supports rank-4/5 ADD, MUL, MIN, MAX, AMAX, AVG, NORM1 and NOR
 Legacy Dropout supports FP32 rank-4/5 tensors with independent strides, forward mask generation, backward mask reuse and restoring the SDK's RNG state. Saved state and reserve-space buffers use an SDK-specific format. The RTX 3080 regression verifies 756 elements with padded strides, stream switching, state restoration, zero probability and buffer guards. The legacy path rejects CUDA Graph capture before submitting work. [Dropout test](tests/cudnn_dropout.c)
 
 BatchNorm Ex training and backward support `CUDNN_BATCHNORM_OPS_BN` for rank-4 FP32 tensors. This implementation uses the existing training kernels with zero workspace and zero reserve space. RTX 3080 checks include the three size queries, forward output, running statistics, and input, scale and bias gradients. Fused activation and residual modes remain outside this implementation. [BatchNorm Ex test](tests/cudnn_batchnorm_ex.c)
+
+The tensor transform descriptor stores layouts and transform parameters for ranks 3–8. `cudnnInitTransformDest` builds a packed rank-4 output descriptor. `cudnnTransformTensorEx` supports FP32 rank-4 zero padding and cropping with alpha=1 and beta=0; the no-padding path uses the existing tensor transform. RTX 3080 tests covered mixed padding and cropping, independent strides, scaling and rejection of invalid calls before writes. Folding factors greater than 1 remain unsupported. Negative padding implements SDK cropping and still needs a vendor-library comparison. [Tensor transform Ex test](tests/cudnn_transform_tensor_ex.c)
+
+The four sequence descriptor functions run on the host and round-trip the four-axis layout and batch-major lengths. The regression runs with an invalid renderer path and checks that invalid lengths and duplicate axes leave the descriptor intact. [Sequence descriptor test](tests/cudnn_seq_data.c)
 
 `cudnnGetTensorSizeInBytes` returns the address span of a configured FP32 tensor, including gaps between rows or channels. `cudnnSetTensor4dDescriptorEx` checks the dimensions and strides before changing the descriptor. Softmax forward and backward passed with tight and padded NHWC layouts.
 

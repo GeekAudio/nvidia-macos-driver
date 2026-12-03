@@ -9,6 +9,7 @@ ALLOW_DIRTY=0
 RENDERER_ARCHIVE=
 RENDERER_BUILD_DIR=
 RENDERER_PROVENANCE=
+RENDERER_SOURCE_DIR=
 RENDERER_ARCHIVE_SHA256=e59b3183c53c9946fd123613bb06536a4a5c587120cb5383e62db6f1f672e4a1
 RENDERER_MEMBER=pkgroot/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib
 RENDERER_MEMBER_SHA256=90913f3c71aebe0648bdc6c69932bd4baf64a436edb528ac2c8f87fa568d0ff2
@@ -18,7 +19,8 @@ usage() {
     cat <<'EOF'
 Usage: cuda/package-sdk.sh [--build-dir DIR] [--output-dir DIR] [--allow-dirty]
                            [--renderer-archive NULLMOTH-3.1.tar.gz]
-                           [--renderer-build-dir OUT --renderer-provenance FILE]
+                           [--renderer-build-dir OUT --renderer-provenance FILE
+                            [--renderer-source-dir DRIVER_CHECKOUT]]
 
 Package an already-built x86_64 NVK CUDA compatibility SDK without building
 the driver, fetching tools, or running GPU tests. Dirty SDK inputs need the
@@ -26,6 +28,7 @@ explicit --allow-dirty option and receive a unique dirty revision suffix.
 The optional renderer archive must be the verified NullMoth v3.1 release.
 The self-built renderer form accepts a build/build_nvk.sh output directory
 and a local provenance file with exact binary hashes and hardware-test gates.
+Use --renderer-source-dir when the renderer was built from a separate checkout.
 EOF
 }
 
@@ -68,6 +71,15 @@ while (($#)); do
             RENDERER_PROVENANCE=$2
             shift 2
             ;;
+        --renderer-source-dir)
+            (($# >= 2)) || { usage >&2; exit 2; }
+            [[ -z $RENDERER_SOURCE_DIR ]] || {
+                printf 'package-sdk.sh: only one --renderer-source-dir may be supplied\n' >&2
+                exit 2
+            }
+            RENDERER_SOURCE_DIR=$2
+            shift 2
+            ;;
         --allow-dirty)
             ALLOW_DIRTY=1
             shift
@@ -91,6 +103,10 @@ fi
 if [[ -n $RENDERER_BUILD_DIR && -z $RENDERER_PROVENANCE ]] ||
    [[ -z $RENDERER_BUILD_DIR && -n $RENDERER_PROVENANCE ]]; then
     printf 'package-sdk.sh: --renderer-build-dir and --renderer-provenance must be supplied together\n' >&2
+    exit 2
+fi
+if [[ -n $RENDERER_SOURCE_DIR && -z $RENDERER_BUILD_DIR ]]; then
+    printf 'package-sdk.sh: --renderer-source-dir requires --renderer-build-dir\n' >&2
     exit 2
 fi
 
@@ -139,6 +155,10 @@ self_renderer_test_report_sha256=
 self_renderer_virtual52_cubin=
 if [[ -n $RENDERER_BUILD_DIR ]]; then
     RENDERER_BUILD_DIR=$(resolve_directory "$RENDERER_BUILD_DIR") || fail 'renderer build directory does not exist'
+    RENDERER_SOURCE_DIR=$(resolve_directory "${RENDERER_SOURCE_DIR:-$REPO_ROOT}") ||
+        fail 'renderer source directory does not exist'
+    [[ $(git -C "$RENDERER_SOURCE_DIR" rev-parse --show-toplevel) == "$RENDERER_SOURCE_DIR" ]] ||
+        fail 'renderer source directory must be the root of its checkout'
     RENDERER_PROVENANCE=$(resolve_file "$RENDERER_PROVENANCE") || fail 'renderer provenance path does not resolve'
     [[ -f $RENDERER_PROVENANCE && ! -L $RENDERER_PROVENANCE ]] ||
         fail "renderer provenance is missing or not a regular file: $RENDERER_PROVENANCE"
@@ -387,7 +407,9 @@ required_build_files=(
     cudnn_softmax
     cudnn_activation
     cudnn_metadata
+    cudnn_seq_data
     cudnn_transform_tensor
+    cudnn_transform_tensor_ex
     cudnn_lrn_reference
     cudnn_reduce
     cudnn_dropout
@@ -467,10 +489,11 @@ copy_source() {
     local source=$1
     local destination=$2
     local mode=${3:-644}
-    [[ -f $REPO_ROOT/$source && ! -L $REPO_ROOT/$source ]] ||
-        fail "missing or non-regular SDK input: $source"
+    local source_dir=${4:-$REPO_ROOT}
+    [[ -f $source_dir/$source && ! -L $source_dir/$source ]] ||
+        fail "missing or non-regular source input: $source"
     mkdir -p "$(dirname "$package_root/$destination")"
-    install -m "$mode" "$REPO_ROOT/$source" "$package_root/$destination"
+    install -m "$mode" "$source_dir/$source" "$package_root/$destination"
 }
 
 for name in "${required_build_files[@]}"; do
@@ -549,7 +572,9 @@ copy_source cuda/tests/cudnn_sdpa.cpp tests/cudnn_sdpa.cpp
 copy_source cuda/tests/cudnn_softmax.c tests/cudnn_softmax.c
 copy_source cuda/tests/cudnn_activation.c tests/cudnn_activation.c
 copy_source cuda/tests/cudnn_metadata.c tests/cudnn_metadata.c
+copy_source cuda/tests/cudnn_seq_data.c tests/cudnn_seq_data.c
 copy_source cuda/tests/cudnn_transform_tensor.c tests/cudnn_transform_tensor.c
+copy_source cuda/tests/cudnn_transform_tensor_ex.c tests/cudnn_transform_tensor_ex.c
 copy_source cuda/tests/cudnn_lrn_reference.c tests/cudnn_lrn_reference.c
 copy_source cuda/tests/cudnn_lrn_abi.c tests/cudnn_lrn_abi.c
 copy_source cuda/tests/cudnn_reduce.c tests/cudnn_reduce.c
@@ -564,6 +589,8 @@ copy_source cuda/tests/device_va_guard.c tests/device_va_guard.c
 copy_source cuda/tests/device_max_allocation_size.c tests/device_max_allocation_size.c
 copy_source cuda/tests/host_register.c tests/host_register.c
 copy_source cuda/cudnn_api.c cuda/cudnn_api.c
+copy_source cuda/cudnn_seq_data.c cuda/cudnn_seq_data.c
+copy_source cuda/cudnn_transform_ex.c cuda/cudnn_transform_ex.c
 copy_source cuda/cudnn_lrn.c cuda/cudnn_lrn.c
 copy_source cuda/cudnn_reduce.c cuda/cudnn_reduce.c
 copy_source cuda/cudnn_dropout.c cuda/cudnn_dropout.c
@@ -970,30 +997,30 @@ include_self_built_renderer() {
         "$package_root/renderer/source" \
         "$package_root/renderer/tests"
 
-    git -C "$REPO_ROOT" cat-file -e "$self_renderer_source_revision^{commit}" ||
+    git -C "$RENDERER_SOURCE_DIR" cat-file -e "$self_renderer_source_revision^{commit}" ||
         fail "renderer source revision is absent from this checkout: $self_renderer_source_revision"
-    source_dirty_inputs=$(git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=all \
+    source_dirty_inputs=$(git -C "$RENDERER_SOURCE_DIR" status --porcelain=v1 --untracked-files=all \
         --ignore-submodules=all -- build/build_nvk.sh nvk/ LICENSE licenses/nvk-rust-crates.txt)
     [[ -z $source_dirty_inputs ]] || fail 'renderer provenance says clean, but NVK source inputs are dirty'
-    actual=$(shasum -a 256 "$REPO_ROOT/build/build_nvk.sh" | awk '{print $1}')
+    actual=$(shasum -a 256 "$RENDERER_SOURCE_DIR/build/build_nvk.sh" | awk '{print $1}')
     [[ $actual == "$self_renderer_builder_sha256" ]] || fail 'build/build_nvk.sh SHA-256 does not match renderer provenance'
-    source_revision_sha=$(git -C "$REPO_ROOT" show "$self_renderer_source_revision:build/build_nvk.sh" | shasum -a 256 | awk '{print $1}')
+    source_revision_sha=$(git -C "$RENDERER_SOURCE_DIR" show "$self_renderer_source_revision:build/build_nvk.sh" | shasum -a 256 | awk '{print $1}')
     [[ $source_revision_sha == "$self_renderer_builder_sha256" ]] || fail 'renderer builder does not match the recorded source revision'
-    actual=$(shasum -a 256 "$REPO_ROOT/LICENSE" | awk '{print $1}')
-    license_revision_sha=$(git -C "$REPO_ROOT" show "$self_renderer_source_revision:LICENSE" | shasum -a 256 | awk '{print $1}')
+    actual=$(shasum -a 256 "$RENDERER_SOURCE_DIR/LICENSE" | awk '{print $1}')
+    license_revision_sha=$(git -C "$RENDERER_SOURCE_DIR" show "$self_renderer_source_revision:LICENSE" | shasum -a 256 | awk '{print $1}')
     [[ $actual == "$license_revision_sha" ]] || fail 'NullMoth PolyForm license differs from the recorded source revision'
 
     IFS= read -r mesa_base < "$RENDERER_BUILD_DIR/source-inputs.txt" || fail 'empty renderer source-inputs.txt'
     [[ $mesa_base =~ ^[0-9a-f]{40}$ ]] || fail 'source-inputs.txt must begin with the full Mesa base commit'
-    [[ $(cat "$REPO_ROOT/nvk/MESA_BASE") == "$mesa_base" ]] || fail 'Mesa base differs from the source-inputs manifest'
-    [[ $(git -C "$REPO_ROOT" show "$self_renderer_source_revision:nvk/MESA_BASE") == "$mesa_base" ]] ||
+    [[ $(cat "$RENDERER_SOURCE_DIR/nvk/MESA_BASE") == "$mesa_base" ]] || fail 'Mesa base differs from the source-inputs manifest'
+    [[ $(git -C "$RENDERER_SOURCE_DIR" show "$self_renderer_source_revision:nvk/MESA_BASE") == "$mesa_base" ]] ||
         fail 'Mesa base does not match the recorded source revision'
-    copy_source build/build_nvk.sh renderer/source/build/build_nvk.sh 755
-    copy_source nvk/MESA_BASE renderer/source/nvk/MESA_BASE
-    actual=$(shasum -a 256 "$REPO_ROOT/nvk/WARNINGS" | awk '{print $1}')
-    source_revision_sha=$(git -C "$REPO_ROOT" show "$self_renderer_source_revision:nvk/WARNINGS" | shasum -a 256 | awk '{print $1}')
+    copy_source build/build_nvk.sh renderer/source/build/build_nvk.sh 755 "$RENDERER_SOURCE_DIR"
+    copy_source nvk/MESA_BASE renderer/source/nvk/MESA_BASE 644 "$RENDERER_SOURCE_DIR"
+    actual=$(shasum -a 256 "$RENDERER_SOURCE_DIR/nvk/WARNINGS" | awk '{print $1}')
+    source_revision_sha=$(git -C "$RENDERER_SOURCE_DIR" show "$self_renderer_source_revision:nvk/WARNINGS" | shasum -a 256 | awk '{print $1}')
     [[ $actual == "$source_revision_sha" ]] || fail 'NVK warning ceiling differs from the recorded source revision'
-    copy_source nvk/WARNINGS renderer/source/nvk/WARNINGS
+    copy_source nvk/WARNINGS renderer/source/nvk/WARNINGS 644 "$RENDERER_SOURCE_DIR"
 
     local first=1
     while IFS= read -r line || [[ -n $line ]]; do
@@ -1007,20 +1034,20 @@ include_self_built_renderer() {
         source_path=${BASH_REMATCH[2]}
         [[ $source_path == nvk/* && $source_path != *../* && $source_path != */.. ]] ||
             fail "source-inputs path is outside nvk/: $source_path"
-        [[ -f $REPO_ROOT/$source_path && ! -L $REPO_ROOT/$source_path ]] ||
+        [[ -f $RENDERER_SOURCE_DIR/$source_path && ! -L $RENDERER_SOURCE_DIR/$source_path ]] ||
             fail "renderer source input is missing or not regular: $source_path"
-        actual=$(shasum -a 256 "$REPO_ROOT/$source_path" | awk '{print $1}')
+        actual=$(shasum -a 256 "$RENDERER_SOURCE_DIR/$source_path" | awk '{print $1}')
         [[ $actual == "$expected" ]] || fail "source input SHA-256 differs from source-inputs.txt: $source_path"
-        source_revision_sha=$(git -C "$REPO_ROOT" show "$self_renderer_source_revision:$source_path" | shasum -a 256 | awk '{print $1}')
+        source_revision_sha=$(git -C "$RENDERER_SOURCE_DIR" show "$self_renderer_source_revision:$source_path" | shasum -a 256 | awk '{print $1}')
         [[ $source_revision_sha == "$expected" ]] || fail "source input differs from the recorded git revision: $source_path"
-        copy_source "$source_path" "renderer/source/$source_path"
+        copy_source "$source_path" "renderer/source/$source_path" 644 "$RENDERER_SOURCE_DIR"
     done < "$RENDERER_BUILD_DIR/source-inputs.txt"
     ((first == 0)) || fail 'source-inputs.txt has no Mesa base commit'
 
     actual=$(shasum -a 256 "$RENDERER_BUILD_DIR/nvk-rust-crates.txt" | awk '{print $1}')
-    source_revision_sha=$(git -C "$REPO_ROOT" show "$self_renderer_source_revision:licenses/nvk-rust-crates.txt" | shasum -a 256 | awk '{print $1}')
+    source_revision_sha=$(git -C "$RENDERER_SOURCE_DIR" show "$self_renderer_source_revision:licenses/nvk-rust-crates.txt" | shasum -a 256 | awk '{print $1}')
     [[ $actual == "$source_revision_sha" ]] || fail 'build NAK Rust-crate license list differs from the recorded source revision'
-    cmp -s "$RENDERER_BUILD_DIR/nvk-rust-crates.txt" "$REPO_ROOT/licenses/nvk-rust-crates.txt" ||
+    cmp -s "$RENDERER_BUILD_DIR/nvk-rust-crates.txt" "$RENDERER_SOURCE_DIR/licenses/nvk-rust-crates.txt" ||
         fail 'build NAK Rust-crate license list differs from the checked-in license list'
 
     actual=$(shasum -a 256 "$raw_renderer" | awk '{print $1}')
@@ -1063,7 +1090,7 @@ include_self_built_renderer() {
     install -m 644 "$RENDERER_BUILD_DIR/BUILD.txt" "$package_root/renderer/BUILD.txt"
     install -m 644 "$RENDERER_BUILD_DIR/nvk-rust-crates.txt" "$package_root/renderer/licenses/nvk-rust-crates.txt"
     install -m 644 "$RENDERER_BUILD_DIR/mesa/docs/license.rst" "$package_root/renderer/licenses/Mesa-license.rst"
-    copy_source LICENSE renderer/licenses/NullMoth-LICENSE-PolyForm-Noncommercial-1.0.0.txt
+    copy_source LICENSE renderer/licenses/NullMoth-LICENSE-PolyForm-Noncommercial-1.0.0.txt 644 "$RENDERER_SOURCE_DIR"
     install -m 755 "$self_renderer_virtual52_cubin" "$package_root/renderer/tests/virtual52-sm86.cubin"
     install -m 644 "$self_renderer_test_report" "$package_root/renderer/tests/GPU-TESTS.txt"
     verify_sha256 "$package_root/renderer/tests/virtual52-sm86.cubin" "$self_renderer_virtual52_sha256"
@@ -1806,7 +1833,9 @@ From this extracted directory, run:
   ./bin/cudnn_op_tensor
   ./bin/cudnn_tensor_utilities
   ./bin/cudnn_metadata
+  ./bin/cudnn_seq_data
   ./bin/cudnn_transform_tensor
+  ./bin/cudnn_transform_tensor_ex
   ./bin/cudnn_lrn_reference
   ./bin/cudnn_reduce
   ./bin/cudnn_dropout
@@ -2525,7 +2554,9 @@ for relative_file in \
     bin/cudnn_softmax \
     bin/cudnn_activation \
     bin/cudnn_metadata \
+    bin/cudnn_seq_data \
     bin/cudnn_transform_tensor \
+    bin/cudnn_transform_tensor_ex \
     bin/cudnn_lrn_reference \
     bin/cudnn_reduce \
     bin/cudnn_dropout \
@@ -2584,7 +2615,9 @@ for relative_file in \
     tests/cudnn_softmax.c \
     tests/cudnn_activation.c \
     tests/cudnn_metadata.c \
+    tests/cudnn_seq_data.c \
     tests/cudnn_transform_tensor.c \
+    tests/cudnn_transform_tensor_ex.c \
     tests/cudnn_lrn_reference.c \
     tests/cudnn_reduce.c \
     tests/cudnn_dropout.c \

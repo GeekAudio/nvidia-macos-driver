@@ -92,3 +92,29 @@ The host fixture compiles against NVIDIA's official cuBLAS/CUDA headers and
 checks the exported ABI. The numerical client reconstructs Q and R for S/D/C/Z
 inputs, including rank-deficient and zero matrices, then verifies padding,
 zero-batch handling and invalid-argument positions.
+
+## Batched least-squares solve
+
+`cublasS/D/C/ZgelsBatched` support non-transposed overdetermined systems
+(`m >= n`). The device pointer tables contain column-major `Aarray` and
+`Carray` matrices. Each `Carray` matrix is input/output: its leading `n` rows
+receive the solution and its remaining `m-n` rows contain the transformed
+residual. `Aarray` is overwritten with the Householder QR factors. The host
+`info` output reports argument validation; optional device `devInfoArray`
+reports the one-based first zero diagonal in each `R` factor. A deficient
+system skips triangular division and leaves the transformed right-hand side
+available for diagnosis.
+
+The sm_86 implementation fuses QR, application of `Q^H` to every right-hand
+side, rank detection and triangular back substitution in one block per batch
+matrix. It accepts a null `devInfoArray`, handles `nrhs == 0`, and clears
+`devInfoArray` for zero-column systems. Rebuild and ABI-check all four entries
+with:
+
+```sh
+cuda/kernels/cublas/rebuild_gels_batched.sh
+```
+
+The GPU fixture compares real and complex least-squares solutions and residual
+norms for S/D/C/Z, checks rank-deficiency reporting and padding, and validates
+the host ABI against NVIDIA's official headers.

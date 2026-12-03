@@ -304,6 +304,7 @@ NVK_DEVICE void cublas_geqrf_batched_complex(
     }
 }
 
+#ifndef NVK_CUBLAS_GELS_ONLY
 extern "C" __global__ void nvk_cublas_sgeqrf_batched(
     nvk_cublas_geqrf_batched_params params) {
     cublas_geqrf_batched_real<float>(params);
@@ -320,3 +321,4 @@ extern "C" __global__ void nvk_cublas_zgeqrf_batched(
     nvk_cublas_geqrf_batched_params params) {
     cublas_geqrf_batched_complex<cuDoubleComplex>(params);
 }
+#endif

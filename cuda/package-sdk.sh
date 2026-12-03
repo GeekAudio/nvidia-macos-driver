@@ -381,6 +381,7 @@ required_build_files=(
     cublas_gemm_batched_ex
     cublas_strsm_batched
     cublas_geqrf_batched_gpu
+    cublas_gels_batched_gpu
     cublas_dgemm_double_gpu
     cublas_complex_gemm_gpu
     cublas_vectors
@@ -492,6 +493,7 @@ required_build_files=(
     cusparse_csrgeam2_gpu
     cusparse_bsrmm_gpu
     cusparse_bsrsv2_gpu
+    cusparse_bsrsv2_complex_gpu
     cusparse_bsrsv2_oracle_test
     cusparse_legacy_sort_gpu
     cusparse_legacy_csr_sort_gpu
@@ -614,6 +616,9 @@ copy_source cuda/tests/cublas_strsm_batched.c tests/cublas_strsm_batched.c
 copy_source cuda/tests/cublas_geqrf_batched_gpu.c tests/cublas_geqrf_batched_gpu.c
 copy_source cuda/tests/cublas_geqrf_batched_official_abi.c tests/cublas_geqrf_batched_official_abi.c
 copy_source cuda/tests/build_cublas_geqrf_batched_host_fixtures.sh tests/build_cublas_geqrf_batched_host_fixtures.sh 755
+copy_source cuda/tests/cublas_gels_batched_gpu.c tests/cublas_gels_batched_gpu.c
+copy_source cuda/tests/cublas_gels_batched_official_abi.c tests/cublas_gels_batched_official_abi.c
+copy_source cuda/tests/build_cublas_gels_batched_host_fixtures.sh tests/build_cublas_gels_batched_host_fixtures.sh 755
 copy_source cuda/tests/cublas_dgemm_double_gpu.c tests/cublas_dgemm_double_gpu.c
 copy_source cuda/tests/cublas_dgemm_double_abi.c tests/cublas_dgemm_double_abi.c
 copy_source cuda/tests/cublas_complex_gemm_gpu.c tests/cublas_complex_gemm_gpu.c
@@ -939,6 +944,8 @@ copy_source cuda/tests/cusparse_bsrmm_oracle.c tests/cusparse_bsrmm_oracle.c
 copy_source cuda/tests/cusparse_bsrmm_oracle.h tests/cusparse_bsrmm_oracle.h
 copy_source cuda/tests/cusparse_bsrmm_oracle_test.c tests/cusparse_bsrmm_oracle_test.c
 copy_source cuda/tests/cusparse_bsrsv2_gpu.c tests/cusparse_bsrsv2_gpu.c
+copy_source cuda/tests/cusparse_bsrsv2_complex_gpu.c tests/cusparse_bsrsv2_complex_gpu.c
+copy_source cuda/tests/cusparse_bsrsv2_complex_oracle.py tests/cusparse_bsrsv2_complex_oracle.py 755
 copy_source cuda/tests/cusparse_bsrsv2_official_abi.c tests/cusparse_bsrsv2_official_abi.c
 copy_source cuda/tests/cusparse_bsrsv2_oracle.c tests/cusparse_bsrsv2_oracle.c
 copy_source cuda/tests/cusparse_bsrsv2_oracle.h tests/cusparse_bsrsv2_oracle.h
@@ -1045,6 +1052,11 @@ for component in geqrf_batched_abi.h geqrf_batched.cu geqrf_batched.ptx geqrf_ba
 done
 copy_source cuda/kernels/cublas/rebuild_geqrf_batched.sh \
     cuda/kernels/cublas/rebuild_geqrf_batched.sh 755
+for component in gels_batched_abi.h gels_batched.cu gels_batched.ptx gels_batched.sm_86.cubin; do
+    copy_source "cuda/kernels/cublas/$component" "cuda/kernels/cublas/$component"
+done
+copy_source cuda/kernels/cublas/rebuild_gels_batched.sh \
+    cuda/kernels/cublas/rebuild_gels_batched.sh 755
 
 copy_source cuda/kernels/README.md cuda/kernels/README.md
 copy_source cuda/kernels/ptxjit.c cuda/kernels/ptxjit.c
@@ -1095,6 +1107,11 @@ copy_source cuda/kernels/cusparse/bsrsv2_abi.h cuda/kernels/cusparse/bsrsv2_abi.
 copy_source cuda/kernels/cusparse/bsrsv2.ptx cuda/kernels/cusparse/bsrsv2.ptx
 copy_source cuda/kernels/cusparse/bsrsv2.sm_86.cubin cuda/kernels/cusparse/bsrsv2.sm_86.cubin
 copy_source cuda/kernels/cusparse/rebuild-bsrsv2.sh cuda/kernels/cusparse/rebuild-bsrsv2.sh 755
+copy_source cuda/kernels/cusparse/bsrsv2_complex.cu cuda/kernels/cusparse/bsrsv2_complex.cu
+copy_source cuda/kernels/cusparse/bsrsv2_complex_abi.h cuda/kernels/cusparse/bsrsv2_complex_abi.h
+copy_source cuda/kernels/cusparse/bsrsv2_complex.ptx cuda/kernels/cusparse/bsrsv2_complex.ptx
+copy_source cuda/kernels/cusparse/bsrsv2_complex.sm_86.cubin cuda/kernels/cusparse/bsrsv2_complex.sm_86.cubin
+copy_source cuda/kernels/cusparse/rebuild-bsrsv2-complex.sh cuda/kernels/cusparse/rebuild-bsrsv2-complex.sh 755
 copy_source cuda/kernels/compile-cu-sm86-ptx.sh cuda/kernels/compile-cu-sm86-ptx.sh 755
 copy_source cuda/kernels/build-cu-app.sh cuda/kernels/build-cu-app.sh 755
 copy_source cuda/kernels/vector_add.sm_86.cubin cuda/kernels/vector_add.sm_86.cubin
@@ -1812,6 +1829,20 @@ for precision in s d c z; do
             fail "cuBLAS batched LU ABI verification failed: $entry"
     done
 done
+gels_batched_fixture="$REPO_ROOT/cuda/kernels/cublas/gels_batched"
+verify_sha256 "$gels_batched_fixture.ptx" \
+    5584f7958e13b7e9062cc081691697a28c926ef564cbc74bb550a4b95bfbd5f9
+verify_sha256 "$gels_batched_fixture.sm_86.cubin" \
+    d355b12a87a30951560c66327cdf605d50aa26b2ae3890719a7c2cf54ebd8a5f
+for precision in s d c z; do
+    entry="nvk_cublas_${precision}gels_batched"
+    verify_nvptx_fixture "$gels_batched_fixture.ptx" "$entry" 8
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 48 \
+        --ptx "$gels_batched_fixture.ptx" \
+        --cubin "$gels_batched_fixture.sm_86.cubin" ||
+        fail "cuBLAS batched GELS PTX/cubin ABI verification failed: $entry"
+done
 
 verify_sha256 "$REPO_ROOT/cuda/kernels/cublas/strsm_batched.sm_86.cubin" \
     0d8b22f37a5b699595827699267e93e8da9ce14a71332391130619db533bb1db
@@ -2434,6 +2465,19 @@ for spec in analysis solve_f32 solve_f64; do
         fail "cuSPARSE BSRsv2 ABI verification failed: $entry"
 done
 
+bsrsv2_complex_fixture="$REPO_ROOT/cuda/kernels/cusparse/bsrsv2_complex"
+verify_sha256 "$bsrsv2_complex_fixture.ptx" 0e6fbe2053ee124f96ba7caf21e5b0857df1e25b7527ac96e6a61e609690d445
+verify_sha256 "$bsrsv2_complex_fixture.sm_86.cubin" 38399a0c427cec89ba340c91ff309d0fd5b2fecf20d6fe042b22828163572f00
+for spec in c32 c64; do
+    entry="nvk_cusparse_bsrsv2_solve_$spec"
+    verify_nvptx_fixture "$bsrsv2_complex_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 120 \
+        --ptx "$bsrsv2_complex_fixture.ptx" \
+        --cubin "$bsrsv2_complex_fixture.sm_86.cubin" ||
+        fail "cuSPARSE complex BSRsv2 ABI verification failed: $entry"
+done
+
 sddmm_fixture="$REPO_ROOT/cuda/kernels/cusparse/sddmm"
 verify_sha256 "$sddmm_fixture.ptx" 9bee11716b5bcef9d9311b0dd893b57306811274545288e786b12973fcc6047b
 verify_sha256 "$sddmm_fixture.sm_86.cubin" dfdaf983d1722852a058f35b444b7f8b00f072cc4480b790a1530045a9bbe91c
@@ -2718,6 +2762,8 @@ From this extracted directory, run:
   NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin \
     NVK_CUBLAS_GEQRF_BATCHED_CUBIN=./cuda/kernels/cublas/geqrf_batched.sm_86.cubin \
     ./bin/cublas_geqrf_batched_gpu
+  NVK_CUBLAS_GELS_BATCHED_CUBIN=./cuda/kernels/cublas/gels_batched.sm_86.cubin \
+    ./bin/cublas_gels_batched_gpu
   ./bin/cublaslt_matmul
   ./bin/pitched_alloc
   ./bin/pitched_copy
@@ -2790,7 +2836,9 @@ From this extracted directory, run:
   ./bin/cusparse_csrgeam2_gpu
   ./bin/cusparse_bsrmm_gpu
   ./bin/cusparse_bsrsv2_gpu
+  ./bin/cusparse_bsrsv2_complex_gpu
   ./bin/cusparse_bsrsv2_oracle_test
+  python3 ./tests/cusparse_bsrsv2_complex_oracle.py
   ./bin/cusparse_legacy_sort_gpu
   ./bin/cusparse_legacy_csr_sort_gpu
   ./bin/cusparse_spsm_gpu
@@ -3417,6 +3465,7 @@ for relative_file in \
     bin/cublas_gemm_batched_ex \
     bin/cublas_strsm_batched \
     bin/cublas_geqrf_batched_gpu \
+    bin/cublas_gels_batched_gpu \
     bin/cublas_dgemm_double_gpu \
     bin/cublas_complex_gemm_gpu \
     bin/ggml_scale_driver \
@@ -3428,6 +3477,9 @@ for relative_file in \
     tests/cublas_geqrf_batched_gpu.c \
     tests/cublas_geqrf_batched_official_abi.c \
     tests/build_cublas_geqrf_batched_host_fixtures.sh \
+    tests/cublas_gels_batched_gpu.c \
+    tests/cublas_gels_batched_official_abi.c \
+    tests/build_cublas_gels_batched_host_fixtures.sh \
     tests/cublas_dgemm_double_gpu.c \
     tests/cublas_complex_gemm_gpu.c \
     cuda/kernels/cublas/gemm_double.sm_86.cubin \
@@ -3451,6 +3503,11 @@ for relative_file in \
     cuda/kernels/cublas/geqrf_batched.ptx \
     cuda/kernels/cublas/geqrf_batched.sm_86.cubin \
     cuda/kernels/cublas/rebuild_geqrf_batched.sh \
+    cuda/kernels/cublas/gels_batched_abi.h \
+    cuda/kernels/cublas/gels_batched.cu \
+    cuda/kernels/cublas/gels_batched.ptx \
+    cuda/kernels/cublas/gels_batched.sm_86.cubin \
+    cuda/kernels/cublas/rebuild_gels_batched.sh \
     tests/cublas_complex_gemv_abi.c \
     cuda/kernels/cublas/gemv_complex.cu \
     cuda/kernels/cublas/gemv_complex_abi.h \
@@ -3513,6 +3570,7 @@ for relative_file in \
     bin/cusparse_csrgeam2_gpu \
     bin/cusparse_bsrmm_gpu \
     bin/cusparse_bsrsv2_gpu \
+    bin/cusparse_bsrsv2_complex_gpu \
     bin/cusparse_bsrsv2_oracle_test \
     bin/cusparse_legacy_sort_gpu \
     bin/cusparse_legacy_csr_sort_gpu \
@@ -3531,6 +3589,8 @@ for relative_file in \
     tests/cusparse_bsrmm_oracle.h \
     tests/cusparse_bsrmm_oracle_test.c \
     tests/cusparse_bsrsv2_gpu.c \
+    tests/cusparse_bsrsv2_complex_gpu.c \
+    tests/cusparse_bsrsv2_complex_oracle.py \
     tests/cusparse_bsrsv2_official_abi.c \
     tests/cusparse_bsrsv2_oracle.c \
     tests/cusparse_bsrsv2_oracle.h \
@@ -3560,6 +3620,11 @@ for relative_file in \
     cuda/kernels/cusparse/bsrsv2.ptx \
     cuda/kernels/cusparse/bsrsv2.sm_86.cubin \
     cuda/kernels/cusparse/rebuild-bsrsv2.sh \
+    cuda/kernels/cusparse/bsrsv2_complex.cu \
+    cuda/kernels/cusparse/bsrsv2_complex_abi.h \
+    cuda/kernels/cusparse/bsrsv2_complex.ptx \
+    cuda/kernels/cusparse/bsrsv2_complex.sm_86.cubin \
+    cuda/kernels/cusparse/rebuild-bsrsv2-complex.sh \
     tests/cusparse_sddmm_gpu.c \
     cuda/kernels/cusparse/sddmm.sm_86.cubin \
     tests/cusparse_spsv.c \

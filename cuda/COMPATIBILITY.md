@@ -458,13 +458,15 @@ and graph replay.
 
 ### cuSPARSE BSR triangular solve
 
-The legacy FP32 and FP64 BSRsv2 path factors full diagonal blocks with
+The legacy S/D/C/Z BSRsv2 path factors full diagonal blocks with
 partial pivoting. It uses a caller-supplied device workspace for analysis
 and solve. The RTX 3080 tests cover the non-transposed solve on an explicit
 stream, zero- and one-based indexes, host and device pointer modes, dense
 diagonal blocks that require row swaps, unit diagonal, and structural and
-numerical zero pivots.
-[BSRsv2 hardware test](tests/cusparse_bsrsv2_gpu.c) · [CPU reference](tests/cusparse_bsrsv2_oracle_test.c)
+numerical zero pivots. The complex fixture also checks conjugate transpose
+against reference solutions and verifies a complex numerical zero pivot.
+
+[Real hardware test](tests/cusparse_bsrsv2_gpu.c) · [Complex hardware test](tests/cusparse_bsrsv2_complex_gpu.c) · [CPU reference](tests/cusparse_bsrsv2_oracle_test.c)
 
 ### cuSPARSE CSR SpGEMM
 
@@ -658,6 +660,16 @@ the Householder scalars in the device vectors supplied through
 references for full-rank, rank-deficient, and zero matrices, along with
 leading-dimension padding, zero batches, and argument diagnostics.
 [cuBLAS reference](https://docs.nvidia.com/cuda/archive/12.9.1/cublas/index.html#cublas-t-geqrfbatched) · [Batched QR regression](tests/cublas_geqrf_batched_gpu.c)
+
+### cuBLAS batched least squares
+
+S/D/C/Z `gelsBatched` solves non-transposed systems with `m >= n` using
+Householder QR on the handle stream. It writes the factorization to A and
+the solution to the leading rows of C. The RTX 3080 fixture checks a
+full-rank least-squares solution, the residual norm, a rank-deficient
+matrix in the same batch, padding, empty batches and status outputs.
+
+[Hardware test](tests/cublas_gels_batched_gpu.c) · [cuBLAS ABI](https://docs.nvidia.com/cuda/archive/12.9.2/cublas/index.html#cublas-t-gelsbatched)
 
 ### cuDNN LayerNorm and RMSNorm forward
 
@@ -1289,8 +1301,10 @@ PyTorch CUDA objects and the Darwin linker for executables, dylibs and
 bundles. The ABI probe matches five `TensorBase::const_data_ptr` references
 against an Apple Clang C++ object. The patched PyTorch discovery probe loads
 the CUDA Runtime and cuDNN and verifies a 513-element GPU vector result.
-The link comparison over 348 fixed CUDA objects resolves nine cuSPARSE
-BSRsv2 references. The link still has 102 unresolved symbols.
+The link comparison over 348 fixed CUDA objects now has 82 unresolved
+symbols. The latest two changes resolved ten cuSOLVER eigenpair references,
+four cuBLAS batched least-squares references and six complex cuSPARSE
+BSRsv2 references. The full `libtorch_cuda` link is pending.
 [Build and test](tests/pytorch-toolchain/README.md)
 
 ### PyTorch ATen Hardshrink

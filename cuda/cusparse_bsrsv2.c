@@ -2,6 +2,7 @@
 #include "cuda_subset.h"
 #include "cusparse_internal.h"
 #include "kernels/cusparse/bsrsv2_abi.h"
+#include "kernels/cusparse/bsrsv2_complex_abi.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -48,6 +49,15 @@ typedef struct Bsrsv2KernelSet {
   struct Bsrsv2KernelSet *next;
 } Bsrsv2KernelSet;
 
+typedef struct Bsrsv2ComplexKernelSet {
+  CUcontext context;
+  unsigned long long context_id;
+  CUmodule module;
+  CUfunction solve_c32;
+  CUfunction solve_c64;
+  struct Bsrsv2ComplexKernelSet *next;
+} Bsrsv2ComplexKernelSet;
+
 typedef struct {
   uint64_t vector_count;
   uint64_t block_value_count;
@@ -60,8 +70,10 @@ typedef struct {
 
 static bsrsv2Info_t bsrsv2_infos;
 static Bsrsv2KernelSet *bsrsv2_kernel_sets;
+static Bsrsv2ComplexKernelSet *bsrsv2_complex_kernel_sets;
 static pthread_mutex_t bsrsv2_info_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t bsrsv2_kernel_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t bsrsv2_complex_kernel_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static cusparseStatus_t bsrsv2_from_driver(CUresult result) {
   switch (result) {
@@ -198,7 +210,7 @@ static cusparseStatus_t bsrsv2_shape(int mb, int nnzb, int block_dim,
       workspace_start > SIZE_MAX - workspace_bytes ||
       !bsrsv2_align_size(workspace_start + workspace_bytes,
                          NVK_CUSPARSE_BSRSV2_BUFFER_ALIGNMENT, &total) ||
-      total > INT_MAX || workspace_start > UINT32_MAX)
+      workspace_start > UINT32_MAX)
     return CUSPARSE_STATUS_INVALID_VALUE;
   shape->workspace_offset = (uint32_t)workspace_start;
   shape->buffer_bytes = total;
@@ -241,6 +253,31 @@ static bool bsrsv2_host_scalar(const void *pointer, size_t width,
     *value = (double)scalar;
   } else {
     memcpy(value, &bits, sizeof(double));
+  }
+  return true;
+}
+
+static bool bsrsv2_host_complex_scalar(const void *pointer, size_t width,
+                                      double *real, double *imag) {
+  uint8_t bits[sizeof(double) * 2] = {0};
+  mach_vm_size_t copied = 0;
+  if (!pointer || !real || !imag ||
+      (width != sizeof(cuComplex) && width != sizeof(cuDoubleComplex)) ||
+      mach_vm_read_overwrite(mach_task_self(),
+          (mach_vm_address_t)(uintptr_t)pointer, width,
+          (mach_vm_address_t)(uintptr_t)bits, &copied) != KERN_SUCCESS ||
+      copied != width)
+    return false;
+  if (width == sizeof(cuComplex)) {
+    float values[2];
+    memcpy(values, bits, sizeof(values));
+    *real = (double)values[0];
+    *imag = (double)values[1];
+  } else {
+    double values[2];
+    memcpy(values, bits, sizeof(values));
+    *real = values[0];
+    *imag = values[1];
   }
   return true;
 }
@@ -321,6 +358,76 @@ static cusparseStatus_t bsrsv2_get_kernels(Bsrsv2KernelSet **out) {
   bsrsv2_kernel_sets = entry;
   *out = entry;
   pthread_mutex_unlock(&bsrsv2_kernel_lock);
+  return CUSPARSE_STATUS_SUCCESS;
+}
+
+static cusparseStatus_t bsrsv2_get_complex_kernels(
+    Bsrsv2ComplexKernelSet **out) {
+  if (!out)
+    return CUSPARSE_STATUS_INVALID_VALUE;
+  CUcontext context = NULL;
+  unsigned long long context_id = 0;
+  CUresult result = cuCtxGetCurrent(&context);
+  if (result == CUDA_SUCCESS && context)
+    result = cuCtxGetId(context, &context_id);
+  if (result != CUDA_SUCCESS)
+    return bsrsv2_from_driver(result);
+  if (!context)
+    return CUSPARSE_STATUS_NOT_INITIALIZED;
+
+  pthread_mutex_lock(&bsrsv2_complex_kernel_lock);
+  Bsrsv2ComplexKernelSet **link = &bsrsv2_complex_kernel_sets;
+  while (*link) {
+    Bsrsv2ComplexKernelSet *entry = *link;
+    if (entry->context == context && entry->context_id == context_id) {
+      *out = entry;
+      pthread_mutex_unlock(&bsrsv2_complex_kernel_lock);
+      return CUSPARSE_STATUS_SUCCESS;
+    }
+    unsigned long long live_id = 0;
+    CUresult live = cuCtxGetId(entry->context, &live_id);
+    if (live == CUDA_ERROR_INVALID_CONTEXT ||
+        (live == CUDA_SUCCESS && live_id != entry->context_id)) {
+      *link = entry->next;
+      free(entry);
+    } else {
+      link = &entry->next;
+    }
+  }
+
+  Bsrsv2ComplexKernelSet *entry = calloc(1, sizeof(*entry));
+  if (!entry) {
+    pthread_mutex_unlock(&bsrsv2_complex_kernel_lock);
+    return CUSPARSE_STATUS_ALLOC_FAILED;
+  }
+  char path[PATH_MAX];
+  if (!nvk_cusparse_kernel_path(path,
+          "NVK_CUSPARSE_BSRSV2_COMPLEX_CUBIN",
+          "bsrsv2_complex.sm_86.cubin")) {
+    free(entry);
+    pthread_mutex_unlock(&bsrsv2_complex_kernel_lock);
+    return CUSPARSE_STATUS_NOT_SUPPORTED;
+  }
+  result = cuModuleLoad(&entry->module, path);
+  if (result == CUDA_SUCCESS)
+    result = cuModuleGetFunction(&entry->solve_c32, entry->module,
+                                 "nvk_cusparse_bsrsv2_solve_c32");
+  if (result == CUDA_SUCCESS)
+    result = cuModuleGetFunction(&entry->solve_c64, entry->module,
+                                 "nvk_cusparse_bsrsv2_solve_c64");
+  if (result != CUDA_SUCCESS) {
+    if (entry->module)
+      (void)cuModuleUnload(entry->module);
+    free(entry);
+    pthread_mutex_unlock(&bsrsv2_complex_kernel_lock);
+    return bsrsv2_from_driver(result);
+  }
+  entry->context = context;
+  entry->context_id = context_id;
+  entry->next = bsrsv2_complex_kernel_sets;
+  bsrsv2_complex_kernel_sets = entry;
+  *out = entry;
+  pthread_mutex_unlock(&bsrsv2_complex_kernel_lock);
   return CUSPARSE_STATUS_SUCCESS;
 }
 
@@ -435,6 +542,8 @@ static cusparseStatus_t bsrsv2_buffer_size(
       column_indices, mb, nnzb, block_dim, width, &shape);
   if (status != CUSPARSE_STATUS_SUCCESS)
     return status;
+  if (shape.buffer_bytes > INT_MAX)
+    return CUSPARSE_STATUS_INVALID_VALUE;
   cusparseIndexBase_t base;
   cusparseFillMode_t fill_mode;
   cusparseDiagType_t diag_type;
@@ -475,6 +584,94 @@ cusparseStatus_t CUSPARSEAPI cusparseDbsrsv2_bufferSize(
   return bsrsv2_buffer_size(handle, direction, operation, mb, nnzb,
       matrix_a, block_values, row_offsets, column_indices, block_dim, info,
       sizeof(double), buffer_size_in_bytes);
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseCbsrsv2_bufferSize(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb,
+    const cusparseMatDescr_t matrix_a, cuComplex *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    bsrsv2Info_t info, int *buffer_size_in_bytes) {
+  return bsrsv2_buffer_size(handle, direction, operation, mb, nnzb,
+      matrix_a, block_values, row_offsets, column_indices, block_dim, info,
+      sizeof(cuComplex), buffer_size_in_bytes);
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseZbsrsv2_bufferSize(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb,
+    const cusparseMatDescr_t matrix_a, cuDoubleComplex *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    bsrsv2Info_t info, int *buffer_size_in_bytes) {
+  return bsrsv2_buffer_size(handle, direction, operation, mb, nnzb,
+      matrix_a, block_values, row_offsets, column_indices, block_dim, info,
+      sizeof(cuDoubleComplex), buffer_size_in_bytes);
+}
+
+static cusparseStatus_t bsrsv2_buffer_size_ext(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb,
+    const cusparseMatDescr_t matrix_a, void *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    bsrsv2Info_t info, size_t width, size_t *buffer_size_in_bytes) {
+  if (!buffer_size_in_bytes)
+    return CUSPARSE_STATUS_INVALID_VALUE;
+  if (!info || !bsrsv2_valid_direction(direction) ||
+      !bsrsv2_valid_operation(operation))
+    return CUSPARSE_STATUS_INVALID_VALUE;
+  cudaStream_t stream = NULL;
+  CUcontext context = NULL;
+  unsigned long long context_id = 0;
+  cusparseStatus_t status =
+      bsrsv2_context(handle, &stream, &context, &context_id);
+  if (status != CUSPARSE_STATUS_SUCCESS)
+    return status;
+  (void)stream;
+  Bsrsv2Shape shape;
+  status = bsrsv2_validate_matrix_width(block_values, row_offsets,
+      column_indices, mb, nnzb, block_dim, width, &shape);
+  if (status != CUSPARSE_STATUS_SUCCESS)
+    return status;
+  cusparseIndexBase_t base;
+  cusparseFillMode_t fill_mode;
+  cusparseDiagType_t diag_type;
+  status = bsrsv2_descriptor(matrix_a, &base, &fill_mode, &diag_type);
+  if (status != CUSPARSE_STATUS_SUCCESS)
+    return status;
+  if ((uint64_t)(unsigned)nnzb > (uint64_t)INT_MAX - (uint64_t)base)
+    return CUSPARSE_STATUS_INVALID_VALUE;
+  pthread_mutex_lock(&bsrsv2_info_lock);
+  bsrsv2Info_t *link = bsrsv2_info_link(info);
+  if (!*link || (info->analyzed &&
+      (info->context != context || info->context_id != context_id))) {
+    pthread_mutex_unlock(&bsrsv2_info_lock);
+    return CUSPARSE_STATUS_INVALID_VALUE;
+  }
+  pthread_mutex_unlock(&bsrsv2_info_lock);
+  *buffer_size_in_bytes = shape.buffer_bytes;
+  return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseCbsrsv2_bufferSizeExt(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb,
+    const cusparseMatDescr_t matrix_a, cuComplex *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    bsrsv2Info_t info, size_t *buffer_size_in_bytes) {
+  return bsrsv2_buffer_size_ext(handle, direction, operation, mb, nnzb,
+      matrix_a, block_values, row_offsets, column_indices, block_dim, info,
+      sizeof(cuComplex), buffer_size_in_bytes);
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseZbsrsv2_bufferSizeExt(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb,
+    const cusparseMatDescr_t matrix_a, cuDoubleComplex *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    bsrsv2Info_t info, size_t *buffer_size_in_bytes) {
+  return bsrsv2_buffer_size_ext(handle, direction, operation, mb, nnzb,
+      matrix_a, block_values, row_offsets, column_indices, block_dim, info,
+      sizeof(cuDoubleComplex), buffer_size_in_bytes);
 }
 
 static cusparseStatus_t bsrsv2_analysis(
@@ -595,6 +792,29 @@ cusparseStatus_t CUSPARSEAPI cusparseDbsrsv2_analysis(
   return bsrsv2_analysis(handle, direction, operation, mb, nnzb, matrix_a,
       block_values, row_offsets, column_indices, block_dim, info, policy,
       buffer, sizeof(double));
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseCbsrsv2_analysis(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb,
+    const cusparseMatDescr_t matrix_a, const cuComplex *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    bsrsv2Info_t info, cusparseSolvePolicy_t policy, void *buffer) {
+  return bsrsv2_analysis(handle, direction, operation, mb, nnzb, matrix_a,
+      block_values, row_offsets, column_indices, block_dim, info, policy,
+      buffer, sizeof(cuComplex));
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseZbsrsv2_analysis(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb,
+    const cusparseMatDescr_t matrix_a,
+    const cuDoubleComplex *block_values, const int *row_offsets,
+    const int *column_indices, int block_dim, bsrsv2Info_t info,
+    cusparseSolvePolicy_t policy, void *buffer) {
+  return bsrsv2_analysis(handle, direction, operation, mb, nnzb, matrix_a,
+      block_values, row_offsets, column_indices, block_dim, info, policy,
+      buffer, sizeof(cuDoubleComplex));
 }
 
 static cusparseStatus_t bsrsv2_solve(
@@ -735,6 +955,179 @@ cusparseStatus_t CUSPARSEAPI cusparseDbsrsv2_solve(
   return bsrsv2_solve(handle, direction, operation, mb, nnzb, alpha, matrix_a,
       block_values, row_offsets, column_indices, block_dim, info, rhs,
       solution, policy, buffer, sizeof(double));
+}
+
+static nvk_cusparse_bsrsv2_complex_params bsrsv2_complex_parameters(
+    const void *block_values, const int *row_offsets,
+    const int *column_indices, const void *rhs, void *solution,
+    const void *alpha_device, const void *buffer, int mb, int nnzb,
+    int block_dim, cusparseIndexBase_t base,
+    cusparseDirection_t direction, cusparseOperation_t operation,
+    cusparseFillMode_t fill_mode, cusparseDiagType_t diag_type,
+    bool alpha_is_device, size_t width, double alpha_real, double alpha_imag,
+    uint32_t workspace_offset) {
+  nvk_cusparse_bsrsv2_complex_params params = {0};
+  params.block_values = (uintptr_t)block_values;
+  params.row_offsets = (uintptr_t)row_offsets;
+  params.column_indices = (uintptr_t)column_indices;
+  params.rhs = (uintptr_t)rhs;
+  params.solution = (uintptr_t)solution;
+  params.alpha_device = (uintptr_t)alpha_device;
+  params.buffer = (uintptr_t)buffer;
+  params.mb = (uint32_t)mb;
+  params.nnzb = (uint32_t)nnzb;
+  params.block_dim = (uint32_t)block_dim;
+  params.index_base = (uint32_t)base;
+  params.direction = (uint32_t)direction;
+  params.operation = (uint32_t)operation;
+  params.fill_mode = (uint32_t)fill_mode;
+  params.diag_type = (uint32_t)diag_type;
+  params.alpha_is_device = alpha_is_device ? 1u : 0u;
+  params.diag_index_offset = NVK_CUSPARSE_BSRSV2_STATE_BYTES;
+  params.workspace_offset = workspace_offset;
+  params.scalar_width = (uint32_t)width;
+  params.alpha_real = alpha_real;
+  params.alpha_imag = alpha_imag;
+  return params;
+}
+
+static cusparseStatus_t bsrsv2_solve_complex(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb, const void *alpha,
+    const cusparseMatDescr_t matrix_a, const void *block_values,
+    const int *row_offsets, const int *column_indices, int block_dim,
+    bsrsv2Info_t info, const void *rhs, void *solution,
+    cusparseSolvePolicy_t policy, void *buffer, size_t width) {
+  if (!info || !alpha || !rhs || !solution ||
+      !bsrsv2_valid_direction(direction) ||
+      !bsrsv2_valid_operation(operation) || !bsrsv2_valid_policy(policy) ||
+      (width != sizeof(cuComplex) && width != sizeof(cuDoubleComplex)))
+    return CUSPARSE_STATUS_INVALID_VALUE;
+  cudaStream_t stream = NULL;
+  CUcontext context = NULL;
+  unsigned long long context_id = 0;
+  cusparseStatus_t status =
+      bsrsv2_context(handle, &stream, &context, &context_id);
+  if (status != CUSPARSE_STATUS_SUCCESS)
+    return status;
+  Bsrsv2Shape shape;
+  status = bsrsv2_validate_matrix_width(block_values, row_offsets,
+      column_indices, mb, nnzb, block_dim, width, &shape);
+  if (status != CUSPARSE_STATUS_SUCCESS)
+    return status;
+  cusparseIndexBase_t base;
+  cusparseFillMode_t fill_mode;
+  cusparseDiagType_t diag_type;
+  status = bsrsv2_descriptor(matrix_a, &base, &fill_mode, &diag_type);
+  if (status != CUSPARSE_STATUS_SUCCESS)
+    return status;
+  if ((uint64_t)(unsigned)nnzb > (uint64_t)INT_MAX - (uint64_t)base ||
+      !buffer || ((uintptr_t)buffer %
+          NVK_CUSPARSE_BSRSV2_BUFFER_ALIGNMENT) != 0)
+    return CUSPARSE_STATUS_INVALID_VALUE;
+  size_t buffer_span = 0, vector_span = 0;
+  const size_t vector_bytes = (size_t)shape.vector_count * width;
+  if (!nvk_cusparse_device_span(buffer, shape.buffer_bytes, 1,
+                                &buffer_span) ||
+      !nvk_cusparse_device_span(rhs, shape.vector_count, width, &vector_span) ||
+      !nvk_cusparse_device_span(solution, shape.vector_count, width,
+                                &vector_span) ||
+      nvk_cusparse_overlaps(buffer, buffer_span, rhs, vector_bytes) ||
+      nvk_cusparse_overlaps(buffer, buffer_span, solution, vector_bytes) ||
+      nvk_cusparse_overlaps(solution, vector_bytes, row_offsets,
+                            shape.row_bytes) ||
+      (nnzb && (nvk_cusparse_overlaps(solution, vector_bytes, block_values,
+                                      shape.value_bytes) ||
+                nvk_cusparse_overlaps(solution, vector_bytes, column_indices,
+                                      shape.column_bytes))) ||
+      (rhs != solution && nvk_cusparse_overlaps(rhs, vector_bytes,
+                                                solution, vector_bytes)))
+    return CUSPARSE_STATUS_INVALID_VALUE;
+
+  cusparsePointerMode_t pointer_mode;
+  status = cusparseGetPointerMode(handle, &pointer_mode);
+  if (status != CUSPARSE_STATUS_SUCCESS)
+    return status;
+  bool alpha_is_device = false;
+  double alpha_real = 0.0, alpha_imag = 0.0;
+  if (pointer_mode == CUSPARSE_POINTER_MODE_DEVICE) {
+    size_t alpha_span = 0;
+    if (!nvk_cusparse_device_span(alpha, 1, width, &alpha_span) ||
+        nvk_cusparse_overlaps(alpha, alpha_span, solution, vector_bytes) ||
+        nvk_cusparse_overlaps(alpha, alpha_span, buffer, buffer_span))
+      return CUSPARSE_STATUS_INVALID_VALUE;
+    alpha_is_device = true;
+  } else if (pointer_mode == CUSPARSE_POINTER_MODE_HOST) {
+    if (!bsrsv2_host_complex_scalar(alpha, width, &alpha_real, &alpha_imag))
+      return CUSPARSE_STATUS_INVALID_VALUE;
+  } else {
+    return CUSPARSE_STATUS_INVALID_VALUE;
+  }
+
+  pthread_mutex_lock(&bsrsv2_info_lock);
+  bsrsv2Info_t *info_link = bsrsv2_info_link(info);
+  if (!*info_link || !bsrsv2_info_matches(info, context, context_id, mb,
+        nnzb, block_dim, width, base, direction, operation, fill_mode,
+        diag_type, block_values, row_offsets, column_indices, buffer, policy)) {
+    pthread_mutex_unlock(&bsrsv2_info_lock);
+    return CUSPARSE_STATUS_INVALID_VALUE;
+  }
+  if (info->last_stream != (CUstream)stream) {
+    const CUresult sync_result = cuStreamSynchronize(info->last_stream);
+    if (sync_result != CUDA_SUCCESS) {
+      pthread_mutex_unlock(&bsrsv2_info_lock);
+      return bsrsv2_from_driver(sync_result);
+    }
+  }
+  Bsrsv2ComplexKernelSet *kernels = NULL;
+  status = bsrsv2_get_complex_kernels(&kernels);
+  if (status != CUSPARSE_STATUS_SUCCESS) {
+    pthread_mutex_unlock(&bsrsv2_info_lock);
+    return status;
+  }
+  nvk_cusparse_bsrsv2_complex_params params = bsrsv2_complex_parameters(
+      block_values, row_offsets, column_indices, rhs, solution,
+      alpha_is_device ? alpha : NULL, buffer, mb, nnzb, block_dim, base,
+      direction, operation, fill_mode, diag_type, alpha_is_device, width,
+      alpha_real, alpha_imag, shape.workspace_offset);
+  void *arguments[] = {&params};
+  CUfunction function = width == sizeof(cuComplex) ? kernels->solve_c32
+                                                    : kernels->solve_c64;
+  const CUresult launch = cuLaunchKernel(function, 1, 1, 1, 1, 1, 1, 0,
+      (CUstream)stream, arguments, NULL);
+  if (launch != CUDA_SUCCESS) {
+    pthread_mutex_unlock(&bsrsv2_info_lock);
+    return bsrsv2_from_driver(launch);
+  }
+  info->last_stream = (CUstream)stream;
+  pthread_mutex_unlock(&bsrsv2_info_lock);
+  return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseCbsrsv2_solve(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb,
+    const cuComplex *alpha, const cusparseMatDescr_t matrix_a,
+    const cuComplex *block_values, const int *row_offsets,
+    const int *column_indices, int block_dim, bsrsv2Info_t info,
+    const cuComplex *rhs, cuComplex *solution,
+    cusparseSolvePolicy_t policy, void *buffer) {
+  return bsrsv2_solve_complex(handle, direction, operation, mb, nnzb, alpha,
+      matrix_a, block_values, row_offsets, column_indices, block_dim, info,
+      rhs, solution, policy, buffer, sizeof(cuComplex));
+}
+
+cusparseStatus_t CUSPARSEAPI cusparseZbsrsv2_solve(
+    cusparseHandle_t handle, cusparseDirection_t direction,
+    cusparseOperation_t operation, int mb, int nnzb,
+    const cuDoubleComplex *alpha, const cusparseMatDescr_t matrix_a,
+    const cuDoubleComplex *block_values, const int *row_offsets,
+    const int *column_indices, int block_dim, bsrsv2Info_t info,
+    const cuDoubleComplex *rhs, cuDoubleComplex *solution,
+    cusparseSolvePolicy_t policy, void *buffer) {
+  return bsrsv2_solve_complex(handle, direction, operation, mb, nnzb, alpha,
+      matrix_a, block_values, row_offsets, column_indices, block_dim, info,
+      rhs, solution, policy, buffer, sizeof(cuDoubleComplex));
 }
 
 cusparseStatus_t CUSPARSEAPI cusparseXbsrsv2_zeroPivot(

@@ -524,6 +524,23 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasCgeqrfBatched(
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasZgeqrfBatched(
     cublasHandle_t handle, int m, int n, cuDoubleComplex *const Aarray[], int lda,
     cuDoubleComplex *const TauArray[], int *info, int batchSize);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgelsBatched(
+    cublasHandle_t handle, cublasOperation_t trans, int m, int n, int nrhs,
+    float *const Aarray[], int lda, float *const Carray[], int ldc,
+    int *info, int *devInfoArray, int batchSize);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasDgelsBatched(
+    cublasHandle_t handle, cublasOperation_t trans, int m, int n, int nrhs,
+    double *const Aarray[], int lda, double *const Carray[], int ldc,
+    int *info, int *devInfoArray, int batchSize);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasCgelsBatched(
+    cublasHandle_t handle, cublasOperation_t trans, int m, int n, int nrhs,
+    cuComplex *const Aarray[], int lda, cuComplex *const Carray[], int ldc,
+    int *info, int *devInfoArray, int batchSize);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasZgelsBatched(
+    cublasHandle_t handle, cublasOperation_t trans, int m, int n, int nrhs,
+    cuDoubleComplex *const Aarray[], int lda,
+    cuDoubleComplex *const Carray[], int ldc, int *info, int *devInfoArray,
+    int batchSize);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasGemmStridedBatchedEx(
     cublasHandle_t handle,
     cublasOperation_t transa,

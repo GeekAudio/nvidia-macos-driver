@@ -163,9 +163,8 @@ static cudnnStatus_t validate_device_span(CUdeviceptr pointer, size_t bytes,
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
   if (bytes == 0 || bytes > UINTPTR_MAX - (uintptr_t)pointer)
     return CUDNN_STATUS_BAD_PARAM;
-  if (required_alignment < _Alignof(float))
-    required_alignment = _Alignof(float);
-  if ((required_alignment & (required_alignment - 1u)) != 0 ||
+  if (required_alignment == 0 ||
+      (required_alignment & (required_alignment - 1u)) != 0 ||
       pointer % required_alignment != 0)
     return CUDNN_STATUS_BAD_PARAM_MISALIGNED_POINTER;
 
@@ -1032,6 +1031,8 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
       pointwise_arguments arguments;
       return make_pointwise_arguments(node, &arguments);
     }
+  case NVK_CUDNN_GRAPH_RESAMPLE_FORWARD:
+  case NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD:
   case NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE:
   case NVK_CUDNN_GRAPH_BATCHNORM_TRAINING:
   case NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD:
@@ -1092,6 +1093,12 @@ static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
     if (node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING ||
         node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD) {
       status = nvk_cudnn_batchnorm_training_prepare(handle);
+      if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    }
+    if (node.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_FORWARD ||
+        node.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD) {
+      status = nvk_cudnn_graph_resample_prepare(handle);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
@@ -1176,6 +1183,50 @@ static cudnnStatus_t execute_batchnorm_training(
   return nvk_cudnn_batchnorm_training_launch(handle, &p);
 }
 
+static cudnnStatus_t execute_resample(cudnnHandle_t handle,
+                                      const nvk_cudnn_graph_node_view *node,
+                                      const graph_tensor_binding *bindings,
+                                      size_t binding_count)
+{
+  const bool backwards = node->op_kind == NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD;
+  const nvk_cudnn_tensor_view *input = backwards ? &node->dx : &node->x;
+  const nvk_cudnn_tensor_view *output = backwards ? &node->b : &node->y;
+  nvk_cudnn_resample_params params = {
+      .pooling = {
+          .x = (uintptr_t)resolve_tensor(bindings, binding_count, &node->x),
+          .y = (uintptr_t)resolve_tensor(bindings, binding_count, &node->y),
+          .dy = (uintptr_t)resolve_tensor(bindings, binding_count, &node->b),
+          .dx = (uintptr_t)resolve_tensor(bindings, binding_count, &node->dx),
+          .n = (uint32_t)input->dimensions[0],
+          .c = (uint32_t)input->dimensions[1],
+          .x_h = (uint32_t)input->dimensions[2],
+          .x_w = (uint32_t)input->dimensions[3],
+          .y_h = (uint32_t)output->dimensions[2],
+          .y_w = (uint32_t)output->dimensions[3],
+          .window_h = node->resample.window[0],
+          .window_w = node->resample.window[1],
+          .pad_h = node->resample.pre_padding[0],
+          .pad_w = node->resample.pre_padding[1],
+          .stride_h = node->resample.stride[0],
+          .stride_w = node->resample.stride[1],
+          .mode = (uint32_t)node->resample.mode,
+          .direction = backwards ? NVK_CUDNN_POOLING_BACKWARD : NVK_CUDNN_POOLING_FORWARD,
+          .nan_propagation = node->nan_propagation == CUDNN_PROPAGATE_NAN,
+          .alpha = node->alpha, .beta = node->beta},
+      .indices = (uintptr_t)resolve_tensor(bindings, binding_count, &node->resample_index),
+      .index_width = (uint32_t)nvk_cudnn_index_width(node->resample_index.data_type)};
+  uint64_t count = 1;
+  for (int axis = 0; axis < 4; ++axis) {
+    params.pooling.x_strides[axis] = (uint32_t)node->x.strides[axis];
+    params.pooling.y_strides[axis] = (uint32_t)node->y.strides[axis];
+    params.pooling.dy_strides[axis] = (uint32_t)node->b.strides[axis];
+    params.pooling.dx_strides[axis] = (uint32_t)node->dx.strides[axis];
+    params.index_strides[axis] = (uint32_t)node->resample_index.strides[axis];
+    count *= (uint64_t)(backwards ? input->dimensions[axis] : output->dimensions[axis]);
+  }
+  return nvk_cudnn_graph_resample_launch(handle, &params, count);
+}
+
 static cudnnStatus_t execute_node(cudnnHandle_t handle,
                                   const nvk_cudnn_graph_node_view *node,
                                   const prepared_graph_node *prepared,
@@ -1230,6 +1281,9 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
         node->alpha1, node->alpha2, node->relu_lower, node->relu_upper,
         node->relu_lower_slope, node->nan_propagation, stream);
   }
+  case NVK_CUDNN_GRAPH_RESAMPLE_FORWARD:
+  case NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD:
+    return execute_resample(handle, node, bindings, binding_count);
   case NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE:
     return execute_batchnorm_inference(handle, node, bindings, binding_count);
   case NVK_CUDNN_GRAPH_BATCHNORM_TRAINING:

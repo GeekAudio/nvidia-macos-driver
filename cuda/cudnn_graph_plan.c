@@ -254,7 +254,7 @@ static cudnnStatus_t get_optional_boolean(cudnnBackendDescriptor_t owner,
     return CUDNN_STATUS_SUCCESS;
 }
 
-static bool checked_tensor_bytes(nvk_cudnn_tensor_view *tensor)
+static bool checked_tensor_bytes(nvk_cudnn_tensor_view *tensor, size_t width)
 {
     uint64_t last_element = 0;
     if (!tensor || tensor->rank <= 0 || tensor->rank > 8)
@@ -269,9 +269,9 @@ static bool checked_tensor_bytes(nvk_cudnn_tensor_view *tensor)
         last_element += extent * stride;
     }
     if (last_element == UINT64_MAX ||
-        last_element + 1u > SIZE_MAX / sizeof(float))
+        last_element + 1u > SIZE_MAX / width)
         return false;
-    tensor->storage_bytes = (size_t)(last_element + 1u) * sizeof(float);
+    tensor->storage_bytes = (size_t)(last_element + 1u) * width;
     return true;
 }
 
@@ -314,7 +314,7 @@ static bool tensor_has_nonoverlapping_positive_strides(
     return true;
 }
 
-static cudnnStatus_t read_tensor(cudnnBackendDescriptor_t descriptor,
+static cudnnStatus_t read_tensor(cudnnBackendDescriptor_t descriptor, bool index_tensor,
                                  nvk_cudnn_tensor_view *tensor)
 {
     struct cudnnBackendDescriptorStruct *entry = NULL;
@@ -336,7 +336,9 @@ static cudnnStatus_t read_tensor(cudnnBackendDescriptor_t descriptor,
     if (status != CUDNN_STATUS_SUCCESS || count != 1)
         return CUDNN_STATUS_BAD_PARAM;
     tensor->data_type = *(const cudnnDataType_t *)values;
-    if (tensor->data_type != CUDNN_DATA_FLOAT)
+    size_t width = index_tensor ? nvk_cudnn_index_width(tensor->data_type)
+                                : (tensor->data_type == CUDNN_DATA_FLOAT ? sizeof(float) : 0);
+    if (!width)
         return CUDNN_STATUS_NOT_SUPPORTED;
 
     status = get_optional_boolean(descriptor, CUDNN_ATTR_TENSOR_IS_BY_VALUE,
@@ -363,7 +365,7 @@ static cudnnStatus_t read_tensor(cudnnBackendDescriptor_t descriptor,
         (uint64_t)byte_alignment > SIZE_MAX ||
         ((uint64_t)byte_alignment & ((uint64_t)byte_alignment - 1u)) != 0)
         return CUDNN_STATUS_BAD_PARAM;
-    tensor->byte_alignment = (size_t)byte_alignment;
+    tensor->byte_alignment = (size_t)byte_alignment < width ? width : (size_t)byte_alignment;
 
     int64_t vector_count = 1;
     status = get_optional_int64(descriptor, CUDNN_ATTR_TENSOR_VECTOR_COUNT,
@@ -383,7 +385,7 @@ static cudnnStatus_t read_tensor(cudnnBackendDescriptor_t descriptor,
                 return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
     }
     tensor->present = true;
-    return checked_tensor_bytes(tensor) ? CUDNN_STATUS_SUCCESS
+    return checked_tensor_bytes(tensor, width) ? CUDNN_STATUS_SUCCESS
                                         : CUDNN_STATUS_BAD_PARAM;
 }
 
@@ -575,6 +577,238 @@ static cudnnStatus_t read_operation_alpha_beta(
     if (status != CUDNN_STATUS_SUCCESS)
         return status;
     return get_scalar_float(descriptor, beta_name, &node->beta);
+}
+
+static cudnnStatus_t read_resample_axis_values(cudnnBackendDescriptor_t descriptor,
+                                               cudnnBackendAttributeName_t attr,
+                                               int32_t output[2])
+{
+    const void *values = NULL;
+    int64_t count = 0;
+    cudnnStatus_t status = get_required_attribute(
+        descriptor, attr, CUDNN_TYPE_FRACTION, &values, &count);
+    bool fractional = status == CUDNN_STATUS_SUCCESS;
+    if (!fractional)
+        status = get_required_attribute(descriptor, attr, CUDNN_TYPE_INT64, &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS || count != 2)
+        return CUDNN_STATUS_BAD_PARAM;
+    for (int i = 0; i < 2; ++i) {
+        int64_t value;
+        if (fractional) {
+            const cudnnFraction_t *fractions = values;
+            int64_t numerator = fractions[i].numerator;
+            int64_t denominator = fractions[i].denominator;
+            if (denominator <= 0 || numerator % denominator != 0)
+                return CUDNN_STATUS_NOT_SUPPORTED;
+            value = numerator / denominator;
+        } else {
+            value = ((const int64_t *)values)[i];
+        }
+        if (value < INT32_MIN || value > INT32_MAX)
+            return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+        output[i] = (int32_t)value;
+    }
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t read_resample_option(cudnnBackendDescriptor_t descriptor,
+                                          cudnnBackendAttributeName_t attr,
+                                          cudnnBackendAttributeType_t type,
+                                          void *out, size_t bytes)
+{
+    const void *values = NULL;
+    int64_t count = 0;
+    cudnnStatus_t status = get_required_attribute(descriptor, attr, type, &values, &count);
+    if (status == CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED)
+        return CUDNN_STATUS_SUCCESS;
+    if (status != CUDNN_STATUS_SUCCESS || count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+    memcpy(out, values, bytes);
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t read_resample(cudnnBackendDescriptor_t descriptor,
+                                   nvk_cudnn_graph_node_view *node,
+                                   CUcontext context)
+{
+    struct cudnnBackendDescriptorStruct *entry = NULL;
+    cudnnStatus_t status = nvk_cudnn_backend_lookup(
+        descriptor, CUDNN_BACKEND_RESAMPLE_DESCRIPTOR, true, &entry);
+    if (status != CUDNN_STATUS_SUCCESS || entry->context != context)
+        return CUDNN_STATUS_BAD_PARAM;
+    int64_t spatial_rank = 0;
+    status = get_optional_int64(descriptor, CUDNN_ATTR_RESAMPLE_SPATIAL_DIMS, 0, &spatial_rank);
+    if (status != CUDNN_STATUS_SUCCESS || spatial_rank != 2)
+        return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    cudnnResampleMode_t mode = CUDNN_RESAMPLE_NEAREST;
+    cudnnPaddingMode_t padding = CUDNN_ZERO_PAD;
+    cudnnDataType_t compute = CUDNN_DATA_FLOAT;
+    cudnnNanPropagation_t nan = CUDNN_NOT_PROPAGATE_NAN;
+    if ((status = read_resample_option(descriptor, CUDNN_ATTR_RESAMPLE_MODE,
+                                      CUDNN_TYPE_RESAMPLE_MODE, &mode, sizeof(mode))) != CUDNN_STATUS_SUCCESS ||
+        (status = read_resample_option(descriptor, CUDNN_ATTR_RESAMPLE_PADDING_MODE,
+                                      CUDNN_TYPE_PADDING_MODE, &padding, sizeof(padding))) != CUDNN_STATUS_SUCCESS ||
+        (status = read_resample_option(descriptor, CUDNN_ATTR_RESAMPLE_COMP_TYPE,
+                                      CUDNN_TYPE_DATA_TYPE, &compute, sizeof(compute))) != CUDNN_STATUS_SUCCESS ||
+        (status = read_resample_option(descriptor, CUDNN_ATTR_RESAMPLE_NAN_PROPAGATION,
+                                      CUDNN_TYPE_NAN_PROPOGATION, &nan, sizeof(nan))) != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (compute != CUDNN_DATA_FLOAT ||
+        (nan != CUDNN_PROPAGATE_NAN && nan != CUDNN_NOT_PROPAGATE_NAN))
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    switch (mode) {
+    case CUDNN_RESAMPLE_MAXPOOL:
+        node->resample.mode = CUDNN_POOLING_MAX_DETERMINISTIC;
+        break;
+    case CUDNN_RESAMPLE_AVGPOOL_INCLUDE_PADDING:
+        node->resample.mode = CUDNN_POOLING_AVERAGE_COUNT_INCLUDE_PADDING;
+        break;
+    case CUDNN_RESAMPLE_AVGPOOL_EXCLUDE_PADDING:
+        node->resample.mode = CUDNN_POOLING_AVERAGE_COUNT_EXCLUDE_PADDING;
+        break;
+    default:
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    }
+    if (padding != (mode == CUDNN_RESAMPLE_MAXPOOL ? CUDNN_NEG_INF_PAD : CUDNN_ZERO_PAD))
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    node->nan_propagation = nan;
+
+    const struct {
+        cudnnBackendAttributeName_t attr;
+        int32_t *values;
+    } axes[] = {
+        {CUDNN_ATTR_RESAMPLE_WINDOW_DIMS, node->resample.window},
+        {CUDNN_ATTR_RESAMPLE_STRIDES, node->resample.stride},
+        {CUDNN_ATTR_RESAMPLE_PRE_PADDINGS, node->resample.pre_padding},
+        {CUDNN_ATTR_RESAMPLE_POST_PADDINGS, node->resample.post_padding}};
+    for (size_t i = 0; i < sizeof(axes) / sizeof(axes[0]); ++i) {
+        status = read_resample_axis_values(descriptor, axes[i].attr, axes[i].values);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+    }
+    for (size_t i = 0; i < 2; ++i)
+        if (node->resample.window[i] <= 0 || node->resample.stride[i] <= 0)
+            return CUDNN_STATUS_BAD_PARAM;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t read_resample_operation(cudnnBackendDescriptor_t descriptor, bool backward,
+                                              nvk_cudnn_graph_node_view *node,
+                                              cudnnBackendDescriptor_t *tensors,
+                                              CUcontext context)
+{
+    cudnnBackendDescriptor_t resample = NULL;
+    cudnnStatus_t status = get_one_descriptor(descriptor, backward
+        ? CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DESC : CUDNN_ATTR_OPERATION_RESAMPLE_FWD_DESC, &resample);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    status = read_resample(resample, node, context);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    node->op_kind = backward ? NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD : NVK_CUDNN_GRAPH_RESAMPLE_FORWARD;
+    status = get_optional_float(descriptor, backward ? CUDNN_ATTR_OPERATION_RESAMPLE_BWD_ALPHA
+                                                     : CUDNN_ATTR_OPERATION_RESAMPLE_FWD_ALPHA,
+                                1.0f, &node->alpha);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    status = get_optional_float(descriptor, backward ? CUDNN_ATTR_OPERATION_RESAMPLE_BWD_BETA
+                                                     : CUDNN_ATTR_OPERATION_RESAMPLE_FWD_BETA,
+                                0.0f, &node->beta);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    const struct {
+        cudnnBackendAttributeName_t attr;
+        size_t role;
+        bool optional;
+    } attributes[] = {
+        {backward ? CUDNN_ATTR_OPERATION_RESAMPLE_BWD_IDXDESC : CUDNN_ATTR_OPERATION_RESAMPLE_FWD_IDXDESC,
+         NVK_CUDNN_GRAPH_RESAMPLE_INDEX, true},
+        {backward ? CUDNN_ATTR_OPERATION_RESAMPLE_BWD_XDESC : CUDNN_ATTR_OPERATION_RESAMPLE_FWD_XDESC,
+         0, backward},
+        {backward ? CUDNN_ATTR_OPERATION_RESAMPLE_BWD_YDESC : CUDNN_ATTR_OPERATION_RESAMPLE_FWD_YDESC,
+         3, backward},
+        {CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DYDESC, 1, false},
+        {CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DXDESC, 4, false}};
+    const size_t count = backward ? sizeof(attributes) / sizeof(attributes[0]) : 3;
+    for (size_t i = 0; i < count; ++i) {
+        status = get_one_descriptor(descriptor, attributes[i].attr, &tensors[attributes[i].role]);
+        if (status == CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED && attributes[i].optional)
+            continue;
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+    }
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static bool valid_resample_tensor(const nvk_cudnn_tensor_view *view)
+{
+    if (view->rank != 4 || !tensor_has_nonoverlapping_positive_strides(view))
+        return false;
+    const uint64_t maximum = UINT64_C(0x80000000);
+    uint64_t count = 1;
+    for (int axis = 0; axis < 4; ++axis) {
+        if (view->dimensions[axis] > INT32_MAX || view->strides[axis] > UINT32_MAX ||
+            count > maximum / (uint64_t)view->dimensions[axis])
+            return false;
+        count *= (uint64_t)view->dimensions[axis];
+    }
+    return true;
+}
+
+static cudnnStatus_t validate_resample_node(const nvk_cudnn_graph_node_view *node)
+{
+    const bool backward = node->op_kind == NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD;
+    const nvk_cudnn_tensor_view *input = backward ? &node->dx : &node->x;
+    const nvk_cudnn_tensor_view *output = backward ? &node->b : &node->y;
+    const nvk_cudnn_tensor_view *destination = backward ? input : output;
+    if (!valid_resample_tensor(input) || !valid_resample_tensor(output))
+        return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    if (input->dimensions[0] != output->dimensions[0] || input->dimensions[1] != output->dimensions[1])
+        return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    if (destination->is_virtual && node->beta != 0.0f)
+        return CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN;
+    for (int i = 0; i < 2; ++i) {
+        const int64_t in = input->dimensions[i + 2];
+        const int64_t out = output->dimensions[i + 2];
+        const int64_t window = node->resample.window[i];
+        const int64_t stride = node->resample.stride[i];
+        const int64_t pre = node->resample.pre_padding[i];
+        const int64_t post = node->resample.post_padding[i];
+        const int64_t numerator = in + pre + post - window;
+        if (numerator < 0 || numerator / stride + 1 != out)
+            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+        if (node->resample.mode == CUDNN_POOLING_AVERAGE_COUNT_EXCLUDE_PADDING &&
+            (window <= pre || (out - 1) * stride - pre >= in))
+            return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    }
+
+    const bool max = node->resample.mode == CUDNN_POOLING_MAX_DETERMINISTIC;
+    const nvk_cudnn_tensor_view *indices = &node->resample_index;
+    if (indices->present) {
+        const uint64_t window_size =
+            (uint64_t)node->resample.window[0] * (uint64_t)node->resample.window[1];
+        if (!max)
+            return CUDNN_STATUS_NOT_SUPPORTED;
+        if (!valid_resample_tensor(indices) ||
+            memcmp(indices->dimensions, output->dimensions, 4 * sizeof(int64_t)) != 0)
+            return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+        const size_t width = nvk_cudnn_index_width(indices->data_type);
+        if ((width == 1 && window_size > (uint64_t)INT8_MAX + 1) ||
+            (width == 4 && window_size > (uint64_t)INT32_MAX + 1))
+            return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    }
+    if (backward) {
+        if (max && !indices->present && (!node->x.present || !node->y.present))
+            return CUDNN_STATUS_BAD_PARAM;
+        const nvk_cudnn_tensor_view *provided[] = {&node->x, &node->y};
+        const nvk_cudnn_tensor_view *expected[] = {input, output};
+        for (size_t i = 0; i < 2; ++i)
+            if (provided[i]->present &&
+                (!valid_resample_tensor(provided[i]) ||
+                 memcmp(provided[i]->dimensions, expected[i]->dimensions, 4 * sizeof(int64_t)) != 0))
+                return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    }
+    return CUDNN_STATUS_SUCCESS;
 }
 
 static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
@@ -815,6 +1049,13 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
         }
         break;
     }
+    case CUDNN_BACKEND_OPERATION_RESAMPLE_FWD_DESCRIPTOR:
+    case CUDNN_BACKEND_OPERATION_RESAMPLE_BWD_DESCRIPTOR:
+        status = read_resample_operation(descriptor, type == CUDNN_BACKEND_OPERATION_RESAMPLE_BWD_DESCRIPTOR,
+                                         &node->view, tensor_descriptors, graph_context);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        break;
     case CUDNN_BACKEND_OPERATION_MATMUL_DESCRIPTOR:
         node->view.op_kind = NVK_CUDNN_GRAPH_MATMUL;
         node->view.alpha = 1.0f;
@@ -862,7 +1103,7 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
         if (!tensor_descriptors[role])
             continue;
         nvk_cudnn_tensor_view tensor = {0};
-        status = read_tensor(tensor_descriptors[role], &tensor);
+        status = read_tensor(tensor_descriptors[role], role == NVK_CUDNN_GRAPH_RESAMPLE_INDEX, &tensor);
         if (status != CUDNN_STATUS_SUCCESS)
             return status;
         const bool host_scalar =
@@ -1267,13 +1508,17 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
             for (size_t i = 0; i < sizeof(optional_roles) / sizeof(optional_roles[0]); ++i)
                 if (node->tensor_indices[optional_roles[i]] >= 0)
                     output_roles[output_count++] = optional_roles[i];
+        } else if (node->view.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_FORWARD) {
+            output_roles[output_count++] = 3;
+            if (node->tensor_indices[NVK_CUDNN_GRAPH_RESAMPLE_INDEX] >= 0)
+                output_roles[output_count++] = NVK_CUDNN_GRAPH_RESAMPLE_INDEX;
         } else if (node->view.op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD ||
             node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE ||
             node->view.op_kind == NVK_CUDNN_GRAPH_MATMUL ||
             node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE)
             output_roles[output_count++] = 3;
-        else if (node->view.op_kind ==
-                 NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA)
+        else if (node->view.op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_BACKWARD_DATA ||
+                 node->view.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD)
             output_roles[output_count++] = 4;
         else
             output_roles[output_count++] = 5;
@@ -1287,8 +1532,9 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
             }
             candidate.tensors[tensor_index].producer = (int)node_index;
             candidate.tensors[tensor_index].allow_unconsumed =
-                node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING &&
-                output_roles[output_index] != 3;
+                (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING &&
+                 output_roles[output_index] != 3) ||
+                output_roles[output_index] == NVK_CUDNN_GRAPH_RESAMPLE_INDEX;
         }
     }
 
@@ -1337,6 +1583,18 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
             input_roles[input_count++] = 2;
             input_roles[input_count++] = 4;
             input_roles[input_count++] = 5;
+            break;
+        case NVK_CUDNN_GRAPH_RESAMPLE_FORWARD:
+            input_roles[input_count++] = 0;
+            break;
+        case NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD:
+            input_roles[input_count++] = 1;
+            if (node->tensor_indices[NVK_CUDNN_GRAPH_RESAMPLE_INDEX] >= 0)
+                input_roles[input_count++] = NVK_CUDNN_GRAPH_RESAMPLE_INDEX;
+            if (node->tensor_indices[0] >= 0)
+                input_roles[input_count++] = 0;
+            if (node->tensor_indices[3] >= 0)
+                input_roles[input_count++] = 3;
             break;
         case NVK_CUDNN_GRAPH_POINTWISE:
             input_roles[input_count++] = 0;
@@ -1469,6 +1727,9 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
                  node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING ||
                  node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD)
             status = validate_batchnorm_node(&node->view);
+        else if (node->view.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_FORWARD ||
+                 node->view.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD)
+            status = validate_resample_node(&node->view);
         else
             status = validate_convolution_node(&node->view);
         if (status != CUDNN_STATUS_SUCCESS)

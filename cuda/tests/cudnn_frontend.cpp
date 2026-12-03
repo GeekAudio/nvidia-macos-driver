@@ -598,10 +598,92 @@ void run_batchnorm_training(Handle &handle, bool running) {
                 executions, max_error, static_cast<long long>(workspace_bytes));
 }
 
+void run_resample(Handle &handle, cudnn_frontend::ResampleMode_t mode) {
+    namespace fe = cudnn_frontend;
+    constexpr int C = 2, H = 3, W = 4, OH = 2, OW = 2;
+    constexpr int span = 32;
+    const bool max_pool = mode == fe::ResampleMode_t::MAXPOOL;
+    fe::graph::Graph graph;
+    graph.set_io_data_type(fe::DataType_t::FLOAT)
+         .set_intermediate_data_type(fe::DataType_t::FLOAT)
+         .set_compute_data_type(fe::DataType_t::FLOAT);
+    const std::vector<int64_t> output_dims{1, C, OH, OW}, output_strides{8, 1, 4, 2};
+    auto x = graph.tensor(fe::graph::Tensor_attributes().set_name("image")
+        .set_dim({1, C, H, W}).set_stride({span, 1, 10, 2}));
+    auto [pool, index] = graph.resample(
+        x, fe::graph::Resample_attributes().set_generate_index(max_pool)
+            .set_resampling_mode(mode)
+            .set_padding_mode(max_pool ? fe::PaddingMode_t::NEG_INF_PAD : fe::PaddingMode_t::ZERO_PAD)
+            .set_window({2, 2}).set_stride({2, 2}).set_pre_padding({1, 0}).set_post_padding({0, 0}));
+    pool->set_dim(output_dims).set_stride(output_strides);
+    if (max_pool)
+        index->set_output(true).set_data_type(fe::DataType_t::INT8)
+             .set_dim(output_dims).set_stride(output_strides);
+    auto y = graph.pointwise(pool, fe::graph::Pointwise_attributes().set_mode(fe::PointwiseMode_t::RELU_FWD));
+    y->set_output(true).set_dim(output_dims).set_stride({8, 4, 2, 1});
+    check(graph.validate());
+    check(graph.build_operation_graph(handle.value));
+    check(graph.create_execution_plans({fe::HeurMode_t::A}));
+    check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
+    int64_t workspace_bytes = 0;
+    check(graph.get_workspace_size(workspace_bytes));
+    if (workspace_bytes <= 0) throw std::runtime_error("expected workspace for pooled activation");
+
+    std::array<float, span> input{};
+    std::array<float, C * OH * OW> actual{};
+    std::array<int8_t, C * OH * OW> winners{};
+    for (int h = 0; h < H; ++h)
+        for (int w = 0; w < W; ++w)
+            for (int c = 0; c < C; ++c)
+                input[h * 10 + w * 2 + c] = static_cast<float>((7 * h + 3 * w) % 5 + c * 4 - 5);
+    Buffer d_input(sizeof(input)), d_output(sizeof(actual));
+    Buffer d_index(max_pool ? sizeof(winners) : 0), workspace(static_cast<size_t>(workspace_bytes));
+    check(cudaMemcpy(d_input.ptr, input.data(), sizeof(input), cudaMemcpyHostToDevice));
+    std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void *> bindings{
+        {x, d_input.ptr}, {y, d_output.ptr}};
+    if (max_pool) bindings.emplace(index, d_index.ptr);
+    check(graph.execute(handle.value, bindings, workspace.ptr));
+    check(cudaMemcpy(actual.data(), d_output.ptr, sizeof(actual), cudaMemcpyDeviceToHost));
+    if (max_pool)
+        check(cudaMemcpy(winners.data(), d_index.ptr, sizeof(winners), cudaMemcpyDeviceToHost));
+
+    for (int oh = 0; oh < OH; ++oh)
+        for (int ow = 0; ow < OW; ++ow)
+            for (int c = 0; c < C; ++c) {
+                float maximum = -INFINITY;
+                int winner = -1, count = 0;
+                double sum = 0;
+                for (int kh = 0; kh < 2; ++kh)
+                    for (int kw = 0; kw < 2; ++kw) {
+                        const int ih = oh * 2 - 1 + kh, iw = ow * 2 + kw;
+                        if (ih < 0 || ih >= H || iw >= W) continue;
+                        const float value = input[ih * 10 + iw * 2 + c];
+                        if (value > maximum) {
+                            winner = kh * 2 + kw;
+                            maximum = value;
+                        }
+                        sum += value;
+                        count++;
+                    }
+                const int divisor = mode == fe::ResampleMode_t::AVGPOOL_INCLUDE_PADDING ? 4 : count;
+                const double expected = std::max(0.0, max_pool ? static_cast<double>(maximum) : sum / divisor);
+                const int output_offset = c * 4 + oh * 2 + ow;
+                const int index_offset = oh * 4 + ow * 2 + c;
+                if (!(std::fabs(actual[output_offset] - expected) <= 1e-6) ||
+                    (max_pool && winners[index_offset] != winner))
+                    throw std::runtime_error("cuDNN Frontend resample disagrees with CPU oracle");
+            }
+    std::printf("PASS cuDNN Frontend Resample mode %d + ReLU, eight outputs%s\n",
+                static_cast<int>(mode), max_pool ? " and eight max indices" : "");
+}
+
 void run() {
     open_libraries();
     Handle handle;
     run_convolution(handle);
+    run_resample(handle, cudnn_frontend::ResampleMode_t::MAXPOOL);
+    run_resample(handle, cudnn_frontend::ResampleMode_t::AVGPOOL_INCLUDE_PADDING);
+    run_resample(handle, cudnn_frontend::ResampleMode_t::AVGPOOL_EXCLUDE_PADDING);
     run_batched_projection(handle);
     run_batchnorm_inference(handle, true);
     run_batchnorm_inference(handle, false);

@@ -626,7 +626,8 @@ for pointwise_script in build_pointwise_ptx.sh build_pointwise_cubin.sh; do
 done
 copy_source cuda/cudnn_pooling.c cuda/cudnn_pooling.c
 copy_source cuda/cudnn_pooling_internal.h cuda/cudnn_pooling_internal.h
-for pooling_file in pooling_f32_abi.h pooling_f32.cu pooling_f32.ptx pooling_f32.sm_86.cubin; do
+for pooling_file in pooling_f32_abi.h pooling_f32.cu pooling_f32.ptx pooling_f32.sm_86.cubin \
+    resample_f32.ptx resample_f32.sm_86.cubin; do
     copy_source "cuda/kernels/cudnn/$pooling_file" "cuda/kernels/cudnn/$pooling_file"
 done
 copy_source cuda/kernels/cudnn/rebuild-pooling-f32.sh \
@@ -1005,14 +1006,23 @@ verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/softmax_f32.sm_86.cubin" \
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.ptx" \
     nvk_cudnn_pooling_f32
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.ptx" \
-    dcd9d9d4b7d37b82125fc73db0ee02f1a5622ce5703b6e911ad90e7057833c24
+    fa7a01eddd67d8956e311585828fe6689d2b1cfb57fae52be4fec4726cc776f1
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.sm_86.cubin" \
-    5672d5f95ff50ee0a1f9b90c461ef86b69fbf1713dfe0fb11b20fc71e4f90398
+    b231e0e5b722e1abd258707649106c7c5d66d35ec349426ea397f05e1481823a
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_pooling_f32 --parameter-size 168 \
     --ptx "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.ptx" \
     --cubin "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.sm_86.cubin" ||
     fail 'cuDNN pooling PTX/cubin ABI verification failed'
+resample_fixture="$REPO_ROOT/cuda/kernels/cudnn/resample_f32"
+verify_nvptx_fixture "$resample_fixture.ptx" nvk_cudnn_resample_f32
+verify_sha256 "$resample_fixture.ptx" 19e1df82b7c04a79dba3a8ef4103f15146f39e9a0536347de874b1ac27d24245
+verify_sha256 "$resample_fixture.sm_86.cubin" 1917d7b7f30f2cab7faea23eb135bd8f358f7dc4619f90bf74ff2bc95ecfa900
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_resample_f32 --parameter-size 200 \
+    --ptx "$resample_fixture.ptx" --cubin "$resample_fixture.sm_86.cubin" ||
+    fail 'cuDNN Resample PTX/cubin ABI verification failed'
+
 bn_fixture="$REPO_ROOT/cuda/kernels/cudnn/batchnorm_inference_f32"
 verify_nvptx_fixture "$bn_fixture.ptx" nvk_cudnn_batchnorm_inference_f32
 verify_sha256 "$bn_fixture.ptx" 307c6e37eee101e68f4088d338e4096b4151bfaa4a9d1e627a243f5f25aa7254
@@ -1277,18 +1287,19 @@ The cuDNN subset
 provides FP32 NCHW/OIHW forward convolution and backward-data / backward-filter
 operations using ALGO_1, plus FP32 softmax forward/backward for INSTANCE and
 CHANNEL modes, FP32 pooling forward/backward and FP32 rank-4 batch normalization inference and training with input and parameter gradients. The Backend API executes FP32 convolution, matrix
-multiplication, pointwise operations and batch normalization inference and training graphs. See tests/cudnn_graph.c for
+multiplication, pointwise operations, 2D Resample pooling and batch normalization inference and training graphs. See tests/cudnn_graph.c for
 examples of batch broadcasting, pitched matrices and virtual intermediates.
-The checked-in pooling kernel rebuild script compiles and verifies its sm_86
-PTX/cubin ABI and fixture hashes. From the SDK root, supply LLVM and NVIDIA's
-Linux nvJitLink library; `ptxjit` is the SDK's bundled private link helper:
+The kernel rebuild script verifies the sm_86 legacy pooling and Backend
+Resample PTX/cubin fixtures. From the SDK root, supply LLVM, NVIDIA's Linux
+nvJitLink library and the SDK's bundled `ptxjit` helper.
 
   CLANG=/path/to/llvm/bin/clang LLC=/path/to/llvm/bin/llc \
   PTXJIT="$PWD/bin/ptxjit" NVJITLINK=/path/to/libnvJitLink.so.12 \
     ./cuda/kernels/cudnn/rebuild-pooling-f32.sh
 
-The script checks the kernel entry, its 168-byte parameter block, ELF64 CUDA
-ABI and sm_86 target, no external device calls, and the pinned PTX/cubin hashes.
+Pass `resample` to the same command to build the Backend entry. The script
+checks the 168-byte pooling and 200-byte Resample parameter blocks, ELF64 CUDA
+ABI and sm_86 target, device symbols, and the pinned PTX/cubin hashes.
 The Runtime `cudaLaunchKernelExC` path accepts no launch attributes or
 `cudaLaunchAttributeIgnore`; other known attributes return not-supported, and
 unknown IDs/configuration errors are rejected. Function attributes are read
@@ -1819,6 +1830,8 @@ for relative_file in \
     cuda/kernels/cudnn/pooling_f32.cu \
     cuda/kernels/cudnn/pooling_f32.ptx \
     cuda/kernels/cudnn/pooling_f32.sm_86.cubin \
+    cuda/kernels/cudnn/resample_f32.ptx \
+    cuda/kernels/cudnn/resample_f32.sm_86.cubin \
     cuda/kernels/cudnn/rebuild-pooling-f32.sh \
     bin/clang_host_vector_add \
     bin/runtime_launch_config \

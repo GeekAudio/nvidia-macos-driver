@@ -92,10 +92,11 @@ pooling_valid_count(const nvk_cudnn_pooling_params *params,
            (uint64_t)(valid_w1 - valid_w0);
 }
 
-extern "C" __global__ void
-nvk_cudnn_pooling_f32(nvk_cudnn_pooling_params args)
+NVK_DEVICE_INLINE void
+pooling_execute(const nvk_cudnn_pooling_params *params,
+                uint64_t indices, const uint32_t index_strides[4],
+                uint32_t index_width)
 {
-    const nvk_cudnn_pooling_params *params = &args;
     const uint64_t linear_index = (uint64_t)blockIdx.x * blockDim.x +
                                   threadIdx.x;
     const int is_forward = params->direction == NVK_CUDNN_POOLING_FORWARD;
@@ -125,6 +126,18 @@ nvk_cudnn_pooling_f32(nvk_cudnn_pooling_params args)
             int32_t winner_w;
             pooled = pooling_max_window(params, x, n, c, h, w,
                                         &winner_h, &winner_w);
+            if (index_width) {
+                const int64_t kh = winner_h - ((int64_t)h * params->stride_h - params->pad_h);
+                const int64_t kw = winner_w - ((int64_t)w * params->stride_w - params->pad_w);
+                const int64_t winner = winner_h < 0 ? -1 : kh * params->window_w + kw;
+                const uint64_t offset = pooling_offset(n, c, h, w, index_strides);
+                if (index_width == 1)
+                    ((int8_t *)(uintptr_t)indices)[offset] = (int8_t)winner;
+                else if (index_width == 4)
+                    ((int32_t *)(uintptr_t)indices)[offset] = (int32_t)winner;
+                else
+                    ((int64_t *)(uintptr_t)indices)[offset] = winner;
+            }
         } else {
             const int64_t start_h = (int64_t)h * params->stride_h -
                                     params->pad_h;
@@ -189,13 +202,29 @@ nvk_cudnn_pooling_f32(nvk_cudnn_pooling_params args)
             params->mode == NVK_CUDNN_POOLING_MAX_DETERMINISTIC) {
             for (int64_t oh = oh_begin; oh <= oh_end; ++oh) {
                 for (int64_t ow = ow_begin; ow <= ow_end; ++ow) {
-                    int32_t winner_h;
-                    int32_t winner_w;
-                    (void)pooling_max_window(params, x, n, c,
-                                             (uint32_t)oh, (uint32_t)ow,
-                                             &winner_h, &winner_w);
-                    if (winner_h == (int32_t)h &&
-                        winner_w == (int32_t)w) {
+                    bool selected;
+                    if (index_width) {
+                        const uint64_t index_offset = pooling_offset(
+                            n, c, (uint32_t)oh, (uint32_t)ow, index_strides);
+                        int64_t winner;
+                        if (index_width == 1)
+                            winner = ((const int8_t *)(uintptr_t)indices)[index_offset];
+                        else if (index_width == 4)
+                            winner = ((const int32_t *)(uintptr_t)indices)[index_offset];
+                        else
+                            winner = ((const int64_t *)(uintptr_t)indices)[index_offset];
+                        const int64_t kh = (int64_t)h + params->pad_h - oh * params->stride_h;
+                        const int64_t kw = (int64_t)w + params->pad_w - ow * params->stride_w;
+                        selected = winner == kh * params->window_w + kw;
+                    } else {
+                        int32_t winner_h;
+                        int32_t winner_w;
+                        (void)pooling_max_window(params, x, n, c,
+                                                 (uint32_t)oh, (uint32_t)ow,
+                                                 &winner_h, &winner_w);
+                        selected = winner_h == (int32_t)h && winner_w == (int32_t)w;
+                    }
+                    if (selected) {
                         const uint64_t dy_offset = pooling_offset(
                             n, c, (uint32_t)oh, (uint32_t)ow,
                             params->dy_strides);
@@ -228,3 +257,18 @@ nvk_cudnn_pooling_f32(nvk_cudnn_pooling_params args)
                              : params->beta * dx[dx_offset];
     dx[dx_offset] = params->alpha * gradient + old_dx;
 }
+
+
+#if defined(NVK_CUDNN_RESAMPLE)
+extern "C" __global__ void
+nvk_cudnn_resample_f32(nvk_cudnn_resample_params args)
+{
+    pooling_execute(&args.pooling, args.indices, args.index_strides, args.index_width);
+}
+#else
+extern "C" __global__ void
+nvk_cudnn_pooling_f32(nvk_cudnn_pooling_params args)
+{
+    pooling_execute(&args, 0, nullptr, 0);
+}
+#endif

@@ -5,6 +5,7 @@
 #include "cuda_subset.h"
 #include "kernels/cudnn/batchnorm_graph_f32_abi.h"
 #include "kernels/cudnn/batchnorm_training_f32_abi.h"
+#include "kernels/cudnn/pooling_f32_abi.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -18,7 +19,9 @@ typedef enum nvk_cudnn_graph_op_kind {
     NVK_CUDNN_GRAPH_MATMUL = 5,
     NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE = 6,
     NVK_CUDNN_GRAPH_BATCHNORM_TRAINING = 7,
-    NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD = 8
+    NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD = 8,
+    NVK_CUDNN_GRAPH_RESAMPLE_FORWARD = 9,
+    NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD = 10
 } nvk_cudnn_graph_op_kind;
 
 typedef struct nvk_cudnn_tensor_view {
@@ -56,6 +59,24 @@ typedef struct nvk_cudnn_matmul_view {
     int64_t batch_dimensions[2];
 } nvk_cudnn_matmul_view;
 
+typedef struct nvk_cudnn_resample_view {
+    cudnnPoolingMode_t mode;
+    int32_t window[2];
+    int32_t stride[2];
+    int32_t pre_padding[2];
+    int32_t post_padding[2];
+} nvk_cudnn_resample_view;
+
+static inline size_t nvk_cudnn_index_width(cudnnDataType_t type)
+{
+    switch (type) {
+    case CUDNN_DATA_INT8: return sizeof(int8_t);
+    case CUDNN_DATA_INT32: return sizeof(int32_t);
+    case CUDNN_DATA_INT64: return sizeof(int64_t);
+    default: return 0;
+    }
+}
+
 typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_graph_op_kind op_kind;
 
@@ -63,7 +84,9 @@ typedef struct nvk_cudnn_graph_node_view {
      * uses x, b -> dw. Pointwise uses x, optional b -> y. Batchnorm uses
      * x, scale (b), bias (w), mean (dx), inverse stddev (dw) -> y.
      * Batchnorm backward uses y for dx and the normalization_* views for
-     * dy, dscale, and dbias. */
+     * dy, dscale, and dbias. Resample uses x -> y and optional indices.
+     * Resample backward uses b for dy, dx for the input gradient and may
+     * consume indices or the original x and y. */
     nvk_cudnn_tensor_view x;
     nvk_cudnn_tensor_view b;
     nvk_cudnn_tensor_view w;
@@ -79,9 +102,11 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_tensor_view normalization_dy;
     nvk_cudnn_tensor_view normalization_dscale;
     nvk_cudnn_tensor_view normalization_dbias;
+    nvk_cudnn_tensor_view resample_index;
 
     nvk_cudnn_convolution_view convolution;
     nvk_cudnn_matmul_view matmul;
+    nvk_cudnn_resample_view resample;
     float alpha;
     float beta;
     int32_t forward_algorithm;
@@ -102,6 +127,7 @@ enum {
     NVK_CUDNN_GRAPH_NORM_DY = 12,
     NVK_CUDNN_GRAPH_NORM_DSCALE,
     NVK_CUDNN_GRAPH_NORM_DBIAS,
+    NVK_CUDNN_GRAPH_RESAMPLE_INDEX,
     NVK_CUDNN_GRAPH_TENSOR_ROLES
 };
 
@@ -112,7 +138,8 @@ static inline nvk_cudnn_tensor_view *nvk_cudnn_graph_tensor_at(
         &node->x, &node->b, &node->w, &node->y, &node->dx, &node->dw,
         &node->epsilon, &node->momentum, &node->previous_mean, &node->previous_variance,
         &node->running_mean, &node->running_variance,
-        &node->normalization_dy, &node->normalization_dscale, &node->normalization_dbias};
+        &node->normalization_dy, &node->normalization_dscale, &node->normalization_dbias,
+        &node->resample_index};
     return roles[role];
 }
 
@@ -134,6 +161,10 @@ cudnnStatus_t nvk_cudnn_plan_validate_handle(cudnnBackendDescriptor_t plan,
 cudnnStatus_t nvk_cudnn_plan_get_node(cudnnBackendDescriptor_t plan,
                                       size_t index,
                                       nvk_cudnn_graph_node_view *view);
+
+cudnnStatus_t nvk_cudnn_graph_resample_prepare(cudnnHandle_t candidate);
+cudnnStatus_t nvk_cudnn_graph_resample_launch(
+    cudnnHandle_t handle, const nvk_cudnn_resample_params *params, uint64_t work_items);
 
 cudnnStatus_t nvk_cudnn_graph_batchnorm_prepare(cudnnHandle_t candidate);
 cudnnStatus_t nvk_cudnn_graph_batchnorm_launch(

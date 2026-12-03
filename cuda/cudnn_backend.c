@@ -91,6 +91,15 @@ static bool descriptor_has_attribute(cudnnBackendDescriptorType_t type,
   case CUDNN_BACKEND_ENGINE_DESCRIPTOR:
     return name >= CUDNN_ATTR_ENGINE_OPERATION_GRAPH &&
            name <= CUDNN_ATTR_ENGINE_SHARED_MEMORY_LIMIT;
+  case CUDNN_BACKEND_RESAMPLE_DESCRIPTOR:
+    return name >= CUDNN_ATTR_RESAMPLE_MODE && name <= CUDNN_ATTR_RESAMPLE_PADDING_MODE;
+  case CUDNN_BACKEND_OPERATION_RESAMPLE_FWD_DESCRIPTOR:
+    return (name >= CUDNN_ATTR_OPERATION_RESAMPLE_FWD_XDESC &&
+            name <= CUDNN_ATTR_OPERATION_RESAMPLE_FWD_BETA) ||
+           name == CUDNN_ATTR_OPERATION_RESAMPLE_FWD_DESC;
+  case CUDNN_BACKEND_OPERATION_RESAMPLE_BWD_DESCRIPTOR:
+    return name >= CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DXDESC &&
+           name <= CUDNN_ATTR_OPERATION_RESAMPLE_BWD_YDESC;
   case CUDNN_BACKEND_OPERATION_NORM_FORWARD_DESCRIPTOR:
     return name >= CUDNN_ATTR_OPERATION_NORM_FWD_MODE &&
            name <= CUDNN_ATTR_OPERATION_NORM_FWD_YDESC;
@@ -130,15 +139,33 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   case CUDNN_ATTR_OPERATION_NORM_FWD_PHASE:
     schema->type = CUDNN_TYPE_NORM_FWD_PHASE;
     break;
+  case CUDNN_ATTR_RESAMPLE_MODE:
+    schema->type = CUDNN_TYPE_RESAMPLE_MODE;
+    break;
+  case CUDNN_ATTR_RESAMPLE_PADDING_MODE:
+    schema->type = CUDNN_TYPE_PADDING_MODE;
+    break;
+  case CUDNN_ATTR_RESAMPLE_SPATIAL_DIMS:
+    schema->type = CUDNN_TYPE_INT64;
+    break;
+  case CUDNN_ATTR_RESAMPLE_POST_PADDINGS:
+  case CUDNN_ATTR_RESAMPLE_PRE_PADDINGS:
+  case CUDNN_ATTR_RESAMPLE_STRIDES:
+  case CUDNN_ATTR_RESAMPLE_WINDOW_DIMS:
+    schema->type = CUDNN_TYPE_FRACTION;
+    schema->maximum_count = NVK_CUDNN_MAX_SPATIAL_RANK;
+    break;
   case CUDNN_ATTR_POINTWISE_MODE:
     schema->type = CUDNN_TYPE_POINTWISE_MODE;
     break;
+  case CUDNN_ATTR_RESAMPLE_COMP_TYPE:
   case CUDNN_ATTR_POINTWISE_MATH_PREC:
   case CUDNN_ATTR_CONVOLUTION_COMP_TYPE:
   case CUDNN_ATTR_TENSOR_DATA_TYPE:
   case CUDNN_ATTR_MATMUL_COMP_TYPE:
     schema->type = CUDNN_TYPE_DATA_TYPE;
     break;
+  case CUDNN_ATTR_RESAMPLE_NAN_PROPAGATION:
   case CUDNN_ATTR_POINTWISE_NAN_PROPAGATION:
     schema->type = CUDNN_TYPE_NAN_PROPOGATION;
     break;
@@ -154,6 +181,10 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   case CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_BETA:
   case CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_ALPHA:
   case CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_BETA:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_FWD_ALPHA:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_FWD_BETA:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_BWD_ALPHA:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_BWD_BETA:
   case CUDNN_ATTR_OPERATION_POINTWISE_ALPHA1:
   case CUDNN_ATTR_OPERATION_POINTWISE_ALPHA2:
     schema->type = CUDNN_TYPE_FLOAT;
@@ -196,6 +227,16 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   case CUDNN_ATTR_OPERATION_POINTWISE_DXDESC:
   case CUDNN_ATTR_OPERATION_POINTWISE_DYDESC:
   case CUDNN_ATTR_OPERATION_POINTWISE_TDESC:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_FWD_XDESC:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_FWD_YDESC:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_FWD_IDXDESC:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_FWD_DESC:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DXDESC:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DYDESC:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_BWD_IDXDESC:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DESC:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_BWD_XDESC:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_BWD_YDESC:
   case CUDNN_ATTR_OPERATIONGRAPH_OPS:
   case CUDNN_ATTR_TENSOR_RAGGED_OFFSET_DESC:
   case CUDNN_ATTR_ENGINE_OPERATION_GRAPH:
@@ -388,6 +429,12 @@ static size_t attribute_type_size(cudnnBackendAttributeType_t type)
     return sizeof(double);
   case CUDNN_TYPE_VOID_PTR:
     return sizeof(void *);
+  case CUDNN_TYPE_FRACTION:
+    return sizeof(cudnnFraction_t);
+  case CUDNN_TYPE_RESAMPLE_MODE:
+    return sizeof(cudnnResampleMode_t);
+  case CUDNN_TYPE_PADDING_MODE:
+    return sizeof(cudnnPaddingMode_t);
   case CUDNN_TYPE_CONVOLUTION_MODE:
     return sizeof(cudnnConvolutionMode_t);
   case CUDNN_TYPE_HEUR_MODE:
@@ -433,6 +480,10 @@ static bool attribute_accepts_double(cudnnBackendAttributeName_t name)
   case CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_BETA:
   case CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_ALPHA:
   case CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_BETA:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_FWD_ALPHA:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_FWD_BETA:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_BWD_ALPHA:
+  case CUDNN_ATTR_OPERATION_RESAMPLE_BWD_BETA:
   case CUDNN_ATTR_OPERATION_POINTWISE_ALPHA1:
   case CUDNN_ATTR_OPERATION_POINTWISE_ALPHA2:
     return true;
@@ -670,6 +721,7 @@ static cudnnStatus_t set_attribute(
       !descriptor_has_attribute(entry->type, attribute_name))
     return CUDNN_STATUS_NOT_SUPPORTED;
   if (schema.type != attribute_type &&
+      !(schema.type == CUDNN_TYPE_FRACTION && attribute_type == CUDNN_TYPE_INT64) &&
       !(attribute_type == CUDNN_TYPE_DOUBLE &&
         attribute_accepts_double(attribute_name)))
     return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
@@ -961,6 +1013,37 @@ static cudnnStatus_t validate_required_attributes(
           return CUDNN_STATUS_NOT_SUPPORTED;
       }
     }
+    break;
+  case CUDNN_BACKEND_RESAMPLE_DESCRIPTOR: {
+    REQUIRE_ATTR(CUDNN_ATTR_RESAMPLE_SPATIAL_DIMS);
+    const int64_t rank = *(const int64_t *)find_attribute(
+        entry, CUDNN_ATTR_RESAMPLE_SPATIAL_DIMS)->values;
+    if (rank <= 0 || rank > NVK_CUDNN_MAX_SPATIAL_RANK)
+      return CUDNN_STATUS_BAD_PARAM;
+    for (int name = CUDNN_ATTR_RESAMPLE_POST_PADDINGS;
+         name <= CUDNN_ATTR_RESAMPLE_WINDOW_DIMS; ++name) {
+      const nvk_cudnn_backend_attribute *attr =
+          find_attribute(entry, (cudnnBackendAttributeName_t)name);
+      if (!attr || attr->count != rank)
+        return CUDNN_STATUS_BAD_PARAM;
+      if (attr->type == CUDNN_TYPE_FRACTION) {
+        const cudnnFraction_t *values = attr->values;
+        for (int64_t i = 0; i < rank; ++i)
+          if (values[i].denominator == 0)
+            return CUDNN_STATUS_BAD_PARAM;
+      }
+    }
+    break;
+  }
+  case CUDNN_BACKEND_OPERATION_RESAMPLE_FWD_DESCRIPTOR:
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_RESAMPLE_FWD_DESC);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_RESAMPLE_FWD_XDESC);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_RESAMPLE_FWD_YDESC);
+    break;
+  case CUDNN_BACKEND_OPERATION_RESAMPLE_BWD_DESCRIPTOR:
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DESC);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DXDESC);
+    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DYDESC);
     break;
   case CUDNN_BACKEND_OPERATION_NORM_FORWARD_DESCRIPTOR: {
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_NORM_FWD_MODE);

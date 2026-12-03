@@ -84,6 +84,8 @@ struct cudnnContext {
   CUfunction activation_function;
   CUmodule pooling_module;
   CUfunction pooling_function;
+  CUmodule resample_module;
+  CUfunction resample_function;
   CUmodule bn_inference_module;
   CUfunction bn_inference_function;
   CUmodule bn_training_module;
@@ -735,6 +737,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
                                   : CUDA_SUCCESS;
   CUresult graph_bn_cleanup = handle->bn_graph_module
       ? cuModuleUnload(handle->bn_graph_module) : CUDA_SUCCESS;
+  CUresult resample_cleanup = handle->resample_module
+      ? cuModuleUnload(handle->resample_module) : CUDA_SUCCESS;
   unlink_handle(handle);
   handle->magic = 0;
   CUresult module_result = cuModuleUnload(handle->module);
@@ -753,6 +757,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
     return map_driver_error(training_cleanup);
   if (graph_bn_cleanup != CUDA_SUCCESS)
     return map_driver_error(graph_bn_cleanup);
+  if (resample_cleanup != CUDA_SUCCESS)
+    return map_driver_error(resample_cleanup);
   return map_driver_error(module_result);
 }
 
@@ -1557,6 +1563,24 @@ static cudnnStatus_t ensure_pooling_state(cudnnHandle_t handle) {
                             path, CUDNN_POOLING_KERNEL_NAME);
 }
 
+cudnnStatus_t nvk_cudnn_graph_resample_prepare(cudnnHandle_t candidate) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS || handle->resample_function)
+    return status;
+  static const char *const candidates[] = {
+      "../kernels/cudnn/resample_f32.sm_86.cubin",
+      "../cuda/kernels/cudnn/resample_f32.sm_86.cubin",
+      "kernels/cudnn/resample_f32.sm_86.cubin",
+      "../share/nvk-cuda/kernels/cudnn/resample_f32.sm_86.cubin"};
+  char path[PATH_MAX];
+  if (!find_library_kernel_path(path, sizeof(path), "NVK_CUDNN_RESAMPLE_CUBIN",
+                                candidates, sizeof(candidates) / sizeof(candidates[0]), true))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  return load_tensor_kernel(&handle->resample_module, &handle->resample_function,
+                            path, "nvk_cudnn_resample_f32");
+}
+
 static cudnnStatus_t ensure_bn_inference_state(cudnnHandle_t handle) {
   if (handle->bn_inference_function)
     return CUDNN_STATUS_SUCCESS;
@@ -1706,19 +1730,10 @@ bool nvk_cudnn_pooling_internal_ranges_overlap(const void *left,
   return device_ranges_overlap(left, left_size, right, right_size);
 }
 
-cudnnStatus_t nvk_cudnn_pooling_internal_launch(
-    cudnnHandle_t candidate, const nvk_cudnn_pooling_params *params,
-    uint64_t work_items) {
-  cudnnHandle_t handle = NULL;
-  cudnnStatus_t status = validate_handle(candidate, &handle);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  if (!params || work_items == 0 || work_items > CUDNN_TENSOR_MAX_ELEMENTS)
+static cudnnStatus_t launch_pooling_kernel(cudnnHandle_t handle, CUfunction function,
+                                            const void *params, uint64_t work_items) {
+  if (!params || !function || work_items == 0 || work_items > CUDNN_TENSOR_MAX_ELEMENTS)
     return CUDNN_STATUS_BAD_PARAM;
-  status = ensure_pooling_state(handle);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-
   CUdevice device = 0;
   CUresult result = cuCtxGetDevice(&device);
   int max_grid_x = 0;
@@ -1742,7 +1757,7 @@ cudnnStatus_t nvk_cudnn_pooling_internal_launch(
   int function_max_threads = 0;
   result = cuFuncGetAttribute(&function_max_threads,
                               CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
-                              handle->pooling_function);
+                              function);
   if (result == CUDA_SUCCESS &&
       function_max_threads < (int)NVK_CUDNN_POOLING_BLOCK_SIZE)
     return CUDNN_STATUS_NOT_SUPPORTED;
@@ -1750,10 +1765,27 @@ cudnnStatus_t nvk_cudnn_pooling_internal_launch(
     return map_driver_error(result);
 
   void *kernel_params[] = {(void *)params};
-  result = cuLaunchKernel(handle->pooling_function, (unsigned int)blocks, 1, 1,
+  result = cuLaunchKernel(function, (unsigned int)blocks, 1, 1,
                           NVK_CUDNN_POOLING_BLOCK_SIZE, 1, 1, 0,
                           (CUstream)handle->stream, kernel_params, NULL);
   return map_driver_error(result);
+}
+cudnnStatus_t nvk_cudnn_pooling_internal_launch(
+    cudnnHandle_t candidate, const nvk_cudnn_pooling_params *params,
+    uint64_t work_items) {
+  cudnnHandle_t handle = NULL;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = ensure_pooling_state(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  return launch_pooling_kernel(handle, handle->pooling_function, params, work_items);
+}
+
+cudnnStatus_t nvk_cudnn_graph_resample_launch(
+    cudnnHandle_t handle, const nvk_cudnn_resample_params *params, uint64_t work_items) {
+  return launch_pooling_kernel(handle, handle->resample_function, params, work_items);
 }
 
 static cudnnStatus_t softmax_launch_geometry(

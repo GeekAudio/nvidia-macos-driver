@@ -118,13 +118,12 @@ static void destroy_descriptors(GraphResources *resources)
     }
 }
 
-static cudnnBackendDescriptor_t make_tensor_ranked(
+static cudnnBackendDescriptor_t make_tensor_typed(
     GraphResources *resources, int64_t uid, const int64_t *dimensions,
-    const int64_t *strides, int64_t rank, bool is_virtual)
+    const int64_t *strides, int64_t rank, bool is_virtual, cudnnDataType_t data_type,
+    int64_t alignment)
 {
     cudnnBackendDescriptor_t tensor = NULL;
-    cudnnDataType_t data_type = CUDNN_DATA_FLOAT;
-    int64_t alignment = 4;
     bool virtual_flag = is_virtual;
     if (rank < 2 || rank > 8)
         return NULL;
@@ -152,6 +151,13 @@ static cudnnBackendDescriptor_t make_tensor_ranked(
         cudnnBackendFinalize(tensor) != CUDNN_STATUS_SUCCESS)
         return NULL;
     return tensor;
+}
+
+static cudnnBackendDescriptor_t make_tensor_ranked(
+    GraphResources *resources, int64_t uid, const int64_t *dimensions,
+    const int64_t *strides, int64_t rank, bool is_virtual)
+{
+    return make_tensor_typed(resources, uid, dimensions, strides, rank, is_virtual, CUDNN_DATA_FLOAT, 4);
 }
 
 static cudnnBackendDescriptor_t make_tensor(
@@ -2599,8 +2605,260 @@ cleanup:
     return passed;
 }
 
+enum { ResampleStorage = 64 };
+static const int64_t resample_x_dims[4] = {1, 2, 4, 5};
+static const int64_t resample_y_dims[4] = {1, 2, 2, 3};
+static const int64_t resample_x_strides[4] = {64, 1, 13, 2};
+static const int64_t resample_y_strides[4] = {64, 1, 9, 2};
+static const int64_t resample_dx_strides[4] = {64, 1, 14, 2};
+static const int64_t resample_idx_strides[4] = {64, 1, 10, 2};
+
+static size_t resample_offset(int c, int h, int w, const int64_t strides[4])
+{
+    return (size_t)(c * strides[1] + h * strides[2] + w * strides[3]);
+}
+
+/* Scatter each output gradient into the source window using double precision.
+ * The GPU kernel gathers overlapping windows per input pixel. */
+static void resample_reference(cudnnResampleMode_t mode, const float x[ResampleStorage],
+                                const float dy[ResampleStorage], float y[ResampleStorage],
+                                float dx[ResampleStorage], int32_t index[ResampleStorage])
+{
+    double accumulated[ResampleStorage] = {0};
+    for (int c = 0; c < 2; ++c)
+        for (int h = 0; h < 2; ++h)
+            for (int w = 0; w < 3; ++w) {
+                const size_t y_offset = resample_offset(c, h, w, resample_y_strides);
+                int coords[6][2];
+                int count = 0, winner = -1, max_h = 0, max_w = 0;
+                double sum = 0;
+                float maximum = -INFINITY;
+                for (int kh = 0; kh < 2; ++kh)
+                    for (int kw = 0; kw < 3; ++kw) {
+                        int ih = h * 2 - 1 + kh, iw = w * 2 - 1 + kw;
+                        if (ih < 0 || ih >= 4 || iw < 0 || iw >= 5)
+                            continue;
+                        float value = x[resample_offset(c, ih, iw, resample_x_strides)];
+                        coords[count][0] = ih;
+                        coords[count++][1] = iw;
+                        sum += value;
+                        if (winner < 0 || value > maximum) {
+                            winner = kh * 3 + kw;
+                            maximum = value;
+                            max_h = ih;
+                            max_w = iw;
+                        }
+                    }
+                if (mode == CUDNN_RESAMPLE_MAXPOOL) {
+                    y[y_offset] = maximum;
+                    index[resample_offset(c, h, w, resample_idx_strides)] = winner;
+                    accumulated[resample_offset(c, max_h, max_w, resample_dx_strides)] += dy[y_offset];
+                } else {
+                    double divisor = mode == CUDNN_RESAMPLE_AVGPOOL_INCLUDE_PADDING ? 6 : count;
+                    y[y_offset] = (float)(sum / divisor);
+                    for (int i = 0; i < count; ++i)
+                        accumulated[resample_offset(c, coords[i][0], coords[i][1], resample_dx_strides)] +=
+                            dy[y_offset] / divisor;
+                }
+            }
+    for (int c = 0; c < 2; ++c)
+        for (int h = 0; h < 4; ++h)
+            for (int w = 0; w < 5; ++w) {
+                size_t offset = resample_offset(c, h, w, resample_dx_strides);
+                dx[offset] = (float)accumulated[offset];
+            }
+}
+
+static int run_resample_graph(cudnnResampleMode_t mode, size_t index_width,
+                              bool capture)
+{
+    GraphResources resources = {0};
+    cudnnHandle_t handle = NULL;
+    cudaStream_t stream = NULL;
+    cudaGraph_t captured = NULL;
+    cudaGraphExec_t executable = NULL;
+    void *device[5] = {0};
+    enum { kX, kY, kDY, kDX, kIndex };
+    int64_t uids[] = {801, 802, 803, 804, 805};
+    const int64_t binding_count = index_width ? 5 : 4;
+    float x[ResampleStorage], dy[ResampleStorage], y[ResampleStorage], dx[ResampleStorage];
+    float expected_y[ResampleStorage], expected_dx[ResampleStorage];
+    int32_t expected_idx[ResampleStorage];
+    unsigned char indices[ResampleStorage * sizeof(int64_t) + 2];
+    const size_t index_guard = index_width == 1 ? 1 : 0;
+    const size_t index_bytes = ResampleStorage * index_width + 2 * index_guard;
+    const float sentinel = -567.0f;
+    int passed = 0;
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CHECK_CUDNN(cudnnCreate(&handle));
+    CHECK_CUDNN(cudnnSetStream(handle, stream));
+    cudnnBackendDescriptor_t tensors[5] = {
+        make_tensor(&resources, uids[kX], resample_x_dims, resample_x_strides, false),
+        make_tensor(&resources, uids[kY], resample_y_dims, resample_y_strides, false),
+        make_tensor(&resources, uids[kDY], resample_y_dims, resample_y_strides, false),
+        make_tensor(&resources, uids[kDX], resample_x_dims, resample_dx_strides, false),
+        NULL};
+    if (index_width) {
+        const cudnnDataType_t index_type = index_width == 1 ? CUDNN_DATA_INT8
+            : index_width == 4 ? CUDNN_DATA_INT32 : CUDNN_DATA_INT64;
+        tensors[kIndex] = make_tensor_typed(
+            &resources, uids[kIndex], resample_y_dims, resample_idx_strides, 4,
+            false, index_type, (int64_t)index_width);
+    }
+    for (int64_t i = 0; i < binding_count; ++i)
+        if (!tensors[i])
+            goto cleanup;
+
+    cudnnBackendDescriptor_t resample = NULL, fwd = NULL, bwd = NULL, graph = NULL;
+    CHECK_CUDNN(create_descriptor(&resources, CUDNN_BACKEND_RESAMPLE_DESCRIPTOR, &resample));
+    cudnnPaddingMode_t padding = mode == CUDNN_RESAMPLE_MAXPOOL ? CUDNN_NEG_INF_PAD : CUDNN_ZERO_PAD;
+    int64_t rank = 2, pre[] = {1, 1}, post[] = {0, 2}, stride[] = {2, 2};
+    const cudnnFraction_t window[] = {{4, 2}, {3, 1}};
+    SET_ATTRIBUTE(resample, CUDNN_ATTR_RESAMPLE_MODE, CUDNN_TYPE_RESAMPLE_MODE, 1, &mode);
+    SET_ATTRIBUTE(resample, CUDNN_ATTR_RESAMPLE_PADDING_MODE, CUDNN_TYPE_PADDING_MODE, 1, &padding);
+    SET_ATTRIBUTE(resample, CUDNN_ATTR_RESAMPLE_SPATIAL_DIMS, CUDNN_TYPE_INT64, 1, &rank);
+    SET_ATTRIBUTE(resample, CUDNN_ATTR_RESAMPLE_PRE_PADDINGS, CUDNN_TYPE_INT64, 2, pre);
+    SET_ATTRIBUTE(resample, CUDNN_ATTR_RESAMPLE_POST_PADDINGS, CUDNN_TYPE_INT64, 2, post);
+    SET_ATTRIBUTE(resample, CUDNN_ATTR_RESAMPLE_STRIDES, CUDNN_TYPE_INT64, 2, stride);
+    SET_ATTRIBUTE(resample, CUDNN_ATTR_RESAMPLE_WINDOW_DIMS, CUDNN_TYPE_FRACTION, 2, window);
+    FINALIZE(resample);
+
+    CHECK_CUDNN(create_descriptor(&resources, CUDNN_BACKEND_OPERATION_RESAMPLE_FWD_DESCRIPTOR, &fwd));
+    SET_ATTRIBUTE(fwd, CUDNN_ATTR_OPERATION_RESAMPLE_FWD_DESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &resample);
+    SET_ATTRIBUTE(fwd, CUDNN_ATTR_OPERATION_RESAMPLE_FWD_XDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[kX]);
+    SET_ATTRIBUTE(fwd, CUDNN_ATTR_OPERATION_RESAMPLE_FWD_YDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[kY]);
+    if (index_width)
+        SET_ATTRIBUTE(fwd, CUDNN_ATTR_OPERATION_RESAMPLE_FWD_IDXDESC,
+                      CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[kIndex]);
+    FINALIZE(fwd);
+
+    CHECK_CUDNN(create_descriptor(&resources, CUDNN_BACKEND_OPERATION_RESAMPLE_BWD_DESCRIPTOR, &bwd));
+    SET_ATTRIBUTE(bwd, CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &resample);
+    SET_ATTRIBUTE(bwd, CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DYDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[kDY]);
+    SET_ATTRIBUTE(bwd, CUDNN_ATTR_OPERATION_RESAMPLE_BWD_DXDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[kDX]);
+    if (index_width) {
+        SET_ATTRIBUTE(bwd, CUDNN_ATTR_OPERATION_RESAMPLE_BWD_IDXDESC,
+                      CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[kIndex]);
+    } else if (mode == CUDNN_RESAMPLE_MAXPOOL) {
+        SET_ATTRIBUTE(bwd, CUDNN_ATTR_OPERATION_RESAMPLE_BWD_XDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[kX]);
+        SET_ATTRIBUTE(bwd, CUDNN_ATTR_OPERATION_RESAMPLE_BWD_YDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &tensors[kY]);
+    }
+    FINALIZE(bwd);
+    CHECK_CUDNN(create_descriptor(&resources, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, &graph));
+    cudnnBackendDescriptor_t operations[] = {bwd, fwd};
+    SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_HANDLE, CUDNN_TYPE_HANDLE, 1, &handle);
+    SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_OPS, CUDNN_TYPE_BACKEND_DESCRIPTOR, 2, operations);
+    FINALIZE(graph);
+    cudnnBackendDescriptor_t plan = NULL, pack = NULL;
+    size_t workspace = SIZE_MAX;
+    CHECK_CUDNN(create_engine_zero_plan(&resources, handle, graph, &plan, &workspace));
+    if (workspace != 0)
+        goto cleanup;
+
+    for (int64_t i = 0; i < binding_count; ++i)
+        CHECK_CUDA(cudaMalloc(&device[i], i == kIndex ? index_bytes : sizeof(x)));
+    void *bindings[] = {device[kX], device[kY], device[kDY], device[kDX], NULL};
+    if (index_width)
+        bindings[kIndex] = (unsigned char *)device[kIndex] + index_guard;
+    CHECK_CUDNN(create_graph_variant_pack(&resources, uids, bindings, binding_count, NULL, &pack));
+    cudnnBackendDescriptor_t bad_pack = NULL;
+    if (index_width == 1) {
+        bindings[kIndex] = (unsigned char *)device[kIndex] + index_bytes - 1;
+        CHECK_CUDNN(create_graph_variant_pack(
+            &resources, uids, bindings, binding_count, NULL, &bad_pack));
+    }
+
+    double max_error = 0;
+    for (int run = 0; run < (capture ? 2 : 1); ++run) {
+        for (size_t i = 0; i < ResampleStorage; ++i) {
+            x[i] = (float)((int)((i * 7 + (size_t)run * 5) % 11) - 8);
+            dy[i] = (float)((int)(i % 9) - 5) * 0.25f;
+            y[i] = dx[i] = expected_y[i] = expected_dx[i] = sentinel;
+            expected_idx[i] = -77;
+        }
+        memset(indices, 0x59, sizeof(indices));
+        resample_reference(mode, x, dy, expected_y, expected_dx, expected_idx);
+        CHECK_CUDA(cudaMemcpy(device[kX], x, sizeof(x), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(device[kDY], dy, sizeof(dy), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(device[kY], y, sizeof(y), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(device[kDX], dx, sizeof(dx), cudaMemcpyHostToDevice));
+        if (index_width)
+            CHECK_CUDA(cudaMemcpy(device[kIndex], indices, index_bytes, cudaMemcpyHostToDevice));
+        if (run == 0) {
+            if (bad_pack &&
+                (cudnnBackendExecute(handle, plan, bad_pack) != CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND ||
+                 !device_buffer_matches_host(device[kY], y, ResampleStorage, "resample output") ||
+                 !device_buffer_matches_host(device[kDX], dx, ResampleStorage, "resample gradient")))
+                goto cleanup;
+            CHECK_CUDNN(cudnnBackendExecute(handle, plan, pack));
+        } else {
+            CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+            CHECK_CUDNN(cudnnBackendExecute(handle, plan, pack));
+            CHECK_CUDA(cudaStreamEndCapture(stream, &captured));
+            CHECK_CUDA(cudaGraphInstantiateWithFlags(&executable, captured, 0));
+            CHECK_CUDA(cudaGraphLaunch(executable, stream));
+        }
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        CHECK_CUDA(cudaMemcpy(y, device[kY], sizeof(y), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(dx, device[kDX], sizeof(dx), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < ResampleStorage; ++i) {
+            double y_error = fabs((double)y[i] - expected_y[i]);
+            double dx_error = fabs((double)dx[i] - expected_dx[i]);
+            if (!(y_error <= 1e-6 && dx_error <= 1e-6)) {
+                fprintf(stderr, "Resample tensor offset %zu errors y=%.9g dx=%.9g\n", i, y_error, dx_error);
+                goto cleanup;
+            }
+            max_error = fmax(max_error, fmax(y_error, dx_error));
+        }
+        if (index_width) {
+            CHECK_CUDA(cudaMemcpy(indices, device[kIndex], index_bytes, cudaMemcpyDeviceToHost));
+            if (index_guard && (indices[0] != 0x59 || indices[index_bytes - 1] != 0x59))
+                goto cleanup;
+            for (size_t i = 0; i < ResampleStorage; ++i) {
+                const unsigned char *element = &indices[index_guard + i * index_width];
+                if (expected_idx[i] < 0) {
+                    for (size_t j = 0; j < index_width; ++j)
+                        if (element[j] != 0x59)
+                            goto cleanup;
+                } else {
+                    uint64_t value = 0;
+                    memcpy(&value, element, index_width);
+                    if (value != (uint64_t)expected_idx[i])
+                        goto cleanup;
+                }
+            }
+        }
+    }
+    printf("PASS cuDNN Resample forward/backward mode %d index bytes %zu, %d outputs and gradients, max error %.9g%s\n",
+           mode, index_width, capture ? 104 : 52, max_error, capture ? ", CUDA Graph replay" : "");
+    passed = 1;
+cleanup:
+    if (!passed)
+        fprintf(stderr, "Resample case failed for mode %d and index width %zu\n", mode, index_width);
+    if (executable)
+        (void)cudaGraphExecDestroy(executable);
+    if (captured)
+        (void)cudaGraphDestroy(captured);
+    for (int64_t i = 0; i < binding_count; ++i)
+        (void)cudaFree(device[i]);
+    destroy_descriptors(&resources);
+    if (handle)
+        (void)cudnnDestroy(handle);
+    if (stream)
+        (void)cudaStreamDestroy(stream);
+    return passed;
+}
+
 int main(void)
 {
+    if (!run_resample_graph(CUDNN_RESAMPLE_MAXPOOL, 1, true) ||
+        !run_resample_graph(CUDNN_RESAMPLE_MAXPOOL, 4, false) ||
+        !run_resample_graph(CUDNN_RESAMPLE_MAXPOOL, 8, false) ||
+        !run_resample_graph(CUDNN_RESAMPLE_MAXPOOL, 0, false) ||
+        !run_resample_graph(CUDNN_RESAMPLE_AVGPOOL_INCLUDE_PADDING, 0, false) ||
+        !run_resample_graph(CUDNN_RESAMPLE_AVGPOOL_EXCLUDE_PADDING, 0, false))
+        return 1;
+
     static const MatmulCase rank2_matmul = {
         .name = "rank2 standalone matmul",
         .rank = 2,

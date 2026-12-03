@@ -88,6 +88,21 @@ NVK_CUDNN_POOLING_STATIC_ASSERT(offsetof(nvk_cudnn_pooling_params, mode) == 144,
 NVK_CUDNN_POOLING_STATIC_ASSERT(offsetof(nvk_cudnn_pooling_params, alpha) == 160,
                                 "cuDNN pooling parameter ABI offsets");
 
+/* Backend resampling uses the same geometry with an optional index tensor
+ * containing window-relative positions. Width is zero when indices are absent. */
+typedef struct nvk_cudnn_resample_params {
+    nvk_cudnn_pooling_params pooling;
+    uint64_t indices;
+    uint32_t index_strides[4];
+    uint32_t index_width;
+    uint32_t reserved;
+} nvk_cudnn_resample_params;
+
+NVK_CUDNN_POOLING_STATIC_ASSERT(sizeof(nvk_cudnn_resample_params) == 200,
+                                "cuDNN resample parameter ABI size");
+NVK_CUDNN_POOLING_STATIC_ASSERT(offsetof(nvk_cudnn_resample_params, indices) == 168,
+                                "cuDNN resample index pointer offset");
+
 #undef NVK_CUDNN_POOLING_STATIC_ASSERT
 
 #endif

@@ -1,4 +1,4 @@
-# Hackintosh-cude
+# Hackintosh-cuda
 
 面向 Intel x86-64 macOS 的实验性 CUDA／cuDNN 兼容 SDK。原生 macOS 应用通过 Mach-O 动态库调用 CUDA 兼容接口，`sm_86` 内核通过 NVK 在 NVIDIA GPU 上执行。当前硬件验收使用 RTX 3080（GA102）。
 

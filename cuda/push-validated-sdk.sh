@@ -6,9 +6,17 @@ fail() {
   exit 1
 }
 
-[[ $# == 2 ]] || fail "Usage: $0 <validated-commit> <active-sdk-directory>"
+[[ $# == 2 || $# == 3 ]] ||
+  fail "Usage: $0 <validated-commit> <active-sdk-directory> [documentation-commit]"
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 commit=$(git -C "$repo" rev-parse --verify --end-of-options "$1^{commit}")
+snapshot=$(git -C "$repo" rev-parse --verify --end-of-options "${3:-$commit}^{commit}")
+if [[ $snapshot != "$commit" ]]; then
+  git -C "$repo" merge-base --is-ancestor "$commit" "$snapshot" &&
+    git -C "$repo" diff --quiet "$commit" "$snapshot" -- . \
+      ':!cuda/HACKINTOSH-CUDE.md' ':!cuda/README.md' ':!cuda/push-validated-sdk.sh' ||
+    fail 'Use the exact validated commit when CUDA build inputs change.'
+fi
 (
   cd "$2"
   [[ -f VERSION && -f SHA256SUMS ]] || fail 'SDK identity or checksum manifest is missing.'
@@ -23,8 +31,39 @@ url=https://github.com/GeekAudio/Hackintosh-cude.git
    $(git -C "$repo" remote get-url --push --all "$remote") == "$url" ]] ||
   fail 'The hackintosh-cude remote must point to GeekAudio/Hackintosh-cude.'
 branch=refs/heads/main
+remote_ref=$(git -C "$repo" ls-remote --exit-code "$remote" "$branch")
+parent=${remote_ref%%$'\t'*}
+if ! git -C "$repo" cat-file -e "$parent^{commit}" 2>/dev/null; then
+  git -C "$repo" fetch --no-tags "$remote" "$branch"
+fi
+previous=$(git -C "$repo" show -s --format='%(trailers:key=CUDA-Source-Commit,valueonly)' "$parent")
+if [[ -n $previous ]]; then
+  git -C "$repo" merge-base --is-ancestor "$previous" "$commit" ||
+    fail 'The validated source must include the previous published source.'
+fi
+
+# Use the committed snapshot and a separate index, independent of the active worktree.
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/hackintosh-cude-export.XXXXXXXX")
+trap 'rm -f "$scratch/index"; rmdir "$scratch"' EXIT
+index_git() { GIT_INDEX_FILE="$scratch/index" git -C "$repo" "$@"; }
+index_git read-tree --empty
+git -C "$repo" ls-tree -r "$snapshot" -- cuda/ LICENSE NOTICE .gitignore .gitattributes \
+  dlss/elfhost.c dlss/elfhost.h dlss/lnxlibc.c dlss/lnxlibc.h licenses/nvk-rust-crates.txt |
+  index_git update-index --index-info
+readme=$(git -C "$repo" rev-parse --verify "$snapshot:cuda/HACKINTOSH-CUDE.md")
+index_git update-index --force-remove -- cuda/HACKINTOSH-CUDE.md
+index_git update-index --add --cacheinfo 100644 "$readme" README.md
+tree=$(index_git write-tree)
+
+if [[ $tree == "$(git -C "$repo" rev-parse "$parent^{tree}")" && $previous == "$commit" ]]; then
+  publication=$parent
+else
+  publication=$(git -C "$repo" commit-tree "$tree" -p "$parent" \
+    -m "Publish Hackintosh-cude source ${commit:0:12}" \
+    -m "CUDA-Source-Commit: $commit")
+fi
 git -C "$repo" -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
-  push "$remote" "$commit:$branch"
+  push "$remote" "$publication:$branch"
 published=$(git -C "$repo" ls-remote --exit-code "$remote" "$branch")
-[[ $published == "$commit"$'\t'"$branch" ]] || fail 'GitHub main does not match the validated commit.'
-printf 'Published validated SDK source %s\n' "$commit"
+[[ $published == "$publication"$'\t'"$branch" ]] || fail 'GitHub main does not match the SDK source export.'
+printf 'Published validated SDK source %s as %s\n' "$commit" "$publication"

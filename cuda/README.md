@@ -279,7 +279,7 @@ make -C cuda
 cuda/package-sdk.sh --output-dir ./dist
 ```
 
-To package a tested renderer built from this fork, pass `--renderer-build-dir <build_nvk.sh-output> --renderer-provenance <validation-report>`. Its identity and GPU checks are stored under `renderer/` in the extracted SDK. To include the previously tested NullMoth 3.1 renderer instead, add `--renderer-archive /path/to/nullmoth-nvidia-3.1.tar.gz`. The packager checks the release archive and extracted library. The SDK still uses the locally installed kernel driver. [NullMoth 3.1 release](https://github.com/nullmoth/nvidia-macos-driver/releases/tag/v3.1)
+From the full driver checkout, package a tested renderer built from that checkout with `--renderer-build-dir <build_nvk.sh-output> --renderer-provenance <validation-report>`. Its identity and GPU checks are stored under `renderer/` in the extracted SDK. To include the previously tested NullMoth 3.1 renderer instead, add `--renderer-archive /path/to/nullmoth-nvidia-3.1.tar.gz`. The packager checks the release archive and extracted library. The SDK still uses the locally installed kernel driver. [NullMoth 3.1 release](https://github.com/nullmoth/nvidia-macos-driver/releases/tag/v3.1)
 
 The archive includes asynchronous-memory and cuFFT test programs, the FP32 FFT cubin and rebuild sources, `bin/clang_host_vector_add`, `bin/make_nvfatbin`, their source/header files, the official NVIDIA nvFatbin fixture, the Clang-generated `vector_add.clang.ptx`, and the cuDNN convolution and Softmax forward/backward cubins and tests. It also includes the optional `kernels/build-cu-app.sh` workflow. The SDK does not bundle LLVM or NVIDIA shared libraries.
 
@@ -287,4 +287,4 @@ The package script checks the fixed fixture hashes and PTX targets/entries, then
 
 ### Publish a validated SDK round
 
-The maintainer deployment workflow calls `bash cuda/push-validated-sdk.sh "$commit" "$active_sdk"` after hardware regressions and post-activation checks succeed. The script checks the active package identity and checksums, then pushes that source revision to `GeekAudio/Hackintosh-cude` using the authenticated GitHub CLI. It requires the `hackintosh-cude` remote and verifies the resulting `main` revision. An interrupted push can be retried with the same commit and SDK directory.
+From the full driver checkout, the maintainer deployment workflow calls `bash cuda/push-validated-sdk.sh "$commit" "$active_sdk"` after hardware regressions and post-activation checks succeed. The script checks the active package identity and checksums, then exports the committed CUDA sources and required dependencies to `GeekAudio/Hackintosh-cude` using the authenticated GitHub CLI. It requires the `hackintosh-cude` remote and verifies the resulting `main` revision. The `CUDA-Source-Commit` trailer records the validated source. An interrupted push can be retried with the same commit and SDK directory.

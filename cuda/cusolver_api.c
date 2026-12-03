@@ -28,12 +28,14 @@ enum solver_kernel {
     FACTOR_C32, FACTOR_C64, SOLVE_C32, SOLVE_C64,
     FACTOR_BATCH_C32, FACTOR_BATCH_C64, SOLVE_BATCH_C32, SOLVE_BATCH_C64,
     QR_C32, QR_C64,
+    QR_COPY_C32, QR_COPY_C64, QR_UNGQR_C32, QR_UNGQR_C64,
     SOLVER_KERNEL_COUNT
 };
 
 enum solver_image {
     CHOLESKY_IMAGE, LU_IMAGE, QR_IMAGE, ORGQR_IMAGE, ORMQR_IMAGE,
     POTRI_IMAGE, COMPLEX_CHOLESKY_IMAGE, COMPLEX_QR_IMAGE,
+    COMPLEX_ORGQR_IMAGE,
     SOLVER_IMAGE_COUNT
 };
 
@@ -76,6 +78,16 @@ static const struct {
         .entries = {
             [QR_C32] = "nvk_cusolver_cgeqrf",
             [QR_C64] = "nvk_cusolver_zgeqrf"
+        }
+    },
+    [COMPLEX_ORGQR_IMAGE] = {
+        "NVK_CUSOLVER_COMPLEX_UNGQR_CUBIN", "complex_ungqr.sm_86.cubin",
+        NVK_CUSOLVER_ORGQR_THREADS,
+        .entries = {
+            [QR_COPY_C32] = "nvk_cusolver_cungqr_copy",
+            [QR_COPY_C64] = "nvk_cusolver_zungqr_copy",
+            [QR_UNGQR_C32] = "nvk_cusolver_cungqr",
+            [QR_UNGQR_C64] = "nvk_cusolver_zungqr"
         }
     },
     [LU_IMAGE] = {
@@ -1692,6 +1704,106 @@ cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##orgqr( \
 DEFINE_REAL_ORGQR(S, float, CUDA_R_32F)
 DEFINE_REAL_ORGQR(D, double, CUDA_R_64F)
 #undef DEFINE_REAL_ORGQR
+
+static cusolverStatus_t complex_ungqr(cusolverDnHandle_t handle, int m, int n,
+    int k, void *a, int lda, const void *tau, size_t width,
+    enum solver_kernel copy_kernel, enum solver_kernel ungqr_kernel,
+    void *workspace, int lwork, int *info)
+{
+    cusolverStatus_t status = validate_handle(handle);
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        return status;
+    const int argument = orgqr_shape_error(m, n, k, lda);
+    if (argument)
+        return invalid_argument(handle, info, argument, a, tau, workspace);
+    if (lwork < 0)
+        return invalid_argument(handle, info, 9, a, tau, workspace);
+
+    if (!device_span(info, sizeof(*info), _Alignof(int)))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+    size_t required_elements = 0;
+    if (!orgqr_workspace_elements(m, k, &required_elements) ||
+        (size_t)lwork < required_elements)
+        return invalid_argument(handle, info, 9, a, tau, workspace);
+    if ((size_t)lwork > SIZE_MAX / width)
+        return CUSOLVER_STATUS_NOT_SUPPORTED;
+
+    size_t matrix_bytes = 0;
+    size_t tau_bytes = 0;
+    if (m && n && !matrix_span(a, m, n, lda, width, &matrix_bytes))
+        return invalid_argument(handle, info, 5, a, tau, workspace);
+    if (k) {
+        if ((size_t)k > SIZE_MAX / width)
+            return CUSOLVER_STATUS_NOT_SUPPORTED;
+        tau_bytes = (size_t)k * width;
+        if (!device_span(tau, tau_bytes, width))
+            return invalid_argument(handle, info, 7, a, tau, workspace);
+    }
+    const size_t workspace_bytes = (size_t)lwork * width;
+    if (!device_span(workspace, workspace_bytes, width))
+        return invalid_argument(handle, info, 8, a, tau, workspace);
+    if (overlaps(a, matrix_bytes, tau, tau_bytes) ||
+        overlaps(info, sizeof(*info), a, matrix_bytes) ||
+        overlaps(info, sizeof(*info), tau, tau_bytes) ||
+        overlaps(info, sizeof(*info), workspace, workspace_bytes) ||
+        overlaps(workspace, workspace_bytes, a, matrix_bytes) ||
+        overlaps(workspace, workspace_bytes, tau, tau_bytes))
+        return CUSOLVER_STATUS_INVALID_VALUE;
+
+    if (required_elements) {
+        nvk_cusolver_orgqr_copy_params copy_params = {
+            .source = (uintptr_t)a,
+            .destination = (uintptr_t)workspace,
+            .rows = (uint32_t)m,
+            .columns = (uint32_t)k,
+            .lda = (uint32_t)lda
+        };
+        const unsigned int copy_blocks = (unsigned int)(
+            (required_elements + NVK_CUSOLVER_ORGQR_THREADS - 1) /
+            NVK_CUSOLVER_ORGQR_THREADS);
+        status = launch(handle, COMPLEX_ORGQR_IMAGE, copy_kernel,
+                        copy_blocks, &copy_params);
+        if (status != CUSOLVER_STATUS_SUCCESS)
+            return status;
+    }
+
+    nvk_cusolver_orgqr_params params = {
+        .a = (uintptr_t)a,
+        .tau = (uintptr_t)tau,
+        .reflectors = (uintptr_t)workspace,
+        .info = (uintptr_t)info,
+        .m = (uint32_t)m,
+        .n = (uint32_t)n,
+        .k = (uint32_t)k,
+        .lda = (uint32_t)lda
+    };
+    return launch(handle, COMPLEX_ORGQR_IMAGE, ungqr_kernel,
+                  n ? (unsigned int)n : 1u, &params);
+}
+
+#define DEFINE_COMPLEX_UNGQR(prefix, scalar, width, copy_kernel, ungqr_kernel) \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##ungqr_bufferSize( \
+    cusolverDnHandle_t handle, int m, int n, int k, const scalar *a, int lda, \
+    const scalar *tau, int *lwork) \
+{ \
+    (void)a; \
+    (void)tau; \
+    if (!lwork) \
+        return CUSOLVER_STATUS_INVALID_VALUE; \
+    return orgqr_buffer_size(handle, m, n, k, lda, lwork); \
+} \
+cusolverStatus_t CUSOLVERAPI cusolverDn##prefix##ungqr( \
+    cusolverDnHandle_t handle, int m, int n, int k, scalar *a, int lda, \
+    const scalar *tau, scalar *workspace, int lwork, int *info) \
+{ \
+    return complex_ungqr(handle, m, n, k, a, lda, tau, width, copy_kernel, \
+                         ungqr_kernel, workspace, lwork, info); \
+}
+
+DEFINE_COMPLEX_UNGQR(C, cuComplex, sizeof(cuComplex), QR_COPY_C32, QR_UNGQR_C32)
+DEFINE_COMPLEX_UNGQR(Z, cuDoubleComplex, sizeof(cuDoubleComplex), QR_COPY_C64,
+                     QR_UNGQR_C64)
+#undef DEFINE_COMPLEX_UNGQR
 
 static int ormqr_shape_error(cublasSideMode_t side, cublasOperation_t trans,
                              int m, int n, int k, int lda, int ldc)

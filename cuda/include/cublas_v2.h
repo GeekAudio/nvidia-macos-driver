@@ -465,6 +465,24 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasZgemmStridedBatched(
     int ldc,
     long long int stride_c,
     int batch_count);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasStrsm_v2(
+    cublasHandle_t handle, cublasSideMode_t side, cublasFillMode_t uplo,
+    cublasOperation_t trans, cublasDiagType_t diag, int m, int n,
+    const float *alpha, const float *A, int lda, float *B, int ldb);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasDtrsm_v2(
+    cublasHandle_t handle, cublasSideMode_t side, cublasFillMode_t uplo,
+    cublasOperation_t trans, cublasDiagType_t diag, int m, int n,
+    const double *alpha, const double *A, int lda, double *B, int ldb);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasCtrsm_v2(
+    cublasHandle_t handle, cublasSideMode_t side, cublasFillMode_t uplo,
+    cublasOperation_t trans, cublasDiagType_t diag, int m, int n,
+    const cuComplex *alpha, const cuComplex *A, int lda,
+    cuComplex *B, int ldb);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasZtrsm_v2(
+    cublasHandle_t handle, cublasSideMode_t side, cublasFillMode_t uplo,
+    cublasOperation_t trans, cublasDiagType_t diag, int m, int n,
+    const cuDoubleComplex *alpha, const cuDoubleComplex *A, int lda,
+    cuDoubleComplex *B, int ldb);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasStrsmBatched(
     cublasHandle_t handle,
     cublasSideMode_t side,
@@ -479,6 +497,21 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasStrsmBatched(
     float *const Barray[],
     int ldb,
     int batchCount);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasDtrsmBatched(
+    cublasHandle_t handle, cublasSideMode_t side, cublasFillMode_t uplo,
+    cublasOperation_t trans, cublasDiagType_t diag, int m, int n,
+    const double *alpha, const double *const Aarray[], int lda,
+    double *const Barray[], int ldb, int batchCount);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasCtrsmBatched(
+    cublasHandle_t handle, cublasSideMode_t side, cublasFillMode_t uplo,
+    cublasOperation_t trans, cublasDiagType_t diag, int m, int n,
+    const cuComplex *alpha, const cuComplex *const Aarray[], int lda,
+    cuComplex *const Barray[], int ldb, int batchCount);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasZtrsmBatched(
+    cublasHandle_t handle, cublasSideMode_t side, cublasFillMode_t uplo,
+    cublasOperation_t trans, cublasDiagType_t diag, int m, int n,
+    const cuDoubleComplex *alpha, const cuDoubleComplex *const Aarray[],
+    int lda, cuDoubleComplex *const Barray[], int ldb, int batchCount);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasGemmStridedBatchedEx(
     cublasHandle_t handle,
     cublasOperation_t transa,
@@ -534,6 +567,10 @@ CUBLASAPI const char *CUBLASWINAPI cublasGetStatusString(cublasStatus_t status);
 #define cublasDaxpy cublasDaxpy_v2
 #define cublasDscal cublasDscal_v2
 #define cublasDgemv cublasDgemv_v2
+#define cublasStrsm cublasStrsm_v2
+#define cublasDtrsm cublasDtrsm_v2
+#define cublasCtrsm cublasCtrsm_v2
+#define cublasZtrsm cublasZtrsm_v2
 #define cublasCgemv cublasCgemv_v2
 #define cublasZgemv cublasZgemv_v2
 #define cublasSdot cublasSdot_v2

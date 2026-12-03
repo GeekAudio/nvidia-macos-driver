@@ -2653,6 +2653,162 @@ static CUresult validate_child_graph_replacement(CUgraphExec previous,
     return CUDA_SUCCESS;
 }
 
+#ifdef cuGraphExecKernelNodeSetParams
+#undef cuGraphExecKernelNodeSetParams
+#endif
+
+static CUresult graph_exec_kernel_node_set_params(
+    CUgraphExec exec_handle, CUgraphNode node_handle,
+    CUfunction function, unsigned int grid_x, unsigned int grid_y,
+    unsigned int grid_z, unsigned int block_x, unsigned int block_y,
+    unsigned int block_z, unsigned int shared_memory_bytes,
+    void **kernel_params, void **extra)
+{
+    if (extra)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (!grid_x || !grid_y || !grid_z || !block_x || !block_y || !block_z)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraphExec exec = find_exec(context, exec_handle);
+    CUgraph source = exec ? find_graph(context, exec->source_graph) : NULL;
+    if (!exec || !source || exec->context != context)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    size_t source_index = node_index(source, node_handle);
+    if (source_index == SIZE_MAX ||
+        source->nodes[source_index]->type != CU_GRAPH_NODE_TYPE_KERNEL)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    size_t exec_index = SIZE_MAX;
+    for (size_t i = 0; i < exec->count; ++i)
+        if (exec->nodes[i]->handle == node_handle) {
+            exec_index = i;
+            break;
+        }
+    if (exec_index == SIZE_MAX ||
+        exec->nodes[exec_index]->type != CU_GRAPH_NODE_TYPE_KERNEL)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    GraphNode *old = exec->nodes[exec_index];
+    const CudaGraphKernel *old_kernel = &old->command.kernel;
+    if (!function)
+        return CUDA_ERROR_INVALID_VALUE;
+    /* Function switching needs CUDA's cross-function graph-update rules and
+     * a fresh cubin owner reference. Keep this setter within the original
+     * CUfunction until that path is implemented. */
+    if (function != old_kernel->function)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (!nvk_graph_kernel_live(old_kernel->function, old_kernel->identity))
+        return CUDA_ERROR_INVALID_HANDLE;
+
+    uint32_t parameter_count = 0;
+    result = nvkCuFunctionGetParameterCount(function, &parameter_count);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if ((size_t)parameter_count != old_kernel->parameter_count)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (parameter_count && (!kernel_params || !old->arguments || !old->argument_sizes))
+        return CUDA_ERROR_INVALID_VALUE;
+    if ((size_t)parameter_count > SIZE_MAX / sizeof(void *) ||
+        (size_t)parameter_count > SIZE_MAX / sizeof(size_t))
+        return CUDA_ERROR_OUT_OF_MEMORY;
+
+    size_t expected_bytes = (size_t)parameter_count * sizeof(void *);
+    for (uint32_t i = 0; i < parameter_count; ++i) {
+        if (!kernel_params[i])
+            return CUDA_ERROR_INVALID_VALUE;
+        uint32_t offset = 0, size = 0;
+        result = nvkCuFunctionGetParameterInfo(function, i, &offset, &size);
+        if (result != CUDA_SUCCESS)
+            return result;
+        if (!size || old->argument_sizes[i] != size ||
+            !old->arguments[i] || size > SIZE_MAX - expected_bytes)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        expected_bytes += size;
+    }
+    if (expected_bytes != old->argument_bytes ||
+        (!parameter_count && old->argument_bytes))
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    /* Match cuLaunchKernel's known shared-memory bound check. If this
+     * backend could not read the limit from the cubin, launch-time validation
+     * retains the same behavior and performs the final check. */
+    if (shared_memory_bytes) {
+        int max_shared = 0;
+        result = cuFuncGetAttribute(&max_shared,
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, function);
+        if (result == CUDA_SUCCESS && max_shared >= 0 &&
+            shared_memory_bytes > (unsigned int)max_shared)
+            return CUDA_ERROR_INVALID_VALUE;
+        if (result == CUDA_ERROR_INVALID_CONTEXT ||
+            result == CUDA_ERROR_INVALID_HANDLE)
+            return result;
+    }
+
+    GraphNode *replacement = NULL;
+    result = clone_kernel_node(old, old->handle, NULL, NULL, NULL, &replacement);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = retain_cloned_node_owner(old, replacement);
+    if (result != CUDA_SUCCESS) {
+        free_node(replacement);
+        return result;
+    }
+    replacement->cloned_from = old->cloned_from;
+    replacement->command.kernel.grid[0] = grid_x;
+    replacement->command.kernel.grid[1] = grid_y;
+    replacement->command.kernel.grid[2] = grid_z;
+    replacement->command.kernel.block[0] = block_x;
+    replacement->command.kernel.block[1] = block_y;
+    replacement->command.kernel.block[2] = block_z;
+    replacement->command.kernel.shared = shared_memory_bytes;
+    for (uint32_t i = 0; i < parameter_count; ++i)
+        memcpy(replacement->arguments[i], kernel_params[i],
+               replacement->argument_sizes[i]);
+
+    /* NVK consumes pParams synchronously while recording vkCmdCuLaunchKernelNVX:
+     * it copies each value into command-buffer-owned upload memory before the
+     * launch call returns. Graph replays therefore do not retain this host
+     * parameter arena after cuGraphLaunch has recorded/submitted the nodes. */
+    exec->nodes[exec_index] = replacement;
+    free_node(old);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphExecKernelNodeSetParams(
+    CUgraphExec exec, CUgraphNode node,
+    const CUDA_KERNEL_NODE_PARAMS_v1 *params)
+{
+    if (!params)
+        return CUDA_ERROR_INVALID_VALUE;
+    return graph_exec_kernel_node_set_params(
+        exec, node, params->func,
+        params->gridDimX, params->gridDimY, params->gridDimZ,
+        params->blockDimX, params->blockDimY, params->blockDimZ,
+        params->sharedMemBytes, params->kernelParams, params->extra);
+}
+
+CUresult cuGraphExecKernelNodeSetParams_v2(
+    CUgraphExec exec, CUgraphNode node,
+    const CUDA_KERNEL_NODE_PARAMS_v2 *params)
+{
+    if (!params)
+        return CUDA_ERROR_INVALID_VALUE;
+    /* The CUDA 12 kernel-object path is not implemented. As in the CUDA ABI,
+     * kern is ignored when func is supplied and ctx is ignored with func. */
+    if (!params->func)
+        return params->kern ? CUDA_ERROR_NOT_SUPPORTED : CUDA_ERROR_INVALID_VALUE;
+    return graph_exec_kernel_node_set_params(
+        exec, node, params->func,
+        params->gridDimX, params->gridDimY, params->gridDimZ,
+        params->blockDimX, params->blockDimY, params->blockDimZ,
+        params->sharedMemBytes, params->kernelParams, params->extra);
+}
+
 CUresult cuGraphExecChildGraphNodeSetParams(CUgraphExec exec_handle,
                                             CUgraphNode node_handle,
                                             CUgraph child_graph_handle)

@@ -388,6 +388,7 @@ required_build_files=(
     cublas_reductions_double
     cublas_complex_dot_gpu
     cublas_complex_gemv_gpu
+    cublas_trsm_typed_gpu
     cublaslt_matmul
     blas_handle
     default_stream_handles
@@ -456,6 +457,7 @@ required_build_files=(
     cuda_graph_child
     cuda_graph_mutation
     cuda_graph_node_set_params
+    cuda_graph_exec_kernel_params
     graph_dot
     library_streams
     async_memory
@@ -486,6 +488,7 @@ required_build_files=(
     cusolver_qr
     cusolver_xgeqrf_generic_gpu
     cusolver_complex_geqrf_gpu
+    cusolver_complex_ungqr_gpu
     cusolver_orgqr
     cusolver_ormqr
     make_nvfatbin
@@ -594,6 +597,10 @@ copy_source cuda/tests/cublas_reductions_double.c tests/cublas_reductions_double
 copy_source cuda/tests/cublas_complex_dot_gpu.c tests/cublas_complex_dot_gpu.c
 copy_source cuda/tests/cublas_complex_dot_abi.c tests/cublas_complex_dot_abi.c
 copy_source cuda/tests/cublas_complex_gemv_gpu.c tests/cublas_complex_gemv_gpu.c
+copy_source cuda/tests/cublas_trsm_typed_gpu.c tests/cublas_trsm_typed_gpu.c
+copy_source cuda/tests/cublas_trsm_typed_abi.c tests/cublas_trsm_typed_abi.c
+copy_source cuda/tests/cublas_trsm_typed_oracle.c tests/cublas_trsm_typed_oracle.c
+copy_source cuda/tests/cublas_trsm_typed_oracle.h tests/cublas_trsm_typed_oracle.h
 copy_source cuda/tests/cublas_complex_gemv_abi.c tests/cublas_complex_gemv_abi.c
 copy_source cuda/tests/cublaslt_matmul.c tests/cublaslt_matmul.c
 for component in blas_handle default_stream_handles pitched_copy pitched_copy3d pitched_alloc device_attributes device_pci device_flags; do
@@ -784,6 +791,8 @@ copy_source cuda/tests/cuda_graph_clone.c tests/cuda_graph_clone.c
 copy_source cuda/tests/cuda_graph_child.c tests/cuda_graph_child.c
 copy_source cuda/tests/cuda_graph_mutation.c tests/cuda_graph_mutation.c
 copy_source cuda/tests/cuda_graph_node_set_params.c tests/cuda_graph_node_set_params.c
+copy_source cuda/tests/cuda_graph_exec_kernel_params.c tests/cuda_graph_exec_kernel_params.c
+copy_source cuda/tests/cuda_graph_exec_kernel_params_abi.c tests/cuda_graph_exec_kernel_params_abi.c
 copy_source cuda/tests/cuda_graph_node_params_abi.c tests/cuda_graph_node_params_abi.c
 copy_source cuda/tests/graph_dot.c tests/graph_dot.c
 for file in CMakeLists.txt README.md c10_cuda_smoke.cpp pytorch-v2.8.0-darwin.patch; do
@@ -872,6 +881,12 @@ for file in cusolver_complex_geqrf_gpu.c cusolver_complex_geqrf_official_abi.c \
 done
 copy_source cuda/tests/run_cusolver_complex_geqrf_static_fixtures.sh \
     tests/run_cusolver_complex_geqrf_static_fixtures.sh 755
+copy_source cuda/tests/cusolver_complex_ungqr_gpu.c tests/cusolver_complex_ungqr_gpu.c
+copy_source cuda/tests/cusolver_complex_ungqr_official_abi.c tests/cusolver_complex_ungqr_official_abi.c
+copy_source cuda/tests/cusolver_complex_ungqr_oracle.c tests/cusolver_complex_ungqr_oracle.c
+copy_source cuda/tests/cusolver_complex_ungqr_oracle.h tests/cusolver_complex_ungqr_oracle.h
+copy_source cuda/tests/cusolver_complex_ungqr_oracle_test.c tests/cusolver_complex_ungqr_oracle_test.c
+copy_source cuda/tests/run_cusolver_complex_ungqr_static_fixtures.sh tests/run_cusolver_complex_ungqr_static_fixtures.sh 755
 copy_source cuda/tests/cusolver_orgqr.c tests/cusolver_orgqr.c
 copy_source cuda/tests/cusolver_ormqr.c tests/cusolver_ormqr.c
 copy_source cuda/cusolver_api.c cuda/cusolver_api.c
@@ -889,6 +904,10 @@ for component in build_ptx.sh build_cubin.sh rebuild.sh build_ptrarray_ptx.sh \
     copy_source "cuda/kernels/cublaslt/$component" "cuda/kernels/cublaslt/$component" 755
 done
 
+for file in trsm_typed.cu trsm_typed_abi.h trsm_typed.ptx trsm_typed.sm_86.cubin; do
+    copy_source "cuda/kernels/cublas/$file" "cuda/kernels/cublas/$file"
+done
+copy_source cuda/kernels/cublas/build_trsm_typed.sh cuda/kernels/cublas/build_trsm_typed.sh 755
 for component in README.md strsm_batched_abi.h strsm_batched.cu \
     strsm_batched.ptx strsm_batched.sm_86.cubin vectors.cu vectors_abi.h \
     vectors.ptx vectors.sm_86.cubin vectors_double.cu vectors_double_abi.h \
@@ -1183,6 +1202,11 @@ for component in geqrf_abi.h geqrf.cu geqrf.ptx geqrf.sm_86.cubin \
 done
 copy_source cuda/kernels/cusolver/rebuild-geqrf.sh \
     cuda/kernels/cusolver/rebuild-geqrf.sh 755
+for file in complex_ungqr.cu complex_ungqr.ptx complex_ungqr.sm_86.cubin; do
+    copy_source "cuda/kernels/cusolver/$file" "cuda/kernels/cusolver/$file"
+done
+copy_source cuda/kernels/cusolver/rebuild-complex-ungqr.sh \
+    cuda/kernels/cusolver/rebuild-complex-ungqr.sh 755
 for file in complex_geqrf.cu complex_geqrf.ptx complex_geqrf.sm_86.cubin; do
     copy_source "cuda/kernels/cusolver/$file" "cuda/kernels/cusolver/$file"
 done
@@ -1569,6 +1593,18 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     fail 'batched GEMM PTX/cubin ABI verification failed'
 verify_sha256 "$REPO_ROOT/cuda/kernels/cublas/strsm_batched.ptx" \
     ee9a8308001caec9e6e13499fe52e459e1b03e063a8a468ba4fe6f0228b1751b
+trsm_fixture="$REPO_ROOT/cuda/kernels/cublas/trsm_typed"
+verify_sha256 "$trsm_fixture.ptx" 04a81d7db7f4908162b764bd6d751e975ccb2c074b6c04950f02f1a040c44107
+verify_sha256 "$trsm_fixture.sm_86.cubin" b01976b4641cc0d8ef1253d10d534cc9a4ce9cffc4a9029a7c58078d648957f4
+for precision in s32 d64 c32 z64; do
+    entry="nvk_cublas_trsm_$precision"
+    verify_nvptx_fixture "$trsm_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 88 \
+        --ptx "$trsm_fixture.ptx" --cubin "$trsm_fixture.sm_86.cubin" ||
+        fail "cuBLAS TRSM ABI verification failed: $entry"
+done
+
 verify_sha256 "$REPO_ROOT/cuda/kernels/cublas/strsm_batched.sm_86.cubin" \
     0d8b22f37a5b699595827699267e93e8da9ce14a71332391130619db533bb1db
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
@@ -2213,6 +2249,20 @@ for precision in c z; do
         --ptx "$complex_qr_fixture.ptx" --cubin "$complex_qr_fixture.sm_86.cubin" ||
         fail "cuSOLVER complex QR PTX/cubin ABI verification failed: $entry"
 done
+ungqr_fixture="$REPO_ROOT/cuda/kernels/cusolver/complex_ungqr"
+verify_sha256 "$ungqr_fixture.ptx" 92517a0e7e6c291a3ae9f9f49150cc494fd90eb3087e01e6c5d75039c80b5178
+verify_sha256 "$ungqr_fixture.sm_86.cubin" 424526b1d4db669a8241b7194f3ed05f420b105e59b77a77472d4352120032fe
+for precision in c z; do
+    for spec in ungqr_copy:32 ungqr:48; do
+        entry="nvk_cusolver_${precision}${spec%:*}"
+        verify_nvptx_fixture "$ungqr_fixture.ptx" "$entry" 8
+        python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+            --entry "$entry" --parameter-size "${spec#*:}" \
+            --ptx "$ungqr_fixture.ptx" --cubin "$ungqr_fixture.sm_86.cubin" ||
+            fail "cuSOLVER complex UNGQR ABI verification failed: $entry"
+    done
+done
+
 orgqr_fixture="$REPO_ROOT/cuda/kernels/cusolver/orgqr"
 verify_sha256 "$orgqr_fixture.ptx" 9de16ae400717442b31b422ce179405796f907a969cba1e6d7ed0a122796a4d7
 verify_sha256 "$orgqr_fixture.sm_86.cubin" 0ade5da2932296749af8b58d852664004b4fec11effd5a82989a784278fc929f
@@ -2412,6 +2462,7 @@ From this extracted directory, run:
   ./bin/cuda_graph_child ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_graph_mutation
   ./bin/cuda_graph_node_set_params
+  ./bin/cuda_graph_exec_kernel_params ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/graph_dot ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/library_streams
   ./bin/async_memory
@@ -2436,6 +2487,7 @@ From this extracted directory, run:
   ./bin/cusolver_qr
   ./bin/cusolver_xgeqrf_generic_gpu
   ./bin/cusolver_complex_geqrf_gpu
+  ./bin/cusolver_complex_ungqr_gpu
   ./bin/cusolver_orgqr
   ./bin/cusolver_ormqr
   ./bin/curand_philox
@@ -2445,6 +2497,7 @@ From this extracted directory, run:
   ./bin/cublas_reductions_double
   ./bin/cublas_complex_dot_gpu
   ./bin/cublas_complex_gemv_gpu
+  ./bin/cublas_trsm_typed_gpu
   ./bin/cublas_dgemm_double_gpu
   ./bin/cublas_complex_gemm_gpu
   ./bin/fft_double
@@ -3016,6 +3069,7 @@ for relative_file in \
     bin/cuda_graph_child \
     bin/cuda_graph_mutation \
     bin/cuda_graph_node_set_params \
+    bin/cuda_graph_exec_kernel_params \
     bin/graph_dot \
     bin/memory_pools \
     tests/memory_pools.c \
@@ -3048,7 +3102,12 @@ for relative_file in \
     bin/cublas_reductions_double \
     bin/cublas_complex_dot_gpu \
     bin/cublas_complex_gemv_gpu \
+    bin/cublas_trsm_typed_gpu \
     tests/cublas_complex_gemv_gpu.c \
+    tests/cublas_trsm_typed_gpu.c \
+    tests/cublas_trsm_typed_abi.c \
+    tests/cublas_trsm_typed_oracle.c \
+    tests/cublas_trsm_typed_oracle.h \
     tests/cublas_complex_gemv_abi.c \
     cuda/kernels/cublas/gemv_complex.cu \
     cuda/kernels/cublas/gemv_complex_abi.h \
@@ -3176,6 +3235,7 @@ for relative_file in \
     bin/cusolver_qr \
     bin/cusolver_xgeqrf_generic_gpu \
     bin/cusolver_complex_geqrf_gpu \
+    bin/cusolver_complex_ungqr_gpu \
     bin/cusolver_orgqr \
     bin/cusolver_ormqr \
     include/cusolver_common.h \
@@ -3197,6 +3257,12 @@ for relative_file in \
     tests/cusolver_xgeqrf_generic_oracle.h \
     tests/cusolver_xgeqrf_generic_oracle_test.c \
     tests/cusolver_complex_geqrf_gpu.c \
+    tests/cusolver_complex_ungqr_gpu.c \
+    tests/cusolver_complex_ungqr_official_abi.c \
+    tests/cusolver_complex_ungqr_oracle.c \
+    tests/cusolver_complex_ungqr_oracle.h \
+    tests/cusolver_complex_ungqr_oracle_test.c \
+    tests/run_cusolver_complex_ungqr_static_fixtures.sh \
     tests/run_cusolver_complex_geqrf_static_fixtures.sh \
     tests/cusolver_complex_geqrf_official_abi.c \
     tests/cusolver_complex_geqrf_oracle.c \
@@ -3233,6 +3299,10 @@ for relative_file in \
     cuda/kernels/cusolver/complex_geqrf.cu \
     cuda/kernels/cusolver/complex_geqrf.ptx \
     cuda/kernels/cusolver/complex_geqrf.sm_86.cubin \
+    cuda/kernels/cusolver/complex_ungqr.cu \
+    cuda/kernels/cusolver/complex_ungqr.ptx \
+    cuda/kernels/cusolver/complex_ungqr.sm_86.cubin \
+    cuda/kernels/cusolver/rebuild-complex-ungqr.sh \
     cuda/kernels/cusolver/rebuild-complex-geqrf.sh \
     cuda/kernels/cusolver/orgqr_abi.h \
     cuda/kernels/cusolver/orgqr.cu \
@@ -3266,6 +3336,11 @@ for relative_file in \
     cuda/kernels/cublas/strsm_batched.cu \
     cuda/kernels/cublas/strsm_batched.ptx \
     cuda/kernels/cublas/strsm_batched.sm_86.cubin \
+    cuda/kernels/cublas/trsm_typed.cu \
+    cuda/kernels/cublas/trsm_typed_abi.h \
+    cuda/kernels/cublas/trsm_typed.ptx \
+    cuda/kernels/cublas/trsm_typed.sm_86.cubin \
+    cuda/kernels/cublas/build_trsm_typed.sh \
     cuda/kernels/cublas/build_strsm_ptx.sh \
     cuda/kernels/cublas/build_strsm_cubin.sh \
     cuda/kernels/cublas/rebuild_strsm.sh \
@@ -3336,6 +3411,8 @@ for relative_file in \
     tests/cuda_graph_clone.c \
     tests/cuda_graph_mutation.c \
     tests/cuda_graph_node_set_params.c \
+    tests/cuda_graph_exec_kernel_params.c \
+    tests/cuda_graph_exec_kernel_params_abi.c \
     tests/cuda_graph_node_params_abi.c \
     tests/graph_dot.c \
     cuda/cuda_graph.c \

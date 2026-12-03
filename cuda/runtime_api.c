@@ -1566,6 +1566,33 @@ cudaError_t CUDARTAPI cudaGraphExecDestroy(cudaGraphExec_t exec)
     DRIVER_GRAPH_CALL(cuGraphExecDestroy(exec));
 }
 
+cudaError_t CUDARTAPI cudaGraphExecKernelNodeSetParams(
+    cudaGraphExec_t exec, cudaGraphNode_t node,
+    const struct cudaKernelNodeParams *params)
+{
+    if (!params)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    const CUDA_KERNEL_NODE_PARAMS_v2 driver_params = {
+        .func = (CUfunction)params->func,
+        .gridDimX = params->gridDim.x,
+        .gridDimY = params->gridDim.y,
+        .gridDimZ = params->gridDim.z,
+        .blockDimX = params->blockDim.x,
+        .blockDimY = params->blockDim.y,
+        .blockDimZ = params->blockDim.z,
+        .sharedMemBytes = params->sharedMemBytes,
+        .kernelParams = params->kernelParams,
+        .extra = params->extra,
+        .kern = NULL,
+        .ctx = NULL
+    };
+    return remember_error(from_driver(
+        cuGraphExecKernelNodeSetParams_v2(exec, node, &driver_params)));
+}
+
 cudaError_t CUDARTAPI cudaGraphExecChildGraphNodeSetParams(
     cudaGraphExec_t exec, cudaGraphNode_t node, cudaGraph_t child_graph)
 {

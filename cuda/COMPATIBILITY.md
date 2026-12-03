@@ -131,6 +131,13 @@ their snapshots. The RTX 3080 test checks nested launch output before and
 after re-instantiation and the handling of reserved parameter bytes.
 [Source child node update test](tests/cuda_graph_node_set_params.c)
 
+The versioned Driver kernel parameter setters and the Runtime setter update
+future launches of an executable graph. RTX 3080 tests cover already queued
+launches, repeated updates, caller-side parameter changes and the source
+graph's independent parameters. The same loaded function is required.
+Parameter arrays use `kernelParams`.
+[Executable kernel parameter test](tests/cuda_graph_exec_kernel_params.c)
+
 The Driver and Runtime also expose explicit record and wait nodes and capture them
 through the external event flags on a capturing stream. A record node
 refreshes the event's timestamp on each replay. A wait node uses the latest
@@ -544,13 +551,24 @@ types match, with zero host and device workspace. The 64-bit interface
 validates dimensions against the device kernel's 32-bit indexing limit.
 The complex RTX 3080 tests check reconstruction, unitarity, diagonal phase,
 and the padding of A.
-S/D ORGQR forms Q from the stored reflectors. The RTX 3080 tests factor
+S/D ORGQR and C/Z UNGQR form Q from the stored reflectors. The RTX 3080 tests factor
 tall and wide inputs, reconstruct the source from the GPU-produced Q and R,
 and verify Q orthogonality, leading dimension padding and workspace guards.
+The C/Z tests check complex reconstruction, partial reflector counts, zero
+reflectors, padding and rejection of short workspace.
 S/D ORMQR applies the stored reflectors to a padded C with left/right and
 N/T/C choices. All 12 RTX 3080 combinations passed against explicit CPU Q.
 The largest errors were 3.90e-7 (FP32) and 8.89e-16 (FP64).
-[GEQRF test](tests/cusolver_qr.c) · [Xgeqrf test](tests/cusolver_xgeqrf_generic_gpu.c) · [Complex QR test](tests/cusolver_complex_geqrf_gpu.c) · [ORGQR test](tests/cusolver_orgqr.c) · [ORMQR test](tests/cusolver_ormqr.c)
+[GEQRF test](tests/cusolver_qr.c) · [Xgeqrf test](tests/cusolver_xgeqrf_generic_gpu.c) · [Complex QR test](tests/cusolver_complex_geqrf_gpu.c) · [ORGQR test](tests/cusolver_orgqr.c) · [UNGQR test](tests/cusolver_complex_ungqr_gpu.c) · [ORMQR test](tests/cusolver_ormqr.c)
+
+### cuBLAS triangular solves
+
+Direct TRSM covers S/D/C/Z. The batched variants take device-resident arrays
+of device matrix pointers. RTX 3080 tests for the added entries cover
+left/right, lower/upper, N/T/C, unit/non-unit and host/device alpha.
+Solutions are written to B. Guard checks cover leading-dimension padding
+and batch gaps.
+[Typed TRSM tests](tests/cublas_trsm_typed_gpu.c)
 
 ### cuDNN LayerNorm and RMSNorm forward
 

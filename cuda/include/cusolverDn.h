@@ -196,6 +196,20 @@ cusolverStatus_t CUSOLVERAPI cusolverDnSorgqr(
 cusolverStatus_t CUSOLVERAPI cusolverDnDorgqr(
     cusolverDnHandle_t handle, int m, int n, int k, double *a, int lda,
     const double *tau, double *workspace, int lwork, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnCungqr_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, int k, const cuComplex *a,
+    int lda, const cuComplex *tau, int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnZungqr_bufferSize(
+    cusolverDnHandle_t handle, int m, int n, int k,
+    const cuDoubleComplex *a, int lda, const cuDoubleComplex *tau,
+    int *lwork);
+cusolverStatus_t CUSOLVERAPI cusolverDnCungqr(
+    cusolverDnHandle_t handle, int m, int n, int k, cuComplex *a, int lda,
+    const cuComplex *tau, cuComplex *workspace, int lwork, int *info);
+cusolverStatus_t CUSOLVERAPI cusolverDnZungqr(
+    cusolverDnHandle_t handle, int m, int n, int k, cuDoubleComplex *a,
+    int lda, const cuDoubleComplex *tau, cuDoubleComplex *workspace,
+    int lwork, int *info);
 
 cusolverStatus_t CUSOLVERAPI cusolverDnSormqr_bufferSize(
     cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans,

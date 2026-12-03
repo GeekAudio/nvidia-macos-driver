@@ -288,15 +288,16 @@ static void tensor_shape(const cudnnTensorDescriptor_t desc,
   dimensions[1] = desc->c;
   strides[0] = desc->n_stride;
   strides[1] = desc->c_stride;
-  const int h = desc->rank - 2;
   if (desc->rank == 5) {
     dimensions[2] = desc->d;
     strides[2] = desc->d_stride;
   }
-  dimensions[h] = desc->h;
-  dimensions[h + 1] = desc->w;
-  strides[h] = desc->h_stride;
-  strides[h + 1] = desc->w_stride;
+  if (desc->rank >= 4) {
+    dimensions[desc->rank - 2] = desc->h;
+    strides[desc->rank - 2] = desc->h_stride;
+  }
+  dimensions[desc->rank - 1] = desc->w;
+  strides[desc->rank - 1] = desc->w_stride;
 }
 
 static cudnnStatus_t checked_span_for_device_pointer(const void *pointer,
@@ -1168,7 +1169,7 @@ cudnnDestroyTensorDescriptor(cudnnTensorDescriptor_t candidate) {
 static cudnnStatus_t set_tensor_nd(cudnnTensorDescriptor_t desc,
                                    cudnnTensorFormat_t format, cudnnDataType_t data_type,
                                    int rank, const int dimensions[], const int strides[]) {
-  if (!desc || !dimensions || !strides || rank < 4)
+  if (!desc || !dimensions || !strides || rank < 3)
     return CUDNN_STATUS_BAD_PARAM;
   if (rank > 5 || !nvk_cudnn_float_storage_bytes(data_type))
     return CUDNN_STATUS_NOT_SUPPORTED;
@@ -1176,18 +1177,17 @@ static cudnnStatus_t set_tensor_nd(cudnnTensorDescriptor_t desc,
   cudnnStatus_t status = checked_tensor_span(rank, dimensions, strides, &span);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  const int h = rank - 2;
   desc->rank = rank;
   desc->n = dimensions[0];
   desc->c = dimensions[1];
   desc->d = rank == 5 ? dimensions[2] : 1;
-  desc->h = dimensions[h];
-  desc->w = dimensions[h + 1];
+  desc->h = rank >= 4 ? dimensions[rank - 2] : 1;
+  desc->w = dimensions[rank - 1];
   desc->n_stride = strides[0];
   desc->c_stride = strides[1];
   desc->d_stride = rank == 5 ? strides[2] : 0;
-  desc->h_stride = strides[h];
-  desc->w_stride = strides[h + 1];
+  desc->h_stride = rank >= 4 ? strides[rank - 2] : 0;
+  desc->w_stride = strides[rank - 1];
   desc->data_type = data_type;
   desc->format = format;
   desc->configured = true;
@@ -1211,7 +1211,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensorNdDescriptorEx(
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   cudnnTensorDescriptor_t desc = find_tensor(candidate);
-  if (!desc || !dimensions || rank < 4)
+  if (!desc || !dimensions || rank < 3)
     return CUDNN_STATUS_BAD_PARAM;
   if (rank > 5 || (format != CUDNN_TENSOR_NCHW && format != CUDNN_TENSOR_NHWC))
     return CUDNN_STATUS_NOT_SUPPORTED;

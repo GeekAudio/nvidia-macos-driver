@@ -7,6 +7,7 @@
 #include "kernels/cublas/strsm_batched_abi.h"
 #include "kernels/cublas/reductions_abi.h"
 #include "kernels/cublas/reductions_double_abi.h"
+#include "kernels/cublas/reductions_complex_abi.h"
 #include "kernels/cublas/vectors_abi.h"
 #include "kernels/cublas/vectors_double_abi.h"
 #include "kernels/cublaslt/gemm_batched_ptrarray_abi.h"
@@ -39,10 +40,15 @@
 #define CUBLAS_VECTORS_DOUBLE_CUBIN_ENV "NVK_CUBLAS_VECTORS_DOUBLE_CUBIN"
 #define CUBLAS_REDUCTIONS_CUBIN_ENV "NVK_CUBLAS_REDUCTIONS_CUBIN"
 #define CUBLAS_REDUCTIONS_DOUBLE_CUBIN_ENV "NVK_CUBLAS_REDUCTIONS_DOUBLE_CUBIN"
+#define CUBLAS_REDUCTIONS_COMPLEX_CUBIN_ENV "NVK_CUBLAS_REDUCTIONS_COMPLEX_CUBIN"
 #define CUBLAS_REDUCE_PARTIAL_KERNEL_NAME "nvk_cublas_reduce_f32_partial"
 #define CUBLAS_REDUCE_FINAL_KERNEL_NAME "nvk_cublas_reduce_f32_final"
 #define CUBLAS_REDUCE_F64_PARTIAL_KERNEL_NAME "nvk_cublas_reduce_f64_partial"
 #define CUBLAS_REDUCE_F64_FINAL_KERNEL_NAME "nvk_cublas_reduce_f64_final"
+#define CUBLAS_REDUCE_C32_PARTIAL_KERNEL_NAME "nvk_cublas_reduce_c32_partial"
+#define CUBLAS_REDUCE_C32_FINAL_KERNEL_NAME "nvk_cublas_reduce_c32_final"
+#define CUBLAS_REDUCE_C64_PARTIAL_KERNEL_NAME "nvk_cublas_reduce_c64_partial"
+#define CUBLAS_REDUCE_C64_FINAL_KERNEL_NAME "nvk_cublas_reduce_c64_final"
 #define CUBLAS_VECTOR_HOST_KERNEL_NAME "nvk_cublas_vector_f32_host"
 #define CUBLAS_VECTOR_DEVICE_KERNEL_NAME "nvk_cublas_vector_f32_device"
 #define CUBLAS_GEMV_HOST_KERNEL_NAME "nvk_cublas_gemv_f32_host"
@@ -86,6 +92,11 @@ struct cublasContext {
     CUfunction reduce_f64_final;
     double *reductions_double_scratch;
     bool reductions_double_pending;
+    CUmodule reductions_complex_module;
+    CUfunction reduce_c32_partial;
+    CUfunction reduce_c32_final;
+    CUfunction reduce_c64_partial;
+    CUfunction reduce_c64_final;
     pthread_t owner;
     cublasPointerMode_t pointer_mode;
     cublasMath_t math_mode;
@@ -598,6 +609,47 @@ find_reductions_double_cubin(char *path, size_t capacity)
 }
 
 static bool
+find_reductions_complex_cubin(char *path, size_t capacity)
+{
+    static const char *const relatives[] = {
+        "../cuda/kernels/cublas/reductions_complex.sm_86.cubin",
+        "../kernels/cublas/reductions_complex.sm_86.cubin",
+        "kernels/cublas/reductions_complex.sm_86.cubin",
+        "../share/nvk-cuda/kernels/cublas/reductions_complex.sm_86.cubin"
+    };
+    const char *override = getenv(CUBLAS_REDUCTIONS_COMPLEX_CUBIN_ENV);
+    Dl_info library_info;
+    char library_path[PATH_MAX];
+    char *slash;
+
+    if (override && override[0] != '\0') {
+        if (strlen(override) >= capacity)
+            return false;
+        memcpy(path, override, strlen(override) + 1);
+        return access(path, R_OK) == 0;
+    }
+
+    if (dladdr((const void *)(uintptr_t)cublasCreate_v2, &library_info) == 0 ||
+        !library_info.dli_fname || strlen(library_info.dli_fname) >= sizeof(library_path))
+        return false;
+    memcpy(library_path, library_info.dli_fname, strlen(library_info.dli_fname) + 1);
+    slash = strrchr(library_path, '/');
+    if (!slash)
+        return false;
+    *slash = '\0';
+
+    for (size_t index = 0; index < sizeof(relatives) / sizeof(relatives[0]); ++index) {
+        int length = snprintf(path, capacity, "%s/%s", library_path,
+                              relatives[index]);
+        if (length < 0 || (size_t)length >= capacity)
+            continue;
+        if (access(path, R_OK) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool
 find_strsm_batched_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
@@ -908,6 +960,50 @@ ensure_reduction_double_kernels(cublasHandle_t handle)
 }
 
 static cublasStatus_t
+ensure_reduction_complex_kernels(cublasHandle_t handle)
+{
+    char cubin_path[PATH_MAX];
+    CUmodule module = NULL;
+    CUfunction c32_partial = NULL;
+    CUfunction c32_final = NULL;
+    CUfunction c64_partial = NULL;
+    CUfunction c64_final = NULL;
+    CUresult result;
+
+    if (handle->reduce_c32_partial && handle->reduce_c32_final &&
+        handle->reduce_c64_partial && handle->reduce_c64_final)
+        return CUBLAS_STATUS_SUCCESS;
+    if (!find_reductions_complex_cubin(cubin_path, sizeof(cubin_path)))
+        return CUBLAS_STATUS_NOT_INITIALIZED;
+
+    result = cuModuleLoad(&module, cubin_path);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&c32_partial, module,
+                                     CUBLAS_REDUCE_C32_PARTIAL_KERNEL_NAME);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&c32_final, module,
+                                     CUBLAS_REDUCE_C32_FINAL_KERNEL_NAME);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&c64_partial, module,
+                                     CUBLAS_REDUCE_C64_PARTIAL_KERNEL_NAME);
+    if (result == CUDA_SUCCESS)
+        result = cuModuleGetFunction(&c64_final, module,
+                                     CUBLAS_REDUCE_C64_FINAL_KERNEL_NAME);
+    if (result != CUDA_SUCCESS) {
+        if (module)
+            (void)cuModuleUnload(module);
+        return map_driver_error(result);
+    }
+
+    handle->reductions_complex_module = module;
+    handle->reduce_c32_partial = c32_partial;
+    handle->reduce_c32_final = c32_final;
+    handle->reduce_c64_partial = c64_partial;
+    handle->reduce_c64_final = c64_final;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t
 ensure_reduction_scratch(cublasHandle_t handle)
 {
     const size_t count = NVK_CUBLAS_REDUCE_MAX_BLOCKS;
@@ -1093,6 +1189,17 @@ cublasDestroy_v2(cublasHandle_t candidate)
         handle->reductions_double_module = NULL;
         handle->reduce_f64_partial = NULL;
         handle->reduce_f64_final = NULL;
+    }
+
+    if (handle->reductions_complex_module) {
+        CUresult module_result = cuModuleUnload(handle->reductions_complex_module);
+        if (module_result != CUDA_SUCCESS)
+            return map_driver_error(module_result);
+        handle->reductions_complex_module = NULL;
+        handle->reduce_c32_partial = NULL;
+        handle->reduce_c32_final = NULL;
+        handle->reduce_c64_partial = NULL;
+        handle->reduce_c64_final = NULL;
     }
 
     CUresult result = cuModuleUnload(handle->module);
@@ -2646,6 +2753,42 @@ validate_double_vector(CUdeviceptr pointer, int count, int increment)
     return CUBLAS_STATUS_SUCCESS;
 }
 
+static bool
+complex_vector_span_bytes(int count,
+                          int increment,
+                          size_t element_size,
+                          size_t *bytes_out)
+{
+    uint64_t magnitude;
+    size_t elements;
+
+    if (count <= 0 || increment == 0 || element_size == 0 || !bytes_out)
+        return false;
+    magnitude = increment < 0
+        ? (uint64_t)(-(int64_t)increment)
+        : (uint64_t)increment;
+    if (!size_multiply((size_t)(count - 1), (size_t)magnitude, &elements) ||
+        elements == SIZE_MAX)
+        return false;
+    elements++;
+    return size_multiply(elements, element_size, bytes_out);
+}
+
+static cublasStatus_t
+validate_complex_vector(CUdeviceptr pointer,
+                        int count,
+                        int increment,
+                        size_t element_size)
+{
+    size_t bytes;
+
+    if (element_size == 0 || (pointer & (element_size - 1u)) != 0 ||
+        !complex_vector_span_bytes(count, increment, element_size, &bytes) ||
+        !device_range_contains(pointer, bytes))
+        return CUBLAS_STATUS_INVALID_VALUE;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
 cublasStatus_t
 cublasSaxpy_v2(cublasHandle_t candidate,
                int n,
@@ -3294,6 +3437,190 @@ cublas_reduce_f32(cublasHandle_t candidate,
             return map_runtime_error(runtime_result);
     }
     return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t
+cublas_reduce_complex(cublasHandle_t candidate,
+                      int n,
+                      const void *x,
+                      int incx,
+                      const void *y,
+                      int incy,
+                      void *result,
+                      bool is_double,
+                      bool conjugate_x)
+{
+    cublasHandle_t handle = NULL;
+    cublasStatus_t status = validate_handle(candidate, &handle);
+    const size_t element_size = is_double ? sizeof(cuDoubleComplex) : sizeof(cuComplex);
+    const CUdeviceptr device_x = (CUdeviceptr)(uintptr_t)x;
+    const CUdeviceptr device_y = (CUdeviceptr)(uintptr_t)y;
+    const CUdeviceptr result_pointer = (CUdeviceptr)(uintptr_t)result;
+    uint64_t partial_real;
+    uint64_t partial_imag;
+    uint64_t device_result;
+    size_t partial_bytes;
+    unsigned int partial_count;
+    nvk_cublas_reduce_complex_partial_params partial_parameters;
+    nvk_cublas_reduce_complex_final_params final_parameters;
+    void *kernel_parameters[1];
+    CUresult driver_result;
+
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    if (n < 0 || incx == 0 || incy == 0 || !result ||
+        (handle->pointer_mode != CUBLAS_POINTER_MODE_HOST &&
+         handle->pointer_mode != CUBLAS_POINTER_MODE_DEVICE))
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    if (handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE &&
+        ((result_pointer & (element_size - 1u)) != 0 ||
+         !device_range_contains(result_pointer, element_size)))
+        return CUBLAS_STATUS_INVALID_VALUE;
+    if (handle->pointer_mode == CUBLAS_POINTER_MODE_HOST &&
+        (result_pointer & (element_size - 1u)) != 0)
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    if (n == 0) {
+        if (handle->pointer_mode == CUBLAS_POINTER_MODE_HOST) {
+            memset(result, 0, element_size);
+            return CUBLAS_STATUS_SUCCESS;
+        }
+        cudaError_t runtime_result = cudaMemsetAsync(result, 0, element_size,
+                                                      handle->stream);
+        if (runtime_result == cudaSuccess) {
+            if (is_double)
+                handle->reductions_double_pending = true;
+            else
+                handle->reductions_pending = true;
+        }
+        return map_runtime_error(runtime_result);
+    }
+
+    status = validate_complex_vector(device_x, n, incx, element_size);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    status = validate_complex_vector(device_y, n, incy, element_size);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+
+    status = ensure_reduction_complex_kernels(handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    status = is_double ? ensure_reduction_double_scratch(handle)
+                       : ensure_reduction_scratch(handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+
+    partial_count = ((uint32_t)n + NVK_CUBLAS_REDUCE_BLOCK_SIZE - 1u) /
+                    NVK_CUBLAS_REDUCE_BLOCK_SIZE;
+    if (partial_count > NVK_CUBLAS_REDUCE_MAX_BLOCKS)
+        partial_count = NVK_CUBLAS_REDUCE_MAX_BLOCKS;
+    partial_bytes = (size_t)NVK_CUBLAS_REDUCE_MAX_BLOCKS *
+                    (is_double ? sizeof(double) : sizeof(float));
+    if (is_double) {
+        partial_real = (uint64_t)(uintptr_t)handle->reductions_double_scratch;
+        partial_imag = partial_real + partial_bytes;
+    } else {
+        partial_real = (uint64_t)(uintptr_t)handle->reductions_scratch;
+        partial_imag = partial_real + partial_bytes;
+    }
+    device_result = handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE
+        ? (uint64_t)result_pointer
+        : partial_imag + partial_bytes;
+
+    memset(&partial_parameters, 0, sizeof(partial_parameters));
+    partial_parameters.x = (uint64_t)device_x;
+    partial_parameters.y = (uint64_t)device_y;
+    partial_parameters.partial_real = partial_real;
+    partial_parameters.partial_imag = partial_imag;
+    partial_parameters.n = (uint32_t)n;
+    partial_parameters.incx = incx;
+    partial_parameters.incy = incy;
+    partial_parameters.conjugate_x = conjugate_x ? 1u : 0u;
+    kernel_parameters[0] = &partial_parameters;
+
+    CUfunction partial = is_double ? handle->reduce_c64_partial
+                                   : handle->reduce_c32_partial;
+    CUfunction final = is_double ? handle->reduce_c64_final
+                                 : handle->reduce_c32_final;
+    driver_result = cuLaunchKernel(partial, partial_count, 1, 1,
+                                   NVK_CUBLAS_REDUCE_BLOCK_SIZE, 1, 1, 0,
+                                   (CUstream)handle->stream,
+                                   kernel_parameters, NULL);
+    if (driver_result != CUDA_SUCCESS)
+        return map_driver_error(driver_result);
+    if (is_double)
+        handle->reductions_double_pending = true;
+    else
+        handle->reductions_pending = true;
+
+    memset(&final_parameters, 0, sizeof(final_parameters));
+    final_parameters.partial_real = partial_real;
+    final_parameters.partial_imag = partial_imag;
+    final_parameters.result = device_result;
+    final_parameters.partial_count = partial_count;
+    kernel_parameters[0] = &final_parameters;
+    driver_result = cuLaunchKernel(final, 1, 1, 1,
+                                   NVK_CUBLAS_REDUCE_BLOCK_SIZE, 1, 1, 0,
+                                   (CUstream)handle->stream,
+                                   kernel_parameters, NULL);
+    if (driver_result != CUDA_SUCCESS)
+        return map_driver_error(driver_result);
+
+    if (handle->pointer_mode == CUBLAS_POINTER_MODE_HOST) {
+        driver_result = cuStreamSynchronize((CUstream)handle->stream);
+        if (driver_result != CUDA_SUCCESS)
+            return map_driver_error(driver_result);
+        if (is_double)
+            handle->reductions_double_pending = false;
+        else
+            handle->reductions_pending = false;
+        cudaError_t runtime_result = cudaMemcpy(result,
+            (const void *)(uintptr_t)device_result, element_size,
+            cudaMemcpyDeviceToHost);
+        if (runtime_result != cudaSuccess)
+            return map_runtime_error(runtime_result);
+    }
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasCdotu_v2(cublasHandle_t handle, int n,
+               const cuComplex *x, int incx,
+               const cuComplex *y, int incy, cuComplex *result)
+{
+    return cublas_reduce_complex(handle, n, x, incx, y, incy, result,
+                                 false, false);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasCdotc_v2(cublasHandle_t handle, int n,
+               const cuComplex *x, int incx,
+               const cuComplex *y, int incy, cuComplex *result)
+{
+    return cublas_reduce_complex(handle, n, x, incx, y, incy, result,
+                                 false, true);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasZdotu_v2(cublasHandle_t handle, int n,
+               const cuDoubleComplex *x, int incx,
+               const cuDoubleComplex *y, int incy,
+               cuDoubleComplex *result)
+{
+    return cublas_reduce_complex(handle, n, x, incx, y, incy, result,
+                                 true, false);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasZdotc_v2(cublasHandle_t handle, int n,
+               const cuDoubleComplex *x, int incx,
+               const cuDoubleComplex *y, int incy,
+               cuDoubleComplex *result)
+{
+    return cublas_reduce_complex(handle, n, x, incx, y, incy, result,
+                                 true, true);
 }
 
 CUBLASAPI cublasStatus_t CUBLASWINAPI

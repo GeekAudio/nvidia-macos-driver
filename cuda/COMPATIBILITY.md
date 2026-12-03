@@ -334,6 +334,11 @@ input/output, FP16 input with FP32 or FP16 output, and BF16 input with FP32
 or BF16 output. [GEMM test](tests/gemm_ex.c)
 [FP32 vector test](tests/cublas_vectors.c) · [FP64 vector test](tests/cublas_vectors_double.c) · [FP32 reduction test](tests/cublas_reductions.c) · [FP64 reduction test](tests/cublas_reductions_double.c)
 
+Complex C/Z `dotu` and `dotc` use an sm_86 parallel reduction. The test
+covers conjugation of the first vector in `dotc`, positive and negative
+increments, host and device result modes, empty vectors and guard values.
+[Complex dot test](tests/cublas_complex_dot_gpu.c)
+
 ### cuSPARSE COO
 
 COO descriptors carry zero- or one-based row and column indices with 32- or
@@ -663,7 +668,7 @@ in-place scaling and zero beta with a non-finite old C. The version query
 
 ### cuDNN API coverage
 
-The x86_64 library exports 204 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. GAT backward, broader RNN configurations and more subquadratic operations remain open. [Export audit](tests/audit-cudnn-exports.py)
+The x86_64 library exports 212 of the 239 public C functions in the six audited cuDNN 9.28.1 component headers. The following sections describe the supported operations, types and layouts. GAT and GATv2 backward, broader RNN configurations and more subquadratic operations remain open. [Export audit](tests/audit-cudnn-exports.py)
 
 `cudnnBackendPopulateCudaGraph` records a finalized plan into an empty CUDA
 graph. `cudnnBackendUpdateCudaGraph` replaces captured pointers for the same
@@ -709,8 +714,25 @@ and edge-case policies have no vendor-library comparison.
 with 32-bit or 64-bit indices, optional edge features and masks, and
 concatenated or averaged heads. The RTX 3080 fixture compares output and
 scores to a CPU implementation for both index widths and seven activations.
-GATv2, backward and NVIDIA comparison for non-finite inputs remain open.
 [GAT forward test](tests/cudnn_gnn_mha_gat_cuda.c)
+
+`cudnnGnnMhaGatV2Forward` supports FP32 with the same index widths, optional
+edge features and dropout, and concatenated or averaged heads. The RTX 3080
+test checks output, saved activation vectors, logits and softmax against a CPU
+oracle, including mapped edge order and individual destinations with zero
+degree. A nonempty destination set requires at least one edge. Backward and
+vendor comparison for non-finite inputs remain open.
+[GATv2 forward test](tests/cudnn_gnn_mha_gat_v2_cuda.c) · [NVIDIA GAT and GATv2](https://docs.nvidia.com/cudnn/latest/operations/gnn/mha_gat/)
+
+Legacy `cudnnMultiHeadAttnForward` runs FP32 inference without dropout.
+It includes attention descriptor creation, configuration, queries and
+destruction, along with inference buffer and weight queries. The RTX 3080
+test covers projections and biases, a no-projection configuration, residuals,
+non-default sequence axes, variable lengths, clipped attention windows and
+single-query execution. Inference buffer queries omit the training reserve
+size output. Weight queries cover configured projections and biases.
+Training forward and backward remain open.
+[Legacy MHA test](tests/cudnn_attn_f32_gpu_regression.c) · [NVIDIA cuDNN Advanced API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.1/api/cudnn-adv-library.html)
 
 The subquadratic library supports contiguous FP32 depthwise causal Conv1d
 forward and backward in NHW and NWH order, with bias and identity or SiLU activation.

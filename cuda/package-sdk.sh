@@ -386,6 +386,7 @@ required_build_files=(
     cublas_vectors_double
     cublas_reductions
     cublas_reductions_double
+    cublas_complex_dot_gpu
     cublaslt_matmul
     blas_handle
     default_stream_handles
@@ -418,6 +419,8 @@ required_build_files=(
     cudnn_runtime_error
     cudnn_gnn_agg_simple_cuda
     cudnn_gnn_mha_gat_cuda
+    cudnn_gnn_mha_gat_v2_cuda
+    cudnn_attn_f32_gpu_regression
     cudnn_gnn_agg_maxmin_cuda
     cudnn_ctc_gpu_regression
     cudnn_causal_conv1d_gpu_regression
@@ -551,6 +554,8 @@ copy_source cuda/include/cudnn_graph.h include/cudnn_graph.h
 copy_source cuda/include/cudnn_backend.h include/cudnn_backend.h
 copy_source cuda/include/cudnn_gnn_ops.h include/cudnn_gnn_ops.h
 copy_source cuda/include/cudnn_gnn_mha_gat.h include/cudnn_gnn_mha_gat.h
+copy_source cuda/include/cudnn_gnn_mha_gat_v2.h include/cudnn_gnn_mha_gat_v2.h
+copy_source cuda/include/cudnn_attn.h include/cudnn_attn.h
 copy_source cuda/include/cudnn_subquadratic_ops.h include/cudnn_subquadratic_ops.h
 copy_source cuda/include/cufft.h include/cufft.h
 copy_source cuda/include/cufftXt.h include/cufftXt.h
@@ -574,6 +579,8 @@ copy_source cuda/tests/cublas_vectors.c tests/cublas_vectors.c
 copy_source cuda/tests/cublas_vectors_double.c tests/cublas_vectors_double.c
 copy_source cuda/tests/cublas_reductions.c tests/cublas_reductions.c
 copy_source cuda/tests/cublas_reductions_double.c tests/cublas_reductions_double.c
+copy_source cuda/tests/cublas_complex_dot_gpu.c tests/cublas_complex_dot_gpu.c
+copy_source cuda/tests/cublas_complex_dot_abi.c tests/cublas_complex_dot_abi.c
 copy_source cuda/tests/cublaslt_matmul.c tests/cublaslt_matmul.c
 for component in blas_handle default_stream_handles pitched_copy pitched_copy3d pitched_alloc device_attributes device_pci device_flags; do
     copy_source "cuda/tests/$component.c" "tests/$component.c"
@@ -643,6 +650,19 @@ for file in cudnn_gnn_mha_gat_cuda.c cudnn_gnn_mha_gat_local_abi.c \
     copy_source "cuda/tests/$file" "tests/$file"
 done
 copy_source cuda/tests/run_cudnn_gnn_mha_gat_cuda.sh tests/run_cudnn_gnn_mha_gat_cuda.sh 755
+copy_source cuda/cudnn_gnn_mha_gat_v2.c cuda/cudnn_gnn_mha_gat_v2.c
+for file in cudnn_gnn_mha_gat_v2_cuda.c cudnn_gnn_mha_gat_v2_local_abi.c \
+    cudnn_gnn_mha_gat_v2_official_abi.c cudnn_gnn_mha_gat_v2_oracle.c \
+    cudnn_gnn_mha_gat_v2_oracle.h cudnn_gnn_mha_gat_v2_oracle_test.c; do
+    copy_source "cuda/tests/$file" "tests/$file"
+done
+copy_source cuda/cudnn_attn.c cuda/cudnn_attn.c
+for file in cudnn_attn_f32_gpu_regression.c cudnn_attn_f32_oracle.c \
+    cudnn_attn_f32_oracle.h cudnn_attn_f32_oracle_test.c cudnn_attn_official_abi.c; do
+    copy_source "cuda/tests/$file" "tests/$file"
+done
+copy_source cuda/tests/run_cudnn_attn_f32_gpu_regression.sh \
+    tests/run_cudnn_attn_f32_gpu_regression.sh 755
 copy_source cuda/tests/cudnn_gnn_agg_maxmin_cuda.c tests/cudnn_gnn_agg_maxmin_cuda.c
 copy_source cuda/tests/cudnn_gnn_agg_maxmin_oracle.c tests/cudnn_gnn_agg_maxmin_oracle.c
 copy_source cuda/tests/cudnn_gnn_agg_maxmin_official_abi.c tests/cudnn_gnn_agg_maxmin_official_abi.c
@@ -834,6 +854,11 @@ for file in reductions_double_abi.h reductions_double.cu reductions_double.ptx r
 done
 copy_source cuda/kernels/cublas/build_reductions_double.sh \
     cuda/kernels/cublas/build_reductions_double.sh 755
+for file in reductions_complex_abi.h reductions_complex.cu reductions_complex.ptx reductions_complex.sm_86.cubin; do
+    copy_source "cuda/kernels/cublas/$file" "cuda/kernels/cublas/$file"
+done
+copy_source cuda/kernels/cublas/build_reductions_complex.sh \
+    cuda/kernels/cublas/build_reductions_complex.sh 755
 copy_source cuda/nvrtc_api.c cuda/nvrtc_api.c
 copy_source cuda/nvrtc_transport.c cuda/nvrtc_transport.c
 copy_source cuda/nvrtc_compile_internal.h cuda/nvrtc_compile_internal.h
@@ -897,12 +922,21 @@ for spatial_script in build_spatial_transformer_f32_ptx.sh build_spatial_transfo
     copy_source "cuda/kernels/cudnn/$spatial_script" "cuda/kernels/cudnn/$spatial_script" 755
 done
 for gnn_file in gnn_agg_simple_f32.cu gnn_agg_simple_f32.ptx gnn_agg_simple_f32.sm_86.cubin gnn_agg_simple_abi.h \
-    gnn_mha_gat_f32.cu gnn_mha_gat_f32.ptx gnn_mha_gat_f32.sm_86.cubin gnn_mha_gat_f32_abi.h; do
+    gnn_mha_gat_f32.cu gnn_mha_gat_f32.ptx gnn_mha_gat_f32.sm_86.cubin gnn_mha_gat_f32_abi.h \
+    gnn_mha_gat_v2_f32.cu gnn_mha_gat_v2_f32.ptx gnn_mha_gat_v2_f32.sm_86.cubin \
+    gnn_mha_gat_v2_f32_abi.h; do
     copy_source "cuda/kernels/cudnn/$gnn_file" "cuda/kernels/cudnn/$gnn_file"
 done
 for gnn_script in build_gnn_agg_simple_f32_ptx.sh build_gnn_agg_simple_f32_cubin.sh \
-    build_gnn_mha_gat_f32_ptx.sh build_gnn_mha_gat_f32_cubin.sh; do
+    build_gnn_mha_gat_f32_ptx.sh build_gnn_mha_gat_f32_cubin.sh \
+    build_gnn_mha_gat_v2_f32_ptx.sh build_gnn_mha_gat_v2_f32_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$gnn_script" "cuda/kernels/cudnn/$gnn_script" 755
+done
+for file in multihead_attn_f32.cu multihead_attn_f32_abi.h multihead_attn_f32.ptx multihead_attn_f32.sm_86.cubin; do
+    copy_source "cuda/kernels/cudnn/$file" "cuda/kernels/cudnn/$file"
+done
+for file in build_multihead_attn_f32_ptx.sh build_multihead_attn_f32_cubin.sh; do
+    copy_source "cuda/kernels/cudnn/$file" "cuda/kernels/cudnn/$file" 755
 done
 for ctc_file in ctc_f32.cu ctc_f32.ptx ctc_f32.sm_86.cubin ctc_f32_abi.h; do
     copy_source "cuda/kernels/cudnn/$ctc_file" "cuda/kernels/cudnn/$ctc_file"
@@ -1463,6 +1497,19 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --ptx "$double_gemm_fixture.ptx" --cubin "$double_gemm_fixture.sm_86.cubin" ||
     fail 'cuBLAS FP64 GEMM PTX/cubin ABI verification failed'
 
+complex_dot_fixture="$REPO_ROOT/cuda/kernels/cublas/reductions_complex"
+verify_sha256 "$complex_dot_fixture.ptx" fe60c01c0e3c9a8deb281077280beacad05b0d5fe6dea2b86081cd1ac844813b
+verify_sha256 "$complex_dot_fixture.sm_86.cubin" 1319d11262b6df2a8c340e94992ad0f67530c23c4b5bf3930e2bb2a04bc6b92d
+for precision in c32 c64; do
+    for spec in partial:48 final:32; do
+        entry="nvk_cublas_reduce_${precision}_${spec%%:*}"
+        verify_nvptx_fixture "$complex_dot_fixture.ptx" "$entry"
+        python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+            --entry "$entry" --parameter-size "${spec##*:}" \
+            --ptx "$complex_dot_fixture.ptx" --cubin "$complex_dot_fixture.sm_86.cubin" ||
+            fail "cuBLAS complex dot PTX/cubin ABI verification failed: $entry"
+    done
+done
 complex_gemm_fixture="$REPO_ROOT/cuda/kernels/cublas/gemm_complex"
 verify_sha256 "$complex_gemm_fixture.ptx" dae1c53d3bec7d30c6c307871dd1187f99e68ca32f921f48639cc3a53e0ecb73
 verify_sha256 "$complex_gemm_fixture.sm_86.cubin" 10cf4e4e69da82ed8be277112a64273261e68424a660a2e327d626495704c901
@@ -1789,6 +1836,27 @@ for pass in scores output; do
         --ptx "$gat_fixture.ptx" --cubin "$gat_fixture.sm_86.cubin" ||
         fail "cuDNN GNN GAT PTX/cubin ABI verification failed: $entry"
 done
+
+gat_v2_fixture="$REPO_ROOT/cuda/kernels/cudnn/gnn_mha_gat_v2_f32"
+verify_sha256 "$gat_v2_fixture.ptx" 9bd461446c36f699348b6c2b0a6d834f636177ca7362175fdc108d51b8e9a86c
+verify_sha256 "$gat_v2_fixture.sm_86.cubin" 1b0c16d2574a3021f286dbfe6c6dac8214aabba72e7ff40291e34d7945eb04c6
+for pass in scores output; do
+    entry="nvk_cudnn_gnn_mha_gat_v2_${pass}_f32_v1"
+    verify_nvptx_fixture "$gat_v2_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 144 \
+        --ptx "$gat_v2_fixture.ptx" --cubin "$gat_v2_fixture.sm_86.cubin" ||
+        fail "cuDNN GNN GATv2 PTX/cubin ABI verification failed: $entry"
+done
+
+attn_fixture="$REPO_ROOT/cuda/kernels/cudnn/multihead_attn_f32"
+verify_sha256 "$attn_fixture.ptx" bd6d9cea331baf83ad403725573c51be3c637cff3c2fe83d466cb933df73360a
+verify_sha256 "$attn_fixture.sm_86.cubin" b7bcd0bf78e4462100a514ba4cfecdc96046decc67882200b3ebc76b5d20d139
+verify_nvptx_fixture "$attn_fixture.ptx" nvk_cudnn_attn_f32_forward_v1
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_attn_f32_forward_v1 --parameter-size 344 \
+    --ptx "$attn_fixture.ptx" --cubin "$attn_fixture.sm_86.cubin" ||
+    fail 'cuDNN legacy MHA PTX/cubin ABI verification failed'
 
 lrn_fixture="$REPO_ROOT/cuda/kernels/cudnn/lrn_f32"
 verify_sha256 "$lrn_fixture.ptx" ea7a195e1c86a5e381c86a8271e59d0542067d657eb95880626af101055d1c9d
@@ -2200,6 +2268,7 @@ From this extracted directory, run:
   ./bin/cublas_vectors_double
   ./bin/cublas_reductions
   ./bin/cublas_reductions_double
+  ./bin/cublas_complex_dot_gpu
   ./bin/cublas_dgemm_double_gpu
   ./bin/cublas_complex_gemm_gpu
   ./bin/fft_double
@@ -2217,6 +2286,8 @@ From this extracted directory, run:
   ./bin/cudnn_runtime_error
   ./bin/cudnn_gnn_agg_simple_cuda
   ./bin/cudnn_gnn_mha_gat_cuda
+  ./bin/cudnn_gnn_mha_gat_v2_cuda
+  ./bin/cudnn_attn_f32_gpu_regression
   ./bin/cudnn_gnn_agg_maxmin_cuda
   ./bin/cudnn_ctc_gpu_regression
   ./bin/cudnn_causal_conv1d_gpu_regression
@@ -2794,6 +2865,14 @@ for relative_file in \
     bin/cublas_vectors \
     bin/cublas_reductions \
     bin/cublas_reductions_double \
+    bin/cublas_complex_dot_gpu \
+    tests/cublas_complex_dot_gpu.c \
+    tests/cublas_complex_dot_abi.c \
+    cuda/kernels/cublas/reductions_complex_abi.h \
+    cuda/kernels/cublas/reductions_complex.cu \
+    cuda/kernels/cublas/reductions_complex.ptx \
+    cuda/kernels/cublas/reductions_complex.sm_86.cubin \
+    cuda/kernels/cublas/build_reductions_complex.sh \
     tests/cublas_vectors.c \
     tests/cublas_reductions.c \
     tests/cublas_reductions_double.c \
@@ -2987,6 +3066,8 @@ for relative_file in \
     bin/cudnn_runtime_error \
     bin/cudnn_gnn_agg_simple_cuda \
     bin/cudnn_gnn_mha_gat_cuda \
+    bin/cudnn_gnn_mha_gat_v2_cuda \
+    bin/cudnn_attn_f32_gpu_regression \
     bin/cudnn_gnn_agg_maxmin_cuda \
     bin/cudnn_ctc_gpu_regression \
     bin/cudnn_causal_conv1d_gpu_regression \
@@ -3071,6 +3152,34 @@ for relative_file in \
     tests/cudnn_runtime_error.c \
     tests/cudnn_gnn_agg_simple_cuda.c \
     tests/cudnn_gnn_mha_gat_cuda.c \
+    tests/cudnn_gnn_mha_gat_v2_cuda.c \
+    tests/cudnn_gnn_mha_gat_v2_local_abi.c \
+    tests/cudnn_gnn_mha_gat_v2_official_abi.c \
+    tests/cudnn_gnn_mha_gat_v2_oracle.c \
+    tests/cudnn_gnn_mha_gat_v2_oracle.h \
+    tests/cudnn_gnn_mha_gat_v2_oracle_test.c \
+    include/cudnn_gnn_mha_gat_v2.h \
+    cuda/cudnn_gnn_mha_gat_v2.c \
+    cuda/kernels/cudnn/gnn_mha_gat_v2_f32.cu \
+    cuda/kernels/cudnn/gnn_mha_gat_v2_f32.ptx \
+    cuda/kernels/cudnn/gnn_mha_gat_v2_f32.sm_86.cubin \
+    cuda/kernels/cudnn/gnn_mha_gat_v2_f32_abi.h \
+    cuda/kernels/cudnn/build_gnn_mha_gat_v2_f32_ptx.sh \
+    cuda/kernels/cudnn/build_gnn_mha_gat_v2_f32_cubin.sh \
+    include/cudnn_attn.h \
+    cuda/cudnn_attn.c \
+    tests/cudnn_attn_f32_gpu_regression.c \
+    tests/cudnn_attn_f32_oracle.c \
+    tests/cudnn_attn_f32_oracle.h \
+    tests/cudnn_attn_f32_oracle_test.c \
+    tests/cudnn_attn_official_abi.c \
+    tests/run_cudnn_attn_f32_gpu_regression.sh \
+    cuda/kernels/cudnn/multihead_attn_f32.cu \
+    cuda/kernels/cudnn/multihead_attn_f32_abi.h \
+    cuda/kernels/cudnn/multihead_attn_f32.ptx \
+    cuda/kernels/cudnn/multihead_attn_f32.sm_86.cubin \
+    cuda/kernels/cudnn/build_multihead_attn_f32_ptx.sh \
+    cuda/kernels/cudnn/build_multihead_attn_f32_cubin.sh \
     tests/cudnn_gnn_agg_maxmin_cuda.c \
     include/cudnn_gnn_ops.h \
     cuda/kernels/cudnn/gnn_agg_simple_f32.sm_86.cubin \

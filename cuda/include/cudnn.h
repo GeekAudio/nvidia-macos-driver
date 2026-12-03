@@ -161,6 +161,22 @@ typedef enum {
   CUDNN_BATCHNORM_OPS_BN_ADD_ACTIVATION = 2
 } cudnnBatchNormOps_t;
 
+typedef enum {
+  CUDNN_NORM_PER_ACTIVATION = 0,
+  CUDNN_NORM_PER_CHANNEL = 1
+} cudnnNormMode_t;
+
+typedef enum {
+  CUDNN_NORM_ALGO_STANDARD = 0,
+  CUDNN_NORM_ALGO_PERSIST = 1
+} cudnnNormAlgo_t;
+
+typedef enum {
+  CUDNN_NORM_OPS_NORM = 0,
+  CUDNN_NORM_OPS_NORM_ACTIVATION = 1,
+  CUDNN_NORM_OPS_NORM_ADD_ACTIVATION = 2
+} cudnnNormOps_t;
+
 #define CUDNN_BN_MIN_EPSILON 0.0
 
 typedef enum {
@@ -473,6 +489,78 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationBackwardEx(
     size_t workspace_size_in_bytes, void *reserve_space,
     size_t reserve_space_size_in_bytes);
 
+/* Legacy Normalization currently maps only the standard, normalization-only
+ * FP32 rank-4 configuration to the verified BatchNorm kernels. Parameter and
+ * mean/variance descriptors must have identical dimensions and strides. */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnNormalizationForwardInference(
+    cudnnHandle_t handle, cudnnNormMode_t mode, cudnnNormOps_t norm_ops,
+    cudnnNormAlgo_t algo, const void *alpha, const void *beta,
+    const cudnnTensorDescriptor_t x_desc, const void *x,
+    const cudnnTensorDescriptor_t scale_bias_desc, const void *scale,
+    const void *bias, const cudnnTensorDescriptor_t mean_var_desc,
+    const void *estimated_mean, const void *estimated_variance,
+    const cudnnTensorDescriptor_t z_desc, const void *z,
+    cudnnActivationDescriptor_t activation_desc,
+    const cudnnTensorDescriptor_t y_desc, void *y, double epsilon,
+    int group_count);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetNormalizationForwardTrainingWorkspaceSize(
+    cudnnHandle_t handle, cudnnNormMode_t mode, cudnnNormOps_t norm_ops,
+    cudnnNormAlgo_t algo, const cudnnTensorDescriptor_t x_desc,
+    const cudnnTensorDescriptor_t z_desc,
+    const cudnnTensorDescriptor_t y_desc,
+    const cudnnTensorDescriptor_t scale_bias_desc,
+    const cudnnActivationDescriptor_t activation_desc,
+    const cudnnTensorDescriptor_t mean_var_desc, size_t *size_in_bytes,
+    int group_count);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetNormalizationBackwardWorkspaceSize(
+    cudnnHandle_t handle, cudnnNormMode_t mode, cudnnNormOps_t norm_ops,
+    cudnnNormAlgo_t algo, const cudnnTensorDescriptor_t x_desc,
+    const cudnnTensorDescriptor_t y_desc,
+    const cudnnTensorDescriptor_t dy_desc,
+    const cudnnTensorDescriptor_t dz_desc,
+    const cudnnTensorDescriptor_t dx_desc,
+    const cudnnTensorDescriptor_t dscale_bias_desc,
+    const cudnnActivationDescriptor_t activation_desc,
+    const cudnnTensorDescriptor_t mean_var_desc, size_t *size_in_bytes,
+    int group_count);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetNormalizationTrainingReserveSpaceSize(
+    cudnnHandle_t handle, cudnnNormMode_t mode, cudnnNormOps_t norm_ops,
+    cudnnNormAlgo_t algo,
+    const cudnnActivationDescriptor_t activation_desc,
+    const cudnnTensorDescriptor_t x_desc, size_t *size_in_bytes,
+    int group_count);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnNormalizationForwardTraining(
+    cudnnHandle_t handle, cudnnNormMode_t mode, cudnnNormOps_t norm_ops,
+    cudnnNormAlgo_t algo, const void *alpha, const void *beta,
+    const cudnnTensorDescriptor_t x_desc, const void *x_data,
+    const cudnnTensorDescriptor_t scale_bias_desc, const void *scale,
+    const void *bias, double average_factor,
+    const cudnnTensorDescriptor_t mean_var_desc, void *running_mean,
+    void *running_variance, double epsilon, void *saved_mean,
+    void *saved_inverse, cudnnActivationDescriptor_t activation_desc,
+    const cudnnTensorDescriptor_t z_desc, const void *z_data,
+    const cudnnTensorDescriptor_t y_desc, void *y_data, void *workspace,
+    size_t workspace_size_in_bytes, void *reserve_space,
+    size_t reserve_space_size_in_bytes, int group_count);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnNormalizationBackward(
+    cudnnHandle_t handle, cudnnNormMode_t mode, cudnnNormOps_t norm_ops,
+    cudnnNormAlgo_t algo, const void *alpha_data, const void *beta_data,
+    const void *alpha_parameter, const void *beta_parameter,
+    const cudnnTensorDescriptor_t x_desc, const void *x_data,
+    const cudnnTensorDescriptor_t y_desc, const void *y_data,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy_data,
+    const cudnnTensorDescriptor_t dz_desc, void *dz_data,
+    const cudnnTensorDescriptor_t dx_desc, void *dx_data,
+    const cudnnTensorDescriptor_t dscale_bias_desc, const void *scale,
+    const void *bias, void *dscale, void *dbias, double epsilon,
+    const cudnnTensorDescriptor_t mean_var_desc, const void *saved_mean,
+    const void *saved_inverse, cudnnActivationDescriptor_t activation_desc,
+    void *workspace, size_t workspace_size_in_bytes, void *reserve_space,
+    size_t reserve_space_size_in_bytes, int group_count);
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateActivationDescriptor(cudnnActivationDescriptor_t *activation_desc);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
@@ -726,6 +814,12 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionNdForwardOutputDim(
     const cudnnConvolutionDescriptor_t conv_desc,
     const cudnnTensorDescriptor_t input_desc,
     const cudnnFilterDescriptor_t filter_desc, int rank, int dimensions[]);
+/* Legacy FP32 rank-4 NCHW im2col subset. col_buffer is a packed
+ * (N*OH*OW) x (C*FH*FW) row-major matrix. */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnIm2Col(
+    cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
+    const void *x, const cudnnFilterDescriptor_t w_desc,
+    const cudnnConvolutionDescriptor_t conv_desc, void *col_buffer);
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardWorkspaceSize(
     cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
     const cudnnFilterDescriptor_t w_desc,

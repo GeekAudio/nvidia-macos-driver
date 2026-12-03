@@ -411,6 +411,8 @@ required_build_files=(
     cudnn_error_callback
     cudnn_transform_tensor
     cudnn_transform_tensor_ex
+    cudnn_im2col
+    cudnn_normalization
     cudnn_lrn_reference
     cudnn_reduce
     cudnn_dropout
@@ -577,6 +579,8 @@ copy_source cuda/tests/cudnn_seq_data.c tests/cudnn_seq_data.c
 copy_source cuda/tests/cudnn_error_callback.c tests/cudnn_error_callback.c
 copy_source cuda/tests/cudnn_transform_tensor.c tests/cudnn_transform_tensor.c
 copy_source cuda/tests/cudnn_transform_tensor_ex.c tests/cudnn_transform_tensor_ex.c
+copy_source cuda/tests/cudnn_im2col.c tests/cudnn_im2col.c
+copy_source cuda/tests/cudnn_normalization.c tests/cudnn_normalization.c
 copy_source cuda/tests/cudnn_lrn_reference.c tests/cudnn_lrn_reference.c
 copy_source cuda/tests/cudnn_lrn_abi.c tests/cudnn_lrn_abi.c
 copy_source cuda/tests/cudnn_reduce.c tests/cudnn_reduce.c
@@ -594,6 +598,8 @@ copy_source cuda/cudnn_api.c cuda/cudnn_api.c
 copy_source cuda/cudnn_seq_data.c cuda/cudnn_seq_data.c
 copy_source cuda/cudnn_transform_ex.c cuda/cudnn_transform_ex.c
 copy_source cuda/cudnn_lrn.c cuda/cudnn_lrn.c
+copy_source cuda/cudnn_im2col.c cuda/cudnn_im2col.c
+copy_source cuda/cudnn_normalization.c cuda/cudnn_normalization.c
 copy_source cuda/cudnn_reduce.c cuda/cudnn_reduce.c
 copy_source cuda/cudnn_dropout.c cuda/cudnn_dropout.c
 copy_source cuda/tests/cudnn_frontend.cpp tests/cudnn_frontend.cpp
@@ -750,6 +756,12 @@ copy_source cuda/kernels/cudnn/conv2d_device.h cuda/kernels/cudnn/conv2d_device.
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.cu cuda/kernels/cudnn/conv2d_backward_f32.cu
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.ptx cuda/kernels/cudnn/conv2d_backward_f32.ptx
 copy_source cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin
+for im2col_file in im2col_f32.cu im2col_f32.ptx im2col_f32.sm_86.cubin im2col_f32_abi.h; do
+    copy_source "cuda/kernels/cudnn/$im2col_file" "cuda/kernels/cudnn/$im2col_file"
+done
+for im2col_script in build_im2col_f32_ptx.sh build_im2col_f32_cubin.sh; do
+    copy_source "cuda/kernels/cudnn/$im2col_script" "cuda/kernels/cudnn/$im2col_script" 755
+done
 for conv_file in conv3d.cu conv3d.ptx conv3d.sm_86.cubin conv3d_abi.h \
                  conv_bias.cu conv_bias.ptx conv_bias.sm_86.cubin conv_bias_abi.h; do
     copy_source "cuda/kernels/cudnn/$conv_file" "cuda/kernels/cudnn/$conv_file"
@@ -1480,6 +1492,15 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --ptx "$transform_fixture.ptx" --cubin "$transform_fixture.sm_86.cubin" ||
     fail 'cuDNN tensor transform PTX/cubin ABI verification failed'
 
+im2col_fixture="$REPO_ROOT/cuda/kernels/cudnn/im2col_f32"
+verify_nvptx_fixture "$im2col_fixture.ptx" nvk_cudnn_im2col_f32_v1
+verify_sha256 "$im2col_fixture.ptx" d142329369582575e6d7597f8f0a82cbdc6038273bb8ef3987aa06d3315513e9
+verify_sha256 "$im2col_fixture.sm_86.cubin" 5100a0df2864dd2ecdac33694d8c4e3459ca1be98d87ec3501d2e4105d52a046
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_im2col_f32_v1 --parameter-size 96 \
+    --ptx "$im2col_fixture.ptx" --cubin "$im2col_fixture.sm_86.cubin" ||
+    fail 'cuDNN im2col PTX/cubin ABI verification failed'
+
 lrn_fixture="$REPO_ROOT/cuda/kernels/cudnn/lrn_f32"
 verify_sha256 "$lrn_fixture.ptx" ea7a195e1c86a5e381c86a8271e59d0542067d657eb95880626af101055d1c9d
 verify_sha256 "$lrn_fixture.sm_86.cubin" 892a507428a04497bc7c2f65a15452d8e5664b91cebfd93b9896d20344a3045c
@@ -1839,6 +1860,8 @@ From this extracted directory, run:
   ./bin/cudnn_error_callback
   ./bin/cudnn_transform_tensor
   ./bin/cudnn_transform_tensor_ex
+  ./bin/cudnn_im2col
+  ./bin/cudnn_normalization
   ./bin/cudnn_lrn_reference
   ./bin/cudnn_reduce
   ./bin/cudnn_dropout
@@ -2561,6 +2584,8 @@ for relative_file in \
     bin/cudnn_error_callback \
     bin/cudnn_transform_tensor \
     bin/cudnn_transform_tensor_ex \
+    bin/cudnn_im2col \
+    bin/cudnn_normalization \
     bin/cudnn_lrn_reference \
     bin/cudnn_reduce \
     bin/cudnn_dropout \
@@ -2624,11 +2649,14 @@ for relative_file in \
     tests/cudnn_error_callback.c \
     tests/cudnn_transform_tensor.c \
     tests/cudnn_transform_tensor_ex.c \
+    tests/cudnn_im2col.c \
+    tests/cudnn_normalization.c \
     tests/cudnn_lrn_reference.c \
     tests/cudnn_reduce.c \
     tests/cudnn_dropout.c \
     tests/cudnn_convolution_bias_activation.c \
     cuda/kernels/cudnn/transform_tensor_f32.sm_86.cubin \
+    cuda/kernels/cudnn/im2col_f32.sm_86.cubin \
     cuda/kernels/cudnn/lrn_f32.sm_86.cubin \
     cuda/kernels/cudnn/reduce_f32.sm_86.cubin \
     cuda/kernels/cudnn/dropout_f32.sm_86.cubin \

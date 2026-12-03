@@ -149,6 +149,12 @@ typedef enum {
   CUDNN_BATCHNORM_SPATIAL_PERSISTENT = 2
 } cudnnBatchNormMode_t;
 
+typedef enum {
+  CUDNN_BATCHNORM_OPS_BN = 0,
+  CUDNN_BATCHNORM_OPS_BN_ACTIVATION = 1,
+  CUDNN_BATCHNORM_OPS_BN_ADD_ACTIVATION = 2
+} cudnnBatchNormOps_t;
+
 #define CUDNN_BN_MIN_EPSILON 0.0
 
 typedef enum {
@@ -354,6 +360,56 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationBackward(
     const cudnnTensorDescriptor_t dx_desc, void *dx,
     const cudnnTensorDescriptor_t parameter_desc, const void *scale, void *dscale,
     void *dbias, double epsilon, const void *saved_mean, const void *saved_inverse);
+
+/* Legacy Ex BatchNorm currently supports BN-only FP32 rank-4 tensors through
+ * the same kernels as the non-Ex training and backward APIs. The other ops
+ * modes return CUDNN_STATUS_NOT_SUPPORTED. */
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetBatchNormalizationForwardTrainingExWorkspaceSize(
+    cudnnHandle_t handle, cudnnBatchNormMode_t mode, cudnnBatchNormOps_t bn_ops,
+    const cudnnTensorDescriptor_t x_desc, const cudnnTensorDescriptor_t z_desc,
+    const cudnnTensorDescriptor_t y_desc,
+    const cudnnTensorDescriptor_t parameter_desc,
+    const cudnnActivationDescriptor_t activation_desc, size_t *size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetBatchNormalizationBackwardExWorkspaceSize(
+    cudnnHandle_t handle, cudnnBatchNormMode_t mode, cudnnBatchNormOps_t bn_ops,
+    const cudnnTensorDescriptor_t x_desc, const cudnnTensorDescriptor_t y_desc,
+    const cudnnTensorDescriptor_t dy_desc, const cudnnTensorDescriptor_t dz_desc,
+    const cudnnTensorDescriptor_t dx_desc,
+    const cudnnTensorDescriptor_t parameter_desc,
+    const cudnnActivationDescriptor_t activation_desc, size_t *size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetBatchNormalizationTrainingExReserveSpaceSize(
+    cudnnHandle_t handle, cudnnBatchNormMode_t mode, cudnnBatchNormOps_t bn_ops,
+    const cudnnActivationDescriptor_t activation_desc,
+    const cudnnTensorDescriptor_t x_desc, size_t *size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardTrainingEx(
+    cudnnHandle_t handle, cudnnBatchNormMode_t mode, cudnnBatchNormOps_t bn_ops,
+    const void *alpha, const void *beta, const cudnnTensorDescriptor_t x_desc,
+    const void *x_data, const cudnnTensorDescriptor_t z_desc, const void *z_data,
+    const cudnnTensorDescriptor_t y_desc, void *y_data,
+    const cudnnTensorDescriptor_t parameter_desc, const void *scale,
+    const void *bias, double average_factor, void *running_mean,
+    void *running_variance, double epsilon, void *saved_mean,
+    void *saved_inverse, cudnnActivationDescriptor_t activation_desc,
+    void *workspace, size_t workspace_size_in_bytes, void *reserve_space,
+    size_t reserve_space_size_in_bytes);
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationBackwardEx(
+    cudnnHandle_t handle, cudnnBatchNormMode_t mode, cudnnBatchNormOps_t bn_ops,
+    const void *alpha_data, const void *beta_data,
+    const void *alpha_parameter, const void *beta_parameter,
+    const cudnnTensorDescriptor_t x_desc, const void *x_data,
+    const cudnnTensorDescriptor_t y_desc, const void *y_data,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy_data,
+    const cudnnTensorDescriptor_t dz_desc, void *dz_data,
+    const cudnnTensorDescriptor_t dx_desc, void *dx_data,
+    const cudnnTensorDescriptor_t parameter_desc, const void *scale,
+    const void *bias, void *dscale, void *dbias, double epsilon,
+    const void *saved_mean, const void *saved_inverse,
+    cudnnActivationDescriptor_t activation_desc, void *workspace,
+    size_t workspace_size_in_bytes, void *reserve_space,
+    size_t reserve_space_size_in_bytes);
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnCreateActivationDescriptor(cudnnActivationDescriptor_t *activation_desc);

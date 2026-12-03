@@ -394,6 +394,7 @@ required_build_files=(
     cudnn_convolution_bias_activation
     cudnn_pooling
     cudnn_batchnorm
+    cudnn_batchnorm_ex
     cudnn_norm
     cudnn_norm_backward
     cudnn_sdpa
@@ -794,6 +795,7 @@ copy_source cuda/kernels/cudnn/rebuild-pooling-f32.sh \
     cuda/kernels/cudnn/rebuild-pooling-f32.sh 755
 copy_source cuda/tests/cudnn_pooling.c tests/cudnn_pooling.c
 copy_source cuda/tests/cudnn_batchnorm.c tests/cudnn_batchnorm.c
+copy_source cuda/tests/cudnn_batchnorm_ex.c tests/cudnn_batchnorm_ex.c
 for file in batchnorm_inference_f32_abi.h batchnorm_inference_f32.cu batchnorm_inference_f32.ptx batchnorm_inference_f32.sm_86.cubin \
     batchnorm_training_f32_abi.h batchnorm_training_f32.cu batchnorm_training_f32.ptx batchnorm_training_f32.sm_86.cubin \
     batchnorm_graph_f32_abi.h batchnorm_graph_f32.cu batchnorm_graph_f32.ptx batchnorm_graph_f32.sm_86.cubin; do
@@ -1808,6 +1810,7 @@ From this extracted directory, run:
   ./bin/cudnn_lrn_reference
   ./bin/cudnn_reduce
   ./bin/cudnn_dropout
+  ./bin/cudnn_batchnorm_ex
   ./bin/cudnn_convolution_bias_activation
   ./bin/host_register ./cuda/kernels/vector_add.sm_86.cubin
 
@@ -2526,6 +2529,7 @@ for relative_file in \
     bin/cudnn_lrn_reference \
     bin/cudnn_reduce \
     bin/cudnn_dropout \
+    bin/cudnn_batchnorm_ex \
     bin/cudnn_convolution_bias_activation \
     include/cudnn_graph.h \
     include/cudnn_backend.h \
@@ -2592,6 +2596,7 @@ for relative_file in \
     cuda/cudnn_pooling.c \
     cuda/cudnn_pooling_internal.h \
     tests/cudnn_batchnorm.c \
+    tests/cudnn_batchnorm_ex.c \
     cuda/kernels/cudnn/batchnorm_inference_f32.cu \
     cuda/kernels/cudnn/batchnorm_inference_f32.ptx \
     cuda/kernels/cudnn/batchnorm_inference_f32.sm_86.cubin \

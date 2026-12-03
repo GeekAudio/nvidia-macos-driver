@@ -4109,17 +4109,14 @@ cudnnStatus_t nvk_cudnn_batchnorm_training_launch(
       (CUstream)handle->stream, args, NULL));
 }
 
-CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardTraining(
-    cudnnHandle_t candidate, cudnnBatchNormMode_t mode, const void *alpha,
+static cudnnStatus_t batchnorm_forward_training_impl(
+    cudnnHandle_t handle, cudnnBatchNormMode_t mode, const void *alpha,
     const void *beta, const cudnnTensorDescriptor_t x_desc, const void *x,
     const cudnnTensorDescriptor_t y_desc, void *y,
     const cudnnTensorDescriptor_t parameter_desc, const void *scale,
     const void *bias, double average_factor, void *running_mean,
     void *running_variance, double epsilon, void *saved_mean, void *saved_inverse) {
-  cudnnHandle_t handle;
-  cudnnStatus_t status = validate_handle(candidate, &handle);
-  if (status != CUDNN_STATUS_SUCCESS)
-    goto done;
+  cudnnStatus_t status = CUDNN_STATUS_SUCCESS;
   if (!alpha || !beta || !x || !y || !scale || !bias ||
       !(epsilon >= CUDNN_BN_MIN_EPSILON) ||
       !(average_factor >= 0 && average_factor <= 1) ||
@@ -4152,22 +4149,35 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardTraining(
   memcpy(&p.beta_data, beta, sizeof(float));
   status = nvk_cudnn_batchnorm_training_launch(handle, &p);
 done:
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardTraining(
+    cudnnHandle_t candidate, cudnnBatchNormMode_t mode, const void *alpha,
+    const void *beta, const cudnnTensorDescriptor_t x_desc, const void *x,
+    const cudnnTensorDescriptor_t y_desc, void *y,
+    const cudnnTensorDescriptor_t parameter_desc, const void *scale,
+    const void *bias, double average_factor, void *running_mean,
+    void *running_variance, double epsilon, void *saved_mean, void *saved_inverse) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status == CUDNN_STATUS_SUCCESS)
+    status = batchnorm_forward_training_impl(handle, mode, alpha, beta, x_desc, x,
+        y_desc, y, parameter_desc, scale, bias, average_factor, running_mean,
+        running_variance, epsilon, saved_mean, saved_inverse);
   nvk_cudnn_error_record(status, "cudnnBatchNormalizationForwardTraining", NULL);
   return status;
 }
 
-CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationBackward(
-    cudnnHandle_t candidate, cudnnBatchNormMode_t mode, const void *alpha_data,
+static cudnnStatus_t batchnorm_backward_impl(
+    cudnnHandle_t handle, cudnnBatchNormMode_t mode, const void *alpha_data,
     const void *beta_data, const void *alpha_parameter, const void *beta_parameter,
     const cudnnTensorDescriptor_t x_desc, const void *x,
     const cudnnTensorDescriptor_t dy_desc, const void *dy,
     const cudnnTensorDescriptor_t dx_desc, void *dx,
     const cudnnTensorDescriptor_t parameter_desc, const void *scale, void *dscale,
     void *dbias, double epsilon, const void *saved_mean, const void *saved_inverse) {
-  cudnnHandle_t handle;
-  cudnnStatus_t status = validate_handle(candidate, &handle);
-  if (status != CUDNN_STATUS_SUCCESS)
-    goto done;
+  cudnnStatus_t status = CUDNN_STATUS_SUCCESS;
   if (!alpha_data || !beta_data || !alpha_parameter || !beta_parameter ||
       !x || !dy || !dx || !scale || !dscale || !dbias ||
       !(epsilon >= CUDNN_BN_MIN_EPSILON) || (!!saved_mean != !!saved_inverse)) {
@@ -4199,7 +4209,205 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationBackward(
   memcpy(&p.beta_parameter, beta_parameter, sizeof(float));
   status = nvk_cudnn_batchnorm_training_launch(handle, &p);
 done:
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationBackward(
+    cudnnHandle_t candidate, cudnnBatchNormMode_t mode, const void *alpha_data,
+    const void *beta_data, const void *alpha_parameter, const void *beta_parameter,
+    const cudnnTensorDescriptor_t x_desc, const void *x,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy,
+    const cudnnTensorDescriptor_t dx_desc, void *dx,
+    const cudnnTensorDescriptor_t parameter_desc, const void *scale, void *dscale,
+    void *dbias, double epsilon, const void *saved_mean, const void *saved_inverse) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status == CUDNN_STATUS_SUCCESS)
+    status = batchnorm_backward_impl(handle, mode, alpha_data, beta_data,
+        alpha_parameter, beta_parameter, x_desc, x, dy_desc, dy, dx_desc, dx,
+        parameter_desc, scale, dscale, dbias, epsilon, saved_mean, saved_inverse);
   nvk_cudnn_error_record(status, "cudnnBatchNormalizationBackward", NULL);
+  return status;
+}
+
+static cudnnStatus_t batchnorm_ex_ops_status(cudnnBatchNormOps_t bn_ops) {
+  switch (bn_ops) {
+  case CUDNN_BATCHNORM_OPS_BN:
+    return CUDNN_STATUS_SUCCESS;
+  case CUDNN_BATCHNORM_OPS_BN_ACTIVATION:
+  case CUDNN_BATCHNORM_OPS_BN_ADD_ACTIVATION:
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  default:
+    return CUDNN_STATUS_BAD_PARAM;
+  }
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetBatchNormalizationForwardTrainingExWorkspaceSize(
+    cudnnHandle_t candidate, cudnnBatchNormMode_t mode,
+    cudnnBatchNormOps_t bn_ops, const cudnnTensorDescriptor_t x_desc,
+    const cudnnTensorDescriptor_t z_desc, const cudnnTensorDescriptor_t y_desc,
+    const cudnnTensorDescriptor_t parameter_desc,
+    const cudnnActivationDescriptor_t activation_desc, size_t *size_in_bytes) {
+  (void)z_desc;
+  (void)activation_desc;
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  size_t result = 0;
+  if (status == CUDNN_STATUS_SUCCESS && !size_in_bytes)
+    status = CUDNN_STATUS_BAD_PARAM;
+  if (status == CUDNN_STATUS_SUCCESS)
+    status = batchnorm_ex_ops_status(bn_ops);
+  if (status == CUDNN_STATUS_SUCCESS) {
+    nvk_cudnn_bn_training_params p = {0};
+    size_t x_span = 0, y_span = 0, parameter_span = 0;
+    status = batchnorm_training_descriptors(mode, find_tensor(x_desc),
+        find_tensor(y_desc), NULL, find_tensor(parameter_desc), &p, &x_span,
+        &y_span, NULL, &parameter_span);
+    (void)x_span;
+    (void)y_span;
+    (void)parameter_span;
+  }
+  if (status == CUDNN_STATUS_SUCCESS)
+    *size_in_bytes = result;
+  nvk_cudnn_error_record(status,
+      "cudnnGetBatchNormalizationForwardTrainingExWorkspaceSize", NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetBatchNormalizationBackwardExWorkspaceSize(
+    cudnnHandle_t candidate, cudnnBatchNormMode_t mode,
+    cudnnBatchNormOps_t bn_ops, const cudnnTensorDescriptor_t x_desc,
+    const cudnnTensorDescriptor_t y_desc, const cudnnTensorDescriptor_t dy_desc,
+    const cudnnTensorDescriptor_t dz_desc, const cudnnTensorDescriptor_t dx_desc,
+    const cudnnTensorDescriptor_t parameter_desc,
+    const cudnnActivationDescriptor_t activation_desc, size_t *size_in_bytes) {
+  (void)y_desc;
+  (void)dz_desc;
+  (void)activation_desc;
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  size_t result = 0;
+  if (status == CUDNN_STATUS_SUCCESS && !size_in_bytes)
+    status = CUDNN_STATUS_BAD_PARAM;
+  if (status == CUDNN_STATUS_SUCCESS)
+    status = batchnorm_ex_ops_status(bn_ops);
+  if (status == CUDNN_STATUS_SUCCESS) {
+    nvk_cudnn_bn_training_params p = {.backward = 1};
+    size_t x_span = 0, dx_span = 0, dy_span = 0, parameter_span = 0;
+    status = batchnorm_training_descriptors(mode, find_tensor(x_desc),
+        find_tensor(dx_desc), find_tensor(dy_desc), find_tensor(parameter_desc),
+        &p, &x_span, &dx_span, &dy_span, &parameter_span);
+    (void)x_span;
+    (void)dx_span;
+    (void)dy_span;
+    (void)parameter_span;
+  }
+  if (status == CUDNN_STATUS_SUCCESS)
+    *size_in_bytes = result;
+  nvk_cudnn_error_record(status,
+      "cudnnGetBatchNormalizationBackwardExWorkspaceSize", NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI
+cudnnGetBatchNormalizationTrainingExReserveSpaceSize(
+    cudnnHandle_t candidate, cudnnBatchNormMode_t mode,
+    cudnnBatchNormOps_t bn_ops,
+    const cudnnActivationDescriptor_t activation_desc,
+    const cudnnTensorDescriptor_t x_desc, size_t *size_in_bytes) {
+  (void)activation_desc;
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  size_t result = 0, x_span = 0;
+  if (status == CUDNN_STATUS_SUCCESS && !size_in_bytes)
+    status = CUDNN_STATUS_BAD_PARAM;
+  if (status == CUDNN_STATUS_SUCCESS)
+    status = batchnorm_ex_ops_status(bn_ops);
+  if (status == CUDNN_STATUS_SUCCESS && !batchnorm_valid_mode(mode))
+    status = CUDNN_STATUS_BAD_PARAM;
+  cudnnTensorDescriptor_t x = find_tensor(x_desc);
+  if (status == CUDNN_STATUS_SUCCESS && (!x || !x->configured))
+    status = CUDNN_STATUS_BAD_PARAM;
+  if (status == CUDNN_STATUS_SUCCESS && x->data_type != CUDNN_DATA_FLOAT)
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+  if (status == CUDNN_STATUS_SUCCESS)
+    status = tensor4d_span_bytes(x, false, &x_span);
+  (void)x_span;
+  if (status == CUDNN_STATUS_SUCCESS)
+    *size_in_bytes = result;
+  nvk_cudnn_error_record(status,
+      "cudnnGetBatchNormalizationTrainingExReserveSpaceSize", NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardTrainingEx(
+    cudnnHandle_t candidate, cudnnBatchNormMode_t mode,
+    cudnnBatchNormOps_t bn_ops, const void *alpha, const void *beta,
+    const cudnnTensorDescriptor_t x_desc, const void *x_data,
+    const cudnnTensorDescriptor_t z_desc, const void *z_data,
+    const cudnnTensorDescriptor_t y_desc, void *y_data,
+    const cudnnTensorDescriptor_t parameter_desc, const void *scale,
+    const void *bias, double average_factor, void *running_mean,
+    void *running_variance, double epsilon, void *saved_mean,
+    void *saved_inverse, cudnnActivationDescriptor_t activation_desc,
+    void *workspace, size_t workspace_size_in_bytes, void *reserve_space,
+    size_t reserve_space_size_in_bytes) {
+  (void)z_desc;
+  (void)z_data;
+  (void)activation_desc;
+  (void)workspace;
+  (void)workspace_size_in_bytes;
+  (void)reserve_space;
+  (void)reserve_space_size_in_bytes;
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status == CUDNN_STATUS_SUCCESS)
+    status = batchnorm_ex_ops_status(bn_ops);
+  if (status == CUDNN_STATUS_SUCCESS)
+    status = batchnorm_forward_training_impl(handle, mode, alpha, beta, x_desc,
+        x_data, y_desc, y_data, parameter_desc, scale, bias, average_factor,
+        running_mean, running_variance, epsilon, saved_mean, saved_inverse);
+  nvk_cudnn_error_record(status, "cudnnBatchNormalizationForwardTrainingEx", NULL);
+  return status;
+}
+
+CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationBackwardEx(
+    cudnnHandle_t candidate, cudnnBatchNormMode_t mode,
+    cudnnBatchNormOps_t bn_ops, const void *alpha_data, const void *beta_data,
+    const void *alpha_parameter, const void *beta_parameter,
+    const cudnnTensorDescriptor_t x_desc, const void *x_data,
+    const cudnnTensorDescriptor_t y_desc, const void *y_data,
+    const cudnnTensorDescriptor_t dy_desc, const void *dy_data,
+    const cudnnTensorDescriptor_t dz_desc, void *dz_data,
+    const cudnnTensorDescriptor_t dx_desc, void *dx_data,
+    const cudnnTensorDescriptor_t parameter_desc, const void *scale,
+    const void *bias, void *dscale, void *dbias, double epsilon,
+    const void *saved_mean, const void *saved_inverse,
+    cudnnActivationDescriptor_t activation_desc, void *workspace,
+    size_t workspace_size_in_bytes, void *reserve_space,
+    size_t reserve_space_size_in_bytes) {
+  (void)y_desc;
+  (void)y_data;
+  (void)dz_desc;
+  (void)dz_data;
+  (void)bias;
+  (void)activation_desc;
+  (void)workspace;
+  (void)workspace_size_in_bytes;
+  (void)reserve_space;
+  (void)reserve_space_size_in_bytes;
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status == CUDNN_STATUS_SUCCESS)
+    status = batchnorm_ex_ops_status(bn_ops);
+  if (status == CUDNN_STATUS_SUCCESS)
+    status = batchnorm_backward_impl(handle, mode, alpha_data, beta_data,
+        alpha_parameter, beta_parameter, x_desc, x_data, dy_desc, dy_data,
+        dx_desc, dx_data, parameter_desc, scale, dscale, dbias, epsilon,
+        saved_mean, saved_inverse);
+  nvk_cudnn_error_record(status, "cudnnBatchNormalizationBackwardEx", NULL);
   return status;
 }
 

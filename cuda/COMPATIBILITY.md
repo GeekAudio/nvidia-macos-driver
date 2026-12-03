@@ -394,17 +394,21 @@ and V depths. Query heads must be divisible by both K and V head counts.
 Tensor storage can be FP32, FP16 or BF16 and the dot products and softmax
 use FP32 arithmetic. The scale is optional (default 1.0) and can be passed
 by value or bound to a device scalar. Paired INT32/INT64 query and key-value
-length tensors apply per-batch padding. A fully padded row yields zero
-output and negative infinity for log-sum-exp.
+length tensors apply per-batch padding. Embedded diagonal band masks support
+top-left and bottom-right alignment with optional left and right bounds.
+Bottom-right alignment can use either fixed sequence lengths or per-batch
+device lengths. Fully masked rows yield zero output and negative infinity
+for log-sum-exp.
 
 The operation can return FP32 natural-log LSE directly or via the embedded
 softmax descriptor. The embedded descriptor also exposes base-2 LSE, row
 maxima and sums of exponentials. The kernel uses online softmax with
 128-key tiles and constant shared memory. The handle stream and input
 bindings are preserved during CUDA Graph capture and replay. This surface
-covers dense and padding-masked forward attention. Causal and custom score
-subgraphs, paged or block-sparse attention, dropout, FP8, composite
-attention, and backward remain outside this surface.
+covers dense, padding-masked, causal, and sliding-window forward attention.
+Embedded diagonal band masks use by-value bounds and a by-value negative
+infinity fill. Arbitrary score subgraphs, paged or block-sparse attention,
+dropout, FP8, composite attention, and backward remain outside this surface.
 
 The RTX 3080 tests compare FP32 Backend and NVIDIA Frontend v1.33.0
 FP16/BF16 results with a double-precision CPU reference built from the
@@ -412,7 +416,10 @@ stored inputs. Tests use 257 key positions, grouped heads with different
 K and V head counts, padded tensor strides, statistics, and CUDA Graph
 replay after resetting outputs. The Backend tests also exercise a
 144-wide value tensor, omitted scale, device scale, and an incomplete
-operation descriptor.
+operation descriptor. The mask tests include fixed and variable sequence
+lengths, a shorter KV sequence with a fully masked query row, a reversed
+two-operation subgraph, and rejection of finite fills before any output
+write.
 [Test source](tests/cudnn_sdpa.cpp) · [NVIDIA Backend graph API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.0/api/cudnn-graph-library.html#cudnn-backend-operation-sdpa-fwd-descriptor)
 
 ### cuDNN API coverage

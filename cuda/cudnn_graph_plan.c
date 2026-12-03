@@ -211,6 +211,22 @@ static cudnnStatus_t get_optional_clip(cudnnBackendDescriptor_t owner,
     return status;
 }
 
+static cudnnStatus_t get_scalar_int64(cudnnBackendDescriptor_t descriptor,
+                                      cudnnBackendAttributeName_t name,
+                                      int64_t *value_out)
+{
+    const void *values = NULL;
+    int64_t count = 0;
+    cudnnStatus_t status = get_required_attribute(
+        descriptor, name, CUDNN_TYPE_INT64, &values, &count);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (count != 1)
+        return CUDNN_STATUS_BAD_PARAM;
+    *value_out = *(const int64_t *)values;
+    return CUDNN_STATUS_SUCCESS;
+}
+
 static cudnnStatus_t get_optional_int64(cudnnBackendDescriptor_t owner,
                                         cudnnBackendAttributeName_t name,
                                         int64_t default_value,
@@ -843,6 +859,124 @@ static bool sdpa_shape(const nvk_cudnn_tensor_view *tensor,
         tensor->dimensions[3] == depth;
 }
 
+static cudnnStatus_t get_sdpa_band_operations(
+    cudnnBackendDescriptor_t graph, CUcontext context,
+    const cudnnBackendDescriptor_t **operations, int64_t *count)
+{
+    bool dynamic = false;
+    cudnnStatus_t status = get_optional_boolean(
+        graph, CUDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED, false, &dynamic);
+    if (status != CUDNN_STATUS_SUCCESS || dynamic)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    const void *values = NULL;
+    status = get_required_attribute(graph, CUDNN_ATTR_OPERATIONGRAPH_OPS,
+                                    CUDNN_TYPE_BACKEND_DESCRIPTOR, &values, count);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (*count > NVK_SDPA_BAND_SIDES)
+        return CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN;
+    *operations = values;
+    for (int64_t i = 0; i < *count; ++i) {
+        struct cudnnBackendDescriptorStruct *entry = NULL;
+        status = nvk_cudnn_backend_lookup((*operations)[i],
+            CUDNN_BACKEND_OPERATION_DIAGONAL_BAND_MASK_DESCRIPTOR, true, &entry);
+        if (status != CUDNN_STATUS_SUCCESS || entry->context != context)
+            return CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN;
+    }
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t read_sdpa_bands(cudnnBackendDescriptor_t sdpa,
+                                    cudnnBackendDescriptor_t graph,
+                                    CUcontext context, cudnnBackendDescriptor_t *tensors)
+{
+    struct cudnnBackendDescriptorStruct *entry = NULL;
+    cudnnStatus_t status = nvk_cudnn_backend_lookup(
+        graph, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, true, &entry);
+    if (status != CUDNN_STATUS_SUCCESS || entry->context != context)
+        return CUDNN_STATUS_BAD_PARAM;
+    if (entry->implementation_data)
+        return CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN;
+
+    const cudnnBackendDescriptor_t *ops = NULL;
+    int64_t count = 0;
+    status = get_sdpa_band_operations(graph, context, &ops, &count);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+
+    int64_t input_uid = 0, output_uid = 0;
+    status = get_scalar_int64(sdpa, CUDNN_ATTR_OPERATION_SDPA_FWD_SUBGRAPH_INPUT_UID, &input_uid);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    status = get_scalar_int64(sdpa, CUDNN_ATTR_OPERATION_SDPA_FWD_SUBGRAPH_OUTPUT_UID, &output_uid);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    if (input_uid == output_uid)
+        return CUDNN_STATUS_BAD_PARAM;
+
+    nvk_cudnn_tensor_view q = {0}, k = {0};
+    status = read_tensor(tensors[0], false, true, &q);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    status = read_tensor(tensors[1], false, true, &k);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+
+    nvk_cudnn_tensor_view endpoints[NVK_SDPA_BAND_SIDES][2] = {0};
+    for (int64_t i = 0; i < count; ++i) {
+        int64_t comparison_count = 0;
+        const void *values = NULL;
+        status = get_required_attribute(ops[i], CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_COMPARISON_MODE,
+                                        CUDNN_TYPE_POINTWISE_MODE, &values, &comparison_count);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        const bool left = *(const cudnnPointwiseMode_t *)values == CUDNN_POINTWISE_CMP_GT;
+        const size_t first = left ? NVK_CUDNN_GRAPH_SDPA_LEFT_FILL : NVK_CUDNN_GRAPH_SDPA_RIGHT_FILL;
+        if (tensors[first])
+            return CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN;
+        const cudnnBackendAttributeName_t inputs[] = {
+            CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_BDESC,
+            left ? CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_LEFT_BOUND_DESC
+                 : CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_SHIFT_RIGHT_BOUND_DESC,
+            CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_SEQ_LEN_QDESC,
+            CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_SEQ_LEN_KVDESC};
+        for (size_t role = 0; role < sizeof(inputs) / sizeof(inputs[0]); ++role) {
+            status = get_one_descriptor(ops[i], inputs[role], &tensors[first + role]);
+            if (status == CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED && role != 0)
+                continue;
+            if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+        }
+
+        const cudnnBackendAttributeName_t edges[] = {
+            CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_XDESC, CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_YDESC};
+        for (size_t j = 0; j < sizeof(edges) / sizeof(edges[0]); ++j) {
+            cudnnBackendDescriptor_t tensor = NULL;
+            status = get_one_descriptor(ops[i], edges[j], &tensor);
+            if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+            nvk_cudnn_tensor_view *view = &endpoints[i][j];
+            status = read_tensor(tensor, false, false, view);
+            if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+            if (!view->is_virtual || !sdpa_shape(view, q.dimensions[0], q.dimensions[1],
+                                               q.dimensions[2], k.dimensions[2]))
+                return CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN;
+        }
+        if (endpoints[i][0].uid == endpoints[i][1].uid)
+            return CUDNN_STATUS_BAD_PARAM;
+    }
+
+    /* A subgraph is an operation set. Match the score input/output UIDs and
+       the shared intermediate even when the caller reversed the operation array. */
+    const size_t first = count == 2 && endpoints[1][0].uid == input_uid ? 1 : 0;
+    const size_t last = (size_t)count - 1 - first;
+    if (endpoints[first][0].uid != input_uid || endpoints[last][1].uid != output_uid ||
+        (count == 2 && !tensor_metadata_equal(&endpoints[first][1], &endpoints[last][0])))
+        return CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN;
+    return CUDNN_STATUS_SUCCESS;
+}
+
 static cudnnStatus_t read_sdpa_softmax(
     cudnnBackendDescriptor_t softmax, CUcontext context,
     cudnnBackendDescriptor_t *tensors, bool *stats_log2)
@@ -1095,6 +1229,14 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
             status = CUDNN_STATUS_SUCCESS;
         if (status != CUDNN_STATUS_SUCCESS)
             return status;
+        cudnnBackendDescriptor_t mask = NULL;
+        status = get_one_descriptor(descriptor, CUDNN_ATTR_OPERATION_SDPA_FWD_SUBGRAPH, &mask);
+        if (status == CUDNN_STATUS_SUCCESS)
+            status = read_sdpa_bands(descriptor, mask, graph_context, tensor_descriptors);
+        else if (status == CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED)
+            status = CUDNN_STATUS_SUCCESS;
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
         break;
     }
     case CUDNN_BACKEND_OPERATION_NORM_FORWARD_DESCRIPTOR: {
@@ -1295,8 +1437,21 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
             node->view.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD ||
             node->view.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD;
         const bool sdpa = node->view.op_kind == NVK_CUDNN_GRAPH_SDPA_FORWARD;
-        const bool integer_tensor = role == NVK_CUDNN_GRAPH_RESAMPLE_INDEX ||
-            role == NVK_CUDNN_GRAPH_SDPA_SEQ_Q || role == NVK_CUDNN_GRAPH_SDPA_SEQ_KV;
+        const bool sdpa_band = role >= NVK_CUDNN_GRAPH_SDPA_LEFT_FILL;
+        bool integer_tensor = role == NVK_CUDNN_GRAPH_RESAMPLE_INDEX ||
+            role == NVK_CUDNN_GRAPH_SDPA_SEQ_Q || role == NVK_CUDNN_GRAPH_SDPA_SEQ_KV ||
+            role == NVK_CUDNN_GRAPH_SDPA_RIGHT_BOUND ||
+            role == NVK_CUDNN_GRAPH_SDPA_LEFT_SEQ_Q || role == NVK_CUDNN_GRAPH_SDPA_LEFT_SEQ_KV ||
+            role == NVK_CUDNN_GRAPH_SDPA_RIGHT_SEQ_Q || role == NVK_CUDNN_GRAPH_SDPA_RIGHT_SEQ_KV;
+        if (role == NVK_CUDNN_GRAPH_SDPA_LEFT_BOUND) {
+            const void *data_type = NULL;
+            int64_t count = 0;
+            status = get_required_attribute(tensor_descriptors[role], CUDNN_ATTR_TENSOR_DATA_TYPE,
+                                            CUDNN_TYPE_DATA_TYPE, &data_type, &count);
+            if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+            integer_tensor = *(const cudnnDataType_t *)data_type == CUDNN_DATA_INT32;
+        }
         status = read_tensor(tensor_descriptors[role], integer_tensor,
                              resample || convolution_descriptor != NULL ||
                              node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE ||
@@ -1307,7 +1462,7 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
             (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING && (role == 6 || role == 7)) ||
             (node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD && role == 6) ||
             (feature_norm && role == 6);
-        if (!(sdpa && role == NVK_CUDNN_GRAPH_SDPA_SCALE) &&
+        if (!(sdpa && (role == NVK_CUDNN_GRAPH_SDPA_SCALE || sdpa_band)) &&
             tensor.is_by_value != host_scalar)
             return CUDNN_STATUS_NOT_SUPPORTED;
         struct cudnnBackendDescriptorStruct *tensor_entry = NULL;
@@ -1602,6 +1757,34 @@ static bool feature_norm_storage_supported(
          tensor->data_type == CUDNN_DATA_BFLOAT16);
 }
 
+static cudnnStatus_t validate_sdpa_band(const nvk_cudnn_sdpa_band_view *band,
+                                         int64_t batch, bool left)
+{
+    if (!band->fill.present)
+        return CUDNN_STATUS_SUCCESS;
+    if (!band->fill.is_by_value || band->fill.data_type != CUDNN_DATA_FLOAT ||
+        (band->bound.present &&
+         (!band->bound.is_by_value ||
+          (band->bound.data_type != CUDNN_DATA_INT32 &&
+           !(left && band->bound.data_type == CUDNN_DATA_FLOAT)))))
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    const nvk_cudnn_tensor_view *lengths[] = {&band->seq_q, &band->seq_kv};
+    for (size_t i = 0; i < 2; ++i) {
+        const nvk_cudnn_tensor_view *length = lengths[i];
+        if (!length->present)
+            continue;
+        if (length->is_by_value) {
+            if (length->data_type != CUDNN_DATA_INT32)
+                return CUDNN_STATUS_NOT_SUPPORTED;
+        } else if ((length->data_type != CUDNN_DATA_INT32 && length->data_type != CUDNN_DATA_INT64) ||
+                   !sdpa_shape(length, batch, 1, 1, 1) ||
+                   !tensor_has_nonoverlapping_positive_strides(length)) {
+            return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+        }
+    }
+    return CUDNN_STATUS_SUCCESS;
+}
+
 static cudnnStatus_t validate_sdpa_node(nvk_cudnn_graph_node_view *node)
 {
     const nvk_cudnn_tensor_view *q = &node->x, *k = &node->b;
@@ -1645,6 +1828,11 @@ static cudnnStatus_t validate_sdpa_node(nvk_cudnn_graph_node_view *node)
              !sdpa_shape(tensor, batch, 1, 1, 1) ||
              !tensor_has_nonoverlapping_positive_strides(tensor)))
             return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    }
+    for (size_t side = 0; side < NVK_SDPA_BAND_SIDES; ++side) {
+        cudnnStatus_t status = validate_sdpa_band(&node->sdpa_bands[side], batch, side == NVK_SDPA_BAND_LEFT);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
     }
     return CUDNN_STATUS_SUCCESS;
 }
@@ -2160,7 +2348,7 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
     for (size_t node_index = 0; node_index < candidate.node_count;
          ++node_index) {
         nvk_graph_node *node = &candidate.nodes[node_index];
-        size_t input_roles[7];
+        size_t input_roles[NVK_CUDNN_GRAPH_TENSOR_ROLES];
         size_t input_count = 0;
         switch (node->view.op_kind) {
         case NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD:
@@ -2224,7 +2412,7 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
             input_roles[input_count++] = 0;
             input_roles[input_count++] = 1;
             input_roles[input_count++] = 2;
-            for (size_t role = NVK_CUDNN_GRAPH_SDPA_SCALE; role <= NVK_CUDNN_GRAPH_SDPA_SEQ_KV; ++role)
+            for (size_t role = NVK_CUDNN_GRAPH_SDPA_SCALE; role < NVK_CUDNN_GRAPH_TENSOR_ROLES; ++role)
                 if (node->tensor_indices[role] >= 0)
                     input_roles[input_count++] = role;
             break;
@@ -2432,22 +2620,6 @@ cleanup_candidate:
     return status;
 }
 
-static cudnnStatus_t get_scalar_int64(cudnnBackendDescriptor_t descriptor,
-                                      cudnnBackendAttributeName_t name,
-                                      int64_t *value_out)
-{
-    const void *values = NULL;
-    int64_t count = 0;
-    cudnnStatus_t status = get_required_attribute(
-        descriptor, name, CUDNN_TYPE_INT64, &values, &count);
-    if (status != CUDNN_STATUS_SUCCESS)
-        return status;
-    if (count != 1)
-        return CUDNN_STATUS_BAD_PARAM;
-    *value_out = *(const int64_t *)values;
-    return CUDNN_STATUS_SUCCESS;
-}
-
 static cudnnStatus_t get_handle_context(cudnnHandle_t handle,
                                        CUcontext *context_out)
 {
@@ -2624,9 +2796,8 @@ static cudnnStatus_t finalize_kernel_cache(
     status = nvk_cudnn_backend_lookup(
         graph_descriptor, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, true,
         &graph_entry);
-    if (status != CUDNN_STATUS_SUCCESS ||
-        !graph_entry->implementation_data)
-        return CUDNN_STATUS_BAD_PARAM;
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
     if (entry->context != graph_entry->context)
         return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
 
@@ -2637,8 +2808,8 @@ static cudnnStatus_t finalize_kernel_cache(
     cache->graph = graph_entry->implementation_data;
     cache->context = graph_entry->context;
 
-    /* This cache binds to the graph's already-compiled plan data and the
-     * existing prebuilt sm_86 kernels. It does not JIT or insert kernels. */
+    /* A standalone graph binds its prebuilt plan. A finalized score mask
+       subgraph has an empty cache and uses its enclosing SDPA plan. */
     status = nvk_cudnn_backend_mark_finalized(descriptor);
     if (status != CUDNN_STATUS_SUCCESS) {
         free(cache);
@@ -2822,6 +2993,23 @@ cudnnStatus_t nvk_cudnn_graph_finalize_descriptor(
 
     switch (entry->type) {
     case CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR: {
+        const void *handle = NULL;
+        int64_t handle_count = 0;
+        status = get_required_attribute(descriptor, CUDNN_ATTR_OPERATIONGRAPH_HANDLE,
+                                        CUDNN_TYPE_HANDLE, &handle, &handle_count);
+        if (status == CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED) {
+            /* Frontend lowers an embedded score modifier without a handle. It
+               becomes executable only as part of a validated outer SDPA graph. */
+            const cudnnBackendDescriptor_t *operations = NULL;
+            int64_t count = 0, engine_count = 0;
+            status = get_sdpa_band_operations(descriptor, entry->context, &operations, &count);
+            if (status == CUDNN_STATUS_SUCCESS)
+                status = set_read_only(descriptor, CUDNN_ATTR_OPERATIONGRAPH_ENGINE_GLOBAL_COUNT,
+                                       CUDNN_TYPE_INT64, 1, &engine_count);
+            return status == CUDNN_STATUS_SUCCESS ? nvk_cudnn_backend_mark_finalized(descriptor) : status;
+        }
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
         nvk_compiled_graph *graph = NULL;
         status = build_graph(descriptor, entry, &graph);
         if (status != CUDNN_STATUS_SUCCESS)

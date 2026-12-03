@@ -1180,17 +1180,17 @@ verify_nvptx_fixture "$sdpa_fixture.ptx" nvk_cudnn_sdpa_forward
 grep -Fqx '.version 7.1' "$sdpa_fixture.ptx" ||
     fail 'cuDNN SDPA PTX fixture version changed'
 verify_sha256 "${sdpa_fixture}.cu" \
-    031856495692ffb2181d0965502914620686bb748763ce373e735b11a8a7c7ad
+    17382a79afe95aff401d6947291cefd04e244b5663ad574b05be27e699872c5e
 verify_sha256 "${sdpa_fixture}.ptx" \
-    712609232e09872d387c99dbbf4d67e54c50c632f75c1e83893306a8592d5677
+    009c4d3da6a0ae60374736bb511c381e92ba6286e27c4caa479567bf002324fc
 verify_sha256 "${sdpa_fixture}.sm_86.cubin" \
-    ce9ca692f9f4e9a9038b918e2cffdcf48830e752bdcd7f82d560a4649d49a315
+    f9c86a262591333b1c5ee36e158df2731237107f0803f3c2d6185a5036eda0f8
 verify_sha256 "${sdpa_fixture}_abi.h" \
-    5efe86a525ec553ec2a7908ddcd3004e294cbd9c45b449a7ac317c0b88e5e8a2
+    ff2cfe896f3b2d439ea8e4c4441f8d1f3ad76d0852c266323544ad3ade37cd84
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/rebuild-sdpa-forward.sh" \
-    f95db3ffeb1f7e3420c204d0b4d2c1b9606bf2036575baba5c4661b67ad16783
+    285b46c5a7167c95b8beb0f15c26d63c07f031936d31bba17ca3fc22c2b5340f
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
-    --entry nvk_cudnn_sdpa_forward --parameter-size 384 \
+    --entry nvk_cudnn_sdpa_forward --parameter-size 512 \
     --ptx "$sdpa_fixture.ptx" --cubin "$sdpa_fixture.sm_86.cubin" ||
     fail 'cuDNN SDPA PTX/cubin ABI verification failed'
 

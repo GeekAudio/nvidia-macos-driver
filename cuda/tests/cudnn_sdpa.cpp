@@ -119,19 +119,28 @@ struct Session {
     ~Session() { cudnnDestroy(handle); cudaStreamDestroy(stream); }
 };
 
+struct Band {
+    bool bottom_right = false;
+    int left = -1;
+    int right = -1;
+};
+
 struct Data {
+    const Band band;
     const bool stats, padding, log2, scale_on_device, score_stats;
     const float scale;
     const int dv;
     const std::array<int32_t, B> q_len{SQ, SQ - 2};
-    const std::array<int64_t, B> kv_len{213, 179};
+    const std::array<int64_t, B> kv_len;
     Tensor q, k, v, o, stats_out, scale_in, q_lengths, kv_lengths, max_out, sum_out;
     const std::array<Tensor *, ROLE_COUNT> tensors;
 
     Data(cudnnDataType_t storage, int value_depth, float scale_value, bool generate_stats,
-         bool mask_padding, bool log2_stats, bool device_scale, bool score_outputs = false)
-        : stats(generate_stats), padding(mask_padding), log2(log2_stats),
+         bool mask_padding, bool log2_stats, bool device_scale, bool score_outputs = false,
+         Band diagonal = {}, std::array<int64_t, B> lengths = {213, 179})
+        : band(diagonal), stats(generate_stats), padding(mask_padding), log2(log2_stats),
           scale_on_device(device_scale), score_stats(score_outputs), scale(scale_value), dv(value_depth),
+          kv_len(lengths),
           q({B, H, SQ, D}, storage, storage == CUDNN_DATA_FLOAT ? 4 : 2),
           k({B, HK, SK, D}, storage, q.width), v({B, HV, SK, dv}, storage, q.width),
           o({B, H, SQ, dv}, storage, q.width), stats_out({B, H, SQ, 1}, CUDNN_DATA_FLOAT, 4),
@@ -162,10 +171,15 @@ struct Data {
         for (int b = 0; b < B; ++b)
             for (int h = 0; h < H; ++h)
                 for (int s = 0; s < SQ; ++s) {
-                    const int keys = !padding ? SK : s < q_len[b] ? static_cast<int>(kv_len[b]) : 0;
+                    const int valid_q = padding ? q_len[b] : SQ;
+                    const int valid_kv = padding ? static_cast<int>(kv_len[b]) : SK;
+                    const int diagonal = s + (band.bottom_right ? valid_kv - valid_q : 0);
+                    const int first = band.left >= 0 ? std::max(0, diagonal - band.left + 1) : 0;
+                    int last = s < valid_q ? valid_kv : 0;
+                    if (band.right >= 0) last = std::min(last, diagonal + band.right + 1);
                     std::array<double, SK> scores{};
                     double maximum = -std::numeric_limits<double>::infinity();
-                    for (int key = 0; key < keys; ++key) {
+                    for (int key = first; key < last; ++key) {
                         for (int d = 0; d < D; ++d) {
                             const double a = q.read(q.host, q.offset(b, h, s, d));
                             const double z = k.read(k.host, k.offset(b, h / (H / HK), key, d));
@@ -175,7 +189,7 @@ struct Data {
                         maximum = std::max(maximum, scores[key]);
                     }
                     double sum = 0.0;
-                    for (int key = 0; key < keys; ++key) {
+                    for (int key = first; key < last; ++key) {
                         scores[key] = std::exp(scores[key] - maximum);
                         sum += scores[key];
                     }
@@ -186,9 +200,9 @@ struct Data {
                     sum_out.write(sum_out.expected, sum_out.offset(b, h, s, 0), (float)sum);
                     for (int d = 0; d < dv; ++d) {
                         double value = 0.0;
-                        for (int key = 0; key < keys; ++key)
+                        for (int key = first; key < last; ++key)
                             value += scores[key] * v.read(v.host, v.offset(b, h / (H / HV), key, d));
-                        o.write(o.expected, o.offset(b, h, s, d), keys ? (float)(value / sum) : 0.0f);
+                        o.write(o.expected, o.offset(b, h, s, d), first < last ? (float)(value / sum) : 0.0f);
                     }
                 }
     }
@@ -239,6 +253,71 @@ struct Descriptor {
     void finalize() { check(cudnnBackendFinalize(value)); }
 };
 
+void describe_tensor(Descriptor &desc, const Shape &dim, const Shape &stride,
+                     cudnnDataType_t type, int64_t uid, bool is_virtual, bool by_value) {
+    const int64_t alignment = 16;
+    desc.create(CUDNN_BACKEND_TENSOR_DESCRIPTOR);
+    desc.set(CUDNN_ATTR_TENSOR_DATA_TYPE, CUDNN_TYPE_DATA_TYPE, &type);
+    desc.set(CUDNN_ATTR_TENSOR_DIMENSIONS, CUDNN_TYPE_INT64, dim.data(), 4);
+    desc.set(CUDNN_ATTR_TENSOR_STRIDES, CUDNN_TYPE_INT64, stride.data(), 4);
+    desc.set(CUDNN_ATTR_TENSOR_UNIQUE_ID, CUDNN_TYPE_INT64, &uid);
+    desc.set(CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT, CUDNN_TYPE_INT64, &alignment);
+    if (is_virtual)
+        desc.set(CUDNN_ATTR_TENSOR_IS_VIRTUAL, CUDNN_TYPE_BOOLEAN, &is_virtual);
+    if (by_value)
+        desc.set(CUDNN_ATTR_TENSOR_IS_BY_VALUE, CUDNN_TYPE_BOOLEAN, &by_value);
+    desc.finalize();
+}
+
+struct BandGraph {
+    Descriptor fill, left, right;
+    std::array<Descriptor, 3> score;
+    Descriptor right_op, left_op, graph;
+    float fill_value = -std::numeric_limits<float>::infinity();
+    float left_value = 0;
+    int32_t right_value = 0;
+    const std::array<int64_t, 3> uids{200, 201, 202};
+
+    void build(const Data &data, Descriptor &sdpa, std::vector<int64_t> &bound_uids,
+               std::vector<void *> &addresses) {
+        const Shape scalar{1, 1, 1, 1}, score_shape{B, H, SQ, SK};
+        const Shape score_stride{H * SQ * SK, SQ * SK, SK, 1};
+        for (size_t i = 0; i < score.size(); ++i)
+            describe_tensor(score[i], score_shape, score_stride, CUDNN_DATA_FLOAT, uids[i], true, false);
+        const auto bind = [&](Descriptor &desc, cudnnDataType_t type, int64_t uid, void *value) {
+            describe_tensor(desc, scalar, scalar, type, uid, false, true);
+            bound_uids.push_back(uid);
+            addresses.push_back(value);
+        };
+        left_value = (float)data.band.left;
+        right_value = data.band.right;
+        bind(fill, CUDNN_DATA_FLOAT, 210, &fill_value);
+        bind(left, CUDNN_DATA_FLOAT, 211, &left_value);
+        bind(right, CUDNN_DATA_INT32, 212, &right_value);
+        const auto make_band = [&](Descriptor &op, cudnnPointwiseMode_t mode, size_t from,
+                                   const Descriptor &bound, cudnnBackendAttributeName_t attr) {
+            op.create(CUDNN_BACKEND_OPERATION_DIAGONAL_BAND_MASK_DESCRIPTOR);
+            op.set(CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_XDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, &score[from].value);
+            op.set(CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_YDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, &score[from + 1].value);
+            op.set(CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_BDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, &fill.value);
+            op.set(CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_COMPARISON_MODE, CUDNN_TYPE_POINTWISE_MODE, &mode);
+            op.set(attr, CUDNN_TYPE_BACKEND_DESCRIPTOR, &bound.value);
+            op.finalize();
+        };
+        make_band(right_op, CUDNN_POINTWISE_CMP_GE, 0, right,
+                  CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_SHIFT_RIGHT_BOUND_DESC);
+        make_band(left_op, CUDNN_POINTWISE_CMP_GT, 1, left,
+                  CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_LEFT_BOUND_DESC);
+        const cudnnBackendDescriptor_t reversed[] = {left_op.value, right_op.value};
+        graph.create(CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR);
+        graph.set(CUDNN_ATTR_OPERATIONGRAPH_OPS, CUDNN_TYPE_BACKEND_DESCRIPTOR, reversed, 2);
+        graph.finalize();
+        sdpa.set(CUDNN_ATTR_OPERATION_SDPA_FWD_SUBGRAPH, CUDNN_TYPE_BACKEND_DESCRIPTOR, &graph.value);
+        sdpa.set(CUDNN_ATTR_OPERATION_SDPA_FWD_SUBGRAPH_INPUT_UID, CUDNN_TYPE_INT64, &uids.front());
+        sdpa.set(CUDNN_ATTR_OPERATION_SDPA_FWD_SUBGRAPH_OUTPUT_UID, CUDNN_TYPE_INT64, &uids.back());
+    }
+};
+
 void run_backend(const Session &session, Data &data) {
     std::array<Descriptor, ROLE_COUNT> tensors;
     std::vector<void *> addresses;
@@ -248,6 +327,8 @@ void run_backend(const Session &session, Data &data) {
         CUDNN_ATTR_OPERATION_SDPA_FWD_VDESC, CUDNN_ATTR_OPERATION_SDPA_FWD_ODESC,
         CUDNN_ATTR_OPERATION_SDPA_FWD_STATSDESC, CUDNN_ATTR_OPERATION_SDPA_FWD_SCALEDESC,
         CUDNN_ATTR_OPERATION_SDPA_FWD_SEQ_LEN_QDESC, CUDNN_ATTR_OPERATION_SDPA_FWD_SEQ_LEN_KVDESC};
+    BandGraph band;
+    const bool windowed = data.band.left >= 0 && data.band.right >= 0;
     Descriptor op, graph, engine, config, plan, pack;
     op.create(CUDNN_BACKEND_OPERATION_SDPA_FWD_DESCRIPTOR);
     require(cudnnBackendFinalize(op.value) != CUDNN_STATUS_SUCCESS, "missing Q/K/V/O accepted");
@@ -255,18 +336,14 @@ void run_backend(const Session &session, Data &data) {
         if (!data.present(role)) continue;
         const auto &t = *data.tensors[role];
         auto &desc = tensors[role];
-        const int64_t uid = 100 + role, alignment = 16;
-        desc.create(CUDNN_BACKEND_TENSOR_DESCRIPTOR);
-        desc.set(CUDNN_ATTR_TENSOR_DATA_TYPE, CUDNN_TYPE_DATA_TYPE, &t.type);
-        desc.set(CUDNN_ATTR_TENSOR_DIMENSIONS, CUDNN_TYPE_INT64, t.dim.data(), 4);
-        desc.set(CUDNN_ATTR_TENSOR_STRIDES, CUDNN_TYPE_INT64, t.stride.data(), 4);
-        desc.set(CUDNN_ATTR_TENSOR_UNIQUE_ID, CUDNN_TYPE_INT64, &uid);
-        desc.set(CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT, CUDNN_TYPE_INT64, &alignment);
-        desc.finalize();
+        const int64_t uid = 100 + role;
+        describe_tensor(desc, t.dim, t.stride, t.type, uid, false, false);
         op.set(names[role], CUDNN_TYPE_BACKEND_DESCRIPTOR, &desc.value);
         addresses.push_back(t.data());
         uids.push_back(uid);
     }
+    if (windowed)
+        band.build(data, op, uids, addresses);
     op.finalize();
     graph.create(CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR);
     graph.set(CUDNN_ATTR_OPERATIONGRAPH_OPS, CUDNN_TYPE_BACKEND_DESCRIPTOR, &op.value);
@@ -288,9 +365,19 @@ void run_backend(const Session &session, Data &data) {
     pack.set(CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, addresses.data(), addresses.size());
     pack.set(CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, uids.data(), uids.size());
     pack.finalize();
+    if (windowed) {
+        band.fill_value = 0.0f;
+        require(cudnnBackendExecute(session.handle, plan.value, pack.value) == CUDNN_STATUS_NOT_SUPPORTED,
+                "unsupported finite fill was accepted");
+        check(cudaStreamSynchronize(session.stream));
+        data.o.verify(false);
+        data.stats_out.verify(false);
+        band.fill_value = -std::numeric_limits<float>::infinity();
+    }
     execute_and_capture(session, data, [&] { check(cudnnBackendExecute(session.handle, plan.value, pack.value)); });
     std::printf("PASS cuDNN Backend SDPA FP32, Dv=%d, %s\n",
-                data.dv, data.padding ? "padding, device scale, LSE and graph replay" : "default scale and graph replay");
+                data.dv, windowed ? "reversed diagonal band, invalid-fill preflight and graph replay" :
+                data.padding ? "padding, device scale, LSE and graph replay" : "default scale and graph replay");
 }
 #else
 namespace fe = cudnn_frontend;
@@ -333,6 +420,10 @@ void run_frontend(const Session &session, Data &data, fe::DataType_t type) {
         sum->set_output(true);
         options.set_logit_max(max).set_score_sum_exp(sum);
     }
+    options.set_diagonal_alignment(data.band.bottom_right
+        ? fe::DiagonalAlignment_t::BOTTOM_RIGHT : fe::DiagonalAlignment_t::TOP_LEFT);
+    if (data.band.left >= 0) options.set_diagonal_band_left_bound(data.band.left);
+    if (data.band.right >= 0) options.set_diagonal_band_right_bound(data.band.right);
     auto [o, stats] = graph.sdpa(input(Q, type), input(K, type), input(V, type), options);
     set_layout(o->set_output(true), data.o, type, O);
     bindings[100 + O] = data.o.data();
@@ -349,9 +440,11 @@ void run_frontend(const Session &session, Data &data, fe::DataType_t type) {
     check(graph.get_workspace_size(bytes));
     require(bytes == 0, "fused SDPA unexpectedly requested workspace");
     execute_and_capture(session, data, [&] { check(graph.execute(session.handle, bindings, nullptr)); });
-    std::printf("PASS NVIDIA Frontend SDPA %s, %s%s and graph replay\n",
+    const char *alignment = data.band.left < 0 && data.band.right < 0 ? "" :
+        data.band.bottom_right ? "bottom-right band, " : "top-left band, ";
+    std::printf("PASS NVIDIA Frontend SDPA %s, %s%s%s and graph replay\n",
                 type == fe::DataType_t::HALF ? "FP16" : "BF16",
-                data.padding ? "padding, " : "",
+                data.padding ? "padding, " : "", alignment,
                 data.stats ? (data.log2 ? "base-2 LSE" : "natural LSE") :
                 data.score_stats ? "row maximum and sum of exponentials" : "inference");
 }
@@ -366,6 +459,8 @@ int main() {
         run_backend(session, dense);
         Data masked(CUDNN_DATA_FLOAT, 33, -0.37f, true, true, false, true);
         run_backend(session, masked);
+        Data window(CUDNN_DATA_FLOAT, 33, -0.37f, true, true, false, true, false, {false, 3, 2});
+        run_backend(session, window);
 #else
         select_libraries();
         Data f16(CUDNN_DATA_HALF, D, 0.375f, false, false, false, false);
@@ -376,6 +471,19 @@ int main() {
         run_frontend(session, bf16, fe::DataType_t::BFLOAT16);
         Data score_stats(CUDNN_DATA_BFLOAT16, D, 0.00390625f, false, false, false, false, true);
         run_frontend(session, score_stats, fe::DataType_t::BFLOAT16);
+        Data top(CUDNN_DATA_HALF, D, 0.125f, true, false, false, false, false, {false, -1, 0});
+        run_frontend(session, top, fe::DataType_t::HALF);
+        Data bottom(CUDNN_DATA_BFLOAT16, D, 0.0625f, true, false, true, false, false, {true, -1, 0});
+        run_frontend(session, bottom, fe::DataType_t::BFLOAT16);
+        Data fixed_window(CUDNN_DATA_HALF, D, 0.125f, true, false, false, false, false,
+                          {true, 4, 0});
+        run_frontend(session, fixed_window, fe::DataType_t::HALF);
+        Data local(CUDNN_DATA_HALF, D, 0.03125f, true, true, false, false, false,
+                   {true, 129, 0}, {213, 2});
+        run_frontend(session, local, fe::DataType_t::HALF);
+        Data shifted(CUDNN_DATA_BFLOAT16, D, 0.25f, false, false, false, false, false,
+                     {false, 2, 3});
+        run_frontend(session, shifted, fe::DataType_t::BFLOAT16);
 #endif
     } catch (const std::exception &error) {
         std::fprintf(stderr, "SDPA: %s\n", error.what());

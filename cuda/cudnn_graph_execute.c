@@ -28,7 +28,7 @@ typedef struct graph_tensor_binding {
   int64_t uid;
   bool is_virtual;
   bool is_by_value;
-  float host_value;
+  uint32_t host_bits;
   size_t storage_bytes;
   size_t workspace_offset;
   size_t byte_alignment;
@@ -344,9 +344,9 @@ static cudnnStatus_t bind_and_validate_tensors(
       mach_vm_size_t copied = 0;
       kern_return_t result = mach_vm_read_overwrite(
           mach_task_self(), (mach_vm_address_t)(uintptr_t)binding->data,
-          sizeof(binding->host_value), (mach_vm_address_t)(uintptr_t)&binding->host_value,
+          sizeof(binding->host_bits), (mach_vm_address_t)(uintptr_t)&binding->host_bits,
           &copied);
-      if (result != KERN_SUCCESS || copied != sizeof(binding->host_value))
+      if (result != KERN_SUCCESS || copied != sizeof(binding->host_bits))
         return CUDNN_STATUS_BAD_PARAM;
       continue;
     }
@@ -408,13 +408,23 @@ static void *resolve_tensor(const graph_tensor_binding *bindings,
   return NULL;
 }
 
-static float resolve_host_scalar(const graph_tensor_binding *bindings,
-                                 size_t count, const nvk_cudnn_tensor_view *tensor)
+static const uint32_t *resolve_host_scalar_bits(const graph_tensor_binding *bindings,
+                                                size_t count, const nvk_cudnn_tensor_view *tensor)
 {
   for (size_t i = 0; i < count; ++i)
     if (bindings[i].is_by_value && bindings[i].uid == tensor->uid)
-      return bindings[i].host_value;
-  return NAN;
+      return &bindings[i].host_bits;
+  return NULL;
+}
+
+static float resolve_host_scalar(const graph_tensor_binding *bindings,
+                                 size_t count, const nvk_cudnn_tensor_view *tensor)
+{
+  const uint32_t *bits = resolve_host_scalar_bits(bindings, count, tensor);
+  float value = NAN;
+  if (bits)
+    memcpy(&value, bits, sizeof(value));
+  return value;
 }
 
 static bool int_value(int64_t value, int *result)
@@ -502,7 +512,58 @@ static bool statistic_axis_strides(const nvk_cudnn_tensor_view *tensor,
   return tensor_axis == tensor->rank;
 }
 
-static void prepare_sdpa_arguments(const nvk_cudnn_graph_node_view *node,
+static int32_t sdpa_host_int32(const graph_tensor_binding *bindings,
+                               size_t count, const nvk_cudnn_tensor_view *tensor)
+{
+  const uint32_t *bits = resolve_host_scalar_bits(bindings, count, tensor);
+  int32_t value = 0;
+  if (bits)
+    memcpy(&value, bits, sizeof(value));
+  return value;
+}
+
+static cudnnStatus_t prepare_sdpa_band(const nvk_cudnn_sdpa_band_view *view,
+                                       const graph_tensor_binding *bindings, size_t count,
+                                       nvk_cudnn_sdpa_band *band)
+{
+  if (!view->fill.present)
+    return CUDNN_STATUS_SUCCESS;
+  if (resolve_host_scalar(bindings, count, &view->fill) != -INFINITY)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  band->present = 1;
+  if (view->bound.present && view->bound.data_type == CUDNN_DATA_FLOAT) {
+    const double value = resolve_host_scalar(bindings, count, &view->bound);
+    if (!isfinite(value))
+      return CUDNN_STATUS_BAD_PARAM;
+    /* Sequence lengths fit in uint32_t, so larger bounds can saturate
+       without changing the set of valid positions. */
+    const double limit = 2.0 * UINT32_MAX;
+    band->bound = (int64_t)ceil(fmin(fmax(value, -limit), limit));
+  } else if (view->bound.present) {
+    band->bound = sdpa_host_int32(bindings, count, &view->bound);
+  }
+
+  band->shifted = view->seq_q.present;
+  if (!band->shifted)
+    return CUDNN_STATUS_SUCCESS;
+  const nvk_cudnn_tensor_view *lengths[] = {&view->seq_q, &view->seq_kv};
+  for (size_t i = 0; i < 2; ++i) {
+    nvk_cudnn_sdpa_length *length = &band->lengths[i];
+    if (lengths[i]->is_by_value) {
+      const int32_t value = sdpa_host_int32(bindings, count, lengths[i]);
+      if (value < 0)
+        return CUDNN_STATUS_BAD_PARAM;
+      length->host_length = (uint32_t)value;
+    } else {
+      length->address = (uintptr_t)resolve_tensor(bindings, count, lengths[i]);
+      length->batch_stride = (uint64_t)lengths[i]->strides[0];
+      length->type = (uint32_t)lengths[i]->data_type;
+    }
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t prepare_sdpa_arguments(const nvk_cudnn_graph_node_view *node,
                                    const graph_tensor_binding *bindings, size_t count,
                                    nvk_cudnn_sdpa_forward_params *params)
 {
@@ -541,6 +602,13 @@ static void prepare_sdpa_arguments(const nvk_cudnn_graph_node_view *node,
   params->qk_depth = (uint32_t)node->x.dimensions[3];
   params->value_depth = (uint32_t)node->w.dimensions[3];
   params->stats_log2 = node->sdpa_stats_log2;
+  for (size_t side = 0; side < NVK_SDPA_BAND_SIDES; ++side) {
+    cudnnStatus_t status = prepare_sdpa_band(&node->sdpa_bands[side], bindings, count,
+                                             &params->bands[side]);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+  }
+  return CUDNN_STATUS_SUCCESS;
 }
 
 static cudnnStatus_t prepare_norm_forward_arguments(
@@ -1802,8 +1870,11 @@ static cudnnStatus_t nvk_cudnn_backend_execute_impl(
       prepared[index].epsilon = epsilon;
       prepared[index].momentum = momentum;
     }
-    if (node.op_kind == NVK_CUDNN_GRAPH_SDPA_FORWARD)
-      prepare_sdpa_arguments(&node, bindings, binding_count, &prepared[index].sdpa_forward);
+    if (node.op_kind == NVK_CUDNN_GRAPH_SDPA_FORWARD) {
+      status = prepare_sdpa_arguments(&node, bindings, binding_count, &prepared[index].sdpa_forward);
+      if (status != CUDNN_STATUS_SUCCESS)
+        goto cleanup;
+    }
     if (node.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD) {
       status = prepare_norm_forward_arguments(
           &node, bindings, binding_count, &prepared[index].norm_forward);

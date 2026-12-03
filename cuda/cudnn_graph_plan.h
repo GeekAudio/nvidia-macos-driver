@@ -7,6 +7,7 @@
 #include "kernels/cudnn/batchnorm_graph_f32_abi.h"
 #include "kernels/cudnn/batchnorm_training_f32_abi.h"
 #include "kernels/cudnn/pooling_f32_abi.h"
+#include "kernels/cudnn/sdpa_forward_abi.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -89,6 +90,10 @@ static inline size_t nvk_cudnn_index_width(cudnnDataType_t type)
     }
 }
 
+typedef struct nvk_cudnn_sdpa_band_view {
+    nvk_cudnn_tensor_view fill, bound, seq_q, seq_kv;
+} nvk_cudnn_sdpa_band_view;
+
 typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_graph_op_kind op_kind;
 
@@ -128,6 +133,7 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_tensor_view sdpa_scale;
     nvk_cudnn_tensor_view sdpa_seq_q;
     nvk_cudnn_tensor_view sdpa_seq_kv;
+    nvk_cudnn_sdpa_band_view sdpa_bands[NVK_SDPA_BAND_SIDES];
     bool sdpa_stats_log2;
 
     nvk_cudnn_convolution_view convolution;
@@ -158,6 +164,14 @@ enum {
     NVK_CUDNN_GRAPH_SDPA_SCALE,
     NVK_CUDNN_GRAPH_SDPA_SEQ_Q,
     NVK_CUDNN_GRAPH_SDPA_SEQ_KV,
+    NVK_CUDNN_GRAPH_SDPA_LEFT_FILL,
+    NVK_CUDNN_GRAPH_SDPA_LEFT_BOUND,
+    NVK_CUDNN_GRAPH_SDPA_LEFT_SEQ_Q,
+    NVK_CUDNN_GRAPH_SDPA_LEFT_SEQ_KV,
+    NVK_CUDNN_GRAPH_SDPA_RIGHT_FILL,
+    NVK_CUDNN_GRAPH_SDPA_RIGHT_BOUND,
+    NVK_CUDNN_GRAPH_SDPA_RIGHT_SEQ_Q,
+    NVK_CUDNN_GRAPH_SDPA_RIGHT_SEQ_KV,
     NVK_CUDNN_GRAPH_TENSOR_ROLES
 };
 
@@ -170,7 +184,11 @@ static inline nvk_cudnn_tensor_view *nvk_cudnn_graph_tensor_at(
         &node->running_mean, &node->running_variance,
         &node->normalization_dy, &node->normalization_dscale, &node->normalization_dbias,
         &node->resample_index, &node->sdpa_stats, &node->sdpa_max, &node->sdpa_sum_exp,
-        &node->sdpa_scale, &node->sdpa_seq_q, &node->sdpa_seq_kv};
+        &node->sdpa_scale, &node->sdpa_seq_q, &node->sdpa_seq_kv,
+        &node->sdpa_bands[NVK_SDPA_BAND_LEFT].fill, &node->sdpa_bands[NVK_SDPA_BAND_LEFT].bound,
+        &node->sdpa_bands[NVK_SDPA_BAND_LEFT].seq_q, &node->sdpa_bands[NVK_SDPA_BAND_LEFT].seq_kv,
+        &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].fill, &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].bound,
+        &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].seq_q, &node->sdpa_bands[NVK_SDPA_BAND_RIGHT].seq_kv};
     return roles[role];
 }
 

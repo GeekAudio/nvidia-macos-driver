@@ -35,16 +35,33 @@ DEVICE void store_value(uint64_t address, uint64_t offset, uint32_t type,
   ((uint16_t *)address)[offset] = bits;
 }
 
-DEVICE unsigned sequence_length(const nvk_cudnn_sdpa_forward_params &p,
-                                unsigned index, uint64_t batch,
-                                unsigned capacity) {
-  const uint64_t address = p.length_addresses[index];
+DEVICE unsigned sequence_length(uint64_t address, uint64_t stride, uint32_t type,
+                                uint64_t batch, unsigned capacity, unsigned host_length) {
   if (!address)
-    return capacity;
-  const uint64_t offset = batch * p.length_batch_strides[index];
-  const int64_t length = p.length_types[index] == 4 // CUDNN_DATA_INT32
+    return host_length < capacity ? host_length : capacity;
+  const uint64_t offset = batch * stride;
+  const int64_t length = type == 4 // CUDNN_DATA_INT32
       ? ((const int32_t *)address)[offset] : ((const int64_t *)address)[offset];
   return length <= 0 ? 0u : length < capacity ? (unsigned)length : capacity;
+}
+
+DEVICE unsigned padding_length(const nvk_cudnn_sdpa_forward_params &p,
+                               unsigned index, uint64_t batch, unsigned capacity) {
+  return sequence_length(p.length_addresses[index], p.length_batch_strides[index],
+                         p.length_types[index], batch, capacity, capacity);
+}
+
+DEVICE int64_t band_shift(const nvk_cudnn_sdpa_forward_params &p,
+                          const nvk_cudnn_sdpa_band &band, uint64_t batch) {
+  if (!band.shifted)
+    return 0;
+  const auto &q = band.lengths[0];
+  const auto &kv = band.lengths[1];
+  const int64_t q_length = sequence_length(q.address, q.batch_stride, q.type,
+                                           batch, p.query_length, q.host_length);
+  const int64_t kv_length = sequence_length(kv.address, kv.batch_stride, kv.type,
+                                            batch, p.kv_length, kv.host_length);
+  return kv_length - q_length;
 }
 
 DEVICE float max_value(float a, float b) {
@@ -92,8 +109,16 @@ nvk_cudnn_sdpa_forward(nvk_cudnn_sdpa_forward_params p) {
   const uint64_t batch = row / p.query_length / p.query_heads;
   const unsigned key_head = head / (p.query_heads / p.key_heads);
   const unsigned value_head = head / (p.query_heads / p.value_heads);
-  const unsigned keys = query < sequence_length(p, 0, batch, p.query_length)
-      ? sequence_length(p, 1, batch, p.kv_length) : 0u;
+  const int64_t keys = query < padding_length(p, 0, batch, p.query_length)
+      ? padding_length(p, 1, batch, p.kv_length) : 0u;
+  const auto &left = p.bands[NVK_SDPA_BAND_LEFT];
+  const auto &right = p.bands[NVK_SDPA_BAND_RIGHT];
+  // The left comparison is strict. The right comparison includes the diagonal.
+  const int64_t lower = left.present ? query + band_shift(p, left, batch) - left.bound + 1 : 0;
+  const int64_t upper = right.present ? query + band_shift(p, right, batch) + right.bound + 1 : keys;
+  const uint64_t first = lower > 0 ? (uint64_t)lower : 0;
+  const int64_t end = upper < keys ? upper : keys;
+  const uint64_t last = end > 0 ? (uint64_t)end : 0;
   float scale = p.host_scale;
   if (p.device_scale)
     asm volatile("ld.global.f32 %0, [%1];" : "=f"(scale) : "l"(p.device_scale));
@@ -104,10 +129,10 @@ nvk_cudnn_sdpa_forward(nvk_cudnn_sdpa_forward_params p) {
 
   // Merge each tile into the same softmax normalization. Shared storage
   // stays constant as the key sequence grows.
-  for (uint64_t tile = 0; tile < keys; tile += NVK_CUDNN_SDPA_THREADS) {
+  for (uint64_t tile = first; tile < last; tile += NVK_CUDNN_SDPA_THREADS) {
     const uint64_t token = tile + lane;
     float score = -__builtin_inff();
-    if (token < keys) {
+    if (token < last) {
       score = 0.0f;
       const uint64_t offset = row_offset(p, NVK_SDPA_K, batch, key_head, (unsigned)token);
       for (unsigned d = 0; d < p.qk_depth; ++d) {
@@ -121,14 +146,14 @@ nvk_cudnn_sdpa_forward(nvk_cudnn_sdpa_forward_params p) {
     }
     const float new_max = max_value(row_max, reduce(score, scratch, true));
     const float previous_weight = row_sum == 0.0f ? 0.0f : exp_value(row_max - new_max);
-    const float weight = token < keys ? exp_value(score - new_max) : 0.0f;
+    const float weight = token < last ? exp_value(score - new_max) : 0.0f;
     probabilities[lane] = weight;
     row_sum = row_sum * previous_weight + reduce(weight, scratch, false);
     row_max = new_max;
 
     if (column < p.value_depth) {
       weighted_value *= previous_weight;
-      for (unsigned i = 0; i < NVK_CUDNN_SDPA_THREADS && tile + i < keys; ++i) {
+      for (unsigned i = 0; i < NVK_CUDNN_SDPA_THREADS && tile + i < last; ++i) {
         const uint64_t offset = row_offset(p, NVK_SDPA_V, batch, value_head,
                                            (unsigned)(tile + i));
         const float v = load_value(p.addresses[NVK_SDPA_V],
@@ -143,7 +168,7 @@ nvk_cudnn_sdpa_forward(nvk_cudnn_sdpa_forward_params p) {
 
   if (column < p.value_depth) {
     const uint64_t offset = row_offset(p, NVK_SDPA_O, batch, head, query);
-    const float value = keys == 0 ? 0.0f : weighted_value / row_sum;
+    const float value = first >= last ? 0.0f : weighted_value / row_sum;
     store_value(p.addresses[NVK_SDPA_O], offset + column * p.strides[NVK_SDPA_O][3],
                 p.types[NVK_SDPA_O], value);
   }

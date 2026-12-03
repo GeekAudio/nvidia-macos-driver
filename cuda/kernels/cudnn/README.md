@@ -248,12 +248,15 @@ checked 72 FP16/BF16 forward and gradient values.
 
 ## Unified SDPA forward
 
-`nvk_cudnn_sdpa_forward` takes one 384-byte parameter block defined in
+`nvk_cudnn_sdpa_forward` takes one 512-byte parameter block defined in
 `sdpa_forward_abi.h`. A 128-thread block handles one query row and one tile
 of value columns. It computes the attention probabilities from Q and K
 and merges key tiles using online log-sum-exp before storing the weighted
 V result. Optional row statistics are written by the first column tile.
 The per-row key tile uses fixed shared storage independent of sequence length.
+The optional left and right diagonal bands intersect with the padding range
+before tiling the keys. The ABI carries the bounds and each band's optional
+query/KV length inputs.
 
 Run `./cuda/kernels/cudnn/rebuild-sdpa-forward.sh` with LLVM NVPTX, the
 `ptxjit` worker and nvJitLink. The script checks for sm_86, PTX 7.1, the

@@ -1441,6 +1441,11 @@ for component in complex_gesvd_abi.h complex_gesvd.cu complex_gesvd.ptx \
 done
 copy_source cuda/kernels/cusolver/rebuild-complex-gesvd.sh \
     cuda/kernels/cusolver/rebuild-complex-gesvd.sh 755
+for component in gesvda_abi.h gesvda.cu gesvda.ptx gesvda.sm_86.cubin; do
+    copy_source "cuda/kernels/cusolver/$component" "cuda/kernels/cusolver/$component"
+done
+copy_source cuda/kernels/cusolver/rebuild-gesvda.sh \
+    cuda/kernels/cusolver/rebuild-gesvda.sh 755
 for file in complex_geqrf.cu complex_geqrf.ptx complex_geqrf.sm_86.cubin; do
     copy_source "cuda/kernels/cusolver/$file" "cuda/kernels/cusolver/$file"
 done

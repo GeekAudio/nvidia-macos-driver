@@ -26,5 +26,14 @@ mkdir -p "$(dirname "$OUTPUT")"
 "$LLC" -march=nvptx64 -mcpu=sm_86 -mattr=+ptx71 -O=2 \
     "$TEMP_DIR/device.ll" -o "$OUTPUT"
 grep -Fqx '.target sm_86' "$OUTPUT"
-grep -Eq '^[[:space:]]*\.visible[[:space:]]+\.entry[[:space:]]+nvk_cudnn_softmax_v2' "$OUTPUT"
+assert_entry_abi() {
+    entry=$1
+    size=$2
+    grep -Eq "^[[:space:]]*\\.visible[[:space:]]+\\.entry[[:space:]]+$entry[[:space:]]*\\(" "$OUTPUT"
+    grep -Fq "$entry""_param_0[$size]" "$OUTPUT"
+}
+
+assert_entry_abi nvk_cudnn_softmax_v2 160
+assert_entry_abi nvk_cudnn_graph_softmax_fwd_v1 232
+assert_entry_abi nvk_cudnn_graph_softmax_sink_fwd_v1 248
 shasum -a 256 "$OUTPUT"

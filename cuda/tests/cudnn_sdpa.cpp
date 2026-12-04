@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -161,12 +162,14 @@ struct Data {
     const bool stats, padding, log2, scale_on_device, score_stats, bias_enabled;
     const bool round_bias_probabilities, all_keys_masked_head, all_keys_masked_row;
     const bool empty_leading_tile_head;
+    bool sink_enabled = false;
     const float scale;
     const int dv, sq, sk, hk, hv;
     const std::array<int32_t, B> q_len;
     const std::array<int64_t, B> kv_len;
     Tensor q, k, v, o, stats_out, scale_in, q_lengths, kv_lengths, max_out, sum_out;
     Tensor seed_in, offset_in, rng_dump, bias;
+    std::unique_ptr<Tensor> sink;
     const std::array<Tensor *, ROLE_COUNT> tensors;
 
     Data(cudnnDataType_t storage, int value_depth, float scale_value, bool generate_stats,
@@ -240,7 +243,9 @@ struct Data {
                 for (int s = 0; s < sq; ++s) {
                     const auto [first, last] = key_range(b, s);
                     std::vector<double> scores(sk);
-                    double maximum = -std::numeric_limits<double>::infinity();
+                    double maximum = sink_enabled
+                        ? sink->read(sink->host, sink->offset(0, h, 0, 0))
+                        : -std::numeric_limits<double>::infinity();
                     for (int key = first; key < last; ++key) {
                         for (int d = 0; d < D; ++d) {
                             const double a = q.read(q.host, q.offset(b, h, s, d));
@@ -261,6 +266,8 @@ struct Data {
                             scores[key] = std::exp(scores[key] - maximum);
                             sum += scores[key];
                         }
+                    if (!all_masked && sink_enabled)
+                        sum += std::exp(sink->read(sink->host, sink->offset(0, h, 0, 0)) - maximum);
                     double lse = all_masked ? maximum : maximum + std::log(sum);
                     if (log2) lse *= std::log2(std::exp(1.0));
                     stats_out.write(stats_out.expected, stats_out.offset(b, h, s, 0), (float)lse);
@@ -309,6 +316,15 @@ struct Data {
         offset_in.upload();
         make_reference();
     }
+    void enable_sink() {
+        require(!sink_enabled, "attention sink enabled twice");
+        sink_enabled = true;
+        sink = std::make_unique<Tensor>(Shape{1, H, 1, 1}, CUDNN_DATA_FLOAT, 4, 1);
+        for (int h = 0; h < H; ++h)
+            sink->write(sink->host, sink->offset(0, h, 0, 0), (h - 1.5f) * 0.5f);
+        sink->upload();
+        make_reference();
+    }
     std::array<int, 2> key_range(int batch, int query) const {
         const int valid_q = padding ? q_len[batch] : sq;
         const int valid_kv = padding ? static_cast<int>(kv_len[batch]) : sk;
@@ -335,9 +351,11 @@ struct Data {
             const bool output = role == O || (role == STATS && stats) ||
                                 ((role == MAX || role == SUM_EXP) && score_stats) ||
                                 (role == RNG_DUMP && dropout.dump);
-            tensors[role]->verify(output, bias_enabled && tensors[role]->type == CUDNN_DATA_HALF && role == O);
+            tensors[role]->verify(output, (bias_enabled || sink_enabled) &&
+                                  tensors[role]->type == CUDNN_DATA_HALF && role == O);
         }
         bias.verify(false);
+        if (sink_enabled) sink->verify(false);
         if (all_keys_masked_head || all_keys_masked_row) {
             std::vector<unsigned char> actual(o.host.size());
             check(cudaMemcpy(actual.data(), o.buffer.data, actual.size(), cudaMemcpyDeviceToHost));
@@ -385,17 +403,25 @@ struct Gradients {
     enum { DQ, DK, DV, DOUT, COUNT };
     const bool fused;
     const bool bias_enabled;
+    const bool sink_enabled;
+    const bool negative_sink_vjp;
     Tensor dq, dk, dv, dout, dbias;
+    std::unique_ptr<Tensor> dsink;
     std::array<Tensor *, COUNT> tensors;
 
-    Gradients(Data &a, bool fused_graph, bool device_saved = false, bool packed_dbias = false)
-        : fused(fused_graph), bias_enabled(a.bias_enabled),
+    Gradients(Data &a, bool fused_graph, bool device_saved = false, bool packed_dbias = false,
+              bool negative_native_sink_vjp = false)
+        : fused(fused_graph), bias_enabled(a.bias_enabled), sink_enabled(a.sink_enabled),
+          negative_sink_vjp(negative_native_sink_vjp),
           dq(a.q.dim, a.q.type, a.q.width, a.q.stride[2] + 8),
           dk(a.k.dim, a.k.type, a.k.width, a.k.stride[2] + 16),
           dv(a.v.dim, a.v.type, a.v.width, a.v.stride[2] + 24),
           dout(a.o.dim, a.o.type, a.o.width, a.o.stride[2] + 8),
           dbias(a.bias.dim, a.bias.type, a.bias.width,
                 packed_dbias ? a.bias.stride[2] : a.bias.stride[2] + 16),
+          dsink(a.sink_enabled
+                    ? std::make_unique<Tensor>(Shape{1, H, 1, 1}, CUDNN_DATA_FLOAT, 4, 1)
+                    : nullptr),
           tensors{&dq, &dk, &dv, &dout} {
         for (int b = 0; b < B; ++b)
             for (int h = 0; h < H; ++h)
@@ -409,7 +435,7 @@ struct Gradients {
         make_reference(a);
         if (device_saved) {
             // Bias backward uses the GPU-produced O/LSE in place and checks them against expected below.
-            if (!a.bias_enabled)
+            if (!a.bias_enabled && !a.sink_enabled)
                 for (auto *saved : {&a.o, &a.stats_out})
                     check(cudaMemcpy(saved->host.data(), saved->buffer.data, saved->host.size(),
                                      cudaMemcpyDeviceToHost));
@@ -423,6 +449,7 @@ struct Gradients {
 
     void make_reference(const Data &a) {
         std::array<std::vector<double>, 4> accum;
+        std::array<double, H> sink_accum{};
         for (size_t role = 0; role < DOUT; ++role)
             accum[role].resize(tensors[role]->host.size() / tensors[role]->width);
         if (a.bias_enabled)
@@ -438,6 +465,14 @@ struct Gradients {
                     for (int d = 0; d < a.dv; ++d)
                         delta += (double)dout.read(dout.host, dout.offset(b, h, s, d)) *
                                  a.o.read(a.o.expected, a.o.offset(b, h, s, d));
+                    if (a.sink_enabled) {
+                        const double sink_value = a.sink->read(a.sink->host, a.sink->offset(0, h, 0, 0));
+                        // Frontend 1.33 CompositeSDPABackwardNode emits the vendor graph sign,
+                        // reduce(+exp(sink - stats) * dot(dO, O)); native Backend SDPA BWD
+                        // uses the mathematical VJP with the opposite sign.
+                        sink_accum[h] += (negative_sink_vjp ? -1.0 : 1.0) *
+                                         std::exp(sink_value - lse) * delta;
+                    }
 
                     for (int t = first; t < last; ++t) {
                         double score = 0.0, dprob = 0.0;
@@ -483,12 +518,22 @@ struct Gradients {
                             tensor.write(tensor.expected, at, (float)accum[role][at / tensor.width]);
                         }
         }
+        if (a.sink_enabled) {
+            bool nonzero = false;
+            for (int h = 0; h < H; ++h) {
+                const size_t at = dsink->offset(0, h, 0, 0);
+                dsink->write(dsink->expected, at, (float)sink_accum[h]);
+                nonzero = nonzero || sink_accum[h] != 0.0;
+            }
+            require(nonzero, "sink backward oracle produced only zero gradients");
+        }
     }
 
     void reset_outputs() {
         for (size_t role = 0; role < DOUT; ++role)
             tensors[role]->upload();
         if (bias_enabled) dbias.upload();
+        if (sink_enabled) dsink->upload();
     }
 
     void verify() const {
@@ -497,6 +542,7 @@ struct Gradients {
             tensors[role]->verify(true, false, labels[role]);
         tensors[DOUT]->verify(false);
         if (bias_enabled) dbias.verify(true, false, "dBias");
+        if (sink_enabled) dsink->verify(true, false, "dSink");
     }
 };
 
@@ -665,7 +711,7 @@ void run_backend(const Session &session, Data &data, Gradients *gradients = null
     const bool reject_log2 = virtual_saved && data.log2;
     BandGraph band;
     ScoreBiasGraph score_bias;
-    Descriptor scores, probabilities, softmax;
+    Descriptor scores, probabilities, softmax, sink_tensor, dsink_tensor;
     std::array<Descriptor, Gradients::COUNT> gradient_tensors;
     Descriptor dbias_tensor;
     const bool windowed = data.band.left >= 0 && data.band.right >= 0;
@@ -687,7 +733,8 @@ void run_backend(const Session &session, Data &data, Gradients *gradients = null
         const bool is_virtual = virtual_saved && (role == O || role == STATS);
         describe_tensor(desc, t.dim, t.stride, t.type, uid, is_virtual, false);
         if (role <= SEQ_KV) {
-            if (run_forward && !(reject_log2 && role == STATS))
+            if (run_forward && !(reject_log2 && role == STATS) &&
+                !(data.sink_enabled && role == STATS))
                 op.set(names[role], CUDNN_TYPE_BACKEND_DESCRIPTOR, &desc.value);
             if (gradients)
                 backward.set(backward_names[role], CUDNN_TYPE_BACKEND_DESCRIPTOR, &desc.value);
@@ -719,6 +766,42 @@ void run_backend(const Session &session, Data &data, Gradients *gradients = null
         uids.push_back(ScoreBiasGraph::bias_uid);
         if (run_forward) score_bias.attach(op, false);
         if (gradients) score_bias.attach(backward, true);
+    }
+    if (data.sink_enabled) {
+        const auto &sink = *data.sink;
+        const int64_t sink_uid = 226;
+        describe_tensor(sink_tensor, sink.dim, sink.stride, CUDNN_DATA_FLOAT, sink_uid, false, false);
+        addresses.push_back(sink.data());
+        uids.push_back(sink_uid);
+        if (run_forward) {
+            const Shape shape{B, H, data.sq, data.sk};
+            const Shape stride{H * data.sq * data.sk, data.sq * data.sk, data.sk, 1};
+            describe_tensor(scores, shape, stride, CUDNN_DATA_FLOAT, 400, true, false);
+            describe_tensor(probabilities, shape, stride, CUDNN_DATA_FLOAT, 401, true, false);
+            softmax.create(CUDNN_BACKEND_OPERATION_SOFTMAX_DESCRIPTOR);
+            softmax.set(CUDNN_ATTR_OPERATION_SOFTMAX_XDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, &scores.value);
+            softmax.set(CUDNN_ATTR_OPERATION_SOFTMAX_YDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, &probabilities.value);
+            softmax.set(CUDNN_ATTR_OPERATION_SOFTMAX_SINK_DESC,
+                        CUDNN_TYPE_BACKEND_DESCRIPTOR, &sink_tensor.value);
+            if (data.stats)
+                softmax.set(CUDNN_ATTR_OPERATION_SOFTMAX_STATS_DESC,
+                            CUDNN_TYPE_BACKEND_DESCRIPTOR, &tensors[STATS].value);
+            softmax.finalize();
+            op.set(CUDNN_ATTR_OPERATION_SDPA_FWD_SOFTMAX_DESC,
+                   CUDNN_TYPE_BACKEND_DESCRIPTOR, &softmax.value);
+        }
+        if (gradients) {
+            backward.set(CUDNN_ATTR_OPERATION_SDPA_BWD_SINK_DESC,
+                         CUDNN_TYPE_BACKEND_DESCRIPTOR, &sink_tensor.value);
+            const auto &tensor = *gradients->dsink;
+            const int64_t dsink_uid = 227;
+            describe_tensor(dsink_tensor, tensor.dim, tensor.stride, tensor.type,
+                            dsink_uid, false, false);
+            backward.set(CUDNN_ATTR_OPERATION_SDPA_BWD_DSINK_DESC,
+                         CUDNN_TYPE_BACKEND_DESCRIPTOR, &dsink_tensor.value);
+            addresses.push_back(tensor.data());
+            uids.push_back(dsink_uid);
+        }
     }
     if (reject_log2) {
         const Shape shape{B, H, data.sq, data.sk}, stride{H * data.sq * data.sk, data.sq * data.sk, data.sk, 1};
@@ -818,14 +901,21 @@ void run_backend(const Session &session, Data &data, Gradients *gradients = null
     }
     auto execute = [&] { check(cudnnBackendExecute(session.handle, plan.value, pack.value)); };
     if (gradients) {
-        const size_t expected_nodes = gradients->fused ? (data.bias_enabled ? 5 : 4)
-                                                       : (data.bias_enabled ? 4 : 3);
+        const size_t expected_nodes = (gradients->fused ? (data.bias_enabled ? 5 : 4)
+                                                        : (data.bias_enabled ? 4 : 3)) +
+                                      (data.sink_enabled ? 1 : 0);
         execute_and_capture(session, *gradients, execute, expected_nodes);
         for (size_t i = 0; i < data.tensors.size(); ++i)
             data.tensors[i]->verify(i == RNG_DUMP && data.dropout.dump && run_forward);
         if (data.bias_enabled) data.bias.verify(false);
+        if (data.sink_enabled) data.sink->verify(false);
         const char *type = data.q.type == CUDNN_DATA_HALF ? "FP16" :
                            data.q.type == CUDNN_DATA_BFLOAT16 ? "BF16" : "FP32";
+        if (data.sink_enabled) {
+            std::printf("PASS cuDNN Backend SDPA fused %s, native negative dSink VJP, GPU-produced O/LSE, dQ/dK/dV and graph replay\n",
+                        type);
+            return;
+        }
         std::printf("PASS cuDNN Backend SDPA backward %s, Sq=%d, %s%s%s%s, dQ/dK/dV%s and graph replay\n",
                     type, data.sq, gradients->fused ? "virtual saved tensors" : "external saved tensors",
                     windowed ? " with masked attention" : "",
@@ -884,13 +974,22 @@ void run_frontend(const Session &session, Data &data, fe::DataType_t type,
     };
     auto options = fe::graph::SDPA_attributes().set_name("attention").set_attn_scale(data.scale)
         .set_generate_stats(data.stats).set_stats_use_log2(data.log2);
-    if (data.bias_enabled) {
+    if (data.bias_enabled || data.sink_enabled) {
         options.set_implementation(bias_implementation);
+    }
+    if (data.bias_enabled) {
         fe::graph::Tensor_attributes attributes;
         set_layout(attributes, data.bias, frontend_type(data.bias), 15);
         auto bias = graph.tensor(attributes);
         bindings[115] = data.bias.data();
         options.set_bias(bias);
+    }
+    if (data.sink_enabled) {
+        fe::graph::Tensor_attributes attributes;
+        set_layout(attributes, *data.sink, fe::DataType_t::FLOAT, 16);
+        auto sink = graph.tensor(attributes);
+        bindings[116] = data.sink->data();
+        options.set_sink_token(sink);
     }
     if (data.padding) {
         options.set_padding_mask(true).set_seq_len_q(input(SEQ_Q, fe::DataType_t::INT32))
@@ -930,23 +1029,36 @@ void run_frontend(const Session &session, Data &data, fe::DataType_t type,
     check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
     int64_t bytes = 0;
     check(graph.get_workspace_size(bytes));
-    if (!data.bias_enabled) require(bytes == 0, "fused SDPA unexpectedly requested workspace");
+    if (!data.bias_enabled && !data.sink_enabled)
+        require(bytes == 0, "fused SDPA unexpectedly requested workspace");
     Buffer workspace((size_t)bytes);
     execute_and_capture(session, data, [&] { check(graph.execute(session.handle, bindings, workspace.data)); });
-    if (data.bias_enabled) {
+    if (data.bias_enabled || data.sink_enabled) {
         const char *implementation = bias_implementation == fe::AttentionImplementation_t::UNIFIED
             ? "Unified" : "COMPOSITE";
-        const char *bias_type = data.bias.type == CUDNN_DATA_FLOAT ? "FP32" : "BF16";
-        const char *modifier = data.empty_leading_tile_head
+        const char *bias_type = data.bias.type == CUDNN_DATA_FLOAT ? "FP32" :
+                                data.bias.type == CUDNN_DATA_BFLOAT16 ? "BF16" : "FP16";
+        const char *modifier = data.sink_enabled && data.all_keys_masked_row
+            ? "per-head sink and sink-only masked row"
+            : data.sink_enabled ? "per-head sink" : data.empty_leading_tile_head
             ? "fully masked head and leading key tile"
             : data.band.left >= 0 || data.band.right >= 0
             ? "causal/sliding band" : "fully masked head";
         const char *statistics = data.score_stats ? "natural LSE plus row max/sum" :
             data.stats ? (data.log2 ? "base-2 LSE" : "natural LSE") : "no statistics";
-        std::printf("PASS NVIDIA Frontend SDPA %s %s, broadcast %s bias, %s, %s and graph replay\n",
-                    implementation,
-                    type == fe::DataType_t::HALF ? "FP16" : "BF16",
-                    bias_type, modifier, statistics);
+        if (data.bias_enabled && data.sink_enabled)
+            std::printf("PASS NVIDIA Frontend SDPA %s %s, broadcast %s bias and FP32 sink, %s, %s and graph replay\n",
+                        implementation, type == fe::DataType_t::HALF ? "FP16" : "BF16",
+                        bias_type, modifier, statistics);
+        else if (data.sink_enabled)
+            std::printf("PASS NVIDIA Frontend SDPA %s %s, FP32 per-head sink, %s, %s and graph replay\n",
+                        implementation, type == fe::DataType_t::HALF ? "FP16" : "BF16",
+                        modifier, statistics);
+        else
+            std::printf("PASS NVIDIA Frontend SDPA %s %s, broadcast %s bias, %s, %s and graph replay\n",
+                        implementation,
+                        type == fe::DataType_t::HALF ? "FP16" : "BF16",
+                        bias_type, modifier, statistics);
         return;
     }
     const char *alignment = data.band.left < 0 && data.band.right < 0 ? "" :
@@ -984,6 +1096,10 @@ void run_frontend_backward(const Session &session, Data &data, Gradients &gradie
     if (data.bias_enabled) {
         options.set_bias(bind(data.bias, frontend_type(data.bias), 115));
         options.set_dbias(bind(gradients.dbias, frontend_type(gradients.dbias), 116));
+    }
+    if (data.sink_enabled) {
+        options.set_sink_token(bind(*data.sink, fe::DataType_t::FLOAT, 117));
+        options.set_dsink_token(bind(*gradients.dsink, fe::DataType_t::FLOAT, 118));
     }
     if (data.scale_on_device)
         options.set_attn_scale(bind(data.scale_in, fe::DataType_t::FLOAT, 109));
@@ -1037,17 +1153,27 @@ void run_frontend_backward(const Session &session, Data &data, Gradients &gradie
         check(cudaStreamSynchronize(session.stream));
     }
     const auto direct = deterministic ? snapshot_gradients() : decltype(snapshot_gradients()){};
-    execute_and_capture(session, gradients, execute, data.bias_enabled ? 4 : 3);
+    const size_t expected_nodes = data.sink_enabled ? 0 : (data.bias_enabled ? 4 : 3);
+    execute_and_capture(session, gradients, execute, expected_nodes);
     if (deterministic)
         require(snapshot_gradients() == direct, "deterministic CUDA Graph replay changed gradients");
     for (size_t i = 0; i < data.tensors.size(); ++i) {
-        const bool output = (data.bias_enabled && (i == O || i == STATS)) ||
+        const bool output = ((data.bias_enabled || data.sink_enabled) && (i == O || i == STATS)) ||
                             (data.score_stats && (i == MAX || i == SUM_EXP));
         data.tensors[i]->verify(output || (i == RNG_DUMP && data.dropout.dump),
-                                data.bias_enabled && data.tensors[i]->type == CUDNN_DATA_HALF && i == O);
+                                (data.bias_enabled || data.sink_enabled) &&
+                                data.tensors[i]->type == CUDNN_DATA_HALF && i == O);
     }
     data.bias.verify(false);
-    if (data.bias_enabled) data.verify();
+    if (data.sink_enabled) data.sink->verify(false);
+    if (data.bias_enabled || data.sink_enabled) data.verify();
+    if (data.sink_enabled) {
+        std::printf("PASS NVIDIA Frontend COMPOSITE SDPA backward %s, GPU-produced O/LSE, dQ/dK/dV, %svendor-sign dSink, %s and graph replay\n",
+                    storage == fe::DataType_t::HALF ? "FP16" : "BF16",
+                    data.bias_enabled ? "dBias, " : "",
+                    data.all_keys_masked_row ? "sink-only masked row" : "per-head sink");
+        return;
+    }
     if (unified_forward) {
         std::puts("PASS NVIDIA Frontend COMPOSITE SDPA backward using Unified-forward GPU O/LSE, bias/dBias and graph replay");
         return;
@@ -1102,6 +1228,11 @@ int main() {
                           CUDNN_DATA_HALF, 256, true, false, true, false, 256);
         Gradients backend_bias_gradients(backend_bias, true, false, true);
         run_backend(session, backend_bias, &backend_bias_gradients);
+        Data backend_sink(CUDNN_DATA_HALF, D, 0.00390625f, true, false, false, true,
+                          false, {}, {5, 5}, 3, H, H);
+        backend_sink.enable_sink();
+        Gradients backend_sink_gradients(backend_sink, true, false, false, true);
+        run_backend(session, backend_sink, &backend_sink_gradients);
 #else
         select_libraries();
         Data f16(CUDNN_DATA_HALF, D, 0.375f, false, false, false, false);
@@ -1169,6 +1300,26 @@ int main() {
                                CUDNN_DATA_BFLOAT16, 256);
         run_frontend(session, unified_bias_bf16, fe::DataType_t::BFLOAT16,
                      fe::AttentionImplementation_t::UNIFIED);
+        Data unified_sink_fp16(CUDNN_DATA_HALF, D, 0.00390625f, true, false, false, false, true,
+                               {}, {5, 5}, 3, H, H);
+        unified_sink_fp16.enable_sink();
+        run_frontend(session, unified_sink_fp16, fe::DataType_t::HALF,
+                     fe::AttentionImplementation_t::UNIFIED);
+        Data composite_sink_fp16(CUDNN_DATA_HALF, D, 0.00390625f, true, false, false, false, true,
+                                 {}, {5, 5}, 3, H, H, {}, true, {1, H, 3, 5},
+                                 CUDNN_DATA_FLOAT, 5, false, true, true);
+        composite_sink_fp16.enable_sink();
+        run_frontend(session, composite_sink_fp16, fe::DataType_t::HALF,
+                     fe::AttentionImplementation_t::COMPOSITE);
+        Gradients composite_sink_fp16_gradients(composite_sink_fp16, false, true);
+        run_frontend_backward(session, composite_sink_fp16, composite_sink_fp16_gradients,
+                              fe::DataType_t::HALF, false);
+        Data composite_sink_bf16(CUDNN_DATA_BFLOAT16, D, 0.00390625f, true, false, false, false, true,
+                                 {}, {5, 5}, 3, H, H, {}, true, {1, H, 3, 5},
+                                 CUDNN_DATA_FLOAT, 5, false, true, true);
+        composite_sink_bf16.enable_sink();
+        run_frontend(session, composite_sink_bf16, fe::DataType_t::BFLOAT16,
+                     fe::AttentionImplementation_t::COMPOSITE);
 #endif
     } catch (const std::exception &error) {
         std::fprintf(stderr, "SDPA: %s\n", error.what());

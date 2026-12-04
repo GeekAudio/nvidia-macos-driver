@@ -93,14 +93,18 @@ CLANG=/usr/bin/clang LLC=/path/to/llvm-22/bin/llc ./cuda/kernels/cudnn/build_sof
 
 | File | SHA-256 |
 | --- | --- |
-| `softmax_f32.ptx` | `20ba6252a4478160b2deb225dc67a1804fbca61a25ccf1a0d27ae9472f420d06` |
-| `softmax_f32.sm_86.cubin` | `5e47931f5e3755a7c777d0d4d6414a12cc8d65ee37afe181fcdc87a33f05e066` |
+| `softmax_f32.ptx` | `56bfa5842e3d8324b5b115e50e6718f2fe2efde60da5e6af52dd106573a10d97` |
+| `softmax_f32.sm_86.cubin` | `62bbe934e2f82018a49eca5714f460ed2de4013f0e62fc221f874708818460ee` |
 
 The `nvk_cudnn_graph_softmax_fwd_v1` entry takes a 232-byte parameter block
 describing rank-four score and probability tensors and up to three FP32 row
 statistics. Each thread block reduces the last axis to produce probabilities,
 the maximum, the shifted exponential sum and natural or base-2 LSE. A row of
 negative infinities has zero probabilities and zero shifted exponential sum.
+
+The `nvk_cudnn_graph_softmax_sink_fwd_v1` entry adds a strided per-head FP32
+sink to the 248-byte parameter block. Each sink contributes one logit to
+the row statistics without occupying a probability output slot.
 
 ## Pointwise forward
 
@@ -297,6 +301,11 @@ softmax. Broadcast axes use zero strides. Fully masked key tiles add
 zero weight, and a fully masked row writes zero output and exponential
 sum, with negative infinity for the maximum and log-sum-exp.
 
+The `nvk_cudnn_sdpa_forward_sink_v1` entry uses a 640-byte parameter block
+for the existing bias layout plus one FP32 sink logit per query head. It
+initializes the online softmax from that logit with a zero weighted value.
+Visible keys retain their original dropout indexing.
+
 Run `./cuda/kernels/cudnn/rebuild-sdpa-forward.sh` with LLVM NVPTX, the
 `ptxjit` worker and nvJitLink. The script checks for sm_86, PTX 7.1, the
 parameter ABI, and reproducible PTX/cubin bytes. The SDK packager verifies
@@ -320,6 +329,11 @@ entries use a 952-byte parameter block. They add broadcastable bias to the
 scaled score during probability recomputation. The dBias kernel gathers the
 unscaled softmax gradient over the broadcast axes and writes one final value
 per output element.
+
+The `nvk_cudnn_sdpa_backward_dsink_v1` entry uses a 992-byte parameter block.
+Each block reduces `exp(sink - LSE) * dot(dO, O)` over queries and batches
+for one head. The launch chooses the sign from the requested operation.
+The original dQ, dK, dV and dBias entries reuse the sink-inclusive LSE.
 
 Run `./cuda/kernels/cudnn/rebuild-sdpa-backward.sh` to reproduce the
 PTX 7.1 and sm_86 images with LLVM NVPTX and nvJitLink. The SDK verifies

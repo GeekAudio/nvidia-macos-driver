@@ -2140,8 +2140,9 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
 softmax_fixture="$REPO_ROOT/cuda/kernels/cudnn/softmax_f32"
 verify_nvptx_fixture "$softmax_fixture.ptx" nvk_cudnn_softmax_v2
 verify_nvptx_fixture "$softmax_fixture.ptx" nvk_cudnn_graph_softmax_fwd_v1
-verify_sha256 "$softmax_fixture.ptx" 20ba6252a4478160b2deb225dc67a1804fbca61a25ccf1a0d27ae9472f420d06
-verify_sha256 "$softmax_fixture.sm_86.cubin" 5e47931f5e3755a7c777d0d4d6414a12cc8d65ee37afe181fcdc87a33f05e066
+verify_nvptx_fixture "$softmax_fixture.ptx" nvk_cudnn_graph_softmax_sink_fwd_v1
+verify_sha256 "$softmax_fixture.ptx" 56bfa5842e3d8324b5b115e50e6718f2fe2efde60da5e6af52dd106573a10d97
+verify_sha256 "$softmax_fixture.sm_86.cubin" 62bbe934e2f82018a49eca5714f460ed2de4013f0e62fc221f874708818460ee
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_softmax_v2 --parameter-size 160 \
     --ptx "$softmax_fixture.ptx" --cubin "$softmax_fixture.sm_86.cubin" ||
@@ -2150,6 +2151,10 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_graph_softmax_fwd_v1 --parameter-size 232 \
     --ptx "$softmax_fixture.ptx" --cubin "$softmax_fixture.sm_86.cubin" ||
     fail 'cuDNN graph softmax PTX/cubin ABI verification failed'
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_graph_softmax_sink_fwd_v1 --parameter-size 248 \
+    --ptx "$softmax_fixture.ptx" --cubin "$softmax_fixture.sm_86.cubin" ||
+    fail 'cuDNN graph softmax sink PTX/cubin ABI verification failed'
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.ptx" \
     nvk_cudnn_pooling_f32
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.ptx" \
@@ -2247,18 +2252,19 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
 sdpa_fixture="$REPO_ROOT/cuda/kernels/cudnn/sdpa_forward"
 verify_nvptx_fixture "$sdpa_fixture.ptx" nvk_cudnn_sdpa_forward
 verify_nvptx_fixture "$sdpa_fixture.ptx" nvk_cudnn_sdpa_forward_bias_v1
+verify_nvptx_fixture "$sdpa_fixture.ptx" nvk_cudnn_sdpa_forward_sink_v1
 grep -Fqx '.version 7.1' "$sdpa_fixture.ptx" ||
     fail 'cuDNN SDPA PTX fixture version changed'
 verify_sha256 "${sdpa_fixture}.cu" \
-    238f933d386fbfba2f059da221d8dcfbba7b72cb6299edbdd6278244122ba3d7
+    748c1b31104f878269bfdfec00baebaa97232e0b4a3620170cd4a994ec10c552
 verify_sha256 "${sdpa_fixture}.ptx" \
-    161585ab187370549253cb96c43414e2c10fc86dde840345e83f7495f813107a
+    22125176472650bd88b7040cf7a94324f051fc1b9833e8f8edc43890fd9b03e9
 verify_sha256 "${sdpa_fixture}.sm_86.cubin" \
-    08ab3e71b77084b309d09d7c8343510e0da1151e6a0e13677e5f104e135b443f
+    9d27367d7f50dbbad6f41c2a595a3027ae57d75516c7094a4f2f59a8710fd173
 verify_sha256 "${sdpa_fixture}_abi.h" \
-    9470eb83682ad2b7cd74a5c1ddc28b4bea136cbeaf6535b2e9061a87a746d978
+    6186b2286a3244383cd067a53da3bc98dfe275feedc150c7b4c51bb3f80377a9
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/rebuild-sdpa-forward.sh" \
-    f99c132cd6dff807e9044f93b56c73032780b31828e6dcad9773d02e3642ef63
+    672addfad2c844725fd4ede90e775e80270fa113dbf60e97ab4321d1c1984869
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_sdpa_forward --parameter-size 576 \
     --ptx "$sdpa_fixture.ptx" --cubin "$sdpa_fixture.sm_86.cubin" ||
@@ -2267,6 +2273,10 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_sdpa_forward_bias_v1 --parameter-size 624 \
     --ptx "$sdpa_fixture.ptx" --cubin "$sdpa_fixture.sm_86.cubin" ||
     fail 'cuDNN SDPA bias forward PTX/cubin ABI verification failed'
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_sdpa_forward_sink_v1 --parameter-size 640 \
+    --ptx "$sdpa_fixture.ptx" --cubin "$sdpa_fixture.sm_86.cubin" ||
+    fail 'cuDNN SDPA sink forward PTX/cubin ABI verification failed'
 
 
 sdpa_backward_fixture="$REPO_ROOT/cuda/kernels/cudnn/sdpa_backward"
@@ -2277,15 +2287,15 @@ verify_sha256 "$REPO_ROOT/cuda/kernels/philox4x32.h" \
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/sdpa_device.h" \
     a9f5367c823c37858c5c3c15abf5e3ebe4969447b9ce06229548a8b41ddf1634
 verify_sha256 "${sdpa_backward_fixture}.cu" \
-    8b7d5a9589aec4ab4d74704ba21c1b4a88dd93999e2e1a1f3f6deb7470f9b52e
+    dd0922806d9843b14b76b04a428f6a5b0013aed27ab2175362d085f749e0a3fa
 verify_sha256 "${sdpa_backward_fixture}.ptx" \
-    c221a12c6587abe1a3ede7663e9a3a3408f99777e2720b3a54492028b4a5077c
+    f7d56ac4c8b5008e4056f116e5aa7c0707d5000b5cdb370be95632658495c445
 verify_sha256 "${sdpa_backward_fixture}.sm_86.cubin" \
-    fab6d2abafdf863ad4f1682403d4ea9823f92f99fcd98fc98e95cfb30ac72499
+    6d49ab5d498c7802d29eee9135ab77a37c934082a817698a2ed024332b9a5a7d
 verify_sha256 "${sdpa_backward_fixture}_abi.h" \
-    164755bb7a446000b2b3019fd4a03757e3fc243945a72f5497d2ec25a44573bd
+    b32bc59a650ec0200b7bf9f3a7a691a8e8afe6c9f1204b8658fd9721b092a067
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/rebuild-sdpa-backward.sh" \
-    b7acf177cdb3327afd7060fba2fdc3ac9c6685b72a55ff02a134e55c019ca7ac
+    cc1074f6071dc3aece2415a35792821a93fa4ab536a20f6e346a96ec378d7487
 for gradient in q k v; do
     entry="nvk_cudnn_sdpa_backward_$gradient"
     verify_nvptx_fixture "$sdpa_backward_fixture.ptx" "$entry"
@@ -2302,6 +2312,11 @@ for gradient in q_bias k_bias v_bias dbias; do
         --ptx "$sdpa_backward_fixture.ptx" --cubin "$sdpa_backward_fixture.sm_86.cubin" ||
         fail "cuDNN SDPA bias backward PTX/cubin ABI verification failed: $entry"
 done
+verify_nvptx_fixture "$sdpa_backward_fixture.ptx" nvk_cudnn_sdpa_backward_dsink_v1
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_sdpa_backward_dsink_v1 --parameter-size 992 \
+    --ptx "$sdpa_backward_fixture.ptx" --cubin "$sdpa_backward_fixture.sm_86.cubin" ||
+    fail 'cuDNN SDPA sink backward PTX/cubin ABI verification failed'
 
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
     nvk_cudnn_activation_v3 7

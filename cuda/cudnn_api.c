@@ -182,6 +182,7 @@ struct cudnnContext {
   CUmodule softmax_module;
   CUfunction softmax_function;
   CUfunction graph_softmax_function;
+  CUfunction graph_softmax_sink_function;
   CUmodule activation_module;
   CUfunction activation_function;
   CUmodule pooling_module;
@@ -203,10 +204,12 @@ struct cudnnContext {
   CUmodule sdpa_forward_module;
   CUfunction sdpa_forward_function;
   CUfunction sdpa_forward_bias_function;
+  CUfunction sdpa_forward_sink_function;
   CUmodule sdpa_backward_module;
   CUfunction sdpa_backward_functions[NVK_SDPA_DO];
   CUfunction sdpa_backward_bias_functions[NVK_SDPA_DO];
   CUfunction sdpa_dbias_function;
+  CUfunction sdpa_dsink_function;
   CUmodule norm_forward_module;
   CUfunction norm_forward_function;
   CUmodule norm_backward_module;
@@ -932,6 +935,18 @@ static CUresult load_single_parameter_kernel(CUmodule module, const char *entry,
     return result;
   return offset == 0 && bytes == expected_bytes
              ? CUDA_SUCCESS : CUDA_ERROR_INVALID_IMAGE;
+}
+
+static cudnnStatus_t prepare_graph_kernel(CUmodule module, const char *entry,
+                                          size_t bytes, CUfunction *cached) {
+  if (*cached)
+    return CUDNN_STATUS_SUCCESS;
+  CUfunction function = NULL;
+  CUresult result = load_single_parameter_kernel(module, entry, bytes, &function);
+  if (result != CUDA_SUCCESS)
+    return result == CUDA_ERROR_NOT_FOUND ? CUDNN_STATUS_NOT_SUPPORTED : map_driver_error(result);
+  *cached = function;
+  return CUDNN_STATUS_SUCCESS;
 }
 
 typedef struct convolution_storage {
@@ -3594,36 +3609,36 @@ static cudnnStatus_t ensure_softmax_state(cudnnHandle_t handle) {
   return CUDNN_STATUS_SUCCESS;
 }
 
-cudnnStatus_t nvk_cudnn_graph_softmax_prepare(cudnnHandle_t candidate) {
+cudnnStatus_t nvk_cudnn_graph_softmax_prepare(cudnnHandle_t candidate, bool sink) {
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
-  if (status != CUDNN_STATUS_SUCCESS || handle->graph_softmax_function)
+  if (status != CUDNN_STATUS_SUCCESS)
     return status;
   status = ensure_softmax_state(handle);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  CUfunction function = NULL;
-  CUresult result = load_single_parameter_kernel(handle->softmax_module,
-      "nvk_cudnn_graph_softmax_fwd_v1", sizeof(nvk_cudnn_graph_softmax_params), &function);
-  if (result == CUDA_ERROR_NOT_FOUND)
-    return CUDNN_STATUS_NOT_SUPPORTED;
-  if (result != CUDA_SUCCESS)
-    return map_driver_error(result);
-  handle->graph_softmax_function = function;
-  return CUDNN_STATUS_SUCCESS;
+  if (sink)
+    return prepare_graph_kernel(handle->softmax_module, "nvk_cudnn_graph_softmax_sink_fwd_v1",
+        sizeof(nvk_cudnn_graph_softmax_sink_params), &handle->graph_softmax_sink_function);
+  return prepare_graph_kernel(handle->softmax_module, "nvk_cudnn_graph_softmax_fwd_v1",
+      sizeof(nvk_cudnn_graph_softmax_params), &handle->graph_softmax_function);
 }
 
 cudnnStatus_t nvk_cudnn_graph_softmax_launch(
-    cudnnHandle_t candidate, const nvk_cudnn_graph_softmax_params *params) {
+    cudnnHandle_t candidate, const nvk_cudnn_graph_softmax_sink_params *params) {
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  if (!handle->graph_softmax_function)
+  const bool sink = params->sink_address != 0;
+  CUfunction function = sink ? handle->graph_softmax_sink_function : handle->graph_softmax_function;
+  if (!function)
     return CUDNN_STATUS_NOT_INITIALIZED;
-  const uint32_t rows = params->dimensions[0] * params->dimensions[1] * params->dimensions[2];
-  void *args[] = {(void *)params};
-  return map_driver_error(cuLaunchKernel(handle->graph_softmax_function, rows, 1, 1,
+  const uint32_t *dims = params->base.dimensions;
+  const uint32_t rows = dims[0] * dims[1] * dims[2];
+  const void *parameter_block = sink ? (const void *)params : &params->base;
+  void *args[] = {(void *)parameter_block};
+  return map_driver_error(cuLaunchKernel(function, rows, 1, 1,
       NVK_CUDNN_SOFTMAX_BLOCK_SIZE, 1, 1, 0, (CUstream)handle->stream, args, NULL));
 }
 
@@ -3826,17 +3841,17 @@ static cudnnStatus_t load_sdpa_backward_module(cudnnHandle_t handle) {
 }
 
 cudnnStatus_t nvk_cudnn_graph_sdpa_backward_prepare(cudnnHandle_t candidate,
-                                                   bool bias, bool dbias) {
+                                                   bool bias, bool dbias, bool dsink) {
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   status = load_sdpa_backward_module(handle);
-  if (status != CUDNN_STATUS_SUCCESS || !bias)
+  if (status != CUDNN_STATUS_SUCCESS)
     return status;
 
   const size_t parameter_size = sizeof(nvk_cudnn_sdpa_backward_bias_params);
-  if (!handle->sdpa_backward_bias_functions[0]) {
+  if (bias && !handle->sdpa_backward_bias_functions[0]) {
     static const char *const entries[] = {
         "nvk_cudnn_sdpa_backward_q_bias_v1", "nvk_cudnn_sdpa_backward_k_bias_v1",
         "nvk_cudnn_sdpa_backward_v_bias_v1"};
@@ -3849,26 +3864,29 @@ cudnnStatus_t nvk_cudnn_graph_sdpa_backward_prepare(cudnnHandle_t candidate,
     }
     memcpy(handle->sdpa_backward_bias_functions, functions, sizeof(functions));
   }
-  if (dbias && !handle->sdpa_dbias_function) {
-    CUfunction function = NULL;
-    CUresult result = load_single_parameter_kernel(handle->sdpa_backward_module,
-        "nvk_cudnn_sdpa_backward_dbias_v1", parameter_size, &function);
-    if (result != CUDA_SUCCESS)
-      return result == CUDA_ERROR_NOT_FOUND ? CUDNN_STATUS_NOT_SUPPORTED : map_driver_error(result);
-    handle->sdpa_dbias_function = function;
+  if (dbias) {
+    status = prepare_graph_kernel(handle->sdpa_backward_module, "nvk_cudnn_sdpa_backward_dbias_v1",
+                                 parameter_size, &handle->sdpa_dbias_function);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
   }
+  if (dsink)
+    return prepare_graph_kernel(handle->sdpa_backward_module, "nvk_cudnn_sdpa_backward_dsink_v1",
+        sizeof(nvk_cudnn_sdpa_backward_sink_params), &handle->sdpa_dsink_function);
   return CUDNN_STATUS_SUCCESS;
 }
 
 cudnnStatus_t nvk_cudnn_graph_sdpa_backward_launch(
-    cudnnHandle_t candidate, const nvk_cudnn_sdpa_backward_bias_params *params) {
+    cudnnHandle_t candidate, const nvk_cudnn_sdpa_backward_sink_params *arguments) {
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
+  const nvk_cudnn_sdpa_backward_bias_params *params = &arguments->base;
   const CUfunction *functions = params->bias.address ? handle->sdpa_backward_bias_functions
                                                      : handle->sdpa_backward_functions;
-  if (!functions[0] || (params->dbias.address && !handle->sdpa_dbias_function))
+  if (!functions[0] || (params->dbias.address && !handle->sdpa_dbias_function) ||
+      (arguments->dsink_address && !handle->sdpa_dsink_function))
     return CUDNN_STATUS_NOT_INITIALIZED;
   const nvk_cudnn_sdpa_forward_params *a = &params->base.attention;
   const uint32_t batches = params->batches;
@@ -3890,13 +3908,20 @@ cudnnStatus_t nvk_cudnn_graph_sdpa_backward_launch(
     for (size_t axis = 0; axis < 4; ++axis)
       count *= params->dbias_dimensions[axis];
     const uint32_t blocks = (uint32_t)((count + NVK_CUDNN_SDPA_THREADS - 1) / NVK_CUDNN_SDPA_THREADS);
-    return map_driver_error(cuLaunchKernel(handle->sdpa_dbias_function, blocks, 1, 1,
-        NVK_CUDNN_SDPA_THREADS, 1, 1, 0, (CUstream)handle->stream, args, NULL));
+    CUresult result = cuLaunchKernel(handle->sdpa_dbias_function, blocks, 1, 1,
+        NVK_CUDNN_SDPA_THREADS, 1, 1, 0, (CUstream)handle->stream, args, NULL);
+    if (result != CUDA_SUCCESS)
+      return map_driver_error(result);
+  }
+  if (arguments->dsink_address) {
+    void *sink_args[] = {(void *)arguments};
+    return map_driver_error(cuLaunchKernel(handle->sdpa_dsink_function, a->query_heads, 1, 1,
+        NVK_CUDNN_SDPA_THREADS, 1, 1, 0, (CUstream)handle->stream, sink_args, NULL));
   }
   return CUDNN_STATUS_SUCCESS;
 }
 
-cudnnStatus_t nvk_cudnn_graph_sdpa_forward_prepare(cudnnHandle_t candidate, bool bias) {
+cudnnStatus_t nvk_cudnn_graph_sdpa_forward_prepare(cudnnHandle_t candidate, bool bias, bool sink) {
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
@@ -3917,29 +3942,33 @@ cudnnStatus_t nvk_cudnn_graph_sdpa_forward_prepare(cudnnHandle_t candidate, bool
     if (status != CUDNN_STATUS_SUCCESS)
       return status;
   }
-  if (bias && !handle->sdpa_forward_bias_function) {
-    CUfunction function = NULL;
-    CUresult result = load_single_parameter_kernel(handle->sdpa_forward_module,
-        "nvk_cudnn_sdpa_forward_bias_v1", sizeof(nvk_cudnn_sdpa_forward_bias_params), &function);
-    if (result != CUDA_SUCCESS)
-      return result == CUDA_ERROR_NOT_FOUND ? CUDNN_STATUS_NOT_SUPPORTED : map_driver_error(result);
-    handle->sdpa_forward_bias_function = function;
-  }
+  if (sink)
+    return prepare_graph_kernel(handle->sdpa_forward_module, "nvk_cudnn_sdpa_forward_sink_v1",
+        sizeof(nvk_cudnn_sdpa_forward_sink_params), &handle->sdpa_forward_sink_function);
+  if (bias)
+    return prepare_graph_kernel(handle->sdpa_forward_module, "nvk_cudnn_sdpa_forward_bias_v1",
+        sizeof(nvk_cudnn_sdpa_forward_bias_params), &handle->sdpa_forward_bias_function);
   return CUDNN_STATUS_SUCCESS;
 }
 
 cudnnStatus_t nvk_cudnn_graph_sdpa_forward_launch(
-    cudnnHandle_t candidate, const nvk_cudnn_sdpa_forward_bias_params *params, uint32_t rows) {
+    cudnnHandle_t candidate, const nvk_cudnn_sdpa_forward_sink_params *params, uint32_t rows) {
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  const bool bias = params->bias.address != 0;
-  CUfunction function = bias ? handle->sdpa_forward_bias_function : handle->sdpa_forward_function;
+  CUfunction function = handle->sdpa_forward_function;
+  const void *parameter_block = &params->base.base;
+  if (params->sink_address) {
+    function = handle->sdpa_forward_sink_function;
+    parameter_block = params;
+  } else if (params->base.bias.address) {
+    function = handle->sdpa_forward_bias_function;
+    parameter_block = &params->base;
+  }
   if (!function)
     return CUDNN_STATUS_NOT_INITIALIZED;
-  const unsigned columns = 1 + (params->base.value_depth - 1) / NVK_CUDNN_SDPA_THREADS;
-  const void *parameter_block = bias ? (const void *)params : &params->base;
+  const unsigned columns = 1 + (params->base.base.value_depth - 1) / NVK_CUDNN_SDPA_THREADS;
   void *args[] = {(void *)parameter_block};
   return map_driver_error(cuLaunchKernel(
       function, rows, columns, 1,
@@ -4078,6 +4107,7 @@ cudnnStatus_t nvk_cudnn_graph_norm_backward_launch(
 
 static cudnnStatus_t unload_softmax_state(cudnnHandle_t handle) {
   handle->graph_softmax_function = NULL;
+  handle->graph_softmax_sink_function = NULL;
   if (!handle->softmax_module) {
     handle->softmax_function = NULL;
     return CUDNN_STATUS_SUCCESS;

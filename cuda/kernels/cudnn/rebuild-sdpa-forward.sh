@@ -7,13 +7,21 @@ TOOLCHAIN_BIN=${CUDA_LLVM_TOOLCHAIN_BIN:-"${HOME}/Library/Application Support/Ge
 CLANG=${CLANG:-"$TOOLCHAIN_BIN/clang"}
 LLC=${LLC:-"$TOOLCHAIN_BIN/llc"}
 PTXJIT=${PTXJIT:-"$REPO_ROOT/cuda/build/ptxjit"}
-NVJITLINK=${NVJITLINK:-"$REPO_ROOT/cuda/build/nvvm-probe/libnvJitLink.so.12"}
+if [ -n "${NVJITLINK:-}" ]; then
+    : # Preserve an explicit caller override.
+elif [ -f "$REPO_ROOT/cuda/build/nvvm-probe/libnvJitLink.so.12" ]; then
+    NVJITLINK="$REPO_ROOT/cuda/build/nvvm-probe/libnvJitLink.so.12"
+else
+    NVJITLINK="${HOME}/Library/Caches/GeekAudio/NVK-CUDA/nvJitLink-12.9.86/libnvJitLink.so.12"
+fi
 PYTHON=${PYTHON:-python3}
 OUTPUT_DIR=${1:-$SCRIPT_DIR}
 ENTRY=nvk_cudnn_sdpa_forward
 PARAMETER_BYTES=576
 BIAS_ENTRY=nvk_cudnn_sdpa_forward_bias_v1
 BIAS_PARAMETER_BYTES=624
+SINK_ENTRY=nvk_cudnn_sdpa_forward_sink_v1
+SINK_PARAMETER_BYTES=640
 TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/nvk-cudnn-sdpa-forward.XXXXXX")
 trap 'rm -rf "$TEMP_DIR"' EXIT HUP INT TERM
 
@@ -56,6 +64,9 @@ build_once() {
         --ptx "$dir/sdpa_forward.ptx" --cubin "$dir/sdpa_forward.sm_86.cubin"
     "$PYTHON" "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
         --entry "$BIAS_ENTRY" --parameter-size "$BIAS_PARAMETER_BYTES" \
+        --ptx "$dir/sdpa_forward.ptx" --cubin "$dir/sdpa_forward.sm_86.cubin"
+    "$PYTHON" "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
+        --entry "$SINK_ENTRY" --parameter-size "$SINK_PARAMETER_BYTES" \
         --ptx "$dir/sdpa_forward.ptx" --cubin "$dir/sdpa_forward.sm_86.cubin"
 }
 

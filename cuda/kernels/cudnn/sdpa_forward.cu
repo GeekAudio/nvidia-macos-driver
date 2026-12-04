@@ -29,7 +29,8 @@ DEVICE float reduce(float value, float *scratch, bool maximum) {
 
 DEVICE void sdpa_forward_impl(
     const nvk_cudnn_sdpa_forward_params &p,
-    const nvk_cudnn_sdpa_bias_tensor *bias) {
+    const nvk_cudnn_sdpa_bias_tensor *bias,
+    const nvk_cudnn_sdpa_forward_sink_params *sink) {
   __attribute__((shared)) float scratch[NVK_CUDNN_SDPA_THREADS];
   __attribute__((shared)) float probabilities[NVK_CUDNN_SDPA_THREADS];
   const unsigned lane = threadIdx.x;
@@ -46,8 +47,12 @@ DEVICE void sdpa_forward_impl(
   const DropoutRng rng = dropout_rng(p.dropout);
   dump_dropout(p, rng, batch, head, query, row);
   const uint64_t q_offset = row_offset(p, NVK_SDPA_Q, batch, head, query);
-  float row_max = -__builtin_inff();
-  float row_sum = 0.0f;
+  const bool has_sink = sink && sink->sink_address;
+  const float sink_value = has_sink
+      ? ((const float *)sink->sink_address)[head * sink->sink_head_stride]
+      : -__builtin_inff();
+  float row_max = sink_value;
+  float row_sum = has_sink ? 1.0f : 0.0f;
   float weighted_value = 0.0f;
 
   // Merge each tile into the same softmax normalization. Shared storage
@@ -124,10 +129,15 @@ DEVICE void sdpa_forward_impl(
 
 extern "C" __global__ void
 nvk_cudnn_sdpa_forward(nvk_cudnn_sdpa_forward_params p) {
-  sdpa_forward_impl(p, nullptr);
+  sdpa_forward_impl(p, nullptr, nullptr);
 }
 
 extern "C" __global__ void
 nvk_cudnn_sdpa_forward_bias_v1(nvk_cudnn_sdpa_forward_bias_params p) {
-  sdpa_forward_impl(p.base, &p.bias);
+  sdpa_forward_impl(p.base, &p.bias, nullptr);
+}
+
+extern "C" __global__ void
+nvk_cudnn_sdpa_forward_sink_v1(nvk_cudnn_sdpa_forward_sink_params p) {
+  sdpa_forward_impl(p.base.base, &p.base.bias, &p);
 }

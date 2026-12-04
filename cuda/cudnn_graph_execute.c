@@ -88,8 +88,8 @@ typedef struct prepared_graph_node {
   };
   matmul_arguments matmul;
   union {
-    nvk_cudnn_sdpa_forward_bias_params sdpa_forward;
-    nvk_cudnn_sdpa_backward_bias_params sdpa_backward;
+    nvk_cudnn_sdpa_forward_sink_params sdpa_forward;
+    nvk_cudnn_sdpa_backward_sink_params sdpa_backward;
   };
   nvk_cudnn_norm_forward_params norm_forward;
   nvk_cudnn_norm_backward_params norm_backward;
@@ -1108,20 +1108,23 @@ static cudnnStatus_t execute_graph_softmax(
       [NVK_CUDNN_GRAPH_SOFTMAX_STATS] = &node->sdpa_stats,
       [NVK_CUDNN_GRAPH_SOFTMAX_MAX] = &node->sdpa_max,
       [NVK_CUDNN_GRAPH_SOFTMAX_SUM_EXP] = &node->sdpa_sum_exp};
-  nvk_cudnn_graph_softmax_params params = {
-      .x_type = pointwise_storage(node->x.data_type),
-      .y_type = pointwise_storage(node->y.data_type),
-      .stats_log2 = node->sdpa_stats_log2};
+  nvk_cudnn_graph_softmax_sink_params params = {
+      .base = {
+          .x_type = pointwise_storage(node->x.data_type),
+          .y_type = pointwise_storage(node->y.data_type),
+          .stats_log2 = node->sdpa_stats_log2},
+      .sink_address = (uintptr_t)resolve_tensor(bindings, binding_count, &node->sdpa_sink),
+      .sink_head_stride = (uint64_t)node->sdpa_sink.strides[1]};
   for (size_t role = 0; role < sizeof(tensors) / sizeof(tensors[0]); ++role) {
     const nvk_cudnn_tensor_view *view = tensors[role];
     if (!view->present)
       continue;
-    params.addresses[role] = (uintptr_t)resolve_tensor(bindings, binding_count, view);
+    params.base.addresses[role] = (uintptr_t)resolve_tensor(bindings, binding_count, view);
     for (size_t axis = 0; axis < 4; ++axis)
-      params.strides[role][axis] = (uint64_t)view->strides[axis];
+      params.base.strides[role][axis] = (uint64_t)view->strides[axis];
   }
   for (size_t axis = 0; axis < 4; ++axis)
-    params.dimensions[axis] = (uint32_t)node->x.dimensions[axis];
+    params.base.dimensions[axis] = (uint32_t)node->x.dimensions[axis];
   return nvk_cudnn_graph_softmax_launch(handle, &params);
 }
 
@@ -1849,7 +1852,7 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
     return node->workspace_size == 0 ? CUDNN_STATUS_SUCCESS
                                      : CUDNN_STATUS_NOT_SUPPORTED;
   case NVK_CUDNN_GRAPH_SOFTMAX_FORWARD:
-    return node->workspace_size == 0 ? nvk_cudnn_graph_softmax_prepare(handle)
+    return node->workspace_size == 0 ? nvk_cudnn_graph_softmax_prepare(handle, node->sdpa_sink.present)
                                      : CUDNN_STATUS_NOT_SUPPORTED;
   case NVK_CUDNN_GRAPH_RESAMPLE_FORWARD:
   case NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD:
@@ -1915,12 +1918,13 @@ static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
     }
     if (node.op_kind == NVK_CUDNN_GRAPH_SDPA_BACKWARD) {
       status = nvk_cudnn_graph_sdpa_backward_prepare(handle, node.sdpa_bias.present,
-                                                    node.sdpa_dbias.present);
+                                                    node.sdpa_dbias.present, node.sdpa_dsink.present);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
     if (node.op_kind == NVK_CUDNN_GRAPH_SDPA_FORWARD) {
-      status = nvk_cudnn_graph_sdpa_forward_prepare(handle, node.sdpa_bias.present);
+      status = nvk_cudnn_graph_sdpa_forward_prepare(
+          handle, node.sdpa_bias.present, node.sdpa_sink.present);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
@@ -2340,17 +2344,29 @@ static cudnnStatus_t nvk_cudnn_backend_execute_impl(
       prepared[index].momentum = momentum;
     }
     if (node.op_kind == NVK_CUDNN_GRAPH_SDPA_BACKWARD) {
+      nvk_cudnn_sdpa_backward_sink_params *arguments = &prepared[index].sdpa_backward;
       status = prepare_sdpa_backward_arguments(&node, bindings, binding_count,
-                                                &prepared[index].sdpa_backward);
+                                                &arguments->base);
       if (status != CUDNN_STATUS_SUCCESS)
         goto cleanup;
+      if (node.sdpa_dsink.present) {
+        arguments->sink_address = (uintptr_t)resolve_tensor(bindings, binding_count, &node.sdpa_sink);
+        arguments->sink_head_stride = (uint64_t)node.sdpa_sink.strides[1];
+        arguments->dsink_address = (uintptr_t)resolve_tensor(bindings, binding_count, &node.sdpa_dsink);
+        arguments->dsink_head_stride = (uint64_t)node.sdpa_dsink.strides[1];
+        /* The explicit Frontend Composite graph reduces a positive product.
+         * The native backward descriptor returns the softmax VJP. */
+        arguments->dsink_scale = node.sdpa_composite_one.present ? 1.0f : -1.0f;
+      }
     }
     if (node.op_kind == NVK_CUDNN_GRAPH_SDPA_FORWARD) {
-      nvk_cudnn_sdpa_forward_bias_params *arguments = &prepared[index].sdpa_forward;
-      status = prepare_sdpa_arguments(&node, bindings, binding_count, &arguments->base);
+      nvk_cudnn_sdpa_forward_sink_params *arguments = &prepared[index].sdpa_forward;
+      status = prepare_sdpa_arguments(&node, bindings, binding_count, &arguments->base.base);
       if (status != CUDNN_STATUS_SUCCESS)
         goto cleanup;
-      prepare_sdpa_bias(&node.sdpa_bias, bindings, binding_count, &arguments->bias);
+      prepare_sdpa_bias(&node.sdpa_bias, bindings, binding_count, &arguments->base.bias);
+      arguments->sink_address = (uintptr_t)resolve_tensor(bindings, binding_count, &node.sdpa_sink);
+      arguments->sink_head_stride = (uint64_t)node.sdpa_sink.strides[1];
     }
     if (node.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD) {
       status = prepare_norm_forward_arguments(

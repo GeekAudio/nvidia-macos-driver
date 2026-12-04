@@ -4731,8 +4731,15 @@ enum {
     kSoftmaxOutputSpan = 41,
     kSoftmaxStatsSpan = 10,
     kSoftmaxMaxSpan = 11,
-    kSoftmaxSumSpan = 13
+    kSoftmaxSumSpan = 13,
+    kSoftmaxSinkSpan = 4
 };
+
+typedef enum SoftmaxSinkMode {
+    kSoftmaxSinkAbsent,
+    kSoftmaxSinkFinite,
+    kSoftmaxSinkNegativeInfinity
+} SoftmaxSinkMode;
 
 static size_t softmax_row_offset(size_t row, size_t column,
                                 const int64_t strides[4])
@@ -4761,7 +4768,7 @@ static cudnnBackendDescriptor_t make_softmax_operation(
     GraphResources *resources, cudnnBackendDescriptor_t x,
     cudnnBackendDescriptor_t y, cudnnBackendDescriptor_t stats,
     cudnnBackendDescriptor_t max, cudnnBackendDescriptor_t sum_exp,
-    bool stats_log2)
+    bool stats_log2, cudnnBackendDescriptor_t sink)
 {
     cudnnBackendDescriptor_t operation = NULL;
     if (create_descriptor(resources, CUDNN_BACKEND_OPERATION_SOFTMAX_DESCRIPTOR,
@@ -4785,18 +4792,24 @@ static cudnnBackendDescriptor_t make_softmax_operation(
         (stats && cudnnBackendSetAttribute(
             operation, CUDNN_ATTR_OPERATION_SOFTMAX_STATS_LOG2,
             CUDNN_TYPE_BOOLEAN, 1, &stats_log2) != CUDNN_STATUS_SUCCESS) ||
+        (sink && cudnnBackendSetAttribute(
+            operation, CUDNN_ATTR_OPERATION_SOFTMAX_SINK_DESC,
+            CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &sink) != CUDNN_STATUS_SUCCESS) ||
         cudnnBackendFinalize(operation) != CUDNN_STATUS_SUCCESS)
         return NULL;
     return operation;
 }
 
 static int run_backend_softmax(bool has_stats, bool has_max, bool has_sum,
-                               bool stats_log2, bool graph_replay)
+                               bool stats_log2, bool graph_replay,
+                               SoftmaxSinkMode sink_mode)
 {
     static const int64_t input_dimensions[4] = {1, 2, 2, 5};
     static const int64_t input_strides[4] = {48, 24, 8, 1};
     static const int64_t output_strides[4] = {54, 27, 9, 1};
     static const int64_t row_dimensions[4] = {1, 2, 2, 1};
+    static const int64_t sink_dimensions[4] = {1, 2, 1, 1};
+    static const int64_t sink_strides[4] = {4, 2, 2, 1};
     static const int64_t stats_strides[4] = {12, 6, 3, 1};
     static const int64_t max_strides[4] = {14, 7, 3, 1};
     static const int64_t sum_strides[4] = {16, 8, 4, 1};
@@ -4813,18 +4826,21 @@ static int run_backend_softmax(bool has_stats, bool has_max, bool has_sum,
     const size_t stats_count = kSoftmaxGuard + kSoftmaxStatsSpan + kSoftmaxGuard;
     const size_t max_count = kSoftmaxGuard + kSoftmaxMaxSpan + kSoftmaxGuard;
     const size_t sum_count = kSoftmaxGuard + kSoftmaxSumSpan + kSoftmaxGuard;
+    const size_t sink_count = kSoftmaxGuard + kSoftmaxSinkSpan + kSoftmaxGuard;
     const int64_t uid_input = 9511, uid_output = 9517;
     const int64_t uid_stats = 9521, uid_max = 9527, uid_sum = 9533;
+    const int64_t uid_sink = 9539;
     GraphResources resources = {0};
     cudnnHandle_t handle = NULL;
     cudaStream_t stream = NULL;
     cudnnBackendDescriptor_t x = NULL, y = NULL, stats = NULL, max = NULL;
-    cudnnBackendDescriptor_t sum_exp = NULL, operation = NULL;
+    cudnnBackendDescriptor_t sum_exp = NULL, sink = NULL, operation = NULL;
     cudnnBackendDescriptor_t graph = NULL, plan = NULL, pack = NULL;
     cudaGraph_t captured = NULL;
     cudaGraphExec_t executable = NULL;
     void *device_input = NULL, *device_output = NULL, *device_stats = NULL;
     void *device_max = NULL, *device_sum = NULL, *workspace = NULL;
+    void *device_sink = NULL;
     size_t workspace_size = 0;
     bool capture_active = false;
     int passed = 0;
@@ -4838,6 +4854,9 @@ static int run_backend_softmax(bool has_stats, bool has_max, bool has_sum,
     float expected_max[kSoftmaxGuard + kSoftmaxMaxSpan + kSoftmaxGuard];
     float sum_output[kSoftmaxGuard + kSoftmaxSumSpan + kSoftmaxGuard];
     float expected_sum[kSoftmaxGuard + kSoftmaxSumSpan + kSoftmaxGuard];
+    float sink_storage[kSoftmaxGuard + kSoftmaxSinkSpan + kSoftmaxGuard];
+    float expected_sink[kSoftmaxGuard + kSoftmaxSinkSpan + kSoftmaxGuard];
+    float actual_sink[kSoftmaxGuard + kSoftmaxSinkSpan + kSoftmaxGuard];
     int64_t optional_uids[3];
     void *optional_devices[3];
     size_t optional_count = 0;
@@ -4854,6 +4873,16 @@ static int run_backend_softmax(bool has_stats, bool has_max, bool has_sum,
         max_output[index] = expected_max[index] = sentinel;
     for (size_t index = 0; index < sum_count; ++index)
         sum_output[index] = expected_sum[index] = sentinel;
+    for (size_t index = 0; index < sink_count; ++index)
+        sink_storage[index] = expected_sink[index] = sentinel;
+    if (sink_mode == kSoftmaxSinkFinite) {
+        sink_storage[kSoftmaxGuard] = 1.75f;
+        sink_storage[kSoftmaxGuard + 2] = -0.25f;
+    } else if (sink_mode == kSoftmaxSinkNegativeInfinity) {
+        sink_storage[kSoftmaxGuard] = -INFINITY;
+        sink_storage[kSoftmaxGuard + 2] = -INFINITY;
+    }
+    memcpy(expected_sink, sink_storage, sizeof(sink_storage));
     for (size_t row = 0; row < kSoftmaxRows; ++row)
         for (size_t column = 0; column < kSoftmaxColumns; ++column)
             input[kSoftmaxGuard + softmax_row_offset(row, column, input_strides)] =
@@ -4876,13 +4905,16 @@ static int run_backend_softmax(bool has_stats, bool has_max, bool has_sum,
     if (has_sum)
         sum_exp = make_tensor_ranked(&resources, uid_sum, row_dimensions,
                                      sum_strides, 4, false);
+    if (sink_mode != kSoftmaxSinkAbsent)
+        sink = make_tensor_ranked(&resources, uid_sink, sink_dimensions,
+                                  sink_strides, 4, false);
     if (!x || !y || (has_stats && !stats) || (has_max && !max) ||
-        (has_sum && !sum_exp)) {
+        (has_sum && !sum_exp) || (sink_mode != kSoftmaxSinkAbsent && !sink)) {
         fprintf(stderr, "could not create standalone SOFTMAX tensors\n");
         goto cleanup;
     }
     operation = make_softmax_operation(&resources, x, y, stats, max, sum_exp,
-                                       stats_log2);
+                                       stats_log2, sink);
     if (!operation) {
         fprintf(stderr, "could not create standalone SOFTMAX operation\n");
         goto cleanup;
@@ -4902,6 +4934,11 @@ static int run_backend_softmax(bool has_stats, bool has_max, bool has_sum,
     CHECK_CUDA(cudaMalloc(&device_output, sizeof(output)));
     CHECK_CUDA(cudaMemcpy(device_input, input, sizeof(input), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(device_output, output, sizeof(output), cudaMemcpyHostToDevice));
+    if (sink) {
+        CHECK_CUDA(cudaMalloc(&device_sink, sizeof(sink_storage)));
+        CHECK_CUDA(cudaMemcpy(device_sink, sink_storage, sizeof(sink_storage),
+                              cudaMemcpyHostToDevice));
+    }
     if (has_stats) {
         CHECK_CUDA(cudaMalloc(&device_stats, sizeof(stats_output)));
         CHECK_CUDA(cudaMemcpy(device_stats, stats_output, sizeof(stats_output),
@@ -4929,53 +4966,23 @@ static int run_backend_softmax(bool has_stats, bool has_max, bool has_sum,
             (float *)device_input + kSoftmaxGuard,
             (float *)device_output + kSoftmaxGuard
         };
-        int64_t uids[5] = {input_uid[0], input_uid[1]};
-        void *devices[5] = {input_devices[0], input_devices[1]};
+        int64_t uids[6] = {input_uid[0], input_uid[1]};
+        void *devices[6] = {input_devices[0], input_devices[1]};
+        size_t binding_count = 2;
+        if (sink) {
+            uids[binding_count] = uid_sink;
+            devices[binding_count++] = (float *)device_sink + kSoftmaxGuard;
+        }
         for (size_t index = 0; index < optional_count; ++index) {
-            uids[index + 2] = optional_uids[index];
-            devices[index + 2] = (float *)optional_devices[index] + kSoftmaxGuard;
+            uids[binding_count + index] = optional_uids[index];
+            devices[binding_count + index] =
+                (float *)optional_devices[index] + kSoftmaxGuard;
         }
         if (workspace_size)
             CHECK_CUDA(cudaMalloc(&workspace, workspace_size));
         CHECK_CUDNN(create_graph_variant_pack(
-            &resources, uids, devices, (int64_t)(optional_count + 2),
+            &resources, uids, devices, (int64_t)(binding_count + optional_count),
             workspace, &pack));
-    }
-
-    /* Build expected probabilities and optional row statistics on the CPU. */
-    for (size_t row = 0; row < kSoftmaxRows; ++row) {
-        float row_max = values[row][0];
-        bool all_negative_infinity = isinf(row_max) && row_max < 0.0f;
-        for (size_t column = 1; column < kSoftmaxColumns; ++column) {
-            if (values[row][column] > row_max)
-                row_max = values[row][column];
-            if (!(isinf(values[row][column]) && values[row][column] < 0.0f))
-                all_negative_infinity = false;
-        }
-        double exp_sum = 0.0;
-        if (!all_negative_infinity)
-            for (size_t column = 0; column < kSoftmaxColumns; ++column)
-                exp_sum += exp((double)values[row][column] - row_max);
-        for (size_t column = 0; column < kSoftmaxColumns; ++column) {
-            const double probability = all_negative_infinity ? 0.0 :
-                exp((double)values[row][column] - row_max) / exp_sum;
-            expected_output[kSoftmaxGuard +
-                softmax_row_offset(row, column, output_strides)] =
-                (float)probability;
-        }
-        if (has_stats) {
-            const double lse = all_negative_infinity ? -INFINITY :
-                (double)row_max + log(exp_sum);
-            const double result = stats_log2 ? lse * 1.4426950408889634074 : lse;
-            expected_stats[kSoftmaxGuard +
-                softmax_row_offset(row, 0, stats_strides)] = (float)result;
-        }
-        if (has_max)
-            expected_max[kSoftmaxGuard +
-                softmax_row_offset(row, 0, max_strides)] = row_max;
-        if (has_sum)
-            expected_sum[kSoftmaxGuard +
-                softmax_row_offset(row, 0, sum_strides)] = (float)exp_sum;
     }
 
     /* Warm the plan, then verify the captured graph and a repeated replay. */
@@ -4997,8 +5004,93 @@ static int run_backend_softmax(bool has_stats, bool has_max, bool has_sum,
         CHECK_CUDA(cudaGraphInstantiateWithFlags(&executable, captured, 0));
         CHECK_CUDA(cudaGraphLaunch(executable, stream));
         CHECK_CUDA(cudaStreamSynchronize(stream));
-        CHECK_CUDA(cudaGraphLaunch(executable, stream));
-        CHECK_CUDA(cudaStreamSynchronize(stream));
+        if (sink_mode == kSoftmaxSinkFinite) {
+            /* Reuse the captured binding while changing its device contents. */
+            sink_storage[kSoftmaxGuard] = 3.25f;
+            sink_storage[kSoftmaxGuard + 2] = -1.5f;
+            memcpy(expected_sink, sink_storage, sizeof(sink_storage));
+            CHECK_CUDA(cudaMemcpyAsync(device_sink, sink_storage,
+                                      sizeof(sink_storage), cudaMemcpyHostToDevice,
+                                      stream));
+            for (size_t index = 0; index < output_count; ++index)
+                output[index] = sentinel;
+            CHECK_CUDA(cudaMemcpyAsync(device_output, output, sizeof(output),
+                                      cudaMemcpyHostToDevice, stream));
+            if (has_stats) {
+                for (size_t index = 0; index < stats_count; ++index)
+                    stats_output[index] = sentinel;
+                CHECK_CUDA(cudaMemcpyAsync(device_stats, stats_output,
+                                          sizeof(stats_output), cudaMemcpyHostToDevice,
+                                          stream));
+            }
+            if (has_max) {
+                for (size_t index = 0; index < max_count; ++index)
+                    max_output[index] = sentinel;
+                CHECK_CUDA(cudaMemcpyAsync(device_max, max_output,
+                                          sizeof(max_output), cudaMemcpyHostToDevice,
+                                          stream));
+            }
+            if (has_sum) {
+                for (size_t index = 0; index < sum_count; ++index)
+                    sum_output[index] = sentinel;
+                CHECK_CUDA(cudaMemcpyAsync(device_sum, sum_output,
+                                          sizeof(sum_output), cudaMemcpyHostToDevice,
+                                          stream));
+            }
+            CHECK_CUDA(cudaGraphLaunch(executable, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+        } else {
+            CHECK_CUDA(cudaGraphLaunch(executable, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+        }
+    }
+
+    /* Build an independent CPU reference, including the current sink logits. */
+    for (size_t row = 0; row < kSoftmaxRows; ++row) {
+        float row_max = values[row][0];
+        bool all_negative_infinity = isinf(row_max) && row_max < 0.0f;
+        for (size_t column = 1; column < kSoftmaxColumns; ++column) {
+            if (values[row][column] > row_max)
+                row_max = values[row][column];
+            if (!(isinf(values[row][column]) && values[row][column] < 0.0f))
+                all_negative_infinity = false;
+        }
+        const size_t head = row / 2;
+        const float sink_logit = sink_mode == kSoftmaxSinkAbsent ? -INFINITY :
+            sink_storage[kSoftmaxGuard + head * 2];
+        if (sink_logit > row_max)
+            row_max = sink_logit;
+        if (!(isinf(sink_logit) && sink_logit < 0.0f))
+            all_negative_infinity = false;
+        double exp_sum = 0.0;
+        if (!all_negative_infinity) {
+            for (size_t column = 0; column < kSoftmaxColumns; ++column)
+                if (!(isinf(values[row][column]) && values[row][column] < 0.0f))
+                    exp_sum += exp((double)values[row][column] - row_max);
+            if (!(isinf(sink_logit) && sink_logit < 0.0f))
+                exp_sum += exp((double)sink_logit - row_max);
+        }
+        for (size_t column = 0; column < kSoftmaxColumns; ++column) {
+            const bool masked = isinf(values[row][column]) && values[row][column] < 0.0f;
+            const double probability = all_negative_infinity || masked ? 0.0 :
+                exp((double)values[row][column] - row_max) / exp_sum;
+            expected_output[kSoftmaxGuard +
+                softmax_row_offset(row, column, output_strides)] =
+                (float)probability;
+        }
+        if (has_stats) {
+            const double lse = all_negative_infinity ? -INFINITY :
+                (double)row_max + log(exp_sum);
+            const double result = stats_log2 ? lse * 1.4426950408889634074 : lse;
+            expected_stats[kSoftmaxGuard +
+                softmax_row_offset(row, 0, stats_strides)] = (float)result;
+        }
+        if (has_max)
+            expected_max[kSoftmaxGuard +
+                softmax_row_offset(row, 0, max_strides)] = row_max;
+        if (has_sum)
+            expected_sum[kSoftmaxGuard +
+                softmax_row_offset(row, 0, sum_strides)] = (float)exp_sum;
     }
     CHECK_CUDA(cudaMemcpy(output, device_output, sizeof(output), cudaMemcpyDeviceToHost));
     if (has_stats)
@@ -5007,8 +5099,13 @@ static int run_backend_softmax(bool has_stats, bool has_max, bool has_sum,
         CHECK_CUDA(cudaMemcpy(max_output, device_max, sizeof(max_output), cudaMemcpyDeviceToHost));
     if (has_sum)
         CHECK_CUDA(cudaMemcpy(sum_output, device_sum, sizeof(sum_output), cudaMemcpyDeviceToHost));
+    if (sink) {
+        CHECK_CUDA(cudaMemcpy(actual_sink, device_sink, sizeof(actual_sink),
+                              cudaMemcpyDeviceToHost));
+    }
     if (cudaMemcpy(input, device_input, sizeof(input), cudaMemcpyDeviceToHost) != cudaSuccess ||
         memcmp(input, expected_input, sizeof(input)) != 0 ||
+        (sink && memcmp(actual_sink, expected_sink, sizeof(actual_sink)) != 0) ||
         !compare_softmax_storage(output, expected_output, output_count, "SOFTMAX Y") ||
         (has_stats && !compare_softmax_storage(stats_output, expected_stats,
                                                 stats_count, "SOFTMAX stats")) ||
@@ -5018,7 +5115,8 @@ static int run_backend_softmax(bool has_stats, bool has_max, bool has_sum,
                                               sum_count, "SOFTMAX sum-exp")))
         goto cleanup;
 
-    printf("PASS cuDNN Backend standalone SOFTMAX rank-4 pitched X/Y, %s%s%s%s%s\n",
+    printf("PASS cuDNN Backend standalone SOFTMAX rank-4 pitched X/Y%s, %s%s%s%s%s\n",
+           sink_mode == kSoftmaxSinkAbsent ? "" : "+pitched sink",
            stats_log2 ? "log2" : "natural-log", has_stats ? "+stats" : "",
            has_max ? "+max" : "", has_sum ? "+sum-exp" : "",
            graph_replay ? ", CUDA graph replay" : "");
@@ -5041,6 +5139,8 @@ cleanup:
         (void)cudaFree(device_max);
     if (device_stats)
         (void)cudaFree(device_stats);
+    if (device_sink)
+        (void)cudaFree(device_sink);
     if (device_output)
         (void)cudaFree(device_output);
     if (device_input)
@@ -5260,10 +5360,18 @@ int main(void)
         !run_pointwise_index_compare_select() ||
         !run_backend_rng_bernoulli(false) ||
         !run_backend_rng_bernoulli(true) ||
-        !run_backend_softmax(true, true, true, false, true) ||
-        !run_backend_softmax(true, false, false, true, false) ||
-        !run_backend_softmax(false, true, false, false, false) ||
-        !run_backend_softmax(false, false, true, false, false) ||
+        !run_backend_softmax(true, true, true, false, true,
+                             kSoftmaxSinkAbsent) ||
+        !run_backend_softmax(true, false, false, true, false,
+                             kSoftmaxSinkAbsent) ||
+        !run_backend_softmax(false, true, false, false, false,
+                             kSoftmaxSinkAbsent) ||
+        !run_backend_softmax(false, false, true, false, false,
+                             kSoftmaxSinkAbsent) ||
+        !run_backend_softmax(true, true, true, false, true,
+                             kSoftmaxSinkFinite) ||
+        !run_backend_softmax(true, true, true, false, false,
+                             kSoftmaxSinkNegativeInfinity) ||
         !run_backend_pointwise_nan_control())
         return EXIT_FAILURE;
     return EXIT_SUCCESS;

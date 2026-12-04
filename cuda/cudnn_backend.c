@@ -114,7 +114,7 @@ static bool descriptor_has_attribute(cudnnBackendDescriptorType_t type,
             name <= CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_PROBABILITY);
   case CUDNN_BACKEND_OPERATION_SDPA_BWD_DESCRIPTOR:
     return (name >= CUDNN_ATTR_OPERATION_SDPA_BWD_QDESC &&
-            name <= CUDNN_ATTR_OPERATION_SDPA_BWD_DODDESC) ||
+            name <= CUDNN_ATTR_OPERATION_SDPA_BWD_DSINK_DESC) ||
            (name >= CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH &&
             name <= CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH_OUTPUT_UID) ||
            (name >= CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_SEED_DESC &&
@@ -123,9 +123,8 @@ static bool descriptor_has_attribute(cudnnBackendDescriptorType_t type,
     return name >= CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_XDESC &&
            name <= CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_COMPARISON_MODE;
   case CUDNN_BACKEND_OPERATION_SOFTMAX_DESCRIPTOR:
-    return (name >= CUDNN_ATTR_OPERATION_SOFTMAX_XDESC &&
-            name <= CUDNN_ATTR_OPERATION_SOFTMAX_SUM_EXP_DESC) ||
-           name == CUDNN_ATTR_OPERATION_SOFTMAX_STATS_LOG2;
+    return name >= CUDNN_ATTR_OPERATION_SOFTMAX_XDESC &&
+           name <= CUDNN_ATTR_OPERATION_SOFTMAX_STATS_LOG2;
   case CUDNN_BACKEND_RNG_DESCRIPTOR:
     return name >= CUDNN_ATTR_RNG_DISTRIBUTION &&
            name <= CUDNN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY;
@@ -348,6 +347,8 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   case CUDNN_ATTR_OPERATION_SDPA_BWD_DKDESC:
   case CUDNN_ATTR_OPERATION_SDPA_BWD_DVDESC:
   case CUDNN_ATTR_OPERATION_SDPA_BWD_DODDESC:
+  case CUDNN_ATTR_OPERATION_SDPA_BWD_SINK_DESC:
+  case CUDNN_ATTR_OPERATION_SDPA_BWD_DSINK_DESC:
   case CUDNN_ATTR_OPERATION_SDPA_BWD_DBIAS_DESC:
   case CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH:
   case CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_SEED_DESC:
@@ -361,6 +362,7 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   case CUDNN_ATTR_OPERATION_SOFTMAX_STATS_DESC:
   case CUDNN_ATTR_OPERATION_SOFTMAX_MAX_DESC:
   case CUDNN_ATTR_OPERATION_SOFTMAX_SUM_EXP_DESC:
+  case CUDNN_ATTR_OPERATION_SOFTMAX_SINK_DESC:
   case CUDNN_ATTR_OPERATION_REDUCTION_XDESC:
   case CUDNN_ATTR_OPERATION_REDUCTION_YDESC:
   case CUDNN_ATTR_OPERATION_REDUCTION_DESC:
@@ -1283,8 +1285,10 @@ static cudnnStatus_t validate_required_attributes(
     const bool input_uid = find_attribute(entry, CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH_INPUT_UID) != NULL;
     const bool output_uid = find_attribute(entry, CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH_OUTPUT_UID) != NULL;
     const bool dbias = find_attribute(entry, CUDNN_ATTR_OPERATION_SDPA_BWD_DBIAS_DESC) != NULL;
+    const bool sink = find_attribute(entry, CUDNN_ATTR_OPERATION_SDPA_BWD_SINK_DESC) != NULL;
+    const bool dsink = find_attribute(entry, CUDNN_ATTR_OPERATION_SDPA_BWD_DSINK_DESC) != NULL;
     if (seq_q != seq_kv || subgraph != input_uid || subgraph != output_uid ||
-        (dbias && !subgraph))
+        (dbias && !subgraph) || (dsink && !sink))
       return CUDNN_STATUS_BAD_PARAM;
     return validate_sdpa_dropout(entry, true);
   }

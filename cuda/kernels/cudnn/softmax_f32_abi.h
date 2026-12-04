@@ -97,6 +97,19 @@ typedef struct nvk_cudnn_graph_softmax_params {
     uint32_t reserved;
 } nvk_cudnn_graph_softmax_params;
 
+/*
+ * Per-head attention sink variant. The sink is a one-dimensional FP32 array;
+ * sink_head_stride is measured in elements. Each query row for a head uses
+ * the same sink logit, which contributes to the row maximum and denominator
+ * without producing an element in Y. A negative-infinity sink disables the
+ * extra logit for that head.
+ */
+typedef struct nvk_cudnn_graph_softmax_sink_params {
+    nvk_cudnn_graph_softmax_params base;
+    uint64_t sink_address;
+    uint64_t sink_head_stride;
+} nvk_cudnn_graph_softmax_sink_params;
+
 #if defined(__cplusplus)
 static_assert(sizeof(nvk_cudnn_softmax_params) == 160,
               "cuDNN softmax parameter ABI size");
@@ -126,6 +139,12 @@ static_assert(offsetof(nvk_cudnn_graph_softmax_params, x_type) == 216,
               "cuDNN graph softmax parameter ABI offsets");
 static_assert(offsetof(nvk_cudnn_graph_softmax_params, reserved) == 228,
               "cuDNN graph softmax parameter ABI offsets");
+static_assert(sizeof(nvk_cudnn_graph_softmax_sink_params) == 248,
+              "cuDNN graph softmax sink parameter ABI size");
+static_assert(offsetof(nvk_cudnn_graph_softmax_sink_params, sink_address) == 232,
+              "cuDNN graph softmax sink parameter ABI offsets");
+static_assert(offsetof(nvk_cudnn_graph_softmax_sink_params, sink_head_stride) == 240,
+              "cuDNN graph softmax sink parameter ABI offsets");
 #else
 _Static_assert(sizeof(nvk_cudnn_softmax_params) == 160,
                "cuDNN softmax parameter ABI size");
@@ -155,6 +174,12 @@ _Static_assert(offsetof(nvk_cudnn_graph_softmax_params, x_type) == 216,
                "cuDNN graph softmax parameter ABI offsets");
 _Static_assert(offsetof(nvk_cudnn_graph_softmax_params, reserved) == 228,
                "cuDNN graph softmax parameter ABI offsets");
+_Static_assert(sizeof(nvk_cudnn_graph_softmax_sink_params) == 248,
+               "cuDNN graph softmax sink parameter ABI size");
+_Static_assert(offsetof(nvk_cudnn_graph_softmax_sink_params, sink_address) == 232,
+               "cuDNN graph softmax sink parameter ABI offsets");
+_Static_assert(offsetof(nvk_cudnn_graph_softmax_sink_params, sink_head_stride) == 240,
+               "cuDNN graph softmax sink parameter ABI offsets");
 #endif
 
 #endif

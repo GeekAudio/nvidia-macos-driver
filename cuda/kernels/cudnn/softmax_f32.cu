@@ -314,8 +314,9 @@ NVK_DEVICE_INLINE void nvk_cudnn_graph_softmax_store_stats(
         ((float *)(uintptr_t)address)[row_offset] = value;
 }
 
-extern "C" __global__ void nvk_cudnn_graph_softmax_fwd_v1(
-    nvk_cudnn_graph_softmax_params args)
+NVK_DEVICE_INLINE void nvk_cudnn_graph_softmax_execute(
+    nvk_cudnn_graph_softmax_params args, uint64_t sink_address,
+    uint64_t sink_head_stride)
 {
     const uint32_t tid = (uint32_t)threadIdx.x;
     const uint64_t row = (uint64_t)blockIdx.x;
@@ -324,7 +325,7 @@ extern "C" __global__ void nvk_cudnn_graph_softmax_fwd_v1(
     const uint32_t query_count = args.dimensions[2];
     const uint32_t key_count = args.dimensions[3];
     if (batch_count == 0 || head_count == 0 || query_count == 0 ||
-        key_count == 0)
+        (key_count == 0 && sink_address == 0))
         return;
 
     const uint64_t rows_per_batch =
@@ -334,6 +335,12 @@ extern "C" __global__ void nvk_cudnn_graph_softmax_fwd_v1(
         return;
     const uint64_t head = (row / query_count) % head_count;
     const uint64_t query = row % query_count;
+    float sink_value = -__builtin_inff();
+    if (tid == 0 && sink_address != 0)
+        sink_value = ((const float *)(uintptr_t)sink_address)[
+            head * sink_head_stride];
+    const bool sink_present = sink_address != 0 &&
+                              sink_value != -__builtin_inff();
     const uint64_t x_row = nvk_cudnn_graph_softmax_row_offset(
         &args, NVK_CUDNN_GRAPH_SOFTMAX_X, batch, head, query);
     const uint64_t y_row = nvk_cudnn_graph_softmax_row_offset(
@@ -347,7 +354,7 @@ extern "C" __global__ void nvk_cudnn_graph_softmax_fwd_v1(
 
     __shared__ float reduction[NVK_CUDNN_SOFTMAX_BLOCK_SIZE];
 
-    float local_max = -__builtin_inff();
+    float local_max = sink_value;
     for (uint64_t key = tid; key < key_count;
          key += NVK_CUDNN_SOFTMAX_BLOCK_SIZE) {
         local_max = nvk_cudnn_softmax_max(
@@ -393,6 +400,13 @@ extern "C" __global__ void nvk_cudnn_graph_softmax_fwd_v1(
 
     float local_sum = 0.0f;
     float correction = 0.0f;
+    if (sink_present) {
+        const float term = nvk_cudnn_softmax_exp(sink_value - row_max);
+        const float adjusted = term - correction;
+        const float next = local_sum + adjusted;
+        correction = (next - local_sum) - adjusted;
+        local_sum = next;
+    }
     for (uint64_t key = tid; key < key_count;
          key += NVK_CUDNN_SOFTMAX_BLOCK_SIZE) {
         const float input = nvk_cudnn_graph_softmax_load_x(
@@ -438,4 +452,17 @@ extern "C" __global__ void nvk_cudnn_graph_softmax_fwd_v1(
         nvk_cudnn_graph_softmax_store_stats(
             &args, NVK_CUDNN_GRAPH_SOFTMAX_SUM_EXP, sum_exp_row, row_sum);
     }
+}
+
+extern "C" __global__ void nvk_cudnn_graph_softmax_fwd_v1(
+    nvk_cudnn_graph_softmax_params args)
+{
+    nvk_cudnn_graph_softmax_execute(args, 0, 0);
+}
+
+extern "C" __global__ void nvk_cudnn_graph_softmax_sink_fwd_v1(
+    nvk_cudnn_graph_softmax_sink_params args)
+{
+    nvk_cudnn_graph_softmax_execute(args.base, args.sink_address,
+                                    args.sink_head_stride);
 }

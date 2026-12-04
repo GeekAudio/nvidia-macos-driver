@@ -7,7 +7,13 @@ TOOLCHAIN_BIN=${CUDA_LLVM_TOOLCHAIN_BIN:-"${HOME}/Library/Application Support/Ge
 CLANG=${CLANG:-"$TOOLCHAIN_BIN/clang"}
 LLC=${LLC:-"$TOOLCHAIN_BIN/llc"}
 PTXJIT=${PTXJIT:-"$REPO_ROOT/cuda/build/ptxjit"}
-NVJITLINK=${NVJITLINK:-"$REPO_ROOT/cuda/build/nvvm-probe/libnvJitLink.so.12"}
+if [ -z "${NVJITLINK:-}" ]; then
+    NVJITLINK="$REPO_ROOT/cuda/build/nvvm-probe/libnvJitLink.so.12"
+    if [ ! -f "$NVJITLINK" ] &&
+       [ -f "${HOME}/Library/Caches/GeekAudio/NVK-CUDA/nvJitLink-12.9.86/libnvJitLink.so.12" ]; then
+        NVJITLINK="${HOME}/Library/Caches/GeekAudio/NVK-CUDA/nvJitLink-12.9.86/libnvJitLink.so.12"
+    fi
+fi
 PYTHON=${PYTHON:-python3}
 OUTPUT_DIR=${1:-$SCRIPT_DIR}
 PARAMETER_BYTES=832
@@ -58,6 +64,9 @@ build_once() {
             --entry "nvk_cudnn_sdpa_backward_${role}_v1" --parameter-size 952 \
             --ptx "$dir/sdpa_backward.ptx" --cubin "$dir/sdpa_backward.sm_86.cubin"
     done
+    "$PYTHON" "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
+        --entry nvk_cudnn_sdpa_backward_dsink_v1 --parameter-size 992 \
+        --ptx "$dir/sdpa_backward.ptx" --cubin "$dir/sdpa_backward.sm_86.cubin"
 }
 
 build_once "$TEMP_DIR/first"

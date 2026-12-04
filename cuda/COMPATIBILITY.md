@@ -967,8 +967,8 @@ by value or bound to a device scalar. Paired INT32/INT64 query and key-value
 length tensors apply per-batch padding. Embedded diagonal band masks support
 top-left and bottom-right alignment with optional left and right bounds.
 Bottom-right alignment can use either fixed sequence lengths or per-batch
-device lengths. Fully masked rows yield zero output and negative infinity
-for log-sum-exp.
+device lengths. With the sink absent or disabled, fully masked rows yield
+zero output and negative infinity for log-sum-exp.
 
 The embedded score graph can add a rank-4 bias after the QK scale
 and before optional diagonal band masks. Each bias axis may match the
@@ -1014,10 +1014,20 @@ exponentials. A row of negative infinities produces zero probabilities
 and exponential sum, with negative infinity for the maximum and
 log-sum-exp.
 
-The Backend C test covers pitched I/O, independent statistic bindings and
-CUDA Graph replay. NVIDIA Frontend v1.33.0 uses this operation in composite
-FP16 attention with a broadcast FP32 bias. The forward test covers a fully
-masked head and replays captured attention using the same bindings.
+Standalone and embedded Softmax accept an optional FP32 sink tensor with
+shape `[1,Hq,1,1]`. Each sink adds a logit to the normalization of its head.
+It contributes to LSE, the row maximum, and the shifted exponential sum,
+with zero value contribution to the attention output. If a finite sink is
+the only visible logit in a row, its value becomes the maximum and LSE, and
+the shifted exponential sum is one. A sink of negative infinity contributes
+zero weight. [NVIDIA attention statistics](https://docs.nvidia.com/cudnn/operations/Attention#score-side-outputs-score-max-score-sum-exp)
+
+The Backend C test covers pitched I/O and statistic bindings. Graph replay
+also reads changed sink values from the same device buffer. The RTX 3080
+tests cover Unified FP16 and Composite FP16/BF16 attention through NVIDIA
+Frontend v1.33.0. They compare output, LSE, row maxima and exponential sums
+against CPU references. The Composite cases combine broadcast FP32 bias
+with rows where the sink is the sole visible logit.
 [Backend test](tests/cudnn_graph.c) · [Frontend test](tests/cudnn_sdpa.cpp) · [NVIDIA Softmax descriptor](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.0/api/cudnn-graph-library.html#cudnn-backend-operation-softmax-descriptor)
 
 ### cuDNN scaled dot-product attention backward
@@ -1071,6 +1081,17 @@ and reduces the batch and head axes broadcast by the bias. The FP16 test
 uses a single forward-to-backward plan with virtual O and LSE, checks
 dQ/dK/dV and batch-reduced dBias against the CPU reference, and verifies
 five captured GPU kernels and replay.
+
+The direct backward descriptor accepts per-head FP32 sink and dSink tensors.
+Both backward paths use the saved sink-inclusive O and LSE to compute
+dQ, dK and dV. The direct descriptor returns the softmax derivative
+`-sum(exp(sink - LSE) * dot(dO, O))`. The pinned Frontend v1.33.0 Composite
+graph explicitly reduces the positive product, and the planner preserves
+that graph's arithmetic. [NVIDIA native dSink reduction](https://docs.nvidia.com/deeplearning/cudnn/latest/fe-oss-apis/attention/sdpa_bwd_sm120.html) · [Frontend v1.33.0 source](https://github.com/NVIDIA/cudnn-frontend/blob/v1.33.0/include/cudnn_frontend/node/scaled_dot_product_flash_attention.h)
+
+The RTX 3080 tests compare dSink and dQ/dK/dV against CPU references for
+both paths and replay the captured kernels. The Composite test also
+checks dBias and uses the O and LSE produced by the GPU forward graph.
 
 Ragged offsets and arbitrary score modifiers remain outside this coverage.
 [SDPA test](tests/cudnn_sdpa.cpp) · [NVIDIA Backend graph API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.0/api/cudnn-graph-library.html#cudnn-backend-operation-sdpa-bwd-descriptor)
@@ -1660,7 +1681,7 @@ CUDA build and Python bindings remain open.
 
 ## Features outside this scope
 
-Open compatibility areas include native macOS `nvcc`, the rest of NVRTC, additional CUDA Graph node types and graph management APIs, Zstandard-compressed fatbins, additional CUDA Driver and Runtime APIs, and broader cuBLAS and cuDNN coverage. Further cuSPARSE SpMM formats and algorithms, SpGEMM memory estimation and reuse, wider triangular solver coverage, additional cuSOLVER routines and a CUDA-enabled PyTorch backend also remain open. Framework evidence below identifies the tested backend, operations and model configuration.
+Open compatibility areas include native macOS `nvcc`, the rest of NVRTC, additional CUDA Graph node types and graph management APIs, Zstandard-compressed fatbins, additional CUDA Driver and Runtime APIs, and broader cuBLAS and cuDNN coverage. Further cuSPARSE SpMM formats and algorithms, SpGEMM memory estimation and reuse, wider triangular solver coverage, and additional cuSOLVER and PyTorch CUDA operations also remain open. Framework evidence below identifies the tested backend, operations and model configuration.
 
 `VK_NVX_binary_import` is registered by Vulkan but marked **not ratified** by Khronos. NVIDIA's cubin compatibility guarantees are tied to NVIDIA-produced binaries. Treat results as specific to the tested NVK library, cubin, architecture, and workload. [Vulkan extension reference](https://docs.vulkan.org/refpages/latest/refpages/source/VK_NVX_binary_import.html) · [CUDA binary compatibility](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/cuda-platform.html#binary-compatibility)
 

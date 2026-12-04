@@ -305,3 +305,55 @@ nvk_cudnn_sdpa_backward_dbias_v1(nvk_cudnn_sdpa_backward_bias_params p) {
       key_coordinate * p.dbias.strides[3];
   store_value(p.dbias.address, output_offset, p.dbias.type, result);
 }
+
+extern "C" __global__ void
+nvk_cudnn_sdpa_backward_dsink_v1(nvk_cudnn_sdpa_backward_sink_params p) {
+  __attribute__((shared)) float scratch[NVK_CUDNN_SDPA_THREADS];
+  const unsigned lane = threadIdx.x;
+  const unsigned head = blockIdx.x;
+  const auto &b = p.base;
+  const auto &a = b.base.attention;
+  if (head >= a.query_heads || !p.dsink_address)
+    return;
+
+  const uint64_t output_offset = (uint64_t)head * p.dsink_head_stride;
+  if (!p.sink_address || !a.addresses[NVK_SDPA_STATS]) {
+    if (lane == 0)
+      ((float *)p.dsink_address)[output_offset] = 0.0f;
+    return;
+  }
+
+  const float sink = ((const float *)p.sink_address)[
+      (uint64_t)head * p.sink_head_stride];
+  const uint64_t rows = (uint64_t)b.batches * a.query_length;
+  float partial = 0.0f;
+
+  // The pinned Frontend graph emits exp(sink - natural_lse) * dot(dO, O),
+  // followed by an ADD reduction over batch and query for each query head.
+  // dsink_scale preserves the composite graph's +1 sign or selects the direct
+  // backend descriptor's -1 sign without changing the reduction itself.
+  // Empty rows have an LSE of -infinity; skip them before the subtraction so
+  // sink=-infinity and LSE=-infinity cannot produce NaN.
+  for (uint64_t index = lane; index < rows; index += NVK_CUDNN_SDPA_THREADS) {
+    const uint64_t batch = index / a.query_length;
+    const unsigned query = (unsigned)(index % a.query_length);
+    const uint64_t stats_row = row_offset(a, NVK_SDPA_STATS, batch, head, query);
+    const float lse = ((const float *)a.addresses[NVK_SDPA_STATS])[stats_row];
+    if (lse == -__builtin_inff())
+      continue;
+    const uint64_t do_row = gradient_offset(b.base, NVK_SDPA_DO, batch, head, query);
+    const uint64_t o_row = row_offset(a, NVK_SDPA_O, batch, head, query);
+    const float delta = output_dot(b.base, do_row, NVK_SDPA_O, o_row);
+    partial += exp_value(sink - lse) * delta;
+  }
+
+  scratch[lane] = partial;
+  __syncthreads();
+  for (unsigned step = NVK_CUDNN_SDPA_THREADS / 2; step; step >>= 1) {
+    if (lane < step)
+      scratch[lane] += scratch[lane + step];
+    __syncthreads();
+  }
+  if (lane == 0)
+    ((float *)p.dsink_address)[output_offset] = scratch[0] * p.dsink_scale;
+}

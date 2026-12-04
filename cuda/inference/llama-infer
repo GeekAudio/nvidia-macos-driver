@@ -11,10 +11,8 @@ if [[ -d $root/targets ]]; then
     export CUDA_VK_ICD_LIBRARY="$INFERENCE_RENDERER"
     export DYLD_LIBRARY_PATH="$INFERENCE_PROFILE/bin:$root/bin"
     export GGML_BACKEND_PATH="$INFERENCE_PROFILE/bin/libggml-cuda.so"
-    if [[ $INFERENCE_SM == sm_86 ]]; then
-        export NVK_CUDA_VA_GUARD_RANGE=0x200000000:0x1000000000
-    fi
+    export NVK_CUDA_VA_GUARD_RANGE="${NVK_CUDA_VA_GUARD_RANGE:-0x200000000:0x1000000000}"
 else
-    export NVK_CUDA_VA_GUARD_RANGE=0x200000000:0x1000000000
+    export NVK_CUDA_VA_GUARD_RANGE="${NVK_CUDA_VA_GUARD_RANGE:-0x200000000:0x1000000000}"
 fi
 exec "$root/bin/llama-completion" --device CUDA0 "$@"

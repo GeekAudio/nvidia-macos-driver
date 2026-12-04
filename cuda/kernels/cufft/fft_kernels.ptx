@@ -1051,3 +1051,93 @@ $L__BB16_2:
 	ret;
                                         // -- End function
 }
+	// .globl	nvk_cufft_permute3d_z   // -- Begin function nvk_cufft_permute3d_z
+.visible .entry nvk_cufft_permute3d_z(
+	.param .u64 .ptr .align 1 nvk_cufft_permute3d_z_param_0,
+	.param .u64 .ptr .align 1 nvk_cufft_permute3d_z_param_1,
+	.param .u32 nvk_cufft_permute3d_z_param_2,
+	.param .u32 nvk_cufft_permute3d_z_param_3,
+	.param .u32 nvk_cufft_permute3d_z_param_4,
+	.param .u32 nvk_cufft_permute3d_z_param_5,
+	.param .u32 nvk_cufft_permute3d_z_param_6,
+	.param .u32 nvk_cufft_permute3d_z_param_7,
+	.param .u32 nvk_cufft_permute3d_z_param_8
+)                                       // @nvk_cufft_permute3d_z
+{
+	.local .align 4 .b8 	__local_depot17[12];
+	.reg .b64 	%SP;
+	.reg .b64 	%SPL;
+	.reg .pred 	%p<6>;
+	.reg .b32 	%r<33>;
+	.reg .b64 	%rd<19>;
+
+// %bb.0:
+	mov.b64 	%SPL, __local_depot17;
+	ld.param.b32 	%r5, [nvk_cufft_permute3d_z_param_4];
+	ld.param.b32 	%r4, [nvk_cufft_permute3d_z_param_3];
+	ld.param.b32 	%r3, [nvk_cufft_permute3d_z_param_2];
+	ld.param.b64 	%rd4, [nvk_cufft_permute3d_z_param_0];
+	cvta.to.global.u64 	%rd1, %rd4;
+	ld.param.b64 	%rd5, [nvk_cufft_permute3d_z_param_1];
+	cvta.to.global.u64 	%rd2, %rd5;
+	add.u64 	%rd3, %SPL, 0;
+	ld.param.b32 	%r9, [nvk_cufft_permute3d_z_param_5];
+	mov.u32 	%r10, %ctaid.x;
+	mov.u32 	%r11, %ntid.x;
+	mov.u32 	%r12, %tid.x;
+	mad.lo.s32 	%r1, %r10, %r11, %r12;
+	mul.lo.s32 	%r13, %r4, %r3;
+	mul.lo.s32 	%r2, %r13, %r5;
+	mul.lo.s32 	%r14, %r2, %r9;
+	setp.ge.u32 	%p1, %r1, %r14;
+	@%p1 bra 	$L__BB17_2;
+// %bb.1:
+	ld.param.b32 	%r8, [nvk_cufft_permute3d_z_param_8];
+	ld.param.b32 	%r7, [nvk_cufft_permute3d_z_param_7];
+	ld.param.b32 	%r6, [nvk_cufft_permute3d_z_param_6];
+	setp.eq.b32 	%p2, %r7, 0;
+	setp.eq.b32 	%p3, %r7, 1;
+	selp.b32 	%r15, %r4, %r5, %p3;
+	selp.b32 	%r16, %r3, %r15, %p2;
+	setp.eq.b32 	%p4, %r8, 0;
+	setp.eq.b32 	%p5, %r8, 1;
+	selp.b32 	%r17, %r4, %r5, %p5;
+	selp.b32 	%r18, %r3, %r17, %p4;
+	rem.u32 	%r19, %r1, %r2;
+	div.u32 	%r20, %r19, %r18;
+	mul.lo.s32 	%r21, %r20, %r18;
+	sub.s32 	%r22, %r19, %r21;
+	rem.u32 	%r23, %r20, %r16;
+	mul.lo.s32 	%r24, %r18, %r16;
+	div.u32 	%r25, %r19, %r24;
+	st.local.b32 	[%rd3+8], 0;
+	st.local.b32 	[%rd3+4], 0;
+	st.local.b32 	[%rd3], 0;
+	mul.wide.u32 	%rd7, %r6, 4;
+	add.s64 	%rd8, %rd3, %rd7;
+	st.local.b32 	[%rd8], %r25;
+	mul.wide.u32 	%rd9, %r7, 4;
+	add.s64 	%rd10, %rd3, %rd9;
+	st.local.b32 	[%rd10], %r23;
+	mul.wide.u32 	%rd11, %r8, 4;
+	add.s64 	%rd12, %rd3, %rd11;
+	st.local.b32 	[%rd12], %r22;
+	sub.s32 	%r26, %r1, %r19;
+	ld.local.b32 	%r27, [%rd3];
+	ld.local.b32 	%r28, [%rd3+4];
+	mad.lo.s32 	%r29, %r27, %r4, %r28;
+	ld.local.b32 	%r30, [%rd3+8];
+	add.s32 	%r31, %r26, %r30;
+	mad.lo.s32 	%r32, %r29, %r5, %r31;
+	mul.wide.u32 	%rd13, %r32, 16;
+	add.s64 	%rd14, %rd1, %rd13;
+	mul.wide.u32 	%rd15, %r1, 16;
+	add.s64 	%rd16, %rd2, %rd15;
+	ld.global.b64 	%rd17, [%rd14+8];
+	st.global.b64 	[%rd16+8], %rd17;
+	ld.global.b64 	%rd18, [%rd14];
+	st.global.b64 	[%rd16], %rd18;
+$L__BB17_2:
+	ret;
+                                        // -- End function
+}

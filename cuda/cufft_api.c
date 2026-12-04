@@ -908,8 +908,7 @@ static cufftResult launch_permute_3d(struct nvk_cufft_plan *plan,
     uint32_t batch_arg = (uint32_t)batch;
     void *parameters[] = {&input_arg, &output_arg, &x_arg, &y_arg, &z_arg,
                           &batch_arg, &order0, &order1, &order2};
-    return launch_kernel(plan, plan->permute3d, (uint32_t)elements,
-                         parameters);
+    return launch_kernel(plan, plan->permute3d, (uint32_t)elements, parameters);
 }
 
 static cufftResult transform_2d_dense(struct nvk_cufft_plan *plan,
@@ -1506,8 +1505,8 @@ cufftResult CUFFTAPI cufftPlan2d(cufftHandle *plan_out, int nx, int ny,
     return plan_2d_internal(plan_out, nx, ny, type, 1, true);
 }
 
-static cufftResult upload_c2c_roots(struct nvk_cufft_plan *plan,
-                                    CUdeviceptr *roots_out, int length)
+static cufftResult upload_complex_roots(struct nvk_cufft_plan *plan,
+                                        CUdeviceptr *roots_out, int length)
 {
     if (length <= 0 || (size_t)length >
             SIZE_MAX / plan->complex_element_bytes)
@@ -1516,14 +1515,24 @@ static cufftResult upload_c2c_roots(struct nvk_cufft_plan *plan,
     CUresult result = allocate_device(roots_out, root_bytes);
     if (result != CUDA_SUCCESS)
         return map_driver_error(result);
-    cufftComplex *host_roots = malloc(root_bytes);
+    void *host_roots = malloc(root_bytes);
     if (!host_roots)
         return CUFFT_ALLOC_FAILED;
     const double tau = 6.283185307179586476925286766559;
-    for (int index = 0; index < length; ++index) {
-        const double angle = -tau * (double)index / (double)length;
-        host_roots[index].x = (float)cos(angle);
-        host_roots[index].y = (float)sin(angle);
+    if (plan->double_precision) {
+        cufftDoubleComplex *roots = host_roots;
+        for (int index = 0; index < length; ++index) {
+            const double angle = -tau * (double)index / (double)length;
+            roots[index].x = cos(angle);
+            roots[index].y = sin(angle);
+        }
+    } else {
+        cufftComplex *roots = host_roots;
+        for (int index = 0; index < length; ++index) {
+            const double angle = -tau * (double)index / (double)length;
+            roots[index].x = (float)cos(angle);
+            roots[index].y = (float)sin(angle);
+        }
     }
     result = cuMemcpyHtoD_v2(*roots_out, host_roots, root_bytes);
     free(host_roots);
@@ -1534,15 +1543,16 @@ static cufftResult check_rank3_geometry(
     const int dimensions[3], cufftType type, int batch,
     struct nvk_cufft_rank3_geometry *geometry)
 {
-    if (type != CUFFT_C2C)
+    if (type != CUFFT_C2C && type != CUFFT_Z2Z)
         return type == CUFFT_R2C || type == CUFFT_C2R ||
-                       type == CUFFT_Z2Z || type == CUFFT_D2Z ||
-                       type == CUFFT_Z2D
+                       type == CUFFT_D2Z || type == CUFFT_Z2D
             ? CUFFT_NOT_SUPPORTED : CUFFT_INVALID_TYPE;
     if (!valid_length(dimensions[0]) || !valid_length(dimensions[1]) ||
         !valid_length(dimensions[2]))
         return CUFFT_INVALID_SIZE;
-    return nvk_cufft_rank3_geometry(dimensions, batch, sizeof(cufftComplex),
+    const size_t complex_element_bytes = type == CUFFT_Z2Z
+        ? sizeof(cufftDoubleComplex) : sizeof(cufftComplex);
+    return nvk_cufft_rank3_geometry(dimensions, batch, complex_element_bytes,
                                     geometry);
 }
 
@@ -1570,8 +1580,11 @@ static cufftResult plan_3d_internal(cufftHandle *plan_out,
         return CUFFT_INTERNAL_ERROR;
     }
 
+    const bool double_precision = type == CUFFT_Z2Z;
+    const char *permutation_name = double_precision
+        ? "nvk_cufft_permute3d_z" : "nvk_cufft_permute3d";
     CUresult result = cuModuleGetFunction(
-        &plan->permute3d, plan->module, "nvk_cufft_permute3d");
+        &plan->permute3d, plan->module, permutation_name);
     if (result != CUDA_SUCCESS) {
         status = result == CUDA_ERROR_NOT_FOUND
             ? CUFFT_NOT_SUPPORTED : map_driver_error(result);
@@ -1585,9 +1598,9 @@ static cufftResult plan_3d_internal(cufftHandle *plan_out,
         return CUFFT_INTERNAL_ERROR;
     }
 
-    status = upload_c2c_roots(plan, &plan->roots_aux, ny);
+    status = upload_complex_roots(plan, &plan->roots_aux, ny);
     if (status == CUFFT_SUCCESS)
-        status = upload_c2c_roots(plan, &plan->roots_third, nz);
+        status = upload_complex_roots(plan, &plan->roots_third, nz);
     if (status != CUFFT_SUCCESS) {
         (void)cufftDestroy(*plan_out);
         *plan_out = 0;
@@ -1599,8 +1612,8 @@ static cufftResult plan_3d_internal(cufftHandle *plan_out,
     memcpy(plan->dimensions, dimensions, sizeof(dimensions));
     plan->length = nx;
     plan->batch = batch;
-    plan->type = CUFFT_C2C;
-    plan->double_precision = false;
+    plan->type = type;
+    plan->double_precision = double_precision;
     plan->advanced_layout = false;
     plan->rank2_explicit_layout = false;
     plan->input_stride = 1;
@@ -1690,7 +1703,7 @@ static cufftResult plan_many_internal(
     if (!n)
         return CUFFT_INVALID_VALUE;
     if (rank == 3) {
-        if (type != CUFFT_C2C)
+        if (type != CUFFT_C2C && type != CUFFT_Z2Z)
             return plan_3d_internal(plan_out, n[0], n[1], n[2], type,
                                     batch, auto_allocate);
         if (inembed && onembed) {
@@ -1704,8 +1717,8 @@ static cufftResult plan_many_internal(
             }
             const int dimensions[3] = {n[0], n[1], n[2]};
             struct nvk_cufft_rank3_geometry geometry;
-            cufftResult status = nvk_cufft_rank3_geometry(
-                dimensions, batch, sizeof(cufftComplex), &geometry);
+            cufftResult status = check_rank3_geometry(dimensions, type, batch,
+                                                       &geometry);
             if (status != CUFFT_SUCCESS)
                 return status;
             const uint64_t transform_elements =

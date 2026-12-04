@@ -56,24 +56,25 @@ transforms and matched 48 RTX results against a CPU DFT. The host regression
 exercises concurrent plan creation and disposal across six logical contexts.
 
 `cufftMakePlanMany64`, `cufftGetSizeMany64` and `cufftGetSizeMany` use the
-rank-1 strided, rank-2 packed, and rank-3 packed FP32 complex planning paths. The workspace
+rank-1 strided, rank-2 packed, and rank-3 packed complex planning paths. The workspace
 queries leave the caller's plan unchanged. Geometry beyond the
 implementation's signed 32-bit range is rejected before narrowing.
 RTX 3080 tests compare both workspace queries, set a caller-owned work
 area with a guard, and verify batched FP32 C2C transforms in both layouts
 against a CPU DFT. [Planning and query test](tests/cufft_plan_many64_gpu.c)
 
-The packed rank-3 FP32 complex path supports `cufftPlan3d`,
+Packed rank-3 FP32 C2C and FP64 Z2Z support `cufftPlan3d`,
 `cufftMakePlan3d`, the size queries, and `cufftXtMakePlanMany`. It uses
 three one-dimensional passes and device-side axis permutations.
 `cufftEstimate1d`, `cufftEstimate2d`, `cufftEstimate3d`, and `cufftEstimateMany`
 report workspace for the SDK's supported geometry without initializing the
 GPU. The CPU fixture covers packed layouts, rank-1 strides, default embeddings,
 and overflow. [Estimator regression](tests/cufft_estimate_cpu.c)
-The RTX 3080 regression compares a 2×3×4 transform and packed
-batches to a CPU DFT, checks caller workspace guards, and replays plans
-created by the dedicated and Xt APIs through CUDA Graph.
-[Rank-3 RTX regression](tests/cufft_plan3d_c2c_gpu.c) ·
+The RTX 3080 regressions compare 2×3×4 transforms and packed batches
+to CPU DFT references, check caller workspace guards, and replay plans created
+by the dedicated and Xt APIs through CUDA Graph.
+[FP32 rank-3 regression](tests/cufft_plan3d_c2c_gpu.c) ·
+[FP64 rank-3 regression](tests/cufft_plan3d_z2z_gpu.c) ·
 [cuFFT 12.9 API](https://docs.nvidia.com/cuda/archive/12.9.2/cufft/index.html#cufftplan3d)
 
 ### cuBLASLt exported calls and GEMM limits
@@ -272,10 +273,12 @@ the returned graph handle, and execution after destroying the source graph.
 [Capture-to-graph regression](tests/stream_capture_to_graph_rtx.c)
 
 Driver `cuGraphAddKernelNode` and `_v2` and Runtime `cudaGraphAddKernelNode`
-add nodes from a kernel argument array. Node creation snapshots the arguments.
-The RTX 3080 test chains a legacy Driver node, a v2 Driver library kernel,
-and a Runtime library kernel, then verifies guarded results across replays.
-Packed `extra` argument buffers are outside the supported node-creation path.
+accept `kernelParams` arrays or packed `extra` buffers. The Driver and Runtime
+executable setters also accept both formats. Node creation and updates copy
+the argument bytes using the cubin parameter metadata. Direct `cuLaunchKernel`
+can launch or capture from a packed buffer. The RTX 3080 test checks the
+buffer extent, chains Driver and Runtime library kernels, and verifies guarded
+results after changing the caller's argument storage.
 [Kernel-node regression](tests/cuda_graph_exec_kernel_params.c)
 
 Kernel node queries report

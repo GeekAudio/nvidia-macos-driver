@@ -214,6 +214,7 @@ int main(void)
     const int overflow[] = {INT_MAX, INT_MAX, INT_MAX};
     const int batch_overflow[] = {65536, 2, 1};
     struct nvk_cufft_rank3_geometry geometry;
+    struct nvk_cufft_rank3_geometry double_geometry;
     const int expected_axis_batches[] = {24, 16, 12};
     struct nvk_cufft_rank3_geometry byte_overflow_geometry;
     if (!check_geometry(valid, 2, CUFFT_SUCCESS, 48, 48u * 8u, 48u * 8u * 3u) ||
@@ -227,12 +228,18 @@ int main(void)
             CUFFT_INVALID_SIZE ||
         nvk_cufft_rank3_geometry(valid, 2, sizeof(cufftComplex),
                                  &geometry) != CUFFT_SUCCESS ||
+        nvk_cufft_rank3_geometry(valid, 2, sizeof(cufftDoubleComplex),
+                                 &double_geometry) != CUFFT_SUCCESS ||
+        double_geometry.elements != 48 ||
+        double_geometry.complex_bytes != 48u * sizeof(cufftDoubleComplex) ||
+        double_geometry.work_area_bytes !=
+            3u * 48u * sizeof(cufftDoubleComplex) ||
         memcmp(geometry.axis_batches, expected_axis_batches,
                sizeof(expected_axis_batches)) != 0 ||
         !compare_direct_dft(valid, 2, 0) ||
         !compare_direct_dft(valid, 2, 1) ||
         !compare_direct_dft((int[]){3, 5, 2}, 1, 0))
         return 1;
-    puts("PASS rank-3 geometry overflow and separable C2C CPU DFT oracle");
+    puts("PASS rank-3 FP32/FP64 geometry overflow and separable CPU DFT oracle");
     return 0;
 }

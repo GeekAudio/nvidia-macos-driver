@@ -1,4 +1,5 @@
 #include "cuda_subset.h"
+#include "cuda_launch_params_internal.h"
 #include "driver_state_lock.h"
 #include "stream_metadata_ids.h"
 
@@ -31,7 +32,6 @@
 #include <unistd.h>
 
 #define CUDA_CUBIN_MAX_SIZE (256u * 1024u * 1024u)
-#define CUDA_KERNEL_MAX_PARAMETERS 256u
 
 struct CudaVmmPhysical {
     CUmemGenericAllocationHandle handle;
@@ -94,11 +94,6 @@ struct CUmod_st {
     size_t image_size;
     bool live;
     struct CUmod_st *next;
-};
-
-struct CudaKernelParameter {
-    uint32_t offset;
-    uint32_t size;
 };
 
 struct CUfunc_st {
@@ -6603,6 +6598,7 @@ CUresult cuLaunchKernel(CUfunction function,
     NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
     CUfunction live_function;
+    void *packed_parameters[CUDA_KERNEL_MAX_PARAMETERS];
     char error[512] = {0};
     uint64_t serial = 0;
     CUresult init_result = require_initialized();
@@ -6644,8 +6640,16 @@ CUresult cuLaunchKernel(CUfunction function,
         live_function->resource_status[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] == CUDA_SUCCESS &&
         shared_memory_bytes > (unsigned int)live_function->resource_values[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES])
         return CUDA_ERROR_INVALID_VALUE;
-    if (extra)
-        return CUDA_ERROR_NOT_SUPPORTED;
+    if (kernel_parameters && extra)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (extra) {
+        result = nvk_cuda_kernel_arguments_from_extra(
+            extra, live_function->parameter_count, live_function->parameters,
+            packed_parameters, CUDA_KERNEL_MAX_PARAMETERS);
+        if (result != CUDA_SUCCESS)
+            return result;
+        kernel_parameters = packed_parameters;
+    }
     if (live_function->parameter_count && !kernel_parameters)
         return CUDA_ERROR_INVALID_VALUE;
     for (uint32_t index = 0; index < live_function->parameter_count; ++index)

@@ -89,6 +89,17 @@ typedef struct CUgraphExec_st *CUgraphExec;
 typedef struct CUuserObject_st *CUuserObject;
 typedef void (*CUhostFn)(void *userData);
 
+/* Packed launch-parameter options accepted through cuLaunchKernel's `extra`
+ * array and the corresponding CUDA Graph kernel-node parameter fields. */
+#define CU_LAUNCH_PARAM_END_AS_INT 0x00
+#define CU_LAUNCH_PARAM_END ((void *)(uintptr_t)CU_LAUNCH_PARAM_END_AS_INT)
+#define CU_LAUNCH_PARAM_BUFFER_POINTER_AS_INT 0x01
+#define CU_LAUNCH_PARAM_BUFFER_POINTER \
+    ((void *)(uintptr_t)CU_LAUNCH_PARAM_BUFFER_POINTER_AS_INT)
+#define CU_LAUNCH_PARAM_BUFFER_SIZE_AS_INT 0x02
+#define CU_LAUNCH_PARAM_BUFFER_SIZE \
+    ((void *)(uintptr_t)CU_LAUNCH_PARAM_BUFFER_SIZE_AS_INT)
+
 typedef enum CUuserObject_flags_enum {
     CU_USER_OBJECT_NO_DESTRUCTOR_SYNC = 1
 } CUuserObject_flags;

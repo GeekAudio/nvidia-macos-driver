@@ -240,7 +240,8 @@ static cufftResult validate_rank2_layout(
 }
 
 static cufftResult validate_rank3_layout(
-    const int dimensions[3], int batch, const int *input_embed,
+    const int dimensions[3], int batch, cufftType type,
+    const int *input_embed,
     int input_stride, int input_distance, const int *output_embed,
     int output_stride, int output_distance)
 {
@@ -256,8 +257,10 @@ static cufftResult validate_rank3_layout(
             return CUFFT_INVALID_SIZE;
     }
     struct nvk_cufft_rank3_geometry geometry;
+    const size_t element_bytes = type == CUFFT_Z2Z
+        ? sizeof(cufftDoubleComplex) : sizeof(cufftComplex);
     cufftResult status = nvk_cufft_rank3_geometry(
-        dimensions, batch, sizeof(cufftComplex), &geometry);
+        dimensions, batch, element_bytes, &geometry);
     if (status != CUFFT_SUCCESS)
         return status;
     const uint64_t transform_elements = geometry.elements / (uint64_t)batch;
@@ -290,7 +293,7 @@ cufftResult nvk_cufft_estimate_many(
         return CUFFT_NOT_SUPPORTED;
     if (!dimensions)
         return CUFFT_INVALID_VALUE;
-    if (rank == 3 && type != CUFFT_C2C)
+    if (rank == 3 && type != CUFFT_C2C && type != CUFFT_Z2Z)
         return is_supported_type(type) ? CUFFT_NOT_SUPPORTED : CUFFT_INVALID_TYPE;
     if (rank < 3 && !is_supported_type(type))
         return CUFFT_INVALID_TYPE;
@@ -323,13 +326,15 @@ cufftResult nvk_cufft_estimate_many(
             return status;
     } else {
         status = validate_rank3_layout(
-            dimensions, batch, input_embed, input_stride, input_distance,
+            dimensions, batch, type, input_embed, input_stride, input_distance,
             output_embed, output_stride, output_distance);
         if (status != CUFFT_SUCCESS)
             return status;
         struct nvk_cufft_rank3_geometry rank3;
+        const size_t element_bytes = type == CUFFT_Z2Z
+            ? sizeof(cufftDoubleComplex) : sizeof(cufftComplex);
         status = nvk_cufft_rank3_geometry(
-            dimensions, batch, sizeof(cufftComplex), &rank3);
+            dimensions, batch, element_bytes, &rank3);
         if (status != CUFFT_SUCCESS)
             return status;
         memcpy(geometry.dimensions, rank3.dimensions,

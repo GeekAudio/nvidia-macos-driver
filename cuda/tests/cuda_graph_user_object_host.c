@@ -356,8 +356,8 @@ static int test_graph_add_kernel_node(void)
     rejected_params.extra = (void **)(uintptr_t)0x5f04;
     passed &= check(cuGraphAddKernelNode(&failed_add, graph, NULL, 0,
                                          &rejected_params) ==
-                        CUDA_ERROR_NOT_SUPPORTED && failed_add == NULL,
-                    "Driver rejects unsupported extra launch configuration before mutation");
+                        CUDA_ERROR_INVALID_VALUE && failed_add == NULL,
+                    "Driver rejects simultaneous kernelParams and extra before mutation");
     rejected_params = params;
     rejected_params.gridDimX = 0;
     failed_add = (CUgraphNode)(uintptr_t)0x5f03;
@@ -425,6 +425,212 @@ static int test_graph_add_kernel_node(void)
 
     passed &= check(cuGraphDestroy(graph) == CUDA_SUCCESS,
                     "destroy explicit kernel graph");
+    return passed;
+}
+
+static void pack_kernel_arguments(unsigned char buffer[16], uint32_t value0,
+                                  uint64_t value1)
+{
+    memset(buffer, 0, 16);
+    memcpy(buffer, &value0, sizeof(value0));
+    memcpy(buffer + 8, &value1, sizeof(value1));
+}
+
+static int check_invalid_packed_add(CUgraph graph,
+                                    const CUDA_KERNEL_NODE_PARAMS_v1 *source,
+                                    void **extra, const char *label)
+{
+    CUDA_KERNEL_NODE_PARAMS_v1 params = *source;
+    params.extra = extra;
+    CUgraphNode node = (CUgraphNode)(uintptr_t)0x5f03;
+    return check(cuGraphAddKernelNode(&node, graph, NULL, 0, &params) ==
+                     CUDA_ERROR_INVALID_VALUE && node == NULL,
+                 label);
+}
+
+static int test_graph_packed_kernel_arguments(void)
+{
+    int passed = 1;
+    const uint32_t v1_value0 = UINT32_C(0x13579bdf);
+    const uint64_t v1_value1 = UINT64_C(0x1029384756abcdef);
+    unsigned char v1_buffer[16];
+    unsigned char replacement_buffer[16];
+    pack_kernel_arguments(v1_buffer, v1_value0, v1_value1);
+    pack_kernel_arguments(replacement_buffer, 0, 0);
+    size_t v1_size = sizeof(v1_buffer);
+    size_t replacement_size = sizeof(replacement_buffer);
+    size_t short_size = 12;
+    void *v1_extra[] = {
+        CU_LAUNCH_PARAM_BUFFER_POINTER, v1_buffer,
+        CU_LAUNCH_PARAM_BUFFER_SIZE, &v1_size,
+        CU_LAUNCH_PARAM_END
+    };
+    void *short_extra[] = {
+        CU_LAUNCH_PARAM_BUFFER_POINTER, v1_buffer,
+        CU_LAUNCH_PARAM_BUFFER_SIZE, &short_size,
+        CU_LAUNCH_PARAM_END
+    };
+    void *overflow_extra[] = {
+        CU_LAUNCH_PARAM_BUFFER_POINTER, (void *)(UINTPTR_MAX - 7u),
+        CU_LAUNCH_PARAM_BUFFER_SIZE, &v1_size,
+        CU_LAUNCH_PARAM_END
+    };
+    void *duplicate_extra[] = {
+        CU_LAUNCH_PARAM_BUFFER_POINTER, v1_buffer,
+        CU_LAUNCH_PARAM_BUFFER_POINTER, v1_buffer,
+        CU_LAUNCH_PARAM_END
+    };
+    void *unknown_extra[] = {
+        (void *)(uintptr_t)3, v1_buffer, CU_LAUNCH_PARAM_END
+    };
+    void *missing_size_extra[] = {
+        CU_LAUNCH_PARAM_BUFFER_POINTER, v1_buffer, CU_LAUNCH_PARAM_END
+    };
+    void *unterminated_extra[] = {
+        CU_LAUNCH_PARAM_BUFFER_POINTER, v1_buffer,
+        CU_LAUNCH_PARAM_BUFFER_SIZE, &v1_size,
+        CU_LAUNCH_PARAM_BUFFER_POINTER
+    };
+    const CUDA_KERNEL_NODE_PARAMS_v1 v1_params = {
+        .func = fixture_kernel_function,
+        .gridDimX = 1, .gridDimY = 1, .gridDimZ = 1,
+        .blockDimX = 32, .blockDimY = 1, .blockDimZ = 1,
+        .kernelParams = NULL,
+        .extra = v1_extra
+    };
+    CUgraph graph = NULL;
+    CUgraphExec executable = NULL;
+    CUgraphNode node = NULL;
+    passed &= check(cuGraphCreate(&graph, 0) == CUDA_SUCCESS,
+                    "create graph for packed v1 kernel parameters");
+
+    passed &= check_invalid_packed_add(
+        graph, &v1_params, short_extra,
+        "reject packed buffer shorter than parameter metadata");
+    passed &= check_invalid_packed_add(
+        graph, &v1_params, overflow_extra,
+        "reject packed buffer that crosses the address-space limit");
+    passed &= check_invalid_packed_add(
+        graph, &v1_params, duplicate_extra,
+        "reject duplicate packed-buffer option");
+    passed &= check_invalid_packed_add(
+        graph, &v1_params, unknown_extra,
+        "reject unknown packed-buffer option");
+    passed &= check_invalid_packed_add(
+        graph, &v1_params, missing_size_extra,
+        "reject packed pointer without a buffer size");
+    passed &= check_invalid_packed_add(
+        graph, &v1_params, unterminated_extra,
+        "reject packed option list without a terminator");
+
+    CUDA_KERNEL_NODE_PARAMS_v1 both_forms = v1_params;
+    uint32_t direct0 = 1;
+    uint64_t direct1 = 2;
+    void *direct_params[] = { &direct0, &direct1 };
+    both_forms.kernelParams = direct_params;
+    CUgraphNode failed_add = (CUgraphNode)(uintptr_t)0x5f03;
+    passed &= check(cuGraphAddKernelNode(&failed_add, graph, NULL, 0,
+                                         &both_forms) == CUDA_ERROR_INVALID_VALUE &&
+                        failed_add == NULL,
+                    "reject kernelParams and packed extra together");
+
+    size_t node_count = 0;
+    passed &= check(cuGraphGetNodes(graph, NULL, &node_count) == CUDA_SUCCESS &&
+                        node_count == 0,
+                    "invalid packed arguments leave graph unchanged");
+    passed &= check(cuGraphAddKernelNode(&node, graph, NULL, 0, &v1_params) ==
+                        CUDA_SUCCESS && node != NULL,
+                    "Driver v1 adds packed kernel arguments");
+    pack_kernel_arguments(v1_buffer, 0, 0);
+    v1_extra[1] = replacement_buffer;
+    v1_extra[3] = &replacement_size;
+
+    fixture_kernel_launches = 0;
+    fixture_kernel_value0 = 0;
+    fixture_kernel_value1 = 0;
+    passed &= check(cuGraphInstantiateWithFlags(&executable, graph, 0) ==
+                        CUDA_SUCCESS,
+                    "instantiate packed v1 kernel node");
+    passed &= check(cuGraphLaunch(executable, NULL) == CUDA_SUCCESS &&
+                        fixture_kernel_launches == 2 &&
+                        fixture_kernel_value0 == v1_value0 &&
+                        fixture_kernel_value1 == v1_value1,
+                    "v1 graph node owns packed values after caller mutation");
+    passed &= check(cuGraphExecDestroy(executable) == CUDA_SUCCESS,
+                    "destroy packed v1 graph executable");
+    passed &= check(cuGraphDestroy(graph) == CUDA_SUCCESS,
+                    "destroy packed v1 graph");
+    graph = NULL;
+
+    const uint32_t v2_value0 = UINT32_C(0x2468ace0);
+    const uint64_t v2_value1 = UINT64_C(0xfedcba9876543210);
+    unsigned char v2_buffer[16];
+    pack_kernel_arguments(v2_buffer, v2_value0, v2_value1);
+    size_t v2_size = sizeof(v2_buffer);
+    void *v2_extra[] = {
+        CU_LAUNCH_PARAM_BUFFER_SIZE, &v2_size,
+        CU_LAUNCH_PARAM_BUFFER_POINTER, v2_buffer,
+        CU_LAUNCH_PARAM_END
+    };
+    const CUDA_KERNEL_NODE_PARAMS_v2 v2_params = {
+        .kern = fixture_kernel,
+        .ctx = fixture_context,
+        .gridDimX = 1, .gridDimY = 1, .gridDimZ = 1,
+        .blockDimX = 32, .blockDimY = 1, .blockDimZ = 1,
+        .kernelParams = NULL,
+        .extra = v2_extra
+    };
+    passed &= check(cuGraphCreate(&graph, 0) == CUDA_SUCCESS,
+                    "create graph for packed v2 kernel parameters");
+    node = NULL;
+    passed &= check(cuGraphAddKernelNode_v2(&node, graph, NULL, 0, &v2_params) ==
+                        CUDA_SUCCESS && node != NULL,
+                    "Driver v2 adds packed CUkernel arguments");
+    pack_kernel_arguments(v2_buffer, 0, 0);
+    v2_extra[1] = replacement_buffer;
+    v2_extra[3] = &replacement_size;
+    passed &= check(cuGraphInstantiateWithFlags(&executable, graph, 0) ==
+                        CUDA_SUCCESS,
+                    "instantiate packed v2 kernel node");
+    fixture_kernel_launches = 0;
+    passed &= check(cuGraphLaunch(executable, NULL) == CUDA_SUCCESS &&
+                        fixture_kernel_launches == 2 &&
+                        fixture_kernel_value0 == v2_value0 &&
+                        fixture_kernel_value1 == v2_value1,
+                    "v2 graph node owns packed values after caller mutation");
+
+    const uint32_t setter_value0 = UINT32_C(0xa5a55a5a);
+    const uint64_t setter_value1 = UINT64_C(0x8877665544332211);
+    unsigned char setter_buffer[16];
+    pack_kernel_arguments(setter_buffer, setter_value0, setter_value1);
+    size_t setter_size = sizeof(setter_buffer);
+    void *setter_extra[] = {
+        CU_LAUNCH_PARAM_BUFFER_POINTER, setter_buffer,
+        CU_LAUNCH_PARAM_BUFFER_SIZE, &setter_size,
+        CU_LAUNCH_PARAM_END
+    };
+    const CUDA_KERNEL_NODE_PARAMS_v2 setter_params = {
+        .func = fixture_kernel_function,
+        .gridDimX = 1, .gridDimY = 1, .gridDimZ = 1,
+        .blockDimX = 32, .blockDimY = 1, .blockDimZ = 1,
+        .kernelParams = NULL,
+        .extra = setter_extra
+    };
+    passed &= check(cuGraphExecKernelNodeSetParams_v2(
+                        executable, node, &setter_params) == CUDA_SUCCESS,
+                    "ExecSetParams accepts packed v2 kernel arguments");
+    pack_kernel_arguments(setter_buffer, 0, 0);
+    setter_extra[1] = replacement_buffer;
+    setter_extra[3] = &replacement_size;
+    passed &= check(cuGraphLaunch(executable, NULL) == CUDA_SUCCESS &&
+                        fixture_kernel_launches == 4 &&
+                        fixture_kernel_value0 == setter_value0 &&
+                        fixture_kernel_value1 == setter_value1,
+                    "ExecSetParams owns packed values after caller mutation");
+    passed &= check(cuGraphExecDestroy(executable) == CUDA_SUCCESS,
+                    "destroy packed v2 graph executable");
+    passed &= check(cuGraphDestroy(graph) == CUDA_SUCCESS,
+                    "destroy packed v2 graph");
     return passed;
 }
 
@@ -704,6 +910,7 @@ int main(void)
     passed &= test_exec_update_and_failed_update();
     passed &= test_runtime_user_object_wrappers();
     passed &= test_graph_add_kernel_node();
+    passed &= test_graph_packed_kernel_arguments();
     if (!passed)
         return 1;
     puts("PASS CUDA graph and user-object APIs, explicit kernel-node creation/replay, and completion leases (host-only)");

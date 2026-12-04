@@ -79,6 +79,8 @@ int main(void)
         estimate != 24 * 3 * sizeof(cufftComplex) ||
         cufftEstimate3d(1, 1, 1, CUFFT_C2C, &estimate) != CUFFT_SUCCESS ||
         estimate != 0 ||
+        cufftEstimate3d(2, 3, 4, CUFFT_Z2Z, &estimate) != CUFFT_SUCCESS ||
+        estimate != 3 * 2 * 3 * 4 * sizeof(cufftDoubleComplex) ||
         cufftEstimate3d(65536, 65536, 1, CUFFT_C2C, &estimate) != CUFFT_INVALID_SIZE ||
         estimate != 0) {
         fputs("rank-3 workspace estimate does not match the packed plan\n", stderr);

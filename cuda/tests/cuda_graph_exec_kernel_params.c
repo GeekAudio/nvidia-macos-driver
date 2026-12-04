@@ -1,6 +1,7 @@
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +49,15 @@ extern CUresult cuGraphAddKernelNode(
 
 enum { Threads = 64 };
 
+struct VectorAddParameters {
+    CUdeviceptr left;
+    CUdeviceptr right;
+    CUdeviceptr output;
+    unsigned int count;
+};
+
+#define VECTOR_ADD_PARAMETER_BYTES (offsetof(struct VectorAddParameters, count) + sizeof(unsigned int))
+
 static void test_explicit_kernel_nodes(const char *vector_cubin)
 {
     enum { A, B, First, Second, Third, Guard, Count };
@@ -87,27 +97,74 @@ static void test_explicit_kernel_nodes(const char *vector_cubin)
                  CUDA_SUCCESS);
     left = output;
     output = (CUdeviceptr)(uintptr_t)&device[Second];
-    const CUDA_KERNEL_NODE_PARAMS_v2 modern = {
+    struct VectorAddParameters packed = {
+        (CUdeviceptr)(uintptr_t)&device[A], right, output, length
+    };
+    const size_t parameter_bytes = VECTOR_ADD_PARAMETER_BYTES;
+    size_t supplied_bytes = parameter_bytes - 1;
+    void *extra[] = {
+        CU_LAUNCH_PARAM_BUFFER_POINTER, &packed,
+        CU_LAUNCH_PARAM_BUFFER_SIZE, &supplied_bytes,
+        CU_LAUNCH_PARAM_END
+    };
+    CHECK_DRIVER(cuLaunchKernel(function, 1, 1, 1, Threads, 1, 1, 0,
+                                NULL, NULL, extra), CUDA_ERROR_INVALID_VALUE);
+    supplied_bytes = parameter_bytes;
+    CHECK_DRIVER(cuLaunchKernel(function, 1, 1, 1, Threads, 1, 1, 0,
+                                NULL, NULL, extra), CUDA_SUCCESS);
+    CHECK_DRIVER(cuCtxSynchronize(), CUDA_SUCCESS);
+    uint32_t direct_output = 0;
+    CHECK_RUNTIME(cudaMemcpy(&direct_output, &device[Second], sizeof(direct_output),
+                             cudaMemcpyDeviceToHost));
+    ASSERT(direct_output == 7);
+    puts("PASS direct Driver packed launch validates byte extent and writes the expected value");
+
+    packed.left = left;
+    supplied_bytes = parameter_bytes - 1;
+    CUDA_KERNEL_NODE_PARAMS_v2 modern = {
         .kern = driver_kernel, .gridDimX = 1, .gridDimY = 1, .gridDimZ = 1,
         .blockDimX = Threads, .blockDimY = 1, .blockDimZ = 1,
-        .kernelParams = arguments
+        .extra = extra
     };
     CHECK_DRIVER(cuGraphAddKernelNode_v2(&second, graph, &first, 1, &modern),
+                 CUDA_ERROR_INVALID_VALUE);
+    ASSERT(second == NULL);
+    supplied_bytes = parameter_bytes;
+    modern.kernelParams = arguments;
+    CHECK_DRIVER(cuGraphAddKernelNode_v2(&second, graph, &first, 1, &modern),
+                 CUDA_ERROR_INVALID_VALUE);
+    ASSERT(second == NULL);
+    modern.kernelParams = NULL;
+    CHECK_DRIVER(cuGraphAddKernelNode_v2(&second, graph, &first, 1, &modern),
                  CUDA_SUCCESS);
-    left = output;
-    output = (CUdeviceptr)(uintptr_t)&device[Third];
+    packed.left = packed.output;
+    packed.output = (CUdeviceptr)(uintptr_t)&device[Third];
     const struct cudaKernelNodeParams runtime = {
         .func = runtime_kernel, .gridDim = {1, 1, 1}, .blockDim = {Threads, 1, 1},
-        .kernelParams = arguments
+        .extra = extra
     };
     CHECK_RUNTIME(cudaGraphAddKernelNode(&third, graph, &second, 1, &runtime));
-    length = 0;
-    left = right = output = 0;
+    size_t nodes = 0;
+    CHECK_RUNTIME(cudaGraphGetNodes(graph, NULL, &nodes));
+    ASSERT(nodes == 3);
 
-    cudaGraphExec_t exec = NULL;
+    cudaGraphExec_t exec = NULL, updated = NULL;
     cudaStream_t stream = NULL;
     CHECK_RUNTIME(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     CHECK_RUNTIME(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+    CHECK_RUNTIME(cudaGraphInstantiateWithFlags(&updated, graph, 0));
+    packed.left = (CUdeviceptr)(uintptr_t)&device[A];
+    packed.output = (CUdeviceptr)(uintptr_t)&device[Second];
+    CHECK_DRIVER(cuGraphExecKernelNodeSetParams_v2(updated, second, &modern),
+                 CUDA_SUCCESS);
+    packed.left = packed.output;
+    packed.output = (CUdeviceptr)(uintptr_t)&device[Third];
+    CHECK_RUNTIME(cudaGraphExecKernelNodeSetParams(updated, third, &runtime));
+    packed = (struct VectorAddParameters){0};
+    extra[1] = NULL;
+    supplied_bytes = 0;
+    length = 0;
+    left = right = output = 0;
     CHECK_RUNTIME(cudaGraphDestroy(graph));
     for (unsigned int replay = 0; replay < 2; ++replay) {
         host[A] += replay;
@@ -118,12 +175,18 @@ static void test_explicit_kernel_nodes(const char *vector_cubin)
         ASSERT(host[First] == 7 + replay && host[Second] == 11 + replay);
         ASSERT(host[Third] == 15 + replay && host[Guard] == 0xdeadbeef);
     }
+    CHECK_RUNTIME(cudaGraphLaunch(updated, stream));
+    CHECK_RUNTIME(cudaStreamSynchronize(stream));
+    CHECK_RUNTIME(cudaMemcpy(host, device, sizeof(host), cudaMemcpyDeviceToHost));
+    ASSERT(host[First] == 8 && host[Second] == 8);
+    ASSERT(host[Third] == 12 && host[Guard] == 0xdeadbeef);
+    CHECK_RUNTIME(cudaGraphExecDestroy(updated));
     CHECK_RUNTIME(cudaGraphExecDestroy(exec));
     CHECK_RUNTIME(cudaStreamDestroy(stream));
     CHECK_RUNTIME(cudaLibraryUnload(runtime_library));
     CHECK_DRIVER(cuLibraryUnload(driver_library), CUDA_SUCCESS);
     CHECK_RUNTIME(cudaFree(device));
-    puts("PASS explicit Driver v1/v2 and Runtime kernel nodes, argument copies, dependencies and guarded replay");
+    puts("PASS explicit Driver v1/v2 and Runtime kernel nodes, packed executable updates, dependencies and guarded replay");
 }
 
 typedef struct {
@@ -216,14 +279,19 @@ static void test_function_replacement(const char *vector_cubin,
     CUdeviceptr a_address = (CUdeviceptr)(uintptr_t)device_a;
     CUdeviceptr b_address = (CUdeviceptr)(uintptr_t)device_b;
     CUdeviceptr source_address = (CUdeviceptr)(uintptr_t)device_source;
-    void *source_arguments[] = {
-        &a_address, &b_address, &source_address, (void *)&length
+    struct VectorAddParameters source = {a_address, b_address, source_address, length};
+    size_t source_size = VECTOR_ADD_PARAMETER_BYTES;
+    void *source_extra[] = {
+        CU_LAUNCH_PARAM_BUFFER_POINTER, &source,
+        CU_LAUNCH_PARAM_BUFFER_SIZE, &source_size,
+        CU_LAUNCH_PARAM_END
     };
     CHECK_RUNTIME(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     CHECK_DRIVER(cuLaunchKernel(vector_function, 1, 1, 1, Threads, 1, 1, 0,
-                                (CUstream)stream, source_arguments, NULL),
+                                (CUstream)stream, NULL, source_extra),
                  CUDA_SUCCESS);
     CHECK_RUNTIME(cudaStreamEndCapture(stream, &graph));
+    source = (struct VectorAddParameters){0};
     size_t node_count = 0;
     CHECK_RUNTIME(cudaGraphGetNodes(graph, NULL, &node_count));
     ASSERT(node_count == 1);

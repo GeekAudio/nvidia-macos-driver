@@ -22,6 +22,15 @@ enum nvk_cufft_rank3_layout {
     NVK_CUFFT_RANK3_PADDED_REAL,
 };
 
+struct nvk_cufft_embedded_layout {
+    uint64_t x_stride;
+    uint64_t y_stride;
+    uint64_t z_stride;
+    uint64_t batch_distance;
+    size_t span_bytes;
+    bool packed;
+};
+
 bool nvk_cufft_valid_length(int length);
 cufftResult nvk_cufft_checked_transform_geometry(
     int length, int batch, bool double_precision,
@@ -38,6 +47,10 @@ cufftResult nvk_cufft_validate_rank3_layout(
     const int *input_embed, int input_stride, int input_distance,
     const int *output_embed, int output_stride, int output_distance,
     enum nvk_cufft_rank3_layout *layout);
+cufftResult nvk_cufft_complex_embedded_layout(
+    int rank, const int *dimensions, const int *embed,
+    int stride, int distance, int batch, size_t element_bytes,
+    bool output, struct nvk_cufft_embedded_layout *layout);
 cufftResult nvk_cufft_estimate_many(
     int rank, const int *dimensions, const int *input_embed,
     int input_stride, int input_distance, const int *output_embed,

@@ -482,6 +482,7 @@ required_build_files=(
     cudnn_batchnorm
     cudnn_batchnorm_ex
     cudnn_batchnorm_training_mixed_gpu
+    cudnn_batchnorm_inference_mixed_gpu
     cudnn_norm
     cudnn_norm_backward
     cudnn_sdpa
@@ -500,6 +501,7 @@ required_build_files=(
     cuda_graph_node_set_params
     cuda_graph_exec_kernel_params
     cuda_graph_kernel_node_params_gpu
+    cuda_graph_kernel_node_params_runtime_gpu
     cuda_graph_exec_event_setters
     cuda_graph_node_enabled
     cuda_profiler_control
@@ -527,6 +529,7 @@ required_build_files=(
     cufft_rank3_real_cpu
     cufft_plan3d_real64_gpu
     cufft_plan3d_padded_gpu
+    cufft_embedded_complex_gpu
     cufft_rank3_real64_cpu
     cufft_estimate_cpu
     cudnn_op_tensor
@@ -961,6 +964,9 @@ copy_source cuda/tests/cuda_graph_mutation.c tests/cuda_graph_mutation.c
 copy_source cuda/tests/cuda_graph_node_set_params.c tests/cuda_graph_node_set_params.c
 copy_source cuda/tests/cuda_graph_exec_kernel_params.c tests/cuda_graph_exec_kernel_params.c
 copy_source cuda/tests/cuda_graph_kernel_node_params_gpu.c tests/cuda_graph_kernel_node_params_gpu.c
+copy_source cuda/tests/cuda_graph_kernel_node_params_runtime_gpu.cpp tests/cuda_graph_kernel_node_params_runtime_gpu.cpp
+copy_source cuda/tests/cuda_graph_kernel_node_params_runtime_host.c tests/cuda_graph_kernel_node_params_runtime_host.c
+copy_source cuda/tests/cuda_graph_runtime_kernel_node_params_official_abi.c tests/cuda_graph_runtime_kernel_node_params_official_abi.c
 copy_source cuda/tests/cuda_graph_exec_event_setters.c tests/cuda_graph_exec_event_setters.c
 copy_source cuda/tests/cuda_graph_node_enabled.c tests/cuda_graph_node_enabled.c
 copy_source cuda/tests/cuda_graph_exec_kernel_params_abi.c tests/cuda_graph_exec_kernel_params_abi.c
@@ -1061,6 +1067,7 @@ copy_source cuda/tests/cufft_plan3d_real_gpu.c tests/cufft_plan3d_real_gpu.c
 copy_source cuda/tests/cufft_rank3_real_cpu.c tests/cufft_rank3_real_cpu.c
 copy_source cuda/tests/cufft_plan3d_real64_gpu.c tests/cufft_plan3d_real64_gpu.c
 copy_source cuda/tests/cufft_plan3d_padded_gpu.c tests/cufft_plan3d_padded_gpu.c
+copy_source cuda/tests/cufft_embedded_complex_gpu.c tests/cufft_embedded_complex_gpu.c
 copy_source cuda/tests/cufft_rank3_real64_cpu.c tests/cufft_rank3_real64_cpu.c
 copy_source cuda/tests/cufft_rank3_real64_abi.c tests/cufft_rank3_real64_abi.c
 copy_source cuda/tests/cufft_plan_many64_abi.c tests/cufft_plan_many64_abi.c
@@ -1526,6 +1533,11 @@ copy_source cuda/tests/cudnn_pooling.c tests/cudnn_pooling.c
 copy_source cuda/tests/cudnn_batchnorm.c tests/cudnn_batchnorm.c
 copy_source cuda/tests/cudnn_batchnorm_ex.c tests/cudnn_batchnorm_ex.c
 copy_source cuda/tests/cudnn_batchnorm_training_mixed_gpu.c tests/cudnn_batchnorm_training_mixed_gpu.c
+copy_source cuda/tests/cudnn_batchnorm_inference_mixed_gpu.c tests/cudnn_batchnorm_inference_mixed_gpu.c
+copy_source cuda/tests/cudnn_batchnorm_inference_mixed_oracle.h tests/cudnn_batchnorm_inference_mixed_oracle.h
+copy_source cuda/tests/cudnn_batchnorm_inference_mixed_oracle_test.c tests/cudnn_batchnorm_inference_mixed_oracle_test.c
+copy_source cuda/tests/cudnn_batchnorm_inference_official_abi.c tests/cudnn_batchnorm_inference_official_abi.c
+copy_source cuda/tests/run_cudnn_batchnorm_inference_static_fixtures.sh tests/run_cudnn_batchnorm_inference_static_fixtures.sh
 for file in batchnorm_inference_f32_abi.h batchnorm_inference_f32.cu batchnorm_inference_f32.ptx batchnorm_inference_f32.sm_86.cubin \
     batchnorm_training_f32_abi.h batchnorm_training_f32.cu batchnorm_training_f32.ptx batchnorm_training_f32.sm_86.cubin \
     batchnorm_graph_f32_abi.h batchnorm_graph_f32.cu batchnorm_graph_f32.ptx batchnorm_graph_f32.sm_86.cubin; do
@@ -1538,7 +1550,7 @@ for file in curand_philox.cu curand_philox.ptx curand_philox.sm_86.cubin curand_
     copy_source "cuda/kernels/curand/$file" "cuda/kernels/curand/$file"
 done
 copy_source cuda/kernels/curand/rebuild.sh cuda/kernels/curand/rebuild.sh 755
-for fft_file in fft32_abi.h fft64_abi.h fft_kernels.cu fft_kernels.ptx fft_kernels.sm_86.cubin README.md; do
+for fft_file in fft32_abi.h fft64_abi.h fft_embedded_abi.h fft_kernels.cu fft_kernels.ptx fft_kernels.sm_86.cubin README.md; do
     copy_source "cuda/kernels/cufft/$fft_file" "cuda/kernels/cufft/$fft_file"
 done
 for fft_script in build_cubin.sh build_ptx.sh; do
@@ -2299,13 +2311,17 @@ for format in f32 f16 bf16; do
 done
 
 bn_fixture="$REPO_ROOT/cuda/kernels/cudnn/batchnorm_inference_f32"
-verify_nvptx_fixture "$bn_fixture.ptx" nvk_cudnn_batchnorm_inference_f32
-verify_sha256 "$bn_fixture.ptx" 307c6e37eee101e68f4088d338e4096b4151bfaa4a9d1e627a243f5f25aa7254
-verify_sha256 "$bn_fixture.sm_86.cubin" 4b2d47ab055738f8eed333ffdf3462edb7763144592ae5ac84940fd188d82ae2
-python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
-    --entry nvk_cudnn_batchnorm_inference_f32 --parameter-size 128 \
-    --ptx "$bn_fixture.ptx" --cubin "$bn_fixture.sm_86.cubin" ||
-    fail 'cuDNN batchnorm PTX/cubin ABI verification failed'
+verify_sha256 "$bn_fixture.ptx" 069269f6b56a66455506eb9fadc84dfacd2f5d2e11e6354d09bbc5b39f9c674a
+verify_sha256 "$bn_fixture.sm_86.cubin" a3342c934da48b8865630df805c90f3932a2935752de606a5a6dc83b446ecf80
+for bn_entry in nvk_cudnn_batchnorm_inference_f32 \
+                nvk_cudnn_batchnorm_inference_f16_v1 \
+                nvk_cudnn_batchnorm_inference_bf16_v1; do
+    verify_nvptx_fixture "$bn_fixture.ptx" "$bn_entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$bn_entry" --parameter-size 128 \
+        --ptx "$bn_fixture.ptx" --cubin "$bn_fixture.sm_86.cubin" ||
+        fail "cuDNN BatchNorm inference PTX/cubin ABI verification failed: $bn_entry"
+done
 
 bn_training_fixture="$REPO_ROOT/cuda/kernels/cudnn/batchnorm_training_f32"
 verify_sha256 "$bn_training_fixture.ptx" ea15f63eb22e5d692a4dfc09407c92df423dcd7a422819b490bc869d6f86bda6
@@ -3033,9 +3049,13 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --scalar-widths 8,8,4,4,4,4 \
     --ptx "$fft_fixture.ptx" --cubin "$fft_fixture.sm_86.cubin" ||
     fail 'cuFFT rank-3 FP64 Hermitian expansion PTX/cubin ABI verification failed'
-verify_sha256 "$fft_fixture.cu" 4cc26a8c1461509835a59fda85cdf9a9b61d16589cac45fa7e7252e8e2054182
-verify_sha256 "$fft_fixture.ptx" 11fc76ea3df7d7d644cced41dc4a4a5f7eefc38ec1eb1367ea2cf0fe00323357
-verify_sha256 "$fft_fixture.sm_86.cubin" 9e1420288b5593e664fd04d1962d5d1ada0f238dc636eafe4ab362ad57e0888a
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cufft_copy_embedded --parameter-size 72 \
+    --ptx "$fft_fixture.ptx" --cubin "$fft_fixture.sm_86.cubin" ||
+    fail 'cuFFT embedded transfer PTX/cubin ABI verification failed'
+verify_sha256 "$fft_fixture.cu" 873ea174beaa8cc1d24522b3ddcf48b4e610f334b541dfefe305e2d80e7814c6
+verify_sha256 "$fft_fixture.ptx" 3137fbc1923ab9078917e06f5821afc9cd85e33cf269fb3f18697599306b0669
+verify_sha256 "$fft_fixture.sm_86.cubin" a510bb0655568048877976585bfe25dc69747e3f79826e8527a3548cb93937cd
 op_tensor_fixture="$REPO_ROOT/cuda/kernels/cudnn/op_tensor_f32"
 verify_nvptx_fixture "$op_tensor_fixture.ptx" nvk_cudnn_op_tensor_f32
 verify_sha256 "$op_tensor_fixture.ptx" 9a8128187ed6c1dd7d170ba598f2db2c7875749cf8f5876aecbac3e37e76e567
@@ -3225,6 +3245,7 @@ From this extracted directory, run:
   ./bin/cuda_graph_exec_kernel_params ./cuda/kernels/vector_add.sm_86.cubin \
     ./cuda/kernels/legacy_argument_sizes.sm_86.cubin
   ./bin/cuda_graph_kernel_node_params_gpu ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/cuda_graph_kernel_node_params_runtime_gpu ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_graph_exec_event_setters
   ./bin/cuda_graph_node_enabled ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_profiler_control
@@ -3298,6 +3319,7 @@ From this extracted directory, run:
   ./bin/cufft_rank3_real_cpu
   ./bin/cufft_plan3d_real64_gpu
   ./bin/cufft_plan3d_padded_gpu
+  ./bin/cufft_embedded_complex_gpu
   ./bin/cufft_rank3_real64_cpu
   ./bin/cufft_estimate_cpu
   ./bin/cuda_kernel_trace_gpu ./cuda/kernels/vector_add.sm_86.cubin
@@ -3350,6 +3372,7 @@ From this extracted directory, run:
   ./bin/cudnn_dropout
   ./bin/cudnn_batchnorm_ex
   ./bin/cudnn_batchnorm_training_mixed_gpu
+  ./bin/cudnn_batchnorm_inference_mixed_gpu
   ./bin/cudnn_convolution_bias_activation
   ./bin/host_register ./cuda/kernels/vector_add.sm_86.cubin
 
@@ -3912,6 +3935,7 @@ for relative_file in \
     bin/cuda_graph_node_set_params \
     bin/cuda_graph_exec_kernel_params \
     bin/cuda_graph_kernel_node_params_gpu \
+    bin/cuda_graph_kernel_node_params_runtime_gpu \
     bin/cuda_graph_exec_event_setters \
     bin/cuda_graph_node_enabled \
     bin/cuda_profiler_control \
@@ -4410,6 +4434,7 @@ for relative_file in \
     bin/cudnn_dropout \
     bin/cudnn_batchnorm_ex \
     bin/cudnn_batchnorm_training_mixed_gpu \
+    bin/cudnn_batchnorm_inference_mixed_gpu \
     bin/cudnn_convolution_bias_activation \
     include/cudnn_graph.h \
     include/cudnn_backend.h \
@@ -4455,6 +4480,9 @@ for relative_file in \
     tests/cuda_graph_node_set_params.c \
     tests/cuda_graph_exec_kernel_params.c \
     tests/cuda_graph_kernel_node_params_gpu.c \
+    tests/cuda_graph_kernel_node_params_runtime_gpu.cpp \
+    tests/cuda_graph_kernel_node_params_runtime_host.c \
+    tests/cuda_graph_runtime_kernel_node_params_official_abi.c \
     tests/cuda_graph_exec_event_setters.c \
     tests/cuda_graph_node_enabled.c \
     tests/cuda_graph_exec_kernel_params_abi.c \
@@ -4762,6 +4790,11 @@ for relative_file in \
     tests/cudnn_batchnorm.c \
     tests/cudnn_batchnorm_ex.c \
     tests/cudnn_batchnorm_training_mixed_gpu.c \
+    tests/cudnn_batchnorm_inference_mixed_gpu.c \
+    tests/cudnn_batchnorm_inference_mixed_oracle.h \
+    tests/cudnn_batchnorm_inference_mixed_oracle_test.c \
+    tests/cudnn_batchnorm_inference_official_abi.c \
+    tests/run_cudnn_batchnorm_inference_static_fixtures.sh \
     cuda/kernels/cudnn/batchnorm_inference_f32.cu \
     cuda/kernels/cudnn/batchnorm_inference_f32.ptx \
     cuda/kernels/cudnn/batchnorm_inference_f32.sm_86.cubin \
@@ -4798,6 +4831,7 @@ for relative_file in \
     bin/cufft_rank3_real_cpu \
     bin/cufft_plan3d_real64_gpu \
     bin/cufft_plan3d_padded_gpu \
+    bin/cufft_embedded_complex_gpu \
     bin/cufft_rank3_real64_cpu \
     bin/cufft_estimate_cpu \
     tests/fft_double.c \
@@ -4817,12 +4851,14 @@ for relative_file in \
     tests/cufft_rank3_real_cpu.c \
     tests/cufft_plan3d_real64_gpu.c \
     tests/cufft_plan3d_padded_gpu.c \
+    tests/cufft_embedded_complex_gpu.c \
     tests/cufft_rank3_real64_cpu.c \
     tests/cufft_rank3_real64_abi.c \
     tests/cufft_plan_many64_abi.c \
     tests/cufft_plan_many64_gpu.c \
     include/cufftXt.h \
     cuda/kernels/cufft/fft64_abi.h \
+    cuda/kernels/cufft/fft_embedded_abi.h \
     bin/cudnn_op_tensor \
     bin/cudnn_tensor_utilities \
     tests/cudnn_op_tensor.c \

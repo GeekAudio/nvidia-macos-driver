@@ -69,6 +69,8 @@ static inline uint32_t nvk_graph_memset_pattern(unsigned int value,
 typedef struct {
     CUfunction function;
     const void *identity;
+    const void *runtime_function_token;
+    NvkCudaGraphRuntimeFunctionKind runtime_function_kind;
     unsigned grid[3], block[3], shared;
     size_t parameter_count;
 } CudaGraphKernel;
@@ -97,6 +99,7 @@ CUresult nvk_cuda_graph_validate_replace(CUgraph target,
                                          bool update_existing,
                                          const void *owner_key);
 CudaGraphReplayPhase nvk_graph_replay_phase(void);
+NvkCudaGraphRuntimeFunctionToken nvk_graph_runtime_function_token_current(void);
 CUresult nvk_graph_capture_target(CUcontext context, CUstream stream,
                                   CudaCaptureStream **target);
 CUgraph nvk_graph_capture_owner(const CudaCaptureStream *target);

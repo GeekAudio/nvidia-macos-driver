@@ -1153,6 +1153,10 @@ cudaError_t CUDARTAPI cudaGraphAddKernelNode(
     cudaGraphNode_t *node, cudaGraph_t graph,
     const cudaGraphNode_t *dependencies, size_t count,
     const struct cudaKernelNodeParams *params);
+cudaError_t CUDARTAPI cudaGraphKernelNodeGetParams(
+    cudaGraphNode_t node, struct cudaKernelNodeParams *params);
+cudaError_t CUDARTAPI cudaGraphKernelNodeSetParams(
+    cudaGraphNode_t node, const struct cudaKernelNodeParams *params);
 cudaError_t CUDARTAPI cudaGraphAddEmptyNode(cudaGraphNode_t *node, cudaGraph_t graph,
                                             const cudaGraphNode_t *dependencies, size_t count);
 cudaError_t CUDARTAPI cudaGraphAddMemsetNode(

@@ -42,6 +42,11 @@ CUresult nvkCuRuntimeEnsureMapHost(void);
 cudaError_t nvkCudaRuntimeWithFunction(const void *host_function,
                                        cudaError_t (*operation)(CUfunction, void *),
                                        void *data);
+cudaError_t nvkCudaRuntimeWithFunctionEx(
+    const void *host_function,
+    cudaError_t (*operation)(CUfunction,
+                             NvkCudaGraphRuntimeFunctionKind, void *),
+    void *data);
 cudaError_t nvkCudaRuntimeWithGlobal(
     const void *host_variable,
     cudaError_t (*operation)(CUdeviceptr address, size_t size, void *data),

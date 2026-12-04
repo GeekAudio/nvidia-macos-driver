@@ -6759,8 +6759,12 @@ static CUresult cu_launch_kernel_impl(
         size_t sizes[CUDA_KERNEL_MAX_PARAMETERS];
         for (uint32_t i = 0; i < live_function->parameter_count; ++i)
             sizes[i] = live_function->parameters[i].size;
+        const NvkCudaGraphRuntimeFunctionToken runtime_token =
+            nvk_graph_runtime_function_token_current();
         const CudaGraphKernel kernel = {
             .function = function, .identity = live_function->graph_identity,
+            .runtime_function_token = runtime_token.token,
+            .runtime_function_kind = runtime_token.kind,
             .grid = {grid_x, grid_y, grid_z}, .block = {block_x, block_y, block_z},
             .shared = shared_memory_bytes, .parameter_count = live_function->parameter_count
         };

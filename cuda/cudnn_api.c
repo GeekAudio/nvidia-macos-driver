@@ -198,6 +198,8 @@ struct cudnnContext {
   CUfunction resample_functions[2][3];
   CUmodule bn_inference_module;
   CUfunction bn_inference_function;
+  CUfunction bn_inference_f16_function;
+  CUfunction bn_inference_bf16_function;
   CUmodule bn_training_module;
   CUfunction bn_training_function;
   CUfunction bn_training_f16_function;
@@ -3849,6 +3851,36 @@ static cudnnStatus_t ensure_bn_inference_state(cudnnHandle_t handle) {
                             path, "nvk_cudnn_batchnorm_inference_f32", 0);
 }
 
+static cudnnStatus_t ensure_bn_inference_typed_state(
+    cudnnHandle_t handle, cudnnDataType_t data_type, CUfunction *function) {
+  cudnnStatus_t status = ensure_bn_inference_state(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (data_type == CUDNN_DATA_FLOAT) {
+    *function = handle->bn_inference_function;
+    return CUDNN_STATUS_SUCCESS;
+  }
+  CUfunction *cached = NULL;
+  const char *entry = NULL;
+  if (data_type == CUDNN_DATA_HALF) {
+    cached = &handle->bn_inference_f16_function;
+    entry = "nvk_cudnn_batchnorm_inference_f16_v1";
+  } else if (data_type == CUDNN_DATA_BFLOAT16) {
+    cached = &handle->bn_inference_bf16_function;
+    entry = "nvk_cudnn_batchnorm_inference_bf16_v1";
+  } else {
+    return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+  }
+  if (!*cached) {
+    CUresult result = cuModuleGetFunction(cached, handle->bn_inference_module,
+                                          entry);
+    if (result != CUDA_SUCCESS)
+      return map_driver_error(result);
+  }
+  *function = *cached;
+  return CUDNN_STATUS_SUCCESS;
+}
+
 cudnnStatus_t nvk_cudnn_batchnorm_training_prepare(cudnnHandle_t candidate) {
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
@@ -4835,8 +4867,20 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardInference(
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (xd->data_type != CUDNN_DATA_FLOAT || yd->data_type != CUDNN_DATA_FLOAT ||
-      param->data_type != CUDNN_DATA_FLOAT) {
+  uint32_t storage_type;
+  if (xd->data_type == CUDNN_DATA_FLOAT &&
+      yd->data_type == CUDNN_DATA_FLOAT &&
+      param->data_type == CUDNN_DATA_FLOAT) {
+    storage_type = NVK_GEMM_TYPE_F32;
+  } else if (xd->data_type == CUDNN_DATA_HALF &&
+             yd->data_type == CUDNN_DATA_HALF &&
+             param->data_type == CUDNN_DATA_FLOAT) {
+    storage_type = NVK_GEMM_TYPE_F16;
+  } else if (xd->data_type == CUDNN_DATA_BFLOAT16 &&
+             yd->data_type == CUDNN_DATA_BFLOAT16 &&
+             param->data_type == CUDNN_DATA_BFLOAT16) {
+    storage_type = NVK_GEMM_TYPE_BF16;
+  } else {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
@@ -4852,9 +4896,14 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardInference(
     goto done;
 
   const void *buffers[] = {x, y, scale, bias, mean, variance};
+  const cudnnTensorDescriptor_t buffer_descs[] = {
+      xd, yd, param, param, param, param};
   const size_t spans[] = {x_span, y_span, param_span, param_span, param_span, param_span};
   for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); ++i) {
-    if (!buffers[i] || (uintptr_t)buffers[i] % sizeof(float)) {
+    const size_t alignment =
+        nvk_cudnn_float_storage_bytes(buffer_descs[i]->data_type);
+    if (!buffers[i] || alignment == 0 ||
+        (uintptr_t)buffers[i] % alignment) {
       status = CUDNN_STATUS_BAD_PARAM;
       goto done;
     }
@@ -4867,13 +4916,14 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardInference(
       goto done;
     }
   }
-  status = ensure_bn_inference_state(handle);
+  CUfunction function = NULL;
+  status = ensure_bn_inference_typed_state(handle, xd->data_type, &function);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   nvk_cudnn_bn_inference_params p = {
       .x = (uintptr_t)x, .y = (uintptr_t)y, .scale = (uintptr_t)scale,
       .bias = (uintptr_t)bias, .mean = (uintptr_t)mean, .variance = (uintptr_t)variance,
-      .epsilon = (float)epsilon};
+      .epsilon = (float)epsilon, .storage_type = storage_type};
   memcpy(&p.alpha, alpha, sizeof(p.alpha));
   memcpy(&p.beta, beta, sizeof(p.beta));
   tensor_copy_dimensions(xd, p.dimensions);
@@ -4884,7 +4934,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardInference(
     p.parameter_stride[2] = p.parameter_stride[3] = 0;
   uint64_t count = (uint64_t)xd->n * xd->c * xd->h * xd->w;
   void *args[] = {&p};
-  status = map_driver_error(cuLaunchKernel(handle->bn_inference_function,
+  status = map_driver_error(cuLaunchKernel(function,
       (unsigned)((count + 127) / 128), 1, 1, 128, 1, 1, 0,
       (CUstream)handle->stream, args, NULL));
 done:

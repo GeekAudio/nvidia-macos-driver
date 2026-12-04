@@ -21,6 +21,7 @@ static int callback_under_driver_lock;
 static struct CudaVkKernelTraceInfo pending_info;
 static bool pending_info_valid;
 static struct CudaVkKernelTraceRecord completed_record;
+static NvkCudaGraphRuntimeFunctionToken current_runtime_function_token;
 
 static int
 check(bool condition, const char *message)
@@ -29,6 +30,23 @@ check(bool condition, const char *message)
         return 1;
     fprintf(stderr, "FAIL %s\n", message);
     return 0;
+}
+
+void nvkCudaGraphRuntimeFunctionScopeEnter(
+    const void *token, NvkCudaGraphRuntimeFunctionKind kind,
+    NvkCudaGraphRuntimeFunctionToken *previous)
+{
+    if (previous)
+        *previous = current_runtime_function_token;
+    current_runtime_function_token =
+        (NvkCudaGraphRuntimeFunctionToken){token, kind};
+}
+
+void nvkCudaGraphRuntimeFunctionScopeLeave(
+    const NvkCudaGraphRuntimeFunctionToken *previous)
+{
+    current_runtime_function_token = previous ? *previous
+        : (NvkCudaGraphRuntimeFunctionToken){0};
 }
 
 /* CPU dispatch seam: runtime_launch.c is production source. This Driver entry

@@ -1486,15 +1486,21 @@ static CUDA_KERNEL_NODE_PARAMS_v2 runtime_graph_kernel_params(
     };
 }
 
-static cudaError_t add_runtime_graph_kernel_node(CUfunction function,
-                                                 void *opaque)
+static cudaError_t add_runtime_graph_kernel_node(
+    CUfunction function, NvkCudaGraphRuntimeFunctionKind function_kind,
+    void *opaque)
 {
     struct RuntimeGraphKernelNodeAdd *operation = opaque;
     const CUDA_KERNEL_NODE_PARAMS_v2 driver_params =
         runtime_graph_kernel_params(function, &operation->params);
-    return from_driver(cuGraphAddKernelNode_v2(
+    NvkCudaGraphRuntimeFunctionToken previous = {0};
+    nvkCudaGraphRuntimeFunctionScopeEnter(operation->params.func,
+                                          function_kind, &previous);
+    CUresult result = cuGraphAddKernelNode_v2(
         operation->node, operation->graph, operation->dependencies,
-        operation->count, &driver_params));
+        operation->count, &driver_params);
+    nvkCudaGraphRuntimeFunctionScopeLeave(&previous);
+    return from_driver(result);
 }
 
 cudaError_t CUDARTAPI cudaGraphAddKernelNode(
@@ -1511,9 +1517,103 @@ cudaError_t CUDARTAPI cudaGraphAddKernelNode(
         .count = count
     };
     memcpy(&operation.params, candidate, sizeof(operation.params));
-    return nvkCudaRuntimeWithFunction(operation.params.func,
-                                      add_runtime_graph_kernel_node,
-                                      &operation);
+    return nvkCudaRuntimeWithFunctionEx(operation.params.func,
+                                        add_runtime_graph_kernel_node,
+                                        &operation);
+}
+
+cudaError_t CUDARTAPI cudaGraphKernelNodeGetParams(
+    cudaGraphNode_t node, struct cudaKernelNodeParams *candidate)
+{
+    if (!candidate)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+
+    CUDA_KERNEL_NODE_PARAMS_v2 driver_params = {0};
+    CUresult result = cuGraphKernelNodeGetParams_v2(node, &driver_params);
+    if (result != CUDA_SUCCESS)
+        return remember_error(from_driver(result));
+
+    NvkCudaGraphRuntimeFunctionToken runtime_token = {0};
+    result = nvkCudaGraphRuntimeNodeGetFunctionToken(node, &runtime_token);
+    if (result != CUDA_SUCCESS)
+        return remember_error(from_driver(result));
+
+    void *function = (void *)driver_params.func;
+    if (runtime_token.kind == NVK_CUDA_GRAPH_RUNTIME_FUNCTION_HOST ||
+        runtime_token.kind == NVK_CUDA_GRAPH_RUNTIME_FUNCTION_KERNEL) {
+        if (!runtime_token.token)
+            return remember_error(cudaErrorInvalidDeviceFunction);
+        function = (void *)runtime_token.token;
+    } else if (runtime_token.kind != NVK_CUDA_GRAPH_RUNTIME_FUNCTION_NONE) {
+        return remember_error(cudaErrorInvalidDeviceFunction);
+    }
+
+    struct cudaKernelNodeParams params = {
+        .func = function,
+        .gridDim = { driver_params.gridDimX, driver_params.gridDimY,
+                     driver_params.gridDimZ },
+        .blockDim = { driver_params.blockDimX, driver_params.blockDimY,
+                      driver_params.blockDimZ },
+        .sharedMemBytes = driver_params.sharedMemBytes,
+        .kernelParams = driver_params.kernelParams,
+        .extra = driver_params.extra
+    };
+    memcpy(candidate, &params, sizeof(params));
+    return remember_error(cudaSuccess);
+}
+
+struct RuntimeGraphKernelNodeSet {
+    cudaGraphNode_t node;
+    struct cudaKernelNodeParams params;
+};
+
+static cudaError_t set_runtime_graph_kernel_node(
+    CUfunction function, NvkCudaGraphRuntimeFunctionKind function_kind,
+    void *opaque)
+{
+    struct RuntimeGraphKernelNodeSet *operation = opaque;
+    const CUDA_KERNEL_NODE_PARAMS_v2 driver_params =
+        runtime_graph_kernel_params(function, &operation->params);
+    NvkCudaGraphRuntimeFunctionToken previous = {0};
+    nvkCudaGraphRuntimeFunctionScopeEnter(operation->params.func,
+                                          function_kind, &previous);
+    CUresult result = cuGraphKernelNodeSetParams_v2(operation->node,
+                                                    &driver_params);
+    nvkCudaGraphRuntimeFunctionScopeLeave(&previous);
+    return from_driver(result);
+}
+
+cudaError_t CUDARTAPI cudaGraphKernelNodeSetParams(
+    cudaGraphNode_t node, const struct cudaKernelNodeParams *candidate)
+{
+    if (!candidate || !candidate->func)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+
+    struct RuntimeGraphKernelNodeSet operation = {
+        .node = node
+    };
+    memcpy(&operation.params, candidate, sizeof(operation.params));
+    CUfunction function = (CUfunction)operation.params.func;
+    CUmodule module = NULL;
+    CUresult result = cuFuncGetModule(&module, function);
+    /* Preserve direct CUfunction handles accepted by the Runtime bridge,
+     * while letting host stubs and cudaKernel_t continue through Runtime
+     * registration/library resolution. */
+    if (result == CUDA_SUCCESS)
+        return remember_error(set_runtime_graph_kernel_node(
+            function, NVK_CUDA_GRAPH_RUNTIME_FUNCTION_NONE, &operation));
+    if (result != CUDA_ERROR_NOT_FOUND && result != CUDA_ERROR_INVALID_HANDLE &&
+        result != CUDA_ERROR_INVALID_VALUE)
+        return remember_error(from_driver(result));
+    return nvkCudaRuntimeWithFunctionEx(operation.params.func,
+                                        set_runtime_graph_kernel_node,
+                                        &operation);
 }
 
 cudaError_t CUDARTAPI cudaGraphAddEmptyNode(cudaGraphNode_t *node, cudaGraph_t graph,
@@ -1811,14 +1911,20 @@ struct RuntimeGraphKernelNodeUpdate {
     struct cudaKernelNodeParams params;
 };
 
-static cudaError_t update_runtime_graph_kernel_node(CUfunction function,
-                                                    void *opaque)
+static cudaError_t update_runtime_graph_kernel_node(
+    CUfunction function, NvkCudaGraphRuntimeFunctionKind function_kind,
+    void *opaque)
 {
     struct RuntimeGraphKernelNodeUpdate *operation = opaque;
     const CUDA_KERNEL_NODE_PARAMS_v2 driver_params =
         runtime_graph_kernel_params(function, &operation->params);
-    return from_driver(cuGraphExecKernelNodeSetParams_v2(
-        operation->exec, operation->node, &driver_params));
+    NvkCudaGraphRuntimeFunctionToken previous = {0};
+    nvkCudaGraphRuntimeFunctionScopeEnter(operation->params.func,
+                                          function_kind, &previous);
+    CUresult result = cuGraphExecKernelNodeSetParams_v2(
+        operation->exec, operation->node, &driver_params);
+    nvkCudaGraphRuntimeFunctionScopeLeave(&previous);
+    return from_driver(result);
 }
 
 cudaError_t CUDARTAPI cudaGraphExecKernelNodeSetParams(
@@ -1838,14 +1944,17 @@ cudaError_t CUDARTAPI cudaGraphExecKernelNodeSetParams(
     CUfunction function = (CUfunction)operation.params.func;
     CUmodule module = NULL;
     CUresult result = cuFuncGetModule(&module, function);
-    /* Preserve direct CUfunction handles accepted by the existing Runtime ABI. */
-    if (result != CUDA_ERROR_NOT_FOUND)
-        return remember_error(result == CUDA_SUCCESS
-            ? update_runtime_graph_kernel_node(function, &operation)
-            : from_driver(result));
-    return nvkCudaRuntimeWithFunction(operation.params.func,
-                                      update_runtime_graph_kernel_node,
-                                      &operation);
+    /* Preserve direct CUfunction handles accepted by the existing Runtime
+     * bridge, while allowing host stubs and cudaKernel_t through resolution. */
+    if (result == CUDA_SUCCESS)
+        return remember_error(update_runtime_graph_kernel_node(
+            function, NVK_CUDA_GRAPH_RUNTIME_FUNCTION_NONE, &operation));
+    if (result != CUDA_ERROR_NOT_FOUND && result != CUDA_ERROR_INVALID_HANDLE &&
+        result != CUDA_ERROR_INVALID_VALUE)
+        return remember_error(from_driver(result));
+    return nvkCudaRuntimeWithFunctionEx(operation.params.func,
+                                        update_runtime_graph_kernel_node,
+                                        &operation);
 }
 
 cudaError_t CUDARTAPI cudaGraphExecChildGraphNodeSetParams(

@@ -495,11 +495,14 @@ run_rank2_c2c(int nx, int ny, int batches, int creator, cudaStream_t stream)
     if (creator == 0) {
         int inembed[] = {nx, ny};
         int onembed[] = {nx, ny};
-        cufftHandle unsupported = -1;
-        if (cufftPlanMany(&unsupported, 2, dimensions, inembed, 2,
-                          nx * ny, onembed, 1, nx * ny, CUFFT_C2C,
-                          batches) != CUFFT_NOT_SUPPORTED || unsupported != 0) {
-            fputs("rank-2 non-contiguous PlanMany layout was accepted\n",
+        cufftHandle overlapping = -1;
+        const cufftResult overlap_status = cufftPlanMany(
+            &overlapping, 2, dimensions, inembed, 1, nx * ny,
+            onembed, 2, 2, CUFFT_C2C, batches);
+        if (overlap_status != CUFFT_NOT_SUPPORTED || overlapping != 0) {
+            if (overlap_status == CUFFT_SUCCESS)
+                (void)cufftDestroy(overlapping);
+            fputs("rank-2 PlanMany did not reject overlapping output batches\n",
                   stderr);
             goto cleanup;
         }

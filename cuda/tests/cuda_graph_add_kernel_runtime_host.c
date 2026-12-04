@@ -18,6 +18,8 @@ static cudaGraph_t observed_graph;
 static cudaGraphNode_t observed_dependency;
 static size_t observed_dependency_count;
 static unsigned int runtime_context_init_calls;
+static NvkCudaGraphRuntimeFunctionToken current_runtime_token;
+static NvkCudaGraphRuntimeFunctionToken observed_runtime_token;
 
 static int check(int condition, const char *label)
 {
@@ -38,6 +40,7 @@ CUresult cuGraphAddKernelNode_v2(CUgraphNode *node, CUgraph graph,
     observed_dependency = count ? dependencies[0] : NULL;
     observed_dependency_count = count;
     observed = *params;
+    observed_runtime_token = current_runtime_token;
     *node = expected_driver_node;
     ++driver_calls;
     return CUDA_SUCCESS;
@@ -107,6 +110,51 @@ cudaError_t nvkCudaRuntimeWithFunction(
     return operation(expected_runtime_resolved_function, data);
 }
 
+struct RuntimeFunctionExAdapter {
+    cudaError_t (*operation)(CUfunction,
+                             NvkCudaGraphRuntimeFunctionKind, void *);
+    void *data;
+};
+
+static cudaError_t runtime_function_ex_adapter(CUfunction function, void *opaque)
+{
+    struct RuntimeFunctionExAdapter *adapter = opaque;
+    return adapter->operation(function, NVK_CUDA_GRAPH_RUNTIME_FUNCTION_HOST,
+                              adapter->data);
+}
+
+cudaError_t nvkCudaRuntimeWithFunctionEx(
+    const void *host_function,
+    cudaError_t (*operation)(CUfunction,
+                             NvkCudaGraphRuntimeFunctionKind, void *),
+    void *data)
+{
+    struct RuntimeFunctionExAdapter adapter = {
+        .operation = operation,
+        .data = data
+    };
+    if (!operation)
+        return cudaErrorInvalidValue;
+    return nvkCudaRuntimeWithFunction(host_function,
+                                      runtime_function_ex_adapter, &adapter);
+}
+
+void nvkCudaGraphRuntimeFunctionScopeEnter(
+    const void *token, NvkCudaGraphRuntimeFunctionKind kind,
+    NvkCudaGraphRuntimeFunctionToken *previous)
+{
+    if (previous)
+        *previous = current_runtime_token;
+    current_runtime_token = (NvkCudaGraphRuntimeFunctionToken){token, kind};
+}
+
+void nvkCudaGraphRuntimeFunctionScopeLeave(
+    const NvkCudaGraphRuntimeFunctionToken *previous)
+{
+    current_runtime_token = previous ? *previous
+        : (NvkCudaGraphRuntimeFunctionToken){0};
+}
+
 int main(void)
 {
     int passed = 1;
@@ -135,6 +183,10 @@ int main(void)
                     "Runtime forwards graph and dependency handles");
     passed &= check(observed.func == expected_runtime_resolved_function,
                     "Runtime resolves the entry function before Driver dispatch");
+    passed &= check(observed_runtime_token.token == expected_runtime_host_function &&
+                        observed_runtime_token.kind ==
+                            NVK_CUDA_GRAPH_RUNTIME_FUNCTION_HOST,
+                    "Runtime add scopes the original host symbol around Driver creation");
     passed &= check(observed.gridDimX == 2 && observed.gridDimY == 3 &&
                         observed.gridDimZ == 4 && observed.blockDimX == 8 &&
                         observed.blockDimY == 16 && observed.blockDimZ == 2,

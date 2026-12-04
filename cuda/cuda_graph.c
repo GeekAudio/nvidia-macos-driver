@@ -129,6 +129,7 @@ static size_t active_captures;
 static _Thread_local CUstreamCaptureMode thread_mode;
 static _Thread_local const void *capture_thread;
 static _Thread_local CudaGraphReplayPhase replay_phase;
+static _Thread_local NvkCudaGraphRuntimeFunctionToken runtime_function_token;
 static DeferredUserObjectLease *deferred_user_object_leases;
 
 /* Nested graph traversal is recursive. Bound it before allocating or walking
@@ -1723,9 +1724,13 @@ static CUresult graph_add_kernel_node(
         free(packed_arguments);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
+    const NvkCudaGraphRuntimeFunctionToken runtime_token =
+        nvk_graph_runtime_function_token_current();
     node->command.kernel = (CudaGraphKernel){
         .function = function,
         .identity = identity,
+        .runtime_function_token = runtime_token.token,
+        .runtime_function_kind = runtime_token.kind,
         .grid = { grid_x, grid_y, grid_z },
         .block = { block_x, block_y, block_z },
         .shared = shared_memory_bytes,
@@ -2504,6 +2509,49 @@ static CUresult locate_graph_node(CUgraphNode handle, CUgraph *graph_out,
 static CUresult get_graph_node(CUgraphNode handle, GraphNode **out)
 {
     return locate_graph_node(handle, NULL, NULL, out);
+}
+
+void nvkCudaGraphRuntimeFunctionScopeEnter(
+    const void *token, NvkCudaGraphRuntimeFunctionKind kind,
+    NvkCudaGraphRuntimeFunctionToken *previous)
+{
+    if (previous)
+        *previous = runtime_function_token;
+    runtime_function_token = (NvkCudaGraphRuntimeFunctionToken){
+        .token = token,
+        .kind = kind
+    };
+}
+
+void nvkCudaGraphRuntimeFunctionScopeLeave(
+    const NvkCudaGraphRuntimeFunctionToken *previous)
+{
+    runtime_function_token = previous ? *previous
+        : (NvkCudaGraphRuntimeFunctionToken){0};
+}
+
+NvkCudaGraphRuntimeFunctionToken nvk_graph_runtime_function_token_current(void)
+{
+    return runtime_function_token;
+}
+
+CUresult nvkCudaGraphRuntimeNodeGetFunctionToken(
+    CUgraphNode handle, NvkCudaGraphRuntimeFunctionToken *token)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!token)
+        return CUDA_ERROR_INVALID_VALUE;
+    GraphNode *node = NULL;
+    CUresult result = get_graph_node(handle, &node);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (node->type != CU_GRAPH_NODE_TYPE_KERNEL)
+        return CUDA_ERROR_INVALID_VALUE;
+    *token = (NvkCudaGraphRuntimeFunctionToken){
+        .token = node->command.kernel.runtime_function_token,
+        .kind = node->command.kernel.runtime_function_kind
+    };
+    return CUDA_SUCCESS;
 }
 
 static CUresult query_node_edges(CUgraphNode handle, bool dependents,
@@ -4029,6 +4077,10 @@ static CUresult graph_exec_kernel_node_set_params(
     replacement->command.kernel.block[1] = block_y;
     replacement->command.kernel.block[2] = block_z;
     replacement->command.kernel.shared = shared_memory_bytes;
+    const NvkCudaGraphRuntimeFunctionToken runtime_token =
+        nvk_graph_runtime_function_token_current();
+    replacement->command.kernel.runtime_function_token = runtime_token.token;
+    replacement->command.kernel.runtime_function_kind = runtime_token.kind;
     set_node_extra_options(replacement);
 
     /* NVK consumes pParams synchronously while recording vkCmdCuLaunchKernelNVX:
@@ -4208,6 +4260,10 @@ static CUresult graph_kernel_node_set_params(
     replacement->command.kernel.block[1] = block_y;
     replacement->command.kernel.block[2] = block_z;
     replacement->command.kernel.shared = shared_memory_bytes;
+    const NvkCudaGraphRuntimeFunctionToken runtime_token =
+        nvk_graph_runtime_function_token_current();
+    replacement->command.kernel.runtime_function_token = runtime_token.token;
+    replacement->command.kernel.runtime_function_kind = runtime_token.kind;
     set_node_extra_options(replacement);
 
     /* Graph snapshots share immutable nodes. Replacing the source slot drops

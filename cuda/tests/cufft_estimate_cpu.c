@@ -46,11 +46,12 @@ int main(void)
     int real_out_embed[] = {5};
     int two_dim[] = {2, 3};
     int two_embed[] = {2, 3};
-    int padded_two_embed[] = {3, 3};
+    int padded_two_embed[] = {2, 4};
     int three_dim[] = {2, 3, 4};
     int three_embed[] = {2, 3, 4};
     int three_half_embed[] = {2, 3, 3};
     int three_padded_embed[] = {2, 3, 6};
+    int huge_embed[] = {2, INT_MAX, INT_MAX};
     int too_large[] = {65536};
 
     CHECK(cufftEstimate1d(8, CUFFT_C2C, 2, &work_size),
@@ -81,9 +82,18 @@ int main(void)
     CHECK(cufftEstimateMany(2, two_dim, two_embed, 1, 6,
                                    two_embed, 1, 6, CUFFT_C2C, 2,
                                    &work_size), CUFFT_SUCCESS, 288, "EstimateMany rank2 packed batch");
-    CHECK(cufftEstimateMany(2, two_dim, padded_two_embed, 1, 6,
-                                   two_embed, 1, 6, CUFFT_C2C, 1,
-                                   &work_size), CUFFT_NOT_SUPPORTED, 0, "EstimateMany rank2 padded layout rejected");
+    CHECK(cufftEstimateMany(2, two_dim, padded_two_embed, 2, 16,
+                           two_embed, 2, 1, CUFFT_C2C, 2,
+                           &work_size), CUFFT_SUCCESS, 288, "EstimateMany rank2 pitched and interleaved");
+    CHECK(cufftEstimateMany(3, three_dim, three_embed, 2, 1,
+                           three_embed, 2, 1, CUFFT_Z2Z, 2,
+                           &work_size), CUFFT_SUCCESS, 2304, "EstimateMany rank3 interleaved");
+    CHECK(cufftEstimateMany(3, three_dim, three_embed, 2, 1,
+                           three_embed, 2, 2, CUFFT_Z2Z, 2,
+                           &work_size), CUFFT_NOT_SUPPORTED, 0, "EstimateMany rank3 overlapping output rejected");
+    CHECK(cufftEstimateMany(3, three_dim, huge_embed, INT_MAX, 24,
+                           three_embed, 1, 24, CUFFT_Z2Z, 2,
+                           &work_size), CUFFT_INVALID_SIZE, 0, "EstimateMany rank3 pitch overflow");
 
     CHECK(cufftEstimateMany(3, three_dim, three_embed, 1, 24,
                                    three_embed, 1, 24, CUFFT_C2C, 2,

@@ -1,5 +1,6 @@
 #include "fft32_abi.h"
 #include "fft64_abi.h"
+#include "fft_embedded_abi.h"
 
 #include <stdint.h>
 
@@ -583,4 +584,115 @@ extern "C" __global__ void nvk_cufft_permute3d_z(
         (input_coordinate[0] * y + input_coordinate[1]) * z +
         input_coordinate[2];
     output[index] = input[input_index];
+}
+
+/* Checked element-index arithmetic keeps malformed or oversized launch
+ * parameters from wrapping into another part of either allocation. */
+static __device__ bool nvk_cufft_copy_mul_u64(
+    uint64_t left, uint64_t right, uint64_t *result)
+{
+    if (left != 0 && right > UINT64_MAX / left)
+        return false;
+    *result = left * right;
+    return true;
+}
+
+static __device__ bool nvk_cufft_copy_add_u64(
+    uint64_t left, uint64_t right, uint64_t *result)
+{
+    if (right > UINT64_MAX - left)
+        return false;
+    *result = left + right;
+    return true;
+}
+
+/* Copy a logical [batch][x][y][z] box between an arbitrary element-strided
+ * embedded layout and a dense row-major buffer. Each element is 1, 2, or 4
+ * uint32 words; scalar word accesses require only uint32 alignment, not a
+ * 16-byte vector alignment. The grid-stride loop and all logical indices are
+ * 64-bit so a uint32 batch count cannot wrap the launch index. */
+extern "C" __global__ void nvk_cufft_copy_embedded(
+    const nvk_cufft_copy_embedded_params params)
+{
+    if (params.nx == 0 || params.ny == 0 || params.nz == 0 ||
+        params.count == 0 ||
+        (params.words != 1 && params.words != 2 && params.words != 4) ||
+        params.to_dense > 1)
+        return;
+
+    uint64_t plane_size;
+    uint64_t volume;
+    uint64_t total;
+    if (!nvk_cufft_copy_mul_u64(params.ny, params.nz, &plane_size) ||
+        !nvk_cufft_copy_mul_u64(params.nx, plane_size, &volume) ||
+        !nvk_cufft_copy_mul_u64(params.count, volume, &total))
+        return;
+
+    const uint64_t first = (uint64_t)blockIdx.x * (uint64_t)blockDim.x +
+                           (uint64_t)threadIdx.x;
+    const uint64_t step = (uint64_t)gridDim.x * (uint64_t)blockDim.x;
+    if (step == 0)
+        return;
+
+    const uint32_t *embedded =
+        (const uint32_t *)(uintptr_t)params.embedded;
+    const uint32_t *dense = (const uint32_t *)(uintptr_t)params.dense;
+    for (uint64_t dense_element = first; dense_element < total;) {
+        const uint64_t batch = dense_element / volume;
+        const uint64_t local = dense_element % volume;
+        const uint64_t x = local / plane_size;
+        const uint64_t y = (local / params.nz) % params.ny;
+        const uint64_t z = local % params.nz;
+
+        uint64_t embedded_element;
+        uint64_t term;
+        if (!nvk_cufft_copy_mul_u64(batch, params.batch_distance,
+                                     &embedded_element) ||
+            !nvk_cufft_copy_mul_u64(x, params.x_stride, &term) ||
+            !nvk_cufft_copy_add_u64(embedded_element, term,
+                                     &embedded_element) ||
+            !nvk_cufft_copy_mul_u64(y, params.y_stride, &term) ||
+            !nvk_cufft_copy_add_u64(embedded_element, term,
+                                     &embedded_element) ||
+            !nvk_cufft_copy_mul_u64(z, params.z_stride, &term) ||
+            !nvk_cufft_copy_add_u64(embedded_element, term,
+                                     &embedded_element)) {
+            if (total - dense_element <= step)
+                break;
+            dense_element += step;
+            continue;
+        }
+
+        uint64_t embedded_word;
+        uint64_t dense_word;
+        if (!nvk_cufft_copy_mul_u64(embedded_element, params.words,
+                                     &embedded_word) ||
+            !nvk_cufft_copy_mul_u64(dense_element, params.words,
+                                     &dense_word)) {
+            if (total - dense_element <= step)
+                break;
+            dense_element += step;
+            continue;
+        }
+
+        const uint32_t *source = params.to_dense ? embedded : dense;
+        uint32_t *destination = params.to_dense
+            ? (uint32_t *)(uintptr_t)params.dense
+            : (uint32_t *)(uintptr_t)params.embedded;
+        const uint64_t source_word = params.to_dense ? embedded_word : dense_word;
+        const uint64_t destination_word = params.to_dense ? dense_word : embedded_word;
+        for (uint32_t word = 0; word < params.words; ++word) {
+            uint64_t source_index;
+            uint64_t destination_index;
+            if (!nvk_cufft_copy_add_u64(source_word, word, &source_index) ||
+                !nvk_cufft_copy_add_u64(destination_word, word,
+                                         &destination_index))
+                break;
+            destination[destination_index] = source[source_index];
+        }
+
+        if (total - dense_element <= step)
+            break;
+        dense_element += step;
+    }
 }

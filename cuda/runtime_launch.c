@@ -610,9 +610,11 @@ done:
 }
 
 /* Invoke internal queries while registration_lock keeps the owning module alive. */
-cudaError_t nvkCudaRuntimeWithFunction(
+cudaError_t nvkCudaRuntimeWithFunctionEx(
     const void *host_function,
-    cudaError_t (*operation)(CUfunction function, void *data),
+    cudaError_t (*operation)(CUfunction function,
+                             NvkCudaGraphRuntimeFunctionKind kind,
+                             void *data),
     void *data)
 {
     CudaRegistration *registration = NULL;
@@ -635,7 +637,8 @@ cudaError_t nvkCudaRuntimeWithFunction(
             driver_result = cuKernelGetFunction(&function,
                                                  (CUkernel)host_function);
             result = driver_result == CUDA_SUCCESS
-                ? operation(function, data) : map_driver_error(driver_result);
+                ? operation(function, NVK_CUDA_GRAPH_RUNTIME_FUNCTION_KERNEL,
+                            data) : map_driver_error(driver_result);
             return nvkCudaRuntimeSetLastError(result);
         }
         if (driver_result != CUDA_ERROR_INVALID_HANDLE &&
@@ -658,10 +661,40 @@ cudaError_t nvkCudaRuntimeWithFunction(
     } else {
         result = resolve_kernel_function_locked(registration, kernel);
         if (result == cudaSuccess)
-            result = operation(kernel->function, data);
+            result = operation(kernel->function,
+                               NVK_CUDA_GRAPH_RUNTIME_FUNCTION_HOST, data);
     }
     pthread_mutex_unlock(&g_registration_lock);
     return nvkCudaRuntimeSetLastError(result);
+}
+
+struct RuntimeFunctionLegacyCallback {
+    cudaError_t (*operation)(CUfunction function, void *data);
+    void *data;
+};
+
+static cudaError_t runtime_function_legacy_callback(
+    CUfunction function, NvkCudaGraphRuntimeFunctionKind kind, void *opaque)
+{
+    struct RuntimeFunctionLegacyCallback *callback = opaque;
+    (void)kind;
+    return callback->operation(function, callback->data);
+}
+
+cudaError_t nvkCudaRuntimeWithFunction(
+    const void *host_function,
+    cudaError_t (*operation)(CUfunction function, void *data),
+    void *data)
+{
+    if (!operation)
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+    struct RuntimeFunctionLegacyCallback callback = {
+        .operation = operation,
+        .data = data
+    };
+    return nvkCudaRuntimeWithFunctionEx(host_function,
+                                        runtime_function_legacy_callback,
+                                        &callback);
 }
 
 static void free_registered_module_tracking(CudaRegistration *registration)
@@ -956,6 +989,24 @@ cudaError_t cudaSetupArgument(const void *argument, size_t size, size_t offset)
     return nvkCudaRuntimeSetLastError(cudaSuccess);
 }
 
+static CUresult launch_runtime_kernel(
+    const void *runtime_token, NvkCudaGraphRuntimeFunctionKind token_kind,
+    CUfunction function, unsigned int grid_x, unsigned int grid_y,
+    unsigned int grid_z, unsigned int block_x, unsigned int block_y,
+    unsigned int block_z, unsigned int shared_memory_bytes, CUstream stream,
+    void **arguments, void **extra)
+{
+    NvkCudaGraphRuntimeFunctionToken previous = {0};
+    nvkCudaGraphRuntimeFunctionScopeEnter(runtime_token, token_kind, &previous);
+    CUresult result = cuLaunchKernel(function,
+                                     grid_x, grid_y, grid_z,
+                                     block_x, block_y, block_z,
+                                     shared_memory_bytes, stream,
+                                     arguments, extra);
+    nvkCudaGraphRuntimeFunctionScopeLeave(&previous);
+    return result;
+}
+
 static cudaError_t cuda_launch_legacy_impl(const char *host_stub)
 {
     CudaRegistration *registration = NULL;
@@ -1060,17 +1111,13 @@ static cudaError_t cuda_launch_legacy_impl(const char *host_stub)
         }
     }
 
-    driver_result = cuLaunchKernel(kernel->function,
-                                   g_legacy_launch.grid.x,
-                                   g_legacy_launch.grid.y,
-                                   g_legacy_launch.grid.z,
-                                   g_legacy_launch.block.x,
-                                   g_legacy_launch.block.y,
-                                   g_legacy_launch.block.z,
-                                   (unsigned int)g_legacy_launch.shared_memory_bytes,
-                                   g_legacy_launch.stream,
-                                   parameter_count ? ordered_arguments : NULL,
-                                   NULL);
+    driver_result = launch_runtime_kernel(
+        host_stub, NVK_CUDA_GRAPH_RUNTIME_FUNCTION_HOST, kernel->function,
+        g_legacy_launch.grid.x, g_legacy_launch.grid.y, g_legacy_launch.grid.z,
+        g_legacy_launch.block.x, g_legacy_launch.block.y, g_legacy_launch.block.z,
+        (unsigned int)g_legacy_launch.shared_memory_bytes,
+        g_legacy_launch.stream,
+        parameter_count ? ordered_arguments : NULL, NULL);
     result = map_driver_error(driver_result);
 
 unlock:
@@ -1122,11 +1169,12 @@ static cudaError_t cuda_launch_kernel_impl(const void *function,
                 if (result != cudaSuccess)
                     return nvkCudaRuntimeSetLastError(result);
             }
-            driver_result = cuLaunchKernel((CUfunction)function,
-                                           grid.x, grid.y, grid.z,
-                                           block.x, block.y, block.z,
-                                           (unsigned int)shared_memory_bytes,
-                                           (CUstream)stream, arguments, NULL);
+            driver_result = launch_runtime_kernel(
+                function, NVK_CUDA_GRAPH_RUNTIME_FUNCTION_KERNEL,
+                (CUfunction)function,
+                grid.x, grid.y, grid.z, block.x, block.y, block.z,
+                (unsigned int)shared_memory_bytes,
+                (CUstream)stream, arguments, NULL);
             return nvkCudaRuntimeSetLastError(map_driver_error(driver_result));
         }
         if (driver_result != CUDA_ERROR_INVALID_HANDLE &&
@@ -1155,11 +1203,10 @@ static cudaError_t cuda_launch_kernel_impl(const void *function,
         return nvkCudaRuntimeSetLastError(result);
     }
 
-    driver_result = cuLaunchKernel(kernel->function,
-                                   grid.x, grid.y, grid.z,
-                                   block.x, block.y, block.z,
-                                   (unsigned int)shared_memory_bytes,
-                                   stream, arguments, NULL);
+    driver_result = launch_runtime_kernel(
+        function, NVK_CUDA_GRAPH_RUNTIME_FUNCTION_HOST, kernel->function,
+        grid.x, grid.y, grid.z, block.x, block.y, block.z,
+        (unsigned int)shared_memory_bytes, stream, arguments, NULL);
     pthread_mutex_unlock(&g_registration_lock);
 
     result = map_driver_error(driver_result);

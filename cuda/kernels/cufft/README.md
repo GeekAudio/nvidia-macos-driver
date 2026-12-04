@@ -19,8 +19,9 @@ contiguous-batch kernels.
 | `nvk_cufft_extract_real` / `nvk_cufft_extract_real_z` | Write the real component after an inverse real transform. |
 | `nvk_cufft_transpose` / `nvk_cufft_transpose_z` | Swap each matrix's two axes between the row and column passes of a rank-2 transform. |
 | `nvk_cufft_permute3d` / `nvk_cufft_permute3d_z` | Reorder a packed FP32 / FP64 complex volume so the next transform axis is contiguous. |
+| `nvk_cufft_copy_embedded` | Gather and scatter pitched or interleaved complex data in the plan stream. The host and GPU share the 72-byte layout in `fft_embedded_abi.h`. |
 
-The unsuffixed entries operate on adjacent FP32 real/imaginary values. The
+The unsuffixed transform entries operate on adjacent FP32 real/imaginary values. The
 `_z` entries use the FP64 layout in `fft64_abi.h`. The host builds matching
 precision root tables per plan. Radix-2 plans use the bit-reversal and staged
 butterfly kernels; other supported lengths use the O(N²) direct DFT fallback.

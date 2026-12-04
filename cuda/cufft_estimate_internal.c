@@ -239,6 +239,82 @@ static cufftResult validate_rank2_layout(
     return CUFFT_SUCCESS;
 }
 
+static bool add_extent(uint64_t *offset, uint64_t stride, uint64_t count)
+{
+    if (count && stride > (UINT64_MAX - *offset) / count)
+        return false;
+    *offset += stride * count;
+    return true;
+}
+
+static uint64_t greatest_common_divisor(uint64_t left, uint64_t right)
+{
+    while (right) {
+        const uint64_t remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    return left;
+}
+
+cufftResult nvk_cufft_complex_embedded_layout(
+    int rank, const int *dimensions, const int *embed,
+    int stride, int distance, int batch, size_t element_bytes,
+    bool output, struct nvk_cufft_embedded_layout *layout)
+{
+    if (!dimensions || !embed || !layout || (rank != 2 && rank != 3) ||
+        !element_bytes || stride <= 0 || distance <= 0)
+        return CUFFT_INVALID_VALUE;
+    if (batch <= 0)
+        return CUFFT_INVALID_SIZE;
+    for (int axis = 0; axis < rank; ++axis) {
+        if (embed[axis] <= 0)
+            return CUFFT_INVALID_VALUE;
+        if (!nvk_cufft_valid_length(dimensions[axis]) ||
+            embed[axis] < dimensions[axis])
+            return CUFFT_INVALID_SIZE;
+    }
+
+    const uint64_t nx = rank == 3 ? (uint64_t)dimensions[0] : 1u;
+    const uint64_t ny = (uint64_t)dimensions[rank - 2];
+    const uint64_t nz = (uint64_t)dimensions[rank - 1];
+    const uint64_t z_stride = (uint64_t)stride;
+    const uint64_t y_stride = (uint64_t)embed[rank - 1] * z_stride;
+    const uint64_t batch_distance = (uint64_t)distance;
+    uint64_t x_stride = 0;
+    if (nx > 1 && !add_extent(&x_stride, y_stride, (uint64_t)embed[1]))
+        return CUFFT_INVALID_SIZE;
+    uint64_t row_span = 1;
+    if (!add_extent(&row_span, x_stride, nx - 1) ||
+        !add_extent(&row_span, y_stride, ny - 1) ||
+        !add_extent(&row_span, z_stride, nz - 1))
+        return CUFFT_INVALID_SIZE;
+    if (output && batch > 1) {
+        /* Distinct stride residues cannot alias. For equal residues, demand
+         * disjoint spans so separate batches cannot write the same element. */
+        const uint64_t period = z_stride /
+            greatest_common_divisor(z_stride, batch_distance);
+        if (period < (uint64_t)batch && period * batch_distance < row_span)
+            return CUFFT_NOT_SUPPORTED;
+    }
+    uint64_t span = row_span;
+    if (!add_extent(&span, batch_distance, (uint64_t)(batch - 1)) ||
+        span > SIZE_MAX / element_bytes)
+        return CUFFT_INVALID_SIZE;
+    *layout = (struct nvk_cufft_embedded_layout){
+        .x_stride = x_stride,
+        .y_stride = y_stride,
+        .z_stride = z_stride,
+        .batch_distance = batch_distance,
+        .span_bytes = (size_t)span * element_bytes,
+        .packed = (nz == 1 || z_stride == 1) &&
+                  (ny == 1 || y_stride == nz) &&
+                  (nx == 1 || x_stride == ny * nz) &&
+                  (batch == 1 || batch_distance == row_span),
+    };
+    return CUFFT_SUCCESS;
+}
+
 cufftResult nvk_cufft_validate_rank3_layout(
     const int dimensions[3], int batch, cufftType type,
     const int *input_embed, int input_stride, int input_distance,
@@ -318,6 +394,23 @@ cufftResult nvk_cufft_estimate_many(
     struct nvk_cufft_estimate_geometry geometry;
     memset(&geometry, 0, sizeof(geometry));
     cufftResult status;
+    const bool embedded_complex =
+        rank >= 2 && is_complex_type(type) && input_embed && output_embed;
+    if (embedded_complex) {
+        const size_t element_bytes = is_double_precision(type)
+            ? sizeof(cufftDoubleComplex) : sizeof(cufftComplex);
+        struct nvk_cufft_embedded_layout layout;
+        status = nvk_cufft_complex_embedded_layout(
+            rank, dimensions, input_embed, input_stride, input_distance,
+            batch, element_bytes, false, &layout);
+        if (status != CUFFT_SUCCESS)
+            return status;
+        status = nvk_cufft_complex_embedded_layout(
+            rank, dimensions, output_embed, output_stride, output_distance,
+            batch, element_bytes, true, &layout);
+        if (status != CUFFT_SUCCESS)
+            return status;
+    }
     if (rank == 1) {
         geometry.dimensions[0] = dimensions[0];
         status = nvk_cufft_checked_transform_geometry(
@@ -332,21 +425,25 @@ cufftResult nvk_cufft_estimate_many(
         if (status != CUFFT_SUCCESS)
             return status;
     } else if (rank == 2) {
-        status = validate_rank2_layout(
-            dimensions, type, input_embed, input_stride, input_distance,
-            output_embed, output_stride, output_distance);
-        if (status != CUFFT_SUCCESS)
-            return status;
+        if (!embedded_complex) {
+            status = validate_rank2_layout(
+                dimensions, type, input_embed, input_stride, input_distance,
+                output_embed, output_stride, output_distance);
+            if (status != CUFFT_SUCCESS)
+                return status;
+        }
         status = nvk_cufft_rank2_geometry(
             dimensions, batch, is_double_precision(type), &geometry);
         if (status != CUFFT_SUCCESS)
             return status;
     } else {
-        status = nvk_cufft_validate_rank3_layout(
-            dimensions, batch, type, input_embed, input_stride, input_distance,
-            output_embed, output_stride, output_distance, NULL);
-        if (status != CUFFT_SUCCESS)
-            return status;
+        if (!embedded_complex) {
+            status = nvk_cufft_validate_rank3_layout(
+                dimensions, batch, type, input_embed, input_stride, input_distance,
+                output_embed, output_stride, output_distance, NULL);
+            if (status != CUFFT_SUCCESS)
+                return status;
+        }
         struct nvk_cufft_rank3_geometry rank3;
         const size_t element_bytes = is_double_precision(type)
             ? sizeof(cufftDoubleComplex) : sizeof(cufftComplex);

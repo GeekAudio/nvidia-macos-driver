@@ -4,6 +4,7 @@
 #include "include/cufftXt.h"
 #include "cufft_rank3_internal.h"
 #include "cufft_estimate_internal.h"
+#include "kernels/cufft/fft_embedded_abi.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -107,7 +108,10 @@ struct nvk_cufft_plan {
     bool double_precision;
     bool advanced_layout;
     bool rank2_explicit_layout;
+    bool embedded_complex;
     enum nvk_cufft_rank3_layout rank3_layout;
+    struct nvk_cufft_embedded_layout embedded_input;
+    struct nvk_cufft_embedded_layout embedded_output;
     int input_stride;
     int output_stride;
     int input_distance;
@@ -136,6 +140,7 @@ struct nvk_cufft_plan {
     CUfunction transpose;
     CUfunction transpose_z;
     CUfunction permute3d;
+    CUfunction copy_embedded;
     CUdeviceptr roots_third;
     CUdeviceptr roots;
     CUdeviceptr roots_aux;
@@ -1049,79 +1054,75 @@ cleanup:
     return status;
 }
 
-static cufftResult execute_complex_2d(struct nvk_cufft_plan *plan,
-                                      void *input,
-                                      void *output,
-                                      int direction)
+static cufftResult transfer_complex_embedding(
+    struct nvk_cufft_plan *plan, CUdeviceptr embedded, CUdeviceptr dense,
+    const struct nvk_cufft_embedded_layout *layout, bool to_dense)
 {
-    cufftResult status = validate_work_area(plan);
-    if (status != CUFFT_SUCCESS)
-        return status;
-    status = check_device_span(input, plan->complex_bytes);
-    if (status != CUFFT_SUCCESS)
-        return status;
-    status = check_device_span(output, plan->complex_bytes);
-    if (status != CUFFT_SUCCESS)
-        return status;
-    status = validate_external_work_area_overlap(
-        plan, input, plan->complex_bytes, output, plan->complex_bytes);
-    if (status != CUFFT_SUCCESS)
-        return status;
-    const bool in_place = input == output;
-    if (!in_place && ranges_overlap(input, plan->complex_bytes,
-                                    output, plan->complex_bytes))
-        return CUFFT_INVALID_VALUE;
-
-    status = queue_copy(plan->scratch[0],
-                        (CUdeviceptr)(uintptr_t)input,
-                        plan->complex_bytes, plan->stream);
-    if (status != CUFFT_SUCCESS)
-        return status;
-    CUdeviceptr result = 0;
-    status = transform_2d_dense(plan,
-        direction == CUFFT_INVERSE ? 1u : 0u, &result);
-    if (status != CUFFT_SUCCESS)
-        return status;
-    return queue_copy((CUdeviceptr)(uintptr_t)output, result,
-                      plan->complex_bytes, plan->stream);
+    if (!plan->embedded_complex || layout->packed) {
+        return to_dense
+            ? queue_copy(dense, embedded, plan->complex_bytes, plan->stream)
+            : queue_copy(embedded, dense, plan->complex_bytes, plan->stream);
+    }
+    const int rank = plan->rank;
+    struct nvk_cufft_copy_embedded_params params = {
+        .embedded = embedded,
+        .dense = dense,
+        .x_stride = layout->x_stride,
+        .y_stride = layout->y_stride,
+        .z_stride = layout->z_stride,
+        .batch_distance = layout->batch_distance,
+        .nx = rank == 3 ? (uint32_t)plan->dimensions[0] : 1u,
+        .ny = (uint32_t)plan->dimensions[rank - 2],
+        .nz = (uint32_t)plan->dimensions[rank - 1],
+        .count = (uint32_t)plan->batch,
+        .words = (uint32_t)(plan->complex_element_bytes / sizeof(uint32_t)),
+        .to_dense = to_dense,
+    };
+    void *arguments[] = {&params};
+    const uint32_t elements =
+        (uint32_t)(plan->complex_bytes / plan->complex_element_bytes);
+    return launch_kernel(plan, plan->copy_embedded, elements, arguments);
 }
 
-static cufftResult execute_complex_3d(struct nvk_cufft_plan *plan,
+static cufftResult execute_complex_nd(struct nvk_cufft_plan *plan,
                                       void *input,
                                       void *output,
                                       int direction)
 {
-    cufftResult status = validate_work_area(plan);
+    const size_t input_span = plan->embedded_complex
+        ? plan->embedded_input.span_bytes : plan->complex_bytes;
+    const size_t output_span = plan->embedded_complex
+        ? plan->embedded_output.span_bytes : plan->complex_bytes;
+    cufftResult status = check_device_span(input, input_span);
     if (status != CUFFT_SUCCESS)
         return status;
-    status = check_device_span(input, plan->complex_bytes);
-    if (status != CUFFT_SUCCESS)
-        return status;
-    status = check_device_span(output, plan->complex_bytes);
+    status = check_device_span(output, output_span);
     if (status != CUFFT_SUCCESS)
         return status;
     status = validate_external_work_area_overlap(
-        plan, input, plan->complex_bytes, output, plan->complex_bytes);
+        plan, input, input_span, output, output_span);
     if (status != CUFFT_SUCCESS)
         return status;
-
-    const bool in_place = input == output;
-    if (!in_place && ranges_overlap(input, plan->complex_bytes,
-                                    output, plan->complex_bytes))
+    if (input != output && ranges_overlap(input, input_span, output, output_span))
+        return CUFFT_INVALID_VALUE;
+    if (plan->embedded_complex &&
+        ((uintptr_t)input % sizeof(uint32_t) || (uintptr_t)output % sizeof(uint32_t)))
         return CUFFT_INVALID_VALUE;
 
-    status = queue_copy(plan->scratch[0],
-                        (CUdeviceptr)(uintptr_t)input,
-                        plan->complex_bytes, plan->stream);
+    status = transfer_complex_embedding(
+        plan, (CUdeviceptr)(uintptr_t)input, plan->scratch[0],
+        &plan->embedded_input, true);
     if (status != CUFFT_SUCCESS)
         return status;
+    const uint32_t inverse = direction == CUFFT_INVERSE ? 1u : 0u;
     CUdeviceptr result = 0;
-    status = transform_3d_dense(plan,
-        direction == CUFFT_INVERSE ? 1u : 0u, &result);
+    status = plan->rank == 2
+        ? transform_2d_dense(plan, inverse, &result)
+        : transform_3d_dense(plan, inverse, &result);
     if (status != CUFFT_SUCCESS)
         return status;
-    return queue_copy((CUdeviceptr)(uintptr_t)output, result,
-                      plan->complex_bytes, plan->stream);
+    return transfer_complex_embedding(
+        plan, (CUdeviceptr)(uintptr_t)output, result, &plan->embedded_output, false);
 }
 
 static cufftResult copy_layout_to_dense(struct nvk_cufft_plan *plan,
@@ -1736,6 +1737,59 @@ cufftResult CUFFTAPI cufftEstimateMany(
         output_embed, output_stride, output_distance, type, batch, work_size);
 }
 
+static cufftResult plan_many_complex_embedded(
+    cufftHandle *plan_out, int rank, const int *dimensions,
+    const int *input_embed, int input_stride, int input_distance,
+    const int *output_embed, int output_stride, int output_distance,
+    cufftType type, int batch, bool auto_allocate)
+{
+    const size_t element_bytes = type == CUFFT_Z2Z
+        ? sizeof(cufftDoubleComplex) : sizeof(cufftComplex);
+    struct nvk_cufft_embedded_layout input_layout, output_layout;
+    cufftResult status = nvk_cufft_complex_embedded_layout(
+        rank, dimensions, input_embed, input_stride, input_distance,
+        batch, element_bytes, false, &input_layout);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = nvk_cufft_complex_embedded_layout(
+        rank, dimensions, output_embed, output_stride, output_distance,
+        batch, element_bytes, true, &output_layout);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = rank == 2
+        ? plan_2d_internal(plan_out, dimensions[0], dimensions[1], type,
+                           batch, auto_allocate)
+        : plan_3d_internal(plan_out, dimensions[0], dimensions[1], dimensions[2],
+                           type, batch, auto_allocate, NVK_CUFFT_RANK3_DEFAULT);
+    if (status != CUFFT_SUCCESS || (input_layout.packed && output_layout.packed))
+        return status;
+
+    struct nvk_cufft_plan *plan = find_plan(*plan_out);
+    if (!plan) {
+        status = CUFFT_INTERNAL_ERROR;
+        goto fail;
+    }
+    /* Unit transforms have no dense work area and copy batches directly. */
+    if (plan->work_area_size != 0) {
+        const CUresult driver_status = cuModuleGetFunction(
+            &plan->copy_embedded, plan->module, "nvk_cufft_copy_embedded");
+        if (driver_status != CUDA_SUCCESS) {
+            status = driver_status == CUDA_ERROR_NOT_FOUND
+                ? CUFFT_NOT_SUPPORTED : map_driver_error(driver_status);
+            goto fail;
+        }
+    }
+    plan->embedded_complex = true;
+    plan->embedded_input = input_layout;
+    plan->embedded_output = output_layout;
+    return CUFFT_SUCCESS;
+
+fail:
+    (void)cufftDestroy(*plan_out);
+    *plan_out = 0;
+    return status;
+}
+
 static cufftResult plan_many_internal(
     cufftHandle *plan_out, int rank, int *n, int *inembed, int istride,
     int idist, int *onembed, int ostride, int odist, cufftType type,
@@ -1750,6 +1804,11 @@ static cufftResult plan_many_internal(
         return CUFFT_NOT_SUPPORTED;
     if (!n)
         return CUFFT_INVALID_VALUE;
+    if (rank >= 2 && inembed && onembed &&
+        (type == CUFFT_C2C || type == CUFFT_Z2Z))
+        return plan_many_complex_embedded(
+            plan_out, rank, n, inembed, istride, idist, onembed, ostride, odist,
+            type, batch, auto_allocate);
     if (rank == 3) {
         enum nvk_cufft_rank3_layout layout;
         cufftResult status = nvk_cufft_validate_rank3_layout(
@@ -2282,10 +2341,14 @@ static cufftResult execute_complex(cufftHandle id,
     if (unit_complex) {
         if (!input || !output)
             return CUFFT_INVALID_VALUE;
-        const size_t input_span = plan->advanced_layout
+        size_t input_span = plan->advanced_layout
             ? plan->input_span_bytes : plan->complex_bytes;
-        const size_t output_span = plan->advanced_layout
+        size_t output_span = plan->advanced_layout
             ? plan->output_span_bytes : plan->complex_bytes;
+        if (plan->embedded_complex) {
+            input_span = plan->embedded_input.span_bytes;
+            output_span = plan->embedded_output.span_bytes;
+        }
         status = check_device_span(input, input_span);
         if (status != CUFFT_SUCCESS)
             return status;
@@ -2299,35 +2362,38 @@ static cufftResult execute_complex(cufftHandle id,
         const bool in_place = input == output;
         if (plan->advanced_layout && in_place)
             return CUFFT_NOT_SUPPORTED;
+        if (plan->embedded_complex && in_place && plan->batch > 1 &&
+            plan->embedded_input.batch_distance != plan->embedded_output.batch_distance)
+            return CUFFT_NOT_SUPPORTED;
         if (!in_place && ranges_overlap(input, input_span,
                                         output, output_span))
             return CUFFT_INVALID_VALUE;
         if (in_place)
             return CUFFT_SUCCESS;
-        if (!plan->advanced_layout)
+        if (!plan->advanced_layout && !plan->embedded_complex)
             return queue_copy((CUdeviceptr)(uintptr_t)output,
                               (CUdeviceptr)(uintptr_t)input,
                               plan->complex_bytes, plan->stream);
         const CUdeviceptr input_address = (CUdeviceptr)(uintptr_t)input;
         const CUdeviceptr output_address = (CUdeviceptr)(uintptr_t)output;
+        const uint64_t input_distance = plan->embedded_complex
+            ? plan->embedded_input.batch_distance : (uint64_t)plan->input_distance;
+        const uint64_t output_distance = plan->embedded_complex
+            ? plan->embedded_output.batch_distance : (uint64_t)plan->output_distance;
         for (int batch = 0; batch < plan->batch; ++batch) {
             status = queue_copy(
                 output_address + (CUdeviceptr)batch *
-                    (CUdeviceptr)plan->output_distance *
-                    plan->complex_element_bytes,
+                    output_distance * plan->complex_element_bytes,
                 input_address + (CUdeviceptr)batch *
-                    (CUdeviceptr)plan->input_distance *
-                    plan->complex_element_bytes,
+                    input_distance * plan->complex_element_bytes,
                 plan->complex_element_bytes, plan->stream);
             if (status != CUFFT_SUCCESS)
                 return status;
         }
         return CUFFT_SUCCESS;
     }
-    if (plan->rank == 2)
-        return execute_complex_2d(plan, input, output, direction);
-    if (plan->rank == 3)
-        return execute_complex_3d(plan, input, output, direction);
+    if (plan->rank >= 2)
+        return execute_complex_nd(plan, input, output, direction);
     if (plan->advanced_layout && input == output)
         return CUFFT_NOT_SUPPORTED;
     const size_t input_span = plan->advanced_layout

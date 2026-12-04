@@ -87,6 +87,28 @@ typedef struct CUgraph_st *CUgraph;
 typedef struct CUgraphNode_st *CUgraphNode;
 typedef struct CUgraphExec_st *CUgraphExec;
 typedef struct CUuserObject_st *CUuserObject;
+
+/* CUDA Runtime graph nodes accept both registered host stubs and cudaKernel_t
+ * tokens. Keep that original token next to the Driver function for Runtime
+ * GetParams, clone, copy-on-write, and stream capture. */
+typedef enum NvkCudaGraphRuntimeFunctionKind {
+    NVK_CUDA_GRAPH_RUNTIME_FUNCTION_NONE,
+    NVK_CUDA_GRAPH_RUNTIME_FUNCTION_HOST,
+    NVK_CUDA_GRAPH_RUNTIME_FUNCTION_KERNEL
+} NvkCudaGraphRuntimeFunctionKind;
+
+typedef struct NvkCudaGraphRuntimeFunctionToken {
+    const void *token;
+    NvkCudaGraphRuntimeFunctionKind kind;
+} NvkCudaGraphRuntimeFunctionToken;
+
+void nvkCudaGraphRuntimeFunctionScopeEnter(
+    const void *token, NvkCudaGraphRuntimeFunctionKind kind,
+    NvkCudaGraphRuntimeFunctionToken *previous);
+void nvkCudaGraphRuntimeFunctionScopeLeave(
+    const NvkCudaGraphRuntimeFunctionToken *previous);
+CUresult nvkCudaGraphRuntimeNodeGetFunctionToken(
+    CUgraphNode node, NvkCudaGraphRuntimeFunctionToken *token);
 typedef void (*CUhostFn)(void *userData);
 
 /* Packed launch-parameter options accepted through cuLaunchKernel's `extra`

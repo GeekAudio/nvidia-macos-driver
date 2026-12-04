@@ -401,12 +401,14 @@ other node types remain open.
 
 ### cuDNN Backend reduction storage
 
-ADD, MIN, and MAX reductions accept independent input strides for FP16, BF16, and
-FP32 tensors. They accumulate and store in FP32. FP32 results can be bound
-directly or stored in workspace for a downstream operation. The RTX 3080
-Frontend v1.33.0 fixture checks direct ADD outputs, virtual MAX outputs,
-and both direct and virtual MIN outputs. It verifies padding and CUDA Graph
-replay with changed inputs for both 16-bit formats.
+ADD, MUL, MIN, and MAX reductions accept independent input strides for FP16,
+BF16, and FP32 tensors. They accumulate and store in FP32. FP32 results can
+be bound directly or stored in workspace for a downstream operation. The
+RTX 3080 Frontend v1.33.0 fixture checks direct ADD results, virtual MAX
+results, and both output forms for MIN and MUL. It verifies padding and
+CUDA Graph replay with changed inputs for both 16-bit formats. The Backend
+descriptor rejects unsupported operators at finalization and can be corrected
+and finalized after a rejected operator.
 [Frontend reduction regression](tests/cudnn_frontend.cpp) ·
 [cuDNN graph support surfaces](https://docs.nvidia.com/deeplearning/cudnn/latest/developer/graph-api.html)
 

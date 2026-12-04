@@ -1336,7 +1336,8 @@ void run_low_precision_reduction(cudnnDataType_t storage_type,
             for (int h = 0; h < height; ++h)
                 for (int w = 0; w < width; ++w) {
                     float expected = mode == fe::ReductionMode_t::MAX ? -INFINITY :
-                                     mode == fe::ReductionMode_t::MIN ? INFINITY : 0.0f;
+                                     mode == fe::ReductionMode_t::MIN ? INFINITY :
+                                     mode == fe::ReductionMode_t::MUL ? 1.0f : 0.0f;
                     for (int c = 0; c < channels; ++c) {
                         const size_t input_offset = static_cast<size_t>(b) * 80 +
                             static_cast<size_t>(c) * 24 +
@@ -1352,6 +1353,9 @@ void run_low_precision_reduction(cudnnDataType_t storage_type,
                             break;
                         case fe::ReductionMode_t::MAX:
                             expected = std::max(expected, source);
+                            break;
+                        case fe::ReductionMode_t::MUL:
+                            expected *= source;
                             break;
                         default:
                             throw std::runtime_error("CPU oracle does not cover this reduction mode");
@@ -1383,6 +1387,7 @@ void run_low_precision_reduction(cudnnDataType_t storage_type,
     verify_output();
 
     const char *mode_name = mode == fe::ReductionMode_t::ADD ? "ADD" :
+                            mode == fe::ReductionMode_t::MUL ? "MUL" :
                             mode == fe::ReductionMode_t::MIN ? "MIN" : "MAX";
     std::printf("PASS cuDNN Frontend %s input -> FP32 %s reduction (%s output), pitched strides, %d values and guards, replay, %lld workspace bytes\n",
                 storage_type == CUDNN_DATA_HALF ? "FP16" : "BF16",
@@ -1391,9 +1396,30 @@ void run_low_precision_reduction(cudnnDataType_t storage_type,
                 batch * height * width, static_cast<long long>(workspace_bytes));
 }
 
+void verify_reduction_descriptor_validation() {
+    cudnnBackendDescriptor_t raw = nullptr;
+    check(cudnnBackendCreateDescriptor(CUDNN_BACKEND_REDUCTION_DESCRIPTOR, &raw));
+    const std::unique_ptr<void, decltype(&cudnnBackendDestroyDescriptor)> descriptor(
+        raw, cudnnBackendDestroyDescriptor);
+    const cudnnDataType_t compute_type = CUDNN_DATA_FLOAT;
+    check(cudnnBackendSetAttribute(raw, CUDNN_ATTR_REDUCTION_COMP_TYPE,
+                                  CUDNN_TYPE_DATA_TYPE, 1, &compute_type));
+    cudnnReduceTensorOp_t operation = CUDNN_REDUCE_TENSOR_AMAX;
+    check(cudnnBackendSetAttribute(raw, CUDNN_ATTR_REDUCTION_OPERATOR,
+                                  CUDNN_TYPE_REDUCTION_OPERATOR_TYPE, 1, &operation));
+    if (cudnnBackendFinalize(raw) != CUDNN_STATUS_NOT_SUPPORTED)
+        throw std::runtime_error("Backend reduction finalized an unsupported operator");
+    operation = CUDNN_REDUCE_TENSOR_MUL;
+    check(cudnnBackendSetAttribute(raw, CUDNN_ATTR_REDUCTION_OPERATOR,
+                                  CUDNN_TYPE_REDUCTION_OPERATOR_TYPE, 1, &operation));
+    check(cudnnBackendFinalize(raw));
+    std::puts("PASS cuDNN Backend reduction descriptor rejects AMAX and finalizes MUL after correction");
+}
+
 void run() {
     open_libraries();
     Handle handle;
+    verify_reduction_descriptor_validation();
     run_convolution(handle);
     run_pointwise_arithmetic(handle);
     run_convolution_gradients(handle, CUDNN_DATA_HALF);
@@ -1428,6 +1454,8 @@ void run() {
         run_low_precision_reduction(type, cudnn_frontend::ReductionMode_t::MAX, true);
         run_low_precision_reduction(type, cudnn_frontend::ReductionMode_t::MIN, false);
         run_low_precision_reduction(type, cudnn_frontend::ReductionMode_t::MIN, true);
+        run_low_precision_reduction(type, cudnn_frontend::ReductionMode_t::MUL, false);
+        run_low_precision_reduction(type, cudnn_frontend::ReductionMode_t::MUL, true);
     }
 }
 }  // namespace

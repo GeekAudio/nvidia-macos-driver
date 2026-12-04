@@ -1,6 +1,7 @@
 #include "cudnn_backend_internal.h"
 #include "cudnn_graph_plan.h"
 #include "cudnn_pooling_internal.h"
+#include "cudnn_reduce_internal.h"
 
 #include <float.h>
 #include <limits.h>
@@ -1826,9 +1827,8 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                                                   : status;
         node->view.reduction_operation =
             *(const cudnnReduceTensorOp_t *)value;
-        if (node->view.reduction_operation != CUDNN_REDUCE_TENSOR_ADD &&
-            node->view.reduction_operation != CUDNN_REDUCE_TENSOR_MIN &&
-            node->view.reduction_operation != CUDNN_REDUCE_TENSOR_MAX)
+        if (!nvk_cudnn_reduce_graph_operation_supported(
+                node->view.reduction_operation))
             return CUDNN_STATUS_NOT_SUPPORTED;
         status = get_required_attribute(
             reduction_descriptor, CUDNN_ATTR_REDUCTION_COMP_TYPE,
@@ -3057,9 +3057,8 @@ static cudnnStatus_t validate_reduction_node(
     if (!node || !node->x.present || !node->y.present ||
         node->x.rank < 2 || node->x.rank > 5 ||
         node->y.rank != node->x.rank ||
-        (node->reduction_operation != CUDNN_REDUCE_TENSOR_ADD &&
-         node->reduction_operation != CUDNN_REDUCE_TENSOR_MIN &&
-         node->reduction_operation != CUDNN_REDUCE_TENSOR_MAX))
+        !nvk_cudnn_reduce_graph_operation_supported(
+            node->reduction_operation))
         return CUDNN_STATUS_NOT_SUPPORTED;
     if (!nvk_cudnn_float_storage_bytes(node->x.data_type) ||
         node->y.data_type != CUDNN_DATA_FLOAT)

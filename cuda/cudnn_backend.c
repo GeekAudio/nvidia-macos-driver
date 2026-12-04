@@ -2,6 +2,7 @@
 #include "cudnn_backend_internal.h"
 #include "cudnn_api_lock.h"
 #include "cudnn_error_internal.h"
+#include "cudnn_reduce_internal.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -1467,10 +1468,17 @@ static cudnnStatus_t validate_required_attributes(
         return CUDNN_STATUS_BAD_PARAM;
     }
     break;
-  case CUDNN_BACKEND_REDUCTION_DESCRIPTOR:
-    REQUIRE_ATTR(CUDNN_ATTR_REDUCTION_OPERATOR);
+  case CUDNN_BACKEND_REDUCTION_DESCRIPTOR: {
+    const nvk_cudnn_backend_attribute *operation =
+        find_attribute(entry, CUDNN_ATTR_REDUCTION_OPERATOR);
+    if (!operation || operation->count != 1)
+      return CUDNN_STATUS_BAD_PARAM;
     REQUIRE_ATTR(CUDNN_ATTR_REDUCTION_COMP_TYPE);
+    if (!nvk_cudnn_reduce_graph_operation_supported(
+            *(const cudnnReduceTensorOp_t *)operation->values))
+      return CUDNN_STATUS_NOT_SUPPORTED;
     break;
+  }
   case CUDNN_BACKEND_OPERATION_REDUCTION_DESCRIPTOR:
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_REDUCTION_XDESC);
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_REDUCTION_YDESC);

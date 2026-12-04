@@ -316,9 +316,7 @@ cudnnStatus_t nvk_cudnn_reduce_graph_launch(
   cudnnStatus_t status = nvk_cudnn_pooling_internal_validate_handle(handle);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  if (operation != CUDNN_REDUCE_TENSOR_ADD &&
-      operation != CUDNN_REDUCE_TENSOR_MIN &&
-      operation != CUDNN_REDUCE_TENSOR_MAX)
+  if (!nvk_cudnn_reduce_graph_operation_supported(operation))
     return CUDNN_STATUS_NOT_SUPPORTED;
   const size_t x_element_bytes = nvk_cudnn_float_storage_bytes(x_type);
   if (!x_element_bytes)

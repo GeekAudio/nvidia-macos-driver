@@ -272,9 +272,15 @@ the selected image and loads it in the current context on first use.
 Optional PTX loading uses the `ptxjit` helper beside `libcuda_nvk.dylib`. Set
 `NVK_CUDA_NVJITLINK` to a compatible x86-64 Linux `libnvJitLink.so.12`. The helper
 runs offline, targets `sm_86` and limits each compilation to 64 MiB of PTX,
-256 MiB of output cubin and 60 seconds. `cuModuleLoadDataEx` accepts the info
-and error log buffer options and `CU_JIT_LOG_VERBOSE`. Use `make -C cuda test-ptx`
-for standalone PTX file and memory checks. The Driver linker also accepts PTX
+256 MiB of output cubin and 60 seconds. Driver and Runtime library loads
+and `cuModuleLoadDataEx` forward the debug and line-information options as
+nvJitLink `-g` and `-lineinfo`. `cuLinkCreate` accepts debug-info generation
+(`-g`). CUDA 12.9 treats line information as a compiler option.
+The original cubin keeps its debug records. The NVK import view skips
+relocations targeting the non-loadable NVIDIA line table.
+Use `make -C cuda test-ptx-jit-flags` to load and run the compiled kernels
+with these options. `cuModuleLoadDataEx` also supports diagnostic log buffers
+and verbose logging. The Driver linker accepts PTX
 and cubin inputs through `cuLinkAddData` and `cuLinkAddFile`. Load the linked
 image before releasing the state with `cuLinkDestroy`.
 

@@ -26,23 +26,30 @@ typedef struct nvk_ptx_link_input {
     const char *name;
 } nvk_ptx_link_input;
 
+typedef struct nvk_ptx_compile_options {
+    bool generate_debug_info;
+    bool generate_line_info;
+} nvk_ptx_compile_options;
+
 /* Link ordered PTX and/or sm_86 cubin inputs using the optional nvJitLink
  * sidecar. PTX sizes include exactly one final NUL; cubin sizes are exact.
  * The input aggregate is bounded to 256 MiB (PTX payload to 16 MiB), output
  * to 256 MiB, and the helper to 60 seconds. Target is fixed at sm_86. Only
- * verbose logging is configurable; other linker options are not accepted.
+ * debug and line-information generation plus verbose logging are configurable;
+ * other linker options are not accepted.
  * On success, caller owns *image_out and must free it. Logs are independently
  * bounded/NUL-terminated when their buffers and capacities are provided. */
-int nvk_ptx_link_memory(const nvk_ptx_link_input *inputs,
-                        size_t input_count,
-                        bool verbose,
-                        uint8_t **image_out,
-                        size_t *image_size_out,
-                        float *wall_time_ms_out,
-                        char *info_log,
-                        size_t info_log_capacity,
-                        char *error_log,
-                        size_t error_log_capacity);
+int nvk_ptx_link_memory_with_options(const nvk_ptx_link_input *inputs,
+                                    size_t input_count,
+                                    bool verbose,
+                                    const nvk_ptx_compile_options *options,
+                                    uint8_t **image_out,
+                                    size_t *image_size_out,
+                                    float *wall_time_ms_out,
+                                    char *info_log,
+                                    size_t info_log_capacity,
+                                    char *error_log,
+                                    size_t error_log_capacity);
 
 /* Compile a length-delimited PTX source without its final NUL. A fatbin entry
  * can supply the version as major:minor in the high and low 16-bit halves when
@@ -55,6 +62,11 @@ int nvk_ptx_compile_memory(const char *source,
                            size_t *image_size,
                            char *error,
                            size_t error_capacity);
+
+int nvk_ptx_compile_memory_with_options(
+    const char *source, size_t source_size, uint32_t embedded_version,
+    const nvk_ptx_compile_options *options,
+    uint8_t **image, size_t *image_size, char *error, size_t error_capacity);
 
 /* Compile a PTX source file to a checked sm_86 cubin with the optional,
  * explicitly configured nvJitLink helper. The caller owns *image on success. */

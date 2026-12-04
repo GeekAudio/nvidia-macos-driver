@@ -427,7 +427,9 @@ read_log_file(const char *path, char *output, size_t capacity)
 static int
 run_helper(const char *helper, const char *nvjitlink,
            const char *directory, const char *output_path,
-           const char *manifest_path, bool verbose, const char *info_path,
+           const char *manifest_path, bool verbose,
+           const nvk_ptx_compile_options *compile_options,
+           const char *info_path,
            const char *error_path, char *info_log, size_t info_capacity,
            char *error_log, size_t error_capacity)
 {
@@ -469,13 +471,28 @@ run_helper(const char *helper, const char *nvjitlink,
                          strerror(spawn_result));
     }
 
-    char *const arguments[] = {(char *)helper, (char *)"--link",
-                               (char *)(verbose ? "--verbose" : "--quiet"),
-                               (char *)nvjitlink, (char *)directory,
-                               (char *)output_path, (char *)manifest_path,
-                               NULL};
+    bool use_compile_flags = compile_options &&
+        (compile_options->generate_debug_info || compile_options->generate_line_info);
+    char *const legacy_arguments[] = {
+        (char *)helper, (char *)"--link",
+        (char *)(verbose ? "--verbose" : "--quiet"),
+        (char *)nvjitlink, (char *)directory,
+        (char *)output_path, (char *)manifest_path, NULL
+    };
+    char *const flagged_arguments[] = {
+        (char *)helper, (char *)"--link",
+        (char *)(verbose ? "--verbose" : "--quiet"),
+        (char *)(compile_options && compile_options->generate_debug_info
+                     ? "--debug-info" : "--no-debug-info"),
+        (char *)(compile_options && compile_options->generate_line_info
+                     ? "--line-info" : "--no-line-info"),
+        (char *)nvjitlink, (char *)directory,
+        (char *)output_path, (char *)manifest_path, NULL
+    };
     spawn_result = posix_spawn(&child, helper, &actions, &attributes,
-                               arguments, environ);
+                               use_compile_flags ? flagged_arguments
+                                                 : legacy_arguments,
+                               environ);
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attributes);
     if (spawn_result != 0) {
@@ -563,16 +580,17 @@ run_helper(const char *helper, const char *nvjitlink,
 }
 
 int
-nvk_ptx_link_memory(const nvk_ptx_link_input *inputs,
-                    size_t input_count,
-                    bool verbose,
-                    uint8_t **image_out,
-                    size_t *image_size_out,
-                    float *wall_time_ms_out,
-                    char *info_log,
-                    size_t info_log_capacity,
-                    char *error_log,
-                    size_t error_log_capacity)
+nvk_ptx_link_memory_with_options(const nvk_ptx_link_input *inputs,
+                                 size_t input_count,
+                                 bool verbose,
+                                 const nvk_ptx_compile_options *compile_options,
+                                 uint8_t **image_out,
+                                 size_t *image_size_out,
+                                 float *wall_time_ms_out,
+                                 char *info_log,
+                                 size_t info_log_capacity,
+                                 char *error_log,
+                                 size_t error_log_capacity)
 {
     char helper[PATH_MAX];
     char directory[PATH_MAX] = {0};
@@ -709,7 +727,8 @@ nvk_ptx_link_memory(const nvk_ptx_link_input *inputs,
         goto done;
 
     result = run_helper(helper, nvjitlink, directory, output_path,
-                        manifest_path, verbose, info_path, error_path,
+                        manifest_path, verbose, compile_options,
+                        info_path, error_path,
                         info_log, info_log_capacity, error_log,
                         error_log_capacity);
     if (result != NVK_PTX_SUCCESS)
@@ -765,6 +784,17 @@ nvk_ptx_compile_memory(const char *source,
                        char *error,
                        size_t error_capacity)
 {
+    return nvk_ptx_compile_memory_with_options(
+        source, source_size, embedded_version, NULL, image, image_size,
+        error, error_capacity);
+}
+
+int
+nvk_ptx_compile_memory_with_options(
+    const char *source, size_t source_size, uint32_t embedded_version,
+    const nvk_ptx_compile_options *options,
+    uint8_t **image, size_t *image_size, char *error, size_t error_capacity)
+{
     if (!source || !image || !image_size)
         return set_error(error, error_capacity, "invalid PTX module arguments");
     *image = NULL;
@@ -803,8 +833,9 @@ nvk_ptx_compile_memory(const char *source,
         .size = terminated_size,
         .name = "module.ptx",
     };
-    int result = nvk_ptx_link_memory(&input, 1, false, image, image_size,
-                                     NULL, NULL, 0, error, error_capacity);
+    int result = nvk_ptx_link_memory_with_options(
+        &input, 1, false, options, image, image_size,
+        NULL, NULL, 0, error, error_capacity);
     free(terminated_source);
     return result;
 }

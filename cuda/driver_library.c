@@ -206,11 +206,13 @@ static CUresult load_library(CUlibrary *library, const void *input, bool from_fi
     uint8_t *image = NULL;
     size_t size = 0;
     if (from_file)
-        result = nvk_cuda_library_cubin_from_file(input, logs.diagnostic,
-                                                   sizeof(logs.diagnostic), &image, &size);
+        result = nvk_cuda_library_cubin_from_file_with_options(
+            input, &logs.compile_options, logs.diagnostic,
+            sizeof(logs.diagnostic), &image, &size);
     else
-        result = nvk_cuda_library_cubin_from_data(input, logs.diagnostic,
-                                                   sizeof(logs.diagnostic), &image, &size);
+        result = nvk_cuda_library_cubin_from_data_with_options(
+            input, &logs.compile_options, logs.diagnostic,
+            sizeof(logs.diagnostic), &image, &size);
     if (result == CUDA_SUCCESS)
         result = register_library(library, image, size, false);
     if (result != CUDA_SUCCESS)

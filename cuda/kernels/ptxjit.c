@@ -772,7 +772,8 @@ static int link_loaded_inputs(const char *output_path,
 
 static int link_inputs(const char *library_path, const char *directory,
                        const char *output_path, const char *manifest_path,
-                       bool verbose) {
+                       bool verbose, bool generate_debug_info,
+                       bool generate_line_info) {
     if (!initialize_nvjitlink_api(library_path))
         return 2;
 
@@ -788,10 +789,18 @@ static int link_inputs(const char *library_path, const char *directory,
         return 1;
     }
 
-    const char *options[2] = {"-arch=sm_86", "-verbose"};
+    const char *options[4];
+    size_t option_count = 0;
+    options[option_count++] = "-arch=sm_86";
+    if (verbose)
+        options[option_count++] = "-verbose";
+    if (generate_debug_info)
+        options[option_count++] = "-g";
+    if (generate_line_info)
+        options[option_count++] = "-lineinfo";
     size_t cubin_size = 0;
     int result = link_loaded_inputs(output_path, inputs, input_count, options,
-                                    verbose ? 2u : 1u, false, &cubin_size);
+                                    option_count, false, &cubin_size);
 
     for (size_t i = 0; i < input_count; ++i) {
         free(inputs[i].name);
@@ -902,6 +911,19 @@ static bool parse_verbose(const char *value, bool *verbose_out) {
     return false;
 }
 
+static bool parse_compile_flag(const char *value, const char *enabled,
+                              const char *disabled, bool *enabled_out) {
+    if (strcmp(value, enabled) == 0) {
+        *enabled_out = true;
+        return true;
+    }
+    if (strcmp(value, disabled) == 0) {
+        *enabled_out = false;
+        return true;
+    }
+    return false;
+}
+
 int main(int argc, char **argv) {
     if (argc == 6 && strcmp(argv[1], "--kernels-used") == 0)
         return link_ptx_kernels_used(argv[2], argv[3], argv[4], argv[5]);
@@ -960,7 +982,7 @@ int main(int argc, char **argv) {
         }
         free(data);
         int result = link_inputs(argv[1], directory, argv[3],
-                                 manifest_path, false);
+                                 manifest_path, false, false, false);
         unlink(input_path);
         unlink(manifest_path);
         rmdir(directory);
@@ -968,13 +990,27 @@ int main(int argc, char **argv) {
     }
 
     bool verbose = false;
-    if (argc != 7 || strcmp(argv[1], "--link") != 0 ||
-        !parse_verbose(argv[2], &verbose)) {
+    bool generate_debug_info = false;
+    bool generate_line_info = false;
+    bool extended_options = argc == 9;
+    bool valid_options = extended_options
+        ? parse_compile_flag(argv[3], "--debug-info", "--no-debug-info",
+                             &generate_debug_info) &&
+          parse_compile_flag(argv[4], "--line-info", "--no-line-info",
+                             &generate_line_info)
+        : argc == 7;
+    if ((argc != 7 && !extended_options) ||
+        strcmp(argv[1], "--link") != 0 ||
+        !parse_verbose(argv[2], &verbose) || !valid_options) {
         fprintf(stderr,
-                "usage: ptxjit --link [--verbose|--quiet] <libnvJitLink.so.12> <private-dir> <output.cubin> <manifest>\n"
+                "usage: ptxjit --link [--verbose|--quiet] [--debug-info|--no-debug-info] [--line-info|--no-line-info] <libnvJitLink.so.12> <private-dir> <output.cubin> <manifest>\n"
                 "   or: ptxjit --kernels-used <libnvJitLink.so.12> <input.ptx> <output.cubin> <names.txt>\n"
                 "   or: ptxjit <libnvJitLink.so.12> <input.ptx> <output.cubin>\n");
         return 2;
     }
-    return link_inputs(argv[3], argv[4], argv[5], argv[6], verbose);
+    if (extended_options)
+        return link_inputs(argv[5], argv[6], argv[7], argv[8], verbose,
+                           generate_debug_info, generate_line_info);
+    return link_inputs(argv[3], argv[4], argv[5], argv[6], verbose,
+                       false, false);
 }

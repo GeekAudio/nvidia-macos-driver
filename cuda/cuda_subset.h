@@ -14,7 +14,8 @@
  * accept compatible ELF64 CUDA cubins (EM_CUDA 190) and fatbins with plain,
  * raw LZ4 or Zstandard entries. Optional bounded PTX loading from a file or memory
  * uses the sidecar nvJitLink helper. cuModuleLoadDataEx supports optional
- * info and error logs. PTX JIT is not part of the default build. */
+ * info and error logs, verbose logging and PTX debug/line information JIT
+ * options. PTX JIT is not part of the default build. */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -920,7 +921,13 @@ CUresult nvkCuMemcpy3DPreflight(CUstream stream,
                                 size_t bytes,
                                 int asynchronous);
 CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *name);
+CUresult cuModuleGetFunctionCount(unsigned int *count, CUmodule module);
+CUresult cuModuleEnumerateFunctions(CUfunction *functions,
+                                    unsigned int numFunctions,
+                                    CUmodule module);
 CUresult cuModuleGetLoadingMode(CUmoduleLoadingMode *mode);
+CUresult cuFuncGetModule(CUmodule *module, CUfunction function);
+CUresult cuFuncGetName(const char **name, CUfunction function);
 CUresult cuModuleGetGlobal_v2(CUdeviceptr *address, size_t *size,
                                CUmodule module, const char *name);
 CUresult cuLibraryLoadData(CUlibrary *library, const void *code,

@@ -255,6 +255,7 @@ static CUresult derive_cubin_size(const uint8_t *bounded_bytes,
 static CUresult compile_ptx_to_cubin(const uint8_t *source,
                                      size_t source_size,
                                      uint32_t ptx_version,
+                                     const nvk_ptx_compile_options *options,
                                      char *error,
                                      size_t error_size,
                                      uint8_t **cubin_out,
@@ -268,8 +269,9 @@ static CUresult compile_ptx_to_cubin(const uint8_t *source,
     *cubin_out = NULL;
     *cubin_size_out = 0;
 
-    int compile_result = nvk_ptx_compile_memory((const char *)source, source_size, ptx_version,
-                                                &cubin, &cubin_size, error, error_size);
+    int compile_result = nvk_ptx_compile_memory_with_options(
+        (const char *)source, source_size, ptx_version, options,
+        &cubin, &cubin_size, error, error_size);
     if (compile_result == NVK_PTX_INVALID_SOURCE) {
         free(cubin);
         return CUDA_ERROR_INVALID_PTX;
@@ -299,7 +301,8 @@ static CUresult compile_and_load_ptx(CUmodule *module, const uint8_t *source,
     uint8_t *cubin = NULL;
     size_t cubin_size = 0;
     CUresult result = compile_ptx_to_cubin(source, source_size, ptx_version,
-                                           error, error_size, &cubin, &cubin_size);
+                                           NULL, error, error_size,
+                                           &cubin, &cubin_size);
     if (result != CUDA_SUCCESS)
         return result;
 
@@ -574,6 +577,7 @@ static CUresult cubin_size_from_bytes(const uint8_t *bytes,
 }
 
 static CUresult copy_selected_cubin(struct nvk_fatbin_module_image *selected,
+                                    const nvk_ptx_compile_options *options,
                                     char *error,
                                     size_t error_size,
                                     uint8_t **cubin_out,
@@ -586,7 +590,8 @@ static CUresult copy_selected_cubin(struct nvk_fatbin_module_image *selected,
 
     if (selected->kind == NVK_FATBIN_MODULE_PTX)
         return compile_ptx_to_cubin(selected->data, selected->size,
-                                    selected->ptx_version, error, error_size,
+                                    selected->ptx_version, options,
+                                    error, error_size,
                                     cubin_out, cubin_size_out);
     if (selected->kind != NVK_FATBIN_MODULE_CUBIN || selected->size == 0 ||
         selected->size > NVK_CUBIN_MAX_SIZE)
@@ -610,6 +615,7 @@ static CUresult copy_selected_cubin(struct nvk_fatbin_module_image *selected,
 
 static CUresult materialize_fatbin_at(mach_vm_address_t address,
                                       bool wrapper,
+                                      const nvk_ptx_compile_options *options,
                                       char *error,
                                       size_t error_size,
                                       uint8_t **cubin_out,
@@ -619,7 +625,7 @@ static CUresult materialize_fatbin_at(mach_vm_address_t address,
     CUresult result = wrapper ? select_fatbin_wrapper(address, &selected, true)
                               : select_fatbin_blob(address, &selected, true);
     if (result == CUDA_SUCCESS)
-        result = copy_selected_cubin(&selected, error, error_size,
+        result = copy_selected_cubin(&selected, options, error, error_size,
                                      cubin_out, cubin_size_out);
     free(selected.storage);
     return result;
@@ -627,6 +633,7 @@ static CUresult materialize_fatbin_at(mach_vm_address_t address,
 
 static CUresult materialize_ptx_at(mach_vm_address_t address,
                                    mach_vm_address_t region_end,
+                                   const nvk_ptx_compile_options *options,
                                    char *error,
                                    size_t error_size,
                                    uint8_t **cubin_out,
@@ -638,13 +645,15 @@ static CUresult materialize_ptx_at(mach_vm_address_t address,
     if (result != CUDA_SUCCESS)
         return result;
 
-    result = compile_ptx_to_cubin(source, source_size, 0, error, error_size,
+    result = compile_ptx_to_cubin(source, source_size, 0, options,
+                                  error, error_size,
                                   cubin_out, cubin_size_out);
     free(source);
     return result;
 }
 
 static CUresult materialize_module_image(const void *image,
+                                         const nvk_ptx_compile_options *options,
                                          char *error,
                                          size_t error_size,
                                          uint8_t **cubin_out,
@@ -673,16 +682,20 @@ static CUresult materialize_module_image(const void *image,
 
     const uint32_t image_magic = read_u32_le(magic);
     if (image_magic == NVK_FATBIN_WRAPPER_MAGIC)
-        return materialize_fatbin_at(image_address, true, error, error_size,
+        return materialize_fatbin_at(image_address, true, options,
+                                     error, error_size,
                                      cubin_out, cubin_size_out);
     if (image_magic == CUDA_FATBIN_MAGIC)
-        return materialize_fatbin_at(image_address, false, error, error_size,
+        return materialize_fatbin_at(image_address, false, options,
+                                     error, error_size,
                                      cubin_out, cubin_size_out);
-    return materialize_ptx_at(image_address, region_end, error, error_size,
+    return materialize_ptx_at(image_address, region_end, options,
+                              error, error_size,
                               cubin_out, cubin_size_out);
 }
 
 static CUresult load_module_data(CUmodule *module, const void *image,
+                                 const nvk_ptx_compile_options *options,
                                  char *error, size_t error_size)
 {
     CUcontext context = NULL;
@@ -699,7 +712,8 @@ static CUresult load_module_data(CUmodule *module, const void *image,
     if (!context)
         return CUDA_ERROR_INVALID_CONTEXT;
 
-    result = materialize_module_image(image, error, error_size, &cubin, &cubin_size);
+    result = materialize_module_image(image, options, error, error_size,
+                                      &cubin, &cubin_size);
     if (result == CUDA_SUCCESS)
         result = nvkCuModuleLoadCubin(module, cubin, cubin_size);
     free(cubin);
@@ -711,7 +725,7 @@ static CUresult load_module_data(CUmodule *module, const void *image,
 CUresult cuModuleLoadData(CUmodule *module, const void *image)
 {
     char error[512] = {0};
-    return load_module_data(module, image, error, sizeof(error));
+    return load_module_data(module, image, NULL, error, sizeof(error));
 }
 
 static void write_jit_log(const struct nvk_cuda_jit_log *log, const char *message)
@@ -735,15 +749,18 @@ static CUresult parse_jit_options(unsigned count,
                                   void **values,
                                   struct nvk_cuda_jit_log *info,
                                   struct nvk_cuda_jit_log *error,
-                                  bool *verbose)
+                                  bool *verbose,
+                                  nvk_ptx_compile_options *compile_options)
 {
     unsigned int seen = 0;
 
-    if (!info || !error || !verbose || (count && (!options || !values)))
+    if (!info || !error || !verbose || !compile_options ||
+        (count && (!options || !values)))
         return CUDA_ERROR_INVALID_VALUE;
     *info = (struct nvk_cuda_jit_log){0};
     *error = (struct nvk_cuda_jit_log){0};
     *verbose = false;
+    *compile_options = (nvk_ptx_compile_options){0};
 
     for (unsigned int i = 0; i < count; ++i) {
         const CUjit_option option = options[i];
@@ -767,6 +784,12 @@ static CUresult parse_jit_options(unsigned count,
         }
         case CU_JIT_LOG_VERBOSE:
             *verbose = value != 0;
+            break;
+        case CU_JIT_GENERATE_DEBUG_INFO:
+            compile_options->generate_debug_info = value != 0;
+            break;
+        case CU_JIT_GENERATE_LINE_INFO:
+            compile_options->generate_line_info = value != 0;
             break;
         default:
             return CUDA_ERROR_NOT_SUPPORTED;
@@ -792,7 +815,7 @@ CUresult nvk_cuda_parse_jit_logs(unsigned count,
         return CUDA_ERROR_INVALID_VALUE;
     *logs = (struct nvk_cuda_jit_logs){0};
     return parse_jit_options(count, options, values, &logs->info, &logs->error,
-                              &logs->verbose);
+                              &logs->verbose, &logs->compile_options);
 }
 
 void nvk_cuda_write_jit_logs(struct nvk_cuda_jit_logs *logs, CUresult result)
@@ -822,16 +845,15 @@ CUresult cuModuleLoadDataEx(CUmodule *module,
     CUresult result = nvk_cuda_parse_jit_logs(num_options, options, option_values, &logs);
     if (result != CUDA_SUCCESS)
         return result;
-    result = load_module_data(module, image, logs.diagnostic, sizeof(logs.diagnostic));
+    result = load_module_data(module, image, &logs.compile_options,
+                              logs.diagnostic, sizeof(logs.diagnostic));
     nvk_cuda_write_jit_logs(&logs, result);
     return result;
 }
 
-CUresult nvk_cuda_library_cubin_from_data(const void *code,
-                                          char *diagnostic,
-                                          size_t diagnostic_size,
-                                          uint8_t **cubin,
-                                          size_t *size)
+CUresult nvk_cuda_library_cubin_from_data_with_options(
+    const void *code, const nvk_ptx_compile_options *options,
+    char *diagnostic, size_t diagnostic_size, uint8_t **cubin, size_t *size)
 {
     CUresult result;
 
@@ -844,7 +866,8 @@ CUresult nvk_cuda_library_cubin_from_data(const void *code,
     if (!cubin || !size || !code || (!diagnostic && diagnostic_size))
         return CUDA_ERROR_INVALID_VALUE;
 
-    result = materialize_module_image(code, diagnostic, diagnostic_size, cubin, size);
+    result = materialize_module_image(code, options, diagnostic,
+                                      diagnostic_size, cubin, size);
     if (result != CUDA_SUCCESS) {
         free(*cubin);
         *cubin = NULL;
@@ -911,6 +934,7 @@ done:
 
 static CUresult materialize_file_image(const uint8_t *bytes,
                                        size_t bytes_size,
+                                       const nvk_ptx_compile_options *options,
                                        char *error,
                                        size_t error_size,
                                        uint8_t **cubin_out,
@@ -985,7 +1009,7 @@ static CUresult materialize_file_image(const uint8_t *bytes,
                 }
             }
         } else if (result == CUDA_SUCCESS) {
-            result = copy_selected_cubin(&selected, error, error_size,
+            result = copy_selected_cubin(&selected, options, error, error_size,
                                          cubin_out, cubin_size_out);
         }
         free(selected.storage);
@@ -997,15 +1021,13 @@ static CUresult materialize_file_image(const uint8_t *bytes,
         --source_size;
     if (source_size == 0 || source_size > NVK_PTX_MAX_SIZE)
         return CUDA_ERROR_INVALID_IMAGE;
-    return compile_ptx_to_cubin(bytes, source_size, 0, error, error_size,
+    return compile_ptx_to_cubin(bytes, source_size, 0, options, error, error_size,
                                 cubin_out, cubin_size_out);
 }
 
-CUresult nvk_cuda_library_cubin_from_file(const char *path,
-                                          char *diagnostic,
-                                          size_t diagnostic_size,
-                                          uint8_t **cubin,
-                                          size_t *size)
+CUresult nvk_cuda_library_cubin_from_file_with_options(
+    const char *path, const nvk_ptx_compile_options *options,
+    char *diagnostic, size_t diagnostic_size, uint8_t **cubin, size_t *size)
 {
     uint8_t *bytes = NULL;
     size_t bytes_size = 0;
@@ -1022,7 +1044,8 @@ CUresult nvk_cuda_library_cubin_from_file(const char *path,
 
     result = read_library_file(path, &bytes, &bytes_size);
     if (result == CUDA_SUCCESS)
-        result = materialize_file_image(bytes, bytes_size, diagnostic, diagnostic_size,
+        result = materialize_file_image(bytes, bytes_size, options,
+                                        diagnostic, diagnostic_size,
                                         cubin, size, &bytes);
     free(bytes);
     if (result != CUDA_SUCCESS) {

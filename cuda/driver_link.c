@@ -59,6 +59,7 @@ struct CUlinkState_st {
     bool info_log_size_index_valid;
     bool error_log_size_index_valid;
     bool verbose;
+    nvk_ptx_compile_options compile_options;
 };
 
 static CUlinkState g_link_states;
@@ -77,6 +78,7 @@ typedef struct nvk_link_create_options {
     bool target_present;
     uintptr_t target;
     bool target_from_context;
+    nvk_ptx_compile_options compile_options;
 } nvk_link_create_options;
 
 static CUlinkState find_link_state(CUlinkState candidate)
@@ -342,6 +344,9 @@ static CUresult parse_create_options(unsigned int count,
             if (value > 1u)
                 return CUDA_ERROR_INVALID_VALUE;
             parsed->verbose = value != 0;
+            break;
+        case CU_JIT_GENERATE_DEBUG_INFO:
+            parsed->compile_options.generate_debug_info = value != 0;
             break;
         default:
             /* Valid CUDA options outside the implemented linker subset must
@@ -706,6 +711,7 @@ CUresult cuLinkCreate_v2(unsigned int num_options,
     state->info_log_size_index_valid = parsed.info_log_size_index_valid;
     state->error_log_size_index_valid = parsed.error_log_size_index_valid;
     state->verbose = parsed.verbose;
+    state->compile_options = parsed.compile_options;
     if (state->info_log && state->info_log_capacity) {
         state->info_log[0] = '\0';
         state->info_log_length = 0;
@@ -833,8 +839,9 @@ CUresult cuLinkComplete(CUlinkState candidate,
         if (state->inputs[index].type == NVK_PTX_LINK_INPUT_PTX)
             has_ptx = true;
 
-    int helper_result = nvk_ptx_link_memory(
+    int helper_result = nvk_ptx_link_memory_with_options(
         state->inputs, state->input_count, state->verbose,
+        &state->compile_options,
         &image, &image_size, &wall_time_ms,
         info, NVK_LINK_INTERNAL_LOG_BYTES,
         error, NVK_LINK_INTERNAL_LOG_BYTES);

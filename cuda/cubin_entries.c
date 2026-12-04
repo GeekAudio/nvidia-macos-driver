@@ -19,7 +19,9 @@ enum {
     SHT_STRTAB = 3,
     SHT_RELA = 4,
     SHT_NOBITS = 8,
+    SHT_REL = 9,
     SHT_DYNSYM = 11,
+    SHF_ALLOC = 2,
     SHF_EXECINSTR = 4,
     STB_GLOBAL = 1,
     STB_WEAK = 2,
@@ -158,6 +160,43 @@ static bool section_table_init(const uint8_t *image,
             return false;
     }
     return true;
+}
+
+CUresult nvk_cuda_cubin_nvk_import_view(const uint8_t *image, size_t size,
+                                        uint8_t **view)
+{
+    *view = NULL;
+    struct nvk_cubin_section_table table;
+    if (!section_table_init(image, size, &table))
+        return CUDA_SUCCESS;
+
+    for (size_t index = 0; index < table.count; ++index) {
+        const uint8_t *header = section_header(&table, index);
+        const uint32_t type = read_u32_le(header + 4);
+        const uint32_t target_index = read_u32_le(header + 0x2c);
+        if ((type != SHT_REL && type != SHT_RELA) ||
+            !read_u64_le(header + 0x20) || target_index >= table.count)
+            continue;
+        const uint8_t *target = section_header(&table, target_index);
+        const char *name;
+        if (read_u32_le(target + 4) != SHT_PROGBITS ||
+            (read_u64_le(target + 8) & (SHF_ALLOC | SHF_EXECINSTR)) ||
+            !section_name(&table, target_index, &name, NULL) ||
+            strcmp(name, ".nv_debug_line_sass") != 0)
+            continue;
+
+        if (!*view) {
+            *view = malloc(size);
+            if (!*view)
+                return CUDA_ERROR_OUT_OF_MEMORY;
+            memcpy(*view, image, size);
+        }
+        /* The bundled NVK linker rejects this non-loadable debug relocation.
+         * Hide its relocation records only from NVK, keeping the original
+         * image available to the Driver and later debugging consumers. */
+        memset(*view + (size_t)(header - image) + 0x20, 0, 8);
+    }
+    return CUDA_SUCCESS;
 }
 
 static uint64_t hash_name(const char *name, size_t length)

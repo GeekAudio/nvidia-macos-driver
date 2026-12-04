@@ -4,6 +4,7 @@
 #include "backend.h"
 #include "cubin_elf.h"
 #include "context_thread_state.h"
+#include "cubin_entries.h"
 #include "cuda_graph_internal.h"
 #include "context_local_storage.h"
 #include "driver_library_internal.h"
@@ -86,6 +87,7 @@ struct CUmod_st {
     CUlibrary library;
     CudaVkModule *vk;
     uint8_t *image;
+    uint8_t *import_image;
     size_t image_size;
     bool live;
     struct CUmod_st *next;
@@ -5700,10 +5702,20 @@ static CUresult load_cubin_in_context(CUmodule *module, CUcontext context,
     memcpy(image_copy, image, image_size);
     expose_weak_kernel_entries(image, image_copy);
 
-    if (cuda_vk_module_create(context->vk, image_copy, image_size, &created->vk,
+    CUresult result = nvk_cuda_cubin_nvk_import_view(image_copy, image_size,
+                                                     &created->import_image);
+    if (result != CUDA_SUCCESS) {
+        free(image_copy);
+        free(created);
+        return result;
+    }
+    const uint8_t *import_image = created->import_image ? created->import_image
+                                                        : image_copy;
+    if (cuda_vk_module_create(context->vk, import_image, image_size, &created->vk,
                                error, sizeof(error)) != 0) {
         fprintf(stderr, "cuda_subset: cubin load failed: %s\n",
                 error[0] ? error : "unknown NVK backend error");
+        free(created->import_image);
         free(image_copy);
         free(created);
         return CUDA_ERROR_INVALID_IMAGE;
@@ -5906,6 +5918,94 @@ CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *
     return get_module_function(function, module, context, name);
 }
 
+static CUresult module_kernel_names(CUmodule module, CUmodule *live_module,
+                                    char ***names, unsigned int *count)
+{
+    CUmodule live = find_live_module(module);
+    if (!live)
+        return CUDA_ERROR_INVALID_HANDLE;
+    CUresult result = nvk_cuda_cubin_kernel_names(live->image, live->image_size,
+                                                   names, count);
+    if (result == CUDA_SUCCESS && live_module)
+        *live_module = live;
+    return result;
+}
+
+CUresult cuModuleGetFunctionCount(unsigned int *count, CUmodule module)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!count)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult result = require_initialized();
+    if (result != CUDA_SUCCESS)
+        return result;
+    char **names = NULL;
+    unsigned int found = 0;
+    result = module_kernel_names(module, NULL, &names, &found);
+    if (result != CUDA_SUCCESS)
+        return result;
+    for (unsigned int index = 0; index < found; ++index)
+        free(names[index]);
+    free(names);
+    *count = found;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuModuleEnumerateFunctions(CUfunction *functions,
+                                    unsigned int numFunctions,
+                                    CUmodule module)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (numFunctions && !functions)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult result = require_initialized();
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUcontext context;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    CUmodule live = NULL;
+    char **names = NULL;
+    unsigned int found = 0;
+    result = module_kernel_names(module, &live, &names, &found);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (live->context != context) {
+        result = CUDA_ERROR_INVALID_CONTEXT;
+        goto cleanup_names;
+    }
+
+    unsigned int limit = numFunctions < found ? numFunctions : found;
+    if (limit == 0)
+        goto cleanup_names;
+    if ((size_t)limit > SIZE_MAX / sizeof(CUfunction)) {
+        result = CUDA_ERROR_OUT_OF_MEMORY;
+        goto cleanup_names;
+    }
+    CUfunction *resolved = calloc(limit, sizeof(*resolved));
+    if (!resolved) {
+        result = CUDA_ERROR_OUT_OF_MEMORY;
+        goto cleanup_names;
+    }
+    for (unsigned int index = 0; index < limit; ++index) {
+        result = get_module_function(&resolved[index], module, context,
+                                     names[index]);
+        if (result != CUDA_SUCCESS)
+            break;
+    }
+    if (result == CUDA_SUCCESS)
+        memcpy(functions, resolved, (size_t)limit * sizeof(*functions));
+    free(resolved);
+
+cleanup_names:
+    for (unsigned int index = 0; index < found; ++index)
+        free(names[index]);
+    free(names);
+    return result;
+}
+
 CUresult nvk_cuda_library_module_function(CUfunction *function, CUmodule module,
                                           CUcontext context_handle, const char *name)
 {
@@ -5961,6 +6061,42 @@ CUresult cuFuncGetAttribute(int *value,
         return live_function->resource_status[attribute];
 
     *value = live_function->resource_values[attribute];
+    return CUDA_SUCCESS;
+}
+
+CUresult cuFuncGetModule(CUmodule *module, CUfunction function)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!module || !function)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult result = require_initialized();
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUcontext context;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUfunction live = find_live_function(function);
+    if (!live || !live->module || !live->module->live)
+        return CUDA_ERROR_NOT_FOUND;
+    if (live->module->context != context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    *module = live->module->handle;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuFuncGetName(const char **name, CUfunction function)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!name || !function)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult result = require_initialized();
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUfunction live = find_live_function(function);
+    if (!live || !live->module || !live->module->live)
+        return CUDA_ERROR_INVALID_VALUE;
+    *name = live->name;
     return CUDA_SUCCESS;
 }
 
@@ -6252,6 +6388,7 @@ static void unload_module(CUmodule module)
         free(function);
     }
     cuda_vk_module_destroy(module->vk);
+    free(module->import_image);
     free(module->image);
     free(module);
 }

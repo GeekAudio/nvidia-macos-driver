@@ -1,5 +1,6 @@
 #include "cuda_runtime_api.h"
 #include "cudnn.h"
+#include "cudnn_test_float16.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -53,6 +54,99 @@ static int make_tensor(cudnnTensorDescriptor_t *descriptor, int rank,
                                     strides) == CUDNN_STATUS_SUCCESS;
 }
 
+static int run_low_precision_add_case(cudnnHandle_t handle, cudaStream_t stream,
+                                      cudnnDataType_t type, const char *name) {
+  cudnnTensorDescriptor_t a_desc = NULL, c_desc = NULL;
+  uint16_t host_a[6], host_c[kOutputStorage], expected[kOutputStorage];
+  uint16_t actual[kOutputStorage];
+  uint16_t *device_a = NULL, *device_c = NULL;
+  const float alpha = 0.75f, beta_zero = 0.0f, beta = -0.25f;
+  const uint16_t guard = cudnn_test_encode16(type, -37.25f);
+  const uint16_t nan_value = cudnn_test_encode16(type, NAN);
+  int passed = 0;
+
+  if (!make_tensor(&a_desc, 4, kADims, kAStrides, type) ||
+      !make_tensor(&c_desc, 4, kYDims, kYStrides, type))
+    goto cleanup;
+  for (int i = 0; i < 6; ++i)
+    host_a[i] = cudnn_test_encode16(type, (float)(i - 2) * 0.375f);
+  for (size_t i = 0; i < kOutputStorage; ++i)
+    host_c[i] = expected[i] = guard;
+  for (int n = 0; n < kN; ++n)
+    for (int c = 0; c < kC; ++c)
+      for (int h = 0; h < kH; ++h)
+        for (int w = 0; w < kW; ++w) {
+          const size_t ai = offset4(kAStrides, 0, c, 0, w);
+          const size_t ci = offset4(kYStrides, n, c, h, w);
+          host_c[ci] = nan_value;
+          expected[ci] = cudnn_test_encode16(
+              type, alpha * cudnn_test_decode16(type, host_a[ai]));
+        }
+
+  CHECK_CUDA(cudaMalloc((void **)&device_a, sizeof(host_a)));
+  CHECK_CUDA(cudaMalloc((void **)&device_c, sizeof(host_c)));
+  CHECK_CUDA(cudaMemcpyAsync(device_a, host_a, sizeof(host_a),
+                             cudaMemcpyHostToDevice, stream));
+  CHECK_CUDA(cudaMemcpyAsync(device_c, host_c, sizeof(host_c),
+                             cudaMemcpyHostToDevice, stream));
+  CHECK_CUDNN(cudnnAddTensor(handle, &alpha, a_desc, device_a, &beta_zero,
+                             c_desc, device_c));
+  CHECK_CUDA(cudaMemcpyAsync(actual, device_c, sizeof(actual),
+                             cudaMemcpyDeviceToHost, stream));
+  CHECK_CUDA(cudaStreamSynchronize(stream));
+  for (size_t i = 0; i < kOutputStorage; ++i) {
+    if (actual[i] != expected[i]) {
+      fprintf(stderr, "%s cudnnAddTensor beta=0 mismatch at storage %zu\n",
+              name, i);
+      goto cleanup;
+    }
+  }
+
+  for (size_t i = 0; i < kOutputStorage; ++i)
+    host_c[i] = expected[i] = guard;
+  for (int n = 0; n < kN; ++n)
+    for (int c = 0; c < kC; ++c)
+      for (int h = 0; h < kH; ++h)
+        for (int w = 0; w < kW; ++w) {
+          const size_t ai = offset4(kAStrides, 0, c, 0, w);
+          const size_t ci = offset4(kYStrides, n, c, h, w);
+          const float old_c = (float)(ci + 1u) * 0.125f;
+          host_c[ci] = cudnn_test_encode16(type, old_c);
+          const float scaled_a = alpha * cudnn_test_decode16(type, host_a[ai]);
+          const float rounded_c = cudnn_test_decode16(type, host_c[ci]);
+          expected[ci] = cudnn_test_encode16(type,
+                                             fmaf(beta, rounded_c, scaled_a));
+        }
+  CHECK_CUDA(cudaMemcpyAsync(device_c, host_c, sizeof(host_c),
+                             cudaMemcpyHostToDevice, stream));
+  CHECK_CUDNN(cudnnAddTensor(handle, &alpha, a_desc, device_a, &beta, c_desc,
+                             device_c));
+  CHECK_CUDA(cudaMemcpyAsync(actual, device_c, sizeof(actual),
+                             cudaMemcpyDeviceToHost, stream));
+  CHECK_CUDA(cudaStreamSynchronize(stream));
+  for (size_t i = 0; i < kOutputStorage; ++i) {
+    if (actual[i] != expected[i]) {
+      fprintf(stderr, "%s cudnnAddTensor beta!=0 mismatch at storage %zu\n",
+              name, i);
+      goto cleanup;
+    }
+  }
+  printf("PASS cudnnAddTensor %s broadcast, FP32 math, exact low-precision rounding, guards, beta=0 NaN suppression\n",
+         name);
+  passed = 1;
+
+cleanup:
+  if (device_c)
+    cudaFree(device_c);
+  if (device_a)
+    cudaFree(device_a);
+  if (c_desc)
+    cudnnDestroyTensorDescriptor(c_desc);
+  if (a_desc)
+    cudnnDestroyTensorDescriptor(a_desc);
+  return passed;
+}
+
 static int check_storage(const float actual[kOutputStorage],
                          const float expected[kOutputStorage],
                          const char *operation) {
@@ -102,7 +196,7 @@ int main(void) {
           CUDNN_STATUS_NOT_SUPPORTED ||
       cudnnAddTensor(handle, &add_alpha, unsupported_desc, &host_a[0],
                      &add_beta_zero, y_desc, &host_y[0]) !=
-          CUDNN_STATUS_NOT_SUPPORTED ||
+          CUDNN_STATUS_BAD_PARAM ||
       cudnnSetTensor(handle, unsupported_desc, &host_y[0], &set_value) !=
           CUDNN_STATUS_NOT_SUPPORTED)
     goto cleanup;
@@ -182,6 +276,10 @@ int main(void) {
                              cudaMemcpyDeviceToHost, stream));
   CHECK_CUDA(cudaStreamSynchronize(stream));
   if (!check_storage(actual, expected, "cudnnSetTensor pitched FP32"))
+    goto cleanup;
+
+  if (!run_low_precision_add_case(handle, stream, CUDNN_DATA_HALF, "FP16") ||
+      !run_low_precision_add_case(handle, stream, CUDNN_DATA_BFLOAT16, "BF16"))
     goto cleanup;
 
   passed = 1;

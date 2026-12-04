@@ -191,6 +191,8 @@ ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(O
 .PHONY: test-cusolver-gesvdj test-cusolver-gesvdj-static
 .PHONY: test-context-local-storage
 all: $(OUT)/cufft_library_metadata
+all: $(OUT)/cufft_plan_many64_abi $(OUT)/cufft_plan_many64_gpu $(OUT)/driver_module_introspection
+all: $(OUT)/cuda_jit_flags_gpu
 all: $(OUT)/pitched_memset $(OUT)/pitched_memset_ptds
 all: $(OUT)/driver_copy2d $(OUT)/driver_copy2d_ptds $(OUT)/cusolver_potri $(OUT)/cublas_reductions_double $(OUT)/nvrtc_pch_artifact $(OUT)/cusolver_ormqr $(OUT)/driver_copy3d $(OUT)/driver_copy3d_ptds $(OUT)/cublas_vectors_double $(OUT)/cusparse_spsv $(OUT)/cusparse_spgemm $(OUT)/fft_plan_many $(OUT)/cudnn_tensor_utilities $(OUT)/cublas_reductions $(OUT)/cusolver_orgqr $(OUT)/cublas_vectors $(OUT)/cusparse_coo $(OUT)/fft_double $(OUT)/cudnn_op_tensor $(OUT)/cusolver_qr $(OUT)/nvrtc_extended_abi $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds $(OUT)/curand_philox
 all: $(OUT)/cusolver_gesvd_gpu
@@ -804,7 +806,11 @@ $(OUT)/cufft_library_metadata: tests/cufft_library_metadata.c include/cufft.h in
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcufft $(LDFLAGS) -o "$@"
 
-$(OUT)/fft_plan_many $(OUT)/fft_xt_workarea: $(OUT)/%: tests/%.c include/cufft.h include/cufftXt.h include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(OUT)/libcufft.dylib $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib
+$(OUT)/cufft_plan_many64_abi: tests/cufft_plan_many64_abi.c include/cufft.h $(OUT)/libcufft.dylib
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcufft $(LDFLAGS) -o "$@"
+
+$(OUT)/fft_plan_many $(OUT)/fft_xt_workarea $(OUT)/cufft_plan_many64_gpu: $(OUT)/%: tests/%.c include/cufft.h include/cufftXt.h include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(OUT)/libcufft.dylib $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcufft -lcuda $(LDFLAGS) -o "$@"
 
@@ -1110,7 +1116,7 @@ $(OUT)/cudnn_op_tensor: tests/cudnn_op_tensor.c include/cudnn.h include/cuda_run
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcudnn $(LDFLAGS) -o "$@"
 
-$(OUT)/cudnn_tensor_utilities: tests/cudnn_tensor_utilities.c include/cudnn.h include/cuda_runtime_api.h $(OUT)/libcudnn.dylib $(OUT)/libcudart.dylib $(DNN_OP_TENSOR_KERNEL)
+$(OUT)/cudnn_tensor_utilities: tests/cudnn_tensor_utilities.c tests/cudnn_test_float16.h include/cudnn.h include/cuda_runtime_api.h $(OUT)/libcudnn.dylib $(OUT)/libcudart.dylib $(DNN_OP_TENSOR_KERNEL) $(DNN_POINTWISE_KERNEL)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcudnn $(LDFLAGS) -o "$@"
 
@@ -1290,11 +1296,16 @@ $(OUT)/make_module_fatbin: tests/make_module_fatbin.c $(ELF_HOST) $(ELF_HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I../dlss \
 	    tests/make_module_fatbin.c $(ELF_HOST) -liconv -pthread $(LDFLAGS) -o "$@"
 
-$(OUT)/module_fatbin_gpu: tests/module_fatbin_gpu.c include/cuda.h include/cuda_runtime_api.h $(RUNTIME) $(LIB)
+$(OUT)/module_fatbin_gpu $(OUT)/cuda_jit_flags_gpu: $(OUT)/%: tests/%.c include/cuda.h include/cuda_runtime_api.h $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
-$(OUT)/driver_library: tests/driver_library.c include/cuda.h cuda_subset.h $(LIB)
+.PHONY: test-ptx-jit-flags
+test-ptx-jit-flags: $(OUT)/ptxjit $(OUT)/cuda_jit_flags_gpu
+	NVK_CUDA_NVJITLINK="$(NVK_CUDA_NVJITLINK)" "$(OUT)/cuda_jit_flags_gpu" kernels/vector_add.ptx
+	NVK_CUDA_NVJITLINK="$(NVK_CUDA_NVJITLINK)" "$(OUT)/cuda_jit_flags_gpu" kernels/vector_add.ptx --runtime-file
+
+$(OUT)/driver_library $(OUT)/driver_module_introspection: $(OUT)/%: tests/%.c include/cuda.h cuda_subset.h $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcuda_nvk $(LDFLAGS) -o "$@"
 
@@ -1320,6 +1331,7 @@ test: test-cusolver-host-registry-threads test-cusparse-host-threads test-cublas
 	"$(OUT)/device_reset" "$(KERNEL)"
 	"$(OUT)/driver_proc_address" "$(KERNEL)"
 	"$(OUT)/driver_library" "$(KERNEL)" --lazy
+	"$(OUT)/driver_module_introspection" "$(KERNEL)"
 	"$(OUT)/driver_library" "$(KERNEL)" --eager --file
 	"$(OUT)/runtime_library" "$(KERNEL)" --set-attribute
 	"$(OUT)/cuda_profiler_control"
@@ -1495,6 +1507,8 @@ test: test-cusolver-host-registry-threads test-cusparse-host-threads test-cublas
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/fft_plan_many"
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/fft_xt_workarea"
 	"$(OUT)/cufft_library_metadata"
+	"$(OUT)/cufft_plan_many64_abi"
+	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/cufft_plan_many64_gpu"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_ACTIVATION_CUBIN="$(abspath $(DNN_ACTIVATION_KERNEL))" "$(OUT)/library_streams"
 
 test-cublas-batched: $(OUT)/cublas_gemm_batched_ex

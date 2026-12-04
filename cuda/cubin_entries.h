@@ -23,6 +23,11 @@ CUresult nvk_cuda_cubin_kernel_names(const uint8_t *bytes,
  * queryable global storage for that module. */
 bool nvk_cuda_cubin_has_data_symbol(const uint8_t *bytes, size_t size, const char *name);
 
+/* Return an owned NVK-specific view only when debug relocations must be
+ * skipped during import. The caller keeps the original cubin unchanged. */
+CUresult nvk_cuda_cubin_nvk_import_view(const uint8_t *bytes, size_t size,
+                                        uint8_t **view);
+
 #ifdef __cplusplus
 }
 #endif

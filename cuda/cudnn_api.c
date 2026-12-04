@@ -8,6 +8,7 @@
 #include "cudnn_graph_plan.h"
 #include "cudnn_matmul_internal.h"
 #include "cudnn_pooling_internal.h"
+#include "cudnn_pointwise_internal.h"
 #include "cudnn_reorder_internal.h"
 #include "kernels/cudnn/activation_f32_abi.h"
 #include "kernels/cudnn/batchnorm_inference_f32_abi.h"
@@ -2299,6 +2300,84 @@ done:
   return status;
 }
 
+static cudnnStatus_t prepare_low_precision_add_tensor_pointwise(
+    cudnnTensorDescriptor_t a_desc, const void *a,
+    cudnnTensorDescriptor_t c_desc, void *c, float alpha, float beta,
+    nvk_cudnn_pointwise_params *params) {
+  if (!a_desc || !a_desc->configured || !c_desc || !c_desc->configured ||
+      !a || !c || !params)
+    return CUDNN_STATUS_BAD_PARAM;
+  if (a_desc->data_type != c_desc->data_type ||
+      (a_desc->data_type != CUDNN_DATA_HALF &&
+       a_desc->data_type != CUDNN_DATA_BFLOAT16))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (a_desc->rank < 4 || a_desc->rank > 5 ||
+      c_desc->rank != a_desc->rank ||
+      a_desc->format == CUDNN_TENSOR_NCHW_VECT_C ||
+      c_desc->format == CUDNN_TENSOR_NCHW_VECT_C)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  int dimensions[5] = {1, 1, 1, 1, 1};
+  int a_dimensions[5] = {1, 1, 1, 1, 1};
+  int a_strides[5] = {0}, c_strides[5] = {0};
+  tensor_shape(c_desc, dimensions, c_strides);
+  tensor_shape(a_desc, a_dimensions, a_strides);
+  size_t elements = 1;
+  for (int axis = 0; axis < c_desc->rank; ++axis) {
+    if (dimensions[axis] <= 0 || a_dimensions[axis] <= 0 ||
+        (uint64_t)dimensions[axis] > CUDNN_TENSOR_MAX_ELEMENTS / elements)
+      return CUDNN_STATUS_BAD_PARAM;
+    elements *= (size_t)dimensions[axis];
+    if (a_dimensions[axis] != 1 && a_dimensions[axis] != dimensions[axis])
+      return CUDNN_STATUS_BAD_PARAM;
+    if (a_dimensions[axis] == 1 && dimensions[axis] != 1)
+      a_strides[axis] = 0;
+    if (a_strides[axis] < 0 || c_strides[axis] < 0 ||
+        (uint64_t)a_strides[axis] > UINT32_MAX ||
+        (uint64_t)c_strides[axis] > UINT32_MAX)
+      return CUDNN_STATUS_BAD_PARAM;
+  }
+
+  size_t a_bytes = 0, c_bytes = 0;
+  cudnnStatus_t status = tensor_span_bytes(a_desc, false, &a_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = tensor_span_bytes(c_desc, true, &c_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = checked_span_for_device_pointer(a, a_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = checked_span_for_device_pointer(c, c_bytes);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (device_ranges_overlap(a, a_bytes, c, c_bytes) &&
+      (a != c || !op_tensor_same_layout(a_desc, c_desc)))
+    return CUDNN_STATUS_BAD_PARAM;
+
+  memset(params, 0, sizeof(*params));
+  params->x = (uint64_t)(uintptr_t)a;
+  params->z = (uint64_t)(uintptr_t)c;
+  params->count = (uint32_t)elements;
+  params->kind = beta == 0.0f ? NVK_CUDNN_POINTWISE_IDENTITY
+                              : NVK_CUDNN_POINTWISE_ADD;
+  params->x_type = transform_tensor_storage_type(a_desc->data_type);
+  params->z_type = transform_tensor_storage_type(c_desc->data_type);
+  params->alpha1 = alpha;
+  params->alpha2 = beta;
+  for (int axis = 0; axis < 5; ++axis) {
+    params->dimensions[axis] = (uint32_t)dimensions[axis];
+    params->x_strides[axis] = (uint32_t)a_strides[axis];
+    params->z_strides[axis] = (uint32_t)c_strides[axis];
+  }
+  if (beta != 0.0f) {
+    params->b = (uint64_t)(uintptr_t)c;
+    params->b_type = transform_tensor_storage_type(c_desc->data_type);
+    memcpy(params->b_strides, params->z_strides, sizeof(params->b_strides));
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnAddTensor(cudnnHandle_t candidate, const void *alpha,
                const cudnnTensorDescriptor_t a_candidate, const void *a,
@@ -2314,7 +2393,7 @@ cudnnAddTensor(cudnnHandle_t candidate, const void *alpha,
   cudnnTensorDescriptor_t c_desc =
       find_tensor((cudnnTensorDescriptor_t)c_candidate);
   if (!a_desc || !a_desc->configured || !c_desc || !c_desc->configured ||
-      !alpha || !a || !beta || !c) {
+      !alpha || !a || !beta || !c || a_desc->data_type != c_desc->data_type) {
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
@@ -2322,12 +2401,21 @@ cudnnAddTensor(cudnnHandle_t candidate, const void *alpha,
   float alpha_value, beta_value;
   memcpy(&alpha_value, alpha, sizeof(alpha_value));
   memcpy(&beta_value, beta, sizeof(beta_value));
-  nvk_cudnn_tensor_update_f32_params params;
-  status = prepare_tensor_update(a_desc, a, c_desc, c,
-                                 NVK_CUDNN_TENSOR_UPDATE_ADD, alpha_value,
-                                 beta_value, &params);
-  if (status == CUDNN_STATUS_SUCCESS)
-    status = launch_tensor_update(handle, &params);
+  if (a_desc->data_type == CUDNN_DATA_HALF ||
+      a_desc->data_type == CUDNN_DATA_BFLOAT16) {
+    nvk_cudnn_pointwise_params pointwise;
+    status = prepare_low_precision_add_tensor_pointwise(
+        a_desc, a, c_desc, c, alpha_value, beta_value, &pointwise);
+    if (status == CUDNN_STATUS_SUCCESS)
+      status = nvk_cudnn_pointwise_execute(&pointwise, true, handle->stream);
+  } else {
+    nvk_cudnn_tensor_update_f32_params params;
+    status = prepare_tensor_update(a_desc, a, c_desc, c,
+                                   NVK_CUDNN_TENSOR_UPDATE_ADD, alpha_value,
+                                   beta_value, &params);
+    if (status == CUDNN_STATUS_SUCCESS)
+      status = launch_tensor_update(handle, &params);
+  }
 done:
   nvk_cudnn_error_record(status, "cudnnAddTensor", NULL);
   return status;

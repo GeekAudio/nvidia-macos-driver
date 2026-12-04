@@ -356,6 +356,7 @@ required_build_files=(
     libnvrtc_nvk.dylib
     libnvJitLink_nvk.dylib
     ptxjit
+    cuda_jit_flags_gpu
     nvvm_compile
     nvrtc_compile
     nvjitlink_worker
@@ -363,6 +364,7 @@ required_build_files=(
     nvvm_vector
     driver_link
     driver_library
+    driver_module_introspection
     runtime_library
     driver_proc_address
     driver_copy3d
@@ -499,6 +501,8 @@ required_build_files=(
     fft_plan_many
     fft_xt_workarea
     cufft_library_metadata
+    cufft_plan_many64_abi
+    cufft_plan_many64_gpu
     cudnn_op_tensor
     cudnn_tensor_utilities
     curand_philox
@@ -882,6 +886,7 @@ copy_source cuda/driver_entrypoints.c cuda/driver_entrypoints.c
 copy_source cuda/driver_copy3d.c cuda/driver_copy3d.c
 copy_source cuda/tests/driver_proc_address.c tests/driver_proc_address.c
 copy_source cuda/tests/driver_library.c tests/driver_library.c
+copy_source cuda/tests/driver_module_introspection.c tests/driver_module_introspection.c
 copy_source cuda/tests/runtime_library.c tests/runtime_library.c
 copy_source cuda/tests/driver_copy3d.c tests/driver_copy3d.c
 copy_source cuda/tests/driver_copy2d.c tests/driver_copy2d.c
@@ -979,6 +984,8 @@ copy_source cuda/tests/fft_double.c tests/fft_double.c
 copy_source cuda/tests/fft_plan_many.c tests/fft_plan_many.c
 copy_source cuda/tests/fft_xt_workarea.c tests/fft_xt_workarea.c
 copy_source cuda/tests/cufft_library_metadata.c tests/cufft_library_metadata.c
+copy_source cuda/tests/cufft_plan_many64_abi.c tests/cufft_plan_many64_abi.c
+copy_source cuda/tests/cufft_plan_many64_gpu.c tests/cufft_plan_many64_gpu.c
 copy_source cuda/tests/cudnn_op_tensor.c tests/cudnn_op_tensor.c
 copy_source cuda/tests/cudnn_tensor_utilities.c tests/cudnn_tensor_utilities.c
 copy_source cuda/tests/cusparse_spmv.c tests/cusparse_spmv.c
@@ -1120,6 +1127,7 @@ copy_source cuda/tests/clang_host_compat.h tests/clang_host_compat.h
 copy_source cuda/tests/make_nvfatbin.c tests/make_nvfatbin.c
 copy_source cuda/tests/make_module_fatbin.c tests/make_module_fatbin.c
 copy_source cuda/tests/module_fatbin_gpu.c tests/module_fatbin_gpu.c
+copy_source cuda/tests/cuda_jit_flags_gpu.c tests/cuda_jit_flags_gpu.c
 
 for component in README.md gemm.cu gemm_abi.h gemm.ptx gemm.sm_86.cubin \
     gemm_device_helpers.h gemm_type_codes.h gemm_batched_ptrarray.cu \
@@ -3046,6 +3054,7 @@ From this extracted directory, run:
   ./bin/runtime_capabilities
   ./bin/driver_proc_address ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/driver_library ./cuda/kernels/vector_add.sm_86.cubin --lazy
+  ./bin/driver_module_introspection ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/driver_library ./cuda/kernels/vector_add.sm_86.cubin --eager --file
   ./bin/runtime_library ./cuda/kernels/vector_add.sm_86.cubin --set-attribute
   ./bin/driver_copy3d
@@ -3057,6 +3066,8 @@ From this extracted directory, run:
   ./bin/cache-nvrtc
   ./bin/cache-nvrtc --verify
   ./bin/cache-nvjitlink --verify
+  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/cuda_jit_flags_gpu ./cuda/kernels/vector_add.ptx
+  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/cuda_jit_flags_gpu ./cuda/kernels/vector_add.ptx --runtime-file
   NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/nvrtc_compile_run
   NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/nvrtc_compile_run --flow-callback
   ./bin/nvrtc_extended_abi
@@ -3158,6 +3169,8 @@ From this extracted directory, run:
   ./bin/fft_plan_many
   ./bin/fft_xt_workarea
   ./bin/cufft_library_metadata
+  ./bin/cufft_plan_many64_abi
+  ./bin/cufft_plan_many64_gpu
   ./bin/cudnn_op_tensor
   ./bin/cudnn_tensor_utilities
   ./bin/cudnn_metadata
@@ -3741,6 +3754,7 @@ for relative_file in \
     bin/driver_link \
     bin/driver_proc_address \
     bin/driver_library \
+    bin/driver_module_introspection \
     bin/runtime_library \
     bin/driver_copy3d \
     bin/driver_copy3d_ptds \
@@ -4266,6 +4280,7 @@ for relative_file in \
     cuda/driver_copy3d.c \
     tests/driver_proc_address.c \
     tests/driver_library.c \
+    tests/driver_module_introspection.c \
     tests/runtime_library.c \
     tests/driver_copy3d.c \
     tests/driver_copy2d.c \
@@ -4592,10 +4607,14 @@ for relative_file in \
     bin/fft_plan_many \
     bin/fft_xt_workarea \
     bin/cufft_library_metadata \
+    bin/cufft_plan_many64_abi \
+    bin/cufft_plan_many64_gpu \
     tests/fft_double.c \
     tests/fft_plan_many.c \
     tests/fft_xt_workarea.c \
     tests/cufft_library_metadata.c \
+    tests/cufft_plan_many64_abi.c \
+    tests/cufft_plan_many64_gpu.c \
     include/cufftXt.h \
     cuda/kernels/cufft/fft64_abi.h \
     bin/cudnn_op_tensor \
@@ -4709,6 +4728,8 @@ for relative_file in \
     bin/module_fatbin_gpu \
     tests/make_module_fatbin.c \
     tests/module_fatbin_gpu.c \
+    bin/cuda_jit_flags_gpu \
+    tests/cuda_jit_flags_gpu.c \
     licenses/zstd/LICENSE \
     tests/clang_host_stub.cu \
     tests/clang_host_compat.h \

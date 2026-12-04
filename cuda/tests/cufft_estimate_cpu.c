@@ -49,6 +49,7 @@ int main(void)
     int padded_two_embed[] = {3, 3};
     int three_dim[] = {2, 3, 4};
     int three_embed[] = {2, 3, 4};
+    int three_half_embed[] = {2, 3, 3};
     int too_large[] = {65536};
 
     CHECK(cufftEstimate1d(8, CUFFT_C2C, 2, &work_size),
@@ -63,6 +64,8 @@ int main(void)
     CHECK(cufftEstimate2d(1, 1, CUFFT_Z2Z, &work_size), CUFFT_SUCCESS, 0, "Estimate2d unit Z2Z");
     CHECK(cufftEstimate3d(2, 3, 4, CUFFT_C2C, &work_size), CUFFT_SUCCESS, 576, "Estimate3d packed C2C");
     CHECK(cufftEstimate3d(2, 3, 4, CUFFT_Z2Z, &work_size), CUFFT_SUCCESS, 1152, "Estimate3d packed Z2Z");
+    CHECK(cufftEstimate3d(2, 3, 5, CUFFT_D2Z, &work_size), CUFFT_SUCCESS, 1680, "Estimate3d packed odd D2Z");
+    CHECK(cufftEstimate3d(2, 3, 4, CUFFT_Z2D, &work_size), CUFFT_SUCCESS, 1344, "Estimate3d packed even Z2D");
 
     CHECK(cufftEstimateMany(1, one_dim, one_embed, 2, 16,
                                    one_embed, 1, 8, CUFFT_C2C, 2,
@@ -87,17 +90,29 @@ int main(void)
     CHECK(cufftEstimateMany(3, three_dim, three_embed, 1, 24,
                                    three_embed, 1, 24, CUFFT_Z2Z, 2,
                                    &work_size), CUFFT_SUCCESS, 2304, "EstimateMany rank3 packed Z2Z batch");
+    CHECK(cufftEstimateMany(3, three_dim, three_embed, 1, 24,
+                                   three_half_embed, 1, 18, CUFFT_D2Z, 2,
+                                   &work_size), CUFFT_SUCCESS, 2688, "EstimateMany rank3 packed D2Z batch");
+    CHECK(cufftEstimateMany(3, three_dim, three_half_embed, 1, 18,
+                                   three_embed, 1, 24, CUFFT_Z2D, 2,
+                                   &work_size), CUFFT_SUCCESS, 2688, "EstimateMany rank3 packed Z2D batch");
     CHECK(cufftEstimateMany(3, three_dim, NULL, INT_MIN, INT_MIN,
                                    three_embed, INT_MAX, INT_MAX,
                                    CUFFT_C2C, 2, &work_size), CUFFT_SUCCESS, 1152, "EstimateMany rank3 lone NULL embed ignores layout");
     CHECK(cufftEstimateMany(3, three_dim, NULL, INT_MIN, INT_MIN,
                                    three_embed, INT_MAX, INT_MAX,
                                    CUFFT_Z2Z, 2, &work_size), CUFFT_SUCCESS, 2304, "EstimateMany rank3 Z2Z lone NULL embed");
+    CHECK(cufftEstimateMany(3, three_dim, three_embed, INT_MIN, INT_MAX,
+                                   NULL, INT_MAX, INT_MIN, CUFFT_Z2Z, 2,
+                                   &work_size), CUFFT_SUCCESS, 2304, "EstimateMany rank3 Z2Z lone NULL output embed");
+    CHECK(cufftEstimateMany(3, three_dim, NULL, INT_MIN, INT_MIN,
+                                   three_half_embed, INT_MAX, INT_MAX,
+                                   CUFFT_D2Z, 2, &work_size), CUFFT_SUCCESS, 2688, "EstimateMany rank3 D2Z lone NULL embed");
 
     CHECK(cufftEstimateMany(1, too_large, NULL, 1, 1, NULL, 1, 1,
                                    CUFFT_C2C, 65536, &work_size), CUFFT_INVALID_SIZE, 0, "EstimateMany overflow");
     CHECK(cufftEstimateMany(3, three_dim, NULL, 1, 1, NULL, 1, 1,
-                                   CUFFT_D2Z, 1, &work_size), CUFFT_NOT_SUPPORTED, 0, "EstimateMany unsupported rank3 real type");
+                                   (cufftType)100, 1, &work_size), CUFFT_INVALID_TYPE, 0, "EstimateMany rank3 invalid type");
     CHECK(cufftEstimateMany(4, three_dim, NULL, 1, 1, NULL, 1, 1,
                                    CUFFT_C2C, 1, &work_size), CUFFT_NOT_SUPPORTED, 0, "EstimateMany rank limit");
     if (cufftEstimate1d(8, CUFFT_C2C, 1, NULL) != CUFFT_INVALID_VALUE)

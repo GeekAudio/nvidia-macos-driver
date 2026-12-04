@@ -499,6 +499,7 @@ required_build_files=(
     cuda_graph_mutation
     cuda_graph_node_set_params
     cuda_graph_exec_kernel_params
+    cuda_graph_kernel_node_params_gpu
     cuda_graph_exec_event_setters
     cuda_graph_node_enabled
     cuda_profiler_control
@@ -522,6 +523,10 @@ required_build_files=(
     cufft_plan3d_abi
     cufft_plan3d_c2c_gpu
     cufft_plan3d_z2z_gpu
+    cufft_plan3d_real_gpu
+    cufft_rank3_real_cpu
+    cufft_plan3d_real64_gpu
+    cufft_rank3_real64_cpu
     cufft_estimate_cpu
     cudnn_op_tensor
     cudnn_tensor_utilities
@@ -954,6 +959,7 @@ copy_source cuda/tests/cuda_graph_child.c tests/cuda_graph_child.c
 copy_source cuda/tests/cuda_graph_mutation.c tests/cuda_graph_mutation.c
 copy_source cuda/tests/cuda_graph_node_set_params.c tests/cuda_graph_node_set_params.c
 copy_source cuda/tests/cuda_graph_exec_kernel_params.c tests/cuda_graph_exec_kernel_params.c
+copy_source cuda/tests/cuda_graph_kernel_node_params_gpu.c tests/cuda_graph_kernel_node_params_gpu.c
 copy_source cuda/tests/cuda_graph_exec_event_setters.c tests/cuda_graph_exec_event_setters.c
 copy_source cuda/tests/cuda_graph_node_enabled.c tests/cuda_graph_node_enabled.c
 copy_source cuda/tests/cuda_graph_exec_kernel_params_abi.c tests/cuda_graph_exec_kernel_params_abi.c
@@ -997,6 +1003,7 @@ copy_source cuda/init_coordinator.h cuda/init_coordinator.h
 copy_source cuda/tests/cuda_user_object_host.c tests/cuda_user_object_host.c
 copy_source cuda/tests/cuda_graph_user_object_host.c tests/cuda_graph_user_object_host.c
 copy_source cuda/tests/cuda_graph_packed_extra_official_abi.c tests/cuda_graph_packed_extra_official_abi.c
+copy_source cuda/tests/cuda_graph_kernel_node_params_official_abi.c tests/cuda_graph_kernel_node_params_official_abi.c
 copy_source cuda/tests/cuda_graph_add_kernel_runtime_host.c tests/cuda_graph_add_kernel_runtime_host.c
 copy_source cuda/tests/cuda_user_object_abi.c tests/cuda_user_object_abi.c
 copy_source cuda/tests/cuda_user_object_runtime_abi.c tests/cuda_user_object_runtime_abi.c
@@ -1049,6 +1056,11 @@ copy_source cuda/tests/cufft_estimate_cpu.c tests/cufft_estimate_cpu.c
 copy_source cuda/tests/cufft_plan3d_abi.c tests/cufft_plan3d_abi.c
 copy_source cuda/tests/cufft_plan3d_c2c_gpu.c tests/cufft_plan3d_c2c_gpu.c
 copy_source cuda/tests/cufft_plan3d_z2z_gpu.c tests/cufft_plan3d_z2z_gpu.c
+copy_source cuda/tests/cufft_plan3d_real_gpu.c tests/cufft_plan3d_real_gpu.c
+copy_source cuda/tests/cufft_rank3_real_cpu.c tests/cufft_rank3_real_cpu.c
+copy_source cuda/tests/cufft_plan3d_real64_gpu.c tests/cufft_plan3d_real64_gpu.c
+copy_source cuda/tests/cufft_rank3_real64_cpu.c tests/cufft_rank3_real64_cpu.c
+copy_source cuda/tests/cufft_rank3_real64_abi.c tests/cufft_rank3_real64_abi.c
 copy_source cuda/tests/cufft_plan_many64_abi.c tests/cufft_plan_many64_abi.c
 copy_source cuda/tests/cufft_plan_many64_gpu.c tests/cufft_plan_many64_gpu.c
 copy_source cuda/tests/cudnn_op_tensor.c tests/cudnn_op_tensor.c
@@ -2995,7 +3007,8 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
 fft_fixture="$REPO_ROOT/cuda/kernels/cufft/fft_kernels"
 for kernel in nvk_cufft_radix2_stage nvk_cufft_radix2_stage_z \
     nvk_cufft_transpose nvk_cufft_transpose_z nvk_cufft_permute3d \
-    nvk_cufft_permute3d_z; do
+    nvk_cufft_permute3d_z nvk_cufft_expand_hermitian3d \
+    nvk_cufft_expand_hermitian3d_z; do
     verify_nvptx_fixture "$fft_fixture.ptx" "$kernel"
 done
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
@@ -3008,9 +3021,19 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --scalar-widths 8,8,4,4,4,4,4,4,4 \
     --ptx "$fft_fixture.ptx" --cubin "$fft_fixture.sm_86.cubin" ||
     fail 'cuFFT rank-3 FP64 permutation PTX/cubin ABI verification failed'
-verify_sha256 "$fft_fixture.cu" 2f6ff68a5e2581fc9d3847e0ba0088f6b4cf18bbdff0abaeac83e163a56afe97
-verify_sha256 "$fft_fixture.ptx" 1d4923fd745e17d1776adfc13fc7239b90e4ec7b49879fde8dc211fd4e105590
-verify_sha256 "$fft_fixture.sm_86.cubin" 0ac5f7d01c958cd7b7c06b316af8581c2692ba4d63459846db32f233a314a3ba
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cufft_expand_hermitian3d \
+    --scalar-widths 8,8,4,4,4,4 \
+    --ptx "$fft_fixture.ptx" --cubin "$fft_fixture.sm_86.cubin" ||
+    fail 'cuFFT rank-3 Hermitian expansion PTX/cubin ABI verification failed'
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cufft_expand_hermitian3d_z \
+    --scalar-widths 8,8,4,4,4,4 \
+    --ptx "$fft_fixture.ptx" --cubin "$fft_fixture.sm_86.cubin" ||
+    fail 'cuFFT rank-3 FP64 Hermitian expansion PTX/cubin ABI verification failed'
+verify_sha256 "$fft_fixture.cu" 4cc26a8c1461509835a59fda85cdf9a9b61d16589cac45fa7e7252e8e2054182
+verify_sha256 "$fft_fixture.ptx" 11fc76ea3df7d7d644cced41dc4a4a5f7eefc38ec1eb1367ea2cf0fe00323357
+verify_sha256 "$fft_fixture.sm_86.cubin" 9e1420288b5593e664fd04d1962d5d1ada0f238dc636eafe4ab362ad57e0888a
 op_tensor_fixture="$REPO_ROOT/cuda/kernels/cudnn/op_tensor_f32"
 verify_nvptx_fixture "$op_tensor_fixture.ptx" nvk_cudnn_op_tensor_f32
 verify_sha256 "$op_tensor_fixture.ptx" 9a8128187ed6c1dd7d170ba598f2db2c7875749cf8f5876aecbac3e37e76e567
@@ -3199,6 +3222,7 @@ From this extracted directory, run:
   ./bin/cuda_graph_node_set_params
   ./bin/cuda_graph_exec_kernel_params ./cuda/kernels/vector_add.sm_86.cubin \
     ./cuda/kernels/legacy_argument_sizes.sm_86.cubin
+  ./bin/cuda_graph_kernel_node_params_gpu ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_graph_exec_event_setters
   ./bin/cuda_graph_node_enabled ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_profiler_control
@@ -3268,6 +3292,10 @@ From this extracted directory, run:
   ./bin/cufft_plan3d_abi
   ./bin/cufft_plan3d_c2c_gpu
   ./bin/cufft_plan3d_z2z_gpu
+  ./bin/cufft_plan3d_real_gpu
+  ./bin/cufft_rank3_real_cpu
+  ./bin/cufft_plan3d_real64_gpu
+  ./bin/cufft_rank3_real64_cpu
   ./bin/cufft_estimate_cpu
   ./bin/cuda_kernel_trace_gpu ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cupti_runtime_driver_join_gpu ./cuda/kernels/vector_add.sm_86.cubin
@@ -3880,6 +3908,7 @@ for relative_file in \
     bin/cuda_graph_mutation \
     bin/cuda_graph_node_set_params \
     bin/cuda_graph_exec_kernel_params \
+    bin/cuda_graph_kernel_node_params_gpu \
     bin/cuda_graph_exec_event_setters \
     bin/cuda_graph_node_enabled \
     bin/cuda_profiler_control \
@@ -4422,6 +4451,7 @@ for relative_file in \
     tests/cuda_graph_mutation.c \
     tests/cuda_graph_node_set_params.c \
     tests/cuda_graph_exec_kernel_params.c \
+    tests/cuda_graph_kernel_node_params_gpu.c \
     tests/cuda_graph_exec_event_setters.c \
     tests/cuda_graph_node_enabled.c \
     tests/cuda_graph_exec_kernel_params_abi.c \
@@ -4456,6 +4486,7 @@ for relative_file in \
     tests/cuda_user_object_host.c \
     tests/cuda_graph_user_object_host.c \
     tests/cuda_graph_packed_extra_official_abi.c \
+    tests/cuda_graph_kernel_node_params_official_abi.c \
     tests/cuda_graph_add_kernel_runtime_host.c \
     tests/cuda_user_object_abi.c \
     tests/cuda_user_object_runtime_abi.c \
@@ -4760,6 +4791,10 @@ for relative_file in \
     bin/cufft_plan3d_abi \
     bin/cufft_plan3d_c2c_gpu \
     bin/cufft_plan3d_z2z_gpu \
+    bin/cufft_plan3d_real_gpu \
+    bin/cufft_rank3_real_cpu \
+    bin/cufft_plan3d_real64_gpu \
+    bin/cufft_rank3_real64_cpu \
     bin/cufft_estimate_cpu \
     tests/fft_double.c \
     tests/fft_plan_many.c \
@@ -4774,6 +4809,11 @@ for relative_file in \
     tests/cufft_plan3d_abi.c \
     tests/cufft_plan3d_c2c_gpu.c \
     tests/cufft_plan3d_z2z_gpu.c \
+    tests/cufft_plan3d_real_gpu.c \
+    tests/cufft_rank3_real_cpu.c \
+    tests/cufft_plan3d_real64_gpu.c \
+    tests/cufft_rank3_real64_cpu.c \
+    tests/cufft_rank3_real64_abi.c \
     tests/cufft_plan_many64_abi.c \
     tests/cufft_plan_many64_gpu.c \
     include/cufftXt.h \

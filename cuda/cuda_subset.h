@@ -750,6 +750,14 @@ CUresult cuGraphAddKernelNode(CUgraphNode *out, CUgraph graph,
 CUresult cuGraphAddKernelNode_v2(CUgraphNode *out, CUgraph graph,
                                  const CUgraphNode *dependencies, size_t count,
                                  const CUDA_KERNEL_NODE_PARAMS_v2 *params);
+CUresult cuGraphKernelNodeGetParams(CUgraphNode node,
+                                    CUDA_KERNEL_NODE_PARAMS_v1 *params);
+CUresult cuGraphKernelNodeGetParams_v2(CUgraphNode node,
+                                       CUDA_KERNEL_NODE_PARAMS_v2 *params);
+CUresult cuGraphKernelNodeSetParams(
+    CUgraphNode node, const CUDA_KERNEL_NODE_PARAMS_v1 *params);
+CUresult cuGraphKernelNodeSetParams_v2(
+    CUgraphNode node, const CUDA_KERNEL_NODE_PARAMS_v2 *params);
 CUresult cuGraphChildGraphNodeGetGraph(CUgraphNode node, CUgraph *child_graph);
 CUresult cuGraphAddMemAllocNode(CUgraphNode *out, CUgraph graph,
                                 const CUgraphNode *dependencies, size_t count,
@@ -846,6 +854,8 @@ CUresult cuUserObjectRelease(CUuserObject object, unsigned int count);
 #define cuStreamGetCaptureInfo cuStreamGetCaptureInfo_v2
 #define cuGraphInstantiate cuGraphInstantiateWithFlags
 #define cuGraphAddKernelNode cuGraphAddKernelNode_v2
+#define cuGraphKernelNodeGetParams cuGraphKernelNodeGetParams_v2
+#define cuGraphKernelNodeSetParams cuGraphKernelNodeSetParams_v2
 #define cuGraphExecKernelNodeSetParams cuGraphExecKernelNodeSetParams_v2
 #define cuGraphExecUpdate cuGraphExecUpdate_v2
 #endif

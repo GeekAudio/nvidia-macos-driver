@@ -123,6 +123,7 @@ struct nvk_cufft_plan {
     CUfunction expand_real;
     CUfunction pack_hermitian;
     CUfunction expand_hermitian;
+    CUfunction expand_hermitian3d;
     CUfunction extract_real;
     CUfunction bit_reverse_z;
     CUfunction radix2_stage_z;
@@ -548,7 +549,7 @@ static cufftResult bind_external_work_area(struct nvk_cufft_plan *plan,
     plan->scratch[2] = plan->rank >= 2
         ? base + 2u * plan->complex_bytes : 0;
     plan->real_scratch = real_transform_type(plan->type)
-        ? base + (plan->rank == 2 ? 3u : 2u) * plan->complex_bytes
+        ? base + (plan->rank >= 2 ? 3u : 2u) * plan->complex_bytes
         : 0;
     plan->work_area = base;
     plan->external_work_area = true;
@@ -792,6 +793,20 @@ static cufftResult launch_expand_hermitian(struct nvk_cufft_plan *plan,
                                   ? plan->expand_hermitian_z
                                   : plan->expand_hermitian,
                          (uint32_t)((uint64_t)length * batch), parameters);
+}
+
+static cufftResult launch_expand_hermitian3d(
+    struct nvk_cufft_plan *plan, CUdeviceptr input, CUdeviceptr output)
+{
+    CUdeviceptr input_arg = input;
+    CUdeviceptr output_arg = output;
+    uint32_t x = (uint32_t)plan->dimensions[0];
+    uint32_t y = (uint32_t)plan->dimensions[1];
+    uint32_t z = (uint32_t)plan->dimensions[2];
+    uint32_t batch = (uint32_t)plan->batch;
+    void *parameters[] = {&input_arg, &output_arg, &x, &y, &z, &batch};
+    const uint32_t elements = (uint32_t)((uint64_t)x * y * z * batch);
+    return launch_kernel(plan, plan->expand_hermitian3d, elements, parameters);
 }
 
 static cufftResult launch_extract_real(struct nvk_cufft_plan *plan,
@@ -1543,14 +1558,15 @@ static cufftResult check_rank3_geometry(
     const int dimensions[3], cufftType type, int batch,
     struct nvk_cufft_rank3_geometry *geometry)
 {
-    if (type != CUFFT_C2C && type != CUFFT_Z2Z)
-        return type == CUFFT_R2C || type == CUFFT_C2R ||
-                       type == CUFFT_D2Z || type == CUFFT_Z2D
-            ? CUFFT_NOT_SUPPORTED : CUFFT_INVALID_TYPE;
+    if (type != CUFFT_C2C && type != CUFFT_Z2Z &&
+        type != CUFFT_R2C && type != CUFFT_C2R &&
+        type != CUFFT_D2Z && type != CUFFT_Z2D)
+        return CUFFT_INVALID_TYPE;
     if (!valid_length(dimensions[0]) || !valid_length(dimensions[1]) ||
         !valid_length(dimensions[2]))
         return CUFFT_INVALID_SIZE;
-    const size_t complex_element_bytes = type == CUFFT_Z2Z
+    const size_t complex_element_bytes =
+        (type == CUFFT_Z2Z || type == CUFFT_D2Z || type == CUFFT_Z2D)
         ? sizeof(cufftDoubleComplex) : sizeof(cufftComplex);
     return nvk_cufft_rank3_geometry(dimensions, batch, complex_element_bytes,
                                     geometry);
@@ -1580,11 +1596,18 @@ static cufftResult plan_3d_internal(cufftHandle *plan_out,
         return CUFFT_INTERNAL_ERROR;
     }
 
-    const bool double_precision = type == CUFFT_Z2Z;
+    const bool double_precision = type == CUFFT_Z2Z ||
+        type == CUFFT_D2Z || type == CUFFT_Z2D;
     const char *permutation_name = double_precision
         ? "nvk_cufft_permute3d_z" : "nvk_cufft_permute3d";
     CUresult result = cuModuleGetFunction(
         &plan->permute3d, plan->module, permutation_name);
+    if (result == CUDA_SUCCESS && (type == CUFFT_C2R || type == CUFFT_Z2D)) {
+        const char *expansion_name = double_precision
+            ? "nvk_cufft_expand_hermitian3d_z" : "nvk_cufft_expand_hermitian3d";
+        result = cuModuleGetFunction(&plan->expand_hermitian3d, plan->module,
+                                     expansion_name);
+    }
     if (result != CUDA_SUCCESS) {
         status = result == CUDA_ERROR_NOT_FOUND
             ? CUFFT_NOT_SUPPORTED : map_driver_error(result);
@@ -1620,11 +1643,33 @@ static cufftResult plan_3d_internal(cufftHandle *plan_out,
     plan->output_stride = 1;
     plan->input_distance = 0;
     plan->output_distance = 0;
-    plan->input_span_bytes = geometry.complex_bytes;
-    plan->output_span_bytes = geometry.complex_bytes;
+    if (real_transform_type(type)) {
+        const uint64_t packed_elements =
+            ((uint64_t)geometry.elements / (uint64_t)(unsigned int)nz) *
+            (uint64_t)(unsigned int)(nz / 2 + 1);
+        if (packed_elements > SIZE_MAX / plan->complex_element_bytes) {
+            (void)cufftDestroy(*plan_out);
+            *plan_out = 0;
+            return CUFFT_INVALID_SIZE;
+        }
+        const size_t packed_bytes =
+            (size_t)packed_elements * plan->complex_element_bytes;
+        plan->input_span_bytes = type == CUFFT_R2C || type == CUFFT_D2Z
+            ? plan->real_bytes : packed_bytes;
+        plan->output_span_bytes = type == CUFFT_R2C || type == CUFFT_D2Z
+            ? packed_bytes : plan->real_bytes;
+    } else {
+        plan->input_span_bytes = geometry.complex_bytes;
+        plan->output_span_bytes = geometry.complex_bytes;
+    }
     status = calculate_work_area_size(plan);
+    size_t expected_work_area = 0;
+    if (status == CUFFT_SUCCESS)
+        status = nvk_cufft_work_area_size(
+            3, dimensions, type, geometry.complex_bytes, plan->real_bytes,
+            &expected_work_area);
     if (status != CUFFT_SUCCESS ||
-        plan->work_area_size != geometry.work_area_bytes) {
+        plan->work_area_size != expected_work_area) {
         (void)cufftDestroy(*plan_out);
         *plan_out = 0;
         return status != CUFFT_SUCCESS ? status : CUFFT_INTERNAL_ERROR;
@@ -1703,33 +1748,50 @@ static cufftResult plan_many_internal(
     if (!n)
         return CUFFT_INVALID_VALUE;
     if (rank == 3) {
-        if (type != CUFFT_C2C && type != CUFFT_Z2Z)
-            return plan_3d_internal(plan_out, n[0], n[1], n[2], type,
-                                    batch, auto_allocate);
+        const int dimensions[3] = {n[0], n[1], n[2]};
+        struct nvk_cufft_rank3_geometry geometry;
+        cufftResult status = check_rank3_geometry(
+            dimensions, type, batch, &geometry);
+        if (status != CUFFT_SUCCESS)
+            return status;
         if (inembed && onembed) {
+            const bool real_forward = type == CUFFT_R2C || type == CUFFT_D2Z;
+            const bool real_inverse = type == CUFFT_C2R || type == CUFFT_Z2D;
+            int input_dimensions[3] = {n[0], n[1], n[2]};
+            int output_dimensions[3] = {n[0], n[1], n[2]};
+            if (real_inverse)
+                input_dimensions[2] = n[2] / 2 + 1;
+            if (real_forward)
+                output_dimensions[2] = n[2] / 2 + 1;
             for (int axis = 0; axis < 3; ++axis) {
                 if (n[axis] <= 0 || inembed[axis] <= 0 ||
                     onembed[axis] <= 0 || istride <= 0 || ostride <= 0 ||
                     idist <= 0 || odist <= 0)
                     return CUFFT_INVALID_VALUE;
-                if (inembed[axis] < n[axis] || onembed[axis] < n[axis])
+                if (inembed[axis] < input_dimensions[axis] ||
+                    onembed[axis] < output_dimensions[axis])
                     return CUFFT_INVALID_SIZE;
             }
-            const int dimensions[3] = {n[0], n[1], n[2]};
-            struct nvk_cufft_rank3_geometry geometry;
-            cufftResult status = check_rank3_geometry(dimensions, type, batch,
-                                                       &geometry);
-            if (status != CUFFT_SUCCESS)
-                return status;
             const uint64_t transform_elements =
                 (uint64_t)geometry.elements / (uint64_t)(unsigned int)batch;
-            if (inembed[0] != n[0] || inembed[1] != n[1] ||
-                inembed[2] != n[2] || onembed[0] != n[0] ||
-                onembed[1] != n[1] || onembed[2] != n[2] ||
+            const uint64_t input_distance = real_inverse
+                ? (transform_elements / (uint64_t)(unsigned int)n[2]) *
+                      (uint64_t)(unsigned int)input_dimensions[2]
+                : transform_elements;
+            const uint64_t output_distance = real_forward
+                ? (transform_elements / (uint64_t)(unsigned int)n[2]) *
+                      (uint64_t)(unsigned int)output_dimensions[2]
+                : transform_elements;
+            if (inembed[0] != input_dimensions[0] ||
+                inembed[1] != input_dimensions[1] ||
+                inembed[2] != input_dimensions[2] ||
+                onembed[0] != output_dimensions[0] ||
+                onembed[1] != output_dimensions[1] ||
+                onembed[2] != output_dimensions[2] ||
                 istride != 1 || ostride != 1 ||
-                transform_elements > INT_MAX ||
-                idist != (int)transform_elements ||
-                odist != (int)transform_elements)
+                input_distance > INT_MAX || output_distance > INT_MAX ||
+                idist != (int)input_distance ||
+                odist != (int)output_distance)
                 return CUFFT_NOT_SUPPORTED;
         }
         return plan_3d_internal(plan_out, n[0], n[1], n[2], type,
@@ -2493,6 +2555,68 @@ cleanup:
     return status;
 }
 
+static cufftResult execute_real_to_complex_3d(struct nvk_cufft_plan *plan,
+                                             void *input,
+                                             void *output)
+{
+    cufftResult status = validate_work_area(plan);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    if (input == output)
+        return CUFFT_NOT_SUPPORTED;
+    status = check_device_span(input, plan->input_span_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = check_device_span(output, plan->output_span_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = validate_external_work_area_overlap(
+        plan, input, plan->input_span_bytes, output, plan->output_span_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    if (ranges_overlap(input, plan->input_span_bytes,
+                       output, plan->output_span_bytes))
+        return CUFFT_INVALID_VALUE;
+
+    const int x = plan->dimensions[0];
+    const int y = plan->dimensions[1];
+    const int z = plan->dimensions[2];
+    const int saved_length = plan->length;
+    const int saved_batch = plan->batch;
+    status = queue_copy(plan->real_scratch,
+                        (CUdeviceptr)(uintptr_t)input,
+                        plan->real_bytes, plan->stream);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+
+    plan->length = x;
+    plan->batch = (int)((uint64_t)(unsigned int)y *
+                        (uint64_t)(unsigned int)z *
+                        (uint64_t)(unsigned int)saved_batch);
+    status = launch_expand_real(plan, plan->real_scratch, plan->scratch[0]);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+
+    plan->length = saved_length;
+    plan->batch = saved_batch;
+    CUdeviceptr full_spectrum = 0;
+    status = transform_3d_dense(plan, 0u, &full_spectrum);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+
+    plan->length = z;
+    plan->batch = (int)((uint64_t)(unsigned int)x *
+                        (uint64_t)(unsigned int)y *
+                        (uint64_t)(unsigned int)saved_batch);
+    status = launch_pack_hermitian(
+        plan, full_spectrum, (CUdeviceptr)(uintptr_t)output);
+
+cleanup:
+    plan->length = saved_length;
+    plan->batch = saved_batch;
+    return status;
+}
+
 static cufftResult execute_real_to_complex(cufftHandle id,
                                            void *input,
                                            void *output,
@@ -2509,6 +2633,8 @@ static cufftResult execute_real_to_complex(cufftHandle id,
     status = validate_work_area(plan);
     if (status != CUFFT_SUCCESS)
         return status;
+    if (plan->rank == 3)
+        return execute_real_to_complex_3d(plan, input, output);
     if (plan->rank == 2)
         return execute_real_to_complex_2d(plan, input, output);
 
@@ -2714,6 +2840,60 @@ cleanup:
     return status;
 }
 
+static cufftResult execute_complex_to_real_3d(struct nvk_cufft_plan *plan,
+                                               void *input,
+                                               void *output)
+{
+    cufftResult status = validate_work_area(plan);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    if (input == output)
+        return CUFFT_NOT_SUPPORTED;
+    status = check_device_span(input, plan->input_span_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = check_device_span(output, plan->output_span_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = validate_external_work_area_overlap(
+        plan, input, plan->input_span_bytes, output, plan->output_span_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    if (ranges_overlap(input, plan->input_span_bytes,
+                       output, plan->output_span_bytes))
+        return CUFFT_INVALID_VALUE;
+
+    const int x = plan->dimensions[0];
+    const int y = plan->dimensions[1];
+    const int z = plan->dimensions[2];
+    const int saved_length = plan->length;
+    const int saved_batch = plan->batch;
+    status = launch_expand_hermitian3d(
+        plan, (CUdeviceptr)(uintptr_t)input, plan->scratch[0]);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+
+    CUdeviceptr full_spectrum = 0;
+    status = transform_3d_dense(plan, 1u, &full_spectrum);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+
+    plan->length = x;
+    plan->batch = (int)((uint64_t)(unsigned int)y *
+                        (uint64_t)(unsigned int)z *
+                        (uint64_t)(unsigned int)saved_batch);
+    status = launch_extract_real(plan, full_spectrum, plan->real_scratch);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+    status = queue_copy((CUdeviceptr)(uintptr_t)output, plan->real_scratch,
+                        plan->real_bytes, plan->stream);
+
+cleanup:
+    plan->length = saved_length;
+    plan->batch = saved_batch;
+    return status;
+}
+
 static cufftResult execute_complex_to_real(cufftHandle id,
                                            void *input,
                                            void *output,
@@ -2730,6 +2910,8 @@ static cufftResult execute_complex_to_real(cufftHandle id,
     status = validate_work_area(plan);
     if (status != CUFFT_SUCCESS)
         return status;
+    if (plan->rank == 3)
+        return execute_complex_to_real_3d(plan, input, output);
     if (plan->rank == 2)
         return execute_complex_to_real_2d(plan, input, output);
 

@@ -189,6 +189,84 @@ extern "C" __global__ void nvk_cufft_expand_hermitian(
     full[index] = element <= length / 2u ? value : conjugate(value);
 }
 
+/* Expand the packed [x][y][z/2+1] rank-3 Hermitian spectrum into [x][y][z].
+ * Negative z frequencies also mirror x and y; row-wise expansion alone is
+ * incorrect for a multidimensional real transform. */
+extern "C" __global__ void nvk_cufft_expand_hermitian3d(
+    const nvk_cufft_complex *half,
+    nvk_cufft_complex *full,
+    uint32_t x_size,
+    uint32_t y_size,
+    uint32_t z_size,
+    uint32_t batch_count)
+{
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    const uint32_t plane_size = x_size * y_size;
+    const uint32_t volume = plane_size * z_size;
+    const uint32_t element_count = volume * batch_count;
+    if (index >= element_count)
+        return;
+
+    const uint32_t batch = index / volume;
+    const uint32_t element = index % volume;
+    const uint32_t z = element % z_size;
+    const uint32_t y = (element / z_size) % y_size;
+    const uint32_t x = element / (y_size * z_size);
+    const uint32_t half_z = z_size / 2u + 1u;
+    if (z < half_z) {
+        full[index] = half[batch * plane_size * half_z +
+                           (x * y_size + y) * half_z + z];
+        return;
+    }
+
+    const uint32_t mirrored_x = (x_size - x) % x_size;
+    const uint32_t mirrored_y = (y_size - y) % y_size;
+    const uint32_t mirrored_z = z_size - z;
+    const uint32_t source = batch * plane_size * half_z +
+        (mirrored_x * y_size + mirrored_y) * half_z + mirrored_z;
+    nvk_cufft_complex value = half[source];
+    full[index] = conjugate(value);
+}
+
+/* Double-precision counterpart of the packed rank-3 Hermitian expansion. */
+extern "C" __global__ void nvk_cufft_expand_hermitian3d_z(
+    const nvk_cufft_double_complex *half,
+    nvk_cufft_double_complex *full,
+    uint32_t x_size,
+    uint32_t y_size,
+    uint32_t z_size,
+    uint32_t batch_count)
+{
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    const uint32_t plane_size = x_size * y_size;
+    const uint32_t volume = plane_size * z_size;
+    const uint32_t element_count = volume * batch_count;
+    if (index >= element_count)
+        return;
+
+    const uint32_t batch = index / volume;
+    const uint32_t element = index % volume;
+    const uint32_t z = element % z_size;
+    const uint32_t y = (element / z_size) % y_size;
+    const uint32_t x = element / (y_size * z_size);
+    const uint32_t half_z = z_size / 2u + 1u;
+    if (z < half_z) {
+        full[index] = half[batch * plane_size * half_z +
+                           (x * y_size + y) * half_z + z];
+        return;
+    }
+
+    const uint32_t mirrored_x = (x_size - x) % x_size;
+    const uint32_t mirrored_y = (y_size - y) % y_size;
+    const uint32_t mirrored_z = z_size - z;
+    const uint32_t source = batch * plane_size * half_z +
+        (mirrored_x * y_size + mirrored_y) * half_z + mirrored_z;
+    nvk_cufft_double_complex value = half[source];
+    full[index] = {value.x, -value.y};
+}
+
 extern "C" __global__ void nvk_cufft_extract_real(
     const nvk_cufft_complex *input,
     float *output,

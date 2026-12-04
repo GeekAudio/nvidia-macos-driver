@@ -2,8 +2,9 @@
 
 These CUDA ELF kernels provide the device work for the NVK-backed
 cuFFT subset for one-dimensional transforms and contiguous two-dimensional
-real and complex transforms, and packed rank-3 FP32 C2C and FP64 Z2Z
-transforms. The sm_86 cubin contains the following contiguous-batch kernels.
+real and complex transforms, and packed rank-3 FP32 C2C/R2C/C2R and FP64
+Z2Z/D2Z/Z2D transforms. The sm_86 cubin contains the following
+contiguous-batch kernels.
 
 | Entry point | Purpose |
 | --- | --- |
@@ -13,6 +14,8 @@ transforms. The sm_86 cubin contains the following contiguous-batch kernels.
 | `nvk_cufft_expand_real` / `nvk_cufft_expand_real_z` | Expand real input to complex values with zero imaginary parts. |
 | `nvk_cufft_pack_hermitian` / `nvk_cufft_pack_hermitian_z` | Store the first `N/2 + 1` complex bins after a real forward transform. |
 | `nvk_cufft_expand_hermitian` / `nvk_cufft_expand_hermitian_z` | Reconstruct a full spectrum from `N/2 + 1` bins, including odd lengths. |
+| `nvk_cufft_expand_hermitian3d` | Reconstruct the full rank-3 FP32 spectrum from packed `[x][y][z/2+1]` bins, mirroring x/y and conjugating negative z frequencies. |
+| `nvk_cufft_expand_hermitian3d_z` | FP64 counterpart of the rank-3 Hermitian expansion kernel. |
 | `nvk_cufft_extract_real` / `nvk_cufft_extract_real_z` | Write the real component after an inverse real transform. |
 | `nvk_cufft_transpose` / `nvk_cufft_transpose_z` | Swap each matrix's two axes between the row and column passes of a rank-2 transform. |
 | `nvk_cufft_permute3d` / `nvk_cufft_permute3d_z` | Reorder a packed FP32 / FP64 complex volume so the next transform axis is contiguous. |
@@ -22,7 +25,9 @@ The unsuffixed entries operate on adjacent FP32 real/imaginary values. The
 precision root tables per plan. Radix-2 plans use the bit-reversal and staged
 butterfly kernels; other supported lengths use the O(N²) direct DFT fallback.
 Forward and inverse transforms are unnormalized, matching cuFFT. Real transforms
-store `N/2 + 1` complex values for odd and even lengths. In-place real transforms
+store `N/2 + 1` complex values for odd and even lengths. Rank-3 C2R/Z2D
+reconstruct negative z frequencies by mirroring both x and y, including for odd depths.
+In-place real transforms
 use the padded row layout managed by the host API.
 
 RTX 3080 tests cover FP32 and FP64 real and complex one-dimensional
@@ -33,9 +38,10 @@ axes and destination guards against CPU references. Rank-2 R2C/D2Z pack the
 last frequency axis. C2R/Z2D reconstruct the remaining frequencies using
 the conjugate in the opposite row. RTX 3080 checks cover both precisions,
 odd and even axes, row padding, and in-place FP32 transforms. Packed rank-3
-C2C and Z2Z use three separately transformed axes. The dedicated rank-3 fixture sources compare packed FP32 and FP64 transforms
-against CPU DFT references, including batches, caller-owned workspace, CUDA
-Graph forward replay, and in-place inverse.
+Rank-3 C2C/Z2Z and R2C/C2R/D2Z/Z2D use three separately transformed axes.
+The rank-3 fixture sources compare packed transforms against CPU DFT
+references, including batches, caller-owned workspace, CUDA Graph replay, and
+in-place complex inverse transforms.
 
 ## Rebuild
 
@@ -54,7 +60,7 @@ The FFT build selects PTX 7.1 for sm_86. Cubin generation does not use the GPU.
 
 SHA-256:
 
-- CUDA source: `2f6ff68a5e2581fc9d3847e0ba0088f6b4cf18bbdff0abaeac83e163a56afe97`
+- CUDA source: `4cc26a8c1461509835a59fda85cdf9a9b61d16589cac45fa7e7252e8e2054182`
 - double-complex ABI header: `4d5951092977a02dd3e81c82be8eb5217492f21ce083cb8e6415a6fe8594c1a2`
-- PTX: `1d4923fd745e17d1776adfc13fc7239b90e4ec7b49879fde8dc211fd4e105590`
-- sm_86 cubin: `0ac5f7d01c958cd7b7c06b316af8581c2692ba4d63459846db32f233a314a3ba`
+- PTX: `11fc76ea3df7d7d644cced41dc4a4a5f7eefc38ec1eb1367ea2cf0fe00323357`
+- sm_86 cubin: `9e1420288b5593e664fd04d1962d5d1ada0f238dc636eafe4ab362ad57e0888a`

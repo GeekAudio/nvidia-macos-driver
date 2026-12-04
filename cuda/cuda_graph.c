@@ -34,6 +34,10 @@ typedef struct GraphNode {
     void **arguments;
     size_t *argument_sizes;
     size_t argument_bytes;
+    bool arguments_from_extra;
+    void *packed_arguments;
+    size_t packed_arguments_size;
+    void *packed_extra[5];
     void *retained_owner;
     CudaGraphOwnerRetainFn retain_owner;
     CudaGraphOwnerReleaseFn release_owner;
@@ -154,7 +158,16 @@ static CUresult copy_kernel_arguments(CUfunction function,
                                       void **extra,
                                       void ***arguments_out,
                                       size_t **argument_sizes_out,
-                                      size_t *argument_bytes_out);
+                                      size_t *argument_bytes_out,
+                                      void **packed_arguments_out,
+                                      size_t *packed_arguments_size_out);
+static CUresult pack_kernel_arguments(CUfunction function,
+                                      uint32_t parameter_count,
+                                      const size_t *argument_sizes,
+                                      void **arguments,
+                                      void **packed_arguments_out,
+                                      size_t *packed_arguments_size_out);
+static void set_node_extra_options(GraphNode *node);
 
 static void *grow_array(void *current, size_t *capacity, size_t length, size_t width)
 {
@@ -406,6 +419,7 @@ static void free_node(GraphNode *node)
         nvk_graph_release_allocation(node->allocation, node->type == CU_GRAPH_NODE_TYPE_MEM_FREE);
     free(node->arguments);
     free(node->argument_sizes);
+    free(node->packed_arguments);
     if (node->release_owner)
         node->release_owner(node->retained_owner);
     if (node->child_graph)
@@ -819,8 +833,10 @@ CUresult nvk_graph_capture_memory(CudaCaptureStream *target, const CudaGraphMemo
     return capture_node(target, node);
 }
 
-CUresult nvk_graph_capture_kernel(CudaCaptureStream *target, const CudaGraphKernel *kernel,
-                                  const size_t *sizes, void **arguments)
+CUresult nvk_graph_capture_kernel(CudaCaptureStream *target,
+                                  const CudaGraphKernel *kernel,
+                                  const size_t *sizes, void **arguments,
+                                  bool arguments_from_extra)
 {
     NVK_CUDA_DRIVER_GUARD();
     if (!kernel || (kernel->parameter_count && (!sizes || !arguments)) ||
@@ -854,6 +870,18 @@ CUresult nvk_graph_capture_kernel(CudaCaptureStream *target, const CudaGraphKern
             data += sizes[i];
         }
         node->argument_bytes = bytes;
+    }
+    if (arguments_from_extra) {
+        CUresult result = pack_kernel_arguments(
+            kernel->function, (uint32_t)kernel->parameter_count,
+            node->argument_sizes, node->arguments,
+            &node->packed_arguments, &node->packed_arguments_size);
+        if (result != CUDA_SUCCESS) {
+            free_node(node);
+            return capture_node(target, NULL);
+        }
+        node->arguments_from_extra = true;
+        set_node_extra_options(node);
     }
     return capture_node(target, node);
 }
@@ -1676,16 +1704,23 @@ static CUresult graph_add_kernel_node(
     void **arguments = NULL;
     size_t *argument_sizes = NULL;
     size_t argument_bytes = 0;
+    void *packed_arguments = NULL;
+    size_t packed_arguments_size = 0;
     result = copy_kernel_arguments(function, parameter_count, kernel_params, extra,
                                    &arguments, &argument_sizes,
-                                   &argument_bytes);
-    if (result != CUDA_SUCCESS)
+                                   &argument_bytes, &packed_arguments,
+                                   &packed_arguments_size);
+    if (result != CUDA_SUCCESS) {
+        free(arguments);
+        free(argument_sizes);
         return result;
+    }
 
     GraphNode *node = new_node(CU_GRAPH_NODE_TYPE_KERNEL);
     if (!node) {
         free(arguments);
         free(argument_sizes);
+        free(packed_arguments);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     node->command.kernel = (CudaGraphKernel){
@@ -1699,6 +1734,10 @@ static CUresult graph_add_kernel_node(
     node->arguments = arguments;
     node->argument_sizes = argument_sizes;
     node->argument_bytes = argument_bytes;
+    node->arguments_from_extra = extra != NULL;
+    node->packed_arguments = packed_arguments;
+    node->packed_arguments_size = packed_arguments_size;
+    set_node_extra_options(node);
     result = append_node(graph, node, dependencies, count);
     if (result != CUDA_SUCCESS) {
         free_node(node);
@@ -1905,6 +1944,7 @@ static CUresult clone_kernel_node(const GraphNode *source, CUgraphNode handle,
     clone->handle = handle;
     clone->command.kernel = source->command.kernel;
     clone->argument_bytes = source->argument_bytes;
+    clone->arguments_from_extra = source->arguments_from_extra;
 
     const size_t count = source->command.kernel.parameter_count;
     if (count) {
@@ -1946,6 +1986,26 @@ static CUresult clone_kernel_node(const GraphNode *source, CUgraphNode handle,
         free_node(clone);
         return CUDA_ERROR_NOT_SUPPORTED;
     }
+
+    if (source->packed_arguments_size) {
+        if (!source->arguments_from_extra || !source->packed_arguments) {
+            free_node(clone);
+            return CUDA_ERROR_NOT_SUPPORTED;
+        }
+        clone->packed_arguments = malloc(source->packed_arguments_size);
+        if (!clone->packed_arguments) {
+            free_node(clone);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        memcpy(clone->packed_arguments, source->packed_arguments,
+               source->packed_arguments_size);
+        clone->packed_arguments_size = source->packed_arguments_size;
+    } else if (source->arguments_from_extra &&
+               source->command.kernel.parameter_count) {
+        free_node(clone);
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    set_node_extra_options(clone);
 
     if (owner) {
         CUresult result = retain_owner ? retain_owner(owner)
@@ -3695,11 +3755,15 @@ static CUresult copy_kernel_arguments(CUfunction function,
                                       void **extra,
                                       void ***arguments_out,
                                       size_t **argument_sizes_out,
-                                      size_t *argument_bytes_out)
+                                      size_t *argument_bytes_out,
+                                      void **packed_arguments_out,
+                                      size_t *packed_arguments_size_out)
 {
     *arguments_out = NULL;
     *argument_sizes_out = NULL;
     *argument_bytes_out = 0;
+    *packed_arguments_out = NULL;
+    *packed_arguments_size_out = 0;
     if (kernel_params && extra)
         return CUDA_ERROR_INVALID_VALUE;
     if (!parameter_count && !extra)
@@ -3773,10 +3837,86 @@ static CUresult copy_kernel_arguments(CUfunction function,
         arguments[i] = data;
         data += size;
     }
+    if (extra) {
+        CUresult result = pack_kernel_arguments(
+            function, parameter_count, argument_sizes, arguments,
+            packed_arguments_out, packed_arguments_size_out);
+        if (result != CUDA_SUCCESS) {
+            free(arguments);
+            free(argument_sizes);
+            return result;
+        }
+    }
     *arguments_out = arguments;
     *argument_sizes_out = argument_sizes;
     *argument_bytes_out = argument_bytes;
     return CUDA_SUCCESS;
+}
+
+static CUresult pack_kernel_arguments(CUfunction function,
+                                      uint32_t parameter_count,
+                                      const size_t *argument_sizes,
+                                      void **arguments,
+                                      void **packed_arguments_out,
+                                      size_t *packed_arguments_size_out)
+{
+    if (!packed_arguments_out || !packed_arguments_size_out ||
+        (parameter_count && (!argument_sizes || !arguments)) ||
+        parameter_count > CUDA_KERNEL_MAX_PARAMETERS)
+        return CUDA_ERROR_INVALID_VALUE;
+    *packed_arguments_out = NULL;
+    *packed_arguments_size_out = 0;
+    if (!parameter_count)
+        return CUDA_SUCCESS;
+
+    struct CudaKernelParameter metadata[CUDA_KERNEL_MAX_PARAMETERS];
+    size_t extent = 0;
+    for (uint32_t i = 0; i < parameter_count; ++i) {
+        if (!arguments[i] || !argument_sizes[i])
+            return CUDA_ERROR_INVALID_VALUE;
+        CUresult result = nvkCuFunctionGetParameterInfo(
+            function, i, &metadata[i].offset, &metadata[i].size);
+        if (result != CUDA_SUCCESS)
+            return result;
+        if (!metadata[i].size || metadata[i].size != argument_sizes[i])
+            return CUDA_ERROR_INVALID_VALUE;
+        const size_t offset = metadata[i].offset;
+        const size_t size = metadata[i].size;
+        if (offset > SIZE_MAX - size)
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        if (offset + size > extent)
+            extent = offset + size;
+    }
+    if (!extent)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    /* Only copy bytes covered by declared parameters. Gaps are zero-filled,
+     * and caller-provided trailing BUFFER_SIZE bytes are never retained. */
+    void *packed = calloc(1, extent);
+    if (!packed)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    for (uint32_t i = 0; i < parameter_count; ++i)
+        memcpy((char *)packed + metadata[i].offset, arguments[i], metadata[i].size);
+
+    *packed_arguments_out = packed;
+    *packed_arguments_size_out = extent;
+    return CUDA_SUCCESS;
+}
+
+static void set_node_extra_options(GraphNode *node)
+{
+    memset(node->packed_extra, 0, sizeof(node->packed_extra));
+    if (!node->arguments_from_extra)
+        return;
+    if (!node->command.kernel.parameter_count) {
+        node->packed_extra[0] = CU_LAUNCH_PARAM_END;
+        return;
+    }
+    node->packed_extra[0] = CU_LAUNCH_PARAM_BUFFER_POINTER;
+    node->packed_extra[1] = node->packed_arguments;
+    node->packed_extra[2] = CU_LAUNCH_PARAM_BUFFER_SIZE;
+    node->packed_extra[3] = &node->packed_arguments_size;
+    node->packed_extra[4] = CU_LAUNCH_PARAM_END;
 }
 
 static CUresult graph_exec_kernel_node_set_params(
@@ -3844,8 +3984,12 @@ static CUresult graph_exec_kernel_node_set_params(
     void **arguments = NULL;
     size_t *argument_sizes = NULL;
     size_t argument_bytes = 0;
+    void *packed_arguments = NULL;
+    size_t packed_arguments_size = 0;
     result = copy_kernel_arguments(function, parameter_count, kernel_params, extra,
-                                   &arguments, &argument_sizes, &argument_bytes);
+                                   &arguments, &argument_sizes, &argument_bytes,
+                                   &packed_arguments,
+                                   &packed_arguments_size);
     if (result != CUDA_SUCCESS)
         return result;
 
@@ -3854,6 +3998,7 @@ static CUresult graph_exec_kernel_node_set_params(
     if (result != CUDA_SUCCESS) {
         free(arguments);
         free(argument_sizes);
+        free(packed_arguments);
         return result;
     }
     result = retain_cloned_node_owner(old, replacement);
@@ -3861,14 +4006,19 @@ static CUresult graph_exec_kernel_node_set_params(
         free_node(replacement);
         free(arguments);
         free(argument_sizes);
+        free(packed_arguments);
         return result;
     }
     replacement->cloned_from = old->cloned_from;
     free(replacement->arguments);
     free(replacement->argument_sizes);
+    free(replacement->packed_arguments);
     replacement->arguments = arguments;
     replacement->argument_sizes = argument_sizes;
     replacement->argument_bytes = argument_bytes;
+    replacement->arguments_from_extra = extra != NULL;
+    replacement->packed_arguments = packed_arguments;
+    replacement->packed_arguments_size = packed_arguments_size;
     replacement->command.kernel.function = function;
     replacement->command.kernel.identity = function_identity;
     replacement->command.kernel.parameter_count = parameter_count;
@@ -3879,6 +4029,7 @@ static CUresult graph_exec_kernel_node_set_params(
     replacement->command.kernel.block[1] = block_y;
     replacement->command.kernel.block[2] = block_z;
     replacement->command.kernel.shared = shared_memory_bytes;
+    set_node_extra_options(replacement);
 
     /* NVK consumes pParams synchronously while recording vkCmdCuLaunchKernelNVX:
      * it copies each value into command-buffer-owned upload memory before the
@@ -3887,6 +4038,217 @@ static CUresult graph_exec_kernel_node_set_params(
     exec->nodes[exec_index] = replacement;
     free_node(old);
     return CUDA_SUCCESS;
+}
+
+static void fill_kernel_node_params_v1(const GraphNode *node,
+                                      CUDA_KERNEL_NODE_PARAMS_v1 *params)
+{
+    *params = (CUDA_KERNEL_NODE_PARAMS_v1){
+        .func = node->command.kernel.function,
+        .gridDimX = node->command.kernel.grid[0],
+        .gridDimY = node->command.kernel.grid[1],
+        .gridDimZ = node->command.kernel.grid[2],
+        .blockDimX = node->command.kernel.block[0],
+        .blockDimY = node->command.kernel.block[1],
+        .blockDimZ = node->command.kernel.block[2],
+        .sharedMemBytes = node->command.kernel.shared,
+        .kernelParams = node->arguments_from_extra ? NULL : node->arguments,
+        .extra = node->arguments_from_extra ? (void **)node->packed_extra : NULL
+    };
+}
+
+#ifdef cuGraphKernelNodeGetParams
+#undef cuGraphKernelNodeGetParams
+#endif
+#ifdef cuGraphKernelNodeSetParams
+#undef cuGraphKernelNodeSetParams
+#endif
+
+CUresult cuGraphKernelNodeGetParams(CUgraphNode handle,
+                                    CUDA_KERNEL_NODE_PARAMS_v1 *params)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!params)
+        return CUDA_ERROR_INVALID_VALUE;
+    memset(params, 0, sizeof(*params));
+    GraphNode *node = NULL;
+    CUresult result = get_graph_node(handle, &node);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (node->type != CU_GRAPH_NODE_TYPE_KERNEL)
+        return CUDA_ERROR_INVALID_VALUE;
+    fill_kernel_node_params_v1(node, params);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphKernelNodeGetParams_v2(CUgraphNode handle,
+                                       CUDA_KERNEL_NODE_PARAMS_v2 *params)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!params)
+        return CUDA_ERROR_INVALID_VALUE;
+    memset(params, 0, sizeof(*params));
+    CUgraph graph = NULL;
+    GraphNode *node = NULL;
+    CUresult result = locate_graph_node(handle, &graph, NULL, &node);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (node->type != CU_GRAPH_NODE_TYPE_KERNEL)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUDA_KERNEL_NODE_PARAMS_v1 params_v1;
+    fill_kernel_node_params_v1(node, &params_v1);
+    *params = (CUDA_KERNEL_NODE_PARAMS_v2){
+        .func = params_v1.func,
+        .gridDimX = params_v1.gridDimX,
+        .gridDimY = params_v1.gridDimY,
+        .gridDimZ = params_v1.gridDimZ,
+        .blockDimX = params_v1.blockDimX,
+        .blockDimY = params_v1.blockDimY,
+        .blockDimZ = params_v1.blockDimZ,
+        .sharedMemBytes = params_v1.sharedMemBytes,
+        .kernelParams = params_v1.kernelParams,
+        .extra = params_v1.extra,
+        .ctx = graph->context
+    };
+    return CUDA_SUCCESS;
+}
+
+static CUresult graph_kernel_node_set_params(
+    CUgraphNode handle, CUfunction function,
+    unsigned int grid_x, unsigned int grid_y, unsigned int grid_z,
+    unsigned int block_x, unsigned int block_y, unsigned int block_z,
+    unsigned int shared_memory_bytes, void **kernel_params, void **extra)
+{
+    if (kernel_params && extra)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!grid_x || !grid_y || !grid_z || !block_x || !block_y || !block_z)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!function)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    CUgraph graph = NULL;
+    size_t index = 0;
+    GraphNode *old = NULL;
+    CUresult result = locate_graph_node(handle, &graph, &index, &old);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (old->type != CU_GRAPH_NODE_TYPE_KERNEL)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (graph->streams)
+        return CUDA_ERROR_ILLEGAL_STATE;
+    if (graph->invalidated)
+        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    if (!nvk_graph_kernel_live(old->command.kernel.function,
+                               old->command.kernel.identity))
+        return CUDA_ERROR_INVALID_HANDLE;
+
+    const void *identity = NULL;
+    result = nvk_graph_kernel_get_identity(graph->context, function, &identity);
+    if (result != CUDA_SUCCESS)
+        return result;
+    uint32_t parameter_count = 0;
+    result = nvkCuFunctionGetParameterCount(function, &parameter_count);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (shared_memory_bytes) {
+        int max_shared = 0;
+        result = cuFuncGetAttribute(&max_shared,
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, function);
+        if (result == CUDA_SUCCESS && max_shared >= 0 &&
+            shared_memory_bytes > (unsigned int)max_shared)
+            return CUDA_ERROR_INVALID_VALUE;
+        if (result == CUDA_ERROR_INVALID_CONTEXT ||
+            result == CUDA_ERROR_INVALID_HANDLE)
+            return result;
+    }
+
+    void **arguments = NULL;
+    size_t *argument_sizes = NULL;
+    size_t argument_bytes = 0;
+    void *packed_arguments = NULL;
+    size_t packed_arguments_size = 0;
+    result = copy_kernel_arguments(function, parameter_count, kernel_params, extra,
+                                   &arguments, &argument_sizes, &argument_bytes,
+                                   &packed_arguments,
+                                   &packed_arguments_size);
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    GraphNode *replacement = new_node(CU_GRAPH_NODE_TYPE_KERNEL);
+    if (!replacement) {
+        free(arguments);
+        free(argument_sizes);
+        free(packed_arguments);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    replacement->handle = old->handle;
+    replacement->cloned_from = old->cloned_from;
+    replacement->command.kernel = old->command.kernel;
+    result = retain_cloned_node_owner(old, replacement);
+    if (result != CUDA_SUCCESS) {
+        free_node(replacement);
+        free(arguments);
+        free(argument_sizes);
+        free(packed_arguments);
+        return result;
+    }
+    replacement->arguments = arguments;
+    replacement->argument_sizes = argument_sizes;
+    replacement->argument_bytes = argument_bytes;
+    replacement->arguments_from_extra = extra != NULL;
+    replacement->packed_arguments = packed_arguments;
+    replacement->packed_arguments_size = packed_arguments_size;
+    replacement->command.kernel.function = function;
+    replacement->command.kernel.identity = identity;
+    replacement->command.kernel.parameter_count = parameter_count;
+    replacement->command.kernel.grid[0] = grid_x;
+    replacement->command.kernel.grid[1] = grid_y;
+    replacement->command.kernel.grid[2] = grid_z;
+    replacement->command.kernel.block[0] = block_x;
+    replacement->command.kernel.block[1] = block_y;
+    replacement->command.kernel.block[2] = block_z;
+    replacement->command.kernel.shared = shared_memory_bytes;
+    set_node_extra_options(replacement);
+
+    /* Graph snapshots share immutable nodes. Replacing the source slot drops
+     * only its reference; instantiated executables keep their old values. */
+    graph->nodes[index] = replacement;
+    free_node(old);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphKernelNodeSetParams(CUgraphNode handle,
+                                    const CUDA_KERNEL_NODE_PARAMS_v1 *candidate)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!candidate)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUDA_KERNEL_NODE_PARAMS_v1 params;
+    memcpy(&params, candidate, sizeof(params));
+    return graph_kernel_node_set_params(
+        handle, params.func,
+        params.gridDimX, params.gridDimY, params.gridDimZ,
+        params.blockDimX, params.blockDimY, params.blockDimZ,
+        params.sharedMemBytes, params.kernelParams, params.extra);
+}
+
+CUresult cuGraphKernelNodeSetParams_v2(
+    CUgraphNode handle, const CUDA_KERNEL_NODE_PARAMS_v2 *candidate)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!candidate)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUDA_KERNEL_NODE_PARAMS_v2 params;
+    memcpy(&params, candidate, sizeof(params));
+    CUfunction function = NULL;
+    CUresult result = resolve_graph_kernel_function(&params, &function);
+    if (result != CUDA_SUCCESS)
+        return result;
+    return graph_kernel_node_set_params(
+        handle, function,
+        params.gridDimX, params.gridDimY, params.gridDimZ,
+        params.blockDimX, params.blockDimY, params.blockDimZ,
+        params.sharedMemBytes, params.kernelParams, params.extra);
 }
 
 CUresult cuGraphExecKernelNodeSetParams(

@@ -6764,7 +6764,8 @@ static CUresult cu_launch_kernel_impl(
             .grid = {grid_x, grid_y, grid_z}, .block = {block_x, block_y, block_z},
             .shared = shared_memory_bytes, .parameter_count = live_function->parameter_count
         };
-        return nvk_graph_capture_kernel(capture, &kernel, sizes, kernel_parameters);
+        return nvk_graph_capture_kernel(capture, &kernel, sizes,
+                                        kernel_parameters, extra != NULL);
     }
     if (phase == GRAPH_REPLAY_VALIDATE)
         return CUDA_SUCCESS;

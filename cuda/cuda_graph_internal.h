@@ -120,7 +120,8 @@ CUresult nvk_graph_validate_memset_destination(
     CudaGraphFillAllocationKind *kind);
 CUresult nvk_graph_capture_kernel(CudaCaptureStream *target,
                                   const CudaGraphKernel *kernel,
-                                  const size_t *sizes, void **arguments);
+                                  const size_t *sizes, void **arguments,
+                                  bool arguments_from_extra);
 CUresult nvk_graph_unsupported(CudaCaptureStream *target);
 CUresult nvk_graph_validate_event(CUevent event, bool wait);
 CUresult nvk_graph_record_event(CUcontext context, CUstream stream, CUevent event,

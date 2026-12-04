@@ -3,12 +3,28 @@
 #include "../runtime_internal.h"
 
 #include <pthread.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 
+_Static_assert(sizeof(CUDA_KERNEL_NODE_PARAMS_v1) == 56,
+               "local v1 kernel graph params ABI size");
+_Static_assert(offsetof(CUDA_KERNEL_NODE_PARAMS_v1, extra) == 48,
+               "local v1 packed extra ABI offset");
+_Static_assert(sizeof(CUDA_KERNEL_NODE_PARAMS_v2) == 72,
+               "local v2 kernel graph params ABI size");
+_Static_assert(offsetof(CUDA_KERNEL_NODE_PARAMS_v2, ctx) == 64,
+               "local v2 graph context ABI offset");
+
 #ifdef cuGraphAddKernelNode
 #undef cuGraphAddKernelNode
+#endif
+#ifdef cuGraphKernelNodeGetParams
+#undef cuGraphKernelNodeGetParams
+#endif
+#ifdef cuGraphKernelNodeSetParams
+#undef cuGraphKernelNodeSetParams
 #endif
 
 static CUcontext fixture_context = (CUcontext)(uintptr_t)0x5a;
@@ -453,9 +469,10 @@ static int test_graph_packed_kernel_arguments(void)
     int passed = 1;
     const uint32_t v1_value0 = UINT32_C(0x13579bdf);
     const uint64_t v1_value1 = UINT64_C(0x1029384756abcdef);
-    unsigned char v1_buffer[16];
+    unsigned char v1_buffer[32];
     unsigned char replacement_buffer[16];
     pack_kernel_arguments(v1_buffer, v1_value0, v1_value1);
+    memset(v1_buffer + 16, 0xa5, sizeof(v1_buffer) - 16);
     pack_kernel_arguments(replacement_buffer, 0, 0);
     size_t v1_size = sizeof(v1_buffer);
     size_t replacement_size = sizeof(replacement_buffer);
@@ -541,6 +558,44 @@ static int test_graph_packed_kernel_arguments(void)
     passed &= check(cuGraphAddKernelNode(&node, graph, NULL, 0, &v1_params) ==
                         CUDA_SUCCESS && node != NULL,
                     "Driver v1 adds packed kernel arguments");
+    CUDA_KERNEL_NODE_PARAMS_v1 v1_query = {0};
+    passed &= check(cuGraphKernelNodeGetParams(node, &v1_query) ==
+                        CUDA_SUCCESS && !v1_query.kernelParams &&
+                        v1_query.extra &&
+                        v1_query.extra[0] == CU_LAUNCH_PARAM_BUFFER_POINTER &&
+                        v1_query.extra[2] == CU_LAUNCH_PARAM_BUFFER_SIZE &&
+                        v1_query.extra[4] == CU_LAUNCH_PARAM_END,
+                    "v1 getter retains packed form with canonical options");
+    size_t v1_query_size = 0;
+    uint32_t v1_query_value0 = 0;
+    uint64_t v1_query_value1 = 0;
+    if (v1_query.extra && v1_query.extra[1] && v1_query.extra[3]) {
+        memcpy(&v1_query_size, v1_query.extra[3], sizeof(v1_query_size));
+        memcpy(&v1_query_value0, v1_query.extra[1], sizeof(v1_query_value0));
+        memcpy(&v1_query_value1, (char *)v1_query.extra[1] + 8,
+               sizeof(v1_query_value1));
+    }
+    passed &= check(v1_query_size == 16 && v1_query_value0 == v1_value0 &&
+                        v1_query_value1 == v1_value1,
+                    "v1 getter owns packed values and bounds the copied extent");
+    CUgraph v1_clone = NULL;
+    passed &= check(cuGraphClone(&v1_clone, graph) == CUDA_SUCCESS,
+                    "clone graph containing packed v1 kernel node");
+    size_t v1_clone_count = 1;
+    CUgraphNode v1_clone_node = NULL;
+    passed &= check(cuGraphGetNodes(v1_clone, &v1_clone_node,
+                                    &v1_clone_count) == CUDA_SUCCESS &&
+                        v1_clone_count == 1,
+                    "query packed node from cloned graph");
+    CUDA_KERNEL_NODE_PARAMS_v1 v1_clone_query = {0};
+    passed &= check(v1_clone_node &&
+                        cuGraphKernelNodeGetParams(v1_clone_node,
+                                                   &v1_clone_query) ==
+                            CUDA_SUCCESS && v1_clone_query.extra &&
+                        v1_clone_query.extra[1] != v1_query.extra[1],
+                    "cloned graph returns a separately rebased packed buffer");
+    passed &= check(cuGraphDestroy(v1_clone) == CUDA_SUCCESS,
+                    "destroy packed v1 cloned graph");
     pack_kernel_arguments(v1_buffer, 0, 0);
     v1_extra[1] = replacement_buffer;
     v1_extra[3] = &replacement_size;
@@ -556,6 +611,44 @@ static int test_graph_packed_kernel_arguments(void)
                         fixture_kernel_value0 == v1_value0 &&
                         fixture_kernel_value1 == v1_value1,
                     "v1 graph node owns packed values after caller mutation");
+    const uint32_t v1_set_value0 = UINT32_C(0x1234abcd);
+    const uint64_t v1_set_value1 = UINT64_C(0x0123456789abcdef);
+    uint32_t v1_set_storage0 = v1_set_value0;
+    uint64_t v1_set_storage1 = v1_set_value1;
+    void *v1_set_kernel_params[] = { &v1_set_storage0, &v1_set_storage1 };
+    CUDA_KERNEL_NODE_PARAMS_v1 v1_set_params = {
+        .func = fixture_kernel_function,
+        .gridDimX = 3, .gridDimY = 2, .gridDimZ = 1,
+        .blockDimX = 16, .blockDimY = 2, .blockDimZ = 1,
+        .kernelParams = v1_set_kernel_params
+    };
+    passed &= check(cuGraphKernelNodeSetParams(node, &v1_set_params) ==
+                        CUDA_SUCCESS,
+                    "v1 source setter changes packed node to kernelParams form");
+    v1_set_storage0 = 0;
+    v1_set_storage1 = 0;
+    memset(&v1_query, 0, sizeof(v1_query));
+    passed &= check(cuGraphKernelNodeGetParams(node, &v1_query) == CUDA_SUCCESS &&
+                        v1_query.kernelParams && !v1_query.extra &&
+                        v1_query.gridDimX == 3,
+                    "v1 getter reports current kernelParams representation");
+    v1_query_value0 = 0;
+    v1_query_value1 = 0;
+    if (v1_query.kernelParams) {
+        memcpy(&v1_query_value0, v1_query.kernelParams[0],
+               sizeof(v1_query_value0));
+        memcpy(&v1_query_value1, v1_query.kernelParams[1],
+               sizeof(v1_query_value1));
+    }
+    passed &= check(v1_query_value0 == v1_set_value0 &&
+                        v1_query_value1 == v1_set_value1,
+                    "v1 source setter stores a deep copy");
+    fixture_kernel_launches = 0;
+    passed &= check(cuGraphLaunch(executable, NULL) == CUDA_SUCCESS &&
+                        fixture_kernel_launches == 2 &&
+                        fixture_kernel_value0 == v1_value0 &&
+                        fixture_kernel_value1 == v1_value1,
+                    "v1 source setter preserves executable's packed snapshot");
     passed &= check(cuGraphExecDestroy(executable) == CUDA_SUCCESS,
                     "destroy packed v1 graph executable");
     passed &= check(cuGraphDestroy(graph) == CUDA_SUCCESS,
@@ -616,6 +709,36 @@ static int test_graph_packed_kernel_arguments(void)
         .kernelParams = NULL,
         .extra = setter_extra
     };
+    passed &= check(cuGraphKernelNodeSetParams_v2(node, &setter_params) ==
+                        CUDA_SUCCESS,
+                    "source v2 setter accepts packed arguments");
+    CUDA_KERNEL_NODE_PARAMS_v2 source_query = {0};
+    passed &= check(cuGraphKernelNodeGetParams_v2(node, &source_query) ==
+                        CUDA_SUCCESS && !source_query.kernelParams &&
+                        source_query.extra && source_query.extra[1] &&
+                        source_query.extra[3],
+                    "v2 getter preserves packed representation after source update");
+    size_t source_query_size = 0;
+    uint32_t source_query_value0 = 0;
+    uint64_t source_query_value1 = 0;
+    if (source_query.extra && source_query.extra[1] && source_query.extra[3]) {
+        memcpy(&source_query_size, source_query.extra[3],
+               sizeof(source_query_size));
+        memcpy(&source_query_value0, source_query.extra[1],
+               sizeof(source_query_value0));
+        memcpy(&source_query_value1, (char *)source_query.extra[1] + 8,
+               sizeof(source_query_value1));
+    }
+    passed &= check(source_query_size == 16 &&
+                        source_query_value0 == setter_value0 &&
+                        source_query_value1 == setter_value1,
+                    "source v2 getter owns setter's packed buffer and values");
+    fixture_kernel_launches = 0;
+    passed &= check(cuGraphLaunch(executable, NULL) == CUDA_SUCCESS &&
+                        fixture_kernel_launches == 2 &&
+                        fixture_kernel_value0 == v2_value0 &&
+                        fixture_kernel_value1 == v2_value1,
+                    "source v2 setter leaves existing executable snapshot intact");
     passed &= check(cuGraphExecKernelNodeSetParams_v2(
                         executable, node, &setter_params) == CUDA_SUCCESS,
                     "ExecSetParams accepts packed v2 kernel arguments");
@@ -631,6 +754,61 @@ static int test_graph_packed_kernel_arguments(void)
                     "destroy packed v2 graph executable");
     passed &= check(cuGraphDestroy(graph) == CUDA_SUCCESS,
                     "destroy packed v2 graph");
+    return passed;
+}
+
+static int test_graph_kernel_node_capture_extra_params(void)
+{
+    int passed = 1;
+    CUstream stream = (CUstream)(uintptr_t)0x7100;
+    passed &= check(cuStreamBeginCapture_v2(
+                        stream, CU_STREAM_CAPTURE_MODE_RELAXED) == CUDA_SUCCESS,
+                    "begin host-only capture for packed kernel getter");
+    CudaCaptureStream *capture = NULL;
+    passed &= check(nvk_graph_capture_target(fixture_context, stream, &capture) ==
+                        CUDA_SUCCESS && capture,
+                    "resolve host-only capture stream");
+    const size_t sizes[] = { sizeof(uint32_t), sizeof(uint64_t) };
+    uint32_t value0 = UINT32_C(0x31415926);
+    uint64_t value1 = UINT64_C(0x2718281828459045);
+    void *arguments[] = { &value0, &value1 };
+    const CudaGraphKernel kernel = {
+        .function = fixture_kernel_function,
+        .identity = &fixture_kernel_identity,
+        .grid = {1, 1, 1}, .block = {32, 1, 1},
+        .parameter_count = 2
+    };
+    if (capture)
+        passed &= check(nvk_graph_capture_kernel(capture, &kernel, sizes,
+                                                  arguments, true) == CUDA_SUCCESS,
+                        "capture packed kernel node with owned metadata");
+    CUgraph graph = NULL;
+    passed &= check(cuStreamEndCapture(stream, &graph) == CUDA_SUCCESS && graph,
+                    "end host-only capture and obtain graph");
+    value0 = 0;
+    value1 = 0;
+    size_t count = 1;
+    CUgraphNode node = NULL;
+    passed &= check(graph && cuGraphGetNodes(graph, &node, &count) == CUDA_SUCCESS &&
+                        count == 1,
+                    "query captured packed kernel node");
+    CUDA_KERNEL_NODE_PARAMS_v1 params = {0};
+    passed &= check(node && cuGraphKernelNodeGetParams(node, &params) ==
+                        CUDA_SUCCESS && !params.kernelParams && params.extra &&
+                        params.extra[1],
+                    "captured getter preserves packed argument form");
+    uint32_t got0 = 0;
+    uint64_t got1 = 0;
+    if (params.extra && params.extra[1]) {
+        memcpy(&got0, params.extra[1], sizeof(got0));
+        memcpy(&got1, (char *)params.extra[1] + 8, sizeof(got1));
+    }
+    passed &= check(got0 == UINT32_C(0x31415926) &&
+                        got1 == UINT64_C(0x2718281828459045),
+                    "captured getter owns values after caller mutation");
+    if (graph)
+        passed &= check(cuGraphDestroy(graph) == CUDA_SUCCESS,
+                        "destroy captured packed kernel graph");
     return passed;
 }
 
@@ -911,6 +1089,7 @@ int main(void)
     passed &= test_runtime_user_object_wrappers();
     passed &= test_graph_add_kernel_node();
     passed &= test_graph_packed_kernel_arguments();
+    passed &= test_graph_kernel_node_capture_extra_params();
     if (!passed)
         return 1;
     puts("PASS CUDA graph and user-object APIs, explicit kernel-node creation/replay, and completion leases (host-only)");

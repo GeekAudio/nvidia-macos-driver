@@ -31,11 +31,11 @@ struct nvk_fatbin_module_image {
     uint32_t ptx_version;
 };
 
-/* Prefer a native sm_86 cubin, then the highest compatible PTX target.
+/* Prefer an exact native cubin, then the highest compatible PTX target.
  * PTX size excludes the terminator and any alignment padding. The view borrows
  * the input unless storage is non-null, in which case the caller frees storage. */
 int nvk_fatbin_select_module(const uint8_t *fatbin,
-                             size_t fatbin_size,
+                             size_t fatbin_size, unsigned target_sm,
                              struct nvk_fatbin_module_image *image);
 
 #endif

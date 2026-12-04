@@ -1,4 +1,5 @@
 #define _DARWIN_C_SOURCE 1
+#include "cubin_elf.h"
 
 #include "include/cublas_v2.h"
 #include "include/cuda_runtime_api.h"
@@ -400,10 +401,10 @@ static bool
 find_gemm_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
-        "../cuda/kernels/macuda/gemm.sm_86.cubin",
-        "../kernels/macuda/gemm.sm_86.cubin",
-        "kernels/macuda/gemm.sm_86.cubin",
-        "../share/nvk-cuda/kernels/macuda/gemm.sm_86.cubin"
+        "../cuda/kernels/macuda/gemm.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../kernels/macuda/gemm.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "kernels/macuda/gemm.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../share/nvk-cuda/kernels/macuda/gemm.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
     };
     const char *override = getenv(CUBLAS_GEMM_CUBIN_ENV);
     Dl_info library_info;
@@ -440,10 +441,10 @@ static bool
 find_gemm_double_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
-        "../cuda/kernels/cublas/gemm_double.sm_86.cubin",
-        "../kernels/cublas/gemm_double.sm_86.cubin",
-        "kernels/cublas/gemm_double.sm_86.cubin",
-        "../share/nvk-cuda/kernels/cublas/gemm_double.sm_86.cubin"
+        "../cuda/kernels/cublas/gemm_double.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../kernels/cublas/gemm_double.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "kernels/cublas/gemm_double.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../share/nvk-cuda/kernels/cublas/gemm_double.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
     };
     const char *override = getenv(CUBLAS_GEMM_DOUBLE_CUBIN_ENV);
     Dl_info library_info;
@@ -481,10 +482,10 @@ static bool
 find_gemm_complex_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
-        "../cuda/kernels/cublas/gemm_complex.sm_86.cubin",
-        "../kernels/cublas/gemm_complex.sm_86.cubin",
-        "kernels/cublas/gemm_complex.sm_86.cubin",
-        "../share/nvk-cuda/kernels/cublas/gemm_complex.sm_86.cubin"
+        "../cuda/kernels/cublas/gemm_complex.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../kernels/cublas/gemm_complex.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "kernels/cublas/gemm_complex.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../share/nvk-cuda/kernels/cublas/gemm_complex.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
     };
     const char *override = getenv(CUBLAS_GEMM_COMPLEX_CUBIN_ENV);
     Dl_info library_info;
@@ -522,10 +523,10 @@ static bool
 find_batched_gemm_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
-        "../cuda/kernels/cublaslt/gemm_batched_ptrarray.sm_86.cubin",
-        "../kernels/cublaslt/gemm_batched_ptrarray.sm_86.cubin",
-        "kernels/cublaslt/gemm_batched_ptrarray.sm_86.cubin",
-        "../share/nvk-cuda/kernels/cublaslt/gemm_batched_ptrarray.sm_86.cubin"
+        "../cuda/kernels/cublaslt/gemm_batched_ptrarray.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../kernels/cublaslt/gemm_batched_ptrarray.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "kernels/cublaslt/gemm_batched_ptrarray.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../share/nvk-cuda/kernels/cublaslt/gemm_batched_ptrarray.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
     };
     const char *override = getenv(CUBLAS_BATCHED_GEMM_CUBIN_ENV);
     Dl_info library_info;
@@ -563,10 +564,10 @@ static bool
 find_vectors_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
-        "../cuda/kernels/cublas/vectors.sm_86.cubin",
-        "../kernels/cublas/vectors.sm_86.cubin",
-        "kernels/cublas/vectors.sm_86.cubin",
-        "../share/nvk-cuda/kernels/cublas/vectors.sm_86.cubin"
+        "../cuda/kernels/cublas/vectors.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../kernels/cublas/vectors.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "kernels/cublas/vectors.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../share/nvk-cuda/kernels/cublas/vectors.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
     };
     const char *override = getenv(CUBLAS_VECTORS_CUBIN_ENV);
     Dl_info library_info;
@@ -603,10 +604,10 @@ static bool
 find_vectors_double_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
-        "../cuda/kernels/cublas/vectors_double.sm_86.cubin",
-        "../kernels/cublas/vectors_double.sm_86.cubin",
-        "kernels/cublas/vectors_double.sm_86.cubin",
-        "../share/nvk-cuda/kernels/cublas/vectors_double.sm_86.cubin"
+        "../cuda/kernels/cublas/vectors_double.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../kernels/cublas/vectors_double.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "kernels/cublas/vectors_double.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../share/nvk-cuda/kernels/cublas/vectors_double.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
     };
     const char *override = getenv(CUBLAS_VECTORS_DOUBLE_CUBIN_ENV);
     Dl_info library_info;
@@ -644,10 +645,10 @@ static bool
 find_reductions_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
-        "../cuda/kernels/cublas/reductions.sm_86.cubin",
-        "../kernels/cublas/reductions.sm_86.cubin",
-        "kernels/cublas/reductions.sm_86.cubin",
-        "../share/nvk-cuda/kernels/cublas/reductions.sm_86.cubin"
+        "../cuda/kernels/cublas/reductions.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../kernels/cublas/reductions.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "kernels/cublas/reductions.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../share/nvk-cuda/kernels/cublas/reductions.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
     };
     const char *override = getenv(CUBLAS_REDUCTIONS_CUBIN_ENV);
     Dl_info library_info;
@@ -685,10 +686,10 @@ static bool
 find_reductions_double_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
-        "../cuda/kernels/cublas/reductions_double.sm_86.cubin",
-        "../kernels/cublas/reductions_double.sm_86.cubin",
-        "kernels/cublas/reductions_double.sm_86.cubin",
-        "../share/nvk-cuda/kernels/cublas/reductions_double.sm_86.cubin"
+        "../cuda/kernels/cublas/reductions_double.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../kernels/cublas/reductions_double.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "kernels/cublas/reductions_double.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../share/nvk-cuda/kernels/cublas/reductions_double.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
     };
     const char *override = getenv(CUBLAS_REDUCTIONS_DOUBLE_CUBIN_ENV);
     Dl_info library_info;
@@ -726,10 +727,10 @@ static bool
 find_gemv_complex_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
-        "../cuda/kernels/cublas/gemv_complex.sm_86.cubin",
-        "../kernels/cublas/gemv_complex.sm_86.cubin",
-        "kernels/cublas/gemv_complex.sm_86.cubin",
-        "../share/nvk-cuda/kernels/cublas/gemv_complex.sm_86.cubin"
+        "../cuda/kernels/cublas/gemv_complex.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../kernels/cublas/gemv_complex.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "kernels/cublas/gemv_complex.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../share/nvk-cuda/kernels/cublas/gemv_complex.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
     };
     const char *override = getenv(CUBLAS_GEMV_COMPLEX_CUBIN_ENV);
     Dl_info library_info;
@@ -767,10 +768,10 @@ static bool
 find_reductions_complex_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
-        "../cuda/kernels/cublas/reductions_complex.sm_86.cubin",
-        "../kernels/cublas/reductions_complex.sm_86.cubin",
-        "kernels/cublas/reductions_complex.sm_86.cubin",
-        "../share/nvk-cuda/kernels/cublas/reductions_complex.sm_86.cubin"
+        "../cuda/kernels/cublas/reductions_complex.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../kernels/cublas/reductions_complex.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "kernels/cublas/reductions_complex.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../share/nvk-cuda/kernels/cublas/reductions_complex.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
     };
     const char *override = getenv(CUBLAS_REDUCTIONS_COMPLEX_CUBIN_ENV);
     Dl_info library_info;
@@ -808,10 +809,10 @@ static bool
 find_strsm_batched_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
-        "../cuda/kernels/cublas/strsm_batched.sm_86.cubin",
-        "../kernels/cublas/strsm_batched.sm_86.cubin",
-        "kernels/cublas/strsm_batched.sm_86.cubin",
-        "../share/nvk-cuda/kernels/cublas/strsm_batched.sm_86.cubin"
+        "../cuda/kernels/cublas/strsm_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../kernels/cublas/strsm_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "kernels/cublas/strsm_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../share/nvk-cuda/kernels/cublas/strsm_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
     };
     const char *override = getenv(CUBLAS_STRSM_BATCHED_CUBIN_ENV);
     Dl_info library_info;
@@ -849,10 +850,10 @@ static bool
 find_geqrf_batched_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
-        "../cuda/kernels/cublas/geqrf_batched.sm_86.cubin",
-        "../kernels/cublas/geqrf_batched.sm_86.cubin",
-        "kernels/cublas/geqrf_batched.sm_86.cubin",
-        "../share/nvk-cuda/kernels/cublas/geqrf_batched.sm_86.cubin"
+        "../cuda/kernels/cublas/geqrf_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../kernels/cublas/geqrf_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "kernels/cublas/geqrf_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../share/nvk-cuda/kernels/cublas/geqrf_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
     };
     const char *override = getenv(CUBLAS_GEQRF_BATCHED_CUBIN_ENV);
     Dl_info library_info;
@@ -890,10 +891,10 @@ static bool
 find_gels_batched_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
-        "../cuda/kernels/cublas/gels_batched.sm_86.cubin",
-        "../kernels/cublas/gels_batched.sm_86.cubin",
-        "kernels/cublas/gels_batched.sm_86.cubin",
-        "../share/nvk-cuda/kernels/cublas/gels_batched.sm_86.cubin"
+        "../cuda/kernels/cublas/gels_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../kernels/cublas/gels_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "kernels/cublas/gels_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../share/nvk-cuda/kernels/cublas/gels_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
     };
     const char *override = getenv(CUBLAS_GELS_BATCHED_CUBIN_ENV);
     Dl_info library_info;
@@ -931,10 +932,10 @@ static bool
 find_trsm_typed_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
-        "../cuda/kernels/cublas/trsm_typed.sm_86.cubin",
-        "../kernels/cublas/trsm_typed.sm_86.cubin",
-        "kernels/cublas/trsm_typed.sm_86.cubin",
-        "../share/nvk-cuda/kernels/cublas/trsm_typed.sm_86.cubin"
+        "../cuda/kernels/cublas/trsm_typed.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../kernels/cublas/trsm_typed.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "kernels/cublas/trsm_typed.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../share/nvk-cuda/kernels/cublas/trsm_typed.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
     };
     const char *override = getenv(CUBLAS_TRSM_TYPED_CUBIN_ENV);
     Dl_info library_info;
@@ -1090,10 +1091,10 @@ static bool
 find_lu_batched_cubin(char *path, size_t capacity)
 {
     static const char *const relatives[] = {
-        "../cuda/kernels/cublas/lu_batched.sm_86.cubin",
-        "../kernels/cublas/lu_batched.sm_86.cubin",
-        "kernels/cublas/lu_batched.sm_86.cubin",
-        "../share/nvk-cuda/kernels/cublas/lu_batched.sm_86.cubin"
+        "../cuda/kernels/cublas/lu_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../kernels/cublas/lu_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "kernels/cublas/lu_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+        "../share/nvk-cuda/kernels/cublas/lu_batched.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
     };
     const char *override = getenv(CUBLAS_LU_BATCHED_CUBIN_ENV);
     Dl_info library_info;

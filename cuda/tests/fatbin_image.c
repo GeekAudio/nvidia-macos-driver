@@ -193,7 +193,7 @@ static bool select_kind(const struct fatbin_builder *builder,
                         bool expect_owned_storage)
 {
     struct nvk_fatbin_module_image image = {0};
-    int status = nvk_fatbin_select_module(builder->bytes, builder->size, &image);
+    int status = nvk_fatbin_select_module(builder->bytes, builder->size, 86, &image);
     if (status != expected_status) {
         fprintf(stderr, "expected parser status %d, got %d\n", expected_status, status);
         free(image.storage);
@@ -241,6 +241,42 @@ static bool test_native_cubin_priority(void)
                           cubin, sizeof(cubin)) &&
            select_kind(&builder, NVK_FATBIN_IMAGE_SUCCESS, NVK_FATBIN_MODULE_CUBIN,
                        cubin, sizeof(cubin), false);
+}
+
+static bool test_blackwell_fatbin_selection(void)
+{
+    static const uint8_t ptx[] = ".version 8.7\n.target sm_120";
+    uint8_t ampere[64], blackwell[64];
+    make_cubin(ampere);
+    make_cubin(blackwell);
+    blackwell[8] = 8;
+    write_u32(blackwell + 0x30, UINT32_C(0x567800));
+
+    struct fatbin_builder builder;
+    struct nvk_fatbin_module_image image = {0};
+    builder_init(&builder);
+    if (!builder_append(&builder, FATBIN_KIND_PTX, 120, FATBIN_PTX_64BIT_FLAGS,
+                        0, 0, ptx, sizeof(ptx) - 1) ||
+        !builder_append(&builder, FATBIN_KIND_ELF, 86, 0, 0, 0, ampere, sizeof(ampere)))
+        return false;
+
+    if (nvk_fatbin_select_module(builder.bytes, builder.size, 120, &image) !=
+            NVK_FATBIN_IMAGE_SUCCESS || image.kind != NVK_FATBIN_MODULE_PTX)
+        return false;
+    if (nvk_fatbin_select_module(builder.bytes, builder.size, 89, &image) !=
+            NVK_FATBIN_IMAGE_UNSUPPORTED)
+        return false;
+
+    /* A forged outer SM tag cannot override the ELF's physical target. */
+    if (!builder_append(&builder, FATBIN_KIND_ELF, 120, 0, 0, 0, ampere, sizeof(ampere)) ||
+        !builder_append(&builder, FATBIN_KIND_ELF, 120, 0, 0, 0, blackwell, sizeof(blackwell)))
+        return false;
+    if (nvk_fatbin_select_module(builder.bytes, builder.size, 120, &image) !=
+            NVK_FATBIN_IMAGE_SUCCESS || image.kind != NVK_FATBIN_MODULE_CUBIN ||
+        image.size != sizeof(blackwell) || memcmp(image.data, blackwell, sizeof(blackwell)))
+        return false;
+    return select_kind(&builder, NVK_FATBIN_IMAGE_SUCCESS, NVK_FATBIN_MODULE_CUBIN,
+                       ampere, sizeof(ampere), false);
 }
 
 static bool test_module_selection_api(void)
@@ -313,7 +349,7 @@ static bool image_matches(const uint8_t *fatbin, size_t fatbin_size,
                           bool owned)
 {
     struct nvk_fatbin_module_image image = {0};
-    int result = nvk_fatbin_select_module(fatbin, fatbin_size, &image);
+    int result = nvk_fatbin_select_module(fatbin, fatbin_size, 86, &image);
     bool matches = result == NVK_FATBIN_IMAGE_SUCCESS && image.kind == kind &&
                    image.size == expected_size && image.data &&
                    (!expected_size || !memcmp(image.data, expected, expected_size)) &&
@@ -325,7 +361,7 @@ static bool image_matches(const uint8_t *fatbin, size_t fatbin_size,
 static bool image_is_invalid(const uint8_t *fatbin, size_t fatbin_size)
 {
     struct nvk_fatbin_module_image image = {0};
-    int result = nvk_fatbin_select_module(fatbin, fatbin_size, &image);
+    int result = nvk_fatbin_select_module(fatbin, fatbin_size, 86, &image);
     free(image.storage);
     return result == NVK_FATBIN_IMAGE_INVALID;
 }
@@ -347,7 +383,7 @@ static bool test_nvfatbin_zstd_fixtures(const char *directory,
 
     /* nvFatbin normalizes PTX; compare size-mode output to its plain output. */
     struct nvk_fatbin_module_image plain_ptx = {0};
-    int plain_status = nvk_fatbin_select_module(plain, plain_size, &plain_ptx);
+    int plain_status = nvk_fatbin_select_module(plain, plain_size, 86, &plain_ptx);
     if (plain_status != NVK_FATBIN_IMAGE_SUCCESS ||
         plain_ptx.kind != NVK_FATBIN_MODULE_PTX || plain_ptx.storage ||
         !image_matches(ptx, ptx_size, NVK_FATBIN_MODULE_PTX,
@@ -632,6 +668,8 @@ int main(int argc, char **argv)
         return fail("plain PTX and padding selection");
     if (!test_native_cubin_priority())
         return fail("native cubin priority");
+    if (!test_blackwell_fatbin_selection())
+        return fail("Blackwell fatbin selection");
     if (!test_module_selection_api())
         return fail("module selection API compatibility");
     if (!test_highest_compatible_ptx())

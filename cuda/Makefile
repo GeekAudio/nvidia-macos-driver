@@ -3,6 +3,15 @@ CXX = clang++
 CFLAGS ?= -O2 -g
 VULKAN_HEADERS ?= $(HOME)/Vulkan-Headers/include
 OUT ?= build
+# Use a separate output directory for architecture-specific builds.
+KERNEL_SM ?= 86
+ifneq ($(words $(KERNEL_SM)),1)
+$(error KERNEL_SM must be 86, 89 or 120)
+endif
+ifneq ($(filter 86 89 120,$(KERNEL_SM)),$(KERNEL_SM))
+$(error KERNEL_SM must be 86, 89 or 120)
+endif
+CPPFLAGS += -DNVK_CUDA_BUNDLED_SM=$(KERNEL_SM)
 NUMBA_CUDA_INCLUDE_PATH ?= $(abspath include)
 NVK_CUDA_NVJITLINK ?= $(HOME)/Library/Caches/GeekAudio/NVK-CUDA/nvJitLink-12.9.86/libnvJitLink.so.12
 LIB = $(OUT)/libcuda_nvk.dylib
@@ -1273,7 +1282,7 @@ test-cudnn-sdpa-frontend: $(DNN) $(RUNTIME) $(DNN_SDPA_KERNEL) $(DNN_SDPA_BACKWA
 	    $(LOCAL_LINK) -lcudnn_nvk -lcudart_nvk $(LDFLAGS) -o "$(OUT)/cudnn_sdpa_frontend"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_SDPA_FORWARD_CUBIN="$(abspath $(DNN_SDPA_KERNEL))" NVK_CUDNN_SDPA_BACKWARD_CUBIN="$(abspath $(DNN_SDPA_BACKWARD_KERNEL))" "$(OUT)/cudnn_sdpa_frontend"
 
-$(OUT)/runtime_vector_add: runtime_vector_add.cpp $(OUT)/libcudart.dylib
+$(OUT)/runtime_vector_add: runtime_vector_add.cpp cubin_elf.h $(OUT)/libcudart.dylib
 	$(CXX) $(CPPFLAGS) $(CFLAGS) -std=c++17 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart $(LDFLAGS) -o "$@"
 
@@ -1436,7 +1445,7 @@ $(OUT)/library_streams: tests/library_streams.c include/cublas_v2.h include/libr
 $(OUT)/ptxjit: kernels/ptxjit.c cubin_elf.h $(ELF_HOST) $(ELF_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I../dlss kernels/ptxjit.c $(ELF_HOST) -liconv $(LDFLAGS) -o "$@"
 
-$(OUT)/make_nvfatbin: tests/make_nvfatbin.c $(ELF_HOST) $(ELF_HEADERS) | $(OUT)
+$(OUT)/make_nvfatbin: tests/make_nvfatbin.c cubin_elf.h $(ELF_HOST) $(ELF_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I../dlss -std=gnu11 $(WARNINGS) \
 	    tests/make_nvfatbin.c $(ELF_HOST) -liconv -pthread $(LDFLAGS) -o "$@"
 

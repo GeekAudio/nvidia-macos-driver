@@ -17,6 +17,7 @@
 #include "fatbin_image.h"
 #include "init_coordinator.h"
 #include "ptx_loader.h"
+#include "module_image_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -5902,6 +5903,15 @@ CUresult cuMemGetAddressRange_v2(CUdeviceptr *base, size_t *size, CUdeviceptr po
     return CUDA_SUCCESS;
 }
 
+unsigned nvk_cuda_module_sm(void)
+{
+    if (!atomic_load_explicit(&g_initialized, memory_order_acquire))
+        return NVK_CUDA_BUNDLED_SM;
+    const unsigned sm =
+        nvk_cuda_device_sm(g_device.properties.vendorID, g_device.properties.deviceID);
+    return sm ? sm : 86;
+}
+
 CUresult cuModuleLoad(CUmodule *module, const char *path)
 {
     NVK_CUDA_DRIVER_GUARD();
@@ -5919,7 +5929,7 @@ CUresult cuModuleLoad(CUmodule *module, const char *path)
     CUresult result = read_module_image_file(path, &image, &image_size);
     if (result == CUDA_ERROR_INVALID_IMAGE) {
         char error[512] = {0};
-        if (nvk_ptx_compile_file(path, &image, &image_size,
+        if (nvk_ptx_compile_file(path, nvk_cuda_module_sm(), &image, &image_size,
                                  error, sizeof(error)) != 0) {
             if (error[0])
                 fprintf(stderr, "cuda_subset: PTX compilation failed: %s\n", error);
@@ -6001,10 +6011,7 @@ CUresult nvk_cuda_library_validate_image(const uint8_t *image, size_t size)
         return CUDA_ERROR_INVALID_VALUE;
     if (!valid_cubin_elf(image, size))
         return CUDA_ERROR_INVALID_IMAGE;
-    const unsigned device_sm =
-        nvk_cuda_device_sm(g_device.properties.vendorID, g_device.properties.deviceID);
-    /* Unmapped devices retain the original sm_86 renderer probe behavior. */
-    if (nvk_cubin_elf_physical_sm(image, size) != (device_sm ? device_sm : 86))
+    if (nvk_cubin_elf_physical_sm(image, size) != nvk_cuda_module_sm())
         return CUDA_ERROR_INVALID_IMAGE;
     return CUDA_SUCCESS;
 }

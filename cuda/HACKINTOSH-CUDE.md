@@ -14,7 +14,8 @@ documented in the [archive](cuda/experiments/README.md).
 | GPU | PCI ID | CUDA target | Inference support |
 | --- | --- | --- | --- |
 | GeForce RTX 3080 10 GB | `10de:2206` | `sm_86` | Supported in the release. On x86-64 macOS 26.7.4, llama.cpp b12921 ran Qwen3-8B Q4_K_M with all 37 layers on the GPU. |
-| GeForce RTX 4060 Ti | `10de:2803`, `10de:2805` | `sm_89` | Native cubin import and `vector_add` execution verified on the 8 GB `10de:2803` board with the bundled NVK renderer. Model inference is pending. [Hardware results](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409619281). |
+| GeForce RTX 4060 Ti | `10de:2803`, `10de:2805` | `sm_89` | Native `vector_add` passed on the 8 GB `10de:2803` board with both the system 3.0.5 and bundled NVK renderers. Model inference is pending. [System renderer retest](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409801826) |
+| GeForce RTX 5080 16 GB | `10de:2c02` | `sm_120` | Community-reported native vector and matrix multiplication results. Hardware retest with this SDK and model inference are pending. |
 
 The verified application is llama.cpp. Other GGUF models, quantizations, and
 context sizes require testing on the intended configuration. Ollama requires
@@ -46,7 +47,8 @@ GGUF 模型推理、显卡兼容和推理性能。项目不做模型训练和微
 | 显卡 | PCI ID | CUDA 目标 | 推理支持 |
 | --- | --- | --- | --- |
 | GeForce RTX 3080 10 GB | `10de:2206` | `sm_86` | 正式支持。x86-64 macOS 26.7.4 上，llama.cpp b12921 运行 Qwen3-8B Q4_K_M，37 层全部卸载到 GPU。 |
-| GeForce RTX 4060 Ti | `10de:2803`、`10de:2805` | `sm_89` | 8 GB（`10de:2803`）已使用包内 NVK 通过原生 cubin 导入和 `vector_add` 真机执行验证。整模型推理待验证。[真机结果](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409619281)。 |
+| GeForce RTX 4060 Ti | `10de:2803`、`10de:2805` | `sm_89` | 8 GB（`10de:2803`）使用系统 3.0.5 和包内 NVK 均通过 `vector_add` 真机执行。整模型推理待验证。[系统渲染器复测](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409801826) |
+| GeForce RTX 5080 16 GB | `10de:2c02` | `sm_120` | 社区验证了原生向量和矩阵乘法。当前 SDK 和整模型推理待在该卡上复测。 |
 
 已验证的应用为 llama.cpp。其他 GGUF 模型、量化格式和上下文长度需按配置验证，
 Ollama 需要单独验证 CUDA 后端。详见[兼容性说明](cuda/INFERENCE-COMPATIBILITY.md)。

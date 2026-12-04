@@ -270,7 +270,7 @@ static CUresult compile_ptx_to_cubin(const uint8_t *source,
     *cubin_size_out = 0;
 
     int compile_result = nvk_ptx_compile_memory_with_options(
-        (const char *)source, source_size, ptx_version, options,
+        (const char *)source, source_size, ptx_version, nvk_cuda_module_sm(), options,
         &cubin, &cubin_size, error, error_size);
     if (compile_result == NVK_PTX_INVALID_SOURCE) {
         free(cubin);
@@ -314,7 +314,7 @@ static CUresult compile_and_load_ptx(CUmodule *module, const uint8_t *source,
 static CUresult select_fatbin(const uint8_t *fatbin, size_t size,
                               struct nvk_fatbin_module_image *image)
 {
-    switch (nvk_fatbin_select_module(fatbin, size, image)) {
+    switch (nvk_fatbin_select_module(fatbin, size, nvk_cuda_module_sm(), image)) {
     case NVK_FATBIN_IMAGE_SUCCESS:
         return CUDA_SUCCESS;
     case NVK_FATBIN_IMAGE_UNSUPPORTED:

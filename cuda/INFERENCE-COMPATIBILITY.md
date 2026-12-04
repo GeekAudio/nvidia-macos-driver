@@ -10,7 +10,8 @@ OS, and driver combination.
 | GPU | PCI ID | CUDA target | Status | Evidence |
 | --- | --- | --- | --- | --- |
 | GeForce RTX 3080 10 GB (GA102) | `10de:2206` | `sm_86` | Released | Intel x86-64 macOS 26.7.4 (`25G424`), NVK renderer revision `2b6055263594`, llama.cpp b12921, Qwen3-8B Q4_K_M, 37/37 layers on CUDA0. English and Chinese prompts match the CUDA-Graph-disabled runs. |
-| GeForce RTX 4060 Ti (Ada) | `10de:2803`, `10de:2805` | `sm_89` | Native kernel execution verified on `10de:2803` | On the 8 GB board with macOS 26.7.4 (`25G424`) and the GeekAudio 3.0.5 driver, bundled NVK `f1bf426d` imported both native samples. File and memory loads of `vector_add` passed numerical and guard checks for 1, 64, 65, and 4099 elements. Model inference is pending. [Import](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409338540) · [Execution](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409619281) |
+| GeForce RTX 4060 Ti (Ada) | `10de:2803`, `10de:2805` | `sm_89` | Native kernel execution verified on `10de:2803` | macOS 26.7.4 (`25G424`), 8 GB board. Both the system 3.0.5 and bundled NVK renderers passed file and memory loads of `vector_add` with numerical and guard checks. The Gist sample imported with bundled NVK. Model inference is pending. [System renderer retest](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409801826) · [Bundled renderer run](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409619281) |
+| GeForce RTX 5080 16 GB (GB203) | `10de:2c02` | `sm_120` | Compatibility testing | Community report on macOS 26.7.1 (`25G241`) covers native `vector_add`, `gemm_ex`, and `cublaslt_matmul`. Hardware retest with this SDK and model inference are pending. |
 
 Other boards require individual evidence. NVIDIA publishes [PCI IDs](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/README.md) and [compute capabilities](https://developer.nvidia.com/cuda/gpus).
 
@@ -31,7 +32,8 @@ GPU 数值执行和整模型推理。表中每项结论只适用于记录的硬�
 | 显卡 | CUDA 目标 | 状态 |
 | --- | --- | --- |
 | RTX 3080 10 GB（`10de:2206`） | `sm_86` | 已发布。Intel macOS 26.7.4（`25G424`）、NVK 修订 `2b6055263594`，llama.cpp b12921 运行 Qwen3-8B Q4_K_M，37 层全部卸载到 CUDA0。已测中英文提示在 CUDA Graph 开关两种配置下输出一致。 |
-| RTX 4060 Ti（`10de:2803`、`10de:2805`） | `sm_89` | 8 GB（`10de:2803`）在 macOS 26.7.4（`25G424`）和 GeekAudio 3.0.5 驱动下，使用包内 NVK `f1bf426d` 导入两个原生样本。`vector_add` 从文件和内存加载均通过 1、64、65、4099 元素的数值和边界检查。整模型推理待验证。[导入结果](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409338540) · [执行结果](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409619281) |
+| RTX 4060 Ti（`10de:2803`、`10de:2805`） | `sm_89` | 8 GB（`10de:2803`）在 macOS 26.7.4（`25G424`）下，使用系统 3.0.5 和包内 NVK 均通过 `vector_add` 文件和内存加载及数值边界检查。Gist 样本的导入使用包内 NVK 通过。整模型推理待验证。[系统渲染器复测](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409801826) · [包内渲染器结果](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409619281) |
+| RTX 5080 16 GB（`10de:2c02`） | `sm_120` | 社区在 macOS 26.7.1（`25G241`）上报告了原生 `vector_add`、`gemm_ex` 和 `cublaslt_matmul` 结果。当前 SDK 和整模型推理待在该卡上复测。 |
 
 其他板卡需要各自的验证证据。查阅 NVIDIA 的
 [PCI ID 列表](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/README.md)和

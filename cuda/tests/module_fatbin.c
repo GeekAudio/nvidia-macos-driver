@@ -32,6 +32,11 @@ static const uint8_t *find_text(const uint8_t *data, size_t size, const char *te
     return NULL;
 }
 
+unsigned nvk_cuda_module_sm(void)
+{
+    return 86;
+}
+
 CUresult cuCtxGetCurrent(CUcontext *context)
 {
     *context = &test_context;

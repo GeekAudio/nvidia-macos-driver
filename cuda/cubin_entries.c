@@ -119,7 +119,7 @@ static bool section_table_init(const uint8_t *image,
 {
     if (!image || image_size < NVK_CUBIN_ENTRY_ELF64_HEADER_SIZE ||
         image_size > NVK_CUBIN_ENTRY_MAX_IMAGE_SIZE ||
-        !nvk_cubin_elf_is_sm86(image, image_size))
+        !nvk_cubin_elf_has_native_target(image, image_size))
         return false;
 
     const uint64_t section_offset = read_u64_le(image + 0x28);

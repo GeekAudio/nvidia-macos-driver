@@ -1,4 +1,5 @@
 #include "elfhost.h"
+#include "../cubin_elf.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -57,7 +58,7 @@ int main(int argc, char **argv)
 {
     if (argc != 4 && argc != 5) {
         fprintf(stderr,
-                "usage: %s libnvfatbin.so.12 sm_86.cubin output.fatbin [metadata-name]\n",
+                "usage: %s libnvfatbin.so.12 input.cubin output.fatbin [metadata-name]\n",
                 argv[0]);
         return EXIT_FAILURE;
     }
@@ -107,7 +108,16 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    result = add_cubin(handle, cubin, cubin_size, "86", metadata_name);
+    unsigned sm = nvk_cubin_elf_physical_sm(cubin, cubin_size);
+    if (!nvk_cuda_supports_native_sm(sm)) {
+        free(cubin);
+        (void)destroy(&handle);
+        fprintf(stderr, "unsupported CUDA cubin target\n");
+        return EXIT_FAILURE;
+    }
+    char target[8];
+    snprintf(target, sizeof(target), "%u", sm);
+    result = add_cubin(handle, cubin, cubin_size, target, metadata_name);
     free(cubin);
     if (result != NVFATBIN_SUCCESS) {
         (void)destroy(&handle);
@@ -149,6 +159,6 @@ int main(int argc, char **argv)
     }
 
     free(fatbin);
-    printf("PASS NVIDIA nvFatbin sm_86 output: %zu bytes\n", fatbin_size);
+    printf("PASS NVIDIA nvFatbin sm_%u output: %zu bytes\n", sm, fatbin_size);
     return EXIT_SUCCESS;
 }

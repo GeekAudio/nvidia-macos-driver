@@ -1,4 +1,5 @@
 #define _DARWIN_C_SOURCE 1
+#include "cubin_elf.h"
 
 #include "cublaslt_internal.h"
 #include "cublaslt_overlap.h"
@@ -612,10 +613,10 @@ find_kernel_path(char *path, size_t capacity)
   *slash = '\0';
 
   static const char *const candidates[] = {
-      "../kernels/cublaslt/gemm.sm_86.cubin",
-      "../cuda/kernels/cublaslt/gemm.sm_86.cubin",
-      "kernels/cublaslt/gemm.sm_86.cubin",
-      "../share/nvk-cuda/kernels/cublaslt/gemm.sm_86.cubin"};
+      "../kernels/cublaslt/gemm.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+      "../cuda/kernels/cublaslt/gemm.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+      "kernels/cublaslt/gemm.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
+      "../share/nvk-cuda/kernels/cublaslt/gemm.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"};
   for (size_t index = 0; index < sizeof(candidates) / sizeof(candidates[0]);
        ++index) {
     int length = snprintf(path, capacity, "%s/%s", library_path,

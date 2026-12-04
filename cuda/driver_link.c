@@ -38,6 +38,7 @@ typedef enum nvk_link_lifecycle {
 struct CUlinkState_st {
     struct CUlinkState_st *next;
     CUcontext context;
+    unsigned target_sm;
     nvk_ptx_link_input *inputs;
     size_t input_count;
     size_t input_capacity;
@@ -645,11 +646,6 @@ static CUresult read_link_file(const char *path,
     return CUDA_SUCCESS;
 }
 
-static bool is_sm86_cubin(const uint8_t *image, size_t size)
-{
-    return nvk_cubin_elf_is_sm86(image, size);
-}
-
 static CUresult map_linker_result(int result, bool has_ptx)
 {
     switch (result) {
@@ -685,20 +681,16 @@ CUresult cuLinkCreate_v2(unsigned int num_options,
                             "requested JIT target value is not a known CUDA compute target");
         return CUDA_ERROR_INVALID_VALUE;
     }
-    if (parsed.target_present && parsed.target != CU_TARGET_COMPUTE_86) {
-        record_create_error(&parsed, option_values,
-                            "requested JIT target is not supported; this backend targets sm_86");
-        return CUDA_ERROR_NO_BINARY_FOR_GPU;
-    }
-
     CUcontext context = NULL;
     int major = 0, minor = 0;
     result = current_context_for_link(&context, NULL, &major, &minor);
     if (result != CUDA_SUCCESS)
         return result;
-    if (major != 8 || minor != 6) {
+    const unsigned target_sm = (unsigned)(major * 10 + minor);
+    if (!nvk_cuda_supports_native_sm(target_sm) ||
+        (parsed.target_present && parsed.target != target_sm)) {
         record_create_error(&parsed, option_values,
-                            "current CUDA context is not an sm_86 device");
+                            "requested JIT target does not match a supported current device");
         return CUDA_ERROR_NO_BINARY_FOR_GPU;
     }
 
@@ -706,6 +698,7 @@ CUresult cuLinkCreate_v2(unsigned int num_options,
     if (!state)
         return CUDA_ERROR_OUT_OF_MEMORY;
     state->context = context;
+    state->target_sm = target_sm;
     state->lifecycle = NVK_LINK_OPEN;
     state->info_log = parsed.info_log;
     state->info_log_capacity = parsed.info_log_capacity;
@@ -761,7 +754,7 @@ CUresult cuLinkAddData_v2(CUlinkState candidate,
         return result;
     }
     if (type != CU_JIT_INPUT_CUBIN && type != CU_JIT_INPUT_PTX) {
-        record_link_error(state, "cuLinkAddData: only sm_86 CUBIN and PTX inputs are supported");
+        record_link_error(state, "cuLinkAddData: only native CUBIN and PTX inputs are supported");
         return (int)type < 0 || (int)type >= CU_JIT_NUM_INPUT_TYPES
                    ? CUDA_ERROR_INVALID_VALUE
                    : CUDA_ERROR_NOT_SUPPORTED;
@@ -792,7 +785,7 @@ CUresult cuLinkAddFile_v2(CUlinkState candidate,
         return result;
     }
     if (type != CU_JIT_INPUT_CUBIN && type != CU_JIT_INPUT_PTX) {
-        record_link_error(state, "cuLinkAddFile: only sm_86 CUBIN and PTX files are supported");
+        record_link_error(state, "cuLinkAddFile: only native CUBIN and PTX files are supported");
         return (int)type < 0 || (int)type >= CU_JIT_NUM_INPUT_TYPES
                    ? CUDA_ERROR_INVALID_VALUE
                    : CUDA_ERROR_NOT_SUPPORTED;
@@ -849,7 +842,7 @@ CUresult cuLinkComplete(CUlinkState candidate,
             has_ptx = true;
 
     int helper_result = nvk_ptx_link_memory_with_options(
-        state->inputs, state->input_count, state->verbose,
+        state->inputs, state->input_count, state->target_sm, state->verbose,
         &state->compile_options,
         &image, &image_size, &wall_time_ms,
         info, NVK_LINK_INTERNAL_LOG_BYTES,
@@ -875,9 +868,9 @@ CUresult cuLinkComplete(CUlinkState candidate,
                                           : "nvJitLink rejected the requested input set");
         return result;
     }
-    if (!is_sm86_cubin(image, image_size)) {
+    if (nvk_cubin_elf_physical_sm(image, image_size) != state->target_sm) {
         free(image);
-        record_link_error(state, "nvJitLink returned an invalid or non-sm_86 cubin");
+        record_link_error(state, "nvJitLink returned a cubin for a different target");
         return CUDA_ERROR_INVALID_IMAGE;
     }
 

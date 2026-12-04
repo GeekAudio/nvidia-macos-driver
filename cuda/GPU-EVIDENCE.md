@@ -98,7 +98,7 @@ failed at `vkCreateCuModuleNVX`. With the bundled renderer (`f1bf426d`), both pa
 A [follow-up run](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409619281)
 explicitly selected the bundled NVK renderer. Both file and memory loads of
 `vector_add` passed numerical and guard checks for 1, 64, 65, and 4099 elements.
-Model inference remains to be tested on that card.
+The [explicit system-renderer retest](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409801826) confirmed the loaded dylib path and repeated those passes on 3.0.5. Model inference remains to be tested on that card.
 
 Extract the inference archive to a separate directory and set the renderer
 path for the test process. A card in the compatibility test stage can use
@@ -216,7 +216,7 @@ SHA-256 为 `5d4d5d648b75a859ad0d8346c7c98749d8e230a464fab1fe077b8604a27d0d01`�
 包内 NVK（`f1bf426d`）两个样本都通过。
 [后续执行测试](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409619281)
 明确指定了包内 NVK，两种加载方式均通过 `vector_add` 的 1、64、65、4099 元素数值与边界检查。
-整模型推理仍待验证。
+[系统渲染器复测](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409801826)确认了实际加载路径，3.0.5 也通过了上述检查。整模型推理仍待验证。
 
 将推理包解压到单独目录，在测试进程中指定渲染器路径。尚在兼容验证阶段的显卡可以直接运行
 这些命令，无需安装推理包或替换系统渲染器。分别记录每个渲染器的哈希和导入结果。

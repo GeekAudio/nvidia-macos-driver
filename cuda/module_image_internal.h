@@ -30,7 +30,11 @@ CUresult nvk_cuda_parse_jit_logs(unsigned count,
                                  struct nvk_cuda_jit_logs *logs);
 void nvk_cuda_write_jit_logs(struct nvk_cuda_jit_logs *logs, CUresult result);
 
-/* Materialize supported CUDA module inputs as an owned, normalized sm_86
+/* Driver selection uses the mapped device once initialized. Runtime
+ * registration can run earlier, in which case it uses the build's target. */
+unsigned nvk_cuda_module_sm(void);
+
+/* Materialize supported CUDA module inputs as an owned, normalized native
  * cubin. These helpers do not require a current CUDA context. */
 CUresult nvk_cuda_library_cubin_from_data_with_options(
     const void *code, const nvk_ptx_compile_options *options,

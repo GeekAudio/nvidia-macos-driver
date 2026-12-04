@@ -9,7 +9,6 @@
 #define CUDA_FATBIN_OBJECT_HEADER_MIN 64
 #define CUDA_FATBIN_KIND_PTX 1
 #define CUDA_FATBIN_KIND_ELF 2
-#define CUDA_FATBIN_SM86 86
 #define CUDA_FATBIN_64_BIT UINT64_C(1)
 #define CUDA_FATBIN_COMPRESSED_FLAGS UINT64_C(0x000000000000b000)
 #define CUDA_FATBIN_LZ4_FLAG UINT64_C(0x2000)
@@ -245,7 +244,7 @@ static bool ptx_has_jit_options(const struct fatbin_entry *entry)
            read_u32_le(entry->header + descriptor + 4) != 0;
 }
 
-static int materialize_module(const struct fatbin_entry *entry,
+static int materialize_module(const struct fatbin_entry *entry, unsigned target_sm,
                                struct nvk_fatbin_module_image *image)
 {
     enum fatbin_encoding encoding = entry_encoding(entry);
@@ -281,7 +280,7 @@ static int materialize_module(const struct fatbin_entry *entry,
             free(storage);
             return NVK_FATBIN_IMAGE_INVALID;
         }
-    } else if (storage && !nvk_cubin_elf_is_sm86(data, size)) {
+    } else if (storage && nvk_cubin_elf_physical_sm(data, size) != target_sm) {
         free(storage);
         return NVK_FATBIN_IMAGE_INVALID;
     }
@@ -297,14 +296,15 @@ static int materialize_module(const struct fatbin_entry *entry,
 }
 
 int nvk_fatbin_select_module(const uint8_t *fatbin,
-                             size_t fatbin_size,
+                             size_t fatbin_size, unsigned target_sm,
                              struct nvk_fatbin_module_image *image)
 {
     struct fatbin_cursor cursor;
     if (!image)
         return NVK_FATBIN_IMAGE_INVALID;
     *image = (struct nvk_fatbin_module_image){0};
-    if (!begin_fatbin(fatbin, fatbin_size, &cursor))
+    if (!nvk_cuda_supports_native_sm(target_sm) ||
+        !begin_fatbin(fatbin, fatbin_size, &cursor))
         return NVK_FATBIN_IMAGE_INVALID;
 
     struct fatbin_entry native = {0};
@@ -313,8 +313,8 @@ int nvk_fatbin_select_module(const uint8_t *fatbin,
     struct fatbin_entry entry;
     int status;
     while ((status = next_fatbin_entry(&cursor, &entry)) > 0) {
-        bool is_native = entry.kind == CUDA_FATBIN_KIND_ELF && entry.sm == CUDA_FATBIN_SM86;
-        bool is_ptx = entry.kind == CUDA_FATBIN_KIND_PTX && entry.sm && entry.sm <= CUDA_FATBIN_SM86;
+        bool is_native = entry.kind == CUDA_FATBIN_KIND_ELF && entry.sm == target_sm;
+        bool is_ptx = entry.kind == CUDA_FATBIN_KIND_PTX && entry.sm && entry.sm <= target_sm;
         if (!is_native && !is_ptx)
             continue;
         if (is_ptx && (!(entry.flags & CUDA_FATBIN_64_BIT) || ptx_has_jit_options(&entry)))
@@ -326,7 +326,8 @@ int nvk_fatbin_select_module(const uint8_t *fatbin,
         if (is_native) {
             if (encoding == FATBIN_INVALID_ENCODING)
                 return NVK_FATBIN_IMAGE_INVALID;
-            if (encoding == FATBIN_PLAIN && !nvk_cubin_elf_is_sm86(entry.data, entry.size))
+            if (encoding == FATBIN_PLAIN &&
+                nvk_cubin_elf_physical_sm(entry.data, entry.size) != target_sm)
                 continue;
             if (native.data)
                 return NVK_FATBIN_IMAGE_INVALID;
@@ -341,10 +342,10 @@ int nvk_fatbin_select_module(const uint8_t *fatbin,
     if (status < 0)
         return status;
     if (native.data)
-        return materialize_module(&native, image);
+        return materialize_module(&native, target_sm, image);
     if (duplicate_ptx)
         return NVK_FATBIN_IMAGE_INVALID;
     if (ptx.data)
-        return materialize_module(&ptx, image);
+        return materialize_module(&ptx, target_sm, image);
     return NVK_FATBIN_IMAGE_UNSUPPORTED;
 }

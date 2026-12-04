@@ -37,16 +37,16 @@ typedef struct nvk_ptx_compile_options {
     size_t info_log_capacity;
 } nvk_ptx_compile_options;
 
-/* Link ordered PTX and/or sm_86 cubin inputs using the optional nvJitLink
+/* Link ordered PTX and/or cubin inputs for the selected SM using the optional nvJitLink
  * sidecar. PTX sizes include exactly one final NUL; cubin sizes are exact.
  * The input aggregate is bounded to 256 MiB (PTX payload to 16 MiB), output
- * to 256 MiB, and the helper to 60 seconds. Target is fixed at sm_86. Debug
+ * to 256 MiB, and the helper to 60 seconds. Debug
  * and line-information generation, a maximum register count and verbose
  * logging are configurable; other linker options are not accepted.
  * On success, caller owns *image_out and must free it. Logs are independently
  * bounded/NUL-terminated when their buffers and capacities are provided. */
 int nvk_ptx_link_memory_with_options(const nvk_ptx_link_input *inputs,
-                                    size_t input_count,
+                                    size_t input_count, unsigned target_sm,
                                     bool verbose,
                                     const nvk_ptx_compile_options *options,
                                     uint8_t **image_out,
@@ -61,22 +61,15 @@ int nvk_ptx_link_memory_with_options(const nvk_ptx_link_input *inputs,
  * can supply the version as major:minor in the high and low 16-bit halves when
  * the source omits its .version directive. Pass zero for plain PTX sources.
  * The caller owns *image on success. */
-int nvk_ptx_compile_memory(const char *source,
-                           size_t source_size,
-                           uint32_t embedded_version,
-                           uint8_t **image,
-                           size_t *image_size,
-                           char *error,
-                           size_t error_capacity);
-
 int nvk_ptx_compile_memory_with_options(
     const char *source, size_t source_size, uint32_t embedded_version,
+    unsigned target_sm,
     const nvk_ptx_compile_options *options,
     uint8_t **image, size_t *image_size, char *error, size_t error_capacity);
 
-/* Compile a PTX source file to a checked sm_86 cubin with the optional,
+/* Compile a PTX source file to a checked native cubin with the optional,
  * explicitly configured nvJitLink helper. The caller owns *image on success. */
-int nvk_ptx_compile_file(const char *path,
+int nvk_ptx_compile_file(const char *path, unsigned target_sm,
                          uint8_t **image,
                          size_t *image_size,
                          char *error,

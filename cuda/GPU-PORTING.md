@@ -71,6 +71,34 @@ In a community report, include the board and PCI IDs, macOS build, kernel driver
 
 The RTX 4060 Ti is an Ada GPU with compute capability 8.9. Run the build commands with `TARGET=sm_89` and `VIRTUAL_TARGET=compute_89`. CUDA Toolkit 11.8 introduced native Ada code generation. The SDK's NVRTC 12.9 path can also produce the `sm_89` cubin on Intel macOS. These steps produce files for testing. The RTX 4060 Ti requires the hardware acceptance above before it can be listed as supported. [NVIDIA GPU table](https://developer.nvidia.com/cuda/gpus) · [Ada compiler support](https://docs.nvidia.com/cuda/ada-compatibility-guide/)
 
+## Example: RTX 5080 (`sm_120`)
+
+The RTX 5080 with PCI ID `10de:2c02` maps to CUDA capability 12.0. Build the
+Driver, Runtime, cuBLAS and cuBLASLt diagnostic targets in a dedicated output
+directory. `KERNEL_SM=120` selects the packaged cuBLAS kernel filenames and
+the Runtime target used when compiler registration happens before Driver
+initialization. After initialization the Driver selects fatbin and PTX JIT
+targets using the device's PCI ID.
+
+```sh
+out="$PWD/cuda/build/sm120"
+make -C cuda KERNEL_SM=120 OUT="$out" \
+  "$out/vector_add" "$out/runtime_vector_add" "$out/gemm_ex" \
+  "$out/cublaslt_matmul" "$out/ptxjit" "$out/make_nvfatbin"
+"$out/ptxjit" --arch=sm_120 "$NVJITLINK" cuda/kernels/vector_add.ptx "$out/vector_add.sm_120.cubin"
+export CUDA_VK_ICD_LIBRARY=/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib
+"$out/vector_add" --probe
+"$out/vector_add" "$out/vector_add.sm_120.cubin"
+"$out/vector_add" --memory "$out/vector_add.sm_120.cubin"
+"$out/runtime_vector_add" "$out/vector_add.sm_120.cubin"
+```
+
+Set `NVJITLINK` to the official x86-64 nvJitLink 12.9 library before running
+the commands. The matrix tests require matching cuBLAS and cuBLASLt cubins.
+Use the NVK renderer installed by the RTX 5080's driver. A model test also
+requires a llama.cpp backend built with `sm_120` device images. The released
+backend carries RTX 3080 device images.
+
 ## 简体中文
 
 本指南用于在 Intel x86-64 macOS 上验证 NVIDIA 板卡的本地推理适配。Hackintosh-cuda 通过 macOS 内核驱动和 NVK Vulkan 渲染器执行 CUDA kernel。已验证的板卡和工作负载见[推理兼容列表](INFERENCE-COMPATIBILITY.md)，新显卡测试和提交方法见[适配资料提取](GPU-EVIDENCE.md)。
@@ -127,3 +155,15 @@ cuda/build/vector_add --memory "$CUBIN"
 ### 示例：RTX 4060 Ti 怎么获取 `sm_89`
 
 RTX 4060 Ti 属于 Ada，计算能力是 8.9。在构建命令中设置 `TARGET=sm_89` 可生成 `vector_add.sm_89.cubin`，设置 `VIRTUAL_TARGET=compute_89` 可生成 PTX。CUDA Toolkit 11.8 开始提供 Ada 原生代码生成，Intel macOS SDK 的 NVRTC 12.9 路径也能生成这一 cubin。是否可提供 RTX 4060 Ti 安装包，取决于上面的板卡真机验收结果。[NVIDIA 显卡计算能力表](https://developer.nvidia.com/cuda/gpus) · [Ada 工具链支持](https://docs.nvidia.com/cuda/ada-compatibility-guide/)
+
+### 示例：RTX 5080（`sm_120`）
+
+PCI ID 为 `10de:2c02` 的 RTX 5080 对应 CUDA 计算能力 12.0。按上面的
+[RTX 5080 命令](#example-rtx-5080-sm_120)在独立目录构建测试程序，将
+`NVJITLINK` 指向官方 x86-64 nvJitLink 12.9 库。`KERNEL_SM=120` 指定 cuBLAS
+内核文件名，以及 Driver 初始化前 Runtime 注册使用的目标。初始化后，Driver 根据 PCI ID
+选择 fatbin 和 PTX JIT 目标。
+
+测试使用 RTX 5080 当前安装的 NVK 渲染器。先确认探针显示 12.0，再验证文件、内存和
+Runtime 注册加载。矩阵测试需要同架构的 cuBLAS 和 cuBLASLt cubin。整模型推理还需要
+包含 `sm_120` 设备镜像的 llama.cpp 后端，现有发布包的后端包含 RTX 3080 镜像。

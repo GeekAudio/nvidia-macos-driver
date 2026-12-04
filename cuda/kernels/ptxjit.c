@@ -36,6 +36,10 @@ enum {
 #define KERNEL_NAMES_MAX_SIZE (64u * 1024u)
 #define OUTPUT_PATH_MAX_SIZE 4096u
 
+/* One CLI invocation links for one physical architecture. */
+static unsigned target_sm = 86;
+static char arch_option[24] = "-arch=sm_86";
+
 typedef struct link_input {
     int type;
     char *name;
@@ -545,10 +549,10 @@ static bool load_manifest_inputs(const char *directory,
                 return false;
             }
             total_ptx_payload += payload;
-        } else if (!nvk_cubin_elf_is_sm86(inputs[index].data,
-                                          inputs[index].size)) {
-            fprintf(stderr, "ptxjit: input %s is not an sm_86 cubin\n",
-                    inputs[index].name);
+        } else if (nvk_cubin_elf_physical_sm(inputs[index].data,
+                                             inputs[index].size) != target_sm) {
+            fprintf(stderr, "ptxjit: input %s does not target sm_%u\n",
+                    inputs[index].name, target_sm);
             return false;
         }
     }
@@ -737,8 +741,8 @@ static int link_loaded_inputs(const char *output_path,
             if (result != 0)
                 fprintf(stderr, "ptxjit: could not get linked cubin (code %d)\n",
                         result);
-            else if (!nvk_cubin_elf_is_sm86(cubin, cubin_size)) {
-                fprintf(stderr, "ptxjit: linked output is not an sm_86 cubin\n");
+            else if (nvk_cubin_elf_physical_sm(cubin, cubin_size) != target_sm) {
+                fprintf(stderr, "ptxjit: linked output does not target sm_%u\n", target_sm);
                 result = -1;
             }
         }
@@ -781,7 +785,7 @@ static int link_inputs(const char *library_path, const char *directory,
     const char *options[5];
     char max_registers_option[48];
     size_t option_count = 0;
-    options[option_count++] = "-arch=sm_86";
+    options[option_count++] = arch_option;
     if (verbose)
         options[option_count++] = "-verbose";
     if (generate_debug_info)
@@ -819,7 +823,7 @@ static int link_inputs(const char *library_path, const char *directory,
     }
     if (result != 0)
         return result;
-    (void)printf("linked sm_86 cubin (%zu bytes)\n", cubin_size);
+    (void)printf("linked sm_%u cubin (%zu bytes)\n", target_sm, cubin_size);
     return 0;
 }
 
@@ -859,7 +863,7 @@ static int link_ptx_kernels_used(const char *library_path,
         exit_status = 3;
         goto cleanup;
     }
-    options[0] = "-arch=sm_86";
+    options[0] = arch_option;
     options[1] = "-verbose";
     const size_t option_prefix_size = sizeof("-kernels-used=") - 1u;
     for (size_t index = 0; index < names.count; ++index) {
@@ -894,8 +898,8 @@ static int link_ptx_kernels_used(const char *library_path,
         exit_status = result;
         goto cleanup;
     }
-    (void)printf("linked selected sm_86 cubin (%zu bytes, %zu kernels)\n",
-                 cubin_size, names.count);
+    (void)printf("linked selected sm_%u cubin (%zu bytes, %zu kernels)\n",
+                 target_sm, cubin_size, names.count);
     exit_status = 0;
 
 cleanup:
@@ -956,6 +960,20 @@ static bool parse_max_registers(const char *argument, uint32_t *registers_out) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && strncmp(argv[1], "--arch=", 7) == 0) {
+        if (strcmp(argv[1], "--arch=sm_89") == 0)
+            target_sm = 89;
+        else if (strcmp(argv[1], "--arch=sm_120") == 0)
+            target_sm = 120;
+        else if (strcmp(argv[1], "--arch=sm_86") != 0) {
+            fprintf(stderr, "ptxjit: unsupported architecture %s\n", argv[1] + 7);
+            return 2;
+        }
+        snprintf(arch_option, sizeof(arch_option), "-arch=sm_%u", target_sm);
+        memmove(argv + 1, argv + 2, (size_t)(argc - 1) * sizeof(*argv));
+        --argc;
+    }
+
     if (argc == 6 && strcmp(argv[1], "--kernels-used") == 0)
         return link_ptx_kernels_used(argv[2], argv[3], argv[4], argv[5]);
 
@@ -1038,9 +1056,9 @@ int main(int argc, char **argv) {
         strcmp(argv[1], "--link") != 0 ||
         !parse_verbose(argv[2], &verbose) || !valid_options) {
         fprintf(stderr,
-                "usage: ptxjit --link [--verbose|--quiet] [--debug-info|--no-debug-info] [--line-info|--no-line-info] [--max-registers=<N>] <libnvJitLink.so.12> <private-dir> <output.cubin> <manifest>\n"
-                "   or: ptxjit --kernels-used <libnvJitLink.so.12> <input.ptx> <output.cubin> <names.txt>\n"
-                "   or: ptxjit <libnvJitLink.so.12> <input.ptx> <output.cubin>\n");
+                "usage: ptxjit [--arch=sm_NN] --link [--verbose|--quiet] [--debug-info|--no-debug-info] [--line-info|--no-line-info] [--max-registers=<N>] <libnvJitLink.so.12> <private-dir> <output.cubin> <manifest>\n"
+                "   or: ptxjit [--arch=sm_NN] --kernels-used <libnvJitLink.so.12> <input.ptx> <output.cubin> <names.txt>\n"
+                "   or: ptxjit [--arch=sm_NN] <libnvJitLink.so.12> <input.ptx> <output.cubin>\n");
         return 2;
     }
     if (has_register_option)

@@ -1,5 +1,7 @@
 #include <cuda_runtime.h>
 
+#include "cubin_elf.h"
+
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -14,7 +16,6 @@ namespace {
 
 constexpr uint32_t wrapper_magic = 0x466243b1u;
 constexpr uint32_t fatbin_magic = 0xba55ed50u;
-constexpr uint32_t target_sm = 86;
 constexpr unsigned int threads_per_block = 64;
 constexpr uint32_t sentinel = 0xa5a5a5a5u;
 
@@ -50,7 +51,7 @@ void host_kernel_stub()
 {
 }
 
-std::vector<uint8_t> make_fatbin(const std::vector<uint8_t> &cubin)
+std::vector<uint8_t> make_fatbin(const std::vector<uint8_t> &cubin, unsigned target_sm)
 {
     constexpr uint32_t object_header_size = 64;
     std::vector<uint8_t> object;
@@ -90,7 +91,7 @@ bool read_cubin(const char *path, std::vector<uint8_t> &bytes)
 int main(int argc, char **argv)
 {
     if (argc != 2) {
-        std::fprintf(stderr, "usage: %s vector_add.sm_86.cubin\n", argv[0]);
+        std::fprintf(stderr, "usage: %s vector_add.cubin\n", argv[0]);
         return EXIT_FAILURE;
     }
 
@@ -102,7 +103,12 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    std::vector<uint8_t> fatbin = make_fatbin(cubin);
+    unsigned target_sm = nvk_cubin_elf_physical_sm(cubin.data(), cubin.size());
+    if (!nvk_cuda_supports_native_sm(target_sm)) {
+        std::fprintf(stderr, "unsupported vector_add cubin target\n");
+        return EXIT_FAILURE;
+    }
+    std::vector<uint8_t> fatbin = make_fatbin(cubin, target_sm);
     struct Wrapper {
         uint32_t magic;
         uint32_t version;

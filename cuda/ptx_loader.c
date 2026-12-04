@@ -176,7 +176,8 @@ write_private_file(const char *path, const uint8_t *data, size_t size,
 }
 
 static int
-read_cubin(const char *path, uint8_t **image_out, size_t *size_out,
+read_cubin(const char *path, unsigned target_sm,
+           uint8_t **image_out, size_t *size_out,
            char *error, size_t error_capacity)
 {
     struct stat status;
@@ -210,9 +211,9 @@ read_cubin(const char *path, uint8_t **image_out, size_t *size_out,
     }
     close(descriptor);
 
-    if (!nvk_cubin_elf_is_sm86(image, size)) {
+    if (nvk_cubin_elf_physical_sm(image, size) != target_sm) {
         free(image);
-        return set_error(error, error_capacity, "nvJitLink output is not an sm_86 CUDA cubin");
+        return set_error(error, error_capacity, "nvJitLink output does not target sm_%u", target_sm);
     }
     *image_out = image;
     *size_out = size;
@@ -425,7 +426,7 @@ read_log_file(const char *path, char *output, size_t capacity)
 }
 
 static int
-run_helper(const char *helper, const char *nvjitlink,
+run_helper(const char *helper, const char *nvjitlink, unsigned target_sm,
            const char *directory, const char *output_path,
            const char *manifest_path, bool verbose,
            const nvk_ptx_compile_options *compile_options,
@@ -444,9 +445,14 @@ run_helper(const char *helper, const char *nvjitlink,
                              "cannot format linker register limit");
     }
 
-    char *arguments[11];
+    char arch_option[24];
+    snprintf(arch_option, sizeof(arch_option), "--arch=sm_%u", target_sm);
+    char *arguments[12];
     size_t argument_count = 0;
     arguments[argument_count++] = (char *)helper;
+    /* Keep the legacy helper invocation for sm_86. */
+    if (target_sm != 86)
+        arguments[argument_count++] = arch_option;
     arguments[argument_count++] = (char *)"--link";
     arguments[argument_count++] = (char *)(verbose ? "--verbose" : "--quiet");
     if (compile_options && (compile_options->generate_debug_info ||
@@ -592,7 +598,7 @@ run_helper(const char *helper, const char *nvjitlink,
 
 int
 nvk_ptx_link_memory_with_options(const nvk_ptx_link_input *inputs,
-                                 size_t input_count,
+                                 size_t input_count, unsigned target_sm,
                                  bool verbose,
                                  const nvk_ptx_compile_options *compile_options,
                                  uint8_t **image_out,
@@ -603,6 +609,10 @@ nvk_ptx_link_memory_with_options(const nvk_ptx_link_input *inputs,
                                  char *error_log,
                                  size_t error_log_capacity)
 {
+    if (!nvk_cuda_supports_native_sm(target_sm))
+        return set_invalid_source(error_log, error_log_capacity,
+                                  "unsupported link target sm_%u", target_sm);
+
     char helper[PATH_MAX];
     char directory[PATH_MAX] = {0};
     char output_path[PATH_MAX] = {0};
@@ -668,10 +678,10 @@ nvk_ptx_link_memory_with_options(const nvk_ptx_link_input *inputs,
             total_ptx_size += payload_size;
         } else if (input->type == NVK_PTX_LINK_INPUT_CUBIN) {
             if (input->size > NVK_CUBIN_MAX_SIZE ||
-                !nvk_cubin_elf_is_sm86(input->data, input->size))
+                nvk_cubin_elf_physical_sm(input->data, input->size) != target_sm)
                 return set_invalid_source(error_log, error_log_capacity,
-                                          "link input %zu is not an sm_86 cubin",
-                                          index);
+                                          "link input %zu does not target sm_%u",
+                                          index, target_sm);
         } else {
             return set_invalid_source(error_log, error_log_capacity,
                                       "link input type %d is unsupported",
@@ -737,7 +747,7 @@ nvk_ptx_link_memory_with_options(const nvk_ptx_link_input *inputs,
     if (result != NVK_PTX_SUCCESS)
         goto done;
 
-    result = run_helper(helper, nvjitlink, directory, output_path,
+    result = run_helper(helper, nvjitlink, target_sm, directory, output_path,
                         manifest_path, verbose, compile_options,
                         info_path, error_path,
                         info_log, info_log_capacity, error_log,
@@ -745,7 +755,7 @@ nvk_ptx_link_memory_with_options(const nvk_ptx_link_input *inputs,
     if (result != NVK_PTX_SUCCESS)
         goto done;
 
-    if (read_cubin(output_path, image_out, image_size_out, error_log,
+    if (read_cubin(output_path, target_sm, image_out, image_size_out, error_log,
                    error_log_capacity) != 0)
         result = NVK_PTX_INVALID_SOURCE;
 
@@ -787,22 +797,9 @@ done:
 }
 
 int
-nvk_ptx_compile_memory(const char *source,
-                       size_t source_size,
-                       uint32_t embedded_version,
-                       uint8_t **image,
-                       size_t *image_size,
-                       char *error,
-                       size_t error_capacity)
-{
-    return nvk_ptx_compile_memory_with_options(
-        source, source_size, embedded_version, NULL, image, image_size,
-        error, error_capacity);
-}
-
-int
 nvk_ptx_compile_memory_with_options(
     const char *source, size_t source_size, uint32_t embedded_version,
+    unsigned target_sm,
     const nvk_ptx_compile_options *options,
     uint8_t **image, size_t *image_size, char *error, size_t error_capacity)
 {
@@ -848,14 +845,14 @@ nvk_ptx_compile_memory_with_options(
     char *info_log = verbose ? options->info_log : NULL;
     size_t info_log_capacity = verbose ? options->info_log_capacity : 0;
     int result = nvk_ptx_link_memory_with_options(
-        &input, 1, verbose, options, image, image_size,
+        &input, 1, target_sm, verbose, options, image, image_size,
         NULL, info_log, info_log_capacity, error, error_capacity);
     free(terminated_source);
     return result;
 }
 
 int
-nvk_ptx_compile_file(const char *path,
+nvk_ptx_compile_file(const char *path, unsigned target_sm,
                      uint8_t **image,
                      size_t *image_size,
                      char *error,
@@ -871,8 +868,8 @@ nvk_ptx_compile_file(const char *path,
                                    error, error_capacity);
     if (result != NVK_PTX_SUCCESS)
         return result;
-    result = nvk_ptx_compile_memory((const char *)source, source_size, 0,
-                                    image, image_size, error, error_capacity);
+    result = nvk_ptx_compile_memory_with_options((const char *)source, source_size,
+        0, target_sm, NULL, image, image_size, error, error_capacity);
     free(source);
     return result;
 }

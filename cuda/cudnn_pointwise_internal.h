@@ -13,5 +13,8 @@ cudnnStatus_t nvk_cudnn_pointwise_execute(nvk_cudnn_pointwise_params *params,
 cudnnStatus_t nvk_cudnn_pointwise_predicate_prepare(void);
 cudnnStatus_t nvk_cudnn_pointwise_predicate_execute(
     nvk_cudnn_pointwise_predicate_params *params, cudaStream_t stream);
+cudnnStatus_t nvk_cudnn_rng_bernoulli_prepare(void);
+cudnnStatus_t nvk_cudnn_rng_bernoulli_execute(
+    nvk_cudnn_rng_bernoulli_params *params, cudaStream_t stream);
 
 #endif

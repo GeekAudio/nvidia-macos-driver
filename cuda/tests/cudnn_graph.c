@@ -134,7 +134,7 @@ static cudnnBackendDescriptor_t make_tensor_typed(
 {
     cudnnBackendDescriptor_t tensor = NULL;
     bool virtual_flag = is_virtual;
-    if (rank < 2 || rank > 8)
+    if (rank < 1 || rank > 8)
         return NULL;
     if (create_descriptor(resources, CUDNN_BACKEND_TENSOR_DESCRIPTOR,
                           &tensor) != CUDNN_STATUS_SUCCESS)
@@ -4441,6 +4441,288 @@ cleanup:
     return passed;
 }
 
+static uint32_t rng_mul_hi(uint32_t left, uint32_t right, uint32_t *low)
+{
+    const uint64_t product = (uint64_t)left * (uint64_t)right;
+    *low = (uint32_t)product;
+    return (uint32_t)(product >> 32);
+}
+
+static uint32_t rng_philox_word(uint64_t counter, uint64_t seed,
+                                unsigned lane)
+{
+    uint32_t c0 = (uint32_t)counter;
+    uint32_t c1 = (uint32_t)(counter >> 32);
+    uint32_t c2 = 0;
+    uint32_t c3 = 0;
+    uint32_t key0 = (uint32_t)seed;
+    uint32_t key1 = (uint32_t)(seed >> 32);
+    for (unsigned round = 0; round < 10; ++round) {
+        uint32_t lo0, lo1;
+        const uint32_t hi0 = rng_mul_hi(UINT32_C(0xd2511f53), c0, &lo0);
+        const uint32_t hi1 = rng_mul_hi(UINT32_C(0xcd9e8d57), c2, &lo1);
+        const uint32_t n0 = hi1 ^ c1 ^ key0;
+        const uint32_t n1 = lo1;
+        const uint32_t n2 = hi0 ^ c3 ^ key1;
+        const uint32_t n3 = lo0;
+        c0 = n0;
+        c1 = n1;
+        c2 = n2;
+        c3 = n3;
+        key0 += UINT32_C(0x9e3779b9);
+        key1 += UINT32_C(0xbb67ae85);
+    }
+    const uint32_t words[4] = {c0, c1, c2, c3};
+    return words[lane & 3u];
+}
+
+static int compare_rng_output(const float *storage, const float *expected,
+                              size_t span, size_t inner_stride,
+                              float guard, float padding)
+{
+    if (storage[0] != guard || storage[span + 1] != guard) {
+        fprintf(stderr, "cuDNN Backend RNG changed an output guard\n");
+        return 0;
+    }
+    for (size_t offset = 0; offset < span; ++offset) {
+        const size_t row = offset / inner_stride;
+        const size_t column = offset % inner_stride;
+        const bool logical = row < 3 && column < 9;
+        const float want = logical ? expected[row * 9 + column] : padding;
+        if (storage[offset + 1] != want) {
+            fprintf(stderr,
+                    "cuDNN Backend RNG mismatch at output offset %zu: expected %.1f, got %.1f\n",
+                    offset, want, storage[offset + 1]);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int run_backend_rng_bernoulli(bool immediate_seed)
+{
+    enum {
+        kRows = 3,
+        kColumns = 9,
+        kRowStride = 16,
+        kOutputSpan = (kRows - 1) * kRowStride + kColumns,
+        kOutputStorage = kOutputSpan + 2
+    };
+    const int64_t scalar_dimensions[4] = {1, 1, 1, 1};
+    const int64_t scalar_strides[4] = {16, 8, 4, 1};
+    const int64_t output_dimensions[4] = {1, 1, kRows, kColumns};
+    const int64_t output_strides[4] = {kRows * kRowStride, kRows * kRowStride,
+                                       kRowStride, 1};
+    const int64_t alignment = sizeof(int64_t);
+    const int64_t float_alignment = sizeof(float);
+    const int64_t seed_uid = 901;
+    const int64_t offset_uid = 903;
+    const int64_t output_uid = 905;
+    const cudnnDataType_t int64_type = CUDNN_DATA_INT64;
+    const cudnnDataType_t float_type = CUDNN_DATA_FLOAT;
+    const cudnnRngDistribution_t distribution = CUDNN_RNG_DISTRIBUTION_BERNOULLI;
+    const double keep_probability = 0.75;
+    const int64_t seed = INT64_C(0x123456789abcdef0);
+    const int64_t offset_values[] = {13, 37};
+    const uint32_t threshold = UINT32_C(0x40000000);
+    const float guard = -501.25f;
+    const float padding = 631.5f;
+
+    GraphResources resources = {0};
+    cudnnHandle_t handle = NULL;
+    cudaStream_t stream = NULL;
+    cudnnBackendDescriptor_t seed_tensor = NULL, offset_tensor = NULL;
+    cudnnBackendDescriptor_t output_tensor = NULL, rng_descriptor = NULL;
+    cudnnBackendDescriptor_t rng_operation = NULL, graph = NULL, plan = NULL;
+    cudnnBackendDescriptor_t pack = NULL;
+    cudaGraph_t captured = NULL;
+    cudaGraphExec_t executable = NULL;
+    void *workspace = NULL;
+    void *device_seed = NULL, *device_offset = NULL, *device_output = NULL;
+    size_t workspace_size = 0;
+    bool capture_active = false;
+    float actual[kOutputStorage];
+    float first_replay[kOutputStorage];
+    float repeated[kOutputStorage];
+    float expected[kRows * kColumns];
+    unsigned char masks[2][kRows * kColumns];
+    int passed = 0;
+
+    for (size_t pass = 0; pass < 2; ++pass) {
+        size_t logical = 0;
+        for (size_t row = 0; row < kRows; ++row) {
+            for (size_t column = 0; column < kColumns; ++column) {
+                const uint64_t draw = (uint64_t)offset_values[pass] + logical;
+                const uint32_t value = rng_philox_word(draw >> 2, (uint64_t)seed,
+                                                       (unsigned)(draw & 3u));
+                masks[pass][logical] = value >= threshold;
+                ++logical;
+            }
+        }
+    }
+    if (memcmp(masks[0], masks[1], sizeof(masks[0])) == 0) {
+        fprintf(stderr, "CPU Philox reference offsets unexpectedly produced identical masks\n");
+        goto cleanup;
+    }
+
+    CHECK_CUDNN(cudnnCreate(&handle));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CHECK_CUDNN(cudnnSetStream(handle, stream));
+    if (!immediate_seed)
+        seed_tensor = make_tensor_typed(&resources, seed_uid, scalar_dimensions,
+                                        scalar_strides, 4, false, int64_type, alignment);
+    offset_tensor = make_tensor_typed(&resources, offset_uid, scalar_dimensions,
+                                      scalar_strides, 1, false, int64_type, alignment);
+    output_tensor = make_tensor_typed(&resources, output_uid, output_dimensions,
+                                      output_strides, 4, false, float_type,
+                                      float_alignment);
+    if ((!immediate_seed && !seed_tensor) || !offset_tensor || !output_tensor) {
+        fprintf(stderr, "could not create cuDNN Backend RNG tensors\n");
+        goto cleanup;
+    }
+
+    CHECK_CUDNN(create_descriptor(&resources, CUDNN_BACKEND_RNG_DESCRIPTOR,
+                                  &rng_descriptor));
+    double inactive_parameter = -1.0;
+    SET_ATTRIBUTE(rng_descriptor, CUDNN_ATTR_RNG_DISTRIBUTION,
+                  CUDNN_TYPE_RNG_DISTRIBUTION, 1, &distribution);
+    const cudnnBackendAttributeName_t distribution_attributes[] = {
+        CUDNN_ATTR_RNG_NORMAL_DIST_MEAN,
+        CUDNN_ATTR_RNG_NORMAL_DIST_STANDARD_DEVIATION,
+        CUDNN_ATTR_RNG_UNIFORM_DIST_MAXIMUM,
+        CUDNN_ATTR_RNG_UNIFORM_DIST_MINIMUM,
+        CUDNN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY};
+    const double distribution_values[] = {
+        inactive_parameter, inactive_parameter, inactive_parameter,
+        inactive_parameter, keep_probability};
+    for (size_t index = 0; index < sizeof(distribution_attributes) /
+                                      sizeof(distribution_attributes[0]); ++index)
+        SET_ATTRIBUTE(rng_descriptor, distribution_attributes[index],
+                      CUDNN_TYPE_DOUBLE, 1, &distribution_values[index]);
+    FINALIZE(rng_descriptor);
+
+    CHECK_CUDNN(create_descriptor(&resources, CUDNN_BACKEND_OPERATION_RNG_DESCRIPTOR,
+                                  &rng_operation));
+    SET_ATTRIBUTE(rng_operation, CUDNN_ATTR_OPERATION_RNG_YDESC,
+                  CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &output_tensor);
+    SET_ATTRIBUTE(rng_operation, CUDNN_ATTR_OPERATION_RNG_DESC,
+                  CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &rng_descriptor);
+    SET_ATTRIBUTE(rng_operation, CUDNN_ATTR_OPERATION_RNG_OFFSET_DESC,
+                  CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &offset_tensor);
+    if (immediate_seed) {
+        SET_ATTRIBUTE(rng_operation, CUDNN_ATTR_OPERATION_RNG_SEED,
+                      CUDNN_TYPE_INT64, 1, &seed);
+    } else {
+        SET_ATTRIBUTE(rng_operation, CUDNN_ATTR_OPERATION_RNG_SEED,
+                      CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &seed_tensor);
+    }
+    FINALIZE(rng_operation);
+
+    CHECK_CUDNN(create_descriptor(&resources, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR,
+                                  &graph));
+    SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_OPS,
+                  CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &rng_operation);
+    SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_HANDLE,
+                  CUDNN_TYPE_HANDLE, 1, &handle);
+    FINALIZE(graph);
+    CHECK_CUDNN(create_engine_zero_plan(&resources, handle, graph, &plan,
+                                        &workspace_size));
+    if (workspace_size && cudaMalloc(&workspace, workspace_size) != cudaSuccess)
+        goto cleanup;
+
+    if (!immediate_seed) {
+        CHECK_CUDA(cudaMalloc(&device_seed, sizeof(seed)));
+        CHECK_CUDA(cudaMemcpy(device_seed, &seed, sizeof(seed), cudaMemcpyHostToDevice));
+    }
+    CHECK_CUDA(cudaMalloc(&device_offset, sizeof(offset_values[0])));
+    CHECK_CUDA(cudaMalloc(&device_output, sizeof(actual)));
+    CHECK_CUDA(cudaMemcpy(device_offset, &offset_values[0], sizeof(offset_values[0]),
+                          cudaMemcpyHostToDevice));
+    for (size_t index = 0; index < kOutputStorage; ++index)
+        actual[index] = index == 0 || index == kOutputStorage - 1 ? guard : padding;
+    CHECK_CUDA(cudaMemcpy(device_output, actual, sizeof(actual), cudaMemcpyHostToDevice));
+    const int64_t uids[3] = {seed_uid, offset_uid, output_uid};
+    void *pointers[3] = {device_seed, device_offset,
+                         (float *)device_output + 1};
+    const size_t first_binding = immediate_seed ? 1 : 0;
+    CHECK_CUDNN(create_graph_variant_pack(&resources, uids + first_binding,
+                                          pointers + first_binding, 3 - first_binding,
+                                          workspace, &pack));
+
+    /* Prepare and allocate driver state before beginning CUDA graph capture. */
+    CHECK_CUDNN(cudnnBackendExecute(handle, plan, pack));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK_CUDA(cudaMemcpy((float *)device_output + 1, actual + 1,
+                          kOutputSpan * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    capture_active = true;
+    CHECK_CUDNN(cudnnBackendExecute(handle, plan, pack));
+    CHECK_CUDA(cudaStreamEndCapture(stream, &captured));
+    capture_active = false;
+    CHECK_CUDA(cudaGraphInstantiateWithFlags(&executable, captured, 0));
+
+    CHECK_CUDA(cudaGraphLaunch(executable, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK_CUDA(cudaMemcpy(actual, device_output, sizeof(actual), cudaMemcpyDeviceToHost));
+    for (size_t index = 0; index < kRows * kColumns; ++index)
+        expected[index] = masks[0][index] ? 1.0f : 0.0f;
+    if (!compare_rng_output(actual, expected, kOutputSpan, kRowStride,
+                            guard, padding))
+        goto cleanup;
+    memcpy(first_replay, actual, sizeof(actual));
+
+    CHECK_CUDA(cudaGraphLaunch(executable, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK_CUDA(cudaMemcpy(repeated, device_output, sizeof(repeated),
+                          cudaMemcpyDeviceToHost));
+    if (memcmp(first_replay, repeated, sizeof(first_replay)) != 0) {
+        fprintf(stderr, "cuDNN Backend RNG graph replay was not deterministic\n");
+        goto cleanup;
+    }
+
+    CHECK_CUDA(cudaMemcpyAsync(device_offset, &offset_values[1],
+                              sizeof(offset_values[1]), cudaMemcpyHostToDevice,
+                              stream));
+    CHECK_CUDA(cudaGraphLaunch(executable, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK_CUDA(cudaMemcpy(actual, device_output, sizeof(actual), cudaMemcpyDeviceToHost));
+    for (size_t index = 0; index < kRows * kColumns; ++index)
+        expected[index] = masks[1][index] ? 1.0f : 0.0f;
+    if (!compare_rng_output(actual, expected, kOutputSpan, kRowStride,
+                            guard, padding))
+        goto cleanup;
+    printf("PASS cuDNN Backend Bernoulli RNG INT64 %s seed, device offset, Philox reference, pitched FP32 output and graph replay\n",
+           immediate_seed ? "immediate" : "device");
+    passed = 1;
+
+cleanup:
+    if (!passed)
+        fprintf(stderr, "cuDNN Backend Bernoulli RNG fixture failed\n");
+    if (capture_active && stream) {
+        cudaGraph_t incomplete = NULL;
+        if (cudaStreamEndCapture(stream, &incomplete) == cudaSuccess && incomplete)
+            (void)cudaGraphDestroy(incomplete);
+    }
+    if (executable)
+        (void)cudaGraphExecDestroy(executable);
+    if (captured)
+        (void)cudaGraphDestroy(captured);
+    if (device_output)
+        (void)cudaFree(device_output);
+    if (device_offset)
+        (void)cudaFree(device_offset);
+    if (device_seed)
+        (void)cudaFree(device_seed);
+    if (workspace)
+        (void)cudaFree(workspace);
+    destroy_descriptors(&resources);
+    if (handle)
+        (void)cudnnDestroy(handle);
+    if (stream)
+        (void)cudaStreamDestroy(stream);
+    return passed;
+}
+
 int main(void)
 {
     const cudnnDataType_t conv_types[] = {CUDNN_DATA_FLOAT, CUDNN_DATA_HALF, CUDNN_DATA_BFLOAT16};
@@ -4541,7 +4823,9 @@ int main(void)
         !run_matmul_case(&rank3_interleaved_output,
                          &rank3_interleaved_uids, false) ||
         !run_matmul_case(&rank4_matmul_bias_relu, &rank4_uids, false) ||
-        !run_pointwise_index_compare_select())
+        !run_pointwise_index_compare_select() ||
+        !run_backend_rng_bernoulli(false) ||
+        !run_backend_rng_bernoulli(true))
         return EXIT_FAILURE;
     return EXIT_SUCCESS;
 }

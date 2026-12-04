@@ -22,6 +22,7 @@ struct PointwiseModuleCache {
   CUfunction strided_function;
   CUfunction host_value_function;
   CUfunction predicate_function;
+  CUfunction bernoulli_function;
   uint32_t max_grid_x;
   struct PointwiseModuleCache *next;
 };
@@ -277,6 +278,36 @@ static cudnnStatus_t launch_pointwise(const struct PointwiseModuleCache *entry,
   return map_driver_error(cuLaunchKernel(
       function, (unsigned int)blocks, 1, 1, POINTWISE_BLOCK_SIZE, 1, 1,
       0, (CUstream)stream, parameters, NULL));
+}
+
+static cudnnStatus_t prepare_bernoulli_kernel(struct PointwiseModuleCache **entry)
+{
+  cudnnStatus_t status = ensure_kernel(entry);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  return load_packed_kernel((*entry)->module, "nvk_cudnn_rng_bernoulli_v1",
+                            sizeof(nvk_cudnn_rng_bernoulli_params),
+                            &(*entry)->bernoulli_function);
+}
+
+cudnnStatus_t nvk_cudnn_rng_bernoulli_prepare(void)
+{
+  struct PointwiseModuleCache *entry = NULL;
+  return prepare_bernoulli_kernel(&entry);
+}
+
+cudnnStatus_t nvk_cudnn_rng_bernoulli_execute(
+    nvk_cudnn_rng_bernoulli_params *p, cudaStream_t stream)
+{
+  if (!p || !p->y || !p->offset ||
+      (!(p->flags & NVK_CUDNN_RNG_SEED_IMMEDIATE) && !p->seed))
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  struct PointwiseModuleCache *entry = NULL;
+  cudnnStatus_t status = prepare_bernoulli_kernel(&entry);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  void *parameters[] = {p};
+  return launch_pointwise(entry, entry->bernoulli_function, p->count, parameters, stream);
 }
 
 cudnnStatus_t nvk_cudnn_pointwise_predicate_execute(

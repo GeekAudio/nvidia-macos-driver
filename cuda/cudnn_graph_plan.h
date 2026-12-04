@@ -28,7 +28,8 @@ typedef enum nvk_cudnn_graph_op_kind {
     NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD = 12,
     NVK_CUDNN_GRAPH_SDPA_FORWARD = 13,
     NVK_CUDNN_GRAPH_SDPA_BACKWARD = 14,
-    NVK_CUDNN_GRAPH_REDUCTION = 15
+    NVK_CUDNN_GRAPH_REDUCTION = 15,
+    NVK_CUDNN_GRAPH_RNG = 16
 } nvk_cudnn_graph_op_kind;
 
 typedef struct nvk_cudnn_tensor_view {
@@ -144,6 +145,9 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_tensor_view sdpa_dropout_seed, sdpa_dropout_offset, sdpa_dropout_dump;
     nvk_cudnn_tensor_view sdpa_composite_dropout_scale;
     float sdpa_dropout_probability;
+    double rng_keep_probability;
+    uint64_t rng_seed;
+    bool rng_seed_immediate;
 
     nvk_cudnn_convolution_view convolution;
     nvk_cudnn_matmul_view matmul;

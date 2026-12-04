@@ -82,7 +82,10 @@ typedef struct prepared_graph_node {
   cudnnFilterDescriptor_t w;
   cudnnFilterDescriptor_t dw;
   cudnnConvolutionDescriptor_t convolution;
-  pointwise_arguments pointwise;
+  union {
+    pointwise_arguments pointwise;
+    nvk_cudnn_rng_bernoulli_params rng;
+  };
   matmul_arguments matmul;
   union {
     nvk_cudnn_sdpa_forward_params sdpa_forward;
@@ -580,6 +583,13 @@ static cudnnStatus_t prepare_sdpa_band(const nvk_cudnn_sdpa_band_view *view,
   return CUDNN_STATUS_SUCCESS;
 }
 
+static float sdpa_keep_probability(const nvk_cudnn_graph_node_view *node)
+{
+  return node->sdpa_composite_dropout_scale.present
+             ? (float)node->rng_keep_probability
+             : 1.0f - node->sdpa_dropout_probability;
+}
+
 static cudnnStatus_t prepare_sdpa_arguments(const nvk_cudnn_graph_node_view *node,
                                    const graph_tensor_binding *bindings, size_t count,
                                    nvk_cudnn_sdpa_forward_params *params)
@@ -619,7 +629,7 @@ static cudnnStatus_t prepare_sdpa_arguments(const nvk_cudnn_graph_node_view *nod
   params->qk_depth = (uint32_t)node->x.dimensions[3];
   params->value_depth = (uint32_t)node->w.dimensions[3];
   params->stats_log2 = node->sdpa_stats_log2;
-  const float keep = 1.0f - node->sdpa_dropout_probability;
+  const float keep = sdpa_keep_probability(node);
   params->dropout.inverse_keep = keep > 0.0f ? 1.0f / keep : 0.0f;
   if (keep > 0.0f)
     params->dropout.threshold = (uint32_t)((1.0 - (double)keep) * 4294967296.0);
@@ -658,7 +668,7 @@ static cudnnStatus_t prepare_sdpa_backward_arguments(
     for (size_t d = 0; d < 4; ++d)
       params->strides[role][d] = (uint64_t)tensor->strides[d];
   }
-  const float keep = 1.0f - node->sdpa_dropout_probability;
+  const float keep = sdpa_keep_probability(node);
   if (node->sdpa_composite_one.present &&
       resolve_host_scalar(bindings, count, &node->sdpa_composite_one) != keep)
     return CUDNN_STATUS_NOT_SUPPORTED;
@@ -1086,6 +1096,48 @@ static cudnnStatus_t validate_pointwise_grid(uint64_t items)
   if (max_grid_x <= 0 || (items + 127u) / 128u > (uint64_t)max_grid_x)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
   return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t make_rng_arguments(const nvk_cudnn_graph_node_view *node,
+                                        nvk_cudnn_rng_bernoulli_params *p)
+{
+  const nvk_cudnn_tensor_view *output = &node->y;
+  const int leading = 5 - output->rank;
+  uint64_t count = 1;
+  for (int axis = 0; axis < 5; ++axis) {
+    p->dimensions[axis] = 1;
+    if (axis < leading)
+      continue;
+    const int64_t dim = output->dimensions[axis - leading];
+    const int64_t stride = output->strides[axis - leading];
+    if (dim <= 0 || (uint64_t)dim > UINT32_MAX / count ||
+        (dim > 1 && (stride <= 0 || stride > UINT32_MAX)))
+      return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    p->dimensions[axis] = (uint32_t)dim;
+    p->strides[axis] = dim > 1 ? (uint32_t)stride : 0;
+    count *= (uint64_t)dim;
+  }
+  p->count = (uint32_t)count;
+  p->y_type = pointwise_storage(output->data_type);
+  if (p->y_type == UINT32_MAX)
+    return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+  if (node->sdpa_dropout_seed.data_type == CUDNN_DATA_INT32)
+    p->flags |= NVK_CUDNN_RNG_SEED_INT32;
+  if (node->sdpa_dropout_offset.data_type == CUDNN_DATA_INT32)
+    p->flags |= NVK_CUDNN_RNG_OFFSET_INT32;
+  if (node->rng_seed_immediate) {
+    p->seed = node->rng_seed;
+    p->flags |= NVK_CUDNN_RNG_SEED_IMMEDIATE;
+  }
+  // Frontend versions can evaluate the forward and backward keep probability
+  // at different precisions. Round both to the FP32 used by the SDPA kernels.
+  const float keep = (float)node->rng_keep_probability;
+  const double cutoff = (1.0 - (double)keep) * 0x1p32;
+  if (cutoff >= 0x1p32)
+    p->flags |= NVK_CUDNN_RNG_ALWAYS_ZERO;
+  else
+    p->threshold = (uint32_t)cutoff;
+  return validate_pointwise_grid(count);
 }
 
 static cudnnStatus_t make_pointwise_predicate_arguments(
@@ -1727,6 +1779,13 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
       return nvk_cudnn_pointwise_predicate_prepare();
     return nvk_cudnn_pointwise_prepare(prepared->pointwise.strided,
                                       prepared->pointwise.host_value);
+  case NVK_CUDNN_GRAPH_RNG:
+    if (node->workspace_size != 0)
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    status = make_rng_arguments(node, &prepared->rng);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+    return nvk_cudnn_rng_bernoulli_prepare();
   case NVK_CUDNN_GRAPH_REDUCTION:
     return node->workspace_size == 0 ? CUDNN_STATUS_SUCCESS
                                      : CUDNN_STATUS_NOT_SUPPORTED;
@@ -2028,6 +2087,14 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
     p.b = values[1];
     p.z = output;
     return nvk_cudnn_pointwise_execute(&p, prepared->pointwise.strided, stream);
+  }
+  case NVK_CUDNN_GRAPH_RNG: {
+    nvk_cudnn_rng_bernoulli_params p = prepared->rng;
+    if (!(p.flags & NVK_CUDNN_RNG_SEED_IMMEDIATE))
+      p.seed = (uintptr_t)resolve_tensor(bindings, binding_count, &node->sdpa_dropout_seed);
+    p.offset = (uintptr_t)resolve_tensor(bindings, binding_count, &node->sdpa_dropout_offset);
+    p.y = (uintptr_t)resolve_tensor(bindings, binding_count, &node->y);
+    return nvk_cudnn_rng_bernoulli_execute(&p, stream);
   }
   case NVK_CUDNN_GRAPH_RESAMPLE_FORWARD:
   case NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD:

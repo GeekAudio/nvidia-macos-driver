@@ -466,6 +466,13 @@ broadcast packed predicates, matching FP32, FP16 or BF16 device tensor
 storage, and FP32 host scalar operands.
 [NVIDIA cuDNN Backend graph documentation](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.6.0/developer/graph-api.html)
 
+The Backend RNG operation generates Bernoulli masks in strided rank-1 through
+rank-5 FP32 tensors. It accepts an INT64 descriptor seed value or an INT32/INT64
+device seed and reads the INT32/INT64 device offset on each launch. The RTX 3080
+fixture verifies a CPU Philox reference, pitched output guards and CUDA Graph
+replay after updating the device offset.
+[Backend RNG test](tests/cudnn_graph.c) · [NVIDIA RNG descriptor contract](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.0/api/cudnn-graph-library.html#cudnn-backend-operation-rng-descriptor)
+
 On the RTX 3080, NVIDIA cuDNN Frontend v1.33.0 validated 216 FP32 forward and
 gradient results from FP16 or BF16 convolution inputs in 2D and 3D. Four more
 Frontend graphs captured convolution, FP32 bias ADD, broadcast MUL and ReLU
@@ -1568,6 +1575,11 @@ pass-by-value scaling, FP32 reductions and pointwise operations. Causal attentio
 uses row and column coordinates, a packed integer comparison predicate and
 binary selection to apply the mask. FP16 and BF16 inference and training match
 a CPU FP32 reference for causal and noncausal attention, including dQ/dK/dV.
+Dropout training also matches FP32 forward and gradient references in eager
+execution and CUDA Graph replay. The reference infers each keep mask from
+attention over an identity value matrix, then checks the gradients for that
+mask. Reseeding reproduces masks and outputs, while advancing the CUDA generator
+offset changes both.
 PyTorch's math backend also matches both CPU references in the same two formats.
 [Build and test](tests/pytorch-toolchain/README.md)
 

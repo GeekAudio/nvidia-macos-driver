@@ -205,6 +205,135 @@ def check_sdpa(backend, dtype, causal, training):
           f"CPU FP32 reference, {value_count} RTX values")
 
 
+def check_cudnn_sdpa_dropout(dtype, causal, *, capture=False, dropout_probability=0.25):
+    keep_scale = 1.0 / (1.0 - dropout_probability)
+    seed = 417
+    dimensions = (1, 2, 64, 64)
+    generator = torch.Generator().manual_seed(97)
+    query_cpu = (torch.randn(dimensions, generator=generator) * 0.25).to(dtype)
+    key_cpu = (torch.randn(dimensions, generator=generator) * 0.25).to(dtype)
+    value_cpu = (torch.eye(64).reshape(1, 1, 64, 64)
+                 .expand(dimensions).contiguous().to(dtype))
+    gradient_cpu = (torch.randn(dimensions, generator=generator) * 0.25).to(dtype)
+    query_device, key_device, value_device = (
+        tensor.cuda() for tensor in (query_cpu, key_cpu, value_cpu)
+    )
+    gradient_device = gradient_cpu.cuda()
+
+    reference_query, reference_key, reference_value = (
+        tensor.float().requires_grad_()
+        for tensor in (query_cpu, key_cpu, value_cpu)
+    )
+    scores = torch.matmul(reference_query, reference_key.transpose(-2, -1)) * (64 ** -0.5)
+    valid = torch.ones((64, 64), dtype=torch.bool)
+    if causal:
+        valid = valid.tril()
+        scores = scores.masked_fill(~valid, float("-inf"))
+    probabilities = torch.softmax(scores, dim=-1)
+    valid = valid.reshape(1, 1, 64, 64).expand_as(probabilities)
+
+    def infer_mask(output):
+        gain = torch.zeros_like(output)
+        gain[valid] = output[valid] * (1.0 - dropout_probability) / probabilities[valid]
+        if not torch.isfinite(gain[valid]).all():
+            raise RuntimeError("CUDNN_ATTENTION dropout output has a non-finite keep ratio")
+        keep_mask = (gain > 0.5) & valid
+        torch.testing.assert_close(gain[valid], keep_mask[valid].float(),
+                                   atol=0.12, rtol=0.12)
+        if not keep_mask.any() or keep_mask.sum() == valid.sum():
+            raise RuntimeError("CUDNN_ATTENTION dropout did not produce kept and dropped entries")
+        if torch.count_nonzero(output[~valid]) != 0:
+            raise RuntimeError("CUDNN_ATTENTION dropout changed a causally masked entry")
+        return keep_mask
+
+    def run_training_cuda():
+        inputs = tuple(tensor.detach().requires_grad_()
+                       for tensor in (query_device, key_device, value_device))
+        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+            output = scaled_dot_product_attention(
+                *inputs, is_causal=causal, dropout_p=dropout_probability
+            )
+            gradients = torch.autograd.grad(output, inputs, gradient_device)
+        if not all(result.is_cuda for result in (output, *gradients)):
+            raise RuntimeError("CUDNN_ATTENTION dropout returned a non-CUDA result")
+        return output, gradients
+
+    def read_training_result(output, gradients):
+        output_cpu = output.detach().float().cpu()
+        gradients_cpu = tuple(gradient.detach().float().cpu() for gradient in gradients)
+        return output_cpu, gradients_cpu, infer_mask(output_cpu)
+
+    device = torch.cuda.current_device()
+    cuda_generator = torch.cuda.default_generators[device]
+    with torch.random.fork_rng(devices=[device]):
+        graph = None
+        if capture:
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                run_training_cuda()
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                captured_result = run_training_cuda()
+
+        def run_training_forward():
+            if graph is None:
+                return read_training_result(*run_training_cuda())
+            graph.replay()
+            return read_training_result(*captured_result)
+
+        torch.cuda.manual_seed(seed)
+        first_output, first_gradients, first_mask = run_training_forward()
+        expected_offset = probabilities.numel()
+        if cuda_generator.get_offset() != expected_offset:
+            raise RuntimeError("CUDNN_ATTENTION dropout reserved the wrong number of RNG values")
+        advanced_output, advanced_gradients, advanced_mask = run_training_forward()
+        if cuda_generator.get_offset() != 2 * expected_offset:
+            raise RuntimeError("CUDNN_ATTENTION dropout did not advance the RNG offset again")
+
+        torch.cuda.manual_seed(seed)
+        repeated_output, repeated_gradients, repeated_mask = run_training_forward()
+
+        torch.cuda.manual_seed(seed)
+        cuda_generator.set_offset(4)
+        shifted_output, shifted_gradients, shifted_mask = run_training_forward()
+
+    if torch.equal(first_mask, advanced_mask):
+        raise RuntimeError("Consecutive CUDNN_ATTENTION dropout calls reused a Philox mask")
+    if not torch.equal(first_mask, repeated_mask):
+        raise RuntimeError("Resetting the CUDA seed did not reproduce the cuDNN dropout mask")
+    if torch.equal(first_mask, shifted_mask):
+        raise RuntimeError("Advancing the CUDA generator did not change the cuDNN dropout mask")
+    if torch.equal(first_output, advanced_output) or torch.equal(first_output, shifted_output):
+        raise RuntimeError("Changed cuDNN dropout masks did not change the attention output")
+    tolerance = 2e-3 if dtype == torch.float16 else 1.5e-2
+    torch.testing.assert_close(repeated_output, first_output, atol=tolerance, rtol=tolerance)
+    for repeated, first in zip(repeated_gradients, first_gradients):
+        torch.testing.assert_close(repeated, first, atol=tolerance, rtol=tolerance)
+
+    gradient_tolerance = 3e-4 if dtype == torch.float16 else 2e-3
+    samples = ((first_output, first_gradients, first_mask),
+               (advanced_output, advanced_gradients, advanced_mask),
+               (shifted_output, shifted_gradients, shifted_mask))
+    for index, (output, gradients, mask) in enumerate(samples):
+        expected_output = (probabilities * mask.float() * keep_scale) @ reference_value
+        expected_gradients = torch.autograd.grad(
+            expected_output, (reference_query, reference_key, reference_value),
+            gradient_cpu.float(), retain_graph=index < len(samples) - 1)
+        torch.testing.assert_close(output, expected_output.detach(),
+                                   atol=tolerance, rtol=tolerance)
+        for actual, expected in zip(gradients, expected_gradients):
+            torch.testing.assert_close(actual, expected, atol=gradient_tolerance,
+                                       rtol=gradient_tolerance)
+
+    dtype_name = "fp16" if dtype == torch.float16 else "bf16"
+    causal_name = "causal" if causal else "noncausal"
+    execution = "CUDA Graph replay" if capture else "eager"
+    print(f"PASS PyTorch CUDNN_ATTENTION SDPA {dtype_name} {causal_name} dropout forward, "
+          f"dQ/dK/dV CPU oracle, seeded masks and generator advance ({execution})")
+
+
 def check_svd():
     a = torch.tensor([[2., 0., 1.], [-1., 3., 0.], [0., 1., 1.],
                       [2., 0., -1.], [0., 2., 3.], [1., -2., 0.]])
@@ -344,6 +473,15 @@ def main():
     )
     for name, dtype, causal, training in sdpa_cases:
         checks[name] = partial(check_sdpa, SDPBackend.CUDNN_ATTENTION, dtype, causal, training)
+    for name, dtype, causal in (
+        ("cudnn-sdpa-fp16-dropout", torch.float16, False),
+        ("cudnn-sdpa-fp16-dropout-causal", torch.float16, True),
+        ("cudnn-sdpa-bf16-dropout", torch.bfloat16, False),
+        ("cudnn-sdpa-bf16-dropout-causal", torch.bfloat16, True),
+    ):
+        checks[name] = partial(check_cudnn_sdpa_dropout, dtype, causal)
+        checks[f"{name}-capture"] = partial(
+            check_cudnn_sdpa_dropout, dtype, causal, capture=True, dropout_probability=0.27)
     for name, dtype in (("fp16", torch.float16), ("bf16", torch.bfloat16)):
         checks[f"math-sdpa-{name}"] = partial(check_sdpa, SDPBackend.MATH, dtype, False, True)
         checks[f"math-sdpa-{name}-causal"] = partial(check_sdpa, SDPBackend.MATH, dtype, True, True)
@@ -356,6 +494,10 @@ def main():
                      "solve", "cudnn-sdpa-fp16", "cudnn-sdpa-bf16", "cudnn-sdpa-fp16-training",
                      "cudnn-sdpa-bf16-training", "cudnn-sdpa-fp16-causal", "cudnn-sdpa-bf16-causal",
                      "cudnn-sdpa-fp16-training-causal", "cudnn-sdpa-bf16-training-causal",
+                     "cudnn-sdpa-fp16-dropout", "cudnn-sdpa-bf16-dropout",
+                     "cudnn-sdpa-fp16-dropout-causal", "cudnn-sdpa-bf16-dropout-causal",
+                     "cudnn-sdpa-fp16-dropout-capture", "cudnn-sdpa-bf16-dropout-capture",
+                     "cudnn-sdpa-fp16-dropout-causal-capture", "cudnn-sdpa-bf16-dropout-causal-capture",
                      "math-sdpa-fp16-causal", "math-sdpa-bf16-causal")
     for name in args.case or default_cases:
         checks[name]()

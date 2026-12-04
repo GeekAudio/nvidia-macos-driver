@@ -127,8 +127,8 @@ static bool descriptor_has_attribute(cudnnBackendDescriptorType_t type,
             name <= CUDNN_ATTR_OPERATION_SOFTMAX_SUM_EXP_DESC) ||
            name == CUDNN_ATTR_OPERATION_SOFTMAX_STATS_LOG2;
   case CUDNN_BACKEND_RNG_DESCRIPTOR:
-    return name == CUDNN_ATTR_RNG_DISTRIBUTION ||
-           name == CUDNN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY;
+    return name >= CUDNN_ATTR_RNG_DISTRIBUTION &&
+           name <= CUDNN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY;
   case CUDNN_BACKEND_OPERATION_RNG_DESCRIPTOR:
     return name >= CUDNN_ATTR_OPERATION_RNG_YDESC &&
            name <= CUDNN_ATTR_OPERATION_RNG_OFFSET_DESC;
@@ -196,6 +196,13 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   case CUDNN_ATTR_POINTWISE_MODE:
     schema->type = CUDNN_TYPE_POINTWISE_MODE;
     break;
+  case CUDNN_ATTR_RNG_NORMAL_DIST_MEAN:
+  case CUDNN_ATTR_RNG_NORMAL_DIST_STANDARD_DEVIATION:
+  case CUDNN_ATTR_RNG_UNIFORM_DIST_MAXIMUM:
+  case CUDNN_ATTR_RNG_UNIFORM_DIST_MINIMUM:
+  case CUDNN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY:
+    schema->type = CUDNN_TYPE_DOUBLE;
+    break;
   case CUDNN_ATTR_RNG_DISTRIBUTION:
     schema->type = CUDNN_TYPE_RNG_DISTRIBUTION;
     break;
@@ -239,7 +246,6 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   case CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_PROBABILITY:
     schema->type = CUDNN_TYPE_FLOAT;
     break;
-  case CUDNN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY:
   case CUDNN_ATTR_MATMUL_PADDING_VALUE:
     schema->type = CUDNN_TYPE_DOUBLE;
     break;
@@ -727,6 +733,28 @@ static nvk_cudnn_backend_attribute *find_attribute(
   return NULL;
 }
 
+static bool tensor_descriptor_is_scalar(
+    struct cudnnBackendDescriptorStruct *entry)
+{
+  if (!entry || entry->type != CUDNN_BACKEND_TENSOR_DESCRIPTOR)
+    return false;
+  nvk_cudnn_backend_attribute *dimensions =
+      find_attribute(entry, CUDNN_ATTR_TENSOR_DIMENSIONS);
+  nvk_cudnn_backend_attribute *strides =
+      find_attribute(entry, CUDNN_ATTR_TENSOR_STRIDES);
+  if (!dimensions || !strides || dimensions->type != CUDNN_TYPE_INT64 ||
+      strides->type != CUDNN_TYPE_INT64 || dimensions->count < 1 ||
+      dimensions->count != strides->count)
+    return false;
+  const int64_t *dimension_values = dimensions->values;
+  // Some Frontend graphs preserve the layout of an allocation with padding.
+  // Singleton axes still address just the first element at the supplied base.
+  for (int64_t index = 0; index < dimensions->count; ++index)
+    if (dimension_values[index] != 1)
+      return false;
+  return true;
+}
+
 cudnnStatus_t nvk_cudnn_backend_get_attribute_data(
     cudnnBackendDescriptor_t descriptor,
     cudnnBackendAttributeName_t attribute_name,
@@ -877,6 +905,8 @@ static cudnnStatus_t set_attribute(
     return CUDNN_STATUS_NOT_SUPPORTED;
   if (schema.type != attribute_type &&
       !(schema.type == CUDNN_TYPE_FRACTION && attribute_type == CUDNN_TYPE_INT64) &&
+      !(attribute_name == CUDNN_ATTR_OPERATION_RNG_SEED &&
+        attribute_type == CUDNN_TYPE_INT64) &&
       !(attribute_type == CUDNN_TYPE_DOUBLE &&
         attribute_accepts_double(attribute_name)))
     return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
@@ -1355,23 +1385,80 @@ static cudnnStatus_t validate_required_attributes(
     break;
   }
   case CUDNN_BACKEND_RNG_DESCRIPTOR: {
-    REQUIRE_ATTR(CUDNN_ATTR_RNG_DISTRIBUTION);
-    REQUIRE_ATTR(CUDNN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY);
-    const cudnnRngDistribution_t distribution = *(const cudnnRngDistribution_t *)
-        find_attribute(entry, CUDNN_ATTR_RNG_DISTRIBUTION)->values;
-    const double probability = *(const double *)
-        find_attribute(entry, CUDNN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY)->values;
-    if (distribution != CUDNN_RNG_DISTRIBUTION_BERNOULLI)
-      return CUDNN_STATUS_NOT_SUPPORTED;
-    if (!(probability >= 0.0 && probability <= 1.0))
+    nvk_cudnn_backend_attribute *distribution_attr =
+        find_attribute(entry, CUDNN_ATTR_RNG_DISTRIBUTION);
+    const cudnnRngDistribution_t distribution = distribution_attr
+        ? *(const cudnnRngDistribution_t *)distribution_attr->values
+        : CUDNN_RNG_DISTRIBUTION_BERNOULLI;
+    switch (distribution) {
+    case CUDNN_RNG_DISTRIBUTION_BERNOULLI: {
+      nvk_cudnn_backend_attribute *probability_attr =
+          find_attribute(entry, CUDNN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY);
+      if (!probability_attr)
+        return CUDNN_STATUS_BAD_PARAM;
+      const double probability = *(const double *)probability_attr->values;
+      if (!(probability >= 0.0 && probability <= 1.0))
+        return CUDNN_STATUS_BAD_PARAM;
+      break;
+    }
+    case CUDNN_RNG_DISTRIBUTION_NORMAL: {
+      nvk_cudnn_backend_attribute *mean_attr =
+          find_attribute(entry, CUDNN_ATTR_RNG_NORMAL_DIST_MEAN);
+      nvk_cudnn_backend_attribute *deviation_attr =
+          find_attribute(entry, CUDNN_ATTR_RNG_NORMAL_DIST_STANDARD_DEVIATION);
+      if (!mean_attr || !deviation_attr)
+        return CUDNN_STATUS_BAD_PARAM;
+      const double mean = *(const double *)mean_attr->values;
+      const double deviation = *(const double *)deviation_attr->values;
+      if (!isfinite(mean) || !isfinite(deviation) || deviation < 0.0)
+        return CUDNN_STATUS_BAD_PARAM;
+      break;
+    }
+    case CUDNN_RNG_DISTRIBUTION_UNIFORM: {
+      nvk_cudnn_backend_attribute *maximum_attr =
+          find_attribute(entry, CUDNN_ATTR_RNG_UNIFORM_DIST_MAXIMUM);
+      nvk_cudnn_backend_attribute *minimum_attr =
+          find_attribute(entry, CUDNN_ATTR_RNG_UNIFORM_DIST_MINIMUM);
+      if (!maximum_attr || !minimum_attr)
+        return CUDNN_STATUS_BAD_PARAM;
+      const double maximum = *(const double *)maximum_attr->values;
+      const double minimum = *(const double *)minimum_attr->values;
+      if (!isfinite(maximum) || !isfinite(minimum) || maximum < minimum)
+        return CUDNN_STATUS_BAD_PARAM;
+      break;
+    }
+    default:
       return CUDNN_STATUS_BAD_PARAM;
+    }
     break;
   }
   case CUDNN_BACKEND_OPERATION_RNG_DESCRIPTOR:
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_RNG_YDESC);
-    REQUIRE_ATTR(CUDNN_ATTR_OPERATION_RNG_SEED);
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_RNG_DESC);
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_RNG_OFFSET_DESC);
+    for (cudnnBackendAttributeName_t name = CUDNN_ATTR_OPERATION_RNG_YDESC;
+         name <= CUDNN_ATTR_OPERATION_RNG_OFFSET_DESC; ++name) {
+      nvk_cudnn_backend_attribute *attribute = find_attribute(entry, name);
+      if (name == CUDNN_ATTR_OPERATION_RNG_SEED &&
+          (!attribute || attribute->type == CUDNN_TYPE_INT64))
+        continue;
+      if (!attribute || attribute->type != CUDNN_TYPE_BACKEND_DESCRIPTOR)
+        return CUDNN_STATUS_BAD_PARAM;
+      cudnnBackendDescriptorType_t expected_type =
+          name == CUDNN_ATTR_OPERATION_RNG_DESC
+              ? CUDNN_BACKEND_RNG_DESCRIPTOR
+              : CUDNN_BACKEND_TENSOR_DESCRIPTOR;
+      cudnnBackendDescriptor_t child_handle =
+          *(cudnnBackendDescriptor_t *)attribute->values;
+      struct cudnnBackendDescriptorStruct *child = NULL;
+      if (nvk_cudnn_backend_lookup(child_handle, expected_type, false,
+                                   &child) != CUDNN_STATUS_SUCCESS)
+        return CUDNN_STATUS_BAD_PARAM;
+      if ((name == CUDNN_ATTR_OPERATION_RNG_SEED ||
+           name == CUDNN_ATTR_OPERATION_RNG_OFFSET_DESC) &&
+          !tensor_descriptor_is_scalar(child))
+        return CUDNN_STATUS_BAD_PARAM;
+    }
     break;
   case CUDNN_BACKEND_REDUCTION_DESCRIPTOR:
     REQUIRE_ATTR(CUDNN_ATTR_REDUCTION_OPERATOR);

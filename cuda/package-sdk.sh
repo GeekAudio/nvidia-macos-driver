@@ -2551,8 +2551,11 @@ verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_f32
 verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_strided_v3
 verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_strided_value_v1
 verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_predicate_v1
-verify_sha256 "$pointwise_fixture.ptx" 300c6fbca1aac79b31b5d132fa73219e34ce0a52bcd86f33679a76048f57d50f
-verify_sha256 "$pointwise_fixture.sm_86.cubin" 95351b0f48a7f7742d4c8f1945ab4f2d9f069dc45952fb11f32fdb9d5fb26de0
+verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_rng_bernoulli_v1
+verify_sha256 "$pointwise_fixture.cu" fc0e31014c0eafa06b3cb6f19d1ccf91973c392c36163413924eeced023a950f
+verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pointwise_abi.h" d8600e77308580e3d5e9cd9d834a316075e2898fde947a7473efde9b567c04c9
+verify_sha256 "$pointwise_fixture.ptx" 5723053e1840076b19b418db91a7b3e9a14d94ea5c7d6c916806f2bd4d65af29
+verify_sha256 "$pointwise_fixture.sm_86.cubin" a9ea3c817856db4d983ecf25281626ea0866c7a8ee97db5b6e03863ba6694357
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_pointwise_strided_v3 --parameter-size 160 \
     --ptx "$pointwise_fixture.ptx" --cubin "$pointwise_fixture.sm_86.cubin" ||
@@ -2565,6 +2568,10 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_pointwise_predicate_v1 --parameter-size 160 \
     --ptx "$pointwise_fixture.ptx" --cubin "$pointwise_fixture.sm_86.cubin" ||
     fail 'cuDNN packed predicate pointwise PTX/cubin ABI verification failed'
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_rng_bernoulli_v1 --parameter-size 80 \
+    --ptx "$pointwise_fixture.ptx" --cubin "$pointwise_fixture.sm_86.cubin" ||
+    fail 'cuDNN Bernoulli RNG PTX/cubin ABI verification failed'
 spmv_fixture="$REPO_ROOT/cuda/kernels/cusparse/spmv"
 verify_nvptx_fixture "$spmv_fixture.ptx" nvk_cusparse_spmv
 verify_sha256 "$spmv_fixture.ptx" 82712766492255a9ad974ef8c3ef6f86de72e2a50dd08f456492166fd2560181

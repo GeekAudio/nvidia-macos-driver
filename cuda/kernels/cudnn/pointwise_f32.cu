@@ -1,5 +1,6 @@
 #include "pointwise_abi.h"
 #include "../cublaslt/gemm_device_helpers.h"
+#include "../philox4x32.h"
 
 NVK_DEVICE_INLINE float pointwise_relu(float x, float lower, float upper,
                                       float slope, uint32_t propagate_nan)
@@ -434,4 +435,68 @@ extern "C" __global__ void nvk_cudnn_pointwise_predicate_v1(
             pointwise_select_store(p.b, b_offset, p.b_type, p.z, z_offset,
                                    p.z_type);
     }
+}
+
+NVK_DEVICE_INLINE uint64_t cudnn_rng_load_scalar(uint64_t address,
+                                                uint32_t int32_value)
+{
+    if (int32_value)
+        return (uint64_t)*(const int32_t *)(uintptr_t)address;
+    return *(const uint64_t *)(uintptr_t)address;
+}
+
+NVK_DEVICE_INLINE bool cudnn_rng_bernoulli_keep(
+    uint64_t seed, uint64_t offset, uint32_t logical_index,
+    uint32_t threshold, uint32_t flags)
+{
+    if (flags & NVK_CUDNN_RNG_ALWAYS_ZERO)
+        return false;
+    if (threshold == 0)
+        return true;
+
+    const uint64_t draw = offset + logical_index;
+    const nvk_philox_words words = nvk_philox4x32(draw >> 2, 0, seed);
+    uint32_t value;
+    switch (draw & 3u) {
+    case 0: value = words.x; break;
+    case 1: value = words.y; break;
+    case 2: value = words.z; break;
+    default: value = words.w; break;
+    }
+    return value >= threshold;
+}
+
+extern "C" __global__ void nvk_cudnn_rng_bernoulli_v1(
+    const nvk_cudnn_rng_bernoulli_params p)
+{
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    if (index >= p.count)
+        return;
+
+    uint64_t seed = p.seed;
+    if (!(p.flags & NVK_CUDNN_RNG_SEED_IMMEDIATE))
+        seed = cudnn_rng_load_scalar(p.seed, p.flags & NVK_CUDNN_RNG_SEED_INT32);
+    const uint64_t offset = p.offset
+                                ? cudnn_rng_load_scalar(
+                                      p.offset, p.flags & NVK_CUDNN_RNG_OFFSET_INT32)
+                                : 0;
+
+    uint32_t remainder = index;
+    uint64_t output_offset = 0;
+    #pragma unroll
+    for (int axis = 4; axis >= 0; --axis) {
+        const uint32_t dimension = p.dimensions[axis];
+        if (dimension == 0)
+            return;
+        const uint32_t coordinate = remainder % dimension;
+        remainder /= dimension;
+        output_offset += (uint64_t)coordinate * p.strides[axis];
+    }
+
+    const float value = cudnn_rng_bernoulli_keep(
+                            seed, offset, index, p.threshold, p.flags)
+                            ? 1.0f
+                            : 0.0f;
+    nvk_gemm_store(p.y, output_offset, p.y_type, value);
 }

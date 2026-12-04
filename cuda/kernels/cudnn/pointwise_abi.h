@@ -57,6 +57,22 @@ typedef struct nvk_cudnn_pointwise_predicate_params {
     uint32_t count, kind, axis, x_type, b_type, z_type;
 } nvk_cudnn_pointwise_predicate_params;
 
+enum {
+    NVK_CUDNN_RNG_SEED_INT32 = 1u,
+    NVK_CUDNN_RNG_OFFSET_INT32 = 2u,
+    NVK_CUDNN_RNG_SEED_IMMEDIATE = 4u,
+    NVK_CUDNN_RNG_ALWAYS_ZERO = 8u
+};
+
+/* Versioned ABI for a Bernoulli RNG graph node. Tensor dimensions are
+ * right-aligned to five axes and output strides are in elements. Device
+ * seed/offset values are one-element INT32 or INT64 tensors. */
+typedef struct nvk_cudnn_rng_bernoulli_params {
+    uint64_t seed, offset, y;
+    uint32_t dimensions[5], strides[5];
+    uint32_t count, y_type, threshold, flags;
+} nvk_cudnn_rng_bernoulli_params;
+
 #ifdef __cplusplus
 static_assert(sizeof(nvk_cudnn_pointwise_params) == 160, "cuDNN pointwise ABI size");
 static_assert(offsetof(nvk_cudnn_pointwise_params, count) == 104, "cuDNN pointwise ABI layout");
@@ -67,6 +83,10 @@ static_assert(sizeof(nvk_cudnn_pointwise_predicate_params) == 160, "cuDNN pointw
 static_assert(offsetof(nvk_cudnn_pointwise_predicate_params, dimensions) == 32, "cuDNN pointwise predicate dimensions layout");
 static_assert(offsetof(nvk_cudnn_pointwise_predicate_params, count) == 132, "cuDNN pointwise predicate count layout");
 static_assert(offsetof(nvk_cudnn_pointwise_predicate_params, z_type) == 152, "cuDNN pointwise predicate type layout");
+static_assert(sizeof(nvk_cudnn_rng_bernoulli_params) == 80, "cuDNN RNG ABI size");
+static_assert(offsetof(nvk_cudnn_rng_bernoulli_params, dimensions) == 24, "cuDNN RNG dimensions layout");
+static_assert(offsetof(nvk_cudnn_rng_bernoulli_params, count) == 64, "cuDNN RNG count layout");
+static_assert(offsetof(nvk_cudnn_rng_bernoulli_params, flags) == 76, "cuDNN RNG flags layout");
 #else
 _Static_assert(sizeof(nvk_cudnn_pointwise_params) == 160, "cuDNN pointwise ABI size");
 _Static_assert(offsetof(nvk_cudnn_pointwise_params, count) == 104, "cuDNN pointwise ABI layout");
@@ -77,6 +97,10 @@ _Static_assert(sizeof(nvk_cudnn_pointwise_predicate_params) == 160, "cuDNN point
 _Static_assert(offsetof(nvk_cudnn_pointwise_predicate_params, dimensions) == 32, "cuDNN pointwise predicate dimensions layout");
 _Static_assert(offsetof(nvk_cudnn_pointwise_predicate_params, count) == 132, "cuDNN pointwise predicate count layout");
 _Static_assert(offsetof(nvk_cudnn_pointwise_predicate_params, z_type) == 152, "cuDNN pointwise predicate type layout");
+_Static_assert(sizeof(nvk_cudnn_rng_bernoulli_params) == 80, "cuDNN RNG ABI size");
+_Static_assert(offsetof(nvk_cudnn_rng_bernoulli_params, dimensions) == 24, "cuDNN RNG dimensions layout");
+_Static_assert(offsetof(nvk_cudnn_rng_bernoulli_params, count) == 64, "cuDNN RNG count layout");
+_Static_assert(offsetof(nvk_cudnn_rng_bernoulli_params, flags) == 76, "cuDNN RNG flags layout");
 #endif
 
 #endif

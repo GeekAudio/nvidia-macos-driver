@@ -121,6 +121,11 @@ separate 160-byte parameter layout. A compare thread packs up to eight
 row-major results into one byte. Selection reads only the chosen data operand
 and preserves the original bits when the input and output use the same storage
 type. The entries share one sm_86 cubin and context-local module cache.
+The `nvk_cudnn_rng_bernoulli_v1` entry uses an 80-byte launch block to produce
+strided FP32, FP16 or BF16 0/1 values from device or immediate seeds and a
+device offset. Its Philox counter, word lane and comparison match the local
+SDPA dropout kernels. Rebuilding the pointwise image requires the shared device
+helper at `cuda/kernels/philox4x32.h`, included by the pointwise CUDA source.
 
 Rebuild with the same Clang, LLVM and nvJitLink used for convolution.
 
@@ -132,10 +137,11 @@ CLANG=clang LLC=llc ./cuda/kernels/cudnn/build_pointwise_ptx.sh
 
 | File | SHA-256 |
 | --- | --- |
-| `pointwise_f32.cu` | `9d0251e23947919d4b3401ed951358780e630412e5c7be24ed6756695fc6053f` |
-| `pointwise_abi.h` | `b5d6d42167b7b62e6081e0e727fbc55cdf7dbbdb7cc73a28f3116b3606677857` |
-| `pointwise_f32.ptx` | `300c6fbca1aac79b31b5d132fa73219e34ce0a52bcd86f33679a76048f57d50f` |
-| `pointwise_f32.sm_86.cubin` | `95351b0f48a7f7742d4c8f1945ab4f2d9f069dc45952fb11f32fdb9d5fb26de0` |
+| `cuda/kernels/philox4x32.h` | `6fcf360b96937075c35ba4cfb7f5267b0d0807822e18d34009e33d5d52c1bab6` |
+| `pointwise_f32.cu` | `fc0e31014c0eafa06b3cb6f19d1ccf91973c392c36163413924eeced023a950f` |
+| `pointwise_abi.h` | `d8600e77308580e3d5e9cd9d834a316075e2898fde947a7473efde9b567c04c9` |
+| `pointwise_f32.ptx` | `5723053e1840076b19b418db91a7b3e9a14d94ea5c7d6c916806f2bd4d65af29` |
+| `pointwise_f32.sm_86.cubin` | `a9ea3c817856db4d983ecf25281626ea0866c7a8ee97db5b6e03863ba6694357` |
 
 ## Legacy activation forward and backward
 

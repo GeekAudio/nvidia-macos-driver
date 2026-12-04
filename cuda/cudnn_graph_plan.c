@@ -343,6 +343,7 @@ static cudnnStatus_t read_tensor_internal(cudnnBackendDescriptor_t descriptor,
                                           bool index_tensor,
                                           bool allow_smaller_float,
                                           bool allow_packed_boolean,
+                                          bool allow_rank_one,
                                           nvk_cudnn_tensor_view *tensor)
 {
     struct cudnnBackendDescriptorStruct *entry = NULL;
@@ -383,7 +384,8 @@ static cudnnStatus_t read_tensor_internal(cudnnBackendDescriptor_t descriptor,
         return status;
     status = get_required_attribute(descriptor, CUDNN_ATTR_TENSOR_DIMENSIONS,
                                     CUDNN_TYPE_INT64, &values, &count);
-    if (status != CUDNN_STATUS_SUCCESS || count < (tensor->is_by_value ? 1 : 2) || count > 5)
+    if (status != CUDNN_STATUS_SUCCESS ||
+        count < (tensor->is_by_value || allow_rank_one ? 1 : 2) || count > 5)
         return CUDNN_STATUS_NOT_SUPPORTED;
     tensor->rank = (int)count;
     memcpy(tensor->dimensions, values, (size_t)count * sizeof(int64_t));
@@ -430,7 +432,7 @@ static cudnnStatus_t read_tensor(cudnnBackendDescriptor_t descriptor,
                                  nvk_cudnn_tensor_view *tensor)
 {
     return read_tensor_internal(descriptor, index_tensor, allow_smaller_float,
-                                false, tensor);
+                                false, false, tensor);
 }
 
 static bool tensor_metadata_equal(const nvk_cudnn_tensor_view *left,
@@ -1605,6 +1607,74 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
             return status;
         break;
     }
+    case CUDNN_BACKEND_OPERATION_RNG_DESCRIPTOR: {
+        cudnnBackendDescriptor_t rng_descriptor = NULL;
+        struct cudnnBackendDescriptorStruct *rng_entry = NULL;
+        const void *value = NULL;
+        int64_t count = 0;
+        node->view.op_kind = NVK_CUDNN_GRAPH_RNG;
+        status = get_one_descriptor(descriptor, CUDNN_ATTR_OPERATION_RNG_DESC,
+                                    &rng_descriptor);
+        if (status != CUDNN_STATUS_SUCCESS ||
+            nvk_cudnn_backend_lookup(rng_descriptor, CUDNN_BACKEND_RNG_DESCRIPTOR,
+                                     true, &rng_entry) != CUDNN_STATUS_SUCCESS ||
+            rng_entry->context != graph_context)
+            return CUDNN_STATUS_BAD_PARAM;
+        cudnnRngDistribution_t distribution = CUDNN_RNG_DISTRIBUTION_BERNOULLI;
+        status = nvk_cudnn_backend_get_attribute_data(
+            rng_descriptor, CUDNN_ATTR_RNG_DISTRIBUTION,
+            CUDNN_TYPE_RNG_DISTRIBUTION, &value, &count);
+        if (status == CUDNN_STATUS_SUCCESS) {
+            if (!value || count != 1)
+                return CUDNN_STATUS_BAD_PARAM;
+            distribution = *(const cudnnRngDistribution_t *)value;
+        } else if (status != CUDNN_STATUS_NOT_SUPPORTED) {
+            return status;
+        }
+        if (distribution != CUDNN_RNG_DISTRIBUTION_BERNOULLI)
+            return CUDNN_STATUS_NOT_SUPPORTED;
+        status = get_required_attribute(
+            rng_descriptor, CUDNN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY,
+            CUDNN_TYPE_DOUBLE, &value, &count);
+        if (status != CUDNN_STATUS_SUCCESS || count != 1)
+            return CUDNN_STATUS_BAD_PARAM;
+        node->view.rng_keep_probability = *(const double *)value;
+        if (!isfinite(node->view.rng_keep_probability) ||
+            node->view.rng_keep_probability < 0.0 ||
+            node->view.rng_keep_probability > 1.0)
+            return CUDNN_STATUS_BAD_PARAM;
+
+        /* Seed is either an immediate INT64 or a one element device tensor. */
+        status = nvk_cudnn_backend_get_attribute_data(
+            descriptor, CUDNN_ATTR_OPERATION_RNG_SEED, CUDNN_TYPE_INT64,
+            &value, &count);
+        if (status == CUDNN_STATUS_NOT_SUPPORTED) {
+            node->view.rng_seed_immediate = true;
+            node->view.rng_seed = 0;
+        } else if (status == CUDNN_STATUS_SUCCESS) {
+            if (!value || count != 1)
+                return CUDNN_STATUS_BAD_PARAM;
+            node->view.rng_seed_immediate = true;
+            node->view.rng_seed = (uint64_t)*(const int64_t *)value;
+        } else {
+            if (status != CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE)
+                return status;
+            status = get_one_descriptor(
+                descriptor, CUDNN_ATTR_OPERATION_RNG_SEED,
+                &tensor_descriptors[NVK_CUDNN_GRAPH_SDPA_DROPOUT_SEED]);
+            if (status != CUDNN_STATUS_SUCCESS)
+                return status;
+        }
+        if ((status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_RNG_OFFSET_DESC,
+                 &tensor_descriptors[NVK_CUDNN_GRAPH_SDPA_DROPOUT_OFFSET])) !=
+                CUDNN_STATUS_SUCCESS ||
+            (status = get_one_descriptor(
+                 descriptor, CUDNN_ATTR_OPERATION_RNG_YDESC,
+                 &tensor_descriptors[3])) != CUDNN_STATUS_SUCCESS)
+            return status;
+        break;
+    }
     default:
         return CUDNN_STATUS_NOT_SUPPORTED;
     }
@@ -1679,7 +1749,8 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                 node->view.op_kind == NVK_CUDNN_GRAPH_MATMUL ||
                 node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE ||
                 feature_norm || sdpa,
-            pointwise_predicate_tensor, &tensor);
+            pointwise_predicate_tensor, node->view.op_kind == NVK_CUDNN_GRAPH_RNG,
+            &tensor);
         if (status != CUDNN_STATUS_SUCCESS)
             return status;
         const bool pointwise_binary =
@@ -1903,6 +1974,36 @@ static cudnnStatus_t validate_pointwise_node(const nvk_cudnn_graph_node_view *no
     }
 
     if (node->nan_propagation != 0 && node->nan_propagation != 1)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static bool rng_scalar_tensor(const nvk_cudnn_tensor_view *tensor)
+{
+    if (!tensor || !tensor->present || tensor->is_by_value || tensor->is_virtual ||
+        (tensor->data_type != CUDNN_DATA_INT32 &&
+         tensor->data_type != CUDNN_DATA_INT64) ||
+        tensor->rank < 1 || tensor->rank > 5)
+        return false;
+    for (int axis = 0; axis < tensor->rank; ++axis)
+        if (tensor->dimensions[axis] != 1)
+            return false;
+    return true;
+}
+
+static cudnnStatus_t validate_rng_node(const nvk_cudnn_graph_node_view *node)
+{
+    const nvk_cudnn_tensor_view *seed = &node->sdpa_dropout_seed;
+    const nvk_cudnn_tensor_view *offset = &node->sdpa_dropout_offset;
+    const nvk_cudnn_tensor_view *output = &node->y;
+    if (!output->present || output->rank < 1 || output->rank > 5 ||
+        output->data_type != CUDNN_DATA_FLOAT || output->is_by_value ||
+        !tensor_has_nonoverlapping_positive_strides(output) ||
+        !rng_scalar_tensor(offset) ||
+        (!node->rng_seed_immediate && !rng_scalar_tensor(seed)) ||
+        (node->rng_seed_immediate && seed->present) ||
+        !isfinite(node->rng_keep_probability) ||
+        node->rng_keep_probability < 0.0 || node->rng_keep_probability > 1.0)
         return CUDNN_STATUS_NOT_SUPPORTED;
     return CUDNN_STATUS_SUCCESS;
 }
@@ -2608,7 +2709,7 @@ typedef struct nvk_sdpa_composite_op {
     cudnnBackendDescriptor_t descriptor, x, b, t, y;
     cudnnBackendDescriptor_t m_length, n_length, k_length;
     int64_t axis;
-    float rng_keep_probability;
+    double rng_keep_probability;
     bool used;
 } nvk_sdpa_composite_op;
 
@@ -2730,9 +2831,10 @@ static bool read_sdpa_composite_op(cudnnBackendDescriptor_t descriptor,
                 CUDNN_TYPE_DOUBLE, &probability, &count) != CUDNN_STATUS_SUCCESS || count != 1)
             return false;
         const double keep = *(const double *)probability;
-        op->rng_keep_probability = (float)keep;
-        if (!(keep > 0.0 && keep <= 1.0) ||
-            (double)op->rng_keep_probability != keep || 1.0f - op->rng_keep_probability == 1.0f)
+        op->rng_keep_probability = keep;
+        const float float_keep = (float)keep;
+        if (!(keep > 0.0 && keep <= 1.0) || !isfinite(float_keep) ||
+            float_keep <= 0.0f || 1.0f - float_keep == 1.0f)
             return false;
         x = CUDNN_ATTR_OPERATION_RNG_SEED;
         b = CUDNN_ATTR_OPERATION_RNG_OFFSET_DESC;
@@ -3186,7 +3288,8 @@ static bool match_sdpa_composite(nvk_sdpa_composite *graph, nvk_cudnn_graph_node
             return false;
         if (!dump.is_virtual)
             node->sdpa_dropout_dump = dump;
-        node->sdpa_dropout_probability = 1.0f - rng->rng_keep_probability;
+        node->rng_keep_probability = rng->rng_keep_probability;
+        node->sdpa_dropout_probability = 1.0f - (float)rng->rng_keep_probability;
     }
     for (size_t i = 0; i < NVK_SDPA_BAND_SIDES; ++i) {
         if (bands[i] &&
@@ -3413,6 +3516,7 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
                 output_roles[output_count++] = NVK_CUDNN_GRAPH_RESAMPLE_INDEX;
         } else if (node->view.op_kind == NVK_CUDNN_GRAPH_CONVOLUTION_FORWARD ||
             node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE ||
+            node->view.op_kind == NVK_CUDNN_GRAPH_RNG ||
             node->view.op_kind == NVK_CUDNN_GRAPH_MATMUL ||
             node->view.op_kind == NVK_CUDNN_GRAPH_REDUCTION ||
             node->view.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE)
@@ -3542,6 +3646,11 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
             if (node->tensor_indices[NVK_CUDNN_GRAPH_POINTWISE_T] >= 0)
                 input_roles[input_count++] = NVK_CUDNN_GRAPH_POINTWISE_T;
             break;
+        case NVK_CUDNN_GRAPH_RNG:
+            if (node->tensor_indices[NVK_CUDNN_GRAPH_SDPA_DROPOUT_SEED] >= 0)
+                input_roles[input_count++] = NVK_CUDNN_GRAPH_SDPA_DROPOUT_SEED;
+            input_roles[input_count++] = NVK_CUDNN_GRAPH_SDPA_DROPOUT_OFFSET;
+            break;
         default:
             status = CUDNN_STATUS_NOT_SUPPORTED;
             goto cleanup_graph;
@@ -3661,6 +3770,8 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
         materialize_node_tensors(node, candidate.tensors);
         if (node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE)
             status = validate_pointwise_node(&node->view);
+        else if (node->view.op_kind == NVK_CUDNN_GRAPH_RNG)
+            status = validate_rng_node(&node->view);
         else if (node->view.op_kind == NVK_CUDNN_GRAPH_MATMUL)
             status = validate_matmul_node(&node->view);
         else if (node->view.op_kind == NVK_CUDNN_GRAPH_REDUCTION)

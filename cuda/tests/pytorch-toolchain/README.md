@@ -180,15 +180,18 @@ real and complex LU solves and gradients for single matrices and batches.
 Scaled dot-product attention checks force a backend and compare FP16 or BF16
 CUDA results with an independent CPU FP32 reference. The training cases also
 compare query, key and value gradients. The default suite includes causal and
-noncausal cuDNN inference and training through PyTorch's bundled Frontend, plus
-causal training through PyTorch's math backend. The math cases also cover
-noncausal training when selected individually.
+noncausal cuDNN inference and training through PyTorch's bundled Frontend,
+including eager dropout training and CUDA Graph replay. Dropout fixtures infer
+the keep mask from attention over an identity value matrix, use that mask to
+compute CPU FP32 gradients, and check seed repeatability and generator offset
+advancement. The default also includes causal training through PyTorch's math
+backend. The math cases cover noncausal training when selected individually.
 
 ```sh
 python3 tests/pytorch-toolchain/pytorch_python_smoke.py "$TORCH_PYTHON_ROOT" \
   --case cudnn-sdpa-fp16 --case cudnn-sdpa-bf16
 python3 tests/pytorch-toolchain/pytorch_python_smoke.py "$TORCH_PYTHON_ROOT" \
-  --case cudnn-sdpa-fp16-training-causal --case cudnn-sdpa-bf16-training-causal
+  --case cudnn-sdpa-fp16-dropout-causal --case cudnn-sdpa-bf16-dropout-causal-capture
 ```
 
 Run the Python GPU fixture against an existing local PyTorch install by

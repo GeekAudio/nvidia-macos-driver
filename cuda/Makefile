@@ -205,7 +205,7 @@ ALIASES += $(OUT)/libcupti.dylib
 all: $(OUT)/cufft_library_metadata
 all: $(OUT)/cufft_plan_many64_abi $(OUT)/cufft_plan_many64_gpu $(OUT)/driver_module_introspection
 all: $(OUT)/cufft_rank3_cpu $(OUT)/cufft_rank3_real_cpu $(OUT)/cufft_plan3d_abi $(OUT)/cufft_plan3d_c2c_gpu $(OUT)/cufft_plan3d_z2z_gpu $(OUT)/cufft_plan3d_real_gpu
-all: $(OUT)/cufft_rank3_real64_cpu $(OUT)/cufft_rank3_real64_abi.o $(OUT)/cufft_plan3d_real64_gpu
+all: $(OUT)/cufft_rank3_real64_cpu $(OUT)/cufft_rank3_real64_abi.o $(OUT)/cufft_plan3d_real64_gpu $(OUT)/cufft_plan3d_padded_gpu
 all: $(OUT)/cufft_estimate_cpu
 all: $(OUT)/stream_metadata_identity_gpu $(OUT)/stream_metadata_identity_gpu_ptds
 all: $(OUT)/cuda_jit_flags_gpu $(OUT)/driver_link_max_registers_gpu $(OUT)/cudnn_batchnorm_training_mixed_gpu
@@ -924,7 +924,7 @@ test-cufft-rank3-real64-gpu: $(OUT)/cufft_plan3d_real64_gpu
 test-cufft-estimate-cpu: $(OUT)/cufft_estimate_cpu
 	"$(OUT)/cufft_estimate_cpu"
 
-$(OUT)/fft_plan_many $(OUT)/fft_xt_workarea $(OUT)/cufft_plan_many64_gpu $(OUT)/cufft_plan3d_c2c_gpu $(OUT)/cufft_plan3d_z2z_gpu $(OUT)/cufft_plan3d_real_gpu $(OUT)/cufft_plan3d_real64_gpu: $(OUT)/%: tests/%.c include/cufft.h include/cufftXt.h include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(OUT)/libcufft.dylib $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib
+$(OUT)/fft_plan_many $(OUT)/fft_xt_workarea $(OUT)/cufft_plan_many64_gpu $(OUT)/cufft_plan3d_c2c_gpu $(OUT)/cufft_plan3d_z2z_gpu $(OUT)/cufft_plan3d_real_gpu $(OUT)/cufft_plan3d_real64_gpu $(OUT)/cufft_plan3d_padded_gpu: $(OUT)/%: tests/%.c include/cufft.h include/cufftXt.h include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(OUT)/libcufft.dylib $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcufft -lcuda $(LDFLAGS) -o "$@"
 
@@ -1692,6 +1692,7 @@ test: test-calibrated-clock-cpu test-kernel-trace-queue-cpu test-trace-correlati
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/cufft_plan3d_z2z_gpu"
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/cufft_plan3d_real_gpu"
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/cufft_plan3d_real64_gpu"
+	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/cufft_plan3d_padded_gpu"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_ACTIVATION_CUBIN="$(abspath $(DNN_ACTIVATION_KERNEL))" "$(OUT)/library_streams"
 
 test-cublas-batched: $(OUT)/cublas_gemm_batched_ex

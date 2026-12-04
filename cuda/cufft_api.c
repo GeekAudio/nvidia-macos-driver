@@ -107,6 +107,7 @@ struct nvk_cufft_plan {
     bool double_precision;
     bool advanced_layout;
     bool rank2_explicit_layout;
+    enum nvk_cufft_rank3_layout rank3_layout;
     int input_stride;
     int output_stride;
     int input_distance;
@@ -1189,18 +1190,17 @@ static cufftResult copy_dense_to_layout(struct nvk_cufft_plan *plan,
     return CUFFT_SUCCESS;
 }
 
-static cufftResult copy_in_place_real_batches(struct nvk_cufft_plan *plan,
-                                             CUdeviceptr user_buffer,
-                                             bool to_padded_layout)
+static cufftResult copy_padded_real_rows(const struct nvk_cufft_plan *plan,
+                                          CUdeviceptr user_buffer,
+                                          size_t depth, size_t rows,
+                                          bool to_padded_layout)
 {
-    const size_t row_bytes = (size_t)plan->length * plan->real_element_bytes;
+    const size_t row_bytes = depth * plan->real_element_bytes;
     const size_t padded_row_bytes =
-        ((size_t)plan->length / 2u + 1u) * 2u * plan->real_element_bytes;
-    for (int batch = 0; batch < plan->batch; ++batch) {
-        CUdeviceptr user_row = user_buffer + (CUdeviceptr)batch *
-            (CUdeviceptr)padded_row_bytes;
-        CUdeviceptr scratch_row = plan->real_scratch + (CUdeviceptr)batch *
-            (CUdeviceptr)row_bytes;
+        (depth / 2u + 1u) * 2u * plan->real_element_bytes;
+    for (size_t row = 0; row < rows; ++row) {
+        CUdeviceptr user_row = user_buffer + row * padded_row_bytes;
+        CUdeviceptr scratch_row = plan->real_scratch + row * row_bytes;
         cufftResult status = to_padded_layout
             ? queue_copy(user_row, scratch_row, row_bytes, plan->stream)
             : queue_copy(scratch_row, user_row, row_bytes, plan->stream);
@@ -1574,7 +1574,8 @@ static cufftResult check_rank3_geometry(
 
 static cufftResult plan_3d_internal(cufftHandle *plan_out,
                                     int nx, int ny, int nz, cufftType type,
-                                    int batch, bool auto_allocate)
+                                    int batch, bool auto_allocate,
+                                    enum nvk_cufft_rank3_layout layout)
 {
     if (!plan_out)
         return CUFFT_INVALID_VALUE;
@@ -1639,6 +1640,7 @@ static cufftResult plan_3d_internal(cufftHandle *plan_out,
     plan->double_precision = double_precision;
     plan->advanced_layout = false;
     plan->rank2_explicit_layout = false;
+    plan->rank3_layout = layout;
     plan->input_stride = 1;
     plan->output_stride = 1;
     plan->input_distance = 0;
@@ -1697,7 +1699,8 @@ cufftResult CUFFTAPI cufftPlan3d(cufftHandle *plan_out,
                                  int nx, int ny, int nz,
                                  cufftType type)
 {
-    return plan_3d_internal(plan_out, nx, ny, nz, type, 1, true);
+    return plan_3d_internal(plan_out, nx, ny, nz, type, 1, true,
+                            NVK_CUFFT_RANK3_DEFAULT);
 }
 
 cufftResult CUFFTAPI cufftEstimate1d(int nx, cufftType type, int batch,
@@ -1748,54 +1751,14 @@ static cufftResult plan_many_internal(
     if (!n)
         return CUFFT_INVALID_VALUE;
     if (rank == 3) {
-        const int dimensions[3] = {n[0], n[1], n[2]};
-        struct nvk_cufft_rank3_geometry geometry;
-        cufftResult status = check_rank3_geometry(
-            dimensions, type, batch, &geometry);
+        enum nvk_cufft_rank3_layout layout;
+        cufftResult status = nvk_cufft_validate_rank3_layout(
+            n, batch, type, inembed, istride, idist, onembed, ostride,
+            odist, &layout);
         if (status != CUFFT_SUCCESS)
             return status;
-        if (inembed && onembed) {
-            const bool real_forward = type == CUFFT_R2C || type == CUFFT_D2Z;
-            const bool real_inverse = type == CUFFT_C2R || type == CUFFT_Z2D;
-            int input_dimensions[3] = {n[0], n[1], n[2]};
-            int output_dimensions[3] = {n[0], n[1], n[2]};
-            if (real_inverse)
-                input_dimensions[2] = n[2] / 2 + 1;
-            if (real_forward)
-                output_dimensions[2] = n[2] / 2 + 1;
-            for (int axis = 0; axis < 3; ++axis) {
-                if (n[axis] <= 0 || inembed[axis] <= 0 ||
-                    onembed[axis] <= 0 || istride <= 0 || ostride <= 0 ||
-                    idist <= 0 || odist <= 0)
-                    return CUFFT_INVALID_VALUE;
-                if (inembed[axis] < input_dimensions[axis] ||
-                    onembed[axis] < output_dimensions[axis])
-                    return CUFFT_INVALID_SIZE;
-            }
-            const uint64_t transform_elements =
-                (uint64_t)geometry.elements / (uint64_t)(unsigned int)batch;
-            const uint64_t input_distance = real_inverse
-                ? (transform_elements / (uint64_t)(unsigned int)n[2]) *
-                      (uint64_t)(unsigned int)input_dimensions[2]
-                : transform_elements;
-            const uint64_t output_distance = real_forward
-                ? (transform_elements / (uint64_t)(unsigned int)n[2]) *
-                      (uint64_t)(unsigned int)output_dimensions[2]
-                : transform_elements;
-            if (inembed[0] != input_dimensions[0] ||
-                inembed[1] != input_dimensions[1] ||
-                inembed[2] != input_dimensions[2] ||
-                onembed[0] != output_dimensions[0] ||
-                onembed[1] != output_dimensions[1] ||
-                onembed[2] != output_dimensions[2] ||
-                istride != 1 || ostride != 1 ||
-                input_distance > INT_MAX || output_distance > INT_MAX ||
-                idist != (int)input_distance ||
-                odist != (int)output_distance)
-                return CUFFT_NOT_SUPPORTED;
-        }
         return plan_3d_internal(plan_out, n[0], n[1], n[2], type,
-                                batch, auto_allocate);
+                                batch, auto_allocate, layout);
     }
     if (rank == 2) {
         if (inembed && onembed) {
@@ -2555,37 +2518,56 @@ cleanup:
     return status;
 }
 
+static cufftResult prepare_rank3_real_buffers(
+    const struct nvk_cufft_plan *plan, const void *real, const void *packed,
+    size_t packed_bytes, bool *padded_real)
+{
+    const bool in_place = real == packed;
+    if (in_place && plan->rank3_layout == NVK_CUFFT_RANK3_COMPACT)
+        return CUFFT_NOT_SUPPORTED;
+    if (in_place && (uintptr_t)real % plan->complex_element_bytes != 0)
+        return CUFFT_INVALID_VALUE;
+    *padded_real = in_place ||
+        plan->rank3_layout == NVK_CUFFT_RANK3_PADDED_REAL;
+    const size_t depth = (size_t)plan->dimensions[2];
+    const size_t padding = (2u - depth % 2u) * plan->real_element_bytes;
+    /* Row padding between signals participates in the pitch, but the last
+     * real row needs only its signal values. The packed side uses every bin. */
+    const size_t real_bytes = *padded_real
+        ? packed_bytes - padding : plan->real_bytes;
+    cufftResult status = check_device_span(real, real_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = check_device_span(packed, packed_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    if (!in_place && ranges_overlap(real, real_bytes, packed, packed_bytes))
+        return CUFFT_INVALID_VALUE;
+    return validate_external_work_area_overlap(
+        plan, real, real_bytes, packed, packed_bytes);
+}
+
 static cufftResult execute_real_to_complex_3d(struct nvk_cufft_plan *plan,
                                              void *input,
                                              void *output)
 {
-    cufftResult status = validate_work_area(plan);
+    bool padded_real;
+    cufftResult status = prepare_rank3_real_buffers(
+        plan, input, output, plan->output_span_bytes, &padded_real);
     if (status != CUFFT_SUCCESS)
         return status;
-    if (input == output)
-        return CUFFT_NOT_SUPPORTED;
-    status = check_device_span(input, plan->input_span_bytes);
-    if (status != CUFFT_SUCCESS)
-        return status;
-    status = check_device_span(output, plan->output_span_bytes);
-    if (status != CUFFT_SUCCESS)
-        return status;
-    status = validate_external_work_area_overlap(
-        plan, input, plan->input_span_bytes, output, plan->output_span_bytes);
-    if (status != CUFFT_SUCCESS)
-        return status;
-    if (ranges_overlap(input, plan->input_span_bytes,
-                       output, plan->output_span_bytes))
-        return CUFFT_INVALID_VALUE;
 
     const int x = plan->dimensions[0];
     const int y = plan->dimensions[1];
     const int z = plan->dimensions[2];
     const int saved_length = plan->length;
     const int saved_batch = plan->batch;
-    status = queue_copy(plan->real_scratch,
-                        (CUdeviceptr)(uintptr_t)input,
-                        plan->real_bytes, plan->stream);
+    const size_t rows = (size_t)x * (size_t)y * (size_t)saved_batch;
+    const CUdeviceptr input_address = (CUdeviceptr)(uintptr_t)input;
+    status = padded_real
+        ? copy_padded_real_rows(plan, input_address, (size_t)z, rows, false)
+        : queue_copy(plan->real_scratch, input_address,
+                     plan->real_bytes, plan->stream);
     if (status != CUFFT_SUCCESS)
         goto cleanup;
 
@@ -2605,9 +2587,7 @@ static cufftResult execute_real_to_complex_3d(struct nvk_cufft_plan *plan,
         goto cleanup;
 
     plan->length = z;
-    plan->batch = (int)((uint64_t)(unsigned int)x *
-                        (uint64_t)(unsigned int)y *
-                        (uint64_t)(unsigned int)saved_batch);
+    plan->batch = (int)rows;
     status = launch_pack_hermitian(
         plan, full_spectrum, (CUdeviceptr)(uintptr_t)output);
 
@@ -2675,7 +2655,8 @@ static cufftResult execute_real_to_complex(cufftHandle id,
             return status;
         real_input = plan->real_scratch;
     } else if (in_place) {
-        status = copy_in_place_real_batches(plan, real_input, false);
+        status = copy_padded_real_rows(plan, real_input, (size_t)plan->length,
+                                       (size_t)plan->batch, false);
         if (status != CUFFT_SUCCESS)
             return status;
         real_input = plan->real_scratch;
@@ -2841,27 +2822,14 @@ cleanup:
 }
 
 static cufftResult execute_complex_to_real_3d(struct nvk_cufft_plan *plan,
-                                               void *input,
-                                               void *output)
+                                             void *input,
+                                             void *output)
 {
-    cufftResult status = validate_work_area(plan);
+    bool padded_real;
+    cufftResult status = prepare_rank3_real_buffers(
+        plan, output, input, plan->input_span_bytes, &padded_real);
     if (status != CUFFT_SUCCESS)
         return status;
-    if (input == output)
-        return CUFFT_NOT_SUPPORTED;
-    status = check_device_span(input, plan->input_span_bytes);
-    if (status != CUFFT_SUCCESS)
-        return status;
-    status = check_device_span(output, plan->output_span_bytes);
-    if (status != CUFFT_SUCCESS)
-        return status;
-    status = validate_external_work_area_overlap(
-        plan, input, plan->input_span_bytes, output, plan->output_span_bytes);
-    if (status != CUFFT_SUCCESS)
-        return status;
-    if (ranges_overlap(input, plan->input_span_bytes,
-                       output, plan->output_span_bytes))
-        return CUFFT_INVALID_VALUE;
 
     const int x = plan->dimensions[0];
     const int y = plan->dimensions[1];
@@ -2885,8 +2853,12 @@ static cufftResult execute_complex_to_real_3d(struct nvk_cufft_plan *plan,
     status = launch_extract_real(plan, full_spectrum, plan->real_scratch);
     if (status != CUFFT_SUCCESS)
         goto cleanup;
-    status = queue_copy((CUdeviceptr)(uintptr_t)output, plan->real_scratch,
-                        plan->real_bytes, plan->stream);
+    const CUdeviceptr output_address = (CUdeviceptr)(uintptr_t)output;
+    const size_t rows = (size_t)x * (size_t)y * (size_t)saved_batch;
+    status = padded_real
+        ? copy_padded_real_rows(plan, output_address, (size_t)z, rows, true)
+        : queue_copy(output_address, plan->real_scratch,
+                     plan->real_bytes, plan->stream);
 
 cleanup:
     plan->length = saved_length;
@@ -2970,8 +2942,9 @@ static cufftResult execute_complex_to_real(cufftHandle id,
                                     real_output, plan->length,
                                     plan->output_stride, plan->output_distance,
                                     plan->real_element_bytes);
-    return in_place ? copy_in_place_real_batches(
-                          plan, (CUdeviceptr)(uintptr_t)output, true)
+    return in_place ? copy_padded_real_rows(
+                          plan, (CUdeviceptr)(uintptr_t)output,
+                          (size_t)plan->length, (size_t)plan->batch, true)
                     : CUFFT_SUCCESS;
 }
 

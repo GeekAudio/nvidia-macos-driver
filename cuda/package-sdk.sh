@@ -526,6 +526,7 @@ required_build_files=(
     cufft_plan3d_real_gpu
     cufft_rank3_real_cpu
     cufft_plan3d_real64_gpu
+    cufft_plan3d_padded_gpu
     cufft_rank3_real64_cpu
     cufft_estimate_cpu
     cudnn_op_tensor
@@ -1059,6 +1060,7 @@ copy_source cuda/tests/cufft_plan3d_z2z_gpu.c tests/cufft_plan3d_z2z_gpu.c
 copy_source cuda/tests/cufft_plan3d_real_gpu.c tests/cufft_plan3d_real_gpu.c
 copy_source cuda/tests/cufft_rank3_real_cpu.c tests/cufft_rank3_real_cpu.c
 copy_source cuda/tests/cufft_plan3d_real64_gpu.c tests/cufft_plan3d_real64_gpu.c
+copy_source cuda/tests/cufft_plan3d_padded_gpu.c tests/cufft_plan3d_padded_gpu.c
 copy_source cuda/tests/cufft_rank3_real64_cpu.c tests/cufft_rank3_real64_cpu.c
 copy_source cuda/tests/cufft_rank3_real64_abi.c tests/cufft_rank3_real64_abi.c
 copy_source cuda/tests/cufft_plan_many64_abi.c tests/cufft_plan_many64_abi.c
@@ -3295,6 +3297,7 @@ From this extracted directory, run:
   ./bin/cufft_plan3d_real_gpu
   ./bin/cufft_rank3_real_cpu
   ./bin/cufft_plan3d_real64_gpu
+  ./bin/cufft_plan3d_padded_gpu
   ./bin/cufft_rank3_real64_cpu
   ./bin/cufft_estimate_cpu
   ./bin/cuda_kernel_trace_gpu ./cuda/kernels/vector_add.sm_86.cubin
@@ -4794,6 +4797,7 @@ for relative_file in \
     bin/cufft_plan3d_real_gpu \
     bin/cufft_rank3_real_cpu \
     bin/cufft_plan3d_real64_gpu \
+    bin/cufft_plan3d_padded_gpu \
     bin/cufft_rank3_real64_cpu \
     bin/cufft_estimate_cpu \
     tests/fft_double.c \
@@ -4812,6 +4816,7 @@ for relative_file in \
     tests/cufft_plan3d_real_gpu.c \
     tests/cufft_rank3_real_cpu.c \
     tests/cufft_plan3d_real64_gpu.c \
+    tests/cufft_plan3d_padded_gpu.c \
     tests/cufft_rank3_real64_cpu.c \
     tests/cufft_rank3_real64_abi.c \
     tests/cufft_plan_many64_abi.c \

@@ -290,6 +290,13 @@ before tiling the keys. The ABI carries the bounds and each band's optional
 query/KV length inputs. Device INT64 seed/offset drive the shared Philox
 Bernoulli mask and the optional FP32 RNG dump.
 
+The `nvk_cudnn_sdpa_forward_bias_v1` entry takes a 624-byte parameter
+block with the original forward parameters and a strided bias view.
+It adds FP32, FP16 or BF16 bias to the scaled scores before online
+softmax. Broadcast axes use zero strides. Fully masked key tiles add
+zero weight, and a fully masked row writes zero output and exponential
+sum, with negative infinity for the maximum and log-sum-exp.
+
 Run `./cuda/kernels/cudnn/rebuild-sdpa-forward.sh` with LLVM NVPTX, the
 `ptxjit` worker and nvJitLink. The script checks for sm_86, PTX 7.1, the
 parameter ABI, and reproducible PTX/cubin bytes. The SDK packager verifies

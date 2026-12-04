@@ -20,13 +20,6 @@ typedef struct nvk_cudnn_sdpa_backward_params {
   uint64_t saved_strides[NVK_SDPA_SAVED_INTERMEDIATE_COUNT][4];
 } nvk_cudnn_sdpa_backward_params;
 
-typedef struct nvk_cudnn_sdpa_bias_tensor {
-  uint64_t address;
-  uint64_t strides[4];
-  uint32_t type;
-  uint32_t reserved;
-} nvk_cudnn_sdpa_bias_tensor;
-
 typedef struct nvk_cudnn_sdpa_backward_bias_params {
   nvk_cudnn_sdpa_backward_params base;
   nvk_cudnn_sdpa_bias_tensor bias, dbias;

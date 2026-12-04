@@ -88,7 +88,7 @@ typedef struct prepared_graph_node {
   };
   matmul_arguments matmul;
   union {
-    nvk_cudnn_sdpa_forward_params sdpa_forward;
+    nvk_cudnn_sdpa_forward_bias_params sdpa_forward;
     nvk_cudnn_sdpa_backward_bias_params sdpa_backward;
   };
   nvk_cudnn_norm_forward_params norm_forward;
@@ -652,6 +652,18 @@ static cudnnStatus_t prepare_sdpa_arguments(const nvk_cudnn_graph_node_view *nod
   return CUDNN_STATUS_SUCCESS;
 }
 
+static void prepare_sdpa_bias(const nvk_cudnn_tensor_view *bias,
+                              const graph_tensor_binding *bindings, size_t count,
+                              nvk_cudnn_sdpa_bias_tensor *argument)
+{
+  if (!bias->present)
+    return;
+  argument->address = (uintptr_t)resolve_tensor(bindings, count, bias);
+  argument->type = (uint32_t)bias->data_type;
+  for (size_t axis = 0; axis < 4; ++axis)
+    argument->strides[axis] = bias->dimensions[axis] == 1 ? 0 : (uint64_t)bias->strides[axis];
+}
+
 static cudnnStatus_t prepare_sdpa_backward_arguments(
     const nvk_cudnn_graph_node_view *node, const graph_tensor_binding *bindings,
     size_t count, nvk_cudnn_sdpa_backward_bias_params *arguments)
@@ -689,13 +701,7 @@ static cudnnStatus_t prepare_sdpa_backward_arguments(
       params->saved_strides[i][d] = (uint64_t)saved[i]->strides[d];
   }
   arguments->batches = (uint32_t)node->x.dimensions[0];
-  if (node->sdpa_bias.present) {
-    const nvk_cudnn_tensor_view *bias = &node->sdpa_bias;
-    arguments->bias.address = (uintptr_t)resolve_tensor(bindings, count, bias);
-    arguments->bias.type = (uint32_t)bias->data_type;
-    for (size_t axis = 0; axis < 4; ++axis)
-      arguments->bias.strides[axis] = bias->dimensions[axis] == 1 ? 0 : (uint64_t)bias->strides[axis];
-  }
+  prepare_sdpa_bias(&node->sdpa_bias, bindings, count, &arguments->bias);
   if (node->sdpa_dbias.present) {
     const nvk_cudnn_tensor_view *dbias = &node->sdpa_dbias;
     arguments->dbias.address = (uintptr_t)resolve_tensor(bindings, count, dbias);
@@ -1914,7 +1920,7 @@ static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
         return status;
     }
     if (node.op_kind == NVK_CUDNN_GRAPH_SDPA_FORWARD) {
-      status = nvk_cudnn_graph_sdpa_forward_prepare(handle);
+      status = nvk_cudnn_graph_sdpa_forward_prepare(handle, node.sdpa_bias.present);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
@@ -2340,9 +2346,11 @@ static cudnnStatus_t nvk_cudnn_backend_execute_impl(
         goto cleanup;
     }
     if (node.op_kind == NVK_CUDNN_GRAPH_SDPA_FORWARD) {
-      status = prepare_sdpa_arguments(&node, bindings, binding_count, &prepared[index].sdpa_forward);
+      nvk_cudnn_sdpa_forward_bias_params *arguments = &prepared[index].sdpa_forward;
+      status = prepare_sdpa_arguments(&node, bindings, binding_count, &arguments->base);
       if (status != CUDNN_STATUS_SUCCESS)
         goto cleanup;
+      prepare_sdpa_bias(&node.sdpa_bias, bindings, binding_count, &arguments->bias);
     }
     if (node.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD) {
       status = prepare_norm_forward_arguments(

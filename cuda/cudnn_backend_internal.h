@@ -92,9 +92,9 @@ cudnnStatus_t nvk_cudnn_graph_softmax_prepare(cudnnHandle_t candidate);
 cudnnStatus_t nvk_cudnn_graph_softmax_launch(
     cudnnHandle_t handle, const nvk_cudnn_graph_softmax_params *params);
 
-cudnnStatus_t nvk_cudnn_graph_sdpa_forward_prepare(cudnnHandle_t candidate);
+cudnnStatus_t nvk_cudnn_graph_sdpa_forward_prepare(cudnnHandle_t candidate, bool bias);
 cudnnStatus_t nvk_cudnn_graph_sdpa_forward_launch(
-    cudnnHandle_t handle, const nvk_cudnn_sdpa_forward_params *params, uint32_t rows);
+    cudnnHandle_t handle, const nvk_cudnn_sdpa_forward_bias_params *params, uint32_t rows);
 
 cudnnStatus_t nvk_cudnn_graph_norm_forward_prepare(cudnnHandle_t candidate);
 cudnnStatus_t nvk_cudnn_graph_norm_forward_launch(

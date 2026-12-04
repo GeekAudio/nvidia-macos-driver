@@ -51,12 +51,30 @@ typedef struct nvk_cudnn_sdpa_forward_params {
   nvk_cudnn_sdpa_dropout dropout;
 } nvk_cudnn_sdpa_forward_params;
 
+typedef struct nvk_cudnn_sdpa_bias_tensor {
+  uint64_t address;
+  uint64_t strides[4];
+  uint32_t type;
+  uint32_t reserved;
+} nvk_cudnn_sdpa_bias_tensor;
+
+typedef struct nvk_cudnn_sdpa_forward_bias_params {
+  nvk_cudnn_sdpa_forward_params base;
+  nvk_cudnn_sdpa_bias_tensor bias;
+} nvk_cudnn_sdpa_forward_bias_params;
+
 #ifdef __cplusplus
 static_assert(sizeof(nvk_cudnn_sdpa_forward_params) == 576, "SDPA launch ABI");
 static_assert(offsetof(nvk_cudnn_sdpa_forward_params, bands) == 384, "SDPA band offsets");
+static_assert(sizeof(nvk_cudnn_sdpa_bias_tensor) == 48, "SDPA bias tensor ABI");
+static_assert(sizeof(nvk_cudnn_sdpa_forward_bias_params) == 624, "SDPA forward bias launch ABI");
+static_assert(offsetof(nvk_cudnn_sdpa_forward_bias_params, bias) == 576, "SDPA forward bias tensor offset");
 #else
 _Static_assert(sizeof(nvk_cudnn_sdpa_forward_params) == 576, "SDPA launch ABI");
 _Static_assert(offsetof(nvk_cudnn_sdpa_forward_params, bands) == 384, "SDPA band offsets");
+_Static_assert(sizeof(nvk_cudnn_sdpa_bias_tensor) == 48, "SDPA bias tensor ABI");
+_Static_assert(sizeof(nvk_cudnn_sdpa_forward_bias_params) == 624, "SDPA forward bias launch ABI");
+_Static_assert(offsetof(nvk_cudnn_sdpa_forward_bias_params, bias) == 576, "SDPA forward bias tensor offset");
 #endif
 
 #endif

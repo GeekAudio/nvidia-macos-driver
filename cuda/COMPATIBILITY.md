@@ -970,6 +970,13 @@ Bottom-right alignment can use either fixed sequence lengths or per-batch
 device lengths. Fully masked rows yield zero output and negative infinity
 for log-sum-exp.
 
+The embedded score graph can add a rank-4 bias after the QK scale
+and before optional diagonal band masks. Each bias axis may match the
+score tensor or broadcast a singleton. The bias may use FP32 or the
+same FP16 or BF16 storage as Q. The fused kernel adds the bias to
+each key tile and retains fixed shared storage. Fully masked tiles
+contribute zero weight even when they occur before visible keys.
+
 The operation can return FP32 natural-log LSE directly or via the embedded
 softmax descriptor. The embedded descriptor also exposes base-2 LSE, row
 maxima and sums of exponentials. The kernel uses online softmax with
@@ -978,7 +985,7 @@ bindings are preserved during CUDA Graph capture and replay. This surface
 covers dense, padding-masked, causal, and sliding-window forward attention.
 Embedded diagonal band masks use by-value bounds and a by-value negative
 infinity fill. Seeded Bernoulli dropout accepts device INT64 seed and offset and an optional
-FP32 RNG dump. Arbitrary score subgraphs, paged or block-sparse attention,
+FP32 RNG dump. Arbitrary score modifiers, paged or block-sparse attention,
 and FP8 remain outside the unified forward surface.
 
 The RTX 3080 tests compare FP32 Backend and NVIDIA Frontend v1.33.0
@@ -990,7 +997,11 @@ replay after resetting outputs. The Backend tests also exercise a
 operation descriptor. The mask tests include fixed and variable sequence
 lengths, a shorter KV sequence with a fully masked query row, a reversed
 two-operation subgraph, and rejection of finite fills before any output
-write.
+write. The official Frontend Unified tests also cover FP16 attention with
+FP32 broadcast bias and a fully masked head, and BF16 attention with BF16
+bias followed by a causal band. They check the forward output and
+log-sum-exp during direct execution and CUDA Graph replay. The FP16 case
+also verifies row maxima and sums of exponentials.
 [Test source](tests/cudnn_sdpa.cpp) · [NVIDIA Backend graph API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.0/api/cudnn-graph-library.html#cudnn-backend-operation-sdpa-fwd-descriptor)
 
 ### cuDNN Backend Softmax and composite attention forward
@@ -1050,9 +1061,18 @@ The composite backward path accepts broadcastable additive bias and can
 reduce the unscaled score gradient into an optional dBias output. The
 Frontend FP16 test passes the O and LSE from the composite forward GPU
 execution to backward. It checks Q/K/V gradients, dBias, output guards and
-four-node CUDA Graph replay.
-Ragged offsets, arbitrary score modifiers and the Unified forward additive
-bias subgraph remain outside this coverage.
+four-node CUDA Graph replay. A separate Frontend case supplies the saved
+O and LSE from the Unified forward GPU kernel.
+
+The direct Backend SDPA backward descriptor also accepts the embedded bias
+ADD and `CUDNN_ATTR_OPERATION_SDPA_BWD_DBIAS_DESC`. The native dBias output
+is packed row-major with the dQ storage type. It keeps both sequence axes
+and reduces the batch and head axes broadcast by the bias. The FP16 test
+uses a single forward-to-backward plan with virtual O and LSE, checks
+dQ/dK/dV and batch-reduced dBias against the CPU reference, and verifies
+five captured GPU kernels and replay.
+
+Ragged offsets and arbitrary score modifiers remain outside this coverage.
 [SDPA test](tests/cudnn_sdpa.cpp) · [NVIDIA Backend graph API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.0/api/cudnn-graph-library.html#cudnn-backend-operation-sdpa-bwd-descriptor)
 
 ### cuDNN legacy OpTensor

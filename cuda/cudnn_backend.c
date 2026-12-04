@@ -118,7 +118,7 @@ static bool descriptor_has_attribute(cudnnBackendDescriptorType_t type,
            (name >= CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH &&
             name <= CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH_OUTPUT_UID) ||
            (name >= CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_SEED_DESC &&
-            name <= CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_PROBABILITY);
+            name <= CUDNN_ATTR_OPERATION_SDPA_BWD_DBIAS_DESC);
   case CUDNN_BACKEND_OPERATION_DIAGONAL_BAND_MASK_DESCRIPTOR:
     return name >= CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_XDESC &&
            name <= CUDNN_ATTR_OPERATION_DIAGONAL_BAND_MASK_COMPARISON_MODE;
@@ -348,6 +348,7 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   case CUDNN_ATTR_OPERATION_SDPA_BWD_DKDESC:
   case CUDNN_ATTR_OPERATION_SDPA_BWD_DVDESC:
   case CUDNN_ATTR_OPERATION_SDPA_BWD_DODDESC:
+  case CUDNN_ATTR_OPERATION_SDPA_BWD_DBIAS_DESC:
   case CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH:
   case CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_SEED_DESC:
   case CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_OFFSET_DESC:
@@ -1281,7 +1282,9 @@ static cudnnStatus_t validate_required_attributes(
     const bool subgraph = find_attribute(entry, CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH) != NULL;
     const bool input_uid = find_attribute(entry, CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH_INPUT_UID) != NULL;
     const bool output_uid = find_attribute(entry, CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH_OUTPUT_UID) != NULL;
-    if (seq_q != seq_kv || subgraph != input_uid || subgraph != output_uid)
+    const bool dbias = find_attribute(entry, CUDNN_ATTR_OPERATION_SDPA_BWD_DBIAS_DESC) != NULL;
+    if (seq_q != seq_kv || subgraph != input_uid || subgraph != output_uid ||
+        (dbias && !subgraph))
       return CUDNN_STATUS_BAD_PARAM;
     return validate_sdpa_dropout(entry, true);
   }

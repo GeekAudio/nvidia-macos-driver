@@ -12,6 +12,8 @@ PYTHON=${PYTHON:-python3}
 OUTPUT_DIR=${1:-$SCRIPT_DIR}
 ENTRY=nvk_cudnn_sdpa_forward
 PARAMETER_BYTES=576
+BIAS_ENTRY=nvk_cudnn_sdpa_forward_bias_v1
+BIAS_PARAMETER_BYTES=624
 TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/nvk-cudnn-sdpa-forward.XXXXXX")
 trap 'rm -rf "$TEMP_DIR"' EXIT HUP INT TERM
 
@@ -51,6 +53,9 @@ build_once() {
         "$dir/sdpa_forward.sm_86.cubin"
     "$PYTHON" "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
         --entry "$ENTRY" --parameter-size "$PARAMETER_BYTES" \
+        --ptx "$dir/sdpa_forward.ptx" --cubin "$dir/sdpa_forward.sm_86.cubin"
+    "$PYTHON" "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
+        --entry "$BIAS_ENTRY" --parameter-size "$BIAS_PARAMETER_BYTES" \
         --ptx "$dir/sdpa_forward.ptx" --cubin "$dir/sdpa_forward.sm_86.cubin"
 }
 

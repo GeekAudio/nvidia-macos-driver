@@ -2246,22 +2246,27 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
 
 sdpa_fixture="$REPO_ROOT/cuda/kernels/cudnn/sdpa_forward"
 verify_nvptx_fixture "$sdpa_fixture.ptx" nvk_cudnn_sdpa_forward
+verify_nvptx_fixture "$sdpa_fixture.ptx" nvk_cudnn_sdpa_forward_bias_v1
 grep -Fqx '.version 7.1' "$sdpa_fixture.ptx" ||
     fail 'cuDNN SDPA PTX fixture version changed'
 verify_sha256 "${sdpa_fixture}.cu" \
-    36e32d4adf41c53409687bcd8884d98e98247ff2077dfdfaa6f7f9f2385d162a
+    238f933d386fbfba2f059da221d8dcfbba7b72cb6299edbdd6278244122ba3d7
 verify_sha256 "${sdpa_fixture}.ptx" \
-    6f8f1ceaf9146c4fc29ccf8e1cddf14f3a29cc19a3e4b3f716186de1d1e68b84
+    161585ab187370549253cb96c43414e2c10fc86dde840345e83f7495f813107a
 verify_sha256 "${sdpa_fixture}.sm_86.cubin" \
-    b11a1cd032ea990542cbb03f4247c98f6d41ba91c5e2ec2da04d21a76c10748d
+    08ab3e71b77084b309d09d7c8343510e0da1151e6a0e13677e5f104e135b443f
 verify_sha256 "${sdpa_fixture}_abi.h" \
-    7799bdfb5a11c3482e7e1e6a5672602d0f4c83988dee6c42ed3080a17104acd9
+    9470eb83682ad2b7cd74a5c1ddc28b4bea136cbeaf6535b2e9061a87a746d978
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/rebuild-sdpa-forward.sh" \
-    a8220a04aac16c701863e3c1749eb4280bd3b4f7c565ebec52abe18700c5d855
+    f99c132cd6dff807e9044f93b56c73032780b31828e6dcad9773d02e3642ef63
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_sdpa_forward --parameter-size 576 \
     --ptx "$sdpa_fixture.ptx" --cubin "$sdpa_fixture.sm_86.cubin" ||
     fail 'cuDNN SDPA PTX/cubin ABI verification failed'
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_sdpa_forward_bias_v1 --parameter-size 624 \
+    --ptx "$sdpa_fixture.ptx" --cubin "$sdpa_fixture.sm_86.cubin" ||
+    fail 'cuDNN SDPA bias forward PTX/cubin ABI verification failed'
 
 
 sdpa_backward_fixture="$REPO_ROOT/cuda/kernels/cudnn/sdpa_backward"
@@ -2278,7 +2283,7 @@ verify_sha256 "${sdpa_backward_fixture}.ptx" \
 verify_sha256 "${sdpa_backward_fixture}.sm_86.cubin" \
     fab6d2abafdf863ad4f1682403d4ea9823f92f99fcd98fc98e95cfb30ac72499
 verify_sha256 "${sdpa_backward_fixture}_abi.h" \
-    a0fe21ea204629ed613349574eca8e5390964f8a2cc2f9a614acb7bd5cfc50a0
+    164755bb7a446000b2b3019fd4a03757e3fc243945a72f5497d2ec25a44573bd
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/rebuild-sdpa-backward.sh" \
     b7acf177cdb3327afd7060fba2fdc3ac9c6685b72a55ff02a134e55c019ca7ac
 for gradient in q k v; do

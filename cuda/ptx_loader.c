@@ -844,9 +844,12 @@ nvk_ptx_compile_memory_with_options(
         .size = terminated_size,
         .name = "module.ptx",
     };
+    bool verbose = options && options->verbose;
+    char *info_log = verbose ? options->info_log : NULL;
+    size_t info_log_capacity = verbose ? options->info_log_capacity : 0;
     int result = nvk_ptx_link_memory_with_options(
-        &input, 1, false, options, image, image_size,
-        NULL, NULL, 0, error, error_capacity);
+        &input, 1, verbose, options, image, image_size,
+        NULL, info_log, info_log_capacity, error, error_capacity);
     free(terminated_source);
     return result;
 }

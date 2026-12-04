@@ -15,6 +15,8 @@
 #define GUARD_WORD UINT32_C(0xa5a5a5a5)
 #define UNWRITTEN_WORD UINT32_C(0xdeadbeef)
 #define MAX_PTX_BYTES (64u * 1024u * 1024u)
+#define INFO_LOG_CAPACITY 1024u
+#define INFO_LOG_GUARD 0x5au
 
 static int driver_ok(CUresult result, const char *operation)
 {
@@ -49,6 +51,29 @@ static int runtime_ok(cudaError_t result, const char *operation)
     if (!runtime_ok((call), #call)) \
         goto cleanup; \
 } while (0)
+
+static int verify_info_log(const unsigned char *bytes, size_t capacity,
+                           size_t written, bool verbose, const char *route)
+{
+    const char *log = (const char *)bytes;
+    const size_t length = strnlen(log, capacity);
+    const bool valid = verbose
+        ? length >= 6 && length < capacity && written == length + 1 &&
+            memcmp(log, "ptxas ", 6) == 0
+        : length == 0 && written == 0;
+    if (!valid) {
+        fprintf(stderr, "FAIL %s JIT info log length or compiler text\n", route);
+        return 0;
+    }
+    for (size_t i = capacity; i < INFO_LOG_CAPACITY + 1; ++i)
+        if (bytes[i] != INFO_LOG_GUARD) {
+            fprintf(stderr, "FAIL %s JIT info log overrun\n", route);
+            return 0;
+        }
+    printf("PASS %s %s JIT info log (%zu/%zu bytes)\n",
+           route, verbose ? "verbose" : "quiet", written, capacity);
+    return 1;
+}
 
 static int read_ptx(const char *path, uint8_t **bytes_out, size_t *size_out)
 {
@@ -137,14 +162,22 @@ static int run_driver_module(uint8_t *ptx, size_t ptx_size, bool use_linker)
     uint32_t count = ELEMENT_COUNT;
     CUresult result;
     int succeeded = 0;
+    unsigned char info[INFO_LOG_CAPACITY + 1];
+    memset(info, INFO_LOG_GUARD, sizeof(info));
 
     CUjit_option jit_options[] = {
         CU_JIT_GENERATE_DEBUG_INFO,
         CU_JIT_GENERATE_LINE_INFO,
+        CU_JIT_LOG_VERBOSE,
+        CU_JIT_INFO_LOG_BUFFER,
+        CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
     };
     void *jit_values[] = {
         (void *)(uintptr_t)1,
         (void *)(uintptr_t)1,
+        (void *)(uintptr_t)1,
+        info,
+        (void *)(uintptr_t)INFO_LOG_CAPACITY,
     };
 
     DRIVER_CHECK(cuInit(0));
@@ -169,7 +202,10 @@ static int run_driver_module(uint8_t *ptx, size_t ptx_size, bool use_linker)
             goto cleanup;
         }
     } else {
-        DRIVER_CHECK(cuModuleLoadDataEx(&module, ptx, 2, jit_options, jit_values));
+        DRIVER_CHECK(cuModuleLoadDataEx(&module, ptx, 5, jit_options, jit_values));
+        if (!verify_info_log(info, INFO_LOG_CAPACITY, (uintptr_t)jit_values[4],
+                             true, "Driver module"))
+            goto cleanup;
     }
     DRIVER_CHECK(cuModuleGetFunction(&function, module, "vector_add"));
     DRIVER_CHECK(cuMemAlloc_v2(&device_a, sizeof(host_a)));
@@ -231,26 +267,39 @@ static int run_runtime_library(const char *ptx_path, const uint8_t *ptx,
     uint32_t host_output[ELEMENT_COUNT + 2u];
     uint32_t count = ELEMENT_COUNT;
     int succeeded = 0;
+    const bool verbose = !load_from_file;
+    const size_t log_capacity = 8;
+    unsigned char info[INFO_LOG_CAPACITY + 1];
+    memset(info, INFO_LOG_GUARD, sizeof(info));
 
     enum cudaJitOption jit_options[] = {
         cudaJitGenerateDebugInfo,
         cudaJitGenerateLineInfo,
+        cudaJitLogVerbose,
+        cudaJitInfoLogBuffer,
+        cudaJitInfoLogBufferSizeBytes,
     };
     void *jit_values[] = {
         (void *)(uintptr_t)1,
         (void *)(uintptr_t)1,
+        (void *)(uintptr_t)verbose,
+        info,
+        (void *)(uintptr_t)log_capacity,
     };
 
     RUNTIME_CHECK(cudaSetDevice(0));
     if (load_from_file) {
         RUNTIME_CHECK(cudaLibraryLoadFromFile(
-            &library, ptx_path, jit_options, jit_values, 2,
+            &library, ptx_path, jit_options, jit_values, 5,
             NULL, NULL, 0));
     } else {
         RUNTIME_CHECK(cudaLibraryLoadData(
-            &library, ptx, jit_options, jit_values, 2,
+            &library, ptx, jit_options, jit_values, 5,
             NULL, NULL, 0));
     }
+    if (!verify_info_log(info, log_capacity, (uintptr_t)jit_values[4],
+                         verbose, "Runtime library"))
+        goto cleanup;
     RUNTIME_CHECK(cudaLibraryGetKernel(&kernel, library, "vector_add"));
     RUNTIME_CHECK(cudaMalloc((void **)&device_a, sizeof(host_a)));
     RUNTIME_CHECK(cudaMalloc((void **)&device_b, sizeof(host_b)));

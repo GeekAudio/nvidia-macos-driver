@@ -809,6 +809,11 @@ static CUresult parse_jit_options(unsigned count,
     if ((info->buffer && !info->size_slot) || (info->capacity && !info->buffer) ||
         (error->buffer && !error->size_slot) || (error->capacity && !error->buffer))
         return CUDA_ERROR_INVALID_VALUE;
+    compile_options->verbose = *verbose;
+    compile_options->info_log = info->buffer;
+    compile_options->info_log_capacity = info->capacity;
+    if (info->buffer && info->capacity)
+        info->buffer[0] = '\0';
     return CUDA_SUCCESS;
 }
 
@@ -832,8 +837,15 @@ void nvk_cuda_write_jit_logs(struct nvk_cuda_jit_logs *logs, CUresult result)
     if (result != CUDA_SUCCESS && !message[0])
         (void)cuGetErrorString(result, &message);
     write_jit_log(&logs->error, (result != CUDA_SUCCESS && message) ? message : "");
-    write_jit_log(&logs->info, (logs->verbose && result == CUDA_SUCCESS)
-                                  ? "Loaded CUDA module." : "");
+    /* The verbose PTX helper has already filled this bounded caller buffer. */
+    if (logs->verbose && logs->info.size_slot && logs->info.capacity &&
+        logs->info.buffer[0]) {
+        size_t written = strnlen(logs->info.buffer, logs->info.capacity - 1) + 1;
+        *logs->info.size_slot = (void *)(uintptr_t)written;
+    } else {
+        write_jit_log(&logs->info, (logs->verbose && result == CUDA_SUCCESS)
+                                      ? "Loaded CUDA module." : "");
+    }
 }
 
 CUresult cuModuleLoadDataEx(CUmodule *module,

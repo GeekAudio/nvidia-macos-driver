@@ -513,6 +513,9 @@ required_build_files=(
     cufft_library_metadata
     cufft_plan_many64_abi
     cufft_plan_many64_gpu
+    cufft_rank3_cpu
+    cufft_plan3d_abi
+    cufft_plan3d_c2c_gpu
     cudnn_op_tensor
     cudnn_tensor_utilities
     curand_philox
@@ -1009,6 +1012,11 @@ copy_source cuda/tests/fft_double.c tests/fft_double.c
 copy_source cuda/tests/fft_plan_many.c tests/fft_plan_many.c
 copy_source cuda/tests/fft_xt_workarea.c tests/fft_xt_workarea.c
 copy_source cuda/tests/cufft_library_metadata.c tests/cufft_library_metadata.c
+copy_source cuda/cufft_rank3_internal.c cuda/cufft_rank3_internal.c
+copy_source cuda/cufft_rank3_internal.h cuda/cufft_rank3_internal.h
+copy_source cuda/tests/cufft_rank3_cpu.c tests/cufft_rank3_cpu.c
+copy_source cuda/tests/cufft_plan3d_abi.c tests/cufft_plan3d_abi.c
+copy_source cuda/tests/cufft_plan3d_c2c_gpu.c tests/cufft_plan3d_c2c_gpu.c
 copy_source cuda/tests/cufft_plan_many64_abi.c tests/cufft_plan_many64_abi.c
 copy_source cuda/tests/cufft_plan_many64_gpu.c tests/cufft_plan_many64_gpu.c
 copy_source cuda/tests/cudnn_op_tensor.c tests/cudnn_op_tensor.c
@@ -2954,11 +2962,16 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
 
 fft_fixture="$REPO_ROOT/cuda/kernels/cufft/fft_kernels"
 for kernel in nvk_cufft_radix2_stage nvk_cufft_radix2_stage_z \
-    nvk_cufft_transpose nvk_cufft_transpose_z; do
+    nvk_cufft_transpose nvk_cufft_transpose_z nvk_cufft_permute3d; do
     verify_nvptx_fixture "$fft_fixture.ptx" "$kernel"
 done
-verify_sha256 "$fft_fixture.ptx" b612eb70759903f875647164c207f0b1e51aed07669f14de5f6fc24ebc29ffed
-verify_sha256 "$fft_fixture.sm_86.cubin" 4e7cd6446a20415200d234f2966c233d376c1da15812732c6506b71135e3fc62
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cufft_permute3d \
+    --scalar-widths 8,8,4,4,4,4,4,4,4 \
+    --ptx "$fft_fixture.ptx" --cubin "$fft_fixture.sm_86.cubin" ||
+    fail 'cuFFT rank-3 permutation PTX/cubin ABI verification failed'
+verify_sha256 "$fft_fixture.ptx" 5b91b69194c8a542a96f73fe1cbfe917a43d4e171224b6befadb363fc9c5decb
+verify_sha256 "$fft_fixture.sm_86.cubin" 40217d03cf0af692cb7753906a95c5b07fd6926ae180bb821b6f8085118d6fea
 op_tensor_fixture="$REPO_ROOT/cuda/kernels/cudnn/op_tensor_f32"
 verify_nvptx_fixture "$op_tensor_fixture.ptx" nvk_cudnn_op_tensor_f32
 verify_sha256 "$op_tensor_fixture.ptx" 9a8128187ed6c1dd7d170ba598f2db2c7875749cf8f5876aecbac3e37e76e567
@@ -3210,6 +3223,9 @@ From this extracted directory, run:
   ./bin/cufft_library_metadata
   ./bin/cufft_plan_many64_abi
   ./bin/cufft_plan_many64_gpu
+  ./bin/cufft_rank3_cpu
+  ./bin/cufft_plan3d_abi
+  ./bin/cufft_plan3d_c2c_gpu
   ./bin/cudnn_op_tensor
   ./bin/cudnn_tensor_utilities
   ./bin/cudnn_metadata
@@ -4675,10 +4691,18 @@ for relative_file in \
     bin/cufft_library_metadata \
     bin/cufft_plan_many64_abi \
     bin/cufft_plan_many64_gpu \
+    bin/cufft_rank3_cpu \
+    bin/cufft_plan3d_abi \
+    bin/cufft_plan3d_c2c_gpu \
     tests/fft_double.c \
     tests/fft_plan_many.c \
     tests/fft_xt_workarea.c \
     tests/cufft_library_metadata.c \
+    cuda/cufft_rank3_internal.c \
+    cuda/cufft_rank3_internal.h \
+    tests/cufft_rank3_cpu.c \
+    tests/cufft_plan3d_abi.c \
+    tests/cufft_plan3d_c2c_gpu.c \
     tests/cufft_plan_many64_abi.c \
     tests/cufft_plan_many64_gpu.c \
     include/cufftXt.h \

@@ -94,10 +94,11 @@ run_strided_complex(cudaStream_t stream)
     if (!check_cufft(cufftSetStream(plan, stream), "cufftSetStream before make"))
         goto cleanup;
     size_t unsupported_work_size = SIZE_MAX;
-    if (cufftMakePlanMany(plan, 3, n, NULL, 1, 1, NULL, 1, 1,
+    int rank4_dimensions[] = {2, 2, 2, 2};
+    if (cufftMakePlanMany(plan, 4, rank4_dimensions, NULL, 1, 1, NULL, 1, 1,
                           CUFFT_C2C, batches, &unsupported_work_size) !=
             CUFFT_NOT_SUPPORTED || unsupported_work_size != 0) {
-        fputs("rank-3 MakePlanMany was not rejected explicitly\n",
+        fputs("rank-4 MakePlanMany was not rejected explicitly\n",
               stderr);
         goto cleanup;
     }

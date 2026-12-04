@@ -1240,7 +1240,9 @@ void run_resample_volume(Handle &handle, cudnnDataType_t type,
                 format, static_cast<int>(mode), output_span, max_pool ? " and 24 indices" : "");
 }
 
-void run_low_precision_reduction(cudnnDataType_t storage_type, bool virtual_output) {
+void run_low_precision_reduction(cudnnDataType_t storage_type,
+                                cudnn_frontend::ReductionMode_t mode,
+                                bool virtual_output) {
     namespace fe = cudnn_frontend;
     Replay replay;
     Handle handle;
@@ -1270,7 +1272,7 @@ void run_low_precision_reduction(cudnnDataType_t storage_type, bool virtual_outp
     auto reduced = graph.reduction(x,
         fe::graph::Reduction_attributes()
             .set_name("reduction")
-            .set_mode(virtual_output ? fe::ReductionMode_t::MAX : fe::ReductionMode_t::ADD)
+            .set_mode(mode)
             .set_compute_data_type(fe::DataType_t::FLOAT));
     reduced->set_is_virtual(virtual_output)
             .set_dim(reduced_dimensions)
@@ -1333,14 +1335,27 @@ void run_low_precision_reduction(cudnnDataType_t storage_type, bool virtual_outp
         for (int b = 0; b < batch; ++b)
             for (int h = 0; h < height; ++h)
                 for (int w = 0; w < width; ++w) {
-                    float expected = virtual_output ? -INFINITY : 0.0f;
+                    float expected = mode == fe::ReductionMode_t::MAX ? -INFINITY :
+                                     mode == fe::ReductionMode_t::MIN ? INFINITY : 0.0f;
                     for (int c = 0; c < channels; ++c) {
                         const size_t input_offset = static_cast<size_t>(b) * 80 +
                             static_cast<size_t>(c) * 24 +
                             static_cast<size_t>(h) * 10 +
                             static_cast<size_t>(w) * 2;
                         const float source = cudnn_test_decode16(storage_type, input[input_offset]);
-                        expected = virtual_output ? std::max(expected, source) : expected + source;
+                        switch (mode) {
+                        case fe::ReductionMode_t::ADD:
+                            expected += source;
+                            break;
+                        case fe::ReductionMode_t::MIN:
+                            expected = std::min(expected, source);
+                            break;
+                        case fe::ReductionMode_t::MAX:
+                            expected = std::max(expected, source);
+                            break;
+                        default:
+                            throw std::runtime_error("CPU oracle does not cover this reduction mode");
+                        }
                     }
                     const size_t output_offset = static_cast<size_t>(b) * 48 +
                         static_cast<size_t>(h) * 10 +
@@ -1367,9 +1382,11 @@ void run_low_precision_reduction(cudnnDataType_t storage_type, bool virtual_outp
     check(cudaGraphLaunch(replay.executable, replay.stream));
     verify_output();
 
+    const char *mode_name = mode == fe::ReductionMode_t::ADD ? "ADD" :
+                            mode == fe::ReductionMode_t::MIN ? "MIN" : "MAX";
     std::printf("PASS cuDNN Frontend %s input -> FP32 %s reduction (%s output), pitched strides, %d values and guards, replay, %lld workspace bytes\n",
                 storage_type == CUDNN_DATA_HALF ? "FP16" : "BF16",
-                virtual_output ? "MAX" : "ADD",
+                mode_name,
                 virtual_output ? "virtual" : "external",
                 batch * height * width, static_cast<long long>(workspace_bytes));
 }
@@ -1407,8 +1424,10 @@ void run() {
     run_batchnorm_training(handle, true);
     run_batchnorm_training(handle, false);
     for (const auto type : {CUDNN_DATA_HALF, CUDNN_DATA_BFLOAT16}) {
-        run_low_precision_reduction(type, false);
-        run_low_precision_reduction(type, true);
+        run_low_precision_reduction(type, cudnn_frontend::ReductionMode_t::ADD, false);
+        run_low_precision_reduction(type, cudnn_frontend::ReductionMode_t::MAX, true);
+        run_low_precision_reduction(type, cudnn_frontend::ReductionMode_t::MIN, false);
+        run_low_precision_reduction(type, cudnn_frontend::ReductionMode_t::MIN, true);
     }
 }
 }  // namespace

@@ -1827,6 +1827,7 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
         node->view.reduction_operation =
             *(const cudnnReduceTensorOp_t *)value;
         if (node->view.reduction_operation != CUDNN_REDUCE_TENSOR_ADD &&
+            node->view.reduction_operation != CUDNN_REDUCE_TENSOR_MIN &&
             node->view.reduction_operation != CUDNN_REDUCE_TENSOR_MAX)
             return CUDNN_STATUS_NOT_SUPPORTED;
         status = get_required_attribute(
@@ -3057,6 +3058,7 @@ static cudnnStatus_t validate_reduction_node(
         node->x.rank < 2 || node->x.rank > 5 ||
         node->y.rank != node->x.rank ||
         (node->reduction_operation != CUDNN_REDUCE_TENSOR_ADD &&
+         node->reduction_operation != CUDNN_REDUCE_TENSOR_MIN &&
          node->reduction_operation != CUDNN_REDUCE_TENSOR_MAX))
         return CUDNN_STATUS_NOT_SUPPORTED;
     if (!nvk_cudnn_float_storage_bytes(node->x.data_type) ||

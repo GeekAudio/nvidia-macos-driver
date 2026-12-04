@@ -2,7 +2,8 @@
 
 These CUDA ELF kernels provide the device work for the NVK-backed
 cuFFT subset for one-dimensional transforms and contiguous two-dimensional
-real and complex transforms. The sm_86 cubin contains the following contiguous-batch kernels:
+real and complex transforms, and packed rank-3 FP32 complex transforms. The
+sm_86 cubin contains the following contiguous-batch kernels.
 
 | Entry point | Purpose |
 | --- | --- |
@@ -14,6 +15,7 @@ real and complex transforms. The sm_86 cubin contains the following contiguous-b
 | `nvk_cufft_expand_hermitian` / `nvk_cufft_expand_hermitian_z` | Reconstruct a full spectrum from `N/2 + 1` bins, including odd lengths. |
 | `nvk_cufft_extract_real` / `nvk_cufft_extract_real_z` | Write the real component after an inverse real transform. |
 | `nvk_cufft_transpose` / `nvk_cufft_transpose_z` | Swap each matrix's two axes between the row and column passes of a rank-2 transform. |
+| `nvk_cufft_permute3d` | Reorder a packed FP32 complex volume so the next transform axis is contiguous. |
 
 The unsuffixed entries operate on adjacent FP32 real/imaginary values. The
 `_z` entries use the FP64 layout in `fft64_abi.h`. The host builds matching
@@ -30,8 +32,9 @@ batched C2C and Z2Z, forward and inverse, in-place execution, non-power-of-two
 axes and destination guards against CPU references. Rank-2 R2C/D2Z pack the
 last frequency axis. C2R/Z2D reconstruct the remaining frequencies using
 the conjugate in the opposite row. RTX 3080 checks cover both precisions,
-odd and even axes, row padding, and in-place FP32 transforms. Rank-2 strided
-layouts and rank-3 transforms remain open.
+odd and even axes, row padding, and in-place FP32 transforms. Packed rank-3
+C2C uses three separately transformed axes. Its hardware regression covers
+non-power-of-two axes, batches, CUDA Graph forward replay, and in-place inverse.
 
 ## Rebuild
 
@@ -50,7 +53,7 @@ The FFT build selects PTX 7.1 for sm_86. Cubin generation does not use the GPU.
 
 SHA-256:
 
-- CUDA source: `c0a8a752f6afeb99e970d36872598cc916ba4adb55f950cc45f4b7314a6d8f69`
+- CUDA source: `4c63b168857b5d8f15fcee5b120d94ef3dcc9df667eb5f981d581dd57584aa3d`
 - double-complex ABI header: `4d5951092977a02dd3e81c82be8eb5217492f21ce083cb8e6415a6fe8594c1a2`
-- PTX: `227e4e79715a89764594427356003ba244c87ddbc60e2b1d4cdc87312e145d22`
-- sm_86 cubin: `504b95e830547fae3737c9f5c65c0ce50c0bba567ccbbec1bb247209bec24285`
+- PTX: `5b91b69194c8a542a96f73fe1cbfe917a43d4e171224b6befadb363fc9c5decb`
+- sm_86 cubin: `40217d03cf0af692cb7753906a95c5b07fd6926ae180bb821b6f8085118d6fea`

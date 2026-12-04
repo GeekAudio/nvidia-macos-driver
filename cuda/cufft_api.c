@@ -2,6 +2,7 @@
 #include "cuda_subset.h"
 #include "include/cufft.h"
 #include "include/cufftXt.h"
+#include "cufft_rank3_internal.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -24,6 +25,7 @@
  * directly while retaining the outer wrapper's lock. */
 #define cufftPlan1d nvk_cufft_plan1d_impl
 #define cufftPlan2d nvk_cufft_plan2d_impl
+#define cufftPlan3d nvk_cufft_plan3d_impl
 #define cufftCreate nvk_cufft_create_impl
 #define cufftPlanMany nvk_cufft_plan_many_impl
 #define cufftMakePlanMany nvk_cufft_make_plan_many_impl
@@ -46,6 +48,8 @@
 
 cufftResult CUFFTAPI nvk_cufft_plan1d_impl(cufftHandle *, int, cufftType, int);
 cufftResult CUFFTAPI nvk_cufft_plan2d_impl(cufftHandle *, int, int, cufftType);
+cufftResult CUFFTAPI nvk_cufft_plan3d_impl(
+    cufftHandle *, int, int, int, cufftType);
 cufftResult CUFFTAPI nvk_cufft_create_impl(cufftHandle *);
 cufftResult CUFFTAPI nvk_cufft_plan_many_impl(
     cufftHandle *, int, int *, int *, int, int, int *, int, int,
@@ -97,7 +101,7 @@ struct nvk_cufft_plan {
     int rank;
     int length;
     int batch;
-    int dimensions[2];
+    int dimensions[3];
     cufftType type;
     bool double_precision;
     bool advanced_layout;
@@ -128,6 +132,8 @@ struct nvk_cufft_plan {
     CUfunction extract_real_z;
     CUfunction transpose;
     CUfunction transpose_z;
+    CUfunction permute3d;
+    CUdeviceptr roots_third;
     CUdeviceptr roots;
     CUdeviceptr roots_aux;
     CUdeviceptr scratch[3];
@@ -464,13 +470,15 @@ static cufftResult calculate_work_area_size(struct nvk_cufft_plan *plan)
     const bool unit_complex = complex_transform &&
         ((plan->rank == 1 && plan->length == 1) ||
          (plan->rank == 2 && plan->dimensions[0] == 1 &&
-          plan->dimensions[1] == 1));
+          plan->dimensions[1] == 1) ||
+         (plan->rank == 3 && plan->dimensions[0] == 1 &&
+          plan->dimensions[1] == 1 && plan->dimensions[2] == 1));
     if (unit_complex) {
         plan->work_area_size = 0;
         return CUFFT_SUCCESS;
     }
 
-    const size_t complex_buffers = plan->rank == 2 ? 3u : 2u;
+    const size_t complex_buffers = plan->rank >= 2 ? 3u : 2u;
     if (plan->complex_bytes > SIZE_MAX / complex_buffers)
         return CUFFT_INVALID_SIZE;
     size_t bytes = plan->complex_bytes * complex_buffers;
@@ -551,10 +559,16 @@ static cufftResult bind_external_work_area(struct nvk_cufft_plan *plan,
                        (const void *)(uintptr_t)plan->roots,
                        (size_t)plan->length * plan->complex_element_bytes))
         return CUFFT_INVALID_VALUE;
-    if (plan->roots_aux && plan->rank == 2 &&
+    if (plan->roots_aux && plan->rank >= 2 &&
         ranges_overlap(work_area, required,
                        (const void *)(uintptr_t)plan->roots_aux,
                        (size_t)plan->dimensions[1] *
+                           plan->complex_element_bytes))
+        return CUFFT_INVALID_VALUE;
+    if (plan->roots_third && plan->rank == 3 &&
+        ranges_overlap(work_area, required,
+                       (const void *)(uintptr_t)plan->roots_third,
+                       (size_t)plan->dimensions[2] *
                            plan->complex_element_bytes))
         return CUFFT_INVALID_VALUE;
 
@@ -564,7 +578,7 @@ static cufftResult bind_external_work_area(struct nvk_cufft_plan *plan,
     retire_owned_scratch(plan);
     plan->scratch[0] = base;
     plan->scratch[1] = base + plan->complex_bytes;
-    plan->scratch[2] = plan->rank == 2
+    plan->scratch[2] = plan->rank >= 2
         ? base + 2u * plan->complex_bytes : 0;
     plan->real_scratch = real_transform_type(plan->type)
         ? base + (plan->rank == 2 ? 3u : 2u) * plan->complex_bytes
@@ -691,6 +705,8 @@ static void release_plan_resources(struct nvk_cufft_plan *plan)
         (void)cuMemFree_v2(plan->roots);
     if (plan->roots_aux)
         (void)cuMemFree_v2(plan->roots_aux);
+    if (plan->roots_third)
+        (void)cuMemFree_v2(plan->roots_third);
     free_owned_scratch(plan);
     free_retired_scratch(plan);
     if (plan->module)
@@ -896,6 +912,39 @@ static cufftResult launch_transpose(struct nvk_cufft_plan *plan,
                          (uint32_t)element_count, parameters);
 }
 
+static cufftResult launch_permute_3d(struct nvk_cufft_plan *plan,
+                                     CUdeviceptr input,
+                                     CUdeviceptr output,
+                                     int x, int y, int z, int batch,
+                                     uint32_t order0, uint32_t order1,
+                                     uint32_t order2)
+{
+    if (x <= 0 || y <= 0 || z <= 0 || batch <= 0 ||
+        order0 > 2 || order1 > 2 || order2 > 2 ||
+        order0 == order1 || order0 == order2 || order1 == order2)
+        return CUFFT_INVALID_SIZE;
+
+    uint64_t elements = (uint64_t)(unsigned int)x *
+                        (uint64_t)(unsigned int)y;
+    if (elements > UINT32_MAX / (uint64_t)(unsigned int)z)
+        return CUFFT_INVALID_SIZE;
+    elements *= (uint64_t)(unsigned int)z;
+    if (elements > UINT32_MAX / (uint64_t)(unsigned int)batch)
+        return CUFFT_INVALID_SIZE;
+    elements *= (uint64_t)(unsigned int)batch;
+
+    CUdeviceptr input_arg = input;
+    CUdeviceptr output_arg = output;
+    uint32_t x_arg = (uint32_t)x;
+    uint32_t y_arg = (uint32_t)y;
+    uint32_t z_arg = (uint32_t)z;
+    uint32_t batch_arg = (uint32_t)batch;
+    void *parameters[] = {&input_arg, &output_arg, &x_arg, &y_arg, &z_arg,
+                          &batch_arg, &order0, &order1, &order2};
+    return launch_kernel(plan, plan->permute3d, (uint32_t)elements,
+                         parameters);
+}
+
 static cufftResult transform_2d_dense(struct nvk_cufft_plan *plan,
                                      uint32_t inverse,
                                      CUdeviceptr *output)
@@ -945,6 +994,79 @@ cleanup:
     return status;
 }
 
+static cufftResult transform_3d_dense(struct nvk_cufft_plan *plan,
+                                      uint32_t inverse,
+                                      CUdeviceptr *output)
+{
+    const int x = plan->dimensions[0];
+    const int y = plan->dimensions[1];
+    const int z = plan->dimensions[2];
+    const int matrix_batch = plan->batch;
+    const int saved_length = plan->length;
+    const int saved_batch = plan->batch;
+    const CUdeviceptr saved_roots = plan->roots;
+    CUdeviceptr pass_result = 0;
+    cufftResult status;
+
+    /* Transform contiguous z rows, then reorder [x,y,z] to [z,y,x] so x is
+     * contiguous for the second pass. */
+    plan->length = z;
+    plan->batch = (int)((uint64_t)(unsigned int)x *
+                        (uint64_t)(unsigned int)y *
+                        (uint64_t)(unsigned int)matrix_batch);
+    plan->roots = plan->roots_third;
+    status = transform_full_spectrum(plan, inverse, &pass_result);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+    status = launch_permute_3d(plan, pass_result, plan->scratch[2],
+                               x, y, z, matrix_batch, 2u, 1u, 0u);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+    status = queue_copy(plan->scratch[0], plan->scratch[2],
+                        plan->complex_bytes, plan->stream);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+
+    /* After the first reorder data is [z,y,x]. Transform x, then swap the
+     * last two axes to [z,x,y] for the final one-dimensional pass. */
+    plan->length = x;
+    plan->batch = (int)((uint64_t)(unsigned int)y *
+                        (uint64_t)(unsigned int)z *
+                        (uint64_t)(unsigned int)matrix_batch);
+    plan->roots = saved_roots;
+    status = transform_full_spectrum(plan, inverse, &pass_result);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+    status = launch_permute_3d(plan, pass_result, plan->scratch[2],
+                               z, y, x, matrix_batch, 0u, 2u, 1u);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+    status = queue_copy(plan->scratch[0], plan->scratch[2],
+                        plan->complex_bytes, plan->stream);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+
+    /* Transform y in [z,x,y], then restore the caller's [x,y,z] packing. */
+    plan->length = y;
+    plan->batch = (int)((uint64_t)(unsigned int)z *
+                        (uint64_t)(unsigned int)x *
+                        (uint64_t)(unsigned int)matrix_batch);
+    plan->roots = plan->roots_aux;
+    status = transform_full_spectrum(plan, inverse, &pass_result);
+    if (status != CUFFT_SUCCESS)
+        goto cleanup;
+    status = launch_permute_3d(plan, pass_result, plan->scratch[2],
+                               z, x, y, matrix_batch, 1u, 2u, 0u);
+    if (status == CUFFT_SUCCESS)
+        *output = plan->scratch[2];
+
+cleanup:
+    plan->length = saved_length;
+    plan->batch = saved_batch;
+    plan->roots = saved_roots;
+    return status;
+}
+
 static cufftResult execute_complex_2d(struct nvk_cufft_plan *plan,
                                       void *input,
                                       void *output,
@@ -975,6 +1097,44 @@ static cufftResult execute_complex_2d(struct nvk_cufft_plan *plan,
         return status;
     CUdeviceptr result = 0;
     status = transform_2d_dense(plan,
+        direction == CUFFT_INVERSE ? 1u : 0u, &result);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    return queue_copy((CUdeviceptr)(uintptr_t)output, result,
+                      plan->complex_bytes, plan->stream);
+}
+
+static cufftResult execute_complex_3d(struct nvk_cufft_plan *plan,
+                                      void *input,
+                                      void *output,
+                                      int direction)
+{
+    cufftResult status = validate_work_area(plan);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = check_device_span(input, plan->complex_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = check_device_span(output, plan->complex_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    status = validate_external_work_area_overlap(
+        plan, input, plan->complex_bytes, output, plan->complex_bytes);
+    if (status != CUFFT_SUCCESS)
+        return status;
+
+    const bool in_place = input == output;
+    if (!in_place && ranges_overlap(input, plan->complex_bytes,
+                                    output, plan->complex_bytes))
+        return CUFFT_INVALID_VALUE;
+
+    status = queue_copy(plan->scratch[0],
+                        (CUdeviceptr)(uintptr_t)input,
+                        plan->complex_bytes, plan->stream);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    CUdeviceptr result = 0;
+    status = transform_3d_dense(plan,
         direction == CUFFT_INVERSE ? 1u : 0u, &result);
     if (status != CUFFT_SUCCESS)
         return status;
@@ -1396,6 +1556,156 @@ cufftResult CUFFTAPI cufftPlan2d(cufftHandle *plan_out, int nx, int ny,
     return plan_2d_internal(plan_out, nx, ny, type, 1, true);
 }
 
+static cufftResult upload_c2c_roots(struct nvk_cufft_plan *plan,
+                                    CUdeviceptr *roots_out, int length)
+{
+    if (length <= 0 || (size_t)length >
+            SIZE_MAX / plan->complex_element_bytes)
+        return CUFFT_INVALID_SIZE;
+    const size_t root_bytes = (size_t)length * plan->complex_element_bytes;
+    CUresult result = allocate_device(roots_out, root_bytes);
+    if (result != CUDA_SUCCESS)
+        return map_driver_error(result);
+    cufftComplex *host_roots = malloc(root_bytes);
+    if (!host_roots)
+        return CUFFT_ALLOC_FAILED;
+    const double tau = 6.283185307179586476925286766559;
+    for (int index = 0; index < length; ++index) {
+        const double angle = -tau * (double)index / (double)length;
+        host_roots[index].x = (float)cos(angle);
+        host_roots[index].y = (float)sin(angle);
+    }
+    result = cuMemcpyHtoD_v2(*roots_out, host_roots, root_bytes);
+    free(host_roots);
+    return map_driver_error(result);
+}
+
+static cufftResult check_rank3_geometry(
+    const int dimensions[3], cufftType type, int batch,
+    struct nvk_cufft_rank3_geometry *geometry)
+{
+    if (type != CUFFT_C2C)
+        return type == CUFFT_R2C || type == CUFFT_C2R ||
+                       type == CUFFT_Z2Z || type == CUFFT_D2Z ||
+                       type == CUFFT_Z2D
+            ? CUFFT_NOT_SUPPORTED : CUFFT_INVALID_TYPE;
+    if (!valid_length(dimensions[0]) || !valid_length(dimensions[1]) ||
+        !valid_length(dimensions[2]))
+        return CUFFT_INVALID_SIZE;
+    return nvk_cufft_rank3_geometry(dimensions, batch, sizeof(cufftComplex),
+                                    geometry);
+}
+
+static cufftResult plan_3d_internal(cufftHandle *plan_out,
+                                    int nx, int ny, int nz, cufftType type,
+                                    int batch, bool auto_allocate)
+{
+    if (!plan_out)
+        return CUFFT_INVALID_VALUE;
+    *plan_out = 0;
+    const int dimensions[3] = {nx, ny, nz};
+    struct nvk_cufft_rank3_geometry geometry;
+    cufftResult status = check_rank3_geometry(dimensions, type, batch, &geometry);
+    if (status != CUFFT_SUCCESS)
+        return status;
+
+    status = plan_1d_internal(plan_out, nx, type, geometry.axis_batches[0],
+                              auto_allocate);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    struct nvk_cufft_plan *plan = find_plan(*plan_out);
+    if (!plan || !plan->configured) {
+        (void)cufftDestroy(*plan_out);
+        *plan_out = 0;
+        return CUFFT_INTERNAL_ERROR;
+    }
+
+    CUresult result = cuModuleGetFunction(
+        &plan->permute3d, plan->module, "nvk_cufft_permute3d");
+    if (result != CUDA_SUCCESS) {
+        status = result == CUDA_ERROR_NOT_FOUND
+            ? CUFFT_NOT_SUPPORTED : map_driver_error(result);
+        (void)cufftDestroy(*plan_out);
+        *plan_out = 0;
+        return status;
+    }
+    if (plan->complex_bytes != geometry.complex_bytes) {
+        (void)cufftDestroy(*plan_out);
+        *plan_out = 0;
+        return CUFFT_INTERNAL_ERROR;
+    }
+
+    status = upload_c2c_roots(plan, &plan->roots_aux, ny);
+    if (status == CUFFT_SUCCESS)
+        status = upload_c2c_roots(plan, &plan->roots_third, nz);
+    if (status != CUFFT_SUCCESS) {
+        (void)cufftDestroy(*plan_out);
+        *plan_out = 0;
+        return status;
+    }
+
+    plan->rank = 3;
+    plan->auto_allocate = auto_allocate;
+    memcpy(plan->dimensions, dimensions, sizeof(dimensions));
+    plan->length = nx;
+    plan->batch = batch;
+    plan->type = CUFFT_C2C;
+    plan->double_precision = false;
+    plan->advanced_layout = false;
+    plan->rank2_explicit_layout = false;
+    plan->input_stride = 1;
+    plan->output_stride = 1;
+    plan->input_distance = 0;
+    plan->output_distance = 0;
+    plan->input_span_bytes = geometry.complex_bytes;
+    plan->output_span_bytes = geometry.complex_bytes;
+    status = calculate_work_area_size(plan);
+    if (status != CUFFT_SUCCESS ||
+        plan->work_area_size != geometry.work_area_bytes) {
+        (void)cufftDestroy(*plan_out);
+        *plan_out = 0;
+        return status != CUFFT_SUCCESS ? status : CUFFT_INTERNAL_ERROR;
+    }
+
+    if (auto_allocate && plan->work_area_size != 0) {
+        plan->owns_scratch = true;
+        for (size_t index = 0; index < 3; ++index) {
+            if (plan->scratch[index])
+                continue;
+            result = allocate_device(&plan->scratch[index],
+                                     geometry.complex_bytes);
+            if (result != CUDA_SUCCESS) {
+                status = map_driver_error(result);
+                (void)cufftDestroy(*plan_out);
+                *plan_out = 0;
+                return status;
+            }
+        }
+    }
+    return CUFFT_SUCCESS;
+}
+
+cufftResult CUFFTAPI cufftPlan3d(cufftHandle *plan_out,
+                                 int nx, int ny, int nz,
+                                 cufftType type)
+{
+    return plan_3d_internal(plan_out, nx, ny, nz, type, 1, true);
+}
+
+cufftResult CUFFTAPI cufftEstimate3d(int nx, int ny, int nz, cufftType type,
+                                     size_t *work_size)
+{
+    if (!work_size)
+        return CUFFT_INVALID_VALUE;
+    *work_size = 0;
+    const int dimensions[3] = {nx, ny, nz};
+    struct nvk_cufft_rank3_geometry geometry;
+    cufftResult status = check_rank3_geometry(dimensions, type, 1, &geometry);
+    if (status == CUFFT_SUCCESS)
+        *work_size = geometry.work_area_bytes;
+    return status;
+}
+
 static cufftResult plan_many_internal(
     cufftHandle *plan_out, int rank, int *n, int *inembed, int istride,
     int idist, int *onembed, int ostride, int odist, cufftType type,
@@ -1406,10 +1716,43 @@ static cufftResult plan_many_internal(
     *plan_out = 0;
     if (rank <= 0)
         return CUFFT_INVALID_VALUE;
-    if (rank > 2)
+    if (rank > 3)
         return CUFFT_NOT_SUPPORTED;
     if (!n)
         return CUFFT_INVALID_VALUE;
+    if (rank == 3) {
+        if (type != CUFFT_C2C)
+            return plan_3d_internal(plan_out, n[0], n[1], n[2], type,
+                                    batch, auto_allocate);
+        if (inembed && onembed) {
+            for (int axis = 0; axis < 3; ++axis) {
+                if (n[axis] <= 0 || inembed[axis] <= 0 ||
+                    onembed[axis] <= 0 || istride <= 0 || ostride <= 0 ||
+                    idist <= 0 || odist <= 0)
+                    return CUFFT_INVALID_VALUE;
+                if (inembed[axis] < n[axis] || onembed[axis] < n[axis])
+                    return CUFFT_INVALID_SIZE;
+            }
+            const int dimensions[3] = {n[0], n[1], n[2]};
+            struct nvk_cufft_rank3_geometry geometry;
+            cufftResult status = nvk_cufft_rank3_geometry(
+                dimensions, batch, sizeof(cufftComplex), &geometry);
+            if (status != CUFFT_SUCCESS)
+                return status;
+            const uint64_t transform_elements =
+                (uint64_t)geometry.elements / (uint64_t)(unsigned int)batch;
+            if (inembed[0] != n[0] || inembed[1] != n[1] ||
+                inembed[2] != n[2] || onembed[0] != n[0] ||
+                onembed[1] != n[1] || onembed[2] != n[2] ||
+                istride != 1 || ostride != 1 ||
+                transform_elements > INT_MAX ||
+                idist != (int)transform_elements ||
+                odist != (int)transform_elements)
+                return CUFFT_NOT_SUPPORTED;
+        }
+        return plan_3d_internal(plan_out, n[0], n[1], n[2], type,
+                                batch, auto_allocate);
+    }
     if (rank == 2) {
         if (inembed && onembed) {
             if (n[0] <= 0 || n[1] <= 0 || inembed[0] <= 0 ||
@@ -1496,7 +1839,7 @@ cufftResult CUFFTAPI cufftMakePlanMany(cufftHandle id,
         return CUFFT_INVALID_PLAN;
     if (rank <= 0)
         return CUFFT_INVALID_VALUE;
-    if (rank > 2)
+    if (rank > 3)
         return CUFFT_NOT_SUPPORTED;
     if (!n)
         return CUFFT_INVALID_VALUE;
@@ -1629,9 +1972,9 @@ static bool long_long_to_int(long long int value, int *out)
 }
 
 struct cufft_many_int_arguments {
-    int dimensions[2];
-    int input_embed[2];
-    int output_embed[2];
+    int dimensions[3];
+    int input_embed[3];
+    int output_embed[3];
     int input_stride;
     int input_distance;
     int output_stride;
@@ -1650,7 +1993,7 @@ static cufftResult convert_plan_many64_arguments(
         return CUFFT_INVALID_VALUE;
     if (rank <= 0)
         return CUFFT_INVALID_VALUE;
-    if (rank > 2)
+    if (rank > 3)
         return CUFFT_NOT_SUPPORTED;
     if (!n)
         return CUFFT_INVALID_VALUE;
@@ -1730,14 +2073,14 @@ cufftResult CUFFTAPI cufftGetSizeMany(
         return status;
     if (rank <= 0)
         return CUFFT_INVALID_VALUE;
-    if (rank > 2)
+    if (rank > 3)
         return CUFFT_NOT_SUPPORTED;
     if (!n)
         return CUFFT_INVALID_VALUE;
 
-    long long int dimensions[2] = {0, 0};
-    long long int input_embed[2] = {0, 0};
-    long long int output_embed[2] = {0, 0};
+    long long int dimensions[3] = {0, 0, 0};
+    long long int input_embed[3] = {0, 0, 0};
+    long long int output_embed[3] = {0, 0, 0};
     const bool advanced_layout = inembed && onembed;
     for (int axis = 0; axis < rank; ++axis) {
         dimensions[axis] = n[axis];
@@ -1813,7 +2156,7 @@ cufftResult CUFFTAPI cufftXtMakePlanMany(
     *work_size = 0;
     if (rank <= 0)
         return CUFFT_INVALID_VALUE;
-    if (rank > 2)
+    if (rank > 3)
         return CUFFT_NOT_SUPPORTED;
     if (!n)
         return CUFFT_INVALID_VALUE;
@@ -1824,9 +2167,9 @@ cufftResult CUFFTAPI cufftXtMakePlanMany(
     if (status != CUFFT_SUCCESS)
         return status;
 
-    int dimensions[2] = {0, 0};
-    int input_embed[2] = {0, 0};
-    int output_embed[2] = {0, 0};
+    int dimensions[3] = {0};
+    int input_embed[3] = {0};
+    int output_embed[3] = {0};
     for (int axis = 0; axis < rank; ++axis)
         if (!long_long_to_int(n[axis], &dimensions[axis]))
             return CUFFT_INVALID_SIZE;
@@ -1926,7 +2269,9 @@ static cufftResult execute_complex(cufftHandle id,
     const bool unit_complex =
         (plan->rank == 1 && plan->length == 1) ||
         (plan->rank == 2 && plan->dimensions[0] == 1 &&
-         plan->dimensions[1] == 1);
+         plan->dimensions[1] == 1) ||
+        (plan->rank == 3 && plan->dimensions[0] == 1 &&
+         plan->dimensions[1] == 1 && plan->dimensions[2] == 1);
     if (unit_complex) {
         if (!input || !output)
             return CUFFT_INVALID_VALUE;
@@ -1974,6 +2319,8 @@ static cufftResult execute_complex(cufftHandle id,
     }
     if (plan->rank == 2)
         return execute_complex_2d(plan, input, output, direction);
+    if (plan->rank == 3)
+        return execute_complex_3d(plan, input, output, direction);
     if (plan->advanced_layout && input == output)
         return CUFFT_NOT_SUPPORTED;
     const size_t input_span = plan->advanced_layout
@@ -2540,6 +2887,7 @@ cufftResult CUFFTAPI cufftGetProperty(libraryPropertyType type, int *value)
 
 #undef cufftPlan1d
 #undef cufftPlan2d
+#undef cufftPlan3d
 #undef cufftCreate
 #undef cufftPlanMany
 #undef cufftMakePlanMany
@@ -2582,6 +2930,26 @@ CUFFT_LOCKED_API(cufftCreate, nvk_cufft_create_impl,
 CUFFT_LOCKED_API(cufftPlan2d, nvk_cufft_plan2d_impl,
                  (cufftHandle *plan_out, int nx, int ny, cufftType type),
                  (plan_out, nx, ny, type))
+CUFFT_LOCKED_API(cufftPlan3d, nvk_cufft_plan3d_impl,
+                 (cufftHandle *plan_out, int nx, int ny, int nz,
+                  cufftType type),
+                 (plan_out, nx, ny, nz, type))
+cufftResult CUFFTAPI cufftMakePlan3d(cufftHandle id, int nx, int ny, int nz,
+                                     cufftType type, size_t *work_size)
+{
+    int dimensions[3] = {nx, ny, nz};
+    return cufftMakePlanMany(id, 3, dimensions, NULL, 1, 1, NULL, 1, 1,
+                             type, 1, work_size);
+}
+
+cufftResult CUFFTAPI cufftGetSize3d(cufftHandle id, int nx, int ny, int nz,
+                                    cufftType type, size_t *work_size)
+{
+    int dimensions[3] = {nx, ny, nz};
+    return cufftGetSizeMany(id, 3, dimensions, NULL, 1, 1, NULL, 1, 1,
+                            type, 1, work_size);
+}
+
 CUFFT_LOCKED_API(cufftPlanMany, nvk_cufft_plan_many_impl,
                  (cufftHandle *plan_out, int rank, int *n, int *inembed,
                   int istride, int idist, int *onembed, int ostride,

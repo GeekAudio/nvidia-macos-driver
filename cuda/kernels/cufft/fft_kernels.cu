@@ -425,3 +425,45 @@ extern "C" __global__ void nvk_cufft_transpose_z(
     const uint32_t column = local % columns;
     output[batch * matrix_size + column * rows + row] = input[index];
 }
+
+/* Reorder a packed [x,y,z] volume according to output_axis -> input_axis.
+ * Rank-3 plans use this to make each transform axis contiguous between the
+ * existing batched one-dimensional FFT passes. */
+extern "C" __global__ void nvk_cufft_permute3d(
+    const nvk_cufft_complex *input,
+    nvk_cufft_complex *output,
+    uint32_t x,
+    uint32_t y,
+    uint32_t z,
+    uint32_t batch_count,
+    uint32_t order0,
+    uint32_t order1,
+    uint32_t order2)
+{
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    const uint32_t volume = x * y * z;
+    const uint32_t element_count = volume * batch_count;
+    if (index >= element_count)
+        return;
+
+    const uint32_t output_x = order0 == 0 ? x : order0 == 1 ? y : z;
+    const uint32_t output_y = order1 == 0 ? x : order1 == 1 ? y : z;
+    const uint32_t output_z = order2 == 0 ? x : order2 == 1 ? y : z;
+    const uint32_t batch = index / volume;
+    const uint32_t output_local = index % volume;
+    const uint32_t output_coordinate_z = output_local % output_z;
+    const uint32_t output_coordinate_y =
+        (output_local / output_z) % output_y;
+    const uint32_t output_coordinate_x =
+        output_local / (output_y * output_z);
+
+    uint32_t input_coordinate[3] = {0, 0, 0};
+    input_coordinate[order0] = output_coordinate_x;
+    input_coordinate[order1] = output_coordinate_y;
+    input_coordinate[order2] = output_coordinate_z;
+    const uint32_t input_index = batch * volume +
+        (input_coordinate[0] * y + input_coordinate[1]) * z +
+        input_coordinate[2];
+    output[index] = input[input_index];
+}

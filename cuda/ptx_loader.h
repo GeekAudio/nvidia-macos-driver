@@ -31,6 +31,10 @@ typedef struct nvk_ptx_compile_options {
     bool generate_line_info;
     bool has_max_registers;
     uint32_t max_registers;
+    bool verbose;
+    /* Caller-owned bounded info output, used only for verbose PTX JIT. */
+    char *info_log;
+    size_t info_log_capacity;
 } nvk_ptx_compile_options;
 
 /* Link ordered PTX and/or sm_86 cubin inputs using the optional nvJitLink

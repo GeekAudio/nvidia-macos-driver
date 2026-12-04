@@ -10,6 +10,7 @@
 #include <nvrtc.h>
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,6 +79,23 @@ typedef struct CompileJob {
     const char *const *options;
     nvrtcResult result;
 } CompileJob;
+
+typedef struct FlowCallbackState {
+    atomic_uint calls;
+    atomic_uint invalid_arguments;
+} FlowCallbackState;
+
+static int count_flow_callback(void *payload, void *reserved)
+{
+    FlowCallbackState *state = payload;
+    if (!state)
+        return 1;
+    if (reserved)
+        atomic_store_explicit(&state->invalid_arguments, 1u,
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&state->calls, 1u, memory_order_relaxed);
+    return 0;
+}
 
 static void report_nvrtc(const char *operation, nvrtcResult result)
 {
@@ -535,8 +553,14 @@ cleanup:
     return passed;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    int flow_callback_enabled =
+        argc == 2 && strcmp(argv[1], "--flow-callback") == 0;
+    if (argc > 2 || (argc == 2 && !flow_callback_enabled)) {
+        fputs("usage: nvrtc_compile_run [--flow-callback]\n", stderr);
+        return EXIT_FAILURE;
+    }
     const char *const ptx_options[] = {
         "--gpu-architecture=compute_86", "--std=c++14", "-DNVRTC_BIAS=37"
     };
@@ -575,6 +599,9 @@ int main(void)
     const char *lowered_before_compile = NULL;
     CompileJob ptx_job = {0};
     CompileJob cubin_job = {0};
+    FlowCallbackState flow_state;
+    atomic_init(&flow_state.calls, 0u);
+    atomic_init(&flow_state.invalid_arguments, 0u);
 
     if (!check_nvrtc("nvrtcVersion", nvrtcVersion(&major, &minor)))
         goto cleanup;
@@ -604,6 +631,11 @@ int main(void)
                      nvrtcAddNameExpression(ptx_program, kNameExpression)) ||
         !check_nvrtc("nvrtcAddNameExpression(CUBIN)",
                      nvrtcAddNameExpression(cubin_program, kNameExpression)))
+        goto cleanup;
+    if (flow_callback_enabled &&
+        !check_nvrtc("nvrtcSetFlowCallback(CUBIN)",
+                     nvrtcSetFlowCallback(cubin_program, count_flow_callback,
+                                          &flow_state)))
         goto cleanup;
     if (!expect_nvrtc("nvrtcGetLoweredName before compilation",
                       nvrtcGetLoweredName(ptx_program, kNameExpression,
@@ -692,6 +724,19 @@ int main(void)
     if (!check_nvrtc("parallel CUBIN compilation", cubin_job.result)) {
         (void)get_program_log(cubin_program, "parallel CUBIN compilation", 1, NULL);
         goto cleanup;
+    }
+    if (flow_callback_enabled) {
+        unsigned int callback_count = atomic_load_explicit(
+            &flow_state.calls, memory_order_relaxed);
+        unsigned int invalid_arguments = atomic_load_explicit(
+            &flow_state.invalid_arguments, memory_order_relaxed);
+        if (!callback_count || invalid_arguments) {
+            fprintf(stderr,
+                    "flow callback delivery failed (callbacks=%u, invalid arguments=%u)\n",
+                    callback_count, invalid_arguments);
+            goto cleanup;
+        }
+        printf("NVRTC flow callback delivered %u event(s)\n", callback_count);
     }
     if (!get_program_log(ptx_program, "PTX compilation", 0, NULL) ||
         !get_program_log(cubin_program, "CUBIN compilation", 0, NULL) ||

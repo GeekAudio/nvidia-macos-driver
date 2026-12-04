@@ -53,6 +53,10 @@ struct nvk_nvrtc_compile_request {
     const char *const *name_expressions;
     const size_t *name_expression_sizes;
     size_t name_expression_count;
+    /* Local-only callback state; only the enabled bit crosses the worker wire. */
+    bool flow_callback_enabled;
+    int (*flow_callback)(void *, void *);
+    void *flow_payload;
 };
 
 enum nvk_nvrtc_operation {

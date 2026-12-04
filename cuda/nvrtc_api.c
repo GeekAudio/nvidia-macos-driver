@@ -56,6 +56,8 @@ struct _nvrtcProgram {
     nvrtcResult pch_create_status;
     nvrtcResult pch_heap_size_required_status;
     size_t pch_heap_size_required;
+    int (*flow_callback)(void *, void *);
+    void *flow_payload;
 };
 
 static const char *const kErrorStrings[] = {
@@ -834,6 +836,9 @@ nvrtcCompileProgram(nvrtcProgram program, int num_options,
     request.options = option_copies;
     request.option_sizes = option_sizes;
     request.option_count = (size_t)num_options;
+    request.flow_callback_enabled = program->flow_callback != NULL;
+    request.flow_callback = program->flow_callback;
+    request.flow_payload = program->flow_payload;
     nvrtcResult heap_result = nvrtcGetPCHHeapSize(&request.pch_heap_size);
     if (heap_result != NVRTC_SUCCESS) {
         struct nvk_nvrtc_reply failure_reply;
@@ -870,6 +875,23 @@ nvrtcCompileProgram(nvrtcProgram program, int num_options,
     free(option_sizes);
     unlock_program(program);
     return result;
+}
+
+nvrtcResult
+nvrtcSetFlowCallback(nvrtcProgram program,
+                     int (*callback)(void *, void *), void *payload)
+{
+    nvrtcResult locked = lock_program(program);
+    if (locked != NVRTC_SUCCESS)
+        return locked;
+    if (!callback) {
+        unlock_program(program);
+        return NVRTC_ERROR_INVALID_INPUT;
+    }
+    program->flow_callback = callback;
+    program->flow_payload = payload;
+    unlock_program(program);
+    return NVRTC_SUCCESS;
 }
 
 nvrtcResult

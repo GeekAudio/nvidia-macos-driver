@@ -7,11 +7,13 @@
 
 #include "nvrtc_vendor.h"
 
+#include "../nvrtc_wire.h"
 #include "nvvm_locale.h"
 #include "../../dlss/elfhost.h"
 
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -19,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -38,6 +41,8 @@ typedef nvrtcResult (*nvrtc_create_fn)(nvrtcProgram *, const char *,
 typedef nvrtcResult (*nvrtc_destroy_fn)(nvrtcProgram *);
 typedef nvrtcResult (*nvrtc_compile_fn)(nvrtcProgram, int,
                                         const char *const *);
+typedef nvrtcResult (*nvrtc_set_flow_callback_fn)(
+    nvrtcProgram, int (*)(void *, void *), void *);
 typedef nvrtcResult (*nvrtc_add_name_fn)(nvrtcProgram, const char *const);
 typedef nvrtcResult (*nvrtc_get_lowered_fn)(nvrtcProgram, const char *const,
                                             const char **);
@@ -52,6 +57,7 @@ struct nvk_nvrtc_api {
     nvrtc_create_fn create_program;
     nvrtc_destroy_fn destroy_program;
     nvrtc_compile_fn compile_program;
+    nvrtc_set_flow_callback_fn set_flow_callback;
     nvrtc_add_name_fn add_name_expression;
     nvrtc_get_lowered_fn get_lowered_name;
     nvrtc_get_size_fn get_log_size;
@@ -88,6 +94,13 @@ struct nvk_nvrtc_prepared_program {
     char **options;
     char **expressions;
     nvrtcProgram program;
+};
+
+struct nvk_nvrtc_flow_bridge {
+    int socket_fd;
+    pthread_mutex_t mutex;
+    bool cancelled;
+    bool failed;
 };
 
 #define STATUS_NOT_CALLED NVK_NVRTC_STATUS_NOT_CALLED
@@ -154,6 +167,89 @@ static bool load_symbol(elfhost_module *module, const char *name,
         return false;
     memcpy(destination, &symbol, destination_size);
     return true;
+}
+
+static void encode_control_u32(unsigned char output[4], uint32_t value)
+{
+    output[0] = (unsigned char)value;
+    output[1] = (unsigned char)(value >> 8);
+    output[2] = (unsigned char)(value >> 16);
+    output[3] = (unsigned char)(value >> 24);
+}
+
+static uint32_t decode_control_u32(const unsigned char input[4])
+{
+    return (uint32_t)input[0] | ((uint32_t)input[1] << 8) |
+           ((uint32_t)input[2] << 16) | ((uint32_t)input[3] << 24);
+}
+
+static bool fd_read_full(int descriptor, void *buffer, size_t size)
+{
+    unsigned char *bytes = buffer;
+    while (size) {
+        ssize_t amount = read(descriptor, bytes, size);
+        if (amount < 0 && errno == EINTR)
+            continue;
+        if (amount <= 0)
+            return false;
+        bytes += (size_t)amount;
+        size -= (size_t)amount;
+    }
+    return true;
+}
+
+static bool fd_write_full(int descriptor, const void *buffer, size_t size)
+{
+    const unsigned char *bytes = buffer;
+    while (size) {
+        ssize_t amount = write(descriptor, bytes, size);
+        if (amount < 0 && errno == EINTR)
+            continue;
+        if (amount <= 0)
+            return false;
+        bytes += (size_t)amount;
+        size -= (size_t)amount;
+    }
+    return true;
+}
+
+static bool flow_bridge_send_event(struct nvk_nvrtc_flow_bridge *bridge)
+{
+    unsigned char message[NVK_NVRTC_CONTROL_MESSAGE_SIZE];
+    memcpy(message, NVK_NVRTC_CONTROL_RESPONSE_MAGIC, 8u);
+    encode_control_u32(message + 8u, NVK_NVRTC_CONTROL_VERSION);
+    encode_control_u32(message + 12u, NVK_NVRTC_CONTROL_FLOW_CALLBACK);
+    return fd_write_full(bridge->socket_fd, message, sizeof(message));
+}
+
+static int nvrtc_flow_callback_bridge(void *payload, void *reserved)
+{
+    (void)reserved;
+    struct nvk_nvrtc_flow_bridge *bridge = payload;
+    if (!bridge || pthread_mutex_lock(&bridge->mutex) != 0)
+        return 1;
+    if (!bridge->cancelled && !bridge->failed) {
+        if (!flow_bridge_send_event(bridge)) {
+            bridge->failed = true;
+        } else {
+            unsigned char message[NVK_NVRTC_CONTROL_MESSAGE_SIZE];
+            if (!fd_read_full(bridge->socket_fd, message, sizeof(message)) ||
+                memcmp(message, NVK_NVRTC_CONTROL_REQUEST_MAGIC, 8u) != 0 ||
+                decode_control_u32(message + 8u) !=
+                    NVK_NVRTC_CONTROL_VERSION) {
+                bridge->failed = true;
+            } else {
+                uint32_t command = decode_control_u32(message + 12u);
+                if (command == NVK_NVRTC_CONTROL_FLOW_CANCEL)
+                    bridge->cancelled = true;
+                else if (command != NVK_NVRTC_CONTROL_FLOW_CONTINUE)
+                    bridge->failed = true;
+            }
+        }
+    }
+    bool cancelled = bridge->cancelled || bridge->failed;
+    (void)pthread_mutex_unlock(&bridge->mutex);
+    return cancelled ? 1 : 0;
 }
 
 #define LOAD_NVRTC_SYMBOL(field, symbol_name) \
@@ -255,6 +351,7 @@ nvk_nvrtc_vendor_open(struct nvk_nvrtc_vendor_context *context,
     LOAD_NVRTC_SYMBOL(create_program, "nvrtcCreateProgram");
     LOAD_NVRTC_SYMBOL(destroy_program, "nvrtcDestroyProgram");
     LOAD_NVRTC_SYMBOL(compile_program, "nvrtcCompileProgram");
+    LOAD_NVRTC_SYMBOL(set_flow_callback, "nvrtcSetFlowCallback");
     LOAD_NVRTC_SYMBOL(add_name_expression, "nvrtcAddNameExpression");
     LOAD_NVRTC_SYMBOL(get_lowered_name, "nvrtcGetLoweredName");
     LOAD_NVRTC_SYMBOL(get_log_size, "nvrtcGetProgramLogSize");
@@ -769,7 +866,8 @@ static nvrtcResult add_and_collect_names(
 static enum nvk_nvrtc_transport_status run_compile(
     struct nvk_nvrtc_vendor_context *context,
     const struct nvk_nvrtc_compile_request *request,
-    struct nvk_nvrtc_reply *reply)
+    struct nvk_nvrtc_reply *reply,
+    int callback_socket_fd)
 {
     if (!context || !context->implementation || !request || !reply)
         return NVK_NVRTC_TRANSPORT_ERROR;
@@ -797,6 +895,10 @@ static enum nvk_nvrtc_transport_status run_compile(
         return NVK_NVRTC_TRANSPORT_SUCCESS;
     enum nvk_nvrtc_transport_status transport = NVK_NVRTC_TRANSPORT_SUCCESS;
     struct nvk_nvrtc_prepared_program prepared = {0};
+    struct nvk_nvrtc_flow_bridge flow_bridge = {
+        .socket_fd = callback_socket_fd,
+    };
+    bool flow_mutex_initialized = false;
     transport = prepare_program(implementation, request, reply, &prepared);
     if (transport != NVK_NVRTC_TRANSPORT_SUCCESS || !prepared.program)
         goto cleanup;
@@ -813,9 +915,34 @@ static enum nvk_nvrtc_transport_status run_compile(
         }
     }
 
+    if (request->flow_callback_enabled) {
+        if (callback_socket_fd < 0 ||
+            pthread_mutex_init(&flow_bridge.mutex, NULL) != 0) {
+            reply->status = NVRTC_ERROR_INTERNAL_ERROR;
+            goto cleanup;
+        }
+        flow_mutex_initialized = true;
+        reply->status = implementation->api.set_flow_callback(
+            prepared.program, nvrtc_flow_callback_bridge, &flow_bridge);
+        if (reply->status != NVRTC_SUCCESS)
+            goto cleanup;
+    }
     reply->status = implementation->api.compile_program(
         prepared.program, (int)request->option_count,
         (const char *const *)prepared.options);
+    if (flow_mutex_initialized) {
+        int lock_error = pthread_mutex_lock(&flow_bridge.mutex);
+        if (lock_error != 0) {
+            transport = NVK_NVRTC_TRANSPORT_ERROR;
+            goto cleanup;
+        }
+        bool flow_failed = flow_bridge.failed;
+        (void)pthread_mutex_unlock(&flow_bridge.mutex);
+        if (flow_failed) {
+            transport = NVK_NVRTC_TRANSPORT_ERROR;
+            goto cleanup;
+        }
+    }
     transport = collect_log(implementation, prepared.program, reply);
     if (transport != NVK_NVRTC_TRANSPORT_SUCCESS)
         goto cleanup;
@@ -862,6 +989,8 @@ static enum nvk_nvrtc_transport_status run_compile(
     }
 
 cleanup:
+    if (flow_mutex_initialized)
+        (void)pthread_mutex_destroy(&flow_bridge.mutex);
     free_prepared_program(implementation, &prepared,
                           request->header_count, request->option_count,
                           request->name_expression_count);
@@ -875,9 +1004,10 @@ cleanup:
 enum nvk_nvrtc_transport_status
 nvk_nvrtc_vendor_compile(struct nvk_nvrtc_vendor_context *context,
                          const struct nvk_nvrtc_compile_request *request,
-                         struct nvk_nvrtc_reply *reply)
+                         struct nvk_nvrtc_reply *reply,
+                         int callback_socket_fd)
 {
-    return run_compile(context, request, reply);
+    return run_compile(context, request, reply, callback_socket_fd);
 }
 
 enum nvk_nvrtc_transport_status

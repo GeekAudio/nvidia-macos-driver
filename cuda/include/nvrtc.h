@@ -70,8 +70,67 @@ nvrtcResult nvrtcGetPCHHeapSizeRequired(nvrtcProgram prog, size_t *size);
 nvrtcResult nvrtcGetPCHHeapSize(size_t *size);
 nvrtcResult nvrtcSetPCHHeapSize(size_t size);
 
+/* Register a compiler callback that can interrupt an in-flight compilation. */
+nvrtcResult nvrtcSetFlowCallback(nvrtcProgram prog,
+                                 int (*callback)(void *, void *),
+                                 void *payload);
+
 #ifdef __cplusplus
 }
+#endif
+
+#if defined(__cplusplus) && defined(NVRTC_GET_TYPE_NAME) && \
+    NVRTC_GET_TYPE_NAME
+#if defined(__clang__) || defined(__GNUC__)
+#include <cxxabi.h>
+#include <cstdlib>
+#include <string>
+#include <typeinfo>
+
+template <typename T> struct __nvrtcGetTypeName_helper_t {};
+
+inline nvrtcResult nvrtcGetTypeName(const std::type_info &type,
+                                    std::string *result)
+{
+    if (!result)
+        return NVRTC_ERROR_INTERNAL_ERROR;
+    int status = 0;
+    char *demangled = abi::__cxa_demangle(type.name(), nullptr, nullptr,
+                                          &status);
+    if (status != 0 || !demangled) {
+        std::free(demangled);
+        return NVRTC_ERROR_INTERNAL_ERROR;
+    }
+    result->assign(demangled);
+    std::free(demangled);
+    return NVRTC_SUCCESS;
+}
+
+template <typename T>
+inline nvrtcResult nvrtcGetTypeName(std::string *result)
+{
+    if (!result)
+        return NVRTC_ERROR_INTERNAL_ERROR;
+    nvrtcResult status = nvrtcGetTypeName(
+        typeid(__nvrtcGetTypeName_helper_t<T>), result);
+    if (status != NVRTC_SUCCESS)
+        return status;
+
+    const std::string representation = *result;
+    const std::string helper = "__nvrtcGetTypeName_helper_t";
+    std::size_t begin = representation.find(helper);
+    if (begin != std::string::npos)
+        begin = representation.find('<', begin + helper.size());
+    std::size_t end = representation.find_last_of('>');
+    if (begin == std::string::npos || end == std::string::npos ||
+        end <= begin)
+        return NVRTC_ERROR_INTERNAL_ERROR;
+    *result = representation.substr(begin + 1u, end - begin - 1u);
+    return NVRTC_SUCCESS;
+}
+#else
+#error "NVRTC_GET_TYPE_NAME requires a compiler with the C++ ABI demangler"
+#endif
 #endif
 
 #endif

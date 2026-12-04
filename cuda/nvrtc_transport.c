@@ -216,7 +216,8 @@ write_request_file(FILE *file,
         !nvk_nvrtc_wire_write_u64(file, (uint64_t)request->source_size) ||
         !nvk_nvrtc_wire_write_u32(file,
                                   (uint32_t)request->program_name_size) ||
-        !nvk_nvrtc_wire_write_u32(file, 0) ||
+        !nvk_nvrtc_wire_write_u32(
+            file, request->flow_callback_enabled ? 1u : 0u) ||
         !nvk_nvrtc_wire_write_u64(file, (uint64_t)request->pch_heap_size) ||
         !nvk_nvrtc_wire_write_bytes(file, request->source,
                                     request->source_size) ||
@@ -1013,6 +1014,8 @@ compile_requests_pch_session(const struct nvk_nvrtc_compile_request *request)
 {
     if (!request)
         return false;
+    if (request->flow_callback_enabled)
+        return true;
     for (size_t index = 0; index < request->option_count; ++index) {
         if (option_requests_pch(request->options[index],
                                 request->option_sizes[index]))
@@ -1022,14 +1025,37 @@ compile_requests_pch_session(const struct nvk_nvrtc_compile_request *request)
 }
 
 static bool
-run_pch_worker_request(struct nvk_nvrtc_reply *reply)
+run_pch_worker_request(struct nvk_nvrtc_reply *reply,
+                       int (*flow_callback)(void *, void *),
+                       void *flow_payload)
 {
     uint32_t status = UINT32_MAX;
-    if (!send_control_request(g_pch_worker.socket_fd,
-                              NVK_NVRTC_CONTROL_REQUEST) ||
-        !receive_control_response(
-            g_pch_worker.socket_fd, NVK_NVRTC_WORKER_TIMEOUT_SECONDS * 1000,
-            &status)) {
+    bool received_final_status = false;
+    bool cancelled = false;
+    if (send_control_request(g_pch_worker.socket_fd,
+                             NVK_NVRTC_CONTROL_REQUEST)) {
+        for (;;) {
+            if (!receive_control_response(
+                    g_pch_worker.socket_fd,
+                    NVK_NVRTC_WORKER_TIMEOUT_SECONDS * 1000, &status))
+                break;
+            if (status != NVK_NVRTC_CONTROL_FLOW_CALLBACK) {
+                received_final_status = true;
+                break;
+            }
+            if (!flow_callback)
+                break;
+            if (!cancelled && flow_callback(flow_payload, NULL) == 1)
+                cancelled = true;
+            uint32_t decision = cancelled
+                ? NVK_NVRTC_CONTROL_FLOW_CANCEL
+                : NVK_NVRTC_CONTROL_FLOW_CONTINUE;
+            if (!send_control_request(g_pch_worker.socket_fd, decision))
+                break;
+        }
+    }
+    if (!received_final_status) {
+        status = UINT32_MAX;
         char diagnostic_path[PATH_MAX];
         char diagnostic[2048];
         int length = snprintf(diagnostic_path, sizeof(diagnostic_path),
@@ -1574,7 +1600,12 @@ invoke_worker(enum nvk_nvrtc_operation operation,
         close(diagnostic_fd);
     }
     if (use_pch_session) {
-        if (!run_pch_worker_request(reply)) {
+        if (!run_pch_worker_request(
+                reply,
+                operation == NVK_NVRTC_OPERATION_COMPILE && request
+                    ? request->flow_callback : NULL,
+                operation == NVK_NVRTC_OPERATION_COMPILE && request
+                    ? request->flow_payload : NULL)) {
             result = NVK_NVRTC_TRANSPORT_ERROR;
             goto cleanup;
         }

@@ -374,6 +374,8 @@ required_build_files=(
     nvrtc_compile_run
     nvrtc_extended_abi
     nvrtc_pch_artifact
+    nvrtc_flow_callback
+    nvrtc_type_name
     nvrtc_lto
     nvjitlink_public
     vector_add
@@ -892,6 +894,8 @@ copy_source cuda/tests/device_reset.c tests/device_reset.c
 copy_source cuda/tests/nvrtc_compile_run.c tests/nvrtc_compile_run.c
 copy_source cuda/tests/nvrtc_extended_abi.c tests/nvrtc_extended_abi.c
 copy_source cuda/tests/nvrtc_pch_artifact.c tests/nvrtc_pch_artifact.c
+copy_source cuda/tests/nvrtc_flow_callback.c tests/nvrtc_flow_callback.c
+copy_source cuda/tests/nvrtc_type_name.cpp tests/nvrtc_type_name.cpp
 copy_source cuda/tests/numba_nvrtc.py tests/numba_nvrtc.py
 copy_source cuda/tests/nvrtc_lto.c tests/nvrtc_lto.c
 copy_source cuda/tests/nvjitlink_public.c tests/nvjitlink_public.c
@@ -3047,9 +3051,12 @@ From this extracted directory, run:
   ./bin/cache-nvrtc --verify
   ./bin/cache-nvjitlink --verify
   NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/nvrtc_compile_run
+  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/nvrtc_compile_run --flow-callback
   ./bin/nvrtc_extended_abi
   ./bin/nvrtc_extended_abi --compile-optix
   ./bin/nvrtc_pch_artifact
+  ./bin/nvrtc_flow_callback
+  ./bin/nvrtc_type_name
   ./bin/occupancy
   ./bin/default_stream_handles
   ./bin/blas_handle
@@ -3715,6 +3722,8 @@ for relative_file in \
     bin/nvrtc_compile_run \
     bin/nvrtc_extended_abi \
     bin/nvrtc_pch_artifact \
+    bin/nvrtc_flow_callback \
+    bin/nvrtc_type_name \
     bin/nvrtc_lto \
     bin/nvjitlink_public \
     bin/cache-nvrtc \
@@ -4316,6 +4325,8 @@ for relative_file in \
     tests/nvrtc_compile_run.c \
     tests/nvrtc_extended_abi.c \
     tests/nvrtc_pch_artifact.c \
+    tests/nvrtc_flow_callback.c \
+    tests/nvrtc_type_name.cpp \
     tests/cudnn_graph.c \
     tests/cudnn_norm.c \
     tests/cudnn_norm_backward.c \

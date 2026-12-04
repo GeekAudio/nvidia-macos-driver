@@ -39,7 +39,8 @@ nvk_nvrtc_vendor_set_pch_heap_size(
 enum nvk_nvrtc_transport_status
 nvk_nvrtc_vendor_compile(struct nvk_nvrtc_vendor_context *context,
                          const struct nvk_nvrtc_compile_request *request,
-                         struct nvk_nvrtc_reply *reply);
+                         struct nvk_nvrtc_reply *reply,
+                         int callback_socket_fd);
 
 enum nvk_nvrtc_transport_status
 nvk_nvrtc_vendor_add_name_expression(

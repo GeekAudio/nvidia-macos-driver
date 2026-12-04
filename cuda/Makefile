@@ -206,6 +206,7 @@ all: $(OUT)/cudnn_gnn_mha_gat_v2_cuda $(OUT)/cudnn_gnn_mha_gat_v2_backward_cuda 
 all: $(OUT)/cusparse_spsm_gpu $(OUT)/cusparse_legacy_csr_sort_gpu $(OUT)/cusolver_xgeqrf_generic_gpu
 all: $(OUT)/cudnn_b2b_causal_conv1d_gpu $(OUT)/cudnn_rnn_tanh_f32_cuda $(OUT)/cuda_graph_node_set_params
 all: $(OUT)/cublas_complex_gemv_gpu $(OUT)/cublas_gemv_strided_batched_gpu $(OUT)/cudnn_gnn_mha_gat_backward_cuda
+all: $(OUT)/nvrtc_flow_callback $(OUT)/nvrtc_type_name
 all: $(OUT)/cusolver_complex_geqrf_gpu
 all: $(OUT)/cuda_graph_exec_kernel_params $(OUT)/cuda_graph_exec_event_setters $(OUT)/cublas_trsm_typed_gpu $(OUT)/cusolver_complex_ungqr_gpu
 all: $(OUT)/cudnn_fft_causal_conv1d_gpu $(OUT)/cusparse_bsrmm_gpu $(OUT)/cusparse_csrgeam2_gpu $(OUT)/cusparse_bsrsv2_gpu $(OUT)/cusparse_bsrsv2_complex_gpu $(OUT)/cusparse_bsrsv2_oracle_test
@@ -591,6 +592,18 @@ $(OUT)/nvrtc_extended_abi: tests/nvrtc_extended_abi.c include/nvrtc.h $(OUT)/lib
 $(OUT)/nvrtc_pch_artifact: tests/nvrtc_pch_artifact.c include/nvrtc.h $(OUT)/libnvrtc.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -pthread -Iinclude -std=c11 $(WARNINGS) "$<" \
 	    $(LOCAL_LINK) -lnvrtc $(LDFLAGS) -o "$@"
+
+$(OUT)/nvrtc_flow_callback: tests/nvrtc_flow_callback.c include/nvrtc.h $(OUT)/libnvrtc.dylib
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
+	    $(LOCAL_LINK) -lnvrtc $(LDFLAGS) -o "$@"
+
+$(OUT)/nvrtc_type_name: tests/nvrtc_type_name.cpp include/nvrtc.h | $(OUT)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Iinclude -std=c++17 $(WARNINGS) "$<" $(LDFLAGS) -o "$@"
+
+.PHONY: test-nvrtc-flow-callback
+test-nvrtc-flow-callback: $(OUT)/nvrtc_flow_callback $(OUT)/nvrtc_type_name
+	"$(OUT)/nvrtc_flow_callback"
+	"$(OUT)/nvrtc_type_name"
 
 test-nvrtc-pch-artifact: $(OUT)/nvrtc_pch_artifact
 	"$(OUT)/nvrtc_pch_artifact"
@@ -1460,6 +1473,8 @@ test: test-cusolver-host-registry-threads test-cusparse-host-threads test-cublas
 	NVK_CUSOLVER_GEQRF_CUBIN="$(abspath $(SOLVER_QR_KERNEL))" NVK_CUSOLVER_ORGQR_CUBIN="$(abspath $(SOLVER_ORGQR_KERNEL))" "$(OUT)/cusolver_orgqr"
 	NVK_CUSOLVER_GEQRF_CUBIN="$(abspath $(SOLVER_QR_KERNEL))" NVK_CUSOLVER_ORMQR_CUBIN="$(abspath $(SOLVER_ORMQR_KERNEL))" "$(OUT)/cusolver_ormqr"
 	"$(OUT)/nvrtc_extended_abi"
+	"$(OUT)/nvrtc_flow_callback"
+	"$(OUT)/nvrtc_type_name"
 	NVK_CURAND_CUBIN="$(abspath $(CURAND_KERNEL))" "$(OUT)/curand_philox"
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/fft"
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/fft_double"

@@ -185,7 +185,7 @@ static bool read_request_payload(FILE *input, struct worker_request *request,
     uint32_t program_name_is_null = 0;
     uint64_t source_size = 0;
     uint32_t program_name_size = 0;
-    uint32_t reserved = 0;
+    uint32_t flow_callback_enabled = 0;
     uint64_t pch_heap_size = 0;
     if (!nvk_nvrtc_wire_read_u32(input, &header_count) ||
         !nvk_nvrtc_wire_read_u32(input, &option_count) ||
@@ -193,7 +193,8 @@ static bool read_request_payload(FILE *input, struct worker_request *request,
         !nvk_nvrtc_wire_read_u32(input, &program_name_is_null) ||
         !nvk_nvrtc_wire_read_u64(input, &source_size) ||
         !nvk_nvrtc_wire_read_u32(input, &program_name_size) ||
-        !nvk_nvrtc_wire_read_u32(input, &reserved) || reserved != 0 ||
+        !nvk_nvrtc_wire_read_u32(input, &flow_callback_enabled) ||
+        flow_callback_enabled > 1 ||
         !nvk_nvrtc_wire_read_u64(input, &pch_heap_size) ||
         pch_heap_size > SIZE_MAX ||
         program_name_is_null > 1 ||
@@ -203,6 +204,7 @@ static bool read_request_payload(FILE *input, struct worker_request *request,
     }
     request->compile.program_name_is_null = program_name_is_null != 0;
     request->compile.pch_heap_size = (size_t)pch_heap_size;
+    request->compile.flow_callback_enabled = flow_callback_enabled != 0;
     if (!allocate_request_arrays(request, header_count, option_count,
                                  expression_count, error, error_capacity))
         return false;
@@ -853,7 +855,8 @@ static bool redirect_diagnostics(const char *path)
 static enum nvk_nvrtc_transport_status process_file_request(
     struct nvk_nvrtc_vendor_context *vendor,
     const char *request_path,
-    const char *response_path)
+    const char *response_path,
+    int callback_socket_fd)
 {
     struct worker_request request = {0};
     char error[1024] = {0};
@@ -895,7 +898,8 @@ static enum nvk_nvrtc_transport_status process_file_request(
             goto vendor_error;
     } else {
         enum nvk_nvrtc_transport_status transport =
-            nvk_nvrtc_vendor_compile(vendor, &request.compile, &reply);
+            nvk_nvrtc_vendor_compile(
+                vendor, &request.compile, &reply, callback_socket_fd);
         if (transport != NVK_NVRTC_TRANSPORT_SUCCESS)
             goto vendor_error;
     }
@@ -956,7 +960,7 @@ static int run_one_shot(const char *request_path, const char *response_path)
         nvk_nvrtc_vendor_close(&vendor);
         return 3;
     }
-    status = process_file_request(&vendor, request_path, response_path);
+    status = process_file_request(&vendor, request_path, response_path, -1);
     nvk_nvrtc_vendor_close(&vendor);
     return status == NVK_NVRTC_TRANSPORT_SUCCESS ? 0 : 4;
 }
@@ -1015,7 +1019,7 @@ static int run_server(void)
             (void)write_control_response(NVK_NVRTC_TRANSPORT_ERROR);
             break;
         }
-        status = process_file_request(&vendor, request_path, response_path);
+        status = process_file_request(&vendor, request_path, response_path, 3);
         (void)fflush(stderr);
         if (!write_control_response(status) ||
             status != NVK_NVRTC_TRANSPORT_SUCCESS)

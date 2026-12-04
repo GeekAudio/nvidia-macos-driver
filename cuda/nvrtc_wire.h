@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-/* Private nvrtc_compile request/response protocol v4. Integers are little-endian;
+/* Private nvrtc_compile request/response protocol v5. Integers are little-endian;
  * no native structs, pointers, or enum storage is written to the files.
  *
  * Request: magic[8], u32 version, u32 operation, u64 total_size. Version,
@@ -12,7 +12,8 @@
  * A PCH-size setter carries one u64 desired size. A compile or add-expression
  * request then has u32 header_count,
  * u32 option_count, u32 expression_count, u32 program_name_is_null,
- * u64 source_size, u32 program_name_size, u32 reserved, u64 PCH heap policy,
+ * u64 source_size, u32 program_name_size, u32 flow_callback_enabled,
+ * u64 PCH heap policy,
  * source bytes,
  * program-name bytes, ordered headers, options, and name expressions.
  * Each header is u32 name_size, u64 source_size, name bytes, source bytes.
@@ -37,9 +38,9 @@
  * status -1 means the vendor call was not reached. The record count equals
  * the requested expression count, preserving order.
  */
-#define NVK_NVRTC_WIRE_VERSION 4u
-#define NVK_NVRTC_WIRE_REQUEST_MAGIC "NVRTCRQ4"
-#define NVK_NVRTC_WIRE_RESPONSE_MAGIC "NVRTCRS4"
+#define NVK_NVRTC_WIRE_VERSION 5u
+#define NVK_NVRTC_WIRE_REQUEST_MAGIC "NVRTCRQ5"
+#define NVK_NVRTC_WIRE_RESPONSE_MAGIC "NVRTCRS5"
 #define NVK_NVRTC_WIRE_MAGIC_SIZE 8u
 #define NVK_NVRTC_WIRE_REQUEST_HEADER_SIZE 24u
 #define NVK_NVRTC_WIRE_RESPONSE_HEADER_SIZE 28u
@@ -55,8 +56,13 @@
 
 enum nvk_nvrtc_control_command {
     NVK_NVRTC_CONTROL_REQUEST = 1,
-    NVK_NVRTC_CONTROL_STOP = 2
+    NVK_NVRTC_CONTROL_STOP = 2,
+    NVK_NVRTC_CONTROL_FLOW_CONTINUE = 3,
+    NVK_NVRTC_CONTROL_FLOW_CANCEL = 4
 };
+
+/* Sent by the worker while NVRTC is inside nvrtcCompileProgram. */
+#define NVK_NVRTC_CONTROL_FLOW_CALLBACK UINT32_C(0xfffffff0)
 
 enum nvk_nvrtc_wire_operation {
     NVK_NVRTC_WIRE_QUERY_VERSION = 0,

@@ -186,12 +186,17 @@ the keep mask from attention over an identity value matrix, use that mask to
 compute CPU FP32 gradients, and check seed repeatability and generator offset
 advancement. The default also includes causal training through PyTorch's math
 backend. The math cases cover noncausal training when selected individually.
+The cuDNN cases also check broadcast additive masks, per-batch and per-head
+additive masks, and boolean masks in FP16 and BF16. The masked dropout cases
+check generator advancement and numerical results under CUDA Graph replay.
 
 ```sh
 python3 tests/pytorch-toolchain/pytorch_python_smoke.py "$TORCH_PYTHON_ROOT" \
   --case cudnn-sdpa-fp16 --case cudnn-sdpa-bf16
 python3 tests/pytorch-toolchain/pytorch_python_smoke.py "$TORCH_PYTHON_ROOT" \
   --case cudnn-sdpa-fp16-dropout-causal --case cudnn-sdpa-bf16-dropout-causal-capture
+python3 tests/pytorch-toolchain/pytorch_python_smoke.py "$TORCH_PYTHON_ROOT" \
+  --case cudnn-sdpa-fp16-mask-broadcast --case cudnn-sdpa-bf16-mask-dropout-capture
 ```
 
 Run the Python GPU fixture against an existing local PyTorch install by

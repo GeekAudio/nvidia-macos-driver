@@ -53,6 +53,11 @@ build_once() {
             --entry "nvk_cudnn_sdpa_backward_$role" --parameter-size "$PARAMETER_BYTES" \
             --ptx "$dir/sdpa_backward.ptx" --cubin "$dir/sdpa_backward.sm_86.cubin"
     done
+    for role in q_bias k_bias v_bias dbias; do
+        "$PYTHON" "$SCRIPT_DIR/../cublaslt/verify_cubin.py" \
+            --entry "nvk_cudnn_sdpa_backward_${role}_v1" --parameter-size 952 \
+            --ptx "$dir/sdpa_backward.ptx" --cubin "$dir/sdpa_backward.sm_86.cubin"
+    done
 }
 
 build_once "$TEMP_DIR/first"

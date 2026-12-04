@@ -297,9 +297,15 @@ dQ kernel also writes the FP32 row derivative and dQ accumulator when a
 matched Frontend graph exposes those intermediate buffers. For seeded dropout,
 all three kernels regenerate the same mask used by forward.
 
+The versioned `_q_bias_v1`, `_k_bias_v1`, `_v_bias_v1` and `_dbias_v1`
+entries use a 952-byte parameter block. They add broadcastable bias to the
+scaled score during probability recomputation. The dBias kernel gathers the
+unscaled softmax gradient over the broadcast axes and writes one final value
+per output element.
+
 Run `./cuda/kernels/cudnn/rebuild-sdpa-backward.sh` to reproduce the
 PTX 7.1 and sm_86 images with LLVM NVPTX and nvJitLink. The SDK verifies
-all three entry ABIs. `NVK_CUDNN_SDPA_BACKWARD_CUBIN` overrides the
+each entry ABI. `NVK_CUDNN_SDPA_BACKWARD_CUBIN` overrides the
 bundled image for local testing.
 ## Legacy FusedOps BN finalize inference
 

@@ -31,7 +31,8 @@ DEVICE float output_dot(const nvk_cudnn_sdpa_backward_params &p,
 
 DEVICE float probability(const nvk_cudnn_sdpa_forward_params &p, uint64_t batch,
                           unsigned head, unsigned query, unsigned key,
-                          float scale) {
+                          float scale,
+                          const nvk_cudnn_sdpa_bias_tensor *bias) {
   const unsigned kh = head / (p.query_heads / p.key_heads);
   const uint64_t q_row = row_offset(p, NVK_SDPA_Q, batch, head, query);
   const uint64_t k_row = row_offset(p, NVK_SDPA_K, batch, kh, key);
@@ -41,7 +42,17 @@ DEVICE float probability(const nvk_cudnn_sdpa_forward_params &p, uint64_t batch,
                        load_element(p, NVK_SDPA_K, k_row, column));
   const uint64_t stats_row = row_offset(p, NVK_SDPA_STATS, batch, head, query);
   const float lse = ((const float *)p.addresses[NVK_SDPA_STATS])[stats_row];
-  return exp_value(dot * scale - lse);
+  // The forward kernel stores -infinity for a row with no valid keys. Avoid
+  // evaluating -infinity - -infinity in the backward softmax reconstruction.
+  if (lse == -__builtin_inff())
+    return 0.0f;
+  float score = dot * scale;
+  if (bias && bias->address) {
+    const uint64_t offset = batch * bias->strides[0] + head * bias->strides[1] +
+                            query * bias->strides[2] + key * bias->strides[3];
+    score += load_value(bias->address, offset, bias->type);
+  }
+  return exp_value(score - lse);
 }
 
 DEVICE float score_gradient(const nvk_cudnn_sdpa_backward_params &p, uint64_t batch,
@@ -72,10 +83,9 @@ DEVICE void save_intermediate(const nvk_cudnn_sdpa_backward_params &p, unsigned 
   ((float *)p.saved_addresses[role])[offset] = value;
 }
 
-extern "C" __global__ void
-nvk_cudnn_sdpa_backward_q(nvk_cudnn_sdpa_backward_params p) {
-  __attribute__((shared)) float weights[NVK_CUDNN_SDPA_THREADS];
-  __attribute__((shared)) float delta;
+DEVICE void backward_q(const nvk_cudnn_sdpa_backward_params &p,
+                       const nvk_cudnn_sdpa_bias_tensor *bias,
+                       float *weights, float *delta) {
   const auto &a = p.attention;
   const unsigned row = blockIdx.x;
   const unsigned query = row % a.query_length;
@@ -93,10 +103,10 @@ nvk_cudnn_sdpa_backward_q(nvk_cudnn_sdpa_backward_params p) {
   if (lane == 0 && (keys.first < keys.last ||
                     (blockIdx.y == 0 && p.saved_addresses[NVK_SDPA_DELTA]))) {
     const uint64_t o_row = row_offset(a, NVK_SDPA_O, batch, head, query);
-    delta = output_dot(p, do_row, NVK_SDPA_O, o_row);
+    *delta = output_dot(p, do_row, NVK_SDPA_O, o_row);
     if (blockIdx.y == 0 && p.saved_addresses[NVK_SDPA_DELTA])
       save_intermediate(p, NVK_SDPA_DELTA, batch, head, query, 0,
-                        delta * (1.0f - (float)rng.threshold * 0x1p-32f));
+                        *delta * (1.0f - (float)rng.threshold * 0x1p-32f));
   }
   if (keys.first < keys.last) {
     __syncthreads();
@@ -104,10 +114,11 @@ nvk_cudnn_sdpa_backward_q(nvk_cudnn_sdpa_backward_params p) {
       const uint64_t key = tile + lane;
       float weight = 0.0f;
       if (key < keys.last) {
-        const float prob = probability(a, batch, head, query, (unsigned)key, scale);
+        const float prob = probability(a, batch, head, query, (unsigned)key, scale, bias);
         const float multiplier = dropout_keep(rng, (uint64_t)row * a.kv_length + key)
             ? rng.inverse_keep : 0.0f;
-        weight = score_gradient(p, batch, head, (unsigned)key, do_row, prob, delta, scale, multiplier);
+        weight = score_gradient(p, batch, head, (unsigned)key, do_row, prob, *delta,
+                                scale, multiplier);
       }
       weights[lane] = weight;
       __syncthreads();
@@ -126,8 +137,23 @@ nvk_cudnn_sdpa_backward_q(nvk_cudnn_sdpa_backward_params p) {
   }
 }
 
+extern "C" __global__ void
+nvk_cudnn_sdpa_backward_q(nvk_cudnn_sdpa_backward_params p) {
+  __attribute__((shared)) float weights[NVK_CUDNN_SDPA_THREADS];
+  __attribute__((shared)) float delta;
+  backward_q(p, (const nvk_cudnn_sdpa_bias_tensor *)0, weights, &delta);
+}
+
+extern "C" __global__ void
+nvk_cudnn_sdpa_backward_q_bias_v1(nvk_cudnn_sdpa_backward_bias_params p) {
+  __attribute__((shared)) float weights[NVK_CUDNN_SDPA_THREADS];
+  __attribute__((shared)) float delta;
+  backward_q(p.base, &p.bias, weights, &delta);
+}
+
 template <unsigned Role>
-DEVICE void backward_kv(const nvk_cudnn_sdpa_backward_params &p, float *weights) {
+DEVICE void backward_kv(const nvk_cudnn_sdpa_backward_params &p,
+                        const nvk_cudnn_sdpa_bias_tensor *bias, float *weights) {
   const auto &a = p.attention;
   constexpr bool value_gradient = Role == NVK_SDPA_DV;
   const unsigned heads = value_gradient ? a.value_heads : a.key_heads;
@@ -157,7 +183,7 @@ DEVICE void backward_kv(const nvk_cudnn_sdpa_backward_params &p, float *weights)
             const uint64_t query_row = (batch * a.query_heads + h) * a.query_length + query;
             const float multiplier = dropout_keep(rng, query_row * a.kv_length + key)
                 ? rng.inverse_keep : 0.0f;
-            weight = probability(a, batch, h, (unsigned)query, key, scale);
+            weight = probability(a, batch, h, (unsigned)query, key, scale, bias);
             if (value_gradient) {
               weight *= multiplier;
             } else {
@@ -195,11 +221,87 @@ DEVICE void backward_kv(const nvk_cudnn_sdpa_backward_params &p, float *weights)
 extern "C" __global__ void
 nvk_cudnn_sdpa_backward_k(nvk_cudnn_sdpa_backward_params p) {
   __attribute__((shared)) float weights[NVK_CUDNN_SDPA_THREADS];
-  backward_kv<NVK_SDPA_DK>(p, weights);
+  backward_kv<NVK_SDPA_DK>(p, (const nvk_cudnn_sdpa_bias_tensor *)0, weights);
 }
 
 extern "C" __global__ void
 nvk_cudnn_sdpa_backward_v(nvk_cudnn_sdpa_backward_params p) {
   __attribute__((shared)) float weights[NVK_CUDNN_SDPA_THREADS];
-  backward_kv<NVK_SDPA_DV>(p, weights);
+  backward_kv<NVK_SDPA_DV>(p, (const nvk_cudnn_sdpa_bias_tensor *)0, weights);
+}
+
+extern "C" __global__ void
+nvk_cudnn_sdpa_backward_k_bias_v1(nvk_cudnn_sdpa_backward_bias_params p) {
+  __attribute__((shared)) float weights[NVK_CUDNN_SDPA_THREADS];
+  backward_kv<NVK_SDPA_DK>(p.base, &p.bias, weights);
+}
+
+extern "C" __global__ void
+nvk_cudnn_sdpa_backward_v_bias_v1(nvk_cudnn_sdpa_backward_bias_params p) {
+  __attribute__((shared)) float weights[NVK_CUDNN_SDPA_THREADS];
+  backward_kv<NVK_SDPA_DV>(p.base, &p.bias, weights);
+}
+
+extern "C" __global__ void
+nvk_cudnn_sdpa_backward_dbias_v1(nvk_cudnn_sdpa_backward_bias_params p) {
+  const auto &a = p.base.attention;
+  const uint32_t d0 = p.dbias_dimensions[0];
+  const uint32_t d1 = p.dbias_dimensions[1];
+  const uint32_t d2 = p.dbias_dimensions[2];
+  const uint32_t d3 = p.dbias_dimensions[3];
+  if (!d0 || !d1 || !d2 || !d3)
+    return;
+
+  uint64_t element = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const uint64_t element_count = (uint64_t)d0 * d1 * d2 * d3;
+  if (element >= element_count)
+    return;
+  const uint32_t key_coordinate = (uint32_t)(element % d3);
+  element /= d3;
+  const uint32_t query_coordinate = (uint32_t)(element % d2);
+  element /= d2;
+  const uint32_t head_coordinate = (uint32_t)(element % d1);
+  const uint32_t batch_coordinate = (uint32_t)(element / d1);
+
+  const uint64_t batch_first = d0 == 1 ? 0 : batch_coordinate;
+  const uint64_t batch_last = d0 == 1 ? p.batches : batch_first + 1;
+  const uint64_t head_first = d1 == 1 ? 0 : head_coordinate;
+  const uint64_t head_last = d1 == 1 ? a.query_heads : head_first + 1;
+  const uint64_t query_first = d2 == 1 ? 0 : query_coordinate;
+  const uint64_t query_last = d2 == 1 ? a.query_length : query_first + 1;
+  const uint64_t key_first = d3 == 1 ? 0 : key_coordinate;
+  const uint64_t key_last = d3 == 1 ? a.kv_length : key_first + 1;
+  const float scale = attention_scale(a);
+  const DropoutRng rng = dropout_rng(a.dropout);
+  float result = 0.0f;
+
+  // Gather each output element's full broadcast reduction in a fixed order.
+  // This avoids atomics and makes dBias deterministic for every shape.
+  for (uint64_t batch = batch_first; batch < batch_last; ++batch)
+    for (uint64_t head = head_first; head < head_last; ++head)
+      for (uint64_t query = query_first; query < query_last; ++query) {
+        const KeyRange keys = key_range(a, batch, (unsigned)query);
+        const uint64_t do_row = gradient_offset(p.base, NVK_SDPA_DO, batch,
+                                                (unsigned)head, (unsigned)query);
+        const uint64_t o_row = row_offset(a, NVK_SDPA_O, batch, (unsigned)head,
+                                          (unsigned)query);
+        const float delta = output_dot(p.base, do_row, NVK_SDPA_O, o_row);
+        for (uint64_t key = key_first; key < key_last; ++key) {
+          if (key < keys.first || key >= keys.last)
+            continue;
+          const float prob = probability(a, batch, (unsigned)head, (unsigned)query,
+                                         (unsigned)key, scale, &p.bias);
+          const uint64_t query_row = (batch * a.query_heads + head) * a.query_length + query;
+          const float multiplier = dropout_keep(rng, query_row * a.kv_length + key)
+              ? rng.inverse_keep : 0.0f;
+          // dBias sees dScore before the attention scale is applied to dQ/dK.
+          result += score_gradient(p.base, batch, (unsigned)head, (unsigned)key,
+                                   do_row, prob, delta, 1.0f, multiplier);
+        }
+      }
+
+  const uint64_t output_offset = batch_coordinate * p.dbias.strides[0] +
+      head_coordinate * p.dbias.strides[1] + query_coordinate * p.dbias.strides[2] +
+      key_coordinate * p.dbias.strides[3];
+  store_value(p.dbias.address, output_offset, p.dbias.type, result);
 }

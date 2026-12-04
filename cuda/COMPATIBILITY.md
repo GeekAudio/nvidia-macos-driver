@@ -1030,8 +1030,12 @@ The seeded dropout regressions validate the mask, forward result, gradients
 and CUDA Graph replay on the RTX 3080. The Backend tests exercise a device
 offset change and compare the mask with an independent Philox reference.
 Exact seed-to-mask correspondence with NVIDIA cuDNN is unverified.
-Additive bias, ragged offsets and arbitrary score modifiers are outside
-this composite surface.
+The composite backward path accepts broadcastable additive bias and can
+reduce the unscaled score gradient into an optional dBias output. The
+Frontend FP16 test uses FP32 broadcast bias and CPU-produced O and LSE, then
+checks Q/K/V gradients, dBias, output guards and four-node CUDA Graph replay.
+Ragged offsets, arbitrary score modifiers and the Unified forward additive
+bias subgraph remain outside this coverage.
 [SDPA test](tests/cudnn_sdpa.cpp) · [NVIDIA Backend graph API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.0/api/cudnn-graph-library.html#cudnn-backend-operation-sdpa-bwd-descriptor)
 
 ### cuDNN legacy OpTensor
@@ -1580,6 +1584,11 @@ execution and CUDA Graph replay. The reference infers each keep mask from
 attention over an identity value matrix, then checks the gradients for that
 mask. Reseeding reproduces masks and outputs, while advancing the CUDA generator
 offset changes both.
+The noncausal cuDNN tests also cover additive masks broadcast over batch and
+heads, distinct biases per batch and head, and boolean masks. FP16 and BF16
+forward, dQ, dK and dV match the CPU reference. Combining an additive mask
+with dropout also passes CUDA Graph replay. Fully masked rows still require
+safe-softmax handling in the decomposed forward graph.
 PyTorch's math backend also matches both CPU references in the same two formats.
 [Build and test](tests/pytorch-toolchain/README.md)
 

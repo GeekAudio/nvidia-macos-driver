@@ -131,6 +131,7 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_tensor_view pointwise_t;
 
     /* SDPA uses x, b, w for Q, K, V and y for O. */
+    nvk_cudnn_tensor_view sdpa_bias;
     nvk_cudnn_tensor_view sdpa_stats;
     nvk_cudnn_tensor_view sdpa_max;
     nvk_cudnn_tensor_view sdpa_sum_exp;
@@ -139,7 +140,7 @@ typedef struct nvk_cudnn_graph_node_view {
     nvk_cudnn_tensor_view sdpa_seq_kv;
     nvk_cudnn_sdpa_band_view sdpa_bands[NVK_SDPA_BAND_SIDES];
     bool sdpa_stats_log2;
-    nvk_cudnn_tensor_view sdpa_dq, sdpa_dk, sdpa_dv, sdpa_dout;
+    nvk_cudnn_tensor_view sdpa_dq, sdpa_dk, sdpa_dv, sdpa_dout, sdpa_dbias;
     nvk_cudnn_tensor_view sdpa_composite_delta, sdpa_composite_dq_accum, sdpa_composite_one;
     nvk_cudnn_tensor_view sdpa_composite_padding_fill;
     nvk_cudnn_tensor_view sdpa_dropout_seed, sdpa_dropout_offset, sdpa_dropout_dump;
@@ -208,6 +209,8 @@ enum {
     NVK_CUDNN_GRAPH_SDPA_DROPOUT_DUMP,
     NVK_CUDNN_GRAPH_SDPA_COMPOSITE_DROPOUT_SCALE,
     NVK_CUDNN_GRAPH_POINTWISE_T,
+    NVK_CUDNN_GRAPH_SDPA_BIAS,
+    NVK_CUDNN_GRAPH_SDPA_DBIAS,
     NVK_CUDNN_GRAPH_TENSOR_ROLES
 };
 
@@ -229,7 +232,8 @@ static inline nvk_cudnn_tensor_view *nvk_cudnn_graph_tensor_at(
         &node->sdpa_composite_delta, &node->sdpa_composite_dq_accum, &node->sdpa_composite_one,
         &node->sdpa_composite_padding_fill, &node->sdpa_dropout_seed,
         &node->sdpa_dropout_offset, &node->sdpa_dropout_dump,
-        &node->sdpa_composite_dropout_scale, &node->pointwise_t};
+        &node->sdpa_composite_dropout_scale, &node->pointwise_t,
+        &node->sdpa_bias, &node->sdpa_dbias};
     return roles[role];
 }
 

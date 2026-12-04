@@ -205,7 +205,80 @@ def check_sdpa(backend, dtype, causal, training):
           f"CPU FP32 reference, {value_count} RTX values")
 
 
-def check_cudnn_sdpa_dropout(dtype, causal, *, capture=False, dropout_probability=0.25):
+def check_cudnn_sdpa_additive_mask(dtype, mask_layout):
+    generator = torch.Generator().manual_seed(137)
+    dimensions = (2, 2, 64, 32)
+    query_cpu, key_cpu, value_cpu = (
+        (torch.randn(dimensions, generator=generator) * 0.25).to(dtype)
+        for _ in range(3)
+    )
+    gradient_cpu = (torch.randn(dimensions, generator=generator) * 0.25).to(dtype)
+
+    query_positions = torch.arange(64, dtype=torch.float32).reshape(64, 1)
+    key_positions = torch.arange(64, dtype=torch.float32).reshape(1, 64)
+    base_mask = torch.sin(query_positions * 0.13 + key_positions * 0.07) * 0.8
+    base_mask = base_mask.masked_fill((query_positions + key_positions) % 7 == 0,
+                                      float("-inf"))
+    if mask_layout == "broadcast":
+        mask_cpu = base_mask.reshape(1, 1, 64, 64)
+    elif mask_layout == "per-head":
+        second_head = base_mask.flip(-1) * 0.75 + 0.125
+        first_batch = torch.stack((base_mask, second_head))
+        mask_cpu = torch.stack((first_batch, first_batch.roll(9, dims=-1)))
+    elif mask_layout == "boolean":
+        mask_cpu = torch.isfinite(base_mask)
+    else:
+        raise ValueError(f"Unsupported additive-mask layout: {mask_layout}")
+    if mask_cpu.dtype != torch.bool:
+        mask_cpu = mask_cpu.to(dtype)
+
+    reference_query, reference_key, reference_value = (
+        tensor.float().requires_grad_()
+        for tensor in (query_cpu, key_cpu, value_cpu)
+    )
+    scores = torch.matmul(reference_query, reference_key.transpose(-2, -1))
+    scores = scores * (dimensions[-1] ** -0.5)
+    if mask_cpu.dtype == torch.bool:
+        scores = scores.masked_fill(~mask_cpu, float("-inf"))
+    else:
+        scores = scores + mask_cpu.float()
+    probabilities = torch.softmax(scores, dim=-1)
+    expected_output = torch.matmul(probabilities, reference_value)
+    expected_gradients = torch.autograd.grad(
+        expected_output,
+        (reference_query, reference_key, reference_value),
+        gradient_cpu.float(),
+    )
+
+    inputs = tuple(
+        tensor.cuda().requires_grad_()
+        for tensor in (query_cpu, key_cpu, value_cpu)
+    )
+    with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+        actual_output = scaled_dot_product_attention(
+            *inputs, attn_mask=mask_cpu.cuda(), is_causal=False
+        )
+        actual_gradients = torch.autograd.grad(
+            actual_output, inputs, gradient_cpu.cuda()
+        )
+
+    actual = (actual_output, *actual_gradients)
+    if not all(result.is_cuda for result in actual):
+        raise RuntimeError("CUDNN_ATTENTION additive mask returned a non-CUDA result")
+    tolerance = 4e-4 if dtype == torch.float16 else 2.5e-3
+    expected = (expected_output.detach(), *expected_gradients)
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result.cpu().float(), reference,
+                                   atol=tolerance, rtol=tolerance)
+
+    dtype_name = "fp16" if dtype == torch.float16 else "bf16"
+    value_count = sum(result.numel() for result in actual)
+    print(f"PASS PyTorch CUDNN_ATTENTION SDPA {dtype_name} attention mask {mask_layout} "
+          f"forward plus dQ/dK/dV, CPU FP32 reference, {value_count} RTX values")
+
+
+def check_cudnn_sdpa_dropout(dtype, causal, *, capture=False, dropout_probability=0.25,
+                            additive_mask=False):
     keep_scale = 1.0 / (1.0 - dropout_probability)
     seed = 417
     dimensions = (1, 2, 64, 64)
@@ -226,6 +299,14 @@ def check_cudnn_sdpa_dropout(dtype, causal, *, capture=False, dropout_probabilit
     )
     scores = torch.matmul(reference_query, reference_key.transpose(-2, -1)) * (64 ** -0.5)
     valid = torch.ones((64, 64), dtype=torch.bool)
+    mask_device = None
+    if additive_mask:
+        positions = torch.arange(64, dtype=torch.float32)
+        bias = torch.sin(positions[:, None] * 0.11 + positions[None, :] * 0.17)
+        valid = (positions[:, None] + positions[None, :]) % 7 != 0
+        bias = bias.masked_fill(~valid, float("-inf")).to(dtype)
+        scores = scores + bias.float()
+        mask_device = bias.cuda()
     if causal:
         valid = valid.tril()
         scores = scores.masked_fill(~valid, float("-inf"))
@@ -251,7 +332,7 @@ def check_cudnn_sdpa_dropout(dtype, causal, *, capture=False, dropout_probabilit
                        for tensor in (query_device, key_device, value_device))
         with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
             output = scaled_dot_product_attention(
-                *inputs, is_causal=causal, dropout_p=dropout_probability
+                *inputs, attn_mask=mask_device, is_causal=causal, dropout_p=dropout_probability
             )
             gradients = torch.autograd.grad(output, inputs, gradient_device)
         if not all(result.is_cuda for result in (output, *gradients)):
@@ -330,8 +411,9 @@ def check_cudnn_sdpa_dropout(dtype, causal, *, capture=False, dropout_probabilit
     dtype_name = "fp16" if dtype == torch.float16 else "bf16"
     causal_name = "causal" if causal else "noncausal"
     execution = "CUDA Graph replay" if capture else "eager"
+    mask_name = " with additive mask" if additive_mask else ""
     print(f"PASS PyTorch CUDNN_ATTENTION SDPA {dtype_name} {causal_name} dropout forward, "
-          f"dQ/dK/dV CPU oracle, seeded masks and generator advance ({execution})")
+          f"dQ/dK/dV CPU oracle, seeded masks and generator advance ({execution}{mask_name})")
 
 
 def check_svd():
@@ -473,6 +555,15 @@ def main():
     )
     for name, dtype, causal, training in sdpa_cases:
         checks[name] = partial(check_sdpa, SDPBackend.CUDNN_ATTENTION, dtype, causal, training)
+    for name, dtype, mask_layout in (
+        ("cudnn-sdpa-fp16-mask-broadcast", torch.float16, "broadcast"),
+        ("cudnn-sdpa-bf16-mask-broadcast", torch.bfloat16, "broadcast"),
+        ("cudnn-sdpa-fp16-mask-per-head", torch.float16, "per-head"),
+        ("cudnn-sdpa-bf16-mask-per-head", torch.bfloat16, "per-head"),
+        ("cudnn-sdpa-fp16-mask-boolean", torch.float16, "boolean"),
+        ("cudnn-sdpa-bf16-mask-boolean", torch.bfloat16, "boolean"),
+    ):
+        checks[name] = partial(check_cudnn_sdpa_additive_mask, dtype, mask_layout)
     for name, dtype, causal in (
         ("cudnn-sdpa-fp16-dropout", torch.float16, False),
         ("cudnn-sdpa-fp16-dropout-causal", torch.float16, True),
@@ -482,6 +573,9 @@ def main():
         checks[name] = partial(check_cudnn_sdpa_dropout, dtype, causal)
         checks[f"{name}-capture"] = partial(
             check_cudnn_sdpa_dropout, dtype, causal, capture=True, dropout_probability=0.27)
+    for name, dtype in (("fp16", torch.float16), ("bf16", torch.bfloat16)):
+        checks[f"cudnn-sdpa-{name}-mask-dropout-capture"] = partial(
+            check_cudnn_sdpa_dropout, dtype, False, capture=True, additive_mask=True)
     for name, dtype in (("fp16", torch.float16), ("bf16", torch.bfloat16)):
         checks[f"math-sdpa-{name}"] = partial(check_sdpa, SDPBackend.MATH, dtype, False, True)
         checks[f"math-sdpa-{name}-causal"] = partial(check_sdpa, SDPBackend.MATH, dtype, True, True)
@@ -498,6 +592,10 @@ def main():
                      "cudnn-sdpa-fp16-dropout-causal", "cudnn-sdpa-bf16-dropout-causal",
                      "cudnn-sdpa-fp16-dropout-capture", "cudnn-sdpa-bf16-dropout-capture",
                      "cudnn-sdpa-fp16-dropout-causal-capture", "cudnn-sdpa-bf16-dropout-causal-capture",
+                     "cudnn-sdpa-fp16-mask-broadcast", "cudnn-sdpa-bf16-mask-broadcast",
+                     "cudnn-sdpa-fp16-mask-per-head", "cudnn-sdpa-bf16-mask-per-head",
+                     "cudnn-sdpa-fp16-mask-boolean", "cudnn-sdpa-bf16-mask-boolean",
+                     "cudnn-sdpa-fp16-mask-dropout-capture", "cudnn-sdpa-bf16-mask-dropout-capture",
                      "math-sdpa-fp16-causal", "math-sdpa-bf16-causal")
     for name in args.case or default_cases:
         checks[name]()

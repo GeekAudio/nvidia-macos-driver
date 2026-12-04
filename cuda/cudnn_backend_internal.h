@@ -82,9 +82,10 @@ cudnnStatus_t nvk_cudnn_graph_get_attribute(
 cudnnStatus_t nvk_cudnn_graph_destroy_descriptor(
     cudnnBackendDescriptor_t descriptor);
 
-cudnnStatus_t nvk_cudnn_graph_sdpa_backward_prepare(cudnnHandle_t candidate);
+cudnnStatus_t nvk_cudnn_graph_sdpa_backward_prepare(cudnnHandle_t candidate,
+                                                   bool bias, bool dbias);
 cudnnStatus_t nvk_cudnn_graph_sdpa_backward_launch(
-    cudnnHandle_t handle, const nvk_cudnn_sdpa_backward_params *params, uint32_t batches);
+    cudnnHandle_t handle, const nvk_cudnn_sdpa_backward_bias_params *params);
 
 cudnnStatus_t nvk_cudnn_graph_sdpa_forward_prepare(cudnnHandle_t candidate);
 cudnnStatus_t nvk_cudnn_graph_sdpa_forward_launch(

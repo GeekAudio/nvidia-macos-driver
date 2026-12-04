@@ -2267,15 +2267,15 @@ verify_sha256 "$REPO_ROOT/cuda/kernels/philox4x32.h" \
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/sdpa_device.h" \
     a9f5367c823c37858c5c3c15abf5e3ebe4969447b9ce06229548a8b41ddf1634
 verify_sha256 "${sdpa_backward_fixture}.cu" \
-    3ffccf31a5a353d92049ef5703669d82ff4e0e72f31ba0c93a7b90b1861ec86a
+    8b7d5a9589aec4ab4d74704ba21c1b4a88dd93999e2e1a1f3f6deb7470f9b52e
 verify_sha256 "${sdpa_backward_fixture}.ptx" \
-    f15ade87a0703c3ca5dbf54d8030bbd6644289b685519b94028cc66fcbda4558
+    c221a12c6587abe1a3ede7663e9a3a3408f99777e2720b3a54492028b4a5077c
 verify_sha256 "${sdpa_backward_fixture}.sm_86.cubin" \
-    86d9b75c11fce5c7f9efabfcc26da3b9e6fbb86243b77136d7b4975550308f09
+    fab6d2abafdf863ad4f1682403d4ea9823f92f99fcd98fc98e95cfb30ac72499
 verify_sha256 "${sdpa_backward_fixture}_abi.h" \
-    5ae3b6ac672ab701b92f6218696dbeeb12f379b31ce6193f364fbdc6ecc2466d
+    a0fe21ea204629ed613349574eca8e5390964f8a2cc2f9a614acb7bd5cfc50a0
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/rebuild-sdpa-backward.sh" \
-    e2c6c8aef8dd3218f9a959c8a70984eec1cad35db246569892e40883e97a9a37
+    b7acf177cdb3327afd7060fba2fdc3ac9c6685b72a55ff02a134e55c019ca7ac
 for gradient in q k v; do
     entry="nvk_cudnn_sdpa_backward_$gradient"
     verify_nvptx_fixture "$sdpa_backward_fixture.ptx" "$entry"
@@ -2283,6 +2283,14 @@ for gradient in q k v; do
         --entry "$entry" --parameter-size 832 \
         --ptx "$sdpa_backward_fixture.ptx" --cubin "$sdpa_backward_fixture.sm_86.cubin" ||
         fail "cuDNN SDPA backward PTX/cubin ABI verification failed: $entry"
+done
+for gradient in q_bias k_bias v_bias dbias; do
+    entry="nvk_cudnn_sdpa_backward_${gradient}_v1"
+    verify_nvptx_fixture "$sdpa_backward_fixture.ptx" "$entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 952 \
+        --ptx "$sdpa_backward_fixture.ptx" --cubin "$sdpa_backward_fixture.sm_86.cubin" ||
+        fail "cuDNN SDPA bias backward PTX/cubin ABI verification failed: $entry"
 done
 
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \

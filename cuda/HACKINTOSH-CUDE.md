@@ -14,7 +14,7 @@ Hackintosh-cuda is an experimental CUDA and cuDNN compatibility SDK for Intel x8
 | CUDA libraries and compilation | Selected cuBLAS, cuBLASLt, cuFFT, cuRAND, cuSOLVER and cuSPARSE APIs. NVRTC, nvJitLink and NVVM can compile or link GPU code for execution on the RTX 3080. |
 | cuDNN 9.28.1 compatibility | Selected legacy and Backend C operations, including convolution, normalization, pooling, attention, recurrent networks and CTC. FP32 divisive normalization supports forward evaluation and both input and mean gradients. Check supported operations, data types and layouts in the compatibility matrix. |
 | llama.cpp | Qwen3-8B Q4_K_M offloads all 37 layers to the RTX 3080 through the CUDA backend. With CUDA Graphs enabled, the test runs produced the same generated text as their graph-disabled controls in English and Chinese. |
-| PyTorch 2.8 | Python `torch.cuda` initializes the RTX 3080 and runs vector arithmetic, automatic differentiation, cross-stream events and CUDA Graph replay. Hardware tests cover classic cuBLAS matrix multiplication and gradients from two host threads, real and complex LU solves and gradients, selected SVD operations, and FP32 cuDNN convolution training. FP16/BF16 attention runs through cuDNN and PyTorch's math backend. The cuDNN path supports causal attention, noncausal additive and boolean masks, and dropout training with CUDA Graph replay. |
+| PyTorch 2.8 | Python `torch.cuda` initializes the RTX 3080 and runs vector arithmetic, automatic differentiation, cross-stream events and CUDA Graph replay. Hardware tests cover classic cuBLAS matrix multiplication and gradients from two host threads, real and complex LU solves and gradients, selected SVD operations, and FP32 cuDNN convolution training. FP16/BF16 attention runs through cuDNN and PyTorch's math backend. The cuDNN path supports causal attention, noncausal additive and boolean masks, fully masked query rows, and dropout training with CUDA Graph replay. |
 
 Host threads can share the CUDA primary context and submit work through the Driver and Runtime APIs. Each thread has its own current-context stack and per-thread default stream. `cudaInitDevice` initializes the primary context without binding it. `cudaSetDevice` makes it current.
 
@@ -56,7 +56,7 @@ Hackintosh-cuda 是面向 Intel x86-64 macOS 的实验性 CUDA 和 cuDNN 兼容 
 | CUDA 计算库与编译 | 支持部分 cuBLAS、cuBLASLt、cuFFT、cuRAND、cuSOLVER 和 cuSPARSE 接口。NVRTC、nvJitLink 和 NVVM 可编译或链接 GPU 代码，并在 RTX 3080 上执行产物。 |
 | cuDNN 9.28.1 兼容接口 | 支持部分传统和 Backend C 运算，包括卷积、归一化、池化、注意力、循环神经网络和 CTC。FP32 除法归一化支持前向计算、输入梯度和均值梯度。具体运算、数据类型和布局见兼容性矩阵。 |
 | llama.cpp | Qwen3-8B Q4_K_M 通过 CUDA 后端将全部 37 层卸载到 RTX 3080。中文和英文用例开启 CUDA Graph 后，生成文本与各自关闭 CUDA Graph 时一致。 |
-| PyTorch 2.8 | Python `torch.cuda` 可在 RTX 3080 上初始化并执行向量运算、自动求导、跨流事件和 CUDA Graph 回放。真机验收覆盖双宿主线程的经典 cuBLAS 矩阵乘法及梯度、实数与复数 LU 求解及梯度、部分 SVD 运算和 FP32 cuDNN 卷积训练。FP16/BF16 注意力可使用 cuDNN 或 PyTorch 数学后端。cuDNN 路径支持因果注意力、非因果加性掩码和布尔掩码，以及带 CUDA Graph 回放的 dropout 训练。 |
+| PyTorch 2.8 | Python `torch.cuda` 可在 RTX 3080 上初始化并执行向量运算、自动求导、跨流事件和 CUDA Graph 回放。真机验收覆盖双宿主线程的经典 cuBLAS 矩阵乘法及梯度、实数与复数 LU 求解及梯度、部分 SVD 运算和 FP32 cuDNN 卷积训练。FP16/BF16 注意力可使用 cuDNN 或 PyTorch 数学后端。cuDNN 路径支持因果注意力、非因果加性掩码和布尔掩码、完全遮蔽的查询行，以及带 CUDA Graph 回放的 dropout 训练。 |
 
 多个宿主线程可共享 CUDA 主上下文，并通过 Driver 和 Runtime 接口提交运算。各线程拥有独立的当前上下文栈与默认流。`cudaInitDevice` 初始化主上下文，`cudaSetDevice` 将其绑定为当前上下文。
 

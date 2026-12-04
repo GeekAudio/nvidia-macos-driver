@@ -4723,6 +4723,440 @@ cleanup:
     return passed;
 }
 
+enum {
+    kSoftmaxRows = 4,
+    kSoftmaxColumns = 5,
+    kSoftmaxGuard = 4,
+    kSoftmaxInputSpan = 37,
+    kSoftmaxOutputSpan = 41,
+    kSoftmaxStatsSpan = 10,
+    kSoftmaxMaxSpan = 11,
+    kSoftmaxSumSpan = 13
+};
+
+static size_t softmax_row_offset(size_t row, size_t column,
+                                const int64_t strides[4])
+{
+    return (row / 2) * (size_t)strides[1] +
+           (row % 2) * (size_t)strides[2] + column * (size_t)strides[3];
+}
+
+static int compare_softmax_storage(const float *actual, const float *expected,
+                                   size_t count, const char *label)
+{
+    for (size_t index = 0; index < count; ++index) {
+        if (actual[index] == expected[index])
+            continue;
+        if (!isfinite(actual[index]) || !isfinite(expected[index]) ||
+            fabsf(actual[index] - expected[index]) > 2.0e-5f) {
+            fprintf(stderr, "%s mismatch at %zu: expected %.9g, got %.9g\n",
+                    label, index, expected[index], actual[index]);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static cudnnBackendDescriptor_t make_softmax_operation(
+    GraphResources *resources, cudnnBackendDescriptor_t x,
+    cudnnBackendDescriptor_t y, cudnnBackendDescriptor_t stats,
+    cudnnBackendDescriptor_t max, cudnnBackendDescriptor_t sum_exp,
+    bool stats_log2)
+{
+    cudnnBackendDescriptor_t operation = NULL;
+    if (create_descriptor(resources, CUDNN_BACKEND_OPERATION_SOFTMAX_DESCRIPTOR,
+                          &operation) != CUDNN_STATUS_SUCCESS)
+        return NULL;
+    if (cudnnBackendSetAttribute(operation, CUDNN_ATTR_OPERATION_SOFTMAX_XDESC,
+                                 CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &x) !=
+            CUDNN_STATUS_SUCCESS ||
+        cudnnBackendSetAttribute(operation, CUDNN_ATTR_OPERATION_SOFTMAX_YDESC,
+                                 CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &y) !=
+            CUDNN_STATUS_SUCCESS ||
+        (stats && cudnnBackendSetAttribute(
+            operation, CUDNN_ATTR_OPERATION_SOFTMAX_STATS_DESC,
+            CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &stats) != CUDNN_STATUS_SUCCESS) ||
+        (max && cudnnBackendSetAttribute(
+            operation, CUDNN_ATTR_OPERATION_SOFTMAX_MAX_DESC,
+            CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &max) != CUDNN_STATUS_SUCCESS) ||
+        (sum_exp && cudnnBackendSetAttribute(
+            operation, CUDNN_ATTR_OPERATION_SOFTMAX_SUM_EXP_DESC,
+            CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &sum_exp) != CUDNN_STATUS_SUCCESS) ||
+        (stats && cudnnBackendSetAttribute(
+            operation, CUDNN_ATTR_OPERATION_SOFTMAX_STATS_LOG2,
+            CUDNN_TYPE_BOOLEAN, 1, &stats_log2) != CUDNN_STATUS_SUCCESS) ||
+        cudnnBackendFinalize(operation) != CUDNN_STATUS_SUCCESS)
+        return NULL;
+    return operation;
+}
+
+static int run_backend_softmax(bool has_stats, bool has_max, bool has_sum,
+                               bool stats_log2, bool graph_replay)
+{
+    static const int64_t input_dimensions[4] = {1, 2, 2, 5};
+    static const int64_t input_strides[4] = {48, 24, 8, 1};
+    static const int64_t output_strides[4] = {54, 27, 9, 1};
+    static const int64_t row_dimensions[4] = {1, 2, 2, 1};
+    static const int64_t stats_strides[4] = {12, 6, 3, 1};
+    static const int64_t max_strides[4] = {14, 7, 3, 1};
+    static const int64_t sum_strides[4] = {16, 8, 4, 1};
+    static const float values[kSoftmaxRows][kSoftmaxColumns] = {
+        {0.0f, 1.0f, 2.0f, -1.0f, 3.0f},
+        {1.0f, 2.0f, 4.0f, 0.0f, -3.0f},
+        {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY},
+        {-2.0f, -1.0f, 0.0f, 1.0f, 2.0f}
+    };
+    const float guard = -913.25f;
+    const float sentinel = -771.5f;
+    const size_t input_count = kSoftmaxGuard + kSoftmaxInputSpan + kSoftmaxGuard;
+    const size_t output_count = kSoftmaxGuard + kSoftmaxOutputSpan + kSoftmaxGuard;
+    const size_t stats_count = kSoftmaxGuard + kSoftmaxStatsSpan + kSoftmaxGuard;
+    const size_t max_count = kSoftmaxGuard + kSoftmaxMaxSpan + kSoftmaxGuard;
+    const size_t sum_count = kSoftmaxGuard + kSoftmaxSumSpan + kSoftmaxGuard;
+    const int64_t uid_input = 9511, uid_output = 9517;
+    const int64_t uid_stats = 9521, uid_max = 9527, uid_sum = 9533;
+    GraphResources resources = {0};
+    cudnnHandle_t handle = NULL;
+    cudaStream_t stream = NULL;
+    cudnnBackendDescriptor_t x = NULL, y = NULL, stats = NULL, max = NULL;
+    cudnnBackendDescriptor_t sum_exp = NULL, operation = NULL;
+    cudnnBackendDescriptor_t graph = NULL, plan = NULL, pack = NULL;
+    cudaGraph_t captured = NULL;
+    cudaGraphExec_t executable = NULL;
+    void *device_input = NULL, *device_output = NULL, *device_stats = NULL;
+    void *device_max = NULL, *device_sum = NULL, *workspace = NULL;
+    size_t workspace_size = 0;
+    bool capture_active = false;
+    int passed = 0;
+    float input[kSoftmaxGuard + kSoftmaxInputSpan + kSoftmaxGuard];
+    float expected_input[kSoftmaxGuard + kSoftmaxInputSpan + kSoftmaxGuard];
+    float output[kSoftmaxGuard + kSoftmaxOutputSpan + kSoftmaxGuard];
+    float expected_output[kSoftmaxGuard + kSoftmaxOutputSpan + kSoftmaxGuard];
+    float stats_output[kSoftmaxGuard + kSoftmaxStatsSpan + kSoftmaxGuard];
+    float expected_stats[kSoftmaxGuard + kSoftmaxStatsSpan + kSoftmaxGuard];
+    float max_output[kSoftmaxGuard + kSoftmaxMaxSpan + kSoftmaxGuard];
+    float expected_max[kSoftmaxGuard + kSoftmaxMaxSpan + kSoftmaxGuard];
+    float sum_output[kSoftmaxGuard + kSoftmaxSumSpan + kSoftmaxGuard];
+    float expected_sum[kSoftmaxGuard + kSoftmaxSumSpan + kSoftmaxGuard];
+    int64_t optional_uids[3];
+    void *optional_devices[3];
+    size_t optional_count = 0;
+
+    for (size_t index = 0; index < input_count; ++index)
+        input[index] = guard;
+    for (size_t index = 0; index < input_count; ++index)
+        expected_input[index] = guard;
+    for (size_t index = 0; index < output_count; ++index)
+        output[index] = expected_output[index] = sentinel;
+    for (size_t index = 0; index < stats_count; ++index)
+        stats_output[index] = expected_stats[index] = sentinel;
+    for (size_t index = 0; index < max_count; ++index)
+        max_output[index] = expected_max[index] = sentinel;
+    for (size_t index = 0; index < sum_count; ++index)
+        sum_output[index] = expected_sum[index] = sentinel;
+    for (size_t row = 0; row < kSoftmaxRows; ++row)
+        for (size_t column = 0; column < kSoftmaxColumns; ++column)
+            input[kSoftmaxGuard + softmax_row_offset(row, column, input_strides)] =
+                values[row][column];
+    memcpy(expected_input, input, sizeof(input));
+
+    CHECK_CUDNN(cudnnCreate(&handle));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CHECK_CUDNN(cudnnSetStream(handle, stream));
+    x = make_tensor_ranked(&resources, uid_input, input_dimensions,
+                           input_strides, 4, false);
+    y = make_tensor_ranked(&resources, uid_output, input_dimensions,
+                           output_strides, 4, false);
+    if (has_stats)
+        stats = make_tensor_ranked(&resources, uid_stats, row_dimensions,
+                                   stats_strides, 4, false);
+    if (has_max)
+        max = make_tensor_ranked(&resources, uid_max, row_dimensions,
+                                 max_strides, 4, false);
+    if (has_sum)
+        sum_exp = make_tensor_ranked(&resources, uid_sum, row_dimensions,
+                                     sum_strides, 4, false);
+    if (!x || !y || (has_stats && !stats) || (has_max && !max) ||
+        (has_sum && !sum_exp)) {
+        fprintf(stderr, "could not create standalone SOFTMAX tensors\n");
+        goto cleanup;
+    }
+    operation = make_softmax_operation(&resources, x, y, stats, max, sum_exp,
+                                       stats_log2);
+    if (!operation) {
+        fprintf(stderr, "could not create standalone SOFTMAX operation\n");
+        goto cleanup;
+    }
+    CHECK_CUDNN(create_descriptor(&resources,
+                                  CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR,
+                                  &graph));
+    SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_OPS,
+                  CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &operation);
+    SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_HANDLE,
+                  CUDNN_TYPE_HANDLE, 1, &handle);
+    FINALIZE(graph);
+    CHECK_CUDNN(create_engine_zero_plan(&resources, handle, graph, &plan,
+                                        &workspace_size));
+
+    CHECK_CUDA(cudaMalloc(&device_input, sizeof(input)));
+    CHECK_CUDA(cudaMalloc(&device_output, sizeof(output)));
+    CHECK_CUDA(cudaMemcpy(device_input, input, sizeof(input), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(device_output, output, sizeof(output), cudaMemcpyHostToDevice));
+    if (has_stats) {
+        CHECK_CUDA(cudaMalloc(&device_stats, sizeof(stats_output)));
+        CHECK_CUDA(cudaMemcpy(device_stats, stats_output, sizeof(stats_output),
+                              cudaMemcpyHostToDevice));
+        optional_uids[optional_count] = uid_stats;
+        optional_devices[optional_count++] = device_stats;
+    }
+    if (has_max) {
+        CHECK_CUDA(cudaMalloc(&device_max, sizeof(max_output)));
+        CHECK_CUDA(cudaMemcpy(device_max, max_output, sizeof(max_output),
+                              cudaMemcpyHostToDevice));
+        optional_uids[optional_count] = uid_max;
+        optional_devices[optional_count++] = device_max;
+    }
+    if (has_sum) {
+        CHECK_CUDA(cudaMalloc(&device_sum, sizeof(sum_output)));
+        CHECK_CUDA(cudaMemcpy(device_sum, sum_output, sizeof(sum_output),
+                              cudaMemcpyHostToDevice));
+        optional_uids[optional_count] = uid_sum;
+        optional_devices[optional_count++] = device_sum;
+    }
+    {
+        const int64_t input_uid[] = {uid_input, uid_output};
+        void *input_devices[] = {
+            (float *)device_input + kSoftmaxGuard,
+            (float *)device_output + kSoftmaxGuard
+        };
+        int64_t uids[5] = {input_uid[0], input_uid[1]};
+        void *devices[5] = {input_devices[0], input_devices[1]};
+        for (size_t index = 0; index < optional_count; ++index) {
+            uids[index + 2] = optional_uids[index];
+            devices[index + 2] = (float *)optional_devices[index] + kSoftmaxGuard;
+        }
+        if (workspace_size)
+            CHECK_CUDA(cudaMalloc(&workspace, workspace_size));
+        CHECK_CUDNN(create_graph_variant_pack(
+            &resources, uids, devices, (int64_t)(optional_count + 2),
+            workspace, &pack));
+    }
+
+    /* Build expected probabilities and optional row statistics on the CPU. */
+    for (size_t row = 0; row < kSoftmaxRows; ++row) {
+        float row_max = values[row][0];
+        bool all_negative_infinity = isinf(row_max) && row_max < 0.0f;
+        for (size_t column = 1; column < kSoftmaxColumns; ++column) {
+            if (values[row][column] > row_max)
+                row_max = values[row][column];
+            if (!(isinf(values[row][column]) && values[row][column] < 0.0f))
+                all_negative_infinity = false;
+        }
+        double exp_sum = 0.0;
+        if (!all_negative_infinity)
+            for (size_t column = 0; column < kSoftmaxColumns; ++column)
+                exp_sum += exp((double)values[row][column] - row_max);
+        for (size_t column = 0; column < kSoftmaxColumns; ++column) {
+            const double probability = all_negative_infinity ? 0.0 :
+                exp((double)values[row][column] - row_max) / exp_sum;
+            expected_output[kSoftmaxGuard +
+                softmax_row_offset(row, column, output_strides)] =
+                (float)probability;
+        }
+        if (has_stats) {
+            const double lse = all_negative_infinity ? -INFINITY :
+                (double)row_max + log(exp_sum);
+            const double result = stats_log2 ? lse * 1.4426950408889634074 : lse;
+            expected_stats[kSoftmaxGuard +
+                softmax_row_offset(row, 0, stats_strides)] = (float)result;
+        }
+        if (has_max)
+            expected_max[kSoftmaxGuard +
+                softmax_row_offset(row, 0, max_strides)] = row_max;
+        if (has_sum)
+            expected_sum[kSoftmaxGuard +
+                softmax_row_offset(row, 0, sum_strides)] = (float)exp_sum;
+    }
+
+    /* Warm the plan, then verify the captured graph and a repeated replay. */
+    CHECK_CUDNN(cudnnBackendExecute(handle, plan, pack));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    if (graph_replay) {
+        CHECK_CUDA(cudaMemcpy(device_output, output, sizeof(output), cudaMemcpyHostToDevice));
+        if (has_stats)
+            CHECK_CUDA(cudaMemcpy(device_stats, stats_output, sizeof(stats_output), cudaMemcpyHostToDevice));
+        if (has_max)
+            CHECK_CUDA(cudaMemcpy(device_max, max_output, sizeof(max_output), cudaMemcpyHostToDevice));
+        if (has_sum)
+            CHECK_CUDA(cudaMemcpy(device_sum, sum_output, sizeof(sum_output), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        capture_active = true;
+        CHECK_CUDNN(cudnnBackendExecute(handle, plan, pack));
+        CHECK_CUDA(cudaStreamEndCapture(stream, &captured));
+        capture_active = false;
+        CHECK_CUDA(cudaGraphInstantiateWithFlags(&executable, captured, 0));
+        CHECK_CUDA(cudaGraphLaunch(executable, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        CHECK_CUDA(cudaGraphLaunch(executable, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+    }
+    CHECK_CUDA(cudaMemcpy(output, device_output, sizeof(output), cudaMemcpyDeviceToHost));
+    if (has_stats)
+        CHECK_CUDA(cudaMemcpy(stats_output, device_stats, sizeof(stats_output), cudaMemcpyDeviceToHost));
+    if (has_max)
+        CHECK_CUDA(cudaMemcpy(max_output, device_max, sizeof(max_output), cudaMemcpyDeviceToHost));
+    if (has_sum)
+        CHECK_CUDA(cudaMemcpy(sum_output, device_sum, sizeof(sum_output), cudaMemcpyDeviceToHost));
+    if (cudaMemcpy(input, device_input, sizeof(input), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        memcmp(input, expected_input, sizeof(input)) != 0 ||
+        !compare_softmax_storage(output, expected_output, output_count, "SOFTMAX Y") ||
+        (has_stats && !compare_softmax_storage(stats_output, expected_stats,
+                                                stats_count, "SOFTMAX stats")) ||
+        (has_max && !compare_softmax_storage(max_output, expected_max,
+                                              max_count, "SOFTMAX max")) ||
+        (has_sum && !compare_softmax_storage(sum_output, expected_sum,
+                                              sum_count, "SOFTMAX sum-exp")))
+        goto cleanup;
+
+    printf("PASS cuDNN Backend standalone SOFTMAX rank-4 pitched X/Y, %s%s%s%s%s\n",
+           stats_log2 ? "log2" : "natural-log", has_stats ? "+stats" : "",
+           has_max ? "+max" : "", has_sum ? "+sum-exp" : "",
+           graph_replay ? ", CUDA graph replay" : "");
+    passed = 1;
+cleanup:
+    if (!passed)
+        fprintf(stderr, "cuDNN Backend standalone SOFTMAX fixture failed\n");
+    if (capture_active && stream) {
+        cudaGraph_t incomplete = NULL;
+        if (cudaStreamEndCapture(stream, &incomplete) == cudaSuccess && incomplete)
+            (void)cudaGraphDestroy(incomplete);
+    }
+    if (executable)
+        (void)cudaGraphExecDestroy(executable);
+    if (captured)
+        (void)cudaGraphDestroy(captured);
+    if (device_sum)
+        (void)cudaFree(device_sum);
+    if (device_max)
+        (void)cudaFree(device_max);
+    if (device_stats)
+        (void)cudaFree(device_stats);
+    if (device_output)
+        (void)cudaFree(device_output);
+    if (device_input)
+        (void)cudaFree(device_input);
+    if (workspace)
+        (void)cudaFree(workspace);
+    destroy_descriptors(&resources);
+    if (handle)
+        (void)cudnnDestroy(handle);
+    if (stream)
+        (void)cudaStreamDestroy(stream);
+    return passed;
+}
+
+static int run_backend_pointwise_nan_control(void)
+{
+    const int64_t dimensions[4] = {1, 1, 1, 2};
+    const int64_t strides[4] = {2, 2, 2, 1};
+    const int64_t uid_left = 9611, uid_right = 9613;
+    const int64_t uid_sub = 9617, uid_div = 9619;
+    GraphResources resources = {0};
+    cudnnHandle_t handle = NULL;
+    cudaStream_t stream = NULL;
+    cudnnBackendDescriptor_t left = NULL, right = NULL, sub_output = NULL;
+    cudnnBackendDescriptor_t div_output = NULL, sub = NULL, div = NULL;
+    cudnnBackendDescriptor_t sub_operation = NULL, div_operation = NULL;
+    cudnnBackendDescriptor_t graph = NULL, plan = NULL, pack = NULL;
+    void *device_left = NULL, *device_right = NULL, *device_sub = NULL;
+    void *device_div = NULL, *workspace = NULL;
+    size_t workspace_size = 0;
+    float left_host[4] = {-17.0f, -INFINITY, 0.0f, -19.0f};
+    float right_host[4] = {-17.0f, -INFINITY, 0.0f, -19.0f};
+    float sub_host[4] = {-23.0f, 777.0f, 777.0f, -29.0f};
+    float div_host[4] = {-31.0f, 777.0f, 777.0f, -37.0f};
+    int passed = 0;
+
+    CHECK_CUDNN(cudnnCreate(&handle));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CHECK_CUDNN(cudnnSetStream(handle, stream));
+    left = make_tensor_ranked(&resources, uid_left, dimensions, strides, 4, false);
+    right = make_tensor_ranked(&resources, uid_right, dimensions, strides, 4, false);
+    sub_output = make_tensor_ranked(&resources, uid_sub, dimensions, strides, 4, false);
+    div_output = make_tensor_ranked(&resources, uid_div, dimensions, strides, 4, false);
+    sub = make_pointwise(&resources, CUDNN_POINTWISE_SUB);
+    div = make_pointwise(&resources, CUDNN_POINTWISE_DIV);
+    if (!left || !right || !sub_output || !div_output || !sub || !div)
+        goto cleanup;
+    sub_operation = make_pointwise_operation(&resources, sub, left, right, sub_output);
+    div_operation = make_pointwise_operation(&resources, div, left, right, div_output);
+    if (!sub_operation || !div_operation)
+        goto cleanup;
+    CHECK_CUDNN(create_descriptor(&resources,
+                                  CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR,
+                                  &graph));
+    {
+        cudnnBackendDescriptor_t operations[2] = {sub_operation, div_operation};
+        SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_OPS,
+                      CUDNN_TYPE_BACKEND_DESCRIPTOR, 2, operations);
+    }
+    SET_ATTRIBUTE(graph, CUDNN_ATTR_OPERATIONGRAPH_HANDLE,
+                  CUDNN_TYPE_HANDLE, 1, &handle);
+    FINALIZE(graph);
+    CHECK_CUDNN(create_engine_zero_plan(&resources, handle, graph, &plan,
+                                        &workspace_size));
+    CHECK_CUDA(cudaMalloc(&device_left, sizeof(left_host)));
+    CHECK_CUDA(cudaMalloc(&device_right, sizeof(right_host)));
+    CHECK_CUDA(cudaMalloc(&device_sub, sizeof(sub_host)));
+    CHECK_CUDA(cudaMalloc(&device_div, sizeof(div_host)));
+    CHECK_CUDA(cudaMemcpy(device_left, left_host, sizeof(left_host), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(device_right, right_host, sizeof(right_host), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(device_sub, sub_host, sizeof(sub_host), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(device_div, div_host, sizeof(div_host), cudaMemcpyHostToDevice));
+    if (workspace_size)
+        CHECK_CUDA(cudaMalloc(&workspace, workspace_size));
+    {
+        const int64_t uids[4] = {uid_left, uid_right, uid_sub, uid_div};
+        void *pointers[4] = {
+            (float *)device_left + 1, (float *)device_right + 1,
+            (float *)device_sub + 1, (float *)device_div + 1
+        };
+        CHECK_CUDNN(create_graph_variant_pack(&resources, uids, pointers, 4,
+                                              workspace, &pack));
+    }
+    CHECK_CUDNN(cudnnBackendExecute(handle, plan, pack));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK_CUDA(cudaMemcpy(sub_host, device_sub, sizeof(sub_host), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(div_host, device_div, sizeof(div_host), cudaMemcpyDeviceToHost));
+    if (sub_host[0] != -23.0f || !isnan(sub_host[1]) || sub_host[2] != 0.0f ||
+        sub_host[3] != -29.0f || div_host[0] != -31.0f ||
+        !isnan(div_host[1]) || !isnan(div_host[2]) || div_host[3] != -37.0f) {
+        fprintf(stderr, "ordinary Backend SUB/DIV did not preserve IEEE NaNs or guards\n");
+        goto cleanup;
+    }
+    puts("PASS cuDNN Backend ordinary SUB/DIV retain IEEE NaNs outside attention");
+    passed = 1;
+cleanup:
+    if (!passed)
+        fprintf(stderr, "cuDNN Backend pointwise NaN negative control failed\n");
+    if (device_div)
+        (void)cudaFree(device_div);
+    if (device_sub)
+        (void)cudaFree(device_sub);
+    if (device_right)
+        (void)cudaFree(device_right);
+    if (device_left)
+        (void)cudaFree(device_left);
+    if (workspace)
+        (void)cudaFree(workspace);
+    destroy_descriptors(&resources);
+    if (handle)
+        (void)cudnnDestroy(handle);
+    if (stream)
+        (void)cudaStreamDestroy(stream);
+    return passed;
+}
+
 int main(void)
 {
     const cudnnDataType_t conv_types[] = {CUDNN_DATA_FLOAT, CUDNN_DATA_HALF, CUDNN_DATA_BFLOAT16};
@@ -4825,7 +5259,12 @@ int main(void)
         !run_matmul_case(&rank4_matmul_bias_relu, &rank4_uids, false) ||
         !run_pointwise_index_compare_select() ||
         !run_backend_rng_bernoulli(false) ||
-        !run_backend_rng_bernoulli(true))
+        !run_backend_rng_bernoulli(true) ||
+        !run_backend_softmax(true, true, true, false, true) ||
+        !run_backend_softmax(true, false, false, true, false) ||
+        !run_backend_softmax(false, true, false, false, false) ||
+        !run_backend_softmax(false, false, true, false, false) ||
+        !run_backend_pointwise_nan_control())
         return EXIT_FAILURE;
     return EXIT_SUCCESS;
 }

@@ -181,6 +181,7 @@ struct cudnnContext {
   CUfunction bias_gradient_function;
   CUmodule softmax_module;
   CUfunction softmax_function;
+  CUfunction graph_softmax_function;
   CUmodule activation_module;
   CUfunction activation_function;
   CUmodule pooling_module;
@@ -3592,6 +3593,39 @@ static cudnnStatus_t ensure_softmax_state(cudnnHandle_t handle) {
   return CUDNN_STATUS_SUCCESS;
 }
 
+cudnnStatus_t nvk_cudnn_graph_softmax_prepare(cudnnHandle_t candidate) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS || handle->graph_softmax_function)
+    return status;
+  status = ensure_softmax_state(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  CUfunction function = NULL;
+  CUresult result = load_single_parameter_kernel(handle->softmax_module,
+      "nvk_cudnn_graph_softmax_fwd_v1", sizeof(nvk_cudnn_graph_softmax_params), &function);
+  if (result == CUDA_ERROR_NOT_FOUND)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (result != CUDA_SUCCESS)
+    return map_driver_error(result);
+  handle->graph_softmax_function = function;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+cudnnStatus_t nvk_cudnn_graph_softmax_launch(
+    cudnnHandle_t candidate, const nvk_cudnn_graph_softmax_params *params) {
+  cudnnHandle_t handle;
+  cudnnStatus_t status = validate_handle(candidate, &handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!handle->graph_softmax_function)
+    return CUDNN_STATUS_NOT_INITIALIZED;
+  const uint32_t rows = params->dimensions[0] * params->dimensions[1] * params->dimensions[2];
+  void *args[] = {(void *)params};
+  return map_driver_error(cuLaunchKernel(handle->graph_softmax_function, rows, 1, 1,
+      NVK_CUDNN_SOFTMAX_BLOCK_SIZE, 1, 1, 0, (CUstream)handle->stream, args, NULL));
+}
+
 static cudnnStatus_t ensure_activation_state(cudnnHandle_t handle) {
   if (handle->activation_module && handle->activation_function)
     return CUDNN_STATUS_SUCCESS;
@@ -4027,6 +4061,7 @@ cudnnStatus_t nvk_cudnn_graph_norm_backward_launch(
 }
 
 static cudnnStatus_t unload_softmax_state(cudnnHandle_t handle) {
+  handle->graph_softmax_function = NULL;
   if (!handle->softmax_module) {
     handle->softmax_function = NULL;
     return CUDNN_STATUS_SUCCESS;

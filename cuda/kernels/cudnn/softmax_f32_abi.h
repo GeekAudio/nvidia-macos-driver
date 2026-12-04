@@ -73,6 +73,30 @@ typedef struct nvk_cudnn_softmax_params {
     float beta;
 } nvk_cudnn_softmax_params;
 
+enum nvk_cudnn_graph_softmax_address {
+    NVK_CUDNN_GRAPH_SOFTMAX_X = 0,
+    NVK_CUDNN_GRAPH_SOFTMAX_Y = 1,
+    NVK_CUDNN_GRAPH_SOFTMAX_STATS = 2,
+    NVK_CUDNN_GRAPH_SOFTMAX_MAX = 3,
+    NVK_CUDNN_GRAPH_SOFTMAX_SUM_EXP = 4
+};
+
+/*
+ * Row-wise CUDA Graph softmax ABI. Dimensions and strides are ordered
+ * [B,H,Sq,Skv]; strides are measured in elements. X and Y use independent
+ * NVK_GEMM_TYPE_* storage codes. The optional STATS, MAX and SUM_EXP
+ * addresses are FP32 and may be zero when their output is not requested.
+ */
+typedef struct nvk_cudnn_graph_softmax_params {
+    uint64_t addresses[5];
+    uint64_t strides[5][4];
+    uint32_t dimensions[4];
+    uint32_t x_type;
+    uint32_t y_type;
+    uint32_t stats_log2;
+    uint32_t reserved;
+} nvk_cudnn_graph_softmax_params;
+
 #if defined(__cplusplus)
 static_assert(sizeof(nvk_cudnn_softmax_params) == 160,
               "cuDNN softmax parameter ABI size");
@@ -92,6 +116,16 @@ static_assert(offsetof(nvk_cudnn_softmax_params, dx_stride_n) == 132,
               "cuDNN softmax parameter ABI offsets");
 static_assert(offsetof(nvk_cudnn_softmax_params, alpha) == 152,
               "cuDNN softmax parameter ABI offsets");
+static_assert(sizeof(nvk_cudnn_graph_softmax_params) == 232,
+              "cuDNN graph softmax parameter ABI size");
+static_assert(offsetof(nvk_cudnn_graph_softmax_params, strides) == 40,
+              "cuDNN graph softmax parameter ABI offsets");
+static_assert(offsetof(nvk_cudnn_graph_softmax_params, dimensions) == 200,
+              "cuDNN graph softmax parameter ABI offsets");
+static_assert(offsetof(nvk_cudnn_graph_softmax_params, x_type) == 216,
+              "cuDNN graph softmax parameter ABI offsets");
+static_assert(offsetof(nvk_cudnn_graph_softmax_params, reserved) == 228,
+              "cuDNN graph softmax parameter ABI offsets");
 #else
 _Static_assert(sizeof(nvk_cudnn_softmax_params) == 160,
                "cuDNN softmax parameter ABI size");
@@ -111,6 +145,16 @@ _Static_assert(offsetof(nvk_cudnn_softmax_params, dx_stride_n) == 132,
                "cuDNN softmax parameter ABI offsets");
 _Static_assert(offsetof(nvk_cudnn_softmax_params, alpha) == 152,
                "cuDNN softmax parameter ABI offsets");
+_Static_assert(sizeof(nvk_cudnn_graph_softmax_params) == 232,
+               "cuDNN graph softmax parameter ABI size");
+_Static_assert(offsetof(nvk_cudnn_graph_softmax_params, strides) == 40,
+               "cuDNN graph softmax parameter ABI offsets");
+_Static_assert(offsetof(nvk_cudnn_graph_softmax_params, dimensions) == 200,
+               "cuDNN graph softmax parameter ABI offsets");
+_Static_assert(offsetof(nvk_cudnn_graph_softmax_params, x_type) == 216,
+               "cuDNN graph softmax parameter ABI offsets");
+_Static_assert(offsetof(nvk_cudnn_graph_softmax_params, reserved) == 228,
+               "cuDNN graph softmax parameter ABI offsets");
 #endif
 
 #endif

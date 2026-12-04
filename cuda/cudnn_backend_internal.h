@@ -7,6 +7,7 @@
 #include "kernels/cudnn/norm_forward_abi.h"
 #include "kernels/cudnn/sdpa_forward_abi.h"
 #include "kernels/cudnn/sdpa_backward_abi.h"
+#include "kernels/cudnn/softmax_f32_abi.h"
 
 #include <pthread.h>
 #include <stdbool.h>
@@ -86,6 +87,10 @@ cudnnStatus_t nvk_cudnn_graph_sdpa_backward_prepare(cudnnHandle_t candidate,
                                                    bool bias, bool dbias);
 cudnnStatus_t nvk_cudnn_graph_sdpa_backward_launch(
     cudnnHandle_t handle, const nvk_cudnn_sdpa_backward_bias_params *params);
+
+cudnnStatus_t nvk_cudnn_graph_softmax_prepare(cudnnHandle_t candidate);
+cudnnStatus_t nvk_cudnn_graph_softmax_launch(
+    cudnnHandle_t handle, const nvk_cudnn_graph_softmax_params *params);
 
 cudnnStatus_t nvk_cudnn_graph_sdpa_forward_prepare(cudnnHandle_t candidate);
 cudnnStatus_t nvk_cudnn_graph_sdpa_forward_launch(

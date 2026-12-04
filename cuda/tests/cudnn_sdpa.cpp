@@ -83,7 +83,7 @@ struct Tensor {
         return cudnn_test_decode16(type, bits);
     }
     void upload() { check(cudaMemcpy(buffer.data, host.data(), host.size(), cudaMemcpyHostToDevice)); }
-    void verify(bool output) const {
+    void verify(bool output, bool allow_one_ulp = false) const {
         std::vector<unsigned char> actual(host.size());
         check(cudaMemcpy(actual.data(), buffer.data, actual.size(), cudaMemcpyDeviceToHost));
         if (!output) {
@@ -97,7 +97,16 @@ struct Tensor {
                     for (int d = 0; d < dim[3]; ++d) {
                         const size_t at = offset(b, h, s, d);
                         const float got = read(actual, at), want = read(expected, at);
-                        if (got != want && !(std::abs(got - want) < 2e-4f + 2e-5f * std::abs(want))) {
+                        float tolerance = 2e-4f + 2e-5f * std::abs(want);
+                        if (allow_one_ulp && type == CUDNN_DATA_HALF && std::isfinite(want)) {
+                            const uint16_t magnitude_bits = cudnn_test_encode16(type, std::abs(want)) & 0x7fff;
+                            if (magnitude_bits < 0x7bff) {
+                                const float rounded = cudnn_test_decode16(type, magnitude_bits);
+                                const float next = cudnn_test_decode16(type, magnitude_bits + 1);
+                                tolerance = std::max(tolerance, next - rounded);
+                            }
+                        }
+                        if (got != want && !(std::abs(got - want) <= tolerance)) {
                             std::fprintf(stderr, "output (%d,%d,%d,%d) got %.9g expected %.9g\n",
                                          b, h, s, d, got, want);
                             throw std::runtime_error("attention numerical mismatch");
@@ -163,7 +172,8 @@ struct Data {
          Band diagonal = {}, std::array<int64_t, B> lengths = {213, 179}, int queries = SQ,
          int key_heads = HK, int value_heads = HV, Dropout dropout_value = {},
          bool additive_bias = false, Shape bias_shape = {1, H, 1, SK},
-         cudnnDataType_t bias_storage = CUDNN_DATA_FLOAT, int key_length = SK)
+         cudnnDataType_t bias_storage = CUDNN_DATA_FLOAT, int key_length = SK,
+         bool all_keys_masked_head = false)
         : band(diagonal), dropout(dropout_value), stats(generate_stats), padding(mask_padding), log2(log2_stats),
           scale_on_device(device_scale), score_stats(score_outputs), bias_enabled(additive_bias),
           scale(scale_value), dv(value_depth), sq(queries), sk(key_length), hk(key_heads), hv(value_heads),
@@ -204,13 +214,17 @@ struct Data {
                 for (int s = 0; s < bias.dim[2]; ++s)
                     for (int d = 0; d < bias.dim[3]; ++d) {
                         const int sample = (b * 17 + h * 13 + s * 7 + d * 5) % 31;
-                        bias.write(bias.host, bias.offset(b, h, s, d), (sample - 15) * 0.00390625f);
+                        const float value = all_keys_masked_head && h == 0
+                            ? -std::numeric_limits<float>::infinity()
+                            : (sample - 15) * 0.00390625f;
+                        bias.write(bias.host, bias.offset(b, h, s, d), value);
                     }
         for (auto *tensor : tensors) tensor->upload();
         bias.upload();
         make_reference();
     }
     void make_reference() {
+        std::vector<unsigned char> quantized_probability(q.width);
         for (int b = 0; b < B; ++b)
             for (int h = 0; h < H; ++h)
                 for (int s = 0; s < sq; ++s) {
@@ -230,12 +244,14 @@ struct Data {
                                 bias.dim[2] == 1 ? 0 : s, bias.dim[3] == 1 ? 0 : key));
                         maximum = std::max(maximum, scores[key]);
                     }
+                    const bool all_masked = maximum == -std::numeric_limits<double>::infinity();
                     double sum = 0.0;
-                    for (int key = first; key < last; ++key) {
-                        scores[key] = std::exp(scores[key] - maximum);
-                        sum += scores[key];
-                    }
-                    double lse = maximum + std::log(sum);
+                    if (!all_masked)
+                        for (int key = first; key < last; ++key) {
+                            scores[key] = std::exp(scores[key] - maximum);
+                            sum += scores[key];
+                        }
+                    double lse = all_masked ? maximum : maximum + std::log(sum);
                     if (log2) lse *= std::log2(std::exp(1.0));
                     stats_out.write(stats_out.expected, stats_out.offset(b, h, s, 0), (float)lse);
                     max_out.write(max_out.expected, max_out.offset(b, h, s, 0), (float)maximum);
@@ -244,13 +260,24 @@ struct Data {
                         for (int key = 0; key < sk; ++key)
                             rng_dump.write(rng_dump.expected, rng_dump.offset(b, h, s, key),
                                            keep(b, h, s, key) ? 1.0f : 0.0f);
-                    for (int key = first; key < last; ++key)
+                    if (all_masked) {
+                        for (int d = 0; d < dv; ++d)
+                            o.write(o.expected, o.offset(b, h, s, d), 0.0f);
+                        continue;
+                    }
+                    for (int key = first; key < last; ++key) {
                         scores[key] *= dropout_multiplier(b, h, s, key);
+                        if (bias_enabled) {
+                            q.write(quantized_probability, 0, (float)(scores[key] / sum));
+                            scores[key] = q.read(quantized_probability, 0);
+                        }
+                    }
                     for (int d = 0; d < dv; ++d) {
                         double value = 0.0;
                         for (int key = first; key < last; ++key)
                             value += scores[key] * v.read(v.host, v.offset(b, h / (H / hv), key, d));
-                        o.write(o.expected, o.offset(b, h, s, d), first < last ? (float)(value / sum) : 0.0f);
+                        o.write(o.expected, o.offset(b, h, s, d),
+                                first < last ? (float)(value / (bias_enabled ? 1.0 : sum)) : 0.0f);
                     }
                 }
     }
@@ -293,10 +320,12 @@ struct Data {
                (role == RNG_DUMP && dropout.dump);
     }
     void verify() const {
-        for (int role = 0; role < ROLE_COUNT; ++role)
-            tensors[role]->verify(role == O || (role == STATS && stats) ||
-                                  ((role == MAX || role == SUM_EXP) && score_stats) ||
-                                  (role == RNG_DUMP && dropout.dump));
+        for (int role = 0; role < ROLE_COUNT; ++role) {
+            const bool output = role == O || (role == STATS && stats) ||
+                                ((role == MAX || role == SUM_EXP) && score_stats) ||
+                                (role == RNG_DUMP && dropout.dump);
+            tensors[role]->verify(output, bias_enabled && role == O);
+        }
         bias.verify(false);
     }
 };
@@ -351,9 +380,11 @@ struct Gradients {
         reset_outputs();
         make_reference(a);
         if (device_saved) {
-            for (auto *saved : {&a.o, &a.stats_out})
-                check(cudaMemcpy(saved->host.data(), saved->buffer.data, saved->host.size(),
-                                 cudaMemcpyDeviceToHost));
+            // Bias backward uses the GPU-produced O/LSE in place and checks them against expected below.
+            if (!a.bias_enabled)
+                for (auto *saved : {&a.o, &a.stats_out})
+                    check(cudaMemcpy(saved->host.data(), saved->buffer.data, saved->host.size(),
+                                     cudaMemcpyDeviceToHost));
         } else if (!fused) {
             a.o.host = a.o.expected;
             a.stats_out.host = a.stats_out.expected;
@@ -374,6 +405,7 @@ struct Gradients {
                     const int kh = h / (H / a.hk), vh = h / (H / a.hv);
                     const auto [first, last] = a.key_range(b, s);
                     const double lse = a.stats_out.read(a.stats_out.expected, a.stats_out.offset(b, h, s, 0));
+                    if (lse == -std::numeric_limits<double>::infinity()) continue;
                     double delta = 0.0;
                     for (int d = 0; d < a.dv; ++d)
                         delta += (double)dout.read(dout.host, dout.offset(b, h, s, d)) *
@@ -744,6 +776,14 @@ void run_frontend(const Session &session, Data &data, fe::DataType_t type) {
     };
     auto options = fe::graph::SDPA_attributes().set_name("attention").set_attn_scale(data.scale)
         .set_generate_stats(data.stats).set_stats_use_log2(data.log2);
+    if (data.bias_enabled) {
+        options.set_implementation(fe::AttentionImplementation_t::COMPOSITE);
+        fe::graph::Tensor_attributes attributes;
+        set_layout(attributes, data.bias, frontend_type(data.bias), 15);
+        auto bias = graph.tensor(attributes);
+        bindings[115] = data.bias.data();
+        options.set_bias(bias);
+    }
     if (data.padding) {
         options.set_padding_mask(true).set_seq_len_q(input(SEQ_Q, fe::DataType_t::INT32))
             .set_seq_len_kv(input(SEQ_KV, fe::DataType_t::INT64));
@@ -782,8 +822,15 @@ void run_frontend(const Session &session, Data &data, fe::DataType_t type) {
     check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
     int64_t bytes = 0;
     check(graph.get_workspace_size(bytes));
-    require(bytes == 0, "fused SDPA unexpectedly requested workspace");
-    execute_and_capture(session, data, [&] { check(graph.execute(session.handle, bindings, nullptr)); });
+    if (!data.bias_enabled) require(bytes == 0, "fused SDPA unexpectedly requested workspace");
+    Buffer workspace((size_t)bytes);
+    execute_and_capture(session, data, [&] { check(graph.execute(session.handle, bindings, workspace.data)); });
+    if (data.bias_enabled) {
+        std::printf("PASS NVIDIA Frontend SDPA %s, broadcast FP32 bias, fully masked head, %s and graph replay\n",
+                    type == fe::DataType_t::HALF ? "FP16" : "BF16",
+                    data.log2 ? "base-2 LSE" : "natural LSE");
+        return;
+    }
     const char *alignment = data.band.left < 0 && data.band.right < 0 ? "" :
         data.band.bottom_right ? "bottom-right band, " : "top-left band, ";
     std::printf("PASS NVIDIA Frontend SDPA %s, %s%s%s%s and graph replay\n",
@@ -875,14 +922,17 @@ void run_frontend_backward(const Session &session, Data &data, Gradients &gradie
     execute_and_capture(session, gradients, execute, data.bias_enabled ? 4 : 3);
     if (deterministic)
         require(snapshot_gradients() == direct, "deterministic CUDA Graph replay changed gradients");
-    for (size_t i = 0; i < data.tensors.size(); ++i)
-        data.tensors[i]->verify(i == RNG_DUMP && data.dropout.dump);
+    for (size_t i = 0; i < data.tensors.size(); ++i) {
+        const bool output = data.bias_enabled && (i == O || i == STATS);
+        data.tensors[i]->verify(output || (i == RNG_DUMP && data.dropout.dump),
+                                data.bias_enabled && i == O);
+    }
     data.bias.verify(false);
     std::printf("PASS NVIDIA Frontend SDPA backward %s %s %s%s%s%s, %s%sgraph replay\n",
                 storage == fe::DataType_t::HALF ? "FP16" : "BF16",
                 data.hk == H && data.hv == H ? "MHA" : "GQA",
                 data.bias_enabled ? "broadcast bias/dBias, " : "",
-                data.bias_enabled ? "CPU-seeded O/LSE, " : "",
+                data.bias_enabled ? "GPU-produced O/LSE, " : "",
                 data.padding ? "variable lengths, " : "",
                 data.band.left >= 0 ? "sliding window" : data.band.right >= 0 ? "causal" : "dense",
                 data.dropout.probability > 0.0f ? "seeded dropout, " : "",
@@ -970,11 +1020,8 @@ int main() {
         Gradients dropout_gradients(dropout, false, true);
         run_frontend_backward(session, dropout, dropout_gradients, fe::DataType_t::HALF, false);
         Data additive_bias(CUDNN_DATA_HALF, D, 0.015625f, true, false, false, false, false,
-                           {}, {256, 256}, 64, H, H, {}, true, {1, H, 1, 256}, CUDNN_DATA_FLOAT, 256);
-        additive_bias.o.host = additive_bias.o.expected;
-        additive_bias.stats_out.host = additive_bias.stats_out.expected;
-        additive_bias.o.upload();
-        additive_bias.stats_out.upload();
+                           {}, {256, 256}, 64, H, H, {}, true, {1, H, 1, 256}, CUDNN_DATA_FLOAT, 256, true);
+        run_frontend(session, additive_bias, fe::DataType_t::HALF);
         Gradients additive_bias_gradients(additive_bias, false, true);
         run_frontend_backward(session, additive_bias, additive_bias_gradients, fe::DataType_t::HALF, false);
 #endif

@@ -288,3 +288,154 @@ extern "C" __global__ void nvk_cudnn_softmax_v2(
 {
     nvk_cudnn_softmax_execute(&args);
 }
+
+NVK_DEVICE_INLINE uint64_t nvk_cudnn_graph_softmax_row_offset(
+    const nvk_cudnn_graph_softmax_params *params, uint32_t role,
+    uint64_t batch, uint64_t head, uint64_t query)
+{
+    return batch * params->strides[role][0] +
+           head * params->strides[role][1] +
+           query * params->strides[role][2];
+}
+
+NVK_DEVICE_INLINE float nvk_cudnn_graph_softmax_load_x(
+    const nvk_cudnn_graph_softmax_params *params, uint64_t offset)
+{
+    return nvk_gemm_load(params->addresses[NVK_CUDNN_GRAPH_SOFTMAX_X],
+                         offset, params->x_type);
+}
+
+NVK_DEVICE_INLINE void nvk_cudnn_graph_softmax_store_stats(
+    const nvk_cudnn_graph_softmax_params *params, uint32_t role,
+    uint64_t row_offset, float value)
+{
+    const uint64_t address = params->addresses[role];
+    if (address != 0)
+        ((float *)(uintptr_t)address)[row_offset] = value;
+}
+
+extern "C" __global__ void nvk_cudnn_graph_softmax_fwd_v1(
+    nvk_cudnn_graph_softmax_params args)
+{
+    const uint32_t tid = (uint32_t)threadIdx.x;
+    const uint64_t row = (uint64_t)blockIdx.x;
+    const uint32_t batch_count = args.dimensions[0];
+    const uint32_t head_count = args.dimensions[1];
+    const uint32_t query_count = args.dimensions[2];
+    const uint32_t key_count = args.dimensions[3];
+    if (batch_count == 0 || head_count == 0 || query_count == 0 ||
+        key_count == 0)
+        return;
+
+    const uint64_t rows_per_batch =
+        (uint64_t)head_count * (uint64_t)query_count;
+    const uint64_t batch = row / rows_per_batch;
+    if (batch >= batch_count)
+        return;
+    const uint64_t head = (row / query_count) % head_count;
+    const uint64_t query = row % query_count;
+    const uint64_t x_row = nvk_cudnn_graph_softmax_row_offset(
+        &args, NVK_CUDNN_GRAPH_SOFTMAX_X, batch, head, query);
+    const uint64_t y_row = nvk_cudnn_graph_softmax_row_offset(
+        &args, NVK_CUDNN_GRAPH_SOFTMAX_Y, batch, head, query);
+    const uint64_t stats_row = nvk_cudnn_graph_softmax_row_offset(
+        &args, NVK_CUDNN_GRAPH_SOFTMAX_STATS, batch, head, query);
+    const uint64_t max_row = nvk_cudnn_graph_softmax_row_offset(
+        &args, NVK_CUDNN_GRAPH_SOFTMAX_MAX, batch, head, query);
+    const uint64_t sum_exp_row = nvk_cudnn_graph_softmax_row_offset(
+        &args, NVK_CUDNN_GRAPH_SOFTMAX_SUM_EXP, batch, head, query);
+
+    __shared__ float reduction[NVK_CUDNN_SOFTMAX_BLOCK_SIZE];
+
+    float local_max = -__builtin_inff();
+    for (uint64_t key = tid; key < key_count;
+         key += NVK_CUDNN_SOFTMAX_BLOCK_SIZE) {
+        local_max = nvk_cudnn_softmax_max(
+            local_max,
+            nvk_cudnn_graph_softmax_load_x(&args,
+                                            x_row + key * args.strides[
+                                                NVK_CUDNN_GRAPH_SOFTMAX_X][3]));
+    }
+    reduction[tid] = local_max;
+    nvk_cudnn_softmax_barrier();
+    for (uint32_t width = NVK_CUDNN_SOFTMAX_BLOCK_SIZE / 2;
+         width != 0; width >>= 1) {
+        if (tid < width)
+            reduction[tid] = nvk_cudnn_softmax_max(
+                reduction[tid], reduction[tid + width]);
+        nvk_cudnn_softmax_barrier();
+    }
+    const float row_max = reduction[0];
+    /* Copy the shared maximum before the reduction buffer becomes a sum. */
+    nvk_cudnn_softmax_barrier();
+
+    if (row_max == -__builtin_inff()) {
+        /* A fully masked row has a zero probability distribution, not NaNs. */
+        for (uint64_t key = tid; key < key_count;
+             key += NVK_CUDNN_SOFTMAX_BLOCK_SIZE) {
+            nvk_gemm_store(
+                args.addresses[NVK_CUDNN_GRAPH_SOFTMAX_Y],
+                y_row + key * args.strides[NVK_CUDNN_GRAPH_SOFTMAX_Y][3],
+                args.y_type, 0.0f);
+        }
+        if (tid == 0) {
+            nvk_cudnn_graph_softmax_store_stats(
+                &args, NVK_CUDNN_GRAPH_SOFTMAX_STATS, stats_row,
+                -__builtin_inff());
+            nvk_cudnn_graph_softmax_store_stats(
+                &args, NVK_CUDNN_GRAPH_SOFTMAX_MAX, max_row,
+                -__builtin_inff());
+            nvk_cudnn_graph_softmax_store_stats(
+                &args, NVK_CUDNN_GRAPH_SOFTMAX_SUM_EXP, sum_exp_row, 0.0f);
+        }
+        return;
+    }
+
+    float local_sum = 0.0f;
+    float correction = 0.0f;
+    for (uint64_t key = tid; key < key_count;
+         key += NVK_CUDNN_SOFTMAX_BLOCK_SIZE) {
+        const float input = nvk_cudnn_graph_softmax_load_x(
+            &args, x_row + key *
+                               args.strides[NVK_CUDNN_GRAPH_SOFTMAX_X][3]);
+        const float term = nvk_cudnn_softmax_exp(input - row_max);
+        const float adjusted = term - correction;
+        const float next = local_sum + adjusted;
+        correction = (next - local_sum) - adjusted;
+        local_sum = next;
+    }
+    reduction[tid] = local_sum;
+    nvk_cudnn_softmax_barrier();
+    for (uint32_t width = NVK_CUDNN_SOFTMAX_BLOCK_SIZE / 2;
+         width != 0; width >>= 1) {
+        if (tid < width)
+            reduction[tid] += reduction[tid + width];
+        nvk_cudnn_softmax_barrier();
+    }
+    const float row_sum = reduction[0];
+    const float stats_ln = row_max + nvk_cudnn_softmax_log(row_sum);
+    const float stats_value = args.stats_log2
+                                  ? stats_ln * 1.4426950408889634074f
+                                  : stats_ln;
+
+    for (uint64_t key = tid; key < key_count;
+         key += NVK_CUDNN_SOFTMAX_BLOCK_SIZE) {
+        const uint64_t x_offset =
+            x_row + key * args.strides[NVK_CUDNN_GRAPH_SOFTMAX_X][3];
+        const uint64_t y_offset =
+            y_row + key * args.strides[NVK_CUDNN_GRAPH_SOFTMAX_Y][3];
+        const float input = nvk_cudnn_graph_softmax_load_x(&args, x_offset);
+        const float probability =
+            nvk_cudnn_softmax_exp(input - row_max) / row_sum;
+        nvk_gemm_store(args.addresses[NVK_CUDNN_GRAPH_SOFTMAX_Y], y_offset,
+                       args.y_type, probability);
+    }
+    if (tid == 0) {
+        nvk_cudnn_graph_softmax_store_stats(
+            &args, NVK_CUDNN_GRAPH_SOFTMAX_STATS, stats_row, stats_value);
+        nvk_cudnn_graph_softmax_store_stats(
+            &args, NVK_CUDNN_GRAPH_SOFTMAX_MAX, max_row, row_max);
+        nvk_cudnn_graph_softmax_store_stats(
+            &args, NVK_CUDNN_GRAPH_SOFTMAX_SUM_EXP, sum_exp_row, row_sum);
+    }
+}

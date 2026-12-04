@@ -21,6 +21,7 @@ struct PointwiseModuleCache {
   CUfunction function;
   CUfunction strided_function;
   CUfunction host_value_function;
+  CUfunction softmax_function;
   CUfunction predicate_function;
   CUfunction bernoulli_function;
   uint32_t max_grid_x;
@@ -55,6 +56,12 @@ static cudnnStatus_t map_driver_error(CUresult result)
   }
 }
 
+static bool pointwise_kind_is_safe_softmax(uint32_t kind)
+{
+  return kind == NVK_CUDNN_POINTWISE_SOFTMAX_SUB ||
+         kind == NVK_CUDNN_POINTWISE_SOFTMAX_DIV;
+}
+
 static bool pointwise_kind_uses_b(uint32_t kind)
 {
   return kind == NVK_CUDNN_POINTWISE_ADD ||
@@ -62,7 +69,8 @@ static bool pointwise_kind_uses_b(uint32_t kind)
          kind == NVK_CUDNN_POINTWISE_SUB ||
          kind == NVK_CUDNN_POINTWISE_DIV ||
          kind == NVK_CUDNN_POINTWISE_MIN ||
-         kind == NVK_CUDNN_POINTWISE_MAX;
+         kind == NVK_CUDNN_POINTWISE_MAX ||
+         pointwise_kind_is_safe_softmax(kind);
 }
 
 static bool find_kernel_path(char *path, size_t capacity)
@@ -224,8 +232,18 @@ static cudnnStatus_t load_packed_kernel(CUmodule module, const char *name,
 
 static cudnnStatus_t select_kernel(struct PointwiseModuleCache *entry,
                                    bool strided, bool host_value,
-                                   CUfunction *function)
+                                   bool safe_softmax, CUfunction *function)
 {
+  if (safe_softmax) {
+    if (!strided || host_value)
+      return CUDNN_STATUS_NOT_SUPPORTED;
+    cudnnStatus_t status = load_packed_kernel(entry->module,
+        "nvk_cudnn_pointwise_softmax_v1", sizeof(nvk_cudnn_pointwise_params),
+        &entry->softmax_function);
+    if (status == CUDNN_STATUS_SUCCESS)
+      *function = entry->softmax_function;
+    return status;
+  }
   if (!strided) {
     if (host_value)
       return CUDNN_STATUS_NOT_SUPPORTED;
@@ -242,14 +260,15 @@ static cudnnStatus_t select_kernel(struct PointwiseModuleCache *entry,
   return status;
 }
 
-cudnnStatus_t nvk_cudnn_pointwise_prepare(bool strided, bool host_value)
+cudnnStatus_t nvk_cudnn_pointwise_prepare(bool strided, bool host_value,
+                                         bool safe_softmax)
 {
   struct PointwiseModuleCache *entry = NULL;
   cudnnStatus_t status = ensure_kernel(&entry);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   CUfunction function;
-  return select_kernel(entry, strided, host_value, &function);
+  return select_kernel(entry, strided, host_value, safe_softmax, &function);
 }
 
 static cudnnStatus_t prepare_predicate_kernel(struct PointwiseModuleCache **entry)
@@ -352,7 +371,8 @@ cudnnStatus_t nvk_cudnn_pointwise_execute(nvk_cudnn_pointwise_params *p,
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   CUfunction function;
-  status = select_kernel(entry, strided, host_value, &function);
+  status = select_kernel(entry, strided, host_value,
+                         pointwise_kind_is_safe_softmax(p->kind), &function);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
 

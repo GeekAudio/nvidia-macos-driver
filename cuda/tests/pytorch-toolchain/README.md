@@ -187,8 +187,11 @@ compute CPU FP32 gradients, and check seed repeatability and generator offset
 advancement. The default also includes causal training through PyTorch's math
 backend. The math cases cover noncausal training when selected individually.
 The cuDNN cases also check broadcast additive masks, per-batch and per-head
-additive masks, and boolean masks in FP16 and BF16. The masked dropout cases
-check generator advancement and numerical results under CUDA Graph replay.
+additive masks, and boolean masks in FP16 and BF16. An entirely masked query
+row has zero output and query gradient. An entirely masked batch also has
+zero key and value gradients. The masked dropout cases cover fully masked
+rows in eager execution and CUDA Graph replay, including generator
+advancement and comparison to the CPU FP32 reference.
 
 ```sh
 python3 tests/pytorch-toolchain/pytorch_python_smoke.py "$TORCH_PYTHON_ROOT" \
@@ -197,6 +200,9 @@ python3 tests/pytorch-toolchain/pytorch_python_smoke.py "$TORCH_PYTHON_ROOT" \
   --case cudnn-sdpa-fp16-dropout-causal --case cudnn-sdpa-bf16-dropout-causal-capture
 python3 tests/pytorch-toolchain/pytorch_python_smoke.py "$TORCH_PYTHON_ROOT" \
   --case cudnn-sdpa-fp16-mask-broadcast --case cudnn-sdpa-bf16-mask-dropout-capture
+python3 tests/pytorch-toolchain/pytorch_python_smoke.py "$TORCH_PYTHON_ROOT" \
+  --case cudnn-sdpa-fp16-all-blocked-batch \
+  --case cudnn-sdpa-bf16-mask-dropout-fully-masked-row-capture
 ```
 
 Run the Python GPU fixture against an existing local PyTorch install by

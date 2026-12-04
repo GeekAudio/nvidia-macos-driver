@@ -1092,6 +1092,33 @@ static uint32_t pointwise_storage(cudnnDataType_t type)
   }
 }
 
+static cudnnStatus_t execute_graph_softmax(
+    cudnnHandle_t handle, const nvk_cudnn_graph_node_view *node,
+    const graph_tensor_binding *bindings, size_t binding_count)
+{
+  const nvk_cudnn_tensor_view *tensors[] = {
+      [NVK_CUDNN_GRAPH_SOFTMAX_X] = &node->x,
+      [NVK_CUDNN_GRAPH_SOFTMAX_Y] = &node->y,
+      [NVK_CUDNN_GRAPH_SOFTMAX_STATS] = &node->sdpa_stats,
+      [NVK_CUDNN_GRAPH_SOFTMAX_MAX] = &node->sdpa_max,
+      [NVK_CUDNN_GRAPH_SOFTMAX_SUM_EXP] = &node->sdpa_sum_exp};
+  nvk_cudnn_graph_softmax_params params = {
+      .x_type = pointwise_storage(node->x.data_type),
+      .y_type = pointwise_storage(node->y.data_type),
+      .stats_log2 = node->sdpa_stats_log2};
+  for (size_t role = 0; role < sizeof(tensors) / sizeof(tensors[0]); ++role) {
+    const nvk_cudnn_tensor_view *view = tensors[role];
+    if (!view->present)
+      continue;
+    params.addresses[role] = (uintptr_t)resolve_tensor(bindings, binding_count, view);
+    for (size_t axis = 0; axis < 4; ++axis)
+      params.strides[role][axis] = (uint64_t)view->strides[axis];
+  }
+  for (size_t axis = 0; axis < 4; ++axis)
+    params.dimensions[axis] = (uint32_t)node->x.dimensions[axis];
+  return nvk_cudnn_graph_softmax_launch(handle, &params);
+}
+
 static bool pointwise_mode_uses_b(cudnnPointwiseMode_t mode)
 {
   switch (mode) {
@@ -1225,10 +1252,12 @@ static cudnnStatus_t make_pointwise_arguments(
     p->kind = NVK_CUDNN_POINTWISE_RELU_FWD;
     break;
   case CUDNN_POINTWISE_SUB:
-    p->kind = NVK_CUDNN_POINTWISE_SUB;
+    p->kind = node->pointwise_safe_softmax ? NVK_CUDNN_POINTWISE_SOFTMAX_SUB
+                                            : NVK_CUDNN_POINTWISE_SUB;
     break;
   case CUDNN_POINTWISE_DIV:
-    p->kind = NVK_CUDNN_POINTWISE_DIV;
+    p->kind = node->pointwise_safe_softmax ? NVK_CUDNN_POINTWISE_SOFTMAX_DIV
+                                            : NVK_CUDNN_POINTWISE_DIV;
     break;
   case CUDNN_POINTWISE_EXP:
     p->kind = NVK_CUDNN_POINTWISE_EXP;
@@ -1320,7 +1349,7 @@ static cudnnStatus_t make_pointwise_arguments(
     return CUDNN_STATUS_BAD_PARAM;
 
   uint64_t count = 1;
-  bool dense = !x_host_value && !b_host_value && rank < 5 &&
+  bool dense = !node->pointwise_safe_softmax && !x_host_value && !b_host_value && rank < 5 &&
                p->x_type == NVK_GEMM_TYPE_F32 &&
                p->b_type == NVK_GEMM_TYPE_F32 && p->z_type == NVK_GEMM_TYPE_F32 &&
                node->x.storage_bytes / sizeof(float) <= (uint64_t)UINT32_MAX + 1 &&
@@ -1801,7 +1830,8 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
     if (prepared->pointwise.predicate)
       return nvk_cudnn_pointwise_predicate_prepare();
     return nvk_cudnn_pointwise_prepare(prepared->pointwise.strided,
-                                      prepared->pointwise.host_value);
+                                      prepared->pointwise.host_value,
+                                      node->pointwise_safe_softmax);
   case NVK_CUDNN_GRAPH_RNG:
     if (node->workspace_size != 0)
       return CUDNN_STATUS_NOT_SUPPORTED;
@@ -1811,6 +1841,9 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
     return nvk_cudnn_rng_bernoulli_prepare();
   case NVK_CUDNN_GRAPH_REDUCTION:
     return node->workspace_size == 0 ? CUDNN_STATUS_SUCCESS
+                                     : CUDNN_STATUS_NOT_SUPPORTED;
+  case NVK_CUDNN_GRAPH_SOFTMAX_FORWARD:
+    return node->workspace_size == 0 ? nvk_cudnn_graph_softmax_prepare(handle)
                                      : CUDNN_STATUS_NOT_SUPPORTED;
   case NVK_CUDNN_GRAPH_RESAMPLE_FORWARD:
   case NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD:
@@ -2120,6 +2153,8 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
     p.y = (uintptr_t)resolve_tensor(bindings, binding_count, &node->y);
     return nvk_cudnn_rng_bernoulli_execute(&p, stream);
   }
+  case NVK_CUDNN_GRAPH_SOFTMAX_FORWARD:
+    return execute_graph_softmax(handle, node, bindings, binding_count);
   case NVK_CUDNN_GRAPH_RESAMPLE_FORWARD:
   case NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD:
     return execute_resample(handle, node, bindings, binding_count);

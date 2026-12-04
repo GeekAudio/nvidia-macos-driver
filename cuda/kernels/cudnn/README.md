@@ -93,8 +93,14 @@ CLANG=/usr/bin/clang LLC=/path/to/llvm-22/bin/llc ./cuda/kernels/cudnn/build_sof
 
 | File | SHA-256 |
 | --- | --- |
-| `softmax_f32.ptx` | `c3d9b0afc43ea1306fd3524a547ddd5094182d329e4523f6ddf59551fc430c98` |
-| `softmax_f32.sm_86.cubin` | `432092adbbd21b4fccc33464bd93bb58fb53191b40394f8e1f04935dad96ecfc` |
+| `softmax_f32.ptx` | `20ba6252a4478160b2deb225dc67a1804fbca61a25ccf1a0d27ae9472f420d06` |
+| `softmax_f32.sm_86.cubin` | `5e47931f5e3755a7c777d0d4d6414a12cc8d65ee37afe181fcdc87a33f05e066` |
+
+The `nvk_cudnn_graph_softmax_fwd_v1` entry takes a 232-byte parameter block
+describing rank-four score and probability tensors and up to three FP32 row
+statistics. Each thread block reduces the last axis to produce probabilities,
+the maximum, the shifted exponential sum and natural or base-2 LSE. A row of
+negative infinities has zero probabilities and zero shifted exponential sum.
 
 ## Pointwise forward
 
@@ -127,6 +133,11 @@ device offset. Its Philox counter, word lane and comparison match the local
 SDPA dropout kernels. Rebuilding the pointwise image requires the shared device
 helper at `cuda/kernels/philox4x32.h`, included by the pointwise CUDA source.
 
+The `nvk_cudnn_pointwise_softmax_v1` entry uses the 160-byte strided ABI for
+the subtraction and division nodes of decomposed attention softmax. It
+keeps the shifted scores at negative infinity for a fully masked row and
+writes zero probabilities when both the numerator and denominator are zero.
+
 Rebuild with the same Clang, LLVM and nvJitLink used for convolution.
 
 ```sh
@@ -138,10 +149,10 @@ CLANG=clang LLC=llc ./cuda/kernels/cudnn/build_pointwise_ptx.sh
 | File | SHA-256 |
 | --- | --- |
 | `cuda/kernels/philox4x32.h` | `6fcf360b96937075c35ba4cfb7f5267b0d0807822e18d34009e33d5d52c1bab6` |
-| `pointwise_f32.cu` | `fc0e31014c0eafa06b3cb6f19d1ccf91973c392c36163413924eeced023a950f` |
-| `pointwise_abi.h` | `d8600e77308580e3d5e9cd9d834a316075e2898fde947a7473efde9b567c04c9` |
-| `pointwise_f32.ptx` | `5723053e1840076b19b418db91a7b3e9a14d94ea5c7d6c916806f2bd4d65af29` |
-| `pointwise_f32.sm_86.cubin` | `a9ea3c817856db4d983ecf25281626ea0866c7a8ee97db5b6e03863ba6694357` |
+| `pointwise_f32.cu` | `731fbac1d948178726b663eefa036a413bb27f08b5d31f7de0f8a4107166158a` |
+| `pointwise_abi.h` | `be45b8cdd16245665fb51942c6538c615db53499b1b1eed9445393b927d610a8` |
+| `pointwise_f32.ptx` | `7f7215322819a0de05f9ab452075a557f9dcee2a40c653a732d1e273a7f63b7a` |
+| `pointwise_f32.sm_86.cubin` | `969c076de076800623e75c2176f67f781b5fde1f07cdae61e734d6e5611f8ac2` |
 
 ## Legacy activation forward and backward
 

@@ -302,6 +302,72 @@ extern "C" __global__ void nvk_cudnn_pointwise_strided_value_v1(
     pointwise_strided_element(p, index, 1);
 }
 
+NVK_DEVICE_INLINE bool pointwise_softmax_offsets(
+    const nvk_cudnn_pointwise_softmax_params p, uint32_t logical_index,
+    uint64_t *x_offset, uint64_t *b_offset, uint64_t *z_offset)
+{
+    *x_offset = 0;
+    *b_offset = 0;
+    *z_offset = 0;
+    #pragma unroll
+    for (int axis = 4; axis >= 0; --axis) {
+        const uint32_t dimension = p.dimensions[axis];
+        if (dimension == 0)
+            return false;
+        const uint32_t coordinate = logical_index % dimension;
+        logical_index /= dimension;
+        *x_offset += (uint64_t)coordinate * p.x_strides[axis];
+        *b_offset += (uint64_t)coordinate * p.b_strides[axis];
+        *z_offset += (uint64_t)coordinate * p.z_strides[axis];
+    }
+    return true;
+}
+
+NVK_DEVICE_INLINE void pointwise_softmax_element(
+    const nvk_cudnn_pointwise_softmax_params p, uint32_t index)
+{
+    if (index >= p.count ||
+        (p.kind != NVK_CUDNN_POINTWISE_SOFTMAX_SUB &&
+         p.kind != NVK_CUDNN_POINTWISE_SOFTMAX_DIV) ||
+        p.x_type == NVK_CUDNN_POINTWISE_HOST_VALUE_F32 ||
+        p.b_type == NVK_CUDNN_POINTWISE_HOST_VALUE_F32)
+        return;
+
+    uint64_t x_offset, b_offset, z_offset;
+    if (!pointwise_softmax_offsets(p, index, &x_offset, &b_offset, &z_offset))
+        return;
+
+    const float x_value = nvk_gemm_load(p.x, x_offset, p.x_type);
+    const float b_value = nvk_gemm_load(p.b, b_offset, p.b_type);
+    float value;
+    if (p.kind == NVK_CUDNN_POINTWISE_SOFTMAX_SUB &&
+        x_value == -__builtin_inff() && b_value == -__builtin_inff()) {
+        value = -__builtin_inff();
+    } else if (p.kind == NVK_CUDNN_POINTWISE_SOFTMAX_DIV &&
+               x_value == 0.0f && b_value == 0.0f) {
+        value = 0.0f;
+    } else {
+        const float x = p.alpha1 * x_value;
+        const float scaled_b = p.alpha2 * b_value;
+        if (p.kind == NVK_CUDNN_POINTWISE_SOFTMAX_SUB)
+            value = nvk_gemm_fma(-p.alpha2, b_value, x);
+        else
+            asm volatile("div.rn.f32 %0, %1, %2;"
+                         : "=f"(value) : "f"(x), "f"(scaled_b));
+    }
+    nvk_gemm_store(p.z, z_offset, p.z_type, value);
+}
+
+/* Composite-attention-only semantics for undefined all-masked rows. The
+ * generic strided pointwise entry retains its regular SUB and DIV behavior. */
+extern "C" __global__ void nvk_cudnn_pointwise_softmax_v1(
+    const nvk_cudnn_pointwise_softmax_params p)
+{
+    const uint32_t index = (uint32_t)blockIdx.x * (uint32_t)blockDim.x +
+                           (uint32_t)threadIdx.x;
+    pointwise_softmax_element(p, index);
+}
+
 NVK_DEVICE_INLINE bool pointwise_predicate_offsets(
     const nvk_cudnn_pointwise_predicate_params p, uint32_t logical_index,
     uint64_t *x_offset, uint64_t *b_offset, uint64_t *t_offset,

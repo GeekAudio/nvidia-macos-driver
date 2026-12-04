@@ -2139,12 +2139,17 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     fail 'cuDNN bias gradient PTX/cubin ABI verification failed'
 softmax_fixture="$REPO_ROOT/cuda/kernels/cudnn/softmax_f32"
 verify_nvptx_fixture "$softmax_fixture.ptx" nvk_cudnn_softmax_v2
-verify_sha256 "$softmax_fixture.ptx" c3d9b0afc43ea1306fd3524a547ddd5094182d329e4523f6ddf59551fc430c98
-verify_sha256 "$softmax_fixture.sm_86.cubin" 432092adbbd21b4fccc33464bd93bb58fb53191b40394f8e1f04935dad96ecfc
+verify_nvptx_fixture "$softmax_fixture.ptx" nvk_cudnn_graph_softmax_fwd_v1
+verify_sha256 "$softmax_fixture.ptx" 20ba6252a4478160b2deb225dc67a1804fbca61a25ccf1a0d27ae9472f420d06
+verify_sha256 "$softmax_fixture.sm_86.cubin" 5e47931f5e3755a7c777d0d4d6414a12cc8d65ee37afe181fcdc87a33f05e066
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_softmax_v2 --parameter-size 160 \
     --ptx "$softmax_fixture.ptx" --cubin "$softmax_fixture.sm_86.cubin" ||
     fail 'cuDNN softmax PTX/cubin ABI verification failed'
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_graph_softmax_fwd_v1 --parameter-size 232 \
+    --ptx "$softmax_fixture.ptx" --cubin "$softmax_fixture.sm_86.cubin" ||
+    fail 'cuDNN graph softmax PTX/cubin ABI verification failed'
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.ptx" \
     nvk_cudnn_pooling_f32
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pooling_f32.ptx" \
@@ -2559,11 +2564,12 @@ verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_f32
 verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_strided_v3
 verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_strided_value_v1
 verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_predicate_v1
+verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_pointwise_softmax_v1
 verify_nvptx_fixture "$pointwise_fixture.ptx" nvk_cudnn_rng_bernoulli_v1
-verify_sha256 "$pointwise_fixture.cu" fc0e31014c0eafa06b3cb6f19d1ccf91973c392c36163413924eeced023a950f
-verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pointwise_abi.h" d8600e77308580e3d5e9cd9d834a316075e2898fde947a7473efde9b567c04c9
-verify_sha256 "$pointwise_fixture.ptx" 5723053e1840076b19b418db91a7b3e9a14d94ea5c7d6c916806f2bd4d65af29
-verify_sha256 "$pointwise_fixture.sm_86.cubin" a9ea3c817856db4d983ecf25281626ea0866c7a8ee97db5b6e03863ba6694357
+verify_sha256 "$pointwise_fixture.cu" 731fbac1d948178726b663eefa036a413bb27f08b5d31f7de0f8a4107166158a
+verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/pointwise_abi.h" be45b8cdd16245665fb51942c6538c615db53499b1b1eed9445393b927d610a8
+verify_sha256 "$pointwise_fixture.ptx" 7f7215322819a0de05f9ab452075a557f9dcee2a40c653a732d1e273a7f63b7a
+verify_sha256 "$pointwise_fixture.sm_86.cubin" 969c076de076800623e75c2176f67f781b5fde1f07cdae61e734d6e5611f8ac2
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_pointwise_strided_v3 --parameter-size 160 \
     --ptx "$pointwise_fixture.ptx" --cubin "$pointwise_fixture.sm_86.cubin" ||
@@ -2576,6 +2582,10 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_pointwise_predicate_v1 --parameter-size 160 \
     --ptx "$pointwise_fixture.ptx" --cubin "$pointwise_fixture.sm_86.cubin" ||
     fail 'cuDNN packed predicate pointwise PTX/cubin ABI verification failed'
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_pointwise_softmax_v1 --parameter-size 160 \
+    --ptx "$pointwise_fixture.ptx" --cubin "$pointwise_fixture.sm_86.cubin" ||
+    fail 'cuDNN safe softmax pointwise PTX/cubin ABI verification failed'
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_rng_bernoulli_v1 --parameter-size 80 \
     --ptx "$pointwise_fixture.ptx" --cubin "$pointwise_fixture.sm_86.cubin" ||

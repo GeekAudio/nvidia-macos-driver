@@ -979,7 +979,7 @@ covers dense, padding-masked, causal, and sliding-window forward attention.
 Embedded diagonal band masks use by-value bounds and a by-value negative
 infinity fill. Seeded Bernoulli dropout accepts device INT64 seed and offset and an optional
 FP32 RNG dump. Arbitrary score subgraphs, paged or block-sparse attention,
-FP8, and composite forward attention remain outside this forward surface.
+and FP8 remain outside the unified forward surface.
 
 The RTX 3080 tests compare FP32 Backend and NVIDIA Frontend v1.33.0
 FP16/BF16 results with a double-precision CPU reference built from the
@@ -992,6 +992,22 @@ lengths, a shorter KV sequence with a fully masked query row, a reversed
 two-operation subgraph, and rejection of finite fills before any output
 write.
 [Test source](tests/cudnn_sdpa.cpp) · [NVIDIA Backend graph API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.0/api/cudnn-graph-library.html#cudnn-backend-operation-sdpa-fwd-descriptor)
+
+### cuDNN Backend Softmax and composite attention forward
+
+The standalone Backend Softmax descriptor normalizes along the last axis
+of strided rank-4 tensors. It accepts independent FP32, FP16 or BF16 input
+and output storage and uses FP32 arithmetic. Optional FP32 row outputs
+include natural or base-2 log-sum-exp, the maximum, and the sum of shifted
+exponentials. A row of negative infinities produces zero probabilities
+and exponential sum, with negative infinity for the maximum and
+log-sum-exp.
+
+The Backend C test covers pitched I/O, independent statistic bindings and
+CUDA Graph replay. NVIDIA Frontend v1.33.0 uses this operation in composite
+FP16 attention with a broadcast FP32 bias. The forward test covers a fully
+masked head and replays captured attention using the same bindings.
+[Backend test](tests/cudnn_graph.c) · [Frontend test](tests/cudnn_sdpa.cpp) · [NVIDIA Softmax descriptor](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.0/api/cudnn-graph-library.html#cudnn-backend-operation-softmax-descriptor)
 
 ### cuDNN scaled dot-product attention backward
 
@@ -1032,8 +1048,9 @@ offset change and compare the mask with an independent Philox reference.
 Exact seed-to-mask correspondence with NVIDIA cuDNN is unverified.
 The composite backward path accepts broadcastable additive bias and can
 reduce the unscaled score gradient into an optional dBias output. The
-Frontend FP16 test uses FP32 broadcast bias and CPU-produced O and LSE, then
-checks Q/K/V gradients, dBias, output guards and four-node CUDA Graph replay.
+Frontend FP16 test passes the O and LSE from the composite forward GPU
+execution to backward. It checks Q/K/V gradients, dBias, output guards and
+four-node CUDA Graph replay.
 Ragged offsets, arbitrary score modifiers and the Unified forward additive
 bias subgraph remain outside this coverage.
 [SDPA test](tests/cudnn_sdpa.cpp) · [NVIDIA Backend graph API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.0/api/cudnn-graph-library.html#cudnn-backend-operation-sdpa-bwd-descriptor)
@@ -1586,9 +1603,12 @@ mask. Reseeding reproduces masks and outputs, while advancing the CUDA generator
 offset changes both.
 The noncausal cuDNN tests also cover additive masks broadcast over batch and
 heads, distinct biases per batch and head, and boolean masks. FP16 and BF16
-forward, dQ, dK and dV match the CPU reference. Combining an additive mask
-with dropout also passes CUDA Graph replay. Fully masked rows still require
-safe-softmax handling in the decomposed forward graph.
+forward, dQ, dK and dV match the CPU reference. The decomposed cuDNN
+attention graph returns zero output and dQ for fully masked query rows.
+A batch with all queries masked also returns zero dK and dV. The tests cover
+FP16 and BF16 and combine a fully masked row with eager dropout and
+CUDA Graph replay. Standalone pointwise subtraction and division retain
+their IEEE behavior.
 PyTorch's math backend also matches both CPU references in the same two formats.
 [Build and test](tests/pytorch-toolchain/README.md)
 

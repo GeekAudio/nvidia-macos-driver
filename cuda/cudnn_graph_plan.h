@@ -29,7 +29,8 @@ typedef enum nvk_cudnn_graph_op_kind {
     NVK_CUDNN_GRAPH_SDPA_FORWARD = 13,
     NVK_CUDNN_GRAPH_SDPA_BACKWARD = 14,
     NVK_CUDNN_GRAPH_REDUCTION = 15,
-    NVK_CUDNN_GRAPH_RNG = 16
+    NVK_CUDNN_GRAPH_RNG = 16,
+    NVK_CUDNN_GRAPH_SOFTMAX_FORWARD = 17
 } nvk_cudnn_graph_op_kind;
 
 typedef struct nvk_cudnn_tensor_view {
@@ -161,6 +162,10 @@ typedef struct nvk_cudnn_graph_node_view {
     int32_t pointwise_mode;
     int32_t pointwise_axis;
     int32_t nan_propagation;
+    /* Set only for SUB and DIV nodes proven to be part of an attention
+     * softmax composite. Execution may apply the all-negative-infinity
+     * softmax edge-case behavior to those pointwise operations. */
+    bool pointwise_safe_softmax;
     float alpha1;
     float alpha2;
     float relu_lower;

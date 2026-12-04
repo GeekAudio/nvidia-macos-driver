@@ -13,6 +13,7 @@ static inline unsigned nvk_cuda_device_sm(uint32_t vendor, uint32_t device)
     case 0x2803:
     case 0x2805: return 89; /* GeForce RTX 4060 Ti (AD106) */
     case 0x2c02: return 120; /* GeForce RTX 5080 (GB203) */
+    case 0x2f06: return 120; /* GeForce RTX 5060 (GB206) */
     default: return 0;
     }
 }

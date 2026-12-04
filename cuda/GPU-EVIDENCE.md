@@ -143,6 +143,19 @@ CUDA_VK_ICD_LIBRARY="$renderer" cuda/build/vector_add cuda/kernels/vector_add.sm
 CUDA_VK_ICD_LIBRARY="$renderer" cuda/build/vector_add --memory cuda/kernels/vector_add.sm_89.cubin
 ```
 
+## RTX 5060 Blackwell kernel results
+
+The community tested a GeForce RTX 5060 8 GB (GB206, `10de:2f06`) on macOS
+26.7.3 (`25G342`) with the PCI mapping for capability 12.0. Native `vector_add`
+passed 12 numerical and guard checks across Driver and Runtime loading paths
+with system NVK 3.0.5 and bundled NVK `f1bf426d`.
+
+The evidence contains 95 native ELF ABI 8 `sm_120` cubins. The reported import
+count was 94/95 on each renderer. Both rejected `generic_address_spaces` at the
+`read_local` entry. The supplied vector and two cuBLASLt GEMM images match the
+current Blackwell package byte for byte. Verify matrix numerics and execute a
+model with the native Blackwell llama.cpp backend to complete acceptance.
+
 ## 简体中文
 
 按[显卡移植指南](GPU-PORTING.md#简体中文)确定推理适配要改的代码和需要检查的文件。
@@ -268,3 +281,14 @@ CUDA_VK_ICD_LIBRARY="$renderer" cuda/build/vector_add --import-only cuda/kernels
 CUDA_VK_ICD_LIBRARY="$renderer" cuda/build/vector_add cuda/kernels/vector_add.sm_89.cubin
 CUDA_VK_ICD_LIBRARY="$renderer" cuda/build/vector_add --memory cuda/kernels/vector_add.sm_89.cubin
 ```
+
+### RTX 5060 Blackwell 内核实测
+
+社区使用 RTX 5060 8 GB（GB206，`10de:2f06`）和 macOS 26.7.3（`25G342`）验证
+计算能力 12.0 的设备映射。系统 NVK 3.0.5 与包内 NVK `f1bf426d` 均通过
+原生 `vector_add` 的 12 项数值及边界测试，覆盖 Driver 和 Runtime 加载。
+
+附件包含 95 个 ELF ABI 8 的原生 `sm_120` 镜像。两套渲染器均导入 94/95，
+唯一失败的是 `generic_address_spaces` 的 `read_local` 入口。附件中的向量镜像与
+两个 cuBLASLt GEMM 镜像均与现有 Blackwell 包逐字节一致。完成推理验收还需验证
+矩阵数值，并通过原生 Blackwell llama.cpp 后端运行整模型。

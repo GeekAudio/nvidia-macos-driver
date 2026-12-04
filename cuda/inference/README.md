@@ -5,7 +5,7 @@
 This package runs local GGUF models through the llama.cpp CUDA backend and
 NVK on Intel x86-64 macOS. The installer and launcher select a backend and
 kernel set for the detected GPU. The RTX 3080 10 GB uses bundled NVK. The
-RTX 5080 16 GB profile uses the NVK renderer provided by its installed
+Blackwell `sm_120` profile uses the NVK renderer provided by the installed
 driver. See the [NVIDIA macOS driver](https://github.com/GeekAudio/nvidia-macos-driver)
 and the [GPU and workload compatibility list](https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/INFERENCE-COMPATIBILITY.md)
 for hardware and validation details.
@@ -49,7 +49,7 @@ contains the installer, the payload's checksum manifest, and
 
 本包在 Intel x86-64 macOS 上通过 llama.cpp CUDA 后端和 NVK 运行本地 GGUF
 模型。安装器和启动器会根据检测到的 GPU 选择后端与内核。RTX 3080 10 GB 使用包内
-NVK，RTX 5080 16 GB 使用当前显卡驱动提供的系统 NVK。板卡与验收详情见
+NVK，Blackwell `sm_120` 配置使用当前显卡驱动提供的系统 NVK。板卡与验收详情见
 [NVIDIA macOS 驱动](https://github.com/GeekAudio/nvidia-macos-driver)和
 [显卡与工作负载兼容列表](https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/INFERENCE-COMPATIBILITY.md#简体中文)。
 请自行准备 GGUF 模型。模型训练、微调和训练框架不在支持范围内。

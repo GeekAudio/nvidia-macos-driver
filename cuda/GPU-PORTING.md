@@ -69,6 +69,7 @@ before relying on the build flags.
 | RTX 3080 10 GB | `10de:2206` | `sm_86` | `compute_86` |
 | RTX 4060 Ti | `10de:2803` or `10de:2805` | `sm_89` | `compute_89` |
 | RTX 5080 16 GB | `10de:2c02` | `sm_120` | `compute_120` |
+| RTX 5060 8 GB | `10de:2f06` | `sm_120` | `compute_120` |
 
 ```bash
 export TARGET=sm_89
@@ -550,6 +551,12 @@ cover import only. Use the bundled renderer for the numerical and model
 acceptance runs, and keep the system renderer as the explicit control.
 [Community report](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7410227230)
 
+## Example: RTX 5060 (`sm_120`)
+
+The RTX 5060 (`10de:2f06`) uses `sm_120`, `compute_120`, and `KERNEL_SM=120`.
+Use the installed NVK renderer and verify matrix numerics and a full model
+on the 8 GB board. [RTX 5060 kernel results](GPU-EVIDENCE.md#rtx-5060-blackwell-kernel-results)
+
 ## Example: RTX 5080 (`sm_120`)
 
 Use `TARGET=sm_120`, `VIRTUAL_TARGET=compute_120`, and `KERNEL_SM=120`.
@@ -748,6 +755,12 @@ Qwen3-8B Q4_K_M 为例，`--verbose` 会打印模型加载和卸载记录。完�
 这组计数只覆盖导入。矩阵、地址空间和整模型优先用包内渲染器按上文验收。
 [Issue #1 对照记录](GPU-EVIDENCE.md#使用包内渲染器复测-issue-1) ·
 [社区镜像实测](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7410227230)
+
+### 示例：RTX 5060（`sm_120`）
+
+RTX 5060（`10de:2f06`）使用 `sm_120`、`compute_120` 和 `KERNEL_SM=120`。
+使用系统 NVK，在 8 GB 板卡上验证矩阵数值和整模型推理。
+[RTX 5060 内核实测](GPU-EVIDENCE.md#rtx-5060-blackwell-内核实测)
 
 ### 示例：RTX 5080（`sm_120`）
 

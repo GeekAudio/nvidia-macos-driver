@@ -68,14 +68,14 @@ verified separately.
 Use [the inference packager](inference/package.sh) with the hardware-validated
 development SDK and llama.cpp build. Its inputs are the SDK directory, the
 staged llama.cpp directory, the release version, and the output directory.
-Pass an optional fifth argument for a staged RTX 5080 profile. Its `bin/`
+Pass an optional fifth argument for a staged Blackwell `sm_120` profile. Its `bin/`
 contains the `KERNEL_SM=120` Driver, Runtime, cuBLAS and cuBLASLt libraries,
 `vector_add` and the strict-linked `sm_120` `libggml-cuda.dylib`. Put the
 matching native images under `cuda/kernels/`. Record `target=sm_120`,
 the matching SDK `source_commit`, `llama_tools_commit=08dc1cea` and
 `cuda_graphs=enabled` in `VERSION`, and cover the staged files with
-`SHA256SUMS`. The launcher uses installed NVK for RTX 5080 and bundled NVK
-for RTX 3080.
+`SHA256SUMS`. The launcher uses installed NVK for the supported Blackwell
+PCI IDs and bundled NVK for RTX 3080.
 See the [llama.cpp build and verification guide](tests/ggml-graph/README.md) for
 how to obtain and validate those inputs. Validate the extracted inference
 archive and run a full model before publishing it.

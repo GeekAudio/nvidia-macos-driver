@@ -2,73 +2,110 @@
 
 [简体中文](#简体中文)
 
-The Intel macOS SDK runs CUDA kernels through the NVK Vulkan renderer and its macOS kernel driver. The [compatibility matrix](COMPATIBILITY.md) records hardware execution on the RTX 3080 (`sm_86`). This workflow applies to additional NVIDIA boards and architectures on the same host platform.
+This guide applies to NVIDIA boards on Intel x86-64 macOS. Hackintosh-cuda uses the macOS kernel driver and NVK Vulkan renderer to execute CUDA kernels. Use the [compatibility matrix](COMPATIBILITY.md) for the boards and workloads that have passed hardware tests.
 
 ## Choose the porting scope
 
-Look up the board's CUDA compute capability in the [NVIDIA GPU table](https://developer.nvidia.com/cuda/gpus). Select a toolkit that lists the native target in `nvcc --list-gpu-code`. Record the full target string, including any architecture suffix used by the kernel. `sm_*` selects a native GPU code target, and `compute_*` selects a virtual architecture for PTX generation. See the [NVCC target options](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-compiler-driver-nvcc/index.html#gpu-architecture-arch).
+Look up the board's compute capability in NVIDIA's [current](https://developer.nvidia.com/cuda/gpus) or [legacy GPU table](https://developer.nvidia.com/cuda/gpus/legacy). Verify the actual PCI vendor, device and subsystem IDs on the test machine. Record the full compiler target, including any architecture suffix. `sm_*` selects native GPU code for a cubin. `compute_*` selects a virtual architecture for PTX. Confirm the two targets independently in `nvcc --list-gpu-code` and `nvcc --list-gpu-arch`. [NVCC target options](https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/)
 
-| Starting point | Work to qualify the GPU |
+| Starting point | Work needed |
 | --- | --- |
-| New board with an existing CUDA target | Verify board and driver support, add the confirmed PCI mapping and test the existing device images on the board. |
-| New CUDA target | Verify board and driver support, extend SDK target selection and loading, and build or qualify matching device images and libraries. |
-| Board fails NVK initialization or binary import | Resolve the driver or renderer prerequisite before qualifying the CUDA SDK. |
+| New board with an existing SDK target | Qualify the board in the driver and renderer, verify its PCI mapping and test the existing device images and libraries before rebuilding them. |
+| Different target within the same compute-capability major version | Start with a native cubin for the new target. If considering reuse of an older cubin, check NVIDIA's compatibility rules, then verify that exact image and the library that uses it on NVK. |
+| Different compute-capability major version | Build native images for the new target or JIT compatible PTX. Qualify the compiler, renderer import, launch ABI and library kernels together. |
+| Board fails to initialize or lacks compute support in NVK | Begin with the kernel driver or renderer before extending the SDK's device table. |
 
-## Porting steps
+NVIDIA documents `sm_86` cubin compatibility on Ada under its CUDA stack. Architecture-specific and family-specific targets have additional restrictions. Treat these rules as inputs to the port and verify actual NVK import and execution for every reused image. [CUDA binary and PTX compatibility](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/cuda-platform.html#binary-compatibility)
 
-1. **Qualify the board and driver.** Record the GPU model, NVIDIA PCI device and subsystem IDs, macOS build, kernel driver revision and NVK renderer revision. With the [NVK driver](https://github.com/GeekAudio/nvidia-macos-driver), verify that Vulkan sees the intended NVIDIA device, exposes a compute queue, supports buffer device addresses and exposes `VK_NVX_binary_import`. Confirm that it can create and launch an imported cubin. Extend the kernel driver or renderer for the chipset if a prerequisite fails. Review the [renderer patch](renderer/nvk-module-globals.patch) for module globals and the architecture-specific CUDA shared/local address setup.
-2. **Identify the device and resolve its CUDA target.** Extend the PCI-to-compute-capability mapping in [`device_info.c`](device_info.c) using confirmed board IDs, and keep unsupported IDs unclaimed. Use the selected Vulkan device to check CUDA Driver and Runtime attributes for capability, memory and launch limits. Use a common target for the device query, module loading, JIT and library kernel selection. A second board with the same compute capability may reuse the kernels after board-level tests pass.
-3. **Make module loading and compilation target-aware.** Update [`cubin_elf.h`](cubin_elf.h), [`fatbin_image.c`](fatbin_image.c), [`ptx_loader.c`](ptx_loader.c), [`driver_link.c`](driver_link.c) and [`kernels/ptxjit.c`](kernels/ptxjit.c). Validate the physical SM encoded in each supported ELF ABI, select the cubin or usable PTX from mixed fatbins, and pass the selected SM to nvJitLink. Test both file and memory loads and report a clear error for incompatible images. NVIDIA documents `sm_86` cubin compatibility on Ada for its CUDA stack. The SDK currently selects `sm_86` images, so qualifying a new target still requires an NVK import and execution test. See the [NVIDIA Ada compatibility guide](https://docs.nvidia.com/cuda/ada-compatibility-guide/index.html#application-compatibility-on-the-nvidia-ada-gpu-architecture).
-4. **Build matching kernels and packaging.** Start with `vector_add`, then rebuild or explicitly qualify each shipped kernel for cuBLAS, cuBLASLt, cuFFT, cuDNN, cuRAND, cuSOLVER and cuSPARSE. Check the argument ABI, device symbols, synchronization and numerical results on the target card. Update the image lookup paths, [Makefile](Makefile), [packaging script](package-sdk.sh), target identifiers and digests together. Package the verified renderer, kernels and host libraries as a matched set. Renaming an existing cubin or archive leaves its target unchanged.
+## Build a test image
 
-## Build a test kernel
-
-From the repository root on Linux with a CUDA Toolkit that supports your target, set `TARGET` to the selected native architecture and build the portable vector fixture. Compilation can run without a GPU.
+From the repository root on a machine with NVIDIA `nvcc`, such as a Linux build host, set `TARGET` to the native target. Compilation does not require the target GPU. Copy the resulting cubin to the Intel Mac for execution tests.
 
 ```sh
-: "${TARGET:?Set TARGET to the native CUDA architecture}"
+: "${TARGET:?Set TARGET to the native CUDA target from nvcc --list-gpu-code}"
 CUBIN="vector_add.${TARGET}.cubin"
+nvcc --version
 nvcc -arch="$TARGET" --cubin cuda/kernels/vector_add.cu -o "$CUBIN"
 cuobjdump --dump-elf "$CUBIN"
 ```
 
-Check the ELF dump for the physical SM and the `vector_add` entry. Record the compiler version, target and image checksum. For PTX, use `nvcc --ptx` with the matching `compute_*` target. On Intel macOS, the SDK's [NVRTC workflow](README.md#compile-cuda-c-at-runtime) can compile targets supported by the cached NVIDIA compiler and retrieve the cubin through `nvrtcGetCUBIN`.
-
-## Hardware acceptance
-
-Once the driver and SDK changes are in place, follow the [SDK build instructions](README.md#build-and-run). On the target Intel Mac, place the generated cubin in the repository root, set `TARGET` to the same value used to build it, and run the following with the matching NVK renderer selected. Set `CUDA_VK_ICD_LIBRARY` to its absolute dylib path when using a separate renderer build.
+Check the ELF target and the `vector_add` entry and record the cubin's SHA-256. To test PTX as a separate input, set `VIRTUAL_TARGET` to the selected `compute_*` target.
 
 ```sh
-: "${TARGET:?Set TARGET to the native CUDA architecture}"
+: "${VIRTUAL_TARGET:?Set VIRTUAL_TARGET from nvcc --list-gpu-arch}"
+nvcc -arch="$VIRTUAL_TARGET" --ptx cuda/kernels/vector_add.cu \
+    -o "vector_add.${VIRTUAL_TARGET}.ptx"
+```
+
+On Intel macOS, the [SDK NVRTC workflow](README.md#compile-cuda-c-at-runtime) can generate a cubin for an architecture supported by the cached compiler. Check `nvrtcGetSupportedArchs` for the numeric compute capability and compile with `--gpu-architecture=<native-target>`. Use `nvrtcGetCUBINSize` and `nvrtcGetCUBIN` to save the image. For PTX, compile with the virtual target and use `nvrtcGetPTXSize` and `nvrtcGetPTX`. NVIDIA's [macOS developer tools](https://developer.nvidia.com/nvidia-cuda-toolkit-13_4_0-developer-tools-mac-hosts) provide host-side profiling for supported target platforms. The driver and SDK in this guide provide local execution. [NVRTC API](https://docs.nvidia.com/cuda/archive/12.9.1/nvrtc/index.html)
+
+## Port and test in order
+
+1. **Driver and renderer.** Verify that the [macOS driver](https://github.com/GeekAudio/nvidia-macos-driver) initializes the board and that NVK enumerates the intended NVIDIA device with a compute queue, buffer device addresses and `VK_NVX_binary_import`. Record the macOS build, kernel driver revision and renderer revision. Check the [NVK patch](renderer/nvk-module-globals.patch) for module globals and architecture-dependent shared and local address setup. [Vulkan cubin import extension](https://docs.vulkan.org/refpages/latest/refpages/source/VK_NVX_binary_import.html)
+2. **Device identification.** Extend [`device_info.c`](device_info.c) with confirmed device IDs and compute capabilities. Check that both the Driver and Runtime report the actual capability, memory and launch limits. Use the same per-device target for module loading, JIT, linking and library selection. On a multi-GPU host, confirm that every test ran on the intended NVIDIA device.
+3. **Image loading and execution.** Check native ELF validation in [`cubin_elf.h`](cubin_elf.h), mixed image selection in [`fatbin_image.c`](fatbin_image.c), and target selection in [`ptx_loader.c`](ptx_loader.c), [`driver_link.c`](driver_link.c) and [`kernels/ptxjit.c`](kernels/ptxjit.c). Check Runtime fatbin registration and the [CUDA host-object compiler](kernels/compile-cu-object.sh) as well. Several paths currently assume `sm_86`. Test native cubins from disk and memory, compatible PTX, mixed fatbins and rejection of unsupported images. Check kernel arguments, device symbols and memory address spaces.
+4. **Libraries and workloads.** Rebuild or qualify the device images each library actually uses. Verify Runtime kernel launch, memory copies, stream and event ordering, and CUDA Graph capture and replay. Compare the claimed cuBLAS, cuBLASLt, cuFFT, cuRAND, cuSOLVER, cuSPARSE and cuDNN results with references. Record the operations, data types, layouts and tolerances tested. For application support, run its CUDA backend and record GPU device selection and offload, for example with [llama.cpp](tests/ggml-graph/README.md).
+5. **Package and regression.** Update kernel lookup, [build fixtures](Makefile), and [SDK packaging](README.md#package-a-relocatable-sdk) together. Verify the extracted package, its `VERSION` and `SHA256SUMS`, and the libraries and renderer it actually loads. Repeat the smoke tests on the target board and run regressions on previously verified hardware. Publish the tested board, macOS and driver combination with the measured coverage.
+
+### First hardware test
+
+After preparing the driver and SDK, follow the [build prerequisites](README.md#build-and-run). From the repository root on Intel macOS, set `TARGET` to the same value used to build the cubin. Set `CUDA_VK_ICD_LIBRARY` to the absolute NVK dylib path if using a separate renderer build.
+
+```sh
+: "${TARGET:?Set TARGET to the target used for the test cubin}"
 CUBIN="vector_add.${TARGET}.cubin"
 make -C cuda probe
 cuda/build/vector_add "$CUBIN"
 cuda/build/vector_add --memory "$CUBIN"
 ```
 
-Confirm the GPU name and expected compute capability in the probe output, then check for `PASS vector_add` with verified results and guard words from both loads. Continue with PTX JIT and mixed fatbins, [device globals](tests/device_globals/README.md), generic shared/local addresses, streams, events and CUDA Graph replay. Run the ported GPU fixtures with `make -C cuda test`, compare math and cuDNN outputs with reference values, and rerun the hardware suite on the verified `sm_86` configuration. Test the extracted package against the new GPU before publishing. Report application-level results, such as a [llama.cpp run](tests/ggml-graph/README.md), with the backend and GPU offload visible in the logs.
+| Check | Expected result or next place to inspect |
+| --- | --- |
+| `make -C cuda probe` | The intended NVIDIA GPU appears with the expected `Compute capability` line. If initialization fails, inspect the driver, active renderer and compute features. If only the capability line is missing or wrong, inspect the PCI mapping. |
+| Both `vector_add` runs | Each prints `PASS vector_add` for 1, 64, 65 and 4099 elements with output values and guards checked. Errors before Vulkan import point to image selection or ELF validation. `vkCreateCuModuleNVX` errors point to the renderer import stage. Launch, synchronization or value failures warrant checking the kernel ABI and execution. |
+| Expanded suite | Run [device-global tests](tests/device_globals/README.md), `make -C cuda test-generic-address-spaces` and `make -C cuda test` after porting their fixtures and expected results. A test using a prebuilt image may still be exercising the original target. |
 
-Include the board and driver identity, SDK source SHA, compiler version and target flags, cubin SHA-256, exact command, and the first failing test or the resulting numerical output in a community report. Use System Information to record the board identity and the NVK and CUDA test logs to document execution.
+In a community report, include the board and PCI IDs, macOS build, kernel driver and NVK revisions, SDK commit, compiler version, exact commands and target flags, image SHA-256, and the first failure or the measured results. Report compilation, module import, numerical execution, library coverage and application coverage as separate results. A GPU shown in System Information establishes board identification.
 
 ## Example: RTX 4060 Ti (`sm_89`)
 
-The RTX 4060 Ti is an Ada GPU with CUDA compute capability 8.9. In the example above, CUDA Toolkit 12.9 uses `TARGET=sm_89` to produce `vector_add.sm_89.cubin`. For PTX use `compute_89`. NVIDIA NVRTC 12.9 on the Intel macOS SDK also produces the native `sm_89` ELF image when called with `--gpu-architecture=sm_89`. The expected probe result on a ported RTX 4060 Ti is `Compute capability: 8.9`. A verified RTX 4060 Ti macOS SDK package requires successful driver and hardware acceptance on that card. See the [NVIDIA GPU table](https://developer.nvidia.com/cuda/gpus).
+The RTX 4060 Ti is an Ada GPU with compute capability 8.9. Run the build commands with `TARGET=sm_89` and `VIRTUAL_TARGET=compute_89`. CUDA Toolkit 11.8 introduced native Ada code generation. The SDK's NVRTC 12.9 path can also produce the `sm_89` cubin on Intel macOS. These steps produce files for testing. The RTX 4060 Ti requires the hardware acceptance above before it can be listed as supported. [NVIDIA GPU table](https://developer.nvidia.com/cuda/gpus) · [Ada compiler support](https://docs.nvidia.com/cuda/ada-compatibility-guide/)
 
 ## 简体中文
 
-本 SDK 通过 NVK Vulkan 渲染器和对应的 macOS 内核驱动执行 CUDA kernel。[兼容性矩阵](COMPATIBILITY.md)记录的是 RTX 3080（`sm_86`）真机结果。扩展显卡支持需要先打通驱动，再让 SDK 识别新目标架构、加载对应的 GPU 代码并完成真机验收。
+本指南适用于 Intel x86-64 macOS 上的 NVIDIA 板卡。Hackintosh-cuda 通过 macOS 内核驱动和 NVK Vulkan 渲染器执行 CUDA kernel。已完成真机验证的板卡和工作负载见[兼容性矩阵](COMPATIBILITY.md)。
 
-### 移植现有 SDK
+### 选择移植路线
 
-先用 [NVIDIA 显卡计算能力表](https://developer.nvidia.com/cuda/gpus)确定板卡架构，再用 `nvcc --list-gpu-code` 确认工具链支持的原生目标。同一 SM 的新板卡优先验证驱动和现有内核，新 SM 还需要扩展加载器及内核包。编译和验收时都把上方命令中的 `TARGET` 设为待测板卡的目标，`CUBIN` 会跟随目标生成文件名。
+从 NVIDIA 的[现有显卡表](https://developer.nvidia.com/cuda/gpus)或[旧款显卡表](https://developer.nvidia.com/cuda/gpus/legacy)查询计算能力，再核对真机的 PCI 厂商、设备及子系统 ID。用 `nvcc --list-gpu-code` 确认原生目标 `sm_*`，用 `nvcc --list-gpu-arch` 确认 PTX 虚拟目标 `compute_*`。若架构带后缀，记录完整目标名称。[NVCC 目标选项](https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/)
 
-1. **确认板卡和驱动。** 记录 PCI 设备与子系统 ID、macOS 构建号、内核驱动和 NVK 渲染器版本。确认 Vulkan 可以枚举目标显卡，具有计算队列、buffer device address 和 `VK_NVX_binary_import`，并能导入及启动 cubin。芯片初始化失败时先修驱动或渲染器。检查[渲染器补丁](renderer/nvk-module-globals.patch)中的模块全局变量及共享、局部地址空间设置。
-2. **从实际设备选择目标架构。** 在 [`device_info.c`](device_info.c) 扩展已核验 PCI ID 的映射，并核对 Driver 和 Runtime 报告的计算能力、显存和启动限制。同为 `sm_86` 的板卡有机会复用内核，仍需逐卡验收。新增 `sm_89` 时，应让设备查询、加载器、JIT 和库内核共用明确的目标。
-3. **更新加载器和 JIT。** 检查 [cubin ELF](cubin_elf.h)、[fatbin](fatbin_image.c)、[PTX 加载](ptx_loader.c)、[Driver 链接](driver_link.c)和 [nvJitLink 工具](kernels/ptxjit.c)中的 `sm_86` 限定。按 ELF ABI 读取物理 SM，测试混合 fatbin 选择、PTX 编译和不兼容镜像的报错。NVIDIA 官方 CUDA 可在 Ada 上运行兼容的 `sm_86` cubin，本项目需要在 NVK 上单独验证导入与执行。
-4. **重建并验收库内核和安装包。** 先用 `make -C cuda probe` 确认设备名称和计算能力，再用文件和内存两种方式加载对应的 `vector_add` cubin，核对计算结果和缓冲区边界。继续验证模块全局变量、共享及局部地址、流、事件和 CUDA Graph，逐库核对 cuBLAS、cuDNN 等输出。同步更新[构建](Makefile)和[打包脚本](package-sdk.sh)里的内核选择、架构标识和校验和，在目标显卡上验证解包后的 SDK，并在 RTX 3080 上跑回归。
+| 起点 | 需要完成的工作 |
+| --- | --- |
+| 同一 CUDA 目标的新板卡 | 验证驱动、NVK 和 PCI 映射，先测试现有设备镜像和库内核。 |
+| 计算能力主版本相同的新目标 | 先生成新目标的原生 cubin。复用旧 cubin 时按 NVIDIA 规则核对，再验证这份镜像和调用它的库能在 NVK 上执行。 |
+| 计算能力主版本不同的新目标 | 重编原生镜像或对兼容 PTX 做 JIT，验证工具链、渲染器导入、启动 ABI 和库内核。 |
+| 板卡初始化或 NVK 计算前置条件失败 | 先处理内核驱动或渲染器，再扩展 SDK 设备表。 |
 
-提交社区测试结果时，请附板卡和驱动版本、SDK 提交 SHA、编译器版本、目标参数、cubin 的 SHA-256、复现命令以及具体报错或数值结果。系统信息里的显卡名称可以用于记录板卡，发布支持范围以真机执行和数值测试为准。
+架构及家族专用目标有额外限制。NVIDIA 官方 CUDA 栈关于 `sm_86` 在 Ada 上的兼容规则可以用于判断候选镜像，NVK 的导入和执行需要逐个验证。[CUDA 二进制与 PTX 兼容性](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/cuda-platform.html#binary-compatibility)
+
+### 构建测试镜像
+
+在装有 `nvcc` 的构建机上执行[上面的构建命令](#build-a-test-image)。设置 `TARGET` 生成 cubin，设置 `VIRTUAL_TARGET` 生成 PTX。编译无需目标显卡。检查 ELF 里的目标架构、`vector_add` 入口和文件 SHA-256，再把镜像复制到待测 Intel Mac。
+
+在 Intel macOS 上也可按 [SDK NVRTC 说明](README.md#compile-cuda-c-at-runtime)编译。用 `nvrtcGetSupportedArchs` 查询编译器支持的计算能力，指定 `--gpu-architecture=<原生目标>` 后用 `nvrtcGetCUBINSize` 和 `nvrtcGetCUBIN` 取出 cubin。生成 PTX 时指定虚拟目标，再用 `nvrtcGetPTXSize` 和 `nvrtcGetPTX` 取出结果。NVIDIA 的 macOS 开发工具提供面向受支持目标系统的远程分析，本地执行由本指南所述的驱动和 SDK 提供。[NVIDIA macOS 开发工具](https://developer.nvidia.com/nvidia-cuda-toolkit-13_4_0-developer-tools-mac-hosts) · [NVRTC 接口](https://docs.nvidia.com/cuda/archive/12.9.1/nvrtc/index.html)
+
+### 按顺序移植和验收
+
+1. **驱动和渲染器。** 记录 macOS 构建号、[内核驱动](https://github.com/GeekAudio/nvidia-macos-driver)和 NVK 版本。确认 NVK 枚举到目标 NVIDIA 设备，并提供计算队列、buffer device address 和 `VK_NVX_binary_import`。查阅 [NVK 补丁](renderer/nvk-module-globals.patch)中的模块全局变量和共享、局部地址空间设置。
+2. **设备识别。** 在 [`device_info.c`](device_info.c) 中加入已核验的设备 ID 和计算能力，检查 Driver 和 Runtime 报告的能力、显存及启动限制。让模块加载、JIT、链接和库选择基于同一个设备目标。多显卡机器要核对每项测试实际使用的 GPU。
+3. **镜像加载与运行。** 检查 [cubin ELF](cubin_elf.h)、[fatbin](fatbin_image.c)、[PTX 加载](ptx_loader.c)、[Driver 链接](driver_link.c)、[nvJitLink 工具](kernels/ptxjit.c)、Runtime 注册和 [CUDA 对象编译器](kernels/compile-cu-object.sh)中的架构假设。验证 cubin 的文件和内存加载、PTX JIT、混合 fatbin 选择及不兼容镜像报错，检查内核参数和设备地址空间。
+4. **计算库和应用。** 重编或验证实际使用的库内核，检查 Runtime 启动、拷贝、流和事件顺序及 CUDA Graph。逐库比较 cuBLAS、cuBLASLt、cuFFT、cuRAND、cuSOLVER、cuSPARSE、cuDNN 的结果，记录算子、精度、布局和容差。验证应用时保留 CUDA 后端和 GPU 卸载日志，例如 [llama.cpp](tests/ggml-graph/README.md)。
+5. **安装包和回归。** 同步更新镜像查找、[构建测试](Makefile)和[打包流程](README.md#package-a-relocatable-sdk)。核对解包后的 `VERSION`、`SHA256SUMS` 和实际载入的库、渲染器。在新板卡上复测，并在已有支持板卡上做回归。公布实际通过测试的板卡、macOS、驱动组合和覆盖范围。
+
+按[首次真机测试](#first-hardware-test)运行命令，指定与编译相同的 `TARGET`。设备初始化失败时先查驱动、渲染器和计算特性。仅缺 `Compute capability` 或能力值有误时查 PCI 映射。加载在 Vulkan 导入前失败时查 ELF 和镜像选择，`vkCreateCuModuleNVX` 失败时查 NVK 导入。两种加载方式各应通过 1、64、65、4099 个元素的计算结果和边界检查。完成测试镜像适配后，再跑设备全局变量、共享及局部地址空间和完整回归。
+
+社区报告应附板卡及 PCI ID、macOS 构建号、驱动和 NVK 版本、SDK 提交、编译器版本、复现命令、目标参数、镜像 SHA-256，以及第一个错误或实际数值。分别记录编译、导入、真机运算、库和应用结果。系统信息可用于核对板卡身份。
 
 ### 示例：RTX 4060 Ti 怎么获取 `sm_89`
 
-RTX 4060 Ti 属于 Ada，CUDA 计算能力是 8.9。`sm_89` 是原生 GPU 代码的编译目标，`compute_89` 用于生成 PTX。在装有 NVIDIA CUDA Toolkit 12.9 的 Linux 上，从仓库根目录运行上面的测试内核构建命令，设置 `TARGET=sm_89` 即可生成 `vector_add.sm_89.cubin`。编译本身无需显卡。Intel macOS SDK 也已用 NVIDIA NVRTC 12.9 验证 `--gpu-architecture=sm_89` 可以通过 `nvrtcGetCUBIN` 取出原生二进制。目前 SDK 的真机支持以兼容性矩阵为准，RTX 4060 Ti 需要通过本指南的真机验收后才能提供对应安装包。
+RTX 4060 Ti 属于 Ada，计算能力是 8.9。在构建命令中设置 `TARGET=sm_89` 可生成 `vector_add.sm_89.cubin`，设置 `VIRTUAL_TARGET=compute_89` 可生成 PTX。CUDA Toolkit 11.8 开始提供 Ada 原生代码生成，Intel macOS SDK 的 NVRTC 12.9 路径也能生成这一 cubin。是否可提供 RTX 4060 Ti 安装包，取决于上面的板卡真机验收结果。[NVIDIA 显卡计算能力表](https://developer.nvidia.com/cuda/gpus) · [Ada 工具链支持](https://docs.nvidia.com/cuda/ada-compatibility-guide/)

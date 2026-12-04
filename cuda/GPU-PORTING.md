@@ -71,6 +71,15 @@ In a community report, include the board and PCI IDs, macOS build, kernel driver
 
 The RTX 4060 Ti is an Ada GPU with compute capability 8.9. Run the build commands with `TARGET=sm_89` and `VIRTUAL_TARGET=compute_89`. CUDA Toolkit 11.8 introduced native Ada code generation. The SDK's NVRTC 12.9 path can also produce the `sm_89` cubin on Intel macOS. These steps produce files for testing. The RTX 4060 Ti requires the hardware acceptance above before it can be listed as supported. [NVIDIA GPU table](https://developer.nvidia.com/cuda/gpus) · [Ada compiler support](https://docs.nvidia.com/cuda/ada-compatibility-guide/)
 
+For numerical testing, build the diagnostic targets from the RTX 5080
+example below with `KERNEL_SM=89` in a separate output directory. Use
+cuBLAS and cuBLASLt cubins from the same source revision. The classic cuBLAS GEMM
+uses `kernels/macuda/tinyblas_gemm_f32.cu`. Compile its PTX with NVRTC
+`--gpu-architecture=compute_89`, then use `ptxjit --arch=sm_89` to generate
+`kernels/macuda/gemm.sm_89.cubin`. Select the bundled renderer from the
+[Issue #1 diagnostic](GPU-EVIDENCE.md#recheck-issue-1-with-the-bundled-renderer)
+for the numerical test. The system 3.0.5 renderer can serve as a control.
+
 ## Example: RTX 5080 (`sm_120`)
 
 The RTX 5080 with PCI ID `10de:2c02` maps to CUDA capability 12.0. Build the
@@ -155,6 +164,14 @@ cuda/build/vector_add --memory "$CUBIN"
 ### 示例：RTX 4060 Ti 怎么获取 `sm_89`
 
 RTX 4060 Ti 属于 Ada，计算能力是 8.9。在构建命令中设置 `TARGET=sm_89` 可生成 `vector_add.sm_89.cubin`，设置 `VIRTUAL_TARGET=compute_89` 可生成 PTX。CUDA Toolkit 11.8 开始提供 Ada 原生代码生成，Intel macOS SDK 的 NVRTC 12.9 路径也能生成这一 cubin。是否可提供 RTX 4060 Ti 安装包，取决于上面的板卡真机验收结果。[NVIDIA 显卡计算能力表](https://developer.nvidia.com/cuda/gpus) · [Ada 工具链支持](https://docs.nvidia.com/cuda/ada-compatibility-guide/)
+
+数值测试在独立目录用 `KERNEL_SM=89` 构建，测试程序及 cuBLAS、cuBLASLt cubin
+使用同一源码版本。经典 cuBLAS GEMM 需要先将
+`kernels/macuda/tinyblas_gemm_f32.cu` 用 NVRTC
+`--gpu-architecture=compute_89` 编译为 PTX，再通过 `ptxjit --arch=sm_89` 生成
+`kernels/macuda/gemm.sm_89.cubin`。数值测试使用
+[Issue #1 诊断包的 NVK 渲染器](GPU-EVIDENCE.md#使用包内渲染器复测-issue-1)，
+系统 3.0.5 渲染器可用于对照。
 
 ### 示例：RTX 5080（`sm_120`）
 

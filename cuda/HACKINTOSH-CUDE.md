@@ -25,8 +25,8 @@ separate CUDA backend validation. See the [compatibility details](cuda/INFERENCE
 Use the [inference release](https://github.com/GeekAudio/Hackintosh-cuda/releases/latest)
 on a [validated GPU](#gpu-support) with the
 [NVIDIA macOS driver](https://github.com/GeekAudio/nvidia-macos-driver) already
-working. Download the archive and `SHA256SUMS`, verify the archive, extract it
-and run `bash ./install.sh`. Bring your own GGUF model. The
+working. Download the release ZIP, check the SHA-256 in the release notes,
+extract it and run `bash ./install.sh`. Bring your own GGUF model. The
 [installation guide](cuda/inference/README.md) includes the full commands,
 device check and rollback.
 
@@ -56,7 +56,7 @@ Ollama 需要单独验证 CUDA 后端。详见[兼容性说明](cuda/INFERENCE-C
 确认已有工作的 [NVIDIA macOS 驱动](https://github.com/GeekAudio/nvidia-macos-driver)，
 并按[显卡支持表](#显卡支持)核对显卡。从
 [推理发布页](https://github.com/GeekAudio/Hackintosh-cuda/releases/latest)
-下载压缩包和 `SHA256SUMS`，核对后解压，运行 `bash ./install.sh`，并准备自己的
+下载 ZIP，按发布说明核对 SHA-256，再解压并运行包内的 `bash ./install.sh`。准备自己的
 GGUF 模型。[安装指南](cuda/inference/README.md)提供完整命令、显卡检查和回滚方法。
 
 - [显卡移植指南](cuda/GPU-PORTING.md)与[适配资料提取](cuda/GPU-EVIDENCE.md)

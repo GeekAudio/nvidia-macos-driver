@@ -1,4 +1,4 @@
 # cuFFT kernel fixtures
 
 The test fixtures remain in this directory. The documentation and results are
-in the [experimental records](../../experiments/CUFFT.md).
+in the [experimental records](https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/experiments/CUFFT.md).

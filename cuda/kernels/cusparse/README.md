@@ -1,4 +1,4 @@
 # cuSPARSE kernel fixtures
 
 The test fixtures remain in this directory. The documentation and results are
-in the [experimental records](../../experiments/CUSPARSE.md).
+in the [experimental records](https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/experiments/CUSPARSE.md).

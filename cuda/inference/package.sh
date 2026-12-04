@@ -10,8 +10,9 @@ mkdir -p "$4"
 out=$(cd "$4" && pwd -P)
 scripts=$(cd "$(dirname "$0")" && pwd -P)
 repo=$(cd "$scripts/../.." && pwd -P)
-package="hackintosh-cuda-inference-$version-macos-x86_64-sm86"
-[[ ! -e $out/$package.tar.gz && ! -e $out/SHA256SUMS && ! -e $out/install.sh ]]
+package="Hackintosh-cuda-$version"
+archive="$package.zip"
+[[ ! -e $out/$archive ]]
 
 export COPYFILE_DISABLE=1
 (cd "$sdk" && grep -qxF 'sdk_inputs=clean' VERSION &&
@@ -21,6 +22,7 @@ stage=$(mktemp -d "$out/.inference-stage.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 payload="$stage/$package"
 mkdir -p "$payload/bin" "$payload/cuda/kernels/"{macuda,cublaslt}
+mkdir -p "$payload/tools"
 
 for name in libcuda libcudart libcublas libcublasLt; do
     cp -p "$sdk/bin/${name}_nvk.dylib" "$payload/bin/"
@@ -41,6 +43,7 @@ rm -rf -- "$payload/renderer/tests"
 cp -p "$sdk/LICENSE" "$llama/LICENSE.llama.cpp" "$payload/"
 cp -p "$repo/NOTICE" "$payload/"
 cp -p "$scripts/"{install.sh,llama-infer,README.md} "$payload/"
+cp -p "$repo/cuda/extract-cubin.py" "$payload/tools/"
 chmod 755 "$payload/"{install.sh,llama-infer}
 
 # The tested CUDA plugin carries a reference to its original SDK directory.
@@ -80,8 +83,8 @@ done
     done > SHA256SUMS
     shasum -a 256 -c SHA256SUMS >/dev/null
 )
-tar --no-mac-metadata -czf "$stage/$package.tar.gz" -C "$stage" "$package"
-cp -p "$payload/install.sh" "$stage/install.sh"
-(cd "$stage" && shasum -a 256 "$package.tar.gz" install.sh > SHA256SUMS)
-mv "$stage/"{"$package.tar.gz",install.sh,SHA256SUMS} "$out/"
-printf '%s\n' "$out/$package.tar.gz"
+# Keep dylib aliases as symlinks in the ZIP so their contents stay relocatable.
+(cd "$stage" && zip -q -r -y -X "$archive" "$package")
+unzip -tq "$stage/$archive" >/dev/null
+mv "$stage/$archive" "$out/"
+printf '%s\n' "$out/$archive"

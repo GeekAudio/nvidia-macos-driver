@@ -24,17 +24,16 @@ Omit display serials, user paths and credentials.
 
 ## Identify or build a kernel
 
-The release provides [`extract-cubin.py`](https://github.com/GeekAudio/Hackintosh-cuda/releases/download/v0.1.0/extract-cubin.py)
-and its [SHA-256 file](https://github.com/GeekAudio/Hackintosh-cuda/releases/download/v0.1.0/extract-cubin.py.sha256).
-It requires Python 3 and reads standalone cubins or Base64 downloads. It
+The [inference ZIP](https://github.com/GeekAudio/Hackintosh-cuda/releases/latest)
+includes `tools/extract-cubin.py`. Extract the ZIP and run the commands below
+from that directory. The script requires Python 3 and reads standalone cubins or Base64 downloads. It
 reports the physical SM, ELF ABI, size, hash and named executable sections.
 Pass an output path to copy the selected bytes. A directory can contain
 several matches, so select an individual file or filter by entry and hash.
 
 ```sh
-shasum -a 256 -c extract-cubin.py.sha256
-python3 extract-cubin.py /Library/NullMoth/dlss/kernels --sm sm_89
-python3 extract-cubin.py /Library/NullMoth/dlss/kernels --sm sm_89 \
+python3 tools/extract-cubin.py /Library/NullMoth/dlss/kernels --sm sm_89
+python3 tools/extract-cubin.py /Library/NullMoth/dlss/kernels --sm sm_89 \
     --entry k_conv_fp16_nhwc \
     --sha256 7aa6e48646d39f89beb5a3732d95ee002366835fb1e1b5309ad28e201c0fbf73 \
     -o test.sm_89.cubin
@@ -71,7 +70,7 @@ The 28,640-byte sample has an ELF ABI 7 physical `sm_89` target and entry
 asset="014b8832519811bd9502e06463803cfbc04aba72be93478384f7457dce3de085.sm89.cubin.b64"
 base="https://gist.githubusercontent.com/manmuouo/db2d724ee8388f39553ff4e746636f96"
 curl -fL "$base/raw/46745d93f115d8e0aae1b3ccf0b5a09c31a58ef0/$asset" -o "$asset"
-python3 extract-cubin.py "$asset" --sm sm_89 --entry k_conv_fp16_nhwc \
+python3 tools/extract-cubin.py "$asset" --sm sm_89 --entry k_conv_fp16_nhwc \
     --sha256 7aa6e48646d39f89beb5a3732d95ee002366835fb1e1b5309ad28e201c0fbf73 \
     -o test.sm_89.cubin
 ```
@@ -125,7 +124,7 @@ CUDA_VK_ICD_LIBRARY="$renderer" cuda/build/vector_add --memory cuda/kernels/vect
 镜像检查、模块导入、数值执行和整模型推理证据。优先贴第一条报错及对应命令，
 公开日志前删掉用户路径、显示器序列号和凭据。
 
-Release 里的 `extract-cubin.py` 支持从本地 DLSS 缓存选择镜像，也能解码
+推理 ZIP 里的 `tools/extract-cubin.py` 支持从本地 DLSS 缓存选择镜像，也能解码
 RTX 4060 Ti 的 Gist 文件，核对 ELF 物理目标、入口和 SHA-256。
 Issue #1 的 3.0.5 系统渲染器会把社区样本的虚拟目标 75 当成物理目标，包内
 NVK 已按 ELF ABI 解码。解压推理包后可以用上面的命令单独指定包内 NVK，

@@ -5486,6 +5486,60 @@ CUresult cuMemcpyDtoD_v2_ptds(CUdeviceptr destination, CUdeviceptr source, size_
     return cuMemcpyDtoDAsync_v2(destination, source, bytes, CU_STREAM_PER_THREAD);
 }
 
+static CudaGraphFillAllocationKind fill_allocation_kind(
+    const struct CudaAllocation *allocation)
+{
+    if (allocation->vmm_reserved)
+        return GRAPH_FILL_VMM;
+    if (allocation->graph_owner)
+        return GRAPH_FILL_GRAPH_ALLOCATION;
+    if (allocation->pool)
+        return GRAPH_FILL_MEMORY_POOL;
+    if (allocation->module_owner)
+        return GRAPH_FILL_MODULE_GLOBAL;
+    if (cuda_vk_buffer_is_host_pinned(allocation->vk))
+        return GRAPH_FILL_PINNED_HOST;
+    return GRAPH_FILL_DEVICE;
+}
+
+static CUresult fill_geometry(CUdeviceptr destination, size_t element_size,
+                             size_t width, size_t height, size_t depth,
+                             size_t *pitch_out, size_t slice_pitch,
+                             size_t *width_bytes_out, size_t *span_out)
+{
+    size_t width_bytes = 0;
+    if (!destination || !height || !depth ||
+        !nvk_graph_memset_width_bytes(width, element_size, &width_bytes) ||
+        destination % element_size != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    size_t pitch = width_bytes;
+    if (height > 1 || depth > 1) {
+        pitch = *pitch_out;
+        int max_pitch = 0;
+        CUresult result = cuDeviceGetAttribute(
+            &max_pitch, CU_DEVICE_ATTRIBUTE_MAX_PITCH, 0);
+        if (result != CUDA_SUCCESS)
+            return result;
+        if (pitch < width_bytes || max_pitch <= 0 ||
+            pitch > (size_t)max_pitch || pitch % element_size != 0)
+            return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (height - 1 > (SIZE_MAX - width_bytes) / pitch)
+        return CUDA_ERROR_INVALID_VALUE;
+    size_t span = (height - 1) * pitch + width_bytes;
+    if (depth > 1) {
+        if (slice_pitch < span || slice_pitch % element_size != 0 ||
+            depth - 1 > (SIZE_MAX - span) / slice_pitch)
+            return CUDA_ERROR_INVALID_VALUE;
+        span += (depth - 1) * slice_pitch;
+    }
+    *pitch_out = pitch;
+    *width_bytes_out = width_bytes;
+    *span_out = span;
+    return CUDA_SUCCESS;
+}
+
 static CUresult fill_device_stream(CUdeviceptr destination,
                                    uint32_t pattern, size_t element_size,
                                    size_t width, size_t height, size_t depth,
@@ -5510,34 +5564,11 @@ static CUresult fill_device_stream(CUdeviceptr destination,
         return CUDA_ERROR_INVALID_VALUE;
     if (!width || !height || !depth)
         return CUDA_SUCCESS;
-    if (width > SIZE_MAX / element_size)
-        return CUDA_ERROR_INVALID_VALUE;
-    size_t width_bytes = width * element_size;
-    if (!destination || (destination & (element_size - 1)) != 0)
-        return CUDA_ERROR_INVALID_VALUE;
-    if (height == 1 && depth == 1) {
-        pitch = width_bytes;
-    } else {
-        int max_pitch = 0;
-        result = cuDeviceGetAttribute(&max_pitch, CU_DEVICE_ATTRIBUTE_MAX_PITCH, 0);
-        if (result != CUDA_SUCCESS)
-            return result;
-        if (pitch < width_bytes || max_pitch <= 0 ||
-            pitch > (size_t)max_pitch ||
-            ((height > 1 || depth > 1) &&
-             (pitch & (element_size - 1)) != 0))
-            return CUDA_ERROR_INVALID_VALUE;
-    }
-    if (height - 1 > (SIZE_MAX - width_bytes) / pitch)
-        return CUDA_ERROR_INVALID_VALUE;
-    size_t span = (height - 1) * pitch + width_bytes;
-    if (depth > 1) {
-        if (slice_pitch < span ||
-            (slice_pitch & (element_size - 1)) != 0 ||
-            depth - 1 > (SIZE_MAX - span) / slice_pitch)
-            return CUDA_ERROR_INVALID_VALUE;
-        span += (depth - 1) * slice_pitch;
-    }
+    size_t width_bytes, span;
+    result = fill_geometry(destination, element_size, width, height, depth,
+                           &pitch, slice_pitch, &width_bytes, &span);
+    if (result != CUDA_SUCCESS)
+        return result;
 
     CudaCaptureStream *capture;
     result = nvk_graph_capture_target(context->handle, stream, &capture);
@@ -5559,7 +5590,8 @@ static CUresult fill_device_stream(CUdeviceptr destination,
             .bytes = width_bytes,
             .pitch = pitch, .slice_pitch = slice_pitch, .height = height,
             .depth = depth, .fill_pattern = pattern,
-            .element_size = element_size});
+            .element_size = element_size,
+            .fill_allocation_kind = fill_allocation_kind(allocation)});
     if (phase == GRAPH_REPLAY_VALIDATE)
         return CUDA_SUCCESS;
 
@@ -5610,6 +5642,28 @@ CUresult nvkCuMemsetPitchedPattern(CUdeviceptr destination, uint32_t pattern,
     return fill_device_stream(destination, pattern, element_size, width_elements,
                               height, depth, pitch, slice_pitch, stream,
                               synchronous != 0);
+}
+
+CUresult nvk_graph_validate_memset_destination(
+    const CUDA_MEMSET_NODE_PARAMS *params, CUgraph owner, size_t *width_bytes,
+    CudaGraphFillAllocationKind *kind)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    CUcontext context = NULL;
+    CUresult result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    size_t pitch = params->pitch, span;
+    result = fill_geometry(params->dst, params->elementSize, params->width,
+                           params->height, 1, &pitch, 0, width_bytes, &span);
+    if (result != CUDA_SUCCESS)
+        return result;
+    struct CudaAllocation *allocation = NULL;
+    result = find_buffer_range_scoped(context, params->dst, span,
+                                      &allocation, NULL, owner, false);
+    if (result == CUDA_SUCCESS)
+        *kind = fill_allocation_kind(allocation);
+    return result;
 }
 
 CUresult cuMemsetD2D8Async(CUdeviceptr destination, size_t pitch,

@@ -5,6 +5,8 @@
 #include "cuda_user_object.h"
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 typedef struct CudaCaptureStream CudaCaptureStream;
 typedef struct CudaAllocation CudaGraphAllocation;
@@ -17,6 +19,15 @@ typedef enum {
     GRAPH_FILL
 } CudaGraphOperation;
 
+typedef enum {
+    GRAPH_FILL_DEVICE,
+    GRAPH_FILL_PINNED_HOST,
+    GRAPH_FILL_VMM,
+    GRAPH_FILL_MEMORY_POOL,
+    GRAPH_FILL_GRAPH_ALLOCATION,
+    GRAPH_FILL_MODULE_GLOBAL
+} CudaGraphFillAllocationKind;
+
 typedef struct {
     CudaGraphOperation operation;
     CUdeviceptr destination, source;
@@ -26,7 +37,34 @@ typedef struct {
     size_t pitch, slice_pitch, height, depth;
     uint32_t fill_pattern;
     size_t element_size;
+    CudaGraphFillAllocationKind fill_allocation_kind;
 } CudaGraphMemory;
+
+static inline bool nvk_graph_memset_width_bytes(size_t width,
+                                                 size_t element_size,
+                                                 size_t *bytes_out)
+{
+    if (!bytes_out || !width ||
+        (element_size != 1 && element_size != 2 && element_size != 4) ||
+        width > SIZE_MAX / element_size)
+        return false;
+    *bytes_out = width * element_size;
+    return true;
+}
+
+static inline uint32_t nvk_graph_memset_pattern(unsigned int value,
+                                                unsigned int element_size)
+{
+    if (element_size == 1) {
+        const uint32_t byte = value & UINT32_C(0xff);
+        return byte * UINT32_C(0x01010101);
+    }
+    if (element_size == 2) {
+        const uint32_t half = value & UINT32_C(0xffff);
+        return half | (half << 16);
+    }
+    return value;
+}
 
 typedef struct {
     CUfunction function;
@@ -77,6 +115,9 @@ CUresult nvk_graph_allocate_on_launch(CudaGraphAllocation *block, CUstream strea
 CUresult nvk_graph_free_on_launch(CudaGraphAllocation *block, CUstream stream);
 CUresult nvk_graph_capture_memory(CudaCaptureStream *target,
                                   const CudaGraphMemory *command);
+CUresult nvk_graph_validate_memset_destination(
+    const CUDA_MEMSET_NODE_PARAMS *params, CUgraph owner, size_t *width_bytes,
+    CudaGraphFillAllocationKind *kind);
 CUresult nvk_graph_capture_kernel(CudaCaptureStream *target,
                                   const CudaGraphKernel *kernel,
                                   const size_t *sizes, void **arguments);

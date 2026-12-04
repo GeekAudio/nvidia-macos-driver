@@ -413,6 +413,7 @@ required_build_files=(
     pitched_memset_ptds
     driver_memset_16_32
     driver_memset_16_32_ptds
+    cuda_graph_memset_nodes
     pitched_alloc
     device_attributes
     device_pci
@@ -896,6 +897,7 @@ copy_source cuda/tests/driver_proc_address.c tests/driver_proc_address.c
 copy_source cuda/tests/driver_library.c tests/driver_library.c
 copy_source cuda/tests/driver_module_introspection.c tests/driver_module_introspection.c
 copy_source cuda/tests/driver_memset_16_32.c tests/driver_memset_16_32.c
+copy_source cuda/tests/cuda_graph_memset_nodes.c tests/cuda_graph_memset_nodes.c
 copy_source cuda/tests/runtime_library.c tests/runtime_library.c
 copy_source cuda/tests/driver_copy3d.c tests/driver_copy3d.c
 copy_source cuda/tests/driver_copy2d.c tests/driver_copy2d.c
@@ -3069,6 +3071,7 @@ From this extracted directory, run:
   ./bin/pitched_memset_ptds
   ./bin/driver_memset_16_32
   ./bin/driver_memset_16_32_ptds
+  ./bin/cuda_graph_memset_nodes
   ./bin/device_pci
   ./bin/device_attributes
   ./bin/device_flags
@@ -4039,6 +4042,7 @@ for relative_file in \
     bin/pitched_memset_ptds \
     bin/driver_memset_16_32 \
     bin/driver_memset_16_32_ptds \
+    bin/cuda_graph_memset_nodes \
     tests/pitched_memset.c \
     bin/libcusolver_nvk.dylib \
     bin/libcusolver.dylib \
@@ -4317,6 +4321,7 @@ for relative_file in \
     tests/driver_library.c \
     tests/driver_module_introspection.c \
     tests/driver_memset_16_32.c \
+    tests/cuda_graph_memset_nodes.c \
     tests/runtime_library.c \
     tests/driver_copy3d.c \
     tests/driver_copy2d.c \

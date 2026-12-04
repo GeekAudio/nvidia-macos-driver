@@ -4,7 +4,7 @@ This report describes the experimental SDK in this directory. It is a narrow CUD
 
 The recorded hardware evidence is from an Intel x86-64 macOS 26.7.4 system with a GeForce RTX 3080 (`sm_86`). Other macOS releases, Apple Silicon, other GPU vendors, and other NVIDIA architectures have no result recorded here.
 
-NVIDIA identifies CUDA 10.2 as the final CUDA Toolkit release for macOS. Current toolkit component matrices do not list macOS. This SDK builds its host libraries with the macOS toolchain and runs prebuilt CUDA device images through NVK. [CUDA 10.2 release notes](https://docs.nvidia.com/cuda/archive/10.2/cuda-toolkit-release-notes/index.html) · [CUDA component platforms](https://docs.nvidia.com/cuda/archive/13.1.2/cuda-toolkit-release-notes/index.html#cuda-toolkit-major-components)
+NVIDIA identifies CUDA 10.2 as the final CUDA Toolkit release with macOS as a CUDA target. NVIDIA also distributes Nsight Systems and Nsight Compute as macOS host applications for viewing reports and profiling supported remote targets. This SDK builds its host libraries with the macOS toolchain and runs CUDA device images through NVK. [CUDA 10.2 release notes](https://docs.nvidia.com/cuda/archive/10.2/cuda-toolkit-release-notes/index.html) · [CUDA 13.4 macOS host tools](https://developer.nvidia.com/nvidia-cuda-toolkit-13_4_0-developer-tools-mac-hosts)
 
 ## Implemented interface
 
@@ -275,6 +275,15 @@ a different parameter count and sizes, cross-context rejection, already
 queued launches, caller-side parameter changes and source-graph independence.
 Parameter arrays use `kernelParams`. Dynamic parallelism remains open.
 [Executable kernel parameter test](tests/cuda_graph_exec_kernel_params.c)
+
+Driver and Runtime graph APIs create and query 8-bit, 16-bit, and 32-bit
+memset nodes and update their source or executable parameters. Edits apply
+to subsequent launches and preserve snapshots already queued for execution.
+An executable can switch destinations within the same allocation kind.
+One-dimensional nodes can change width and element size. Two-dimensional
+updates preserve width, height, pitch, and element size. The RTX 3080 fixture
+checks typed fills, row padding, destination changes, and argument rejection.
+[Graph memset regression](tests/cuda_graph_memset_nodes.c)
 
 The Driver and Runtime also expose explicit record and wait nodes and capture them
 through the external event flags on a capturing stream. A record node

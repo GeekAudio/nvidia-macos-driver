@@ -555,12 +555,13 @@ CUresult cuMemsetD8Async(CUdeviceptr destination, unsigned char value,
     return CUDA_ERROR_NOT_SUPPORTED;
 }
 
-CUresult nvkCuMemsetPitched(CUdeviceptr destination, unsigned char value,
-                            size_t width, size_t height, size_t depth,
-                            size_t pitch, size_t slice_pitch,
-                            CUstream stream, int synchronous)
+CUresult nvkCuMemsetPitchedPattern(CUdeviceptr destination, uint32_t pattern,
+                                   size_t element_size, size_t width, size_t height,
+                                   size_t depth, size_t pitch, size_t slice_pitch,
+                                   CUstream stream, int synchronous)
 {
-    (void)destination; (void)value; (void)width; (void)height; (void)depth;
+    (void)destination; (void)pattern; (void)element_size;
+    (void)width; (void)height; (void)depth;
     (void)pitch; (void)slice_pitch; (void)stream; (void)synchronous;
     return CUDA_ERROR_NOT_SUPPORTED;
 }

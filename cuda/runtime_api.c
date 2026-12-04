@@ -1436,6 +1436,65 @@ cudaError_t CUDARTAPI cudaGraphAddEmptyNode(cudaGraphNode_t *node, cudaGraph_t g
     DRIVER_GRAPH_CALL(cuGraphAddEmptyNode(node, graph, dependencies, count));
 }
 
+static CUDA_MEMSET_NODE_PARAMS driver_graph_memset_params(
+    const struct cudaMemsetParams *params)
+{
+    return (CUDA_MEMSET_NODE_PARAMS){
+        .dst = (CUdeviceptr)(uintptr_t)params->dst,
+        .pitch = params->pitch,
+        .value = params->value,
+        .elementSize = params->elementSize,
+        .width = params->width,
+        .height = params->height
+    };
+}
+
+cudaError_t CUDARTAPI cudaGraphAddMemsetNode(
+    cudaGraphNode_t *node, cudaGraph_t graph,
+    const cudaGraphNode_t *dependencies, size_t count,
+    const struct cudaMemsetParams *candidate)
+{
+    if (!candidate)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    CUcontext context = NULL;
+    CUresult result = cuCtxGetCurrent(&context);
+    if (result != CUDA_SUCCESS)
+        return remember_error(from_driver(result));
+    CUDA_MEMSET_NODE_PARAMS params = driver_graph_memset_params(candidate);
+    return remember_error(from_driver(cuGraphAddMemsetNode(
+        node, graph, dependencies, count, &params, context)));
+}
+
+cudaError_t CUDARTAPI cudaGraphMemsetNodeSetParams(
+    cudaGraphNode_t node, const struct cudaMemsetParams *candidate)
+{
+    if (!candidate)
+        return remember_error(cudaErrorInvalidValue);
+    CUDA_MEMSET_NODE_PARAMS params = driver_graph_memset_params(candidate);
+    DRIVER_GRAPH_CALL(cuGraphMemsetNodeSetParams(node, &params));
+}
+
+cudaError_t CUDARTAPI cudaGraphExecMemsetNodeSetParams(
+    cudaGraphExec_t exec, cudaGraphNode_t node,
+    const struct cudaMemsetParams *candidate)
+{
+    if (!candidate)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    CUcontext context = NULL;
+    CUresult result = cuCtxGetCurrent(&context);
+    if (result != CUDA_SUCCESS)
+        return remember_error(from_driver(result));
+    CUDA_MEMSET_NODE_PARAMS params = driver_graph_memset_params(candidate);
+    return remember_error(from_driver(cuGraphExecMemsetNodeSetParams(
+        exec, node, &params, context)));
+}
+
 cudaError_t CUDARTAPI cudaGraphAddEventRecordNode(
     cudaGraphNode_t *out, cudaGraph_t graph, const cudaGraphNode_t *dependencies,
     size_t count, cudaEvent_t event)

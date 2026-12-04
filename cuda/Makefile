@@ -197,6 +197,7 @@ all: $(OUT)/stream_metadata_identity_gpu $(OUT)/stream_metadata_identity_gpu_ptd
 all: $(OUT)/cuda_jit_flags_gpu $(OUT)/driver_link_max_registers_gpu $(OUT)/cudnn_batchnorm_training_mixed_gpu
 all: $(OUT)/pitched_memset $(OUT)/pitched_memset_ptds
 all: $(OUT)/driver_memset_16_32 $(OUT)/driver_memset_16_32_ptds
+all: $(OUT)/cuda_graph_memset_nodes
 all: $(OUT)/driver_copy2d $(OUT)/driver_copy2d_ptds $(OUT)/cusolver_potri $(OUT)/cublas_reductions_double $(OUT)/nvrtc_pch_artifact $(OUT)/cusolver_ormqr $(OUT)/driver_copy3d $(OUT)/driver_copy3d_ptds $(OUT)/cublas_vectors_double $(OUT)/cusparse_spsv $(OUT)/cusparse_spgemm $(OUT)/fft_plan_many $(OUT)/cudnn_tensor_utilities $(OUT)/cublas_reductions $(OUT)/cusolver_orgqr $(OUT)/cublas_vectors $(OUT)/cusparse_coo $(OUT)/fft_double $(OUT)/cudnn_op_tensor $(OUT)/cusolver_qr $(OUT)/nvrtc_extended_abi $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds $(OUT)/curand_philox
 all: $(OUT)/cusolver_gesvd_gpu
 all: $(OUT)/cusolver_complex_gesvd_gpu
@@ -1319,7 +1320,7 @@ $(OUT)/make_module_fatbin: tests/make_module_fatbin.c $(ELF_HOST) $(ELF_HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I../dlss \
 	    tests/make_module_fatbin.c $(ELF_HOST) -liconv -pthread $(LDFLAGS) -o "$@"
 
-$(OUT)/module_fatbin_gpu $(OUT)/cuda_jit_flags_gpu $(OUT)/driver_link_max_registers_gpu: $(OUT)/%: tests/%.c include/cuda.h include/cuda_runtime_api.h $(RUNTIME) $(LIB)
+$(OUT)/module_fatbin_gpu $(OUT)/cuda_jit_flags_gpu $(OUT)/driver_link_max_registers_gpu $(OUT)/cuda_graph_memset_nodes: $(OUT)/%: tests/%.c include/cuda.h include/cuda_runtime_api.h $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
@@ -1385,6 +1386,7 @@ test: test-stream-metadata-host
 	"$(OUT)/pitched_memset_ptds"
 	"$(OUT)/driver_memset_16_32"
 	"$(OUT)/driver_memset_16_32_ptds"
+	"$(OUT)/cuda_graph_memset_nodes"
 	"$(OUT)/pitched_alloc"
 	"$(OUT)/device_flags"
 	"$(OUT)/device_pci"

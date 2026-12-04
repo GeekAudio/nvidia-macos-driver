@@ -2489,6 +2489,120 @@ static CUresult find_graph_for_memory_node(CUgraph handle, CUgraph *out)
     return CUDA_SUCCESS;
 }
 
+static CUresult prepare_graph_memset_memory(
+    const CUDA_MEMSET_NODE_PARAMS *params, CUgraph owner,
+    CudaGraphMemory *memory)
+{
+    size_t width_bytes = 0;
+    CudaGraphFillAllocationKind kind;
+    CUresult result = nvk_graph_validate_memset_destination(
+        params, owner, &width_bytes, &kind);
+    if (result != CUDA_SUCCESS)
+        return result;
+    *memory = (CudaGraphMemory){
+        .operation = GRAPH_FILL,
+        .destination = params->dst,
+        .bytes = width_bytes,
+        .pitch = params->pitch,
+        .height = params->height,
+        .depth = 1,
+        .fill_pattern = nvk_graph_memset_pattern(params->value,
+                                                  params->elementSize),
+        .element_size = params->elementSize,
+        .fill_allocation_kind = kind
+    };
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphAddMemsetNode(CUgraphNode *out, CUgraph handle,
+                              const CUgraphNode *dependencies, size_t count,
+                              const CUDA_MEMSET_NODE_PARAMS *candidate,
+                              CUcontext requested_context)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!out || !candidate)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUDA_MEMSET_NODE_PARAMS params;
+    memcpy(&params, candidate, sizeof(params));
+
+    CUcontext context = NULL;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph graph = find_graph(context, handle);
+    if (!graph)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (requested_context != graph->context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    if (graph->invalidated)
+        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    CudaGraphMemory memory;
+    result = prepare_graph_memset_memory(&params, graph->handle, &memory);
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    GraphNode *node = new_node(CU_GRAPH_NODE_TYPE_MEMSET);
+    if (!node)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    node->command.memory = memory;
+    result = append_node(graph, node, dependencies, count);
+    if (result != CUDA_SUCCESS) {
+        free_node(node);
+        return result;
+    }
+    *out = node->handle;
+    return CUDA_SUCCESS;
+}
+
+static CUresult replace_memset_node(GraphNode **slot,
+                                   const CudaGraphMemory *memory)
+{
+    GraphNode *original = *slot;
+    if (original->references == 1) {
+        original->command.memory = *memory;
+        return CUDA_SUCCESS;
+    }
+
+    /* Replays share the initial node until either graph is edited. Keep
+     * its handle and provenance so edges and executable indices stay valid. */
+    GraphNode *replacement = NULL;
+    CUresult result = clone_graph_node(original, 0, &replacement);
+    if (result != CUDA_SUCCESS)
+        return result;
+    replacement->handle = original->handle;
+    replacement->cloned_from = original->cloned_from;
+    replacement->command.memory = *memory;
+    *slot = replacement;
+    free_node(original);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphMemsetNodeSetParams(
+    CUgraphNode handle, const CUDA_MEMSET_NODE_PARAMS *params)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!params)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUgraph graph = NULL;
+    GraphNode *node = NULL;
+    size_t index = 0;
+    CUresult result = locate_graph_node(handle, &graph, &index, &node);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (node->type != CU_GRAPH_NODE_TYPE_MEMSET)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (graph->streams)
+        return CUDA_ERROR_ILLEGAL_STATE;
+    if (graph->invalidated)
+        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+
+    CudaGraphMemory memory;
+    result = prepare_graph_memset_memory(params, graph->handle, &memory);
+    if (result != CUDA_SUCCESS)
+        return result;
+    return replace_memset_node(&graph->nodes[index], &memory);
+}
+
 CUresult cuGraphAddMemAllocNode(CUgraphNode *out, CUgraph handle,
                                 const CUgraphNode *depends, size_t count,
                                 CUDA_MEM_ALLOC_NODE_PARAMS *params)
@@ -2772,6 +2886,48 @@ static bool graph_node_enable_supported(CUgraphNodeType type)
     return type == CU_GRAPH_NODE_TYPE_KERNEL ||
            type == CU_GRAPH_NODE_TYPE_MEMSET ||
            type == CU_GRAPH_NODE_TYPE_MEMCPY;
+}
+
+CUresult cuGraphExecMemsetNodeSetParams(
+    CUgraphExec exec_handle, CUgraphNode node_handle,
+    const CUDA_MEMSET_NODE_PARAMS *params, CUcontext requested_context)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!params)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext context = NULL;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraphExec exec = find_exec(context, exec_handle);
+    CUgraph source = exec ? find_graph(context, exec->source_graph) : NULL;
+    if (!source || requested_context != context)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    const size_t source_index = node_index(source, node_handle);
+    const size_t exec_index = exec_source_node_index(exec, node_handle);
+    if (source_index == SIZE_MAX || exec_index == SIZE_MAX ||
+        source->nodes[source_index]->type != CU_GRAPH_NODE_TYPE_MEMSET ||
+        exec->nodes[exec_index]->type != CU_GRAPH_NODE_TYPE_MEMSET)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    const CudaGraphMemory *original = &exec->nodes[exec_index]->command.memory;
+    if (original->depth != 1 || params->height != original->height)
+        return CUDA_ERROR_INVALID_VALUE;
+    CudaGraphMemory memory;
+    result = prepare_graph_memset_memory(params, source->handle, &memory);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (memory.fill_allocation_kind != original->fill_allocation_kind)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (original->height > 1 &&
+        (memory.bytes != original->bytes || memory.pitch != original->pitch ||
+         memory.element_size != original->element_size))
+        return CUDA_ERROR_INVALID_VALUE;
+
+    /* Vulkan records one-dimensional fills using the updated range at
+     * launch. There is no instantiation-time scratch tied to their width. */
+    return replace_memset_node(&exec->nodes[exec_index], &memory);
 }
 
 CUresult cuGraphNodeSetEnabled(CUgraphExec exec_handle, CUgraphNode node_handle,

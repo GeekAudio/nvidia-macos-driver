@@ -10,7 +10,7 @@ OS, and driver combination.
 | GPU | PCI ID | CUDA target | Status | Evidence |
 | --- | --- | --- | --- | --- |
 | GeForce RTX 3080 10 GB (GA102) | `10de:2206` | `sm_86` | Released | Intel x86-64 macOS 26.7.4 (`25G424`), NVK renderer revision `2b6055263594`, llama.cpp b12921, Qwen3-8B Q4_K_M, 37/37 layers on CUDA0. English and Chinese prompts match the CUDA-Graph-disabled runs. |
-| GeForce RTX 4060 Ti (Ada) | `10de:2803`, `10de:2805` | `sm_89` | Community validation required | NVK import failed on the GeekAudio 3.0.5 system renderer in [Issue #1](https://github.com/GeekAudio/Hackintosh-cuda/issues/1). The development SDK maps these PCI IDs. The Gist and vector-add cubins passed offline inspection and the updated NVK linker fixture. [RTX 4060 Ti retest](GPU-EVIDENCE.md#recheck-issue-1-with-the-bundled-renderer) |
+| GeForce RTX 4060 Ti (Ada) | `10de:2803`, `10de:2805` | `sm_89` | Import verified on `10de:2803` | On the 8 GB board with macOS 26.7.4 (`25G424`) and the GeekAudio 3.0.5 driver, bundled NVK `f1bf426d` imported both native samples and resolved their entries. Kernel execution and model inference are pending. [Community hardware results](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409338540) |
 
 Other boards require individual evidence. NVIDIA publishes [PCI IDs](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/README.md) and [compute capabilities](https://developer.nvidia.com/cuda/gpus).
 
@@ -31,7 +31,7 @@ GPU 数值执行和整模型推理。表中每项结论只适用于记录的硬�
 | 显卡 | CUDA 目标 | 状态 |
 | --- | --- | --- |
 | RTX 3080 10 GB（`10de:2206`） | `sm_86` | 已发布。Intel macOS 26.7.4（`25G424`）、NVK 修订 `2b6055263594`，llama.cpp b12921 运行 Qwen3-8B Q4_K_M，37 层全部卸载到 CUDA0。已测中英文提示在 CUDA Graph 开关两种配置下输出一致。 |
-| RTX 4060 Ti（`10de:2803`、`10de:2805`） | `sm_89` | 等待社区真机验证。[Issue #1](https://github.com/GeekAudio/Hackintosh-cuda/issues/1) 的 3.0.5 系统渲染器导入失败。开发版 SDK 已加入 PCI 识别，Gist 和 vector-add 镜像已通过离线检查及更新版 NVK 链接器测试。详见[复测步骤](GPU-EVIDENCE.md#使用包内渲染器复测-issue-1)。 |
+| RTX 4060 Ti（`10de:2803`、`10de:2805`） | `sm_89` | 8 GB（`10de:2803`）在 macOS 26.7.4（`25G424`）和 GeekAudio 3.0.5 驱动下，使用包内 NVK `f1bf426d` 已导入两个原生样本并解析入口。内核执行和整模型推理待验证。[社区真机结果](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409338540)。 |
 
 其他板卡需要各自的验证证据。查阅 NVIDIA 的
 [PCI ID 列表](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/README.md)和

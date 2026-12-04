@@ -90,7 +90,12 @@ The Gist image's physical target is 89. The older reader uses the virtual-SM
 byte for this ELF layout and reads 75, which can account for the architecture
 check rejecting this image. The inference archive's NVK renderer uses the
 ELF ABI to decode the physical target. Its host-side loader inspection and
-linker fixture accepted both native Ada samples. Hardware validation is open.
+linker fixture accepted both native Ada samples. The
+[community A/B test](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409338540)
+confirmed module import and entry resolution on an RTX 4060 Ti 8 GB (`10de:2803`).
+With the installed 3.0.5 renderer, `vector_add` passed and the Gist sample
+failed at `vkCreateCuModuleNVX`. With the bundled renderer (`f1bf426d`), both passed.
+Numerical execution and model inference remain to be tested on that card.
 
 Extract the inference archive to a separate directory and set the renderer
 path for the test process. A card in the compatibility test stage can use
@@ -198,7 +203,11 @@ SHA-256 为 `5d4d5d648b75a859ad0d8346c7c98749d8e230a464fab1fe077b8604a27d0d01`�
 `3e9b18a02908c1c0a15a6753506a11c6f717558a0199c18ac6effc0e14f7b0c8`
 的渲染器。Gist 镜像的物理目标是 89。旧解析器在这种 ELF 布局下读取的是虚拟目标字节，
 得到 75，这可以解释架构检查为何拒绝该镜像。推理包内 NVK 按 ELF ABI 解析物理目标。
-两个 Ada 样本都通过了主机侧加载器检查和链接器测试。显卡真机验收仍待完成。
+两个 Ada 样本都通过了主机侧加载器检查和链接器测试。
+[社区真机 A/B 测试](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409338540)
+还确认了 RTX 4060 Ti 8 GB（`10de:2803`）的模块导入和入口解析。系统 3.0.5
+渲染器可导入 `vector_add`，Gist 样本在 `vkCreateCuModuleNVX` 失败。
+包内 NVK（`f1bf426d`）两个样本都通过。仍需在该卡上验证数值执行和整模型推理。
 
 将推理包解压到单独目录，在测试进程中指定渲染器路径。尚在兼容验证阶段的显卡可以直接运行
 这些命令，无需安装推理包或替换系统渲染器。分别记录每个渲染器的哈希和导入结果。

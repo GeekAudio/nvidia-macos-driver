@@ -14,7 +14,7 @@ documented in the [archive](cuda/experiments/README.md).
 | GPU | PCI ID | CUDA target | Inference support |
 | --- | --- | --- | --- |
 | GeForce RTX 3080 10 GB | `10de:2206` | `sm_86` | Supported in the release. On x86-64 macOS 26.7.4, llama.cpp b12921 ran Qwen3-8B Q4_K_M with all 37 layers on the GPU. |
-| GeForce RTX 4060 Ti | `10de:2803`, `10de:2805` | `sm_89` | Hardware validation pending. The development SDK recognizes these PCI IDs and the native cubin passed offline checks. [Import test and results](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7407743224). |
+| GeForce RTX 4060 Ti | `10de:2803`, `10de:2805` | `sm_89` | Module import verified on the 8 GB `10de:2803` board with the bundled NVK renderer. Kernel execution and model inference are pending. [Hardware results](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409338540). |
 
 The verified application is llama.cpp. Other GGUF models, quantizations, and
 context sizes require testing on the intended configuration. Ollama requires
@@ -46,7 +46,7 @@ GGUF 模型推理、显卡兼容和推理性能。项目不做模型训练和微
 | 显卡 | PCI ID | CUDA 目标 | 推理支持 |
 | --- | --- | --- | --- |
 | GeForce RTX 3080 10 GB | `10de:2206` | `sm_86` | 正式支持。x86-64 macOS 26.7.4 上，llama.cpp b12921 运行 Qwen3-8B Q4_K_M，37 层全部卸载到 GPU。 |
-| GeForce RTX 4060 Ti | `10de:2803`、`10de:2805` | `sm_89` | 等待真机验证。开发版 SDK 已加入 PCI ID 识别，原生 cubin 已通过离线检查。[导入测试与结果](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7407743224)。 |
+| GeForce RTX 4060 Ti | `10de:2803`、`10de:2805` | `sm_89` | 8 GB（`10de:2803`）已通过包内 NVK 渲染器的真机模块导入验证，内核执行和整模型推理待验证。[真机结果](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409338540)。 |
 
 已验证的应用为 llama.cpp。其他 GGUF 模型、量化格式和上下文长度需按配置验证，
 Ollama 需要单独验证 CUDA 后端。详见[兼容性说明](cuda/INFERENCE-COMPATIBILITY.md)。

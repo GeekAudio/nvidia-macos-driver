@@ -531,6 +531,12 @@ host or device scalars and signed vector increments. RTX 3080 tests check
 both precisions against a CPU reference and include zero-scalar cases.
 [Complex GEMV test](tests/cublas_complex_gemv_gpu.c)
 
+Strided batched GEMV supports FP32, FP64, C32 and C64. RTX 3080 tests cover
+column-major `N`, `T` and `C` operations, signed batch and vector strides,
+host and device scalars, and ordering on a nonblocking stream. Each batch
+queues its GEMV on the handle's stream. Output vectors must be independent.
+[Strided batched GEMV test](tests/cublas_gemv_strided_batched_gpu.c)
+
 ### cuSPARSE COO
 
 COO descriptors carry zero- or one-based row and column indices with 32- or

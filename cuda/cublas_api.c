@@ -3589,8 +3589,8 @@ cublasSscal_v2(cublasHandle_t candidate,
     return map_driver_error(driver_result);
 }
 
-cublasStatus_t
-cublasSgemv_v2(cublasHandle_t candidate,
+static cublasStatus_t
+gemv_f32_with_handle(cublasHandle_t handle,
                cublasOperation_t trans,
                int m,
                int n,
@@ -3601,11 +3601,12 @@ cublasSgemv_v2(cublasHandle_t candidate,
                int incx,
                const float *beta,
                float *y,
-               int incy)
+               int incy,
+               bool submit,
+               bool *uses_inputs_out,
+               bool *no_op_out)
 {
-    cublasHandle_t handle = NULL;
-    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
-    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
+    cublasStatus_t status;
     nvk_cublas_gemv_f32_host_params host_parameters;
     nvk_cublas_gemv_f32_device_params device_parameters;
     CUfunction function;
@@ -3626,8 +3627,10 @@ cublasSgemv_v2(cublasHandle_t candidate,
     void *kernel_parameters[1];
     CUresult driver_result;
 
-    if (status != CUBLAS_STATUS_SUCCESS)
-        return status;
+    if (uses_inputs_out)
+        *uses_inputs_out = false;
+    if (no_op_out)
+        *no_op_out = false;
     if ((trans != CUBLAS_OP_N && trans != CUBLAS_OP_T && trans != CUBLAS_OP_C) ||
         m < 0 || n < 0 || lda < (m > 1 ? m : 1) ||
         incx == 0 || incy == 0 || !alpha || !beta)
@@ -3635,8 +3638,11 @@ cublasSgemv_v2(cublasHandle_t candidate,
 
     output_count = trans == CUBLAS_OP_N ? m : n;
     inner_count = trans == CUBLAS_OP_N ? n : m;
-    if (output_count == 0)
+    if (output_count == 0) {
+        if (no_op_out)
+            *no_op_out = true;
         return CUBLAS_STATUS_SUCCESS;
+    }
 
     status = read_or_defer_scalar(handle, alpha, &alpha_pointer, &alpha_value);
     if (status != CUBLAS_STATUS_SUCCESS)
@@ -3646,9 +3652,14 @@ cublasSgemv_v2(cublasHandle_t candidate,
         return status;
     use_inputs = inner_count > 0 &&
         (handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE || alpha_value != 0.0f);
+    if (uses_inputs_out)
+        *uses_inputs_out = use_inputs;
     if (handle->pointer_mode == CUBLAS_POINTER_MODE_HOST &&
-        alpha_value == 0.0f && beta_value == 1.0f)
+        alpha_value == 0.0f && beta_value == 1.0f) {
+        if (no_op_out)
+            *no_op_out = true;
         return CUBLAS_STATUS_SUCCESS;
+    }
 
     if ((device_y & 3u) != 0 ||
         !vector_span_bytes(output_count, incy, &y_bytes) ||
@@ -3662,6 +3673,9 @@ cublasSgemv_v2(cublasHandle_t candidate,
             !device_range_contains(device_a, a_bytes))
             return CUBLAS_STATUS_INVALID_VALUE;
     }
+
+    if (!submit)
+        return CUBLAS_STATUS_SUCCESS;
 
     status = ensure_vectors_kernels(handle);
     if (status != CUBLAS_STATUS_SUCCESS)
@@ -3705,6 +3719,30 @@ cublasSgemv_v2(cublasHandle_t candidate,
                                    kernel_parameters, NULL);
     return map_driver_error(driver_result);
 }
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasSgemv_v2(cublasHandle_t candidate,
+               cublasOperation_t trans,
+               int m,
+               int n,
+               const float *alpha,
+               const float *a,
+               int lda,
+               const float *x,
+               int incx,
+               const float *beta,
+               float *y,
+               int incy)
+{
+    cublasHandle_t handle = NULL;
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
+
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    return gemv_f32_with_handle(handle, trans, m, n, alpha, a, lda, x, incx,
+                                beta, y, incy, true, NULL, NULL);
+}
+
 
 cublasStatus_t
 cublasDaxpy_v2(cublasHandle_t candidate,
@@ -3854,8 +3892,8 @@ cublasDscal_v2(cublasHandle_t candidate,
     return map_driver_error(driver_result);
 }
 
-cublasStatus_t
-cublasDgemv_v2(cublasHandle_t candidate,
+static cublasStatus_t
+gemv_f64_with_handle(cublasHandle_t handle,
                cublasOperation_t trans,
                int m,
                int n,
@@ -3866,11 +3904,12 @@ cublasDgemv_v2(cublasHandle_t candidate,
                int incx,
                const double *beta,
                double *y,
-               int incy)
+               int incy,
+               bool submit,
+               bool *uses_inputs_out,
+               bool *no_op_out)
 {
-    cublasHandle_t handle = NULL;
-    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
-    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
+    cublasStatus_t status;
     nvk_cublas_gemv_f64_host_params host_parameters;
     nvk_cublas_gemv_f64_device_params device_parameters;
     CUfunction function;
@@ -3891,8 +3930,10 @@ cublasDgemv_v2(cublasHandle_t candidate,
     void *kernel_parameters[1];
     CUresult driver_result;
 
-    if (status != CUBLAS_STATUS_SUCCESS)
-        return status;
+    if (uses_inputs_out)
+        *uses_inputs_out = false;
+    if (no_op_out)
+        *no_op_out = false;
     if ((trans != CUBLAS_OP_N && trans != CUBLAS_OP_T && trans != CUBLAS_OP_C) ||
         m < 0 || n < 0 || lda < (m > 1 ? m : 1) ||
         incx == 0 || incy == 0 || !alpha || !beta)
@@ -3900,8 +3941,11 @@ cublasDgemv_v2(cublasHandle_t candidate,
 
     output_count = trans == CUBLAS_OP_N ? m : n;
     inner_count = trans == CUBLAS_OP_N ? n : m;
-    if (output_count == 0)
+    if (output_count == 0) {
+        if (no_op_out)
+            *no_op_out = true;
         return CUBLAS_STATUS_SUCCESS;
+    }
 
     status = read_or_defer_double_scalar(handle, alpha, &alpha_pointer,
                                          &alpha_value);
@@ -3913,9 +3957,14 @@ cublasDgemv_v2(cublasHandle_t candidate,
         return status;
     use_inputs = inner_count > 0 &&
         (handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE || alpha_value != 0.0);
+    if (uses_inputs_out)
+        *uses_inputs_out = use_inputs;
     if (handle->pointer_mode == CUBLAS_POINTER_MODE_HOST &&
-        alpha_value == 0.0 && beta_value == 1.0)
+        alpha_value == 0.0 && beta_value == 1.0) {
+        if (no_op_out)
+            *no_op_out = true;
         return CUBLAS_STATUS_SUCCESS;
+    }
 
     if ((device_y & 7u) != 0 ||
         !double_vector_span_bytes(output_count, incy, &y_bytes) ||
@@ -3930,6 +3979,9 @@ cublasDgemv_v2(cublasHandle_t candidate,
             !device_range_contains(device_a, a_bytes))
             return CUBLAS_STATUS_INVALID_VALUE;
     }
+
+    if (!submit)
+        return CUBLAS_STATUS_SUCCESS;
 
     status = ensure_vectors_double_kernels(handle);
     if (status != CUBLAS_STATUS_SUCCESS)
@@ -3973,9 +4025,33 @@ cublasDgemv_v2(cublasHandle_t candidate,
                                    kernel_parameters, NULL);
     return map_driver_error(driver_result);
 }
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasDgemv_v2(cublasHandle_t candidate,
+               cublasOperation_t trans,
+               int m,
+               int n,
+               const double *alpha,
+               const double *a,
+               int lda,
+               const double *x,
+               int incx,
+               const double *beta,
+               double *y,
+               int incy)
+{
+    cublasHandle_t handle = NULL;
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
+
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    return gemv_f64_with_handle(handle, trans, m, n, alpha, a, lda, x, incx,
+                                beta, y, incy, true, NULL, NULL);
+}
+
 
 static cublasStatus_t
-complex_gemv_impl(cublasHandle_t candidate,
+complex_gemv_with_handle(cublasHandle_t handle,
                   cublasOperation_t trans,
                   int m,
                   int n,
@@ -3987,11 +4063,12 @@ complex_gemv_impl(cublasHandle_t candidate,
                   const void *beta,
                   void *y,
                   int incy,
-                  bool is_double)
+                  bool is_double,
+                  bool submit,
+                  bool *uses_inputs_out,
+                  bool *no_op_out)
 {
-    cublasHandle_t handle = NULL;
-    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
-    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
+    cublasStatus_t status;
     const size_t element_size = is_double ? sizeof(cuDoubleComplex) : sizeof(cuComplex);
     const size_t scalar_alignment = element_size;
     CUdeviceptr device_alpha = (CUdeviceptr)(uintptr_t)alpha;
@@ -4012,8 +4089,10 @@ complex_gemv_impl(cublasHandle_t candidate,
     void *kernel_parameters[1];
     CUresult driver_result;
 
-    if (status != CUBLAS_STATUS_SUCCESS)
-        return status;
+    if (uses_inputs_out)
+        *uses_inputs_out = false;
+    if (no_op_out)
+        *no_op_out = false;
     if ((trans != CUBLAS_OP_N && trans != CUBLAS_OP_T && trans != CUBLAS_OP_C) ||
         m < 0 || n < 0 || lda < (m > 1 ? m : 1) ||
         incx == 0 || incy == 0 || !alpha || !beta)
@@ -4021,8 +4100,11 @@ complex_gemv_impl(cublasHandle_t candidate,
 
     output_count = trans == CUBLAS_OP_N ? m : n;
     inner_count = trans == CUBLAS_OP_N ? n : m;
-    if (output_count == 0)
+    if (output_count == 0) {
+        if (no_op_out)
+            *no_op_out = true;
         return CUBLAS_STATUS_SUCCESS;
+    }
 
     if (handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE) {
         if ((device_alpha & (scalar_alignment - 1u)) != 0 ||
@@ -4057,10 +4139,15 @@ complex_gemv_impl(cublasHandle_t candidate,
     use_inputs = inner_count > 0 &&
         (handle->pointer_mode == CUBLAS_POINTER_MODE_DEVICE ||
          alpha_real != 0.0 || alpha_imag != 0.0);
+    if (uses_inputs_out)
+        *uses_inputs_out = use_inputs;
     if (handle->pointer_mode == CUBLAS_POINTER_MODE_HOST &&
         alpha_real == 0.0 && alpha_imag == 0.0 &&
-        beta_real == 1.0 && beta_imag == 0.0)
+        beta_real == 1.0 && beta_imag == 0.0) {
+        if (no_op_out)
+            *no_op_out = true;
         return CUBLAS_STATUS_SUCCESS;
+    }
 
     status = validate_complex_vector(device_y, output_count, incy, element_size);
     if (status != CUBLAS_STATUS_SUCCESS)
@@ -4074,6 +4161,9 @@ complex_gemv_impl(cublasHandle_t candidate,
             !device_range_contains(device_a, a_bytes))
             return CUBLAS_STATUS_INVALID_VALUE;
     }
+    if (!submit)
+        return CUBLAS_STATUS_SUCCESS;
+
     status = ensure_gemv_complex_kernels(handle);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
@@ -4141,7 +4231,7 @@ complex_gemv_impl(cublasHandle_t candidate,
 }
 
 CUBLASAPI cublasStatus_t CUBLASWINAPI
-cublasCgemv_v2(cublasHandle_t handle,
+cublasCgemv_v2(cublasHandle_t candidate,
                cublasOperation_t trans,
                int m,
                int n,
@@ -4154,12 +4244,18 @@ cublasCgemv_v2(cublasHandle_t handle,
                cuComplex *y,
                int incy)
 {
-    return complex_gemv_impl(handle, trans, m, n, alpha, a, lda, x, incx,
-                             beta, y, incy, false);
+    cublasHandle_t handle = NULL;
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
+
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    return complex_gemv_with_handle(handle, trans, m, n, alpha, a, lda, x, incx,
+                                    beta, y, incy, false, true, NULL, NULL);
 }
 
 CUBLASAPI cublasStatus_t CUBLASWINAPI
-cublasZgemv_v2(cublasHandle_t handle,
+cublasZgemv_v2(cublasHandle_t candidate,
                cublasOperation_t trans,
                int m,
                int n,
@@ -4172,8 +4268,263 @@ cublasZgemv_v2(cublasHandle_t handle,
                cuDoubleComplex *y,
                int incy)
 {
-    return complex_gemv_impl(handle, trans, m, n, alpha, a, lda, x, incx,
-                             beta, y, incy, true);
+    cublasHandle_t handle = NULL;
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
+
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    return complex_gemv_with_handle(handle, trans, m, n, alpha, a, lda, x, incx,
+                                    beta, y, incy, true, true, NULL, NULL);
+}
+
+
+
+typedef cublasStatus_t (*gemv_batch_dispatch_fn)(
+    cublasHandle_t handle, cublasOperation_t trans, int m, int n,
+    const void *alpha, const void *a, int lda,
+    const void *x, int incx, const void *beta, void *y, int incy,
+    bool submit, bool *uses_inputs_out, bool *no_op_out);
+
+static cublasStatus_t
+gemv_f32_batch_dispatch(cublasHandle_t handle, cublasOperation_t trans,
+                         int m, int n, const void *alpha, const void *a,
+                         int lda, const void *x, int incx, const void *beta,
+                         void *y, int incy, bool submit,
+                         bool *uses_inputs_out, bool *no_op_out)
+{
+    return gemv_f32_with_handle(handle, trans, m, n, alpha, a, lda,
+                                x, incx, beta, y, incy, submit,
+                                uses_inputs_out, no_op_out);
+}
+
+static cublasStatus_t
+gemv_f64_batch_dispatch(cublasHandle_t handle, cublasOperation_t trans,
+                         int m, int n, const void *alpha, const void *a,
+                         int lda, const void *x, int incx, const void *beta,
+                         void *y, int incy, bool submit,
+                         bool *uses_inputs_out, bool *no_op_out)
+{
+    return gemv_f64_with_handle(handle, trans, m, n, alpha, a, lda,
+                                x, incx, beta, y, incy, submit,
+                                uses_inputs_out, no_op_out);
+}
+
+static cublasStatus_t
+complex_gemv_c32_batch_dispatch(cublasHandle_t handle,
+                                cublasOperation_t trans, int m, int n,
+                                const void *alpha, const void *a, int lda,
+                                const void *x, int incx, const void *beta,
+                                void *y, int incy, bool submit,
+                                bool *uses_inputs_out, bool *no_op_out)
+{
+    return complex_gemv_with_handle(handle, trans, m, n, alpha, a, lda,
+                                     x, incx, beta, y, incy, false, submit,
+                                     uses_inputs_out, no_op_out);
+}
+
+static cublasStatus_t
+complex_gemv_c64_batch_dispatch(cublasHandle_t handle,
+                                cublasOperation_t trans, int m, int n,
+                                const void *alpha, const void *a, int lda,
+                                const void *x, int incx, const void *beta,
+                                void *y, int incy, bool submit,
+                                bool *uses_inputs_out, bool *no_op_out)
+{
+    return complex_gemv_with_handle(handle, trans, m, n, alpha, a, lda,
+                                     x, incx, beta, y, incy, true, submit,
+                                     uses_inputs_out, no_op_out);
+}
+
+static uint64_t
+gemv_greatest_common_divisor(uint64_t left, uint64_t right)
+{
+    while (right != 0) {
+        uint64_t remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    return left;
+}
+
+/* cuBLAS requires the output vectors in a batch to be independent. */
+static bool
+gemv_strided_outputs_overlap(int output_count, int increment,
+                             long long int stride, int batch_count)
+{
+    uint64_t increment_magnitude;
+    uint64_t stride_step;
+    uint64_t divisor;
+    uint64_t first_possible_batch_distance;
+    uint64_t maximum_vector_offset;
+
+    if (batch_count <= 1 || output_count <= 1)
+        return false;
+    increment_magnitude = increment < 0
+        ? (uint64_t)(-(int64_t)increment)
+        : (uint64_t)increment;
+    stride_step = stride_magnitude(stride);
+    divisor = gemv_greatest_common_divisor(increment_magnitude, stride_step);
+    first_possible_batch_distance = increment_magnitude / divisor;
+    if (first_possible_batch_distance > (uint64_t)(batch_count - 1))
+        return false;
+    maximum_vector_offset = (uint64_t)(output_count - 1) * increment_magnitude;
+    return first_possible_batch_distance <= maximum_vector_offset / stride_step;
+}
+
+static cublasStatus_t
+gemv_strided_batched_impl(cublasHandle_t candidate,
+                           cublasOperation_t trans, int m, int n,
+                           const void *alpha, const void *a, int lda,
+                           long long int stride_a, const void *x, int incx,
+                           long long int stride_x, const void *beta, void *y,
+                           int incy, long long int stride_y, int batch_count,
+                           size_t element_size,
+                           gemv_batch_dispatch_fn dispatch)
+{
+    cublasHandle_t handle = NULL;
+    cublas_handle_scope handle_scope __attribute__((cleanup(release_handle_scope), unused)) = {0};
+    cublasStatus_t status = validate_handle(candidate, &handle, &handle_scope);
+    CUdeviceptr base_a = (CUdeviceptr)(uintptr_t)a;
+    CUdeviceptr base_x = (CUdeviceptr)(uintptr_t)x;
+    CUdeviceptr base_y = (CUdeviceptr)(uintptr_t)y;
+    bool uses_inputs = false;
+    int output_count;
+
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    if (!dispatch || element_size == 0 ||
+        (trans != CUBLAS_OP_N && trans != CUBLAS_OP_T && trans != CUBLAS_OP_C) ||
+        m < 0 || n < 0 || lda < (m > 1 ? m : 1) ||
+        incx == 0 || incy == 0 || !alpha || !beta || batch_count < 0 ||
+        stride_a == 0 || stride_x == 0 || stride_y == 0)
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    if (batch_count == 0)
+        return CUBLAS_STATUS_SUCCESS;
+    output_count = trans == CUBLAS_OP_N ? m : n;
+    if (output_count == 0)
+        return CUBLAS_STATUS_SUCCESS;
+    if (gemv_strided_outputs_overlap(output_count, incy, stride_y,
+                                     batch_count))
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    /* Validate every batch before queuing any GEMV kernels. */
+    for (int index = 0; index < batch_count; ++index) {
+        CUdeviceptr device_a = base_a;
+        CUdeviceptr device_x = base_x;
+        CUdeviceptr device_y = base_y;
+        bool batch_uses_inputs = uses_inputs;
+        bool no_op = false;
+
+        if (index > 0) {
+            if (!batch_device_pointer(base_y, stride_y, index, element_size,
+                                      &device_y))
+                return CUBLAS_STATUS_INVALID_VALUE;
+            if (uses_inputs &&
+                (!batch_device_pointer(base_a, stride_a, index, element_size,
+                                       &device_a) ||
+                 !batch_device_pointer(base_x, stride_x, index, element_size,
+                                       &device_x)))
+                return CUBLAS_STATUS_INVALID_VALUE;
+        }
+        status = dispatch(handle, trans, m, n, alpha,
+                          (const void *)(uintptr_t)device_a, lda,
+                          (const void *)(uintptr_t)device_x, incx, beta,
+                          (void *)(uintptr_t)device_y, incy, false,
+                          &batch_uses_inputs, &no_op);
+        if (status != CUBLAS_STATUS_SUCCESS)
+            return status;
+        if (index == 0) {
+            if (no_op)
+                return CUBLAS_STATUS_SUCCESS;
+            uses_inputs = batch_uses_inputs;
+        }
+    }
+
+    for (int index = 0; index < batch_count; ++index) {
+        CUdeviceptr device_a = base_a;
+        CUdeviceptr device_x = base_x;
+        CUdeviceptr device_y = base_y;
+
+        if (index > 0) {
+            if (!batch_device_pointer(base_y, stride_y, index, element_size,
+                                      &device_y))
+                return CUBLAS_STATUS_INVALID_VALUE;
+            if (uses_inputs &&
+                (!batch_device_pointer(base_a, stride_a, index, element_size,
+                                       &device_a) ||
+                 !batch_device_pointer(base_x, stride_x, index, element_size,
+                                       &device_x)))
+                return CUBLAS_STATUS_INVALID_VALUE;
+        }
+        status = dispatch(handle, trans, m, n, alpha,
+                          (const void *)(uintptr_t)device_a, lda,
+                          (const void *)(uintptr_t)device_x, incx, beta,
+                          (void *)(uintptr_t)device_y, incy, true, NULL, NULL);
+        if (status != CUBLAS_STATUS_SUCCESS)
+            return status;
+    }
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasSgemvStridedBatched(cublasHandle_t handle, cublasOperation_t trans,
+                          int m, int n, const float *alpha, const float *a,
+                          int lda, long long int stride_a, const float *x,
+                          int incx, long long int stride_x, const float *beta,
+                          float *y, int incy, long long int stride_y,
+                          int batch_count)
+{
+    return gemv_strided_batched_impl(handle, trans, m, n, alpha, a, lda,
+                                     stride_a, x, incx, stride_x, beta, y,
+                                     incy, stride_y, batch_count, sizeof(float),
+                                     gemv_f32_batch_dispatch);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasDgemvStridedBatched(cublasHandle_t handle, cublasOperation_t trans,
+                          int m, int n, const double *alpha, const double *a,
+                          int lda, long long int stride_a, const double *x,
+                          int incx, long long int stride_x, const double *beta,
+                          double *y, int incy, long long int stride_y,
+                          int batch_count)
+{
+    return gemv_strided_batched_impl(handle, trans, m, n, alpha, a, lda,
+                                     stride_a, x, incx, stride_x, beta, y,
+                                     incy, stride_y, batch_count, sizeof(double),
+                                     gemv_f64_batch_dispatch);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasCgemvStridedBatched(cublasHandle_t handle, cublasOperation_t trans,
+                          int m, int n, const cuComplex *alpha,
+                          const cuComplex *a, int lda, long long int stride_a,
+                          const cuComplex *x, int incx, long long int stride_x,
+                          const cuComplex *beta, cuComplex *y, int incy,
+                          long long int stride_y, int batch_count)
+{
+    return gemv_strided_batched_impl(handle, trans, m, n, alpha, a, lda,
+                                     stride_a, x, incx, stride_x, beta, y,
+                                     incy, stride_y, batch_count,
+                                     sizeof(cuComplex),
+                                     complex_gemv_c32_batch_dispatch);
+}
+
+CUBLASAPI cublasStatus_t CUBLASWINAPI
+cublasZgemvStridedBatched(cublasHandle_t handle, cublasOperation_t trans,
+                          int m, int n, const cuDoubleComplex *alpha,
+                          const cuDoubleComplex *a, int lda,
+                          long long int stride_a, const cuDoubleComplex *x,
+                          int incx, long long int stride_x,
+                          const cuDoubleComplex *beta, cuDoubleComplex *y,
+                          int incy, long long int stride_y, int batch_count)
+{
+    return gemv_strided_batched_impl(handle, trans, m, n, alpha, a, lda,
+                                     stride_a, x, incx, stride_x, beta, y,
+                                     incy, stride_y, batch_count,
+                                     sizeof(cuDoubleComplex),
+                                     complex_gemv_c64_batch_dispatch);
 }
 
 static cublasStatus_t

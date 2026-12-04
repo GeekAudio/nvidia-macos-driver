@@ -393,6 +393,7 @@ required_build_files=(
     cublas_reductions_double
     cublas_complex_dot_gpu
     cublas_complex_gemv_gpu
+    cublas_gemv_strided_batched_gpu
     cublas_trsm_typed_gpu
     cublas_lu_batched_gpu
     cublaslt_matmul
@@ -652,6 +653,7 @@ copy_source cuda/tests/cublas_reductions_double.c tests/cublas_reductions_double
 copy_source cuda/tests/cublas_complex_dot_gpu.c tests/cublas_complex_dot_gpu.c
 copy_source cuda/tests/cublas_complex_dot_abi.c tests/cublas_complex_dot_abi.c
 copy_source cuda/tests/cublas_complex_gemv_gpu.c tests/cublas_complex_gemv_gpu.c
+copy_source cuda/tests/cublas_gemv_strided_batched_gpu.c tests/cublas_gemv_strided_batched_gpu.c
 copy_source cuda/tests/cublas_trsm_typed_gpu.c tests/cublas_trsm_typed_gpu.c
 copy_source cuda/tests/cublas_trsm_typed_abi.c tests/cublas_trsm_typed_abi.c
 copy_source cuda/tests/cublas_trsm_typed_oracle.c tests/cublas_trsm_typed_oracle.c
@@ -3133,6 +3135,7 @@ From this extracted directory, run:
   ./bin/cublas_reductions_double
   ./bin/cublas_complex_dot_gpu
   ./bin/cublas_complex_gemv_gpu
+  ./bin/cublas_gemv_strided_batched_gpu
   ./bin/cublas_trsm_typed_gpu
   ./bin/cublas_lu_batched_gpu
   ./bin/cublas_dgemm_double_gpu
@@ -3781,9 +3784,11 @@ for relative_file in \
     bin/cublas_reductions_double \
     bin/cublas_complex_dot_gpu \
     bin/cublas_complex_gemv_gpu \
+    bin/cublas_gemv_strided_batched_gpu \
     bin/cublas_trsm_typed_gpu \
     bin/cublas_lu_batched_gpu \
     tests/cublas_complex_gemv_gpu.c \
+    tests/cublas_gemv_strided_batched_gpu.c \
     tests/cublas_trsm_typed_gpu.c \
     tests/cublas_trsm_typed_abi.c \
     tests/cublas_trsm_typed_oracle.c \

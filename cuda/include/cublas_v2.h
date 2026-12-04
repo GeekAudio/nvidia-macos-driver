@@ -274,6 +274,31 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasZgemv_v2(cublasHandle_t handle,
                                                      const cuDoubleComplex *beta,
                                                      cuDoubleComplex *y,
                                                      int incy);
+/* Strides are signed element offsets; CUDA 12.9 requires nonzero strides. */
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemvStridedBatched(
+    cublasHandle_t handle, cublasOperation_t trans, int m, int n,
+    const float *alpha, const float *a, int lda, long long int stride_a,
+    const float *x, int incx, long long int stride_x,
+    const float *beta, float *y, int incy, long long int stride_y,
+    int batch_count);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasDgemvStridedBatched(
+    cublasHandle_t handle, cublasOperation_t trans, int m, int n,
+    const double *alpha, const double *a, int lda, long long int stride_a,
+    const double *x, int incx, long long int stride_x,
+    const double *beta, double *y, int incy, long long int stride_y,
+    int batch_count);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasCgemvStridedBatched(
+    cublasHandle_t handle, cublasOperation_t trans, int m, int n,
+    const cuComplex *alpha, const cuComplex *a, int lda, long long int stride_a,
+    const cuComplex *x, int incx, long long int stride_x,
+    const cuComplex *beta, cuComplex *y, int incy, long long int stride_y,
+    int batch_count);
+CUBLASAPI cublasStatus_t CUBLASWINAPI cublasZgemvStridedBatched(
+    cublasHandle_t handle, cublasOperation_t trans, int m, int n,
+    const cuDoubleComplex *alpha, const cuDoubleComplex *a, int lda,
+    long long int stride_a, const cuDoubleComplex *x, int incx,
+    long long int stride_x, const cuDoubleComplex *beta,
+    cuDoubleComplex *y, int incy, long long int stride_y, int batch_count);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSdot_v2(cublasHandle_t handle,
                                                     int n,
                                                     const float *x,

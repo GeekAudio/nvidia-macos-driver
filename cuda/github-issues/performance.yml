@@ -1,0 +1,25 @@
+name: Inference performance
+description: Share a reproducible latency or throughput result or regression.
+title: "[Performance] "
+labels: [performance]
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: GPU and VRAM, macOS build, driver and inference release
+    validations:
+      required: true
+  - type: textarea
+    id: configuration
+    attributes:
+      label: Model, quantization and exact benchmark or inference command
+      description: Include context length, batch size, GPU layers, CUDA Graph setting, and the baseline version if applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Prompt processing, generation throughput and memory use
+      description: Include token counts, repeats and separately measured prefill and generation tokens per second.
+    validations:
+      required: true

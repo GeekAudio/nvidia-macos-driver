@@ -1,5 +1,9 @@
 # CUDA Compatibility Status
 
+The public runtime supports local LLM inference. This document records SDK
+development and API test coverage, including experimental training work.
+See [inference compatibility](INFERENCE-COMPATIBILITY.md) for release support.
+
 This report describes the experimental SDK in this directory. It is a narrow CUDA-compatible interface backed by the project's NVK Vulkan driver; it is not the NVIDIA CUDA Toolkit or a complete implementation of its APIs and libraries.
 
 The recorded hardware evidence is from an Intel x86-64 macOS 26.7.4 system with a GeForce RTX 3080 (`sm_86`). Other macOS releases, Apple Silicon, other GPU vendors, and other NVIDIA architectures have no result recorded here.

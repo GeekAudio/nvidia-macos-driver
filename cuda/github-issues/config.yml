@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GPU compatibility and validation status
+    url: https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/INFERENCE-COMPATIBILITY.md
+    about: Check validated boards and inference workloads.
+  - name: GPU porting and evidence collection
+    url: https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/GPU-EVIDENCE.md
+    about: Collect PCI, cubin, NVK and numerical test results before reporting a port.

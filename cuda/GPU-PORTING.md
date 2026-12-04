@@ -2,7 +2,7 @@
 
 [简体中文](#简体中文)
 
-This guide applies to NVIDIA boards on Intel x86-64 macOS. Hackintosh-cuda uses the macOS kernel driver and NVK Vulkan renderer to execute CUDA kernels. Use the [compatibility matrix](COMPATIBILITY.md) for the boards and workloads that have passed hardware tests.
+This guide applies to NVIDIA boards on Intel x86-64 macOS. Hackintosh-cuda uses the macOS kernel driver and NVK Vulkan renderer to execute CUDA kernels. See the [inference compatibility list](INFERENCE-COMPATIBILITY.md) for validated boards and workloads and the [evidence collection guide](GPU-EVIDENCE.md) for new board reports.
 
 ## Choose the porting scope
 
@@ -73,7 +73,7 @@ The RTX 4060 Ti is an Ada GPU with compute capability 8.9. Run the build command
 
 ## 简体中文
 
-本指南适用于 Intel x86-64 macOS 上的 NVIDIA 板卡。Hackintosh-cuda 通过 macOS 内核驱动和 NVK Vulkan 渲染器执行 CUDA kernel。已完成真机验证的板卡和工作负载见[兼容性矩阵](COMPATIBILITY.md)。
+本指南适用于 Intel x86-64 macOS 上的 NVIDIA 板卡。Hackintosh-cuda 通过 macOS 内核驱动和 NVK Vulkan 渲染器执行 CUDA kernel。已验证的板卡和工作负载见[推理兼容列表](INFERENCE-COMPATIBILITY.md)，新显卡测试和提交方法见[适配资料提取](GPU-EVIDENCE.md)。
 
 ### 选择移植路线
 

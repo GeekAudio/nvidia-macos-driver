@@ -15,7 +15,8 @@ if [[ $snapshot != "$commit" ]]; then
   git -C "$repo" merge-base --is-ancestor "$commit" "$snapshot" &&
     git -C "$repo" diff --quiet "$commit" "$snapshot" -- . \
       ':!cuda/HACKINTOSH-CUDE.md' ':!cuda/README.md' ':!cuda/COMPATIBILITY.md' \
-      ':!cuda/GPU-PORTING.md' ':!cuda/push-validated-sdk.sh' ||
+      ':!cuda/GPU-PORTING.md' ':!cuda/GPU-EVIDENCE.md' ':!cuda/INFERENCE-COMPATIBILITY.md' \
+      ':!cuda/github-issues/' ':!cuda/inference/' ':!cuda/push-validated-sdk.sh' ||
     fail 'Use the exact validated commit when CUDA build inputs change.'
 fi
 (
@@ -54,6 +55,9 @@ git -C "$repo" ls-tree -r "$snapshot" -- cuda/ LICENSE NOTICE .gitignore .gitatt
 readme=$(git -C "$repo" rev-parse --verify "$snapshot:cuda/HACKINTOSH-CUDE.md")
 index_git update-index --force-remove -- cuda/HACKINTOSH-CUDE.md
 index_git update-index --add --cacheinfo 100644 "$readme" README.md
+git -C "$repo" ls-tree -r "$snapshot" -- cuda/github-issues/ |
+  sed $'s|\tcuda/github-issues/|\t.github/ISSUE_TEMPLATE/|' |
+  index_git update-index --index-info
 tree=$(index_git write-tree)
 
 if [[ $tree == "$(git -C "$repo" rev-parse "$parent^{tree}")" && $previous == "$commit" ]]; then

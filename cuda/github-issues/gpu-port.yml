@@ -1,0 +1,38 @@
+name: GPU compatibility
+description: Report a new NVIDIA board or share its test results.
+title: "[GPU] "
+labels: [gpu-port]
+body:
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU model, VRAM and PCI IDs
+      placeholder: "GeForce RTX 4060 Ti 16 GB, 10de:2805"
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: macOS build, driver, NVK and SDK revisions
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Highest stage passed
+      options:
+        - GPU not detected
+        - GPU detected
+        - Cubin architecture and entry inspected
+        - NVK module and entry imported
+        - GPU numerical test passed
+        - Full model inference passed
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Commands, cubin target and SHA-256, plus results or the first error
+      description: Follow the GPU evidence guide. Omit credentials, device serials and user paths.
+    validations:
+      required: true

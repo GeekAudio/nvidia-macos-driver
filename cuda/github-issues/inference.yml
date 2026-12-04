@@ -1,0 +1,30 @@
+name: Inference failure
+description: Report an installation, device detection or model inference failure.
+title: "[Inference] "
+labels: [inference]
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: Release, macOS build, GPU and driver version
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Application, model and quantization
+      placeholder: "llama.cpp b12921, Qwen3-8B Q4_K_M"
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction command and expected result
+      description: Include install.sh or inference arguments where relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Actual result and first relevant log lines
+      description: Include the listed CUDA device and GPU layer count if available. Remove personal paths and credentials.
+    validations:
+      required: true

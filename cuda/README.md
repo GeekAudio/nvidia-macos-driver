@@ -1,5 +1,10 @@
 # NVK-backed CUDA Compatibility SDK for Intel macOS
 
+The project prioritizes local LLM inference, including GPU offload,
+correctness and inference throughput. See the [inference release guide](inference/README.md)
+and [supported configurations](INFERENCE-COMPATIBILITY.md). Training and fine-tuning
+are outside the release support scope. Their source and tests remain experimental.
+
 This experimental SDK lets native x86-64 macOS programs call a limited CUDA-compatible C API and run compatible NVIDIA `sm_86` cubins on the installed NVK driver. It builds host libraries with Apple Clang. It is not the NVIDIA CUDA Toolkit, and an API symbol in the headers does not imply support for the full CUDA API.
 
 See [COMPATIBILITY.md](COMPATIBILITY.md) for the implemented API ranges, hardware evidence, and current validation limits.

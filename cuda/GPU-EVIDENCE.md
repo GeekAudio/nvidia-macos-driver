@@ -95,12 +95,18 @@ linker fixture accepted both native Ada samples. The
 confirmed module import and entry resolution on an RTX 4060 Ti 8 GB (`10de:2803`).
 With the installed 3.0.5 renderer, `vector_add` passed and the Gist sample
 failed at `vkCreateCuModuleNVX`. With the bundled renderer (`f1bf426d`), both passed.
-Numerical execution and model inference remain to be tested on that card.
+A [follow-up run](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409619281)
+explicitly selected the bundled NVK renderer. Both file and memory loads of
+`vector_add` passed numerical and guard checks for 1, 64, 65, and 4099 elements.
+Model inference remains to be tested on that card.
 
 Extract the inference archive to a separate directory and set the renderer
 path for the test process. A card in the compatibility test stage can use
 this procedure without installing the inference package or changing the
-system renderer. Record the hash and import results using each renderer.
+system renderer. Record the hash and import results using each renderer. For
+the system-renderer control, explicitly point `CUDA_VK_ICD_LIBRARY` to
+`/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib`. An unpacked SDK with a
+bundled renderer uses it by default.
 
 ```sh
 make -C cuda build/vector_add build/cubin_elf_test
@@ -207,10 +213,16 @@ SHA-256 为 `5d4d5d648b75a859ad0d8346c7c98749d8e230a464fab1fe077b8604a27d0d01`�
 [社区真机 A/B 测试](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409338540)
 还确认了 RTX 4060 Ti 8 GB（`10de:2803`）的模块导入和入口解析。系统 3.0.5
 渲染器可导入 `vector_add`，Gist 样本在 `vkCreateCuModuleNVX` 失败。
-包内 NVK（`f1bf426d`）两个样本都通过。仍需在该卡上验证数值执行和整模型推理。
+包内 NVK（`f1bf426d`）两个样本都通过。
+[后续执行测试](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7409619281)
+明确指定了包内 NVK，两种加载方式均通过 `vector_add` 的 1、64、65、4099 元素数值与边界检查。
+整模型推理仍待验证。
 
 将推理包解压到单独目录，在测试进程中指定渲染器路径。尚在兼容验证阶段的显卡可以直接运行
 这些命令，无需安装推理包或替换系统渲染器。分别记录每个渲染器的哈希和导入结果。
+做系统渲染器对照时，应将 `CUDA_VK_ICD_LIBRARY` 明确指向
+`/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib`。
+随包提供渲染器时，解压后的 SDK 默认会使用包内渲染器。
 
 ```sh
 make -C cuda build/vector_add build/cubin_elf_test

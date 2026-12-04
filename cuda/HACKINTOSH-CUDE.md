@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="cuda/inference/assets/hackintosh-cuda-logo.png" width="120" alt="Hackintosh-cuda logo">
+  <img src="cuda/inference/assets/hackintosh-cuda-mark.png" width="112" alt="Hackintosh-cuda logo">
 </p>
 
 <h1 align="center">Hackintosh-cuda</h1>
@@ -27,14 +27,6 @@ documented in the [archive](cuda/experiments/README.md).
 The verified application is llama.cpp. Other GGUF models, quantizations, and
 context sizes require testing on the intended configuration. Ollama requires
 separate CUDA backend validation. See the [compatibility details](cuda/INFERENCE-COMPATIBILITY.md).
-
-### CUDA in System Information
-
-An RTX 3080 system showing Metal 4 and CUDA 12.9 as the compatibility interface.
-
-<a href="cuda/inference/assets/rtx3080-system-information.png">
-  <img src="cuda/inference/assets/rtx3080-system-information.png" width="620" alt="macOS System Information showing NVIDIA GeForce RTX 3080, Metal 4, and CUDA compatibility interface 12.9">
-</a>
 
 ## Install and run
 
@@ -69,8 +61,6 @@ GGUF 模型推理、显卡兼容和推理性能。项目不做模型训练和微
 
 已验证的应用为 llama.cpp。其他 GGUF 模型、量化格式和上下文长度需按配置验证，
 Ollama 需要单独验证 CUDA 后端。详见[兼容性说明](cuda/INFERENCE-COMPATIBILITY.md)。
-
-RTX 3080 的[系统信息截图](#cuda-in-system-information)显示 Metal 4 和 CUDA 12.9（兼容接口）。
 
 ### 安装与运行
 

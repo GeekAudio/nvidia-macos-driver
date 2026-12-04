@@ -186,11 +186,15 @@ static int run_driver_module(uint8_t *ptx, size_t ptx_size, bool use_linker)
     if (use_linker) {
         void *cubin = NULL;
         size_t cubin_size = 0;
-        DRIVER_CHECK(cuLinkCreate(1, jit_options, jit_values, &link));
+        DRIVER_CHECK(cuLinkCreate(sizeof(jit_options) / sizeof(jit_options[0]),
+                                  jit_options, jit_values, &link));
         DRIVER_CHECK(cuLinkAddData(link, CU_JIT_INPUT_PTX, ptx, ptx_size + 1,
                                    "vector_add.ptx", 0, NULL, NULL));
         DRIVER_CHECK(cuLinkComplete(link, &cubin, &cubin_size));
         if (!cubin || !cubin_size)
+            goto cleanup;
+        if (!verify_info_log(info, INFO_LOG_CAPACITY, (uintptr_t)jit_values[4],
+                             true, "Driver linker"))
             goto cleanup;
         linked_snapshot = malloc(cubin_size);
         if (!linked_snapshot)
@@ -228,7 +232,7 @@ static int run_driver_module(uint8_t *ptx, size_t ptx_size, bool use_linker)
     DRIVER_CHECK(cuMemcpyDtoH_v2(host_output, device_output,
                                  sizeof(host_output)));
     if (!verify_output(host_a, host_b, host_output,
-                       use_linker ? "cuLinkCreate debug-info"
+                       use_linker ? "cuLinkCreate debug+line-info"
                                   : "cuModuleLoadDataEx debug+line-info"))
         goto cleanup;
     succeeded = 1;

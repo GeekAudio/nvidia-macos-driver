@@ -348,6 +348,9 @@ static CUresult parse_create_options(unsigned int count,
         case CU_JIT_GENERATE_DEBUG_INFO:
             parsed->compile_options.generate_debug_info = value != 0;
             break;
+        case CU_JIT_GENERATE_LINE_INFO:
+            parsed->compile_options.generate_line_info = value != 0;
+            break;
         case CU_JIT_MAX_REGISTERS:
             if (value > UINT32_MAX)
                 return CUDA_ERROR_INVALID_VALUE;

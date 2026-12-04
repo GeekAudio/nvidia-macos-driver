@@ -388,14 +388,18 @@ static CUmodule load_driver_data(const void *image, const char *route)
     CU(cuModuleLoadDataEx(&module, image,
                           (unsigned)(sizeof(options) / sizeof(options[0])),
                           options, values));
-    info_log[sizeof(info_log) - 1u] = '\0';
-    error_log[sizeof(error_log) - 1u] = '\0';
-    if (error_log[0] || !strstr(info_log, "Loaded CUDA module")) {
-        fprintf(stderr, "%s returned unexpected load logs (info='%s', error='%s')\n",
-                route, info_log, error_log);
+    const size_t length = strnlen(info_log, sizeof(info_log));
+    const int compiler_log = length < sizeof(info_log) &&
+                             strncmp(info_log, "ptxas ", 6) == 0;
+    const int cubin_log = length < sizeof(info_log) &&
+                          strcmp(info_log, "Loaded CUDA module.") == 0;
+    if (error_log[0] || (uintptr_t)values[3] != 0 ||
+        (uintptr_t)values[1] != length + 1 || (!compiler_log && !cubin_log)) {
+        fprintf(stderr, "%s returned unexpected load log contents or sizes\n", route);
         exit(EXIT_FAILURE);
     }
-    printf("PASS Driver cuModuleLoadDataEx logs (%s): %s\n", route, info_log);
+    printf("PASS Driver cuModuleLoadDataEx logs (%s): %s\n",
+           route, compiler_log ? "PTX compiler" : "precompiled cubin");
     return module;
 }
 

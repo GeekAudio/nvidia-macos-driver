@@ -90,12 +90,18 @@ static void load_with_logs(const void *data, CUresult expected)
     if (result != expected)
         fprintf(stderr, "module load returned %d, expected %d (%s)\n", result, expected, error);
     assert(result == expected);
+    const size_t info_length = strnlen(info, sizeof(info));
+    assert(info_length < sizeof(info));
+    assert((uintptr_t)values[3] == (info_length ? info_length + 1 : 0));
     if (result == CUDA_SUCCESS) {
         assert(module == &test_module && import_count == old_count + 1);
-        assert(!error[0] && (uintptr_t)values[1] == 0 && strstr(info, "Loaded CUDA module"));
+        assert(!error[0] && (uintptr_t)values[1] == 0);
+        assert(expect_native ? strcmp(info, "Loaded CUDA module.") == 0
+                             : strncmp(info, "ptxas ", 6) == 0);
     } else {
         assert(!module && import_count == old_count);
-        assert(error[0] && (uintptr_t)values[1] == strlen(error) + 1 && !info[0]);
+        assert(error[0] && (uintptr_t)values[1] == strlen(error) + 1);
+        assert(result == CUDA_ERROR_INVALID_PTX || !info[0]);
     }
     if (result == CUDA_ERROR_JIT_COMPILER_NOT_FOUND)
         assert(strstr(error, "NVK_CUDA_NVJITLINK"));

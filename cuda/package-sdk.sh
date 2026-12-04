@@ -488,6 +488,8 @@ required_build_files=(
     stream_events
     cuda_graph
     stream_capture_dependencies_cpu
+    stream_capture_to_graph_cpu
+    stream_capture_to_graph_rtx
     stream_capture_dependencies_resolver
     cuda_graph_clone
     cuda_graph_child
@@ -516,6 +518,7 @@ required_build_files=(
     cufft_rank3_cpu
     cufft_plan3d_abi
     cufft_plan3d_c2c_gpu
+    cufft_estimate_cpu
     cudnn_op_tensor
     cudnn_tensor_utilities
     curand_philox
@@ -934,6 +937,8 @@ copy_source cuda/kernels/rebuild-legacy-argument-sizes.sh cuda/kernels/rebuild-l
 copy_source cuda/tests/stream_events.cu tests/stream_events.cu
 copy_source cuda/tests/cuda_graph.c tests/cuda_graph.c
 copy_source cuda/tests/stream_capture_dependencies_cpu.c tests/stream_capture_dependencies_cpu.c
+copy_source cuda/tests/stream_capture_to_graph_cpu.c tests/stream_capture_to_graph_cpu.c
+copy_source cuda/tests/stream_capture_to_graph_rtx.c tests/stream_capture_to_graph_rtx.c
 copy_source cuda/tests/stream_capture_dependencies_resolver.c tests/stream_capture_dependencies_resolver.c
 copy_source cuda/tests/stream_capture_dependencies_subset_abi.c tests/stream_capture_dependencies_subset_abi.c
 copy_source cuda/tests/stream_capture_dependencies_official_abi.c tests/stream_capture_dependencies_official_abi.c
@@ -983,6 +988,7 @@ copy_source cuda/stream_metadata_ids.h cuda/stream_metadata_ids.h
 copy_source cuda/init_coordinator.h cuda/init_coordinator.h
 copy_source cuda/tests/cuda_user_object_host.c tests/cuda_user_object_host.c
 copy_source cuda/tests/cuda_graph_user_object_host.c tests/cuda_graph_user_object_host.c
+copy_source cuda/tests/cuda_graph_add_kernel_runtime_host.c tests/cuda_graph_add_kernel_runtime_host.c
 copy_source cuda/tests/cuda_user_object_abi.c tests/cuda_user_object_abi.c
 copy_source cuda/tests/cuda_user_object_runtime_abi.c tests/cuda_user_object_runtime_abi.c
 copy_source cuda/tests/cuda_user_object_runtime_local_abi.cpp tests/cuda_user_object_runtime_local_abi.cpp
@@ -1014,7 +1020,10 @@ copy_source cuda/tests/fft_xt_workarea.c tests/fft_xt_workarea.c
 copy_source cuda/tests/cufft_library_metadata.c tests/cufft_library_metadata.c
 copy_source cuda/cufft_rank3_internal.c cuda/cufft_rank3_internal.c
 copy_source cuda/cufft_rank3_internal.h cuda/cufft_rank3_internal.h
+copy_source cuda/cufft_estimate_internal.c cuda/cufft_estimate_internal.c
+copy_source cuda/cufft_estimate_internal.h cuda/cufft_estimate_internal.h
 copy_source cuda/tests/cufft_rank3_cpu.c tests/cufft_rank3_cpu.c
+copy_source cuda/tests/cufft_estimate_cpu.c tests/cufft_estimate_cpu.c
 copy_source cuda/tests/cufft_plan3d_abi.c tests/cufft_plan3d_abi.c
 copy_source cuda/tests/cufft_plan3d_c2c_gpu.c tests/cufft_plan3d_c2c_gpu.c
 copy_source cuda/tests/cufft_plan_many64_abi.c tests/cufft_plan_many64_abi.c
@@ -3151,6 +3160,8 @@ From this extracted directory, run:
   ./bin/stream_events
   ./bin/cuda_graph ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/stream_capture_dependencies_cpu
+  ./bin/stream_capture_to_graph_cpu
+  ./bin/stream_capture_to_graph_rtx ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/stream_capture_dependencies_resolver
   ./bin/cuda_graph_clone ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_graph_child ./cuda/kernels/vector_add.sm_86.cubin
@@ -3226,6 +3237,7 @@ From this extracted directory, run:
   ./bin/cufft_rank3_cpu
   ./bin/cufft_plan3d_abi
   ./bin/cufft_plan3d_c2c_gpu
+  ./bin/cufft_estimate_cpu
   ./bin/cudnn_op_tensor
   ./bin/cudnn_tensor_utilities
   ./bin/cudnn_metadata
@@ -3823,6 +3835,8 @@ for relative_file in \
     bin/runtime_graph_dependencies \
     bin/cuda_graph \
     bin/stream_capture_dependencies_cpu \
+    bin/stream_capture_to_graph_cpu \
+    bin/stream_capture_to_graph_rtx \
     bin/stream_capture_dependencies_resolver \
     bin/cuda_graph_clone \
     bin/cuda_graph_child \
@@ -4362,6 +4376,8 @@ for relative_file in \
     tests/runtime_graph_dependencies.c \
     tests/cuda_graph.c \
     tests/stream_capture_dependencies_cpu.c \
+    tests/stream_capture_to_graph_cpu.c \
+    tests/stream_capture_to_graph_rtx.c \
     tests/stream_capture_dependencies_resolver.c \
     tests/stream_capture_dependencies_subset_abi.c \
     tests/stream_capture_dependencies_official_abi.c \
@@ -4392,6 +4408,7 @@ for relative_file in \
     cuda/init_coordinator.h \
     tests/cuda_user_object_host.c \
     tests/cuda_graph_user_object_host.c \
+    tests/cuda_graph_add_kernel_runtime_host.c \
     tests/cuda_user_object_abi.c \
     tests/cuda_user_object_runtime_abi.c \
     tests/cuda_user_object_runtime_local_abi.cpp \
@@ -4694,13 +4711,17 @@ for relative_file in \
     bin/cufft_rank3_cpu \
     bin/cufft_plan3d_abi \
     bin/cufft_plan3d_c2c_gpu \
+    bin/cufft_estimate_cpu \
     tests/fft_double.c \
     tests/fft_plan_many.c \
     tests/fft_xt_workarea.c \
     tests/cufft_library_metadata.c \
     cuda/cufft_rank3_internal.c \
     cuda/cufft_rank3_internal.h \
+    cuda/cufft_estimate_internal.c \
+    cuda/cufft_estimate_internal.h \
     tests/cufft_rank3_cpu.c \
+    tests/cufft_estimate_cpu.c \
     tests/cufft_plan3d_abi.c \
     tests/cufft_plan3d_c2c_gpu.c \
     tests/cufft_plan_many64_abi.c \

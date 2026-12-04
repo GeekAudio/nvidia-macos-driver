@@ -8,11 +8,17 @@
 #ifdef cuGraphExecKernelNodeSetParams
 #undef cuGraphExecKernelNodeSetParams
 #endif
+#ifdef cuGraphAddKernelNode
+#undef cuGraphAddKernelNode
+#endif
 
 /* CUDA 12.9 redirects the unversioned source name to v2 and does not declare
  * the legacy export by its unversioned name. This fixture checks that export. */
 extern CUresult cuGraphExecKernelNodeSetParams(
     CUgraphExec, CUgraphNode, const CUDA_KERNEL_NODE_PARAMS_v1 *);
+extern CUresult cuGraphAddKernelNode(
+    CUgraphNode *, CUgraph, const CUgraphNode *, size_t,
+    const CUDA_KERNEL_NODE_PARAMS_v1 *);
 
 #define CHECK_DRIVER(call, expected) do { \
     CUresult actual_ = (call); \
@@ -41,6 +47,84 @@ extern CUresult cuGraphExecKernelNodeSetParams(
 } while (0)
 
 enum { Threads = 64 };
+
+static void test_explicit_kernel_nodes(const char *vector_cubin)
+{
+    enum { A, B, First, Second, Third, Guard, Count };
+    uint32_t host[Count] = {3, 4, 0, 0, 0, 0xdeadbeef};
+    uint32_t *device = NULL;
+    CHECK_RUNTIME(cudaMalloc((void **)&device, sizeof(host)));
+    CHECK_RUNTIME(cudaMemcpy(device, host, sizeof(host), cudaMemcpyHostToDevice));
+
+    CUlibrary driver_library = NULL;
+    CUkernel driver_kernel = NULL;
+    CUfunction function = NULL;
+    CHECK_DRIVER(cuLibraryLoadFromFile(&driver_library, vector_cubin,
+                                      NULL, NULL, 0, NULL, NULL, 0), CUDA_SUCCESS);
+    CHECK_DRIVER(cuLibraryGetKernel(&driver_kernel, driver_library, "vector_add"),
+                 CUDA_SUCCESS);
+    CHECK_DRIVER(cuKernelGetFunction(&function, driver_kernel), CUDA_SUCCESS);
+    cudaLibrary_t runtime_library = NULL;
+    cudaKernel_t runtime_kernel = NULL;
+    CHECK_RUNTIME(cudaLibraryLoadFromFile(&runtime_library, vector_cubin,
+                                           NULL, NULL, 0, NULL, NULL, 0));
+    CHECK_RUNTIME(cudaLibraryGetKernel(&runtime_kernel, runtime_library, "vector_add"));
+
+    cudaGraph_t graph = NULL;
+    cudaGraphNode_t first = NULL, second = NULL, third = NULL;
+    CHECK_RUNTIME(cudaGraphCreate(&graph, 0));
+    CUdeviceptr left = (CUdeviceptr)(uintptr_t)&device[A];
+    CUdeviceptr right = (CUdeviceptr)(uintptr_t)&device[B];
+    CUdeviceptr output = (CUdeviceptr)(uintptr_t)&device[First];
+    unsigned int length = 1;
+    void *arguments[] = {&left, &right, &output, &length};
+    const CUDA_KERNEL_NODE_PARAMS_v1 legacy = {
+        .func = function, .gridDimX = 1, .gridDimY = 1, .gridDimZ = 1,
+        .blockDimX = Threads, .blockDimY = 1, .blockDimZ = 1,
+        .kernelParams = arguments
+    };
+    CHECK_DRIVER(cuGraphAddKernelNode(&first, graph, NULL, 0, &legacy),
+                 CUDA_SUCCESS);
+    left = output;
+    output = (CUdeviceptr)(uintptr_t)&device[Second];
+    const CUDA_KERNEL_NODE_PARAMS_v2 modern = {
+        .kern = driver_kernel, .gridDimX = 1, .gridDimY = 1, .gridDimZ = 1,
+        .blockDimX = Threads, .blockDimY = 1, .blockDimZ = 1,
+        .kernelParams = arguments
+    };
+    CHECK_DRIVER(cuGraphAddKernelNode_v2(&second, graph, &first, 1, &modern),
+                 CUDA_SUCCESS);
+    left = output;
+    output = (CUdeviceptr)(uintptr_t)&device[Third];
+    const struct cudaKernelNodeParams runtime = {
+        .func = runtime_kernel, .gridDim = {1, 1, 1}, .blockDim = {Threads, 1, 1},
+        .kernelParams = arguments
+    };
+    CHECK_RUNTIME(cudaGraphAddKernelNode(&third, graph, &second, 1, &runtime));
+    length = 0;
+    left = right = output = 0;
+
+    cudaGraphExec_t exec = NULL;
+    cudaStream_t stream = NULL;
+    CHECK_RUNTIME(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CHECK_RUNTIME(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+    CHECK_RUNTIME(cudaGraphDestroy(graph));
+    for (unsigned int replay = 0; replay < 2; ++replay) {
+        host[A] += replay;
+        CHECK_RUNTIME(cudaMemcpy(device, host, sizeof(host), cudaMemcpyHostToDevice));
+        CHECK_RUNTIME(cudaGraphLaunch(exec, stream));
+        CHECK_RUNTIME(cudaStreamSynchronize(stream));
+        CHECK_RUNTIME(cudaMemcpy(host, device, sizeof(host), cudaMemcpyDeviceToHost));
+        ASSERT(host[First] == 7 + replay && host[Second] == 11 + replay);
+        ASSERT(host[Third] == 15 + replay && host[Guard] == 0xdeadbeef);
+    }
+    CHECK_RUNTIME(cudaGraphExecDestroy(exec));
+    CHECK_RUNTIME(cudaStreamDestroy(stream));
+    CHECK_RUNTIME(cudaLibraryUnload(runtime_library));
+    CHECK_DRIVER(cuLibraryUnload(driver_library), CUDA_SUCCESS);
+    CHECK_RUNTIME(cudaFree(device));
+    puts("PASS explicit Driver v1/v2 and Runtime kernel nodes, argument copies, dependencies and guarded replay");
+}
 
 typedef struct {
     CUdeviceptr output;
@@ -556,7 +640,9 @@ int main(int argc, char **argv)
         cudaFree(device_b1);
     if (device_a)
         cudaFree(device_a);
-    if (passed)
+    if (passed) {
         test_function_replacement(argv[1], argv[2]);
+        test_explicit_kernel_nodes(argv[1]);
+    }
     return passed ? 0 : 1;
 }

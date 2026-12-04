@@ -14,6 +14,11 @@ typedef cudaError_t (CUDARTAPI *RuntimeUpdateV1)(cudaStream_t, cudaGraphNode_t *
 typedef cudaError_t (CUDARTAPI *RuntimeUpdateV2)(cudaStream_t, cudaGraphNode_t *,
                                                  const cudaGraphEdgeData *,
                                                  size_t, unsigned int);
+typedef CUresult (CUDAAPI *DriverBeginCaptureToGraph)(CUstream, CUgraph,
+    const CUgraphNode *, const CUgraphEdgeData *, size_t, CUstreamCaptureMode);
+typedef cudaError_t (CUDARTAPI *RuntimeBeginCaptureToGraph)(cudaStream_t, cudaGraph_t,
+    const cudaGraphNode_t *, const cudaGraphEdgeData *, size_t,
+    enum cudaStreamCaptureMode);
 
 _Static_assert(__builtin_types_compatible_p(PFN_cuStreamUpdateCaptureDependencies_v11030,
                                             DriverUpdateV1),
@@ -39,3 +44,15 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(&cudaStreamUpdateCaptureD
 _Static_assert(__builtin_types_compatible_p(__typeof__(&cudaStreamUpdateCaptureDependencies_v2),
                                             RuntimeUpdateV2),
                "official Runtime v2 declaration changed");
+_Static_assert(__builtin_types_compatible_p(PFN_cuStreamBeginCaptureToGraph_v12030,
+                                            DriverBeginCaptureToGraph),
+               "official Driver capture-to-graph typedef changed");
+_Static_assert(__builtin_types_compatible_p(PFN_cuStreamBeginCaptureToGraph_v12030_ptsz,
+                                            DriverBeginCaptureToGraph),
+               "official Driver capture-to-graph PTDS typedef changed");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&cuStreamBeginCaptureToGraph),
+                                            DriverBeginCaptureToGraph),
+               "official Driver capture-to-graph declaration changed");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&cudaStreamBeginCaptureToGraph),
+                                            RuntimeBeginCaptureToGraph),
+               "official Runtime capture-to-graph declaration changed");

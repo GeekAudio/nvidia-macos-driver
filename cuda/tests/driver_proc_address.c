@@ -11,6 +11,10 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef cuGraphAddKernelNode
+#undef cuGraphAddKernelNode
+#endif
+
 static void check(int condition, const char *operation)
 {
     if (!condition) {
@@ -227,6 +231,25 @@ static void check_graph_dependency_entrypoints(void)
           "versioned graph dependent-node query ABI");
 }
 
+static void check_graph_kernel_node_entrypoints(void)
+{
+    BIND(add_legacy, cuGraphAddKernelNode, "cuGraphAddKernelNode", 10000, 0);
+    BIND(add_before_v2, cuGraphAddKernelNode, "cuGraphAddKernelNode", 11040, 0);
+    BIND(add_v2, cuGraphAddKernelNode_v2, "cuGraphAddKernelNode", 12000, 0);
+    check((void *)add_legacy == (void *)cuGraphAddKernelNode &&
+          (void *)add_before_v2 == (void *)cuGraphAddKernelNode,
+          "legacy CUDA 10 graph kernel-node ABI selection");
+    check((void *)add_v2 == (void *)cuGraphAddKernelNode_v2,
+          "CUDA 12 CUkernel graph kernel-node ABI selection");
+    check(resolve("cuGraphAddKernelNode_v2", 12000, 0) ==
+              (void *)cuGraphAddKernelNode_v2,
+          "explicit CUDA 12 graph kernel-node symbol");
+    check_missing("cuGraphAddKernelNode", 9999,
+                  CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);
+    check_missing("cuGraphAddKernelNode_v2", 11999,
+                  CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);
+}
+
 static void check_event_timing(CUevent disabled)
 {
     BIND(elapsed, cuEventElapsedTime, "cuEventElapsedTime", 12070, 0);
@@ -349,6 +372,7 @@ int main(int argc, char **argv)
     OK(legacy("cuInit", &address, 11030, 0));
     check(address == (void *)cuInit, "four-argument resolver success");
     check_graph_dependency_entrypoints();
+    check_graph_kernel_node_entrypoints();
     check_library_resolver_entries();
     typedef CUresult (*ModernLookup)(const char *, void **, int, uint64_t,
                                      CUdriverProcAddressQueryResult *);

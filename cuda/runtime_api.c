@@ -1335,6 +1335,17 @@ cudaError_t CUDARTAPI cudaStreamBeginCapture(cudaStream_t stream, enum cudaStrea
     DRIVER_GRAPH_CALL(cuStreamBeginCapture_v2(stream, (CUstreamCaptureMode)mode));
 }
 
+cudaError_t CUDARTAPI cudaStreamBeginCaptureToGraph(
+    cudaStream_t stream, cudaGraph_t graph, const cudaGraphNode_t *dependencies,
+    const cudaGraphEdgeData *dependency_data, size_t count,
+    enum cudaStreamCaptureMode mode)
+{
+    DRIVER_GRAPH_CALL(cuStreamBeginCaptureToGraph(
+        stream, graph, dependencies,
+        (const CUgraphEdgeData *)dependency_data, count,
+        (CUstreamCaptureMode)mode));
+}
+
 cudaError_t CUDARTAPI cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t *graph)
 {
     DRIVER_GRAPH_CALL(cuStreamEndCapture(stream, graph));
@@ -1446,6 +1457,57 @@ cudaError_t CUDARTAPI cudaGraphChildGraphNodeGetGraph(
     cudaGraphNode_t node, cudaGraph_t *child_graph)
 {
     DRIVER_GRAPH_CALL(cuGraphChildGraphNodeGetGraph(node, child_graph));
+}
+
+struct RuntimeGraphKernelNodeAdd {
+    cudaGraphNode_t *node;
+    cudaGraph_t graph;
+    const cudaGraphNode_t *dependencies;
+    size_t count;
+    struct cudaKernelNodeParams params;
+};
+
+static cudaError_t add_runtime_graph_kernel_node(CUfunction function,
+                                                 void *opaque)
+{
+    struct RuntimeGraphKernelNodeAdd *operation = opaque;
+    const struct cudaKernelNodeParams *params = &operation->params;
+    const CUDA_KERNEL_NODE_PARAMS_v2 driver_params = {
+        .func = function,
+        .gridDimX = params->gridDim.x,
+        .gridDimY = params->gridDim.y,
+        .gridDimZ = params->gridDim.z,
+        .blockDimX = params->blockDim.x,
+        .blockDimY = params->blockDim.y,
+        .blockDimZ = params->blockDim.z,
+        .sharedMemBytes = params->sharedMemBytes,
+        .kernelParams = params->kernelParams,
+        .extra = params->extra,
+        .kern = NULL,
+        .ctx = NULL
+    };
+    return from_driver(cuGraphAddKernelNode_v2(
+        operation->node, operation->graph, operation->dependencies,
+        operation->count, &driver_params));
+}
+
+cudaError_t CUDARTAPI cudaGraphAddKernelNode(
+    cudaGraphNode_t *node, cudaGraph_t graph,
+    const cudaGraphNode_t *dependencies, size_t count,
+    const struct cudaKernelNodeParams *candidate)
+{
+    if (!candidate)
+        return remember_error(cudaErrorInvalidValue);
+    struct RuntimeGraphKernelNodeAdd operation = {
+        .node = node,
+        .graph = graph,
+        .dependencies = dependencies,
+        .count = count
+    };
+    memcpy(&operation.params, candidate, sizeof(operation.params));
+    return nvkCudaRuntimeWithFunction(operation.params.func,
+                                      add_runtime_graph_kernel_node,
+                                      &operation);
 }
 
 cudaError_t CUDARTAPI cudaGraphAddEmptyNode(cudaGraphNode_t *node, cudaGraph_t graph,
@@ -1864,6 +1926,16 @@ cudaError_t CUDARTAPI cudaStreamWaitEvent_ptsz(cudaStream_t stream, cudaEvent_t 
 cudaError_t CUDARTAPI cudaStreamBeginCapture_ptsz(cudaStream_t stream, enum cudaStreamCaptureMode mode)
 {
     return cudaStreamBeginCapture(stream ? stream : cudaStreamPerThread, mode);
+}
+
+cudaError_t CUDARTAPI cudaStreamBeginCaptureToGraph_ptsz(
+    cudaStream_t stream, cudaGraph_t graph, const cudaGraphNode_t *dependencies,
+    const cudaGraphEdgeData *dependency_data, size_t count,
+    enum cudaStreamCaptureMode mode)
+{
+    return cudaStreamBeginCaptureToGraph(
+        stream ? stream : cudaStreamPerThread, graph, dependencies,
+        dependency_data, count, mode);
 }
 
 cudaError_t CUDARTAPI cudaStreamEndCapture_ptsz(cudaStream_t stream, cudaGraph_t *graph)

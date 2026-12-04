@@ -29,6 +29,30 @@ static void check_runtime(const char *symbol, unsigned int version,
 
 int main(void)
 {
+    check_driver("cuStreamBeginCaptureToGraph", 12029,
+                 CU_GET_PROC_ADDRESS_DEFAULT, NULL,
+                 CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);
+    check_driver("cuStreamBeginCaptureToGraph", 12030,
+                 CU_GET_PROC_ADDRESS_DEFAULT,
+                 (void *)cuStreamBeginCaptureToGraph,
+                 CU_GET_PROC_ADDRESS_SUCCESS);
+    check_driver("cuStreamBeginCaptureToGraph", 12030,
+                 CU_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM,
+                 (void *)cuStreamBeginCaptureToGraph_ptsz,
+                 CU_GET_PROC_ADDRESS_SUCCESS);
+
+    check_runtime("cuStreamBeginCaptureToGraph", 12029,
+                  cudaEnableDefault, NULL,
+                  cudaDriverEntryPointVersionNotSufficent);
+    check_runtime("cuStreamBeginCaptureToGraph", 12030,
+                  cudaEnableDefault,
+                  (void *)cuStreamBeginCaptureToGraph,
+                  cudaDriverEntryPointSuccess);
+    check_runtime("cuStreamBeginCaptureToGraph", 12030,
+                  cudaEnablePerThreadDefaultStream,
+                  (void *)cuStreamBeginCaptureToGraph_ptsz,
+                  cudaDriverEntryPointSuccess);
+
     check_driver("cuStreamUpdateCaptureDependencies", 11029,
                  CU_GET_PROC_ADDRESS_DEFAULT, NULL,
                  CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);

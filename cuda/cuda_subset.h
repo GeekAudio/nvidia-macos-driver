@@ -690,6 +690,12 @@ CUresult cuStreamGetCtx_v2(CUstream stream,
 CUresult cuStreamWaitEvent(CUstream stream, CUevent event, unsigned int flags);
 
 CUresult cuStreamBeginCapture_v2(CUstream stream, CUstreamCaptureMode mode);
+CUresult cuStreamBeginCaptureToGraph(CUstream stream, CUgraph graph,
+    const CUgraphNode *dependencies, const CUgraphEdgeData *dependencyData,
+    size_t numDependencies, CUstreamCaptureMode mode);
+CUresult cuStreamBeginCaptureToGraph_ptsz(CUstream stream, CUgraph graph,
+    const CUgraphNode *dependencies, const CUgraphEdgeData *dependencyData,
+    size_t numDependencies, CUstreamCaptureMode mode);
 CUresult cuStreamUpdateCaptureDependencies(CUstream stream,
     CUgraphNode *dependencies, size_t numDependencies, unsigned int flags);
 CUresult cuStreamUpdateCaptureDependencies_v2(CUstream stream,
@@ -714,6 +720,12 @@ CUresult cuGraphNodeFindInClone(CUgraphNode *clone_node,
 CUresult cuGraphAddChildGraphNode(CUgraphNode *out, CUgraph graph,
                                   const CUgraphNode *dependencies, size_t count,
                                   CUgraph child_graph);
+CUresult cuGraphAddKernelNode(CUgraphNode *out, CUgraph graph,
+                              const CUgraphNode *dependencies, size_t count,
+                              const CUDA_KERNEL_NODE_PARAMS_v1 *params);
+CUresult cuGraphAddKernelNode_v2(CUgraphNode *out, CUgraph graph,
+                                 const CUgraphNode *dependencies, size_t count,
+                                 const CUDA_KERNEL_NODE_PARAMS_v2 *params);
 CUresult cuGraphChildGraphNodeGetGraph(CUgraphNode node, CUgraph *child_graph);
 CUresult cuGraphAddMemAllocNode(CUgraphNode *out, CUgraph graph,
                                 const CUgraphNode *dependencies, size_t count,
@@ -809,6 +821,7 @@ CUresult cuUserObjectRelease(CUuserObject object, unsigned int count);
 #define cuStreamBeginCapture cuStreamBeginCapture_v2
 #define cuStreamGetCaptureInfo cuStreamGetCaptureInfo_v2
 #define cuGraphInstantiate cuGraphInstantiateWithFlags
+#define cuGraphAddKernelNode cuGraphAddKernelNode_v2
 #define cuGraphExecKernelNodeSetParams cuGraphExecKernelNodeSetParams_v2
 #define cuGraphExecUpdate cuGraphExecUpdate_v2
 #endif

@@ -17,6 +17,76 @@ static inline bool same_edge_data(const CUgraphEdgeData *left,
     return memcmp(left, right, sizeof(*left)) == 0;
 }
 
+static inline bool nvk_capture_edge_data_valid_for_source(
+    CUgraphNodeType source_type, const CUgraphEdgeData *data)
+{
+    if (!data)
+        return true;
+    for (size_t i = 0; i < sizeof(data->reserved); ++i)
+        if (data->reserved[i])
+            return false;
+    if (data->to_port != CU_GRAPH_KERNEL_NODE_PORT_DEFAULT ||
+        data->type > CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC)
+        return false;
+    if (data->type == CU_GRAPH_DEPENDENCY_TYPE_DEFAULT)
+        return data->from_port == CU_GRAPH_KERNEL_NODE_PORT_DEFAULT;
+    return source_type == CU_GRAPH_NODE_TYPE_KERNEL &&
+           (data->from_port == CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC ||
+            data->from_port == CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER);
+}
+
+typedef bool (*NVKCaptureNodeTypeLookup)(void *context, CUgraphNode node,
+                                         CUgraphNodeType *type_out);
+
+static inline CUresult nvk_capture_graph_dependencies_build(
+    NVKCaptureNodeTypeLookup lookup, void *context,
+    const CUgraphNode *incoming_nodes, const CUgraphEdgeData *incoming_data,
+    size_t incoming_count, CUgraphNode **out_nodes,
+    CUgraphEdgeData **out_data)
+{
+    if (!out_nodes || !out_data)
+        return CUDA_ERROR_INVALID_VALUE;
+    *out_nodes = NULL;
+    *out_data = NULL;
+    if (incoming_count && (!lookup || !incoming_nodes))
+        return CUDA_ERROR_INVALID_VALUE;
+    if (incoming_count > SIZE_MAX / sizeof(**out_nodes) ||
+        incoming_count > SIZE_MAX / sizeof(**out_data))
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    if (!incoming_count)
+        return CUDA_SUCCESS;
+
+    CUgraphNode *nodes = malloc(incoming_count * sizeof(*nodes));
+    CUgraphEdgeData *data = calloc(incoming_count, sizeof(*data));
+    if (!nodes || !data) {
+        free(nodes);
+        free(data);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    for (size_t i = 0; i < incoming_count; ++i) {
+        CUgraphNodeType source_type;
+        if (!lookup(context, incoming_nodes[i], &source_type) ||
+            !nvk_capture_edge_data_valid_for_source(
+                source_type, incoming_data ? &incoming_data[i] : NULL)) {
+            free(nodes);
+            free(data);
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        for (size_t j = 0; j < i; ++j)
+            if (nodes[j] == incoming_nodes[i]) {
+                free(nodes);
+                free(data);
+                return CUDA_ERROR_INVALID_VALUE;
+            }
+        nodes[i] = incoming_nodes[i];
+        if (incoming_data)
+            data[i] = incoming_data[i];
+    }
+    *out_nodes = nodes;
+    *out_data = data;
+    return CUDA_SUCCESS;
+}
+
 static inline CUresult nvk_capture_dependencies_build(
     const CUgraphNode *current_nodes, const CUgraphEdgeData *current_data,
     size_t current_count, const CUgraphNode *incoming_nodes,

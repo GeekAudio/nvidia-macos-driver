@@ -3,6 +3,7 @@
 #include "include/cufft.h"
 #include "include/cufftXt.h"
 #include "cufft_rank3_internal.h"
+#include "cufft_estimate_internal.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -282,14 +283,7 @@ static cufftResult require_owner(void)
 
 static bool valid_length(int length)
 {
-    if (length <= 0)
-        return false;
-    unsigned int value = (unsigned int)length;
-    const bool power_of_two = (value & (value - 1u)) == 0;
-    /* int nx is the public limit. Its largest representable power of two is
-     * 2^30; actual plans are further bounded by uint32 kernel indexing and
-     * the device allocations below. */
-    return power_of_two || value <= CUFFT_MAX_FALLBACK_LENGTH;
+    return nvk_cufft_valid_length(length);
 }
 
 static cufftResult checked_transform_geometry(int length, int batch,
@@ -298,22 +292,9 @@ static cufftResult checked_transform_geometry(int length, int batch,
                                                size_t *complex_bytes_out,
                                                size_t *real_bytes_out)
 {
-    if (length <= 0 || batch <= 0 || !valid_length(length))
-        return CUFFT_INVALID_SIZE;
-    uint64_t elements = (uint64_t)(unsigned int)length *
-                        (uint64_t)(unsigned int)batch;
-    const size_t complex_element_bytes = double_precision
-        ? sizeof(cufftDoubleComplex) : sizeof(cufftComplex);
-    const size_t real_element_bytes = double_precision
-        ? sizeof(cufftDoubleReal) : sizeof(cufftReal);
-    if (elements > UINT32_MAX ||
-        elements > SIZE_MAX / complex_element_bytes ||
-        elements > SIZE_MAX / real_element_bytes)
-        return CUFFT_INVALID_SIZE;
-    *elements_out = (uint32_t)elements;
-    *complex_bytes_out = (size_t)elements * complex_element_bytes;
-    *real_bytes_out = (size_t)elements * real_element_bytes;
-    return CUFFT_SUCCESS;
+    return nvk_cufft_checked_transform_geometry(
+        length, batch, double_precision, elements_out, complex_bytes_out,
+        real_bytes_out);
 }
 
 static struct nvk_cufft_plan *find_plan(cufftHandle id)
@@ -465,30 +446,16 @@ static bool real_transform_type(cufftType type)
 
 static cufftResult calculate_work_area_size(struct nvk_cufft_plan *plan)
 {
-    const bool complex_transform =
-        plan->type == CUFFT_C2C || plan->type == CUFFT_Z2Z;
-    const bool unit_complex = complex_transform &&
-        ((plan->rank == 1 && plan->length == 1) ||
-         (plan->rank == 2 && plan->dimensions[0] == 1 &&
-          plan->dimensions[1] == 1) ||
-         (plan->rank == 3 && plan->dimensions[0] == 1 &&
-          plan->dimensions[1] == 1 && plan->dimensions[2] == 1));
-    if (unit_complex) {
-        plan->work_area_size = 0;
-        return CUFFT_SUCCESS;
+    int dimensions[3] = {plan->length, 0, 0};
+    if (plan->rank >= 2) {
+        dimensions[0] = plan->dimensions[0];
+        dimensions[1] = plan->dimensions[1];
     }
-
-    const size_t complex_buffers = plan->rank >= 2 ? 3u : 2u;
-    if (plan->complex_bytes > SIZE_MAX / complex_buffers)
-        return CUFFT_INVALID_SIZE;
-    size_t bytes = plan->complex_bytes * complex_buffers;
-    if (real_transform_type(plan->type)) {
-        if (plan->real_bytes > SIZE_MAX - bytes)
-            return CUFFT_INVALID_SIZE;
-        bytes += plan->real_bytes;
-    }
-    plan->work_area_size = bytes;
-    return CUFFT_SUCCESS;
+    if (plan->rank == 3)
+        dimensions[2] = plan->dimensions[2];
+    return nvk_cufft_work_area_size(
+        plan->rank, dimensions, plan->type, plan->complex_bytes,
+        plan->real_bytes, &plan->work_area_size);
 }
 
 static void free_owned_scratch(struct nvk_cufft_plan *plan)
@@ -1407,37 +1374,20 @@ static cufftResult plan_2d_internal(cufftHandle *plan_out, int nx, int ny,
         type != CUFFT_R2C && type != CUFFT_C2R &&
         type != CUFFT_D2Z && type != CUFFT_Z2D)
         return CUFFT_INVALID_TYPE;
-    if (!valid_length(nx) || !valid_length(ny))
-        return CUFFT_INVALID_SIZE;
-    if (batch <= 0)
-        return CUFFT_INVALID_SIZE;
-
-    const uint64_t matrix_elements = (uint64_t)(unsigned int)nx *
-                                    (uint64_t)(unsigned int)ny;
-    if (matrix_elements > UINT32_MAX / (uint64_t)(unsigned int)batch)
-        return CUFFT_INVALID_SIZE;
-    const uint64_t elements = matrix_elements * (uint64_t)(unsigned int)batch;
-    const uint64_t row_batch = (uint64_t)(unsigned int)nx *
-                               (uint64_t)(unsigned int)batch;
-    const uint64_t column_batch = (uint64_t)(unsigned int)ny *
-                                  (uint64_t)(unsigned int)batch;
-    if (elements > UINT32_MAX || row_batch > INT_MAX ||
-        column_batch > INT_MAX)
-        return CUFFT_INVALID_SIZE;
-
-    uint32_t checked_elements = 0;
-    size_t complex_bytes = 0;
-    size_t real_bytes = 0;
     const bool double_precision = type == CUFFT_Z2Z ||
                                   type == CUFFT_D2Z ||
                                   type == CUFFT_Z2D;
-    cufftResult status = checked_transform_geometry(
-        nx, (int)column_batch, double_precision, &checked_elements,
-        &complex_bytes, &real_bytes);
-    if (status != CUFFT_SUCCESS || checked_elements != elements)
-        return status != CUFFT_SUCCESS ? status : CUFFT_INVALID_SIZE;
+    const int dimensions[2] = {nx, ny};
+    struct nvk_cufft_estimate_geometry geometry;
+    cufftResult status = nvk_cufft_rank2_geometry(
+        dimensions, batch, double_precision, &geometry);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    const size_t complex_bytes = geometry.complex_bytes;
+    const size_t real_bytes = geometry.real_bytes;
+    const int column_batch = geometry.axis_batches[0];
 
-    status = plan_1d_internal(plan_out, nx, type, (int)column_batch,
+    status = plan_1d_internal(plan_out, nx, type, column_batch,
                               auto_allocate);
     if (status != CUFFT_SUCCESS)
         return status;
@@ -1692,18 +1642,37 @@ cufftResult CUFFTAPI cufftPlan3d(cufftHandle *plan_out,
     return plan_3d_internal(plan_out, nx, ny, nz, type, 1, true);
 }
 
+cufftResult CUFFTAPI cufftEstimate1d(int nx, cufftType type, int batch,
+                                     size_t *work_size)
+{
+    return nvk_cufft_estimate_many(1, &nx, NULL, 1, 1, NULL, 1, 1,
+                                   type, batch, work_size);
+}
+
+cufftResult CUFFTAPI cufftEstimate2d(int nx, int ny, cufftType type,
+                                     size_t *work_size)
+{
+    const int dimensions[2] = {nx, ny};
+    return nvk_cufft_estimate_many(2, dimensions, NULL, 1, 1, NULL, 1, 1,
+                                   type, 1, work_size);
+}
+
 cufftResult CUFFTAPI cufftEstimate3d(int nx, int ny, int nz, cufftType type,
                                      size_t *work_size)
 {
-    if (!work_size)
-        return CUFFT_INVALID_VALUE;
-    *work_size = 0;
     const int dimensions[3] = {nx, ny, nz};
-    struct nvk_cufft_rank3_geometry geometry;
-    cufftResult status = check_rank3_geometry(dimensions, type, 1, &geometry);
-    if (status == CUFFT_SUCCESS)
-        *work_size = geometry.work_area_bytes;
-    return status;
+    return nvk_cufft_estimate_many(3, dimensions, NULL, 1, 1, NULL, 1, 1,
+                                   type, 1, work_size);
+}
+
+cufftResult CUFFTAPI cufftEstimateMany(
+    int rank, int *dimensions, int *input_embed, int input_stride,
+    int input_distance, int *output_embed, int output_stride,
+    int output_distance, cufftType type, int batch, size_t *work_size)
+{
+    return nvk_cufft_estimate_many(
+        rank, dimensions, input_embed, input_stride, input_distance,
+        output_embed, output_stride, output_distance, type, batch, work_size);
 }
 
 static cufftResult plan_many_internal(

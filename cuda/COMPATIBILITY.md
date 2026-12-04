@@ -66,8 +66,11 @@ against a CPU DFT. [Planning and query test](tests/cufft_plan_many64_gpu.c)
 The packed rank-3 FP32 complex path supports `cufftPlan3d`,
 `cufftMakePlan3d`, the size queries, and `cufftXtMakePlanMany`. It uses
 three one-dimensional passes and device-side axis permutations.
-`cufftEstimate3d` reports the required work area without initializing
-the GPU. The RTX 3080 regression compares a 2×3×4 transform and packed
+`cufftEstimate1d`, `cufftEstimate2d`, `cufftEstimate3d`, and `cufftEstimateMany`
+report workspace for the SDK's supported geometry without initializing the
+GPU. The CPU fixture covers packed layouts, rank-1 strides, default embeddings,
+and overflow. [Estimator regression](tests/cufft_estimate_cpu.c)
+The RTX 3080 regression compares a 2×3×4 transform and packed
 batches to a CPU DFT, checks caller workspace guards, and replays plans
 created by the dedicated and Xt APIs through CUDA Graph.
 [Rank-3 RTX regression](tests/cufft_plan3d_c2c_gpu.c) ·
@@ -261,6 +264,19 @@ dependencies, edge annotations, and nodes with no incoming edges. The Driver
 and Runtime root queries reflect dependency removal and restoration, and
 support count-only and bounded array queries.
 [Root and fill regression](tests/cuda_graph_memset_nodes.c)
+
+Capture can append kernels and fills to an existing graph using Driver or
+Runtime `StreamBeginCaptureToGraph`. The supplied dependencies are used as
+the initial capture frontier. The RTX 3080 regression checks repeated capture,
+the returned graph handle, and execution after destroying the source graph.
+[Capture-to-graph regression](tests/stream_capture_to_graph_rtx.c)
+
+Driver `cuGraphAddKernelNode` and `_v2` and Runtime `cudaGraphAddKernelNode`
+add nodes from a kernel argument array. Node creation snapshots the arguments.
+The RTX 3080 test chains a legacy Driver node, a v2 Driver library kernel,
+and a Runtime library kernel, then verifies guarded results across replays.
+Packed `extra` argument buffers are outside the supported node-creation path.
+[Kernel-node regression](tests/cuda_graph_exec_kernel_params.c)
 
 Kernel node queries report
 the supported cluster, cooperative launch and priority attributes. The Driver

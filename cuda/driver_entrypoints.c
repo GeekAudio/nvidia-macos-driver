@@ -179,6 +179,13 @@ CUresult cuStreamBeginCapture_v2_ptsz(CUstream stream, CUstreamCaptureMode mode)
 {
     return cuStreamBeginCapture_v2(per_thread(stream), mode);
 }
+CUresult cuStreamBeginCaptureToGraph_ptsz(CUstream stream, CUgraph graph,
+    const CUgraphNode *dependencies, const CUgraphEdgeData *dependency_data,
+    size_t count, CUstreamCaptureMode mode)
+{
+    return cuStreamBeginCaptureToGraph(per_thread(stream), graph, dependencies,
+                                       dependency_data, count, mode);
+}
 CUresult cuStreamEndCapture_ptsz(CUstream stream, CUgraph *graph)
 {
     return cuStreamEndCapture(per_thread(stream), graph);
@@ -347,6 +354,8 @@ static const Entry entries[] = {
     API(cuGraphReleaseUserObject, 11030),
     API(cuGraphNodeFindInClone, 10000),
     API(cuGraphAddChildGraphNode, 10000),
+    API(cuGraphAddKernelNode, 10000),
+    VERSIONED(cuGraphAddKernelNode, cuGraphAddKernelNode_v2, 12000),
     API(cuGraphChildGraphNodeGetGraph, 10000),
     API(cuGraphDebugDotPrint, 11030),
     API(cuGraphExecDestroy, 10000),
@@ -483,6 +492,8 @@ static const Entry entries[] = {
     API(cuPointerGetAttribute, 4000),
     STREAM(cuStreamBeginCapture, cuStreamBeginCapture, 10000, cuStreamBeginCapture_ptsz),
     STREAM(cuStreamBeginCapture, cuStreamBeginCapture_v2, 10010, cuStreamBeginCapture_v2_ptsz),
+    STREAM(cuStreamBeginCaptureToGraph, cuStreamBeginCaptureToGraph, 12030,
+           cuStreamBeginCaptureToGraph_ptsz),
     API(cuStreamCreate, 2000),
     API(cuStreamCreateWithPriority, 5050),
     VERSIONED(cuStreamDestroy, cuStreamDestroy_v2, 4000),

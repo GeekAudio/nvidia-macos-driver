@@ -54,6 +54,7 @@ NVRTC_LTO_EMIT_DIR ?=
 NVJITLINK_LTO_DIR ?=
 OFFICIAL_CUDA_12_9_INCLUDE ?=
 OFFICIAL_CUDA_12_9_NVCC_INCLUDE ?=
+OFFICIAL_CUDA_12_9_CCCL_INCLUDE ?=
 VECTOR = $(OUT)/vector_add
 GEMM = $(OUT)/matmul
 CLANG_HOST_STUB = $(OUT)/clang_host_stub.o
@@ -175,13 +176,13 @@ ZSTD_SOURCES = $(wildcard $(ZSTD_DIR)/common/*.c $(ZSTD_DIR)/decompress/*.c)
 ZSTD_HEADERS = $(wildcard $(ZSTD_DIR)/*.h $(ZSTD_DIR)/common/*.h $(ZSTD_DIR)/decompress/*.h)
 ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libcurand.dylib $(OUT)/libcusparse.dylib $(OUT)/libcusolver.dylib $(OUT)/libnvvm.dylib $(OUT)/libnvrtc.dylib $(OUT)/libnvJitLink.dylib
 
-.PHONY: all test test-user-object-host test-graph-user-object-host test-user-object-abi test-user-object-runtime-abi test-device-reset test-driver-proc-address test-cudnn-pooling test-cudnn-norm test-cudnn-norm-frontend test-cudnn-norm-backward test-cudnn-norm-backward-frontend test-cudnn-sdpa test-cudnn-sdpa-frontend test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-cublas-geqrf-batched test-cublas-gels-batched test-cusolver-lu test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
+.PHONY: all test test-user-object-host test-graph-user-object-host test-graph-add-kernel-runtime-host test-user-object-abi test-user-object-runtime-abi test-device-reset test-driver-proc-address test-cudnn-pooling test-cudnn-norm test-cudnn-norm-frontend test-cudnn-norm-backward test-cudnn-norm-backward-frontend test-cudnn-sdpa test-cudnn-sdpa-frontend test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-cublas-geqrf-batched test-cublas-gels-batched test-cusolver-lu test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 .PHONY: test-context-thread-state-host test-cusparse-bsrsv2 test-cusparse-bsrsv2-static
 .PHONY: test-stream-metadata-host test-stream-metadata-gpu test-stream-metadata-gpu-ptds
 .PHONY: test-stream-capture-dependencies-host test-stream-capture-dependencies-abi
 .PHONY: test-backend-fence-wait-host
 .PHONY: test-cufft-thread-safety-host
-.PHONY: test-cufft-rank3-cpu
+.PHONY: test-cufft-rank3-cpu test-cufft-estimate-cpu
 .PHONY: test-cusolver-host-registry-threads
 .PHONY: test-cusparse-host-threads
 .PHONY: test-cusparse-bsrsm2-static
@@ -196,12 +197,13 @@ ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(O
 all: $(OUT)/cufft_library_metadata
 all: $(OUT)/cufft_plan_many64_abi $(OUT)/cufft_plan_many64_gpu $(OUT)/driver_module_introspection
 all: $(OUT)/cufft_rank3_cpu $(OUT)/cufft_plan3d_abi $(OUT)/cufft_plan3d_c2c_gpu
+all: $(OUT)/cufft_estimate_cpu
 all: $(OUT)/stream_metadata_identity_gpu $(OUT)/stream_metadata_identity_gpu_ptds
 all: $(OUT)/cuda_jit_flags_gpu $(OUT)/driver_link_max_registers_gpu $(OUT)/cudnn_batchnorm_training_mixed_gpu
 all: $(OUT)/pitched_memset $(OUT)/pitched_memset_ptds
 all: $(OUT)/driver_memset_16_32 $(OUT)/driver_memset_16_32_ptds
 all: $(OUT)/cuda_graph_memset_nodes
-all: $(OUT)/stream_capture_dependencies_cpu $(OUT)/stream_capture_dependencies_resolver
+all: $(OUT)/stream_capture_dependencies_cpu $(OUT)/stream_capture_to_graph_cpu $(OUT)/stream_capture_to_graph_rtx $(OUT)/stream_capture_dependencies_resolver
 all: $(OUT)/driver_copy2d $(OUT)/driver_copy2d_ptds $(OUT)/cusolver_potri $(OUT)/cublas_reductions_double $(OUT)/nvrtc_pch_artifact $(OUT)/cusolver_ormqr $(OUT)/driver_copy3d $(OUT)/driver_copy3d_ptds $(OUT)/cublas_vectors_double $(OUT)/cusparse_spsv $(OUT)/cusparse_spgemm $(OUT)/fft_plan_many $(OUT)/cudnn_tensor_utilities $(OUT)/cublas_reductions $(OUT)/cusolver_orgqr $(OUT)/cublas_vectors $(OUT)/cusparse_coo $(OUT)/fft_double $(OUT)/cudnn_op_tensor $(OUT)/cusolver_qr $(OUT)/nvrtc_extended_abi $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds $(OUT)/curand_philox
 all: $(OUT)/cusolver_gesvd_gpu
 all: $(OUT)/cusolver_complex_gesvd_gpu
@@ -302,17 +304,17 @@ $(DNN): $(FFT) $(DNN_BACKWARD_FFT_KERNEL) Makefile $(DNN_SOURCES) $(DNN_HEADERS)
 	    -Wl,-install_name,@rpath/libcudnn_nvk.dylib '-Wl,-exported_symbol,_cudnn*' \
 	    $(DNN_SOURCES) $(LOCAL_LINK) -lcufft_nvk -lcublas_nvk -lnvrtc_nvk -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
-$(FFT): Makefile cufft_api.c cufft_rank3_internal.c cufft_rank3_internal.h kernels/cufft/fft32_abi.h kernels/cufft/fft64_abi.h include/cufft.h include/cufftXt.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
+$(FFT): Makefile cufft_api.c cufft_rank3_internal.c cufft_rank3_internal.h cufft_estimate_internal.c cufft_estimate_internal.h kernels/cufft/fft32_abi.h kernels/cufft/fft64_abi.h include/cufft.h include/cufftXt.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcufft_nvk.dylib '-Wl,-exported_symbol,_cufft*' \
-	    cufft_api.c cufft_rank3_internal.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
+	    cufft_api.c cufft_rank3_internal.c cufft_estimate_internal.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
 $(OUT)/libcufft.dylib: $(FFT)
 	ln -sfn libcufft_nvk.dylib "$@"
 
-$(OUT)/cufft_thread_safety_host: tests/cufft_thread_safety_host.c cufft_api.c cufft_rank3_internal.c cufft_rank3_internal.h include/cufft.h include/cufftXt.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB) | $(OUT)
+$(OUT)/cufft_thread_safety_host: tests/cufft_thread_safety_host.c cufft_api.c cufft_rank3_internal.c cufft_rank3_internal.h cufft_estimate_internal.c cufft_estimate_internal.h include/cufft.h include/cufftXt.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude -I. -pthread \
-	    -ffunction-sections -fdata-sections cufft_api.c cufft_rank3_internal.c \
+	    -ffunction-sections -fdata-sections cufft_api.c cufft_rank3_internal.c cufft_estimate_internal.c \
 	    tests/cufft_thread_safety_host.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk \
 	    $(LDFLAGS) -Wl,-dead_strip -o "$@"
 
@@ -720,6 +722,14 @@ $(OUT)/cuda_graph_user_object_host: tests/cuda_graph_user_object_host.c runtime_
 test-graph-user-object-host: $(OUT)/cuda_graph_user_object_host
 	"$(OUT)/cuda_graph_user_object_host"
 
+$(OUT)/cuda_graph_add_kernel_runtime_host: tests/cuda_graph_add_kernel_runtime_host.c runtime_api.c runtime_internal.h include/cuda_runtime_api.h cuda_subset.h | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude -I. \
+	    -ffunction-sections -fdata-sections tests/cuda_graph_add_kernel_runtime_host.c runtime_api.c \
+	    -Wl,-dead_strip $(LDFLAGS) -o "$@"
+
+test-graph-add-kernel-runtime-host: $(OUT)/cuda_graph_add_kernel_runtime_host
+	"$(OUT)/cuda_graph_add_kernel_runtime_host"
+
 $(OUT)/cuda_user_object_abi_host: tests/cuda_user_object_abi.c cuda_subset.h include/cuda.h $(LIB) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcuda_nvk $(LDFLAGS) -o "$@"
@@ -830,7 +840,7 @@ $(OUT)/cufft_library_metadata: tests/cufft_library_metadata.c include/cufft.h in
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcufft $(LDFLAGS) -o "$@"
 
-$(OUT)/cufft_plan_many64_abi $(OUT)/cufft_plan3d_abi: $(OUT)/%: tests/%.c include/cufft.h $(OUT)/libcufft.dylib
+$(OUT)/cufft_plan_many64_abi $(OUT)/cufft_plan3d_abi $(OUT)/cufft_estimate_cpu: $(OUT)/%: tests/%.c include/cufft.h $(OUT)/libcufft.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcufft $(LDFLAGS) -o "$@"
 
@@ -840,6 +850,9 @@ $(OUT)/cufft_rank3_cpu: tests/cufft_rank3_cpu.c cufft_rank3_internal.c cufft_ran
 
 test-cufft-rank3-cpu: $(OUT)/cufft_rank3_cpu
 	"$(OUT)/cufft_rank3_cpu"
+
+test-cufft-estimate-cpu: $(OUT)/cufft_estimate_cpu
+	"$(OUT)/cufft_estimate_cpu"
 
 $(OUT)/fft_plan_many $(OUT)/fft_xt_workarea $(OUT)/cufft_plan_many64_gpu $(OUT)/cufft_plan3d_c2c_gpu: $(OUT)/%: tests/%.c include/cufft.h include/cufftXt.h include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(OUT)/libcufft.dylib $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
@@ -1365,12 +1378,16 @@ test-stream-metadata-host:
 $(OUT)/stream_capture_dependencies_cpu: tests/stream_capture_dependencies_cpu.c stream_capture_dependencies_internal.h cuda_subset.h | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. "$<" $(LDFLAGS) -o "$@"
 
+$(OUT)/stream_capture_to_graph_cpu: tests/stream_capture_to_graph_cpu.c stream_capture_dependencies_internal.h cuda_subset.h | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. "$<" $(LDFLAGS) -o "$@"
+
 $(OUT)/stream_capture_dependencies_resolver: tests/stream_capture_dependencies_resolver.c cuda_subset.h include/cuda_runtime_api.h $(RUNTIME) $(LIB) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. "$<" \
 	    $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
-test-stream-capture-dependencies-host: $(OUT)/stream_capture_dependencies_cpu $(OUT)/stream_capture_dependencies_resolver
+test-stream-capture-dependencies-host: $(OUT)/stream_capture_dependencies_cpu $(OUT)/stream_capture_to_graph_cpu $(OUT)/stream_capture_dependencies_resolver
 	"$(OUT)/stream_capture_dependencies_cpu"
+	"$(OUT)/stream_capture_to_graph_cpu"
 	"$(OUT)/stream_capture_dependencies_resolver"
 	$(CC) $(CPPFLAGS) -std=c11 $(WARNINGS) -I. -fsyntax-only tests/stream_capture_dependencies_subset_abi.c
 	$(CC) $(CPPFLAGS) -std=c11 $(WARNINGS) -I. -fsyntax-only \
@@ -1378,14 +1395,28 @@ test-stream-capture-dependencies-host: $(OUT)/stream_capture_dependencies_cpu $(
 
 test-stream-capture-dependencies-abi:
 	@test -f "$(OFFICIAL_CUDA_12_9_INCLUDE)/cuda.h" && \
-	    test -f "$(OFFICIAL_CUDA_12_9_NVCC_INCLUDE)/crt/host_defines.h" || \
-	    { echo "Set OFFICIAL_CUDA_12_9_INCLUDE and OFFICIAL_CUDA_12_9_NVCC_INCLUDE to the CUDA 12.9 headers"; exit 2; }
+	    test -f "$(OFFICIAL_CUDA_12_9_NVCC_INCLUDE)/crt/host_defines.h" && \
+	    test -f "$(OFFICIAL_CUDA_12_9_CCCL_INCLUDE)/cuda/__cccl_config" || \
+	    { echo "Set OFFICIAL_CUDA_12_9_INCLUDE, OFFICIAL_CUDA_12_9_NVCC_INCLUDE and OFFICIAL_CUDA_12_9_CCCL_INCLUDE to the CUDA 12.9 headers"; exit 2; }
 	$(CC) $(CPPFLAGS) -std=c11 $(WARNINGS) -fsyntax-only \
-	    -isystem "$(OFFICIAL_CUDA_12_9_INCLUDE)" -isystem "$(OFFICIAL_CUDA_12_9_NVCC_INCLUDE)" \
+	    -isystem "$(OFFICIAL_CUDA_12_9_INCLUDE)" -isystem "$(OFFICIAL_CUDA_12_9_NVCC_INCLUDE)" -isystem "$(OFFICIAL_CUDA_12_9_CCCL_INCLUDE)" \
 	    tests/stream_capture_dependencies_official_abi.c
 	$(CC) $(CPPFLAGS) -std=c11 $(WARNINGS) -fsyntax-only -D__CUDA_API_PER_THREAD_DEFAULT_STREAM \
-	    -isystem "$(OFFICIAL_CUDA_12_9_INCLUDE)" -isystem "$(OFFICIAL_CUDA_12_9_NVCC_INCLUDE)" \
+	    -isystem "$(OFFICIAL_CUDA_12_9_INCLUDE)" -isystem "$(OFFICIAL_CUDA_12_9_NVCC_INCLUDE)" -isystem "$(OFFICIAL_CUDA_12_9_CCCL_INCLUDE)" \
 	    tests/stream_capture_dependencies_official_abi.c
+	$(CC) $(CPPFLAGS) -std=c11 $(WARNINGS) -fsyntax-only \
+	    -isystem "$(OFFICIAL_CUDA_12_9_INCLUDE)" -isystem "$(OFFICIAL_CUDA_12_9_NVCC_INCLUDE)" -isystem "$(OFFICIAL_CUDA_12_9_CCCL_INCLUDE)" \
+	    tests/stream_capture_to_graph_rtx.c
+	$(CC) $(CPPFLAGS) -std=c11 $(WARNINGS) -fsyntax-only -D__CUDA_API_PER_THREAD_DEFAULT_STREAM \
+	    -isystem "$(OFFICIAL_CUDA_12_9_INCLUDE)" -isystem "$(OFFICIAL_CUDA_12_9_NVCC_INCLUDE)" -isystem "$(OFFICIAL_CUDA_12_9_CCCL_INCLUDE)" \
+	    tests/stream_capture_to_graph_rtx.c
+
+$(OUT)/stream_capture_to_graph_rtx: tests/stream_capture_to_graph_rtx.c include/cuda.h include/cuda_runtime_api.h $(RUNTIME) $(LIB) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
+
+.PHONY: build-stream-capture-to-graph-rtx
+build-stream-capture-to-graph-rtx: $(OUT)/stream_capture_to_graph_rtx
 
 test-backend-fence-wait-host:
 	CC="$(CC)" VULKAN_HEADERS="$(VULKAN_HEADERS)" sh tests/run_backend_fence_wait_host.sh
@@ -1393,8 +1424,10 @@ test-backend-fence-wait-host:
 test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap test-init-coordinator-host test-context-thread-state-host test-backend-fence-wait-host test-cufft-thread-safety-host
 test: test-cusolver-host-registry-threads test-cusparse-host-threads test-cublaslt-registry-host test-cublas-threading-host
 test: test-stream-metadata-host test-stream-capture-dependencies-host test-cufft-rank3-cpu
+test: test-graph-add-kernel-runtime-host
 	"$(OUT)/device_reset" "$(KERNEL)"
 	"$(OUT)/driver_proc_address" "$(KERNEL)"
+	"$(OUT)/stream_capture_to_graph_rtx" "$(KERNEL)"
 	"$(OUT)/stream_metadata_identity_gpu"
 	"$(OUT)/stream_metadata_identity_gpu_ptds"
 	"$(OUT)/driver_library" "$(KERNEL)" --lazy
@@ -1582,6 +1615,7 @@ test: test-stream-metadata-host test-stream-capture-dependencies-host test-cufft
 	"$(OUT)/cufft_plan_many64_abi"
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/cufft_plan_many64_gpu"
 	"$(OUT)/cufft_plan3d_abi"
+	"$(OUT)/cufft_estimate_cpu"
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_86.cubin)" "$(OUT)/cufft_plan3d_c2c_gpu"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_ACTIVATION_CUBIN="$(abspath $(DNN_ACTIVATION_KERNEL))" "$(OUT)/library_streams"
 

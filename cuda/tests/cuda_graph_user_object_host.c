@@ -4,12 +4,23 @@
 
 #include <pthread.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
+
+#ifdef cuGraphAddKernelNode
+#undef cuGraphAddKernelNode
+#endif
 
 static CUcontext fixture_context = (CUcontext)(uintptr_t)0x5a;
 static uintptr_t next_handle = 0x100;
 static uint64_t fixture_submission;
 static cudaError_t fixture_runtime_last_error;
+static CUfunction fixture_kernel_function = (CUfunction)(uintptr_t)0x5f00;
+static CUkernel fixture_kernel = (CUkernel)(uintptr_t)0x5f01;
+static int fixture_kernel_identity;
+static unsigned int fixture_kernel_launches;
+static uint32_t fixture_kernel_value0;
+static uint64_t fixture_kernel_value1;
 
 typedef struct {
     pthread_mutex_t lock;
@@ -307,6 +318,116 @@ static int test_runtime_user_object_wrappers(void)
     return passed;
 }
 
+static int test_graph_add_kernel_node(void)
+{
+    int passed = 1;
+    CUgraph graph = NULL;
+    CUgraphExec executable = NULL;
+    CUgraphNode node = NULL;
+    const uint32_t original0 = UINT32_C(0x1234abcd);
+    const uint64_t original1 = UINT64_C(0x0123456789abcdef);
+    uint32_t value0 = original0;
+    uint64_t value1 = original1;
+    void *arguments[] = { &value0, &value1 };
+    const CUDA_KERNEL_NODE_PARAMS_v1 params = {
+        .func = fixture_kernel_function,
+        .gridDimX = 2, .gridDimY = 3, .gridDimZ = 1,
+        .blockDimX = 4, .blockDimY = 5, .blockDimZ = 6,
+        .kernelParams = arguments
+    };
+    passed &= check(cuGraphCreate(&graph, 0) == CUDA_SUCCESS,
+                    "create graph for explicit kernel node");
+    passed &= check(cuGraphAddKernelNode(&node, graph, NULL, 0, &params) ==
+                        CUDA_SUCCESS && node != NULL,
+                    "Driver v1 adds function-backed kernel node");
+    value0 = 0;
+    value1 = 0;
+    CUgraphNodeType type = CU_GRAPH_NODE_TYPE_EMPTY;
+    passed &= check(cuGraphNodeGetType(node, &type) == CUDA_SUCCESS &&
+                        type == CU_GRAPH_NODE_TYPE_KERNEL,
+                    "Driver kernel node has kernel type");
+    size_t node_count = 0;
+    passed &= check(cuGraphGetNodes(graph, NULL, &node_count) == CUDA_SUCCESS &&
+                        node_count == 1,
+                    "Driver kernel node is appended once");
+
+    CUDA_KERNEL_NODE_PARAMS_v1 rejected_params = params;
+    CUgraphNode failed_add = (CUgraphNode)(uintptr_t)0x5f03;
+    rejected_params.extra = (void **)(uintptr_t)0x5f04;
+    passed &= check(cuGraphAddKernelNode(&failed_add, graph, NULL, 0,
+                                         &rejected_params) ==
+                        CUDA_ERROR_NOT_SUPPORTED && failed_add == NULL,
+                    "Driver rejects unsupported extra launch configuration before mutation");
+    rejected_params = params;
+    rejected_params.gridDimX = 0;
+    failed_add = (CUgraphNode)(uintptr_t)0x5f03;
+    passed &= check(cuGraphAddKernelNode(&failed_add, graph, NULL, 0,
+                                         &rejected_params) ==
+                        CUDA_ERROR_INVALID_VALUE && failed_add == NULL,
+                    "Driver rejects zero grid dimensions before mutation");
+    rejected_params = params;
+    rejected_params.kernelParams = NULL;
+    failed_add = (CUgraphNode)(uintptr_t)0x5f03;
+    passed &= check(cuGraphAddKernelNode(&failed_add, graph, NULL, 0,
+                                         &rejected_params) ==
+                        CUDA_ERROR_INVALID_VALUE && failed_add == NULL,
+                    "Driver rejects missing parameters before mutation");
+    const CUgraphNode unrelated_dependency = (CUgraphNode)(uintptr_t)0x5f05;
+    failed_add = (CUgraphNode)(uintptr_t)0x5f03;
+    passed &= check(cuGraphAddKernelNode(&failed_add, graph,
+                                         &unrelated_dependency, 1, &params) ==
+                        CUDA_ERROR_INVALID_VALUE && failed_add == NULL,
+                    "Driver rejects dependency handles outside the graph");
+    node_count = 0;
+    passed &= check(cuGraphGetNodes(graph, NULL, &node_count) == CUDA_SUCCESS &&
+                        node_count == 1,
+                    "rejected kernel additions leave graph topology unchanged");
+
+    fixture_kernel_launches = 0;
+    fixture_kernel_value0 = 0;
+    fixture_kernel_value1 = 0;
+    passed &= check(cuGraphInstantiateWithFlags(&executable, graph, 0) ==
+                        CUDA_SUCCESS,
+                    "instantiate explicit kernel node");
+    passed &= check(cuGraphLaunch(executable, NULL) == CUDA_SUCCESS &&
+                        fixture_kernel_launches == 2 &&
+                        fixture_kernel_value0 == original0 &&
+                        fixture_kernel_value1 == original1,
+                    "kernel node owns a deep copy of parameter values");
+    passed &= check(cuGraphExecDestroy(executable) == CUDA_SUCCESS,
+                    "destroy explicit kernel executable");
+    executable = NULL;
+
+    CUDA_KERNEL_NODE_PARAMS_v2 params_v2 = {
+        .kern = fixture_kernel,
+        .ctx = fixture_context,
+        .gridDimX = 1, .gridDimY = 1, .gridDimZ = 1,
+        .blockDimX = 32, .blockDimY = 1, .blockDimZ = 1,
+        .kernelParams = arguments
+    };
+    node = NULL;
+    passed &= check(cuGraphAddKernelNode_v2(&node, graph, NULL, 0,
+                                             &params_v2) == CUDA_SUCCESS &&
+                        node != NULL,
+                    "Driver v2 resolves CUkernel in current context");
+
+    params_v2.ctx = (CUcontext)(uintptr_t)0x5f02;
+    CUgraphNode rejected = (CUgraphNode)(uintptr_t)0x5f03;
+    passed &= check(cuGraphAddKernelNode_v2(&rejected, graph, NULL, 0,
+                                             &params_v2) ==
+                        CUDA_ERROR_INVALID_CONTEXT && rejected == NULL,
+                    "Driver v2 rejects mismatched CUkernel context");
+    params_v2.func = fixture_kernel_function;
+    params_v2.ctx = (CUcontext)(uintptr_t)0x5f02;
+    passed &= check(cuGraphAddKernelNode_v2(&node, graph, NULL, 0,
+                                             &params_v2) == CUDA_SUCCESS,
+                    "Driver v2 ignores ctx when func is supplied");
+
+    passed &= check(cuGraphDestroy(graph) == CUDA_SUCCESS,
+                    "destroy explicit kernel graph");
+    return passed;
+}
+
 /* The fixture links the real graph/user-object implementations against these
  * host-only context and stream stubs. They never initialize a Vulkan device. */
 CUresult cuCtxGetCurrent(CUcontext *context)
@@ -381,46 +502,51 @@ CUresult nvk_graph_validate_event(CUevent event, bool wait)
 
 bool nvk_graph_kernel_live(CUfunction function, const void *identity)
 {
-    (void)function;
-    (void)identity;
-    return false;
+    return function == fixture_kernel_function &&
+           identity == &fixture_kernel_identity;
 }
 
 const char *nvk_graph_kernel_name(CUfunction function, const void *identity)
 {
-    (void)function;
-    (void)identity;
-    return "fixture";
+    return nvk_graph_kernel_live(function, identity) ? "fixture-kernel" : NULL;
 }
 
 CUresult nvk_graph_kernel_get_identity(CUcontext context, CUfunction function,
                                        const void **identity)
 {
-    (void)context;
-    (void)function;
-    if (!identity)
+    if (!identity || context != fixture_context)
         return CUDA_ERROR_INVALID_VALUE;
-    *identity = NULL;
-    return CUDA_ERROR_INVALID_HANDLE;
+    if (function != fixture_kernel_function)
+        return CUDA_ERROR_INVALID_HANDLE;
+    *identity = &fixture_kernel_identity;
+    return CUDA_SUCCESS;
 }
 
 CUresult nvkCuFunctionGetParameterCount(CUfunction function, uint32_t *count)
 {
-    (void)function;
-    if (!count)
+    if (!count || function != fixture_kernel_function)
         return CUDA_ERROR_INVALID_VALUE;
-    *count = 0;
+    *count = 2;
     return CUDA_SUCCESS;
 }
 
 CUresult nvkCuFunctionGetParameterInfo(CUfunction function, uint32_t ordinal,
                                        uint32_t *offset, uint32_t *size)
 {
-    (void)function;
-    (void)ordinal;
-    if (!offset || !size)
+    if (!offset || !size || function != fixture_kernel_function || ordinal > 1)
         return CUDA_ERROR_INVALID_VALUE;
-    *offset = *size = 0;
+    *offset = ordinal == 0 ? 0 : 8;
+    *size = ordinal == 0 ? sizeof(uint32_t) : sizeof(uint64_t);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuKernelGetFunction(CUfunction *function, CUkernel kernel)
+{
+    if (!function)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (kernel != fixture_kernel)
+        return CUDA_ERROR_INVALID_HANDLE;
+    *function = fixture_kernel_function;
     return CUDA_SUCCESS;
 }
 
@@ -506,10 +632,12 @@ CUresult cuStreamWaitEvent(CUstream stream, CUevent event, unsigned int flags)
 CUresult cuFuncGetAttribute(int *value, CUfunction_attribute attribute,
                             CUfunction function)
 {
-    (void)value;
-    (void)attribute;
-    (void)function;
-    return CUDA_ERROR_NOT_SUPPORTED;
+    if (!value || function != fixture_kernel_function)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (attribute != CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    *value = 1024;
+    return CUDA_SUCCESS;
 }
 
 CUresult cuLaunchKernel(CUfunction function, unsigned int gx, unsigned int gy,
@@ -517,14 +645,16 @@ CUresult cuLaunchKernel(CUfunction function, unsigned int gx, unsigned int gy,
                         unsigned int bz, unsigned int shared, CUstream stream,
                         void **parameters, void **extra)
 {
-    (void)function;
     (void)gx; (void)gy; (void)gz;
     (void)bx; (void)by; (void)bz;
     (void)shared;
     (void)stream;
-    (void)parameters;
-    (void)extra;
-    return CUDA_ERROR_NOT_SUPPORTED;
+    if (function != fixture_kernel_function || extra || !parameters)
+        return CUDA_ERROR_INVALID_VALUE;
+    memcpy(&fixture_kernel_value0, parameters[0], sizeof(fixture_kernel_value0));
+    memcpy(&fixture_kernel_value1, parameters[1], sizeof(fixture_kernel_value1));
+    ++fixture_kernel_launches;
+    return CUDA_SUCCESS;
 }
 
 CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination, const void *source,
@@ -573,8 +703,9 @@ int main(void)
     passed &= test_clone_exec_child_update();
     passed &= test_exec_update_and_failed_update();
     passed &= test_runtime_user_object_wrappers();
+    passed &= test_graph_add_kernel_node();
     if (!passed)
         return 1;
-    puts("PASS CUDA Driver/Runtime user-object APIs, graph lifecycle and completion leases (host-only)");
+    puts("PASS CUDA graph and user-object APIs, explicit kernel-node creation/replay, and completion leases (host-only)");
     return 0;
 }

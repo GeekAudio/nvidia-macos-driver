@@ -1,5 +1,7 @@
 Experimental CUDA SDK regression reference
 
+简体中文: SDK-REGRESSION.zh-CN.txt
+
 This development archive provides limited CUDA Driver and Runtime APIs, cuBLAS,
 descriptor-based cuBLASLt matrix multiplication, cuSPARSE real CSR/CSC/COO
 SpMV and strided-batch SpMM, cuSOLVER Cholesky, LU, QR and real or complex

@@ -1,5 +1,7 @@
 # cuFFT kernel subset
 
+[简体中文](CUFFT.zh-CN.md)
+
 Archived development reference. See the [experiment index](README.md) for scope.
 
 These CUDA ELF kernels provide the device work for the NVK-backed

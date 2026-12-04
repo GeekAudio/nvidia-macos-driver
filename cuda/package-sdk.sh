@@ -3114,6 +3114,7 @@ EOF
 fi
 
 copy_source cuda/experiments/SDK-REGRESSION.txt experiments/SDK-REGRESSION.txt
+copy_source cuda/experiments/SDK-REGRESSION.zh-CN.txt experiments/SDK-REGRESSION.zh-CN.txt
 cat > "$package_root/README.txt" <<'EOF'
 Hackintosh-cuda development SDK
 
@@ -3129,6 +3130,21 @@ The experiment index is at:
 https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/experiments/README.md
 
 Verify file integrity with:
+
+  shasum -a 256 -c SHA256SUMS
+
+简体中文
+
+此包为 Hackintosh-cuda 开发 SDK。运行本地 GGUF 推理时，请使用推理正式发布包和安装指南：
+https://github.com/GeekAudio/Hackintosh-cuda/releases/latest
+https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/inference/README.md#简体中文
+
+开发 SDK 用于兼容性及回归验证。训练、微调和框架实验不在推理支持范围内。
+实验测试步骤见 experiments/SDK-REGRESSION.zh-CN.txt，命令从解压后的 SDK 根目录运行。
+完整实验目录：
+https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/experiments/README.md#简体中文
+
+使用以下命令核对包内文件：
 
   shasum -a 256 -c SHA256SUMS
 EOF

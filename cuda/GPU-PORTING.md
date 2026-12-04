@@ -92,7 +92,7 @@ The RTX 4060 Ti is an Ada GPU with compute capability 8.9. Run the build command
 
 在装有 `nvcc` 的构建机上执行[上面的构建命令](#build-a-test-image)。设置 `TARGET` 生成 cubin，设置 `VIRTUAL_TARGET` 生成 PTX。编译无需目标显卡。检查 ELF 里的目标架构、`vector_add` 入口和文件 SHA-256，再把镜像复制到待测 Intel Mac。
 
-在 Intel macOS 上也可按 [SDK NVRTC 说明](README.md#compile-cuda-c-at-runtime)编译。用 `nvrtcGetSupportedArchs` 查询编译器支持的计算能力，指定 `--gpu-architecture=<原生目标>` 后用 `nvrtcGetCUBINSize` 和 `nvrtcGetCUBIN` 取出 cubin。生成 PTX 时指定虚拟目标，再用 `nvrtcGetPTXSize` 和 `nvrtcGetPTX` 取出结果。NVIDIA 的 macOS 开发工具提供面向受支持目标系统的远程分析，本地执行由本指南所述的驱动和 SDK 提供。[NVIDIA macOS 开发工具](https://developer.nvidia.com/nvidia-cuda-toolkit-13_4_0-developer-tools-mac-hosts) · [NVRTC 接口](https://docs.nvidia.com/cuda/archive/12.9.1/nvrtc/index.html)
+在 Intel macOS 上也可按 [SDK NVRTC 说明](README.zh-CN.md#运行时编译-cuda-c)编译。用 `nvrtcGetSupportedArchs` 查询编译器支持的计算能力，指定 `--gpu-architecture=<原生目标>` 后用 `nvrtcGetCUBINSize` 和 `nvrtcGetCUBIN` 取出 cubin。生成 PTX 时指定虚拟目标，再用 `nvrtcGetPTXSize` 和 `nvrtcGetPTX` 取出结果。NVIDIA 的 macOS 开发工具提供面向受支持目标系统的远程分析，本地执行由本指南所述的驱动和 SDK 提供。[NVIDIA macOS 开发工具](https://developer.nvidia.com/nvidia-cuda-toolkit-13_4_0-developer-tools-mac-hosts) · [NVRTC 接口](https://docs.nvidia.com/cuda/archive/12.9.1/nvrtc/index.html)
 
 ### 按顺序移植和验收
 
@@ -102,7 +102,25 @@ The RTX 4060 Ti is an Ada GPU with compute capability 8.9. Run the build command
 4. **推理库和应用。** 验证推理后端实际使用的内核、拷贝、流和事件顺序及 CUDA Graph，并将算子结果与参考值对比。用 [llama.cpp](tests/ggml-graph/README.md) 跑完整模型，记录 CUDA 设备、GPU 卸载层数和输出，以及实际测得的吞吐。
 5. **安装包和回归。** 同步更新镜像查找、[构建测试](Makefile)和[推理打包流程](README.md#build-an-inference-release)。核对解包后的 `VERSION`、`SHA256SUMS` 和实际载入的库、渲染器。在新板卡上复测，并在已有支持板卡上做回归。公布实际通过测试的板卡、macOS、驱动组合和覆盖范围。
 
-按[首次真机测试](#first-hardware-test)运行命令，指定与编译相同的 `TARGET`。设备初始化失败时先查驱动、渲染器和计算特性。仅缺 `Compute capability` 或能力值有误时查 PCI 映射。加载在 Vulkan 导入前失败时查 ELF 和镜像选择，`vkCreateCuModuleNVX` 失败时查 NVK 导入。两种加载方式各应通过 1、64、65、4099 个元素的计算结果和边界检查。完成测试镜像适配后，再验证设备全局变量、共享及局部地址空间，以及整模型推理。
+#### 首次真机测试
+
+准备驱动和 SDK 后，按[构建与运行](README.zh-CN.md#构建与运行)配置环境。在 Intel macOS
+的仓库根目录指定与编译 cubin 相同的 `TARGET`。若使用独立构建的 NVK 渲染器，
+将 `CUDA_VK_ICD_LIBRARY` 设为该渲染器动态库的绝对路径。
+
+```sh
+: "${TARGET:?Set TARGET to the target used for the test cubin}"
+CUBIN="vector_add.${TARGET}.cubin"
+make -C cuda probe
+cuda/build/vector_add "$CUBIN"
+cuda/build/vector_add --memory "$CUBIN"
+```
+
+| 检查 | 预期结果或排查方向 |
+| --- | --- |
+| `make -C cuda probe` | 应报告目标 NVIDIA 显卡及预期的 `Compute capability`。初始化失败时检查驱动、当前渲染器和计算特性。仅缺计算能力或数值有误时查 PCI 映射。 |
+| 两种 `vector_add` 加载方式 | 各自应通过 1、64、65、4099 个元素的结果与边界检查。Vulkan 导入前失败时检查 ELF 和镜像选择；`vkCreateCuModuleNVX` 失败时检查 NVK 导入。启动、同步或输出值失败时检查内核 ABI 和执行。 |
+| 扩展测试 | 适配测试镜像后，运行[设备全局变量测试](tests/device_globals/README.zh-CN.md)及 `make -C cuda test-generic-address-spaces`，再用 CUDA 后端做整模型推理。使用预编译镜像的测试可能仍在使用原目标。 |
 
 社区报告应附板卡及 PCI ID、macOS 构建号、驱动和 NVK 版本、SDK 提交、编译器版本、复现命令、目标参数、镜像 SHA-256，以及第一个错误或实际数值。分别记录编译、导入、真机运算、库和应用结果。系统信息可用于核对板卡身份。
 

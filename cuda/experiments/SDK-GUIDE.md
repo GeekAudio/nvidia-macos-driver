@@ -1,5 +1,7 @@
 # NVK-backed CUDA Compatibility SDK for Intel macOS
 
+[简体中文](SDK-GUIDE.zh-CN.md)
+
 Archived development reference. See the [experiment index](README.md) for scope.
 
 The project prioritizes local LLM inference, including GPU offload,

@@ -1,5 +1,7 @@
 # llama.cpp CUDA graph verification on macOS
 
+[简体中文](https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/tests/ggml-graph/README.zh-CN.md)
+
 Use llama.cpp b12921, commit `08dc1cea9e96f2f6fab5ba0dcb29d5f2b802090d`, and a matching native x86_64 `libggml-base.dylib`. The client creates tensors and a two-node graph with ggml's public API, initializes CUDA device zero, uploads inputs, calls `ggml_backend_graph_compute`, downloads the output, and compares every element to a CPU reference. The client validates the selected backend name. Each run uses process-local memory.
 
 Set `GGML_SOURCE_DIR` to the checkout's `ggml` directory and `GGML_BASE_DYLIB` to the matching library. Use a scratch directory for build output. From this guide's directory, build the client with:

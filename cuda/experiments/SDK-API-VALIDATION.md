@@ -1,5 +1,7 @@
 # CUDA Compatibility Status
 
+[简体中文](SDK-API-VALIDATION.zh-CN.md)
+
 Archived development reference. See the [experiment index](README.md) for scope.
 
 The public runtime supports local LLM inference. This document records SDK

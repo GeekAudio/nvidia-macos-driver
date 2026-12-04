@@ -1,5 +1,7 @@
 # cuBLAS single precision batched STRSM
 
+[简体中文](CUBLAS-SOLVES.zh-CN.md)
+
 Archived development reference. See the [experiment index](README.md) for scope.
 
 `cublasStrsmBatched` is implemented by one GPU thread per independent right

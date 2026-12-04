@@ -1,5 +1,7 @@
 # Develop the Hackintosh-cuda inference runtime
 
+[简体中文](README.zh-CN.md)
+
 Hackintosh-cuda adapts the CUDA paths used by local LLM inference on Intel
 x86-64 macOS. Development focuses on GPU compatibility, numerical correctness,
 memory use, and inference performance. For the shipped llama.cpp runtime,

@@ -120,13 +120,105 @@ CUDA_VK_ICD_LIBRARY="$renderer" cuda/build/vector_add --memory cuda/kernels/vect
 
 ## 简体中文
 
-收集 GPU 型号、PCI ID、系统版本、驱动、NVK 和 SDK 版本，再按表格提交
-镜像检查、模块导入、数值执行和整模型推理证据。优先贴第一条报错及对应命令，
-公开日志前删掉用户路径、显示器序列号和凭据。
+按[显卡移植指南](GPU-PORTING.md#简体中文)确定推理适配要改的代码和需要检查的文件。
+提交[显卡兼容报告](https://github.com/GeekAudio/Hackintosh-cuda/issues/new?template=gpu-port.yml)
+时，附上下面的硬件信息，并标明测试已通过的最高阶段。
 
-推理 ZIP 里的 `tools/extract-cubin.py` 支持从本地 DLSS 缓存选择镜像，也能解码
-RTX 4060 Ti 的 Gist 文件，核对 ELF 物理目标、入口和 SHA-256。
-Issue #1 的 3.0.5 系统渲染器会把社区样本的虚拟目标 75 当成物理目标，包内
-NVK 已按 ELF ABI 解码。解压推理包后可以用上面的命令单独指定包内 NVK，
-先只测社区样本和项目自带 `vector_add.sm_89.cubin` 的导入。真机导入通过后，
-再核对数值、检查显存边界并运行模型。
+### 记录硬件和软件
+
+```sh
+sw_vers
+uname -m
+LC_ALL=C system_profiler SPDisplaysDataType -detailLevel mini |
+    sed -n -E '/^[[:space:]]*(Chipset Model|Vendor|Device ID|Revision ID|VRAM.*):/p'
+```
+
+补充 PCI 子系统 ID（如果能取得）、NVIDIA 驱动和 NVK 渲染器版本，以及 SDK 提交或发行版本。
+若包内有 `VERSION`，附上 `source_commit`、`renderer_source_revision` 和
+`renderer_sha256`。只保留与显卡相关的信息，提交前移除显示器序列号、用户目录和凭据。
+
+### 确认或构建内核镜像
+
+[推理 ZIP](https://github.com/GeekAudio/Hackintosh-cuda/releases/latest)内有
+`tools/extract-cubin.py`。解压后从包目录运行以下命令。脚本需要 Python 3，
+可以读取独立 cubin 或 Base64 下载文件，并输出物理 SM、ELF ABI、大小、哈希及带名称的
+可执行段。指定输出路径可复制选中的镜像。一个目录可能有多个匹配项，可以直接指定文件，
+或用入口名和哈希筛选。
+
+```sh
+python3 tools/extract-cubin.py /Library/NullMoth/dlss/kernels --sm sm_89
+python3 tools/extract-cubin.py /Library/NullMoth/dlss/kernels --sm sm_89 \
+    --entry k_conv_fp16_nhwc \
+    --sha256 7aa6e48646d39f89beb5a3732d95ee002366835fb1e1b5309ad28e201c0fbf73 \
+    -o test.sm_89.cubin
+```
+
+首个执行测试使用仓库的 [vector_add 源码](kernels/vector_add.cu)，按
+[构建测试镜像](GPU-PORTING.md#构建测试镜像)生成原生 cubin。若报告驱动包已安装的镜像，
+记录包版本、相对路径或发行链接、目标 SM、入口名、字节数和 SHA-256。
+一个 cubin 只能验证它对应的模块和入口。模型使用的每个库内核都需要兼容镜像或经过测试的
+JIT 路径。若二进制受单独的再分发条款约束，可提交哈希或来源链接。
+
+按顺序记录结果，同时保留第一条错误及触发它的完整命令。
+
+| 阶段 | 提交证据 |
+| --- | --- |
+| 1. 识别 | GPU 型号、PCI ID、CUDA 计算能力、驱动及 NVK 版本、系统构建号 |
+| 2. 检查 | Cubin 来源，或编译器与命令，另附 ELF 目标、入口和 SHA-256 |
+| 3. 导入 | 在目标卡上对指定内核调用 `cuModuleLoad` 和 `cuModuleGetFunction` 的结果 |
+| 4. 执行 | `vector_add` 从文件和内存加载的结果，包含 CPU 对照及边界检查 |
+| 5. 推理 | 应用版本、GGUF 模型与量化、提示及上下文、GPU 层数、输出及实测的 CUDA Graph 结果 |
+
+### RTX 4060 Ti 导入样本
+
+[社区 Gist](https://gist.github.com/manmuouo/db2d724ee8388f39553ff4e746636f96)
+提供来自 GeekAudio NullMoth 3.0.5 安装包的原始 DLSS cubin。样本为 28,640 字节，
+ELF ABI 7，物理目标为 `sm_89`，入口为 `k_conv_fp16_nhwc`。
+比较导入结果前先核对原始字节及哈希。
+
+```sh
+asset="014b8832519811bd9502e06463803cfbc04aba72be93478384f7457dce3de085.sm89.cubin.b64"
+base="https://gist.githubusercontent.com/manmuouo/db2d724ee8388f39553ff4e746636f96"
+curl -fL "$base/raw/46745d93f115d8e0aae1b3ccf0b5a09c31a58ef0/$asset" -o "$asset"
+python3 tools/extract-cubin.py "$asset" --sm sm_89 --entry k_conv_fp16_nhwc \
+    --sha256 7aa6e48646d39f89beb5a3732d95ee002366835fb1e1b5309ad28e201c0fbf73 \
+    -o test.sm_89.cubin
+```
+
+导入测试使用原始入口名。数值执行使用
+[`vector_add.sm_89.cubin`](kernels/vector_add.sm_89.cubin)，它以
+`kernels/vector_add.cu` 为输入，由 NVRTC 12.9.86 使用 `--gpu-architecture=sm_89` 编译。
+SHA-256 为 `5d4d5d648b75a859ad0d8346c7c98749d8e230a464fab1fe077b8604a27d0d01`。
+
+#### 使用包内渲染器复测 Issue #1
+
+[Issue #1](https://github.com/GeekAudio/Hackintosh-cuda/issues/1) 报告 GeekAudio 3.0.5
+系统渲染器返回 `VK_ERROR_INITIALIZATION_FAILED`。两份公开的 3.0.5 GeekAudio 包
+均附带报告中哈希为
+`3e9b18a02908c1c0a15a6753506a11c6f717558a0199c18ac6effc0e14f7b0c8`
+的渲染器。Gist 镜像的物理目标是 89。旧解析器在这种 ELF 布局下读取的是虚拟目标字节，
+得到 75，这可以解释架构检查为何拒绝该镜像。推理包内 NVK 按 ELF ABI 解析物理目标。
+两个 Ada 样本都通过了主机侧加载器检查和链接器测试。显卡真机验收仍待完成。
+
+将推理包解压到单独目录，在测试进程中指定渲染器路径。尚在兼容验证阶段的显卡可以直接运行
+这些命令，无需安装推理包或替换系统渲染器。分别记录每个渲染器的哈希和导入结果。
+
+```sh
+make -C cuda build/vector_add build/cubin_elf_test
+cuda/build/cubin_elf_test test.sm_89.cubin
+
+renderer='/path/to/extracted-inference/renderer/libvulkan_nouveau.dylib'
+shasum -a 256 "$renderer"
+CUDA_VK_ICD_LIBRARY="$renderer" cuda/build/vector_add --probe
+CUDA_VK_ICD_LIBRARY="$renderer" cuda/build/vector_add --import-only test.sm_89.cubin k_conv_fp16_nhwc
+CUDA_VK_ICD_LIBRARY="$renderer" cuda/build/vector_add --import-only cuda/kernels/vector_add.sm_89.cubin vector_add
+```
+
+探针预期显示 CUDA 计算能力 8.9。导入测试只创建模块并通过 NVK 解析指定内核，
+不启动内核。确认导入通过且可以做 GPU 执行测试后，继续用同一个渲染器运行下面两条命令，
+核对已知计算结果和边界保护区。
+
+```sh
+CUDA_VK_ICD_LIBRARY="$renderer" cuda/build/vector_add cuda/kernels/vector_add.sm_89.cubin
+CUDA_VK_ICD_LIBRARY="$renderer" cuda/build/vector_add --memory cuda/kernels/vector_add.sm_89.cubin
+```

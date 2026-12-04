@@ -1,5 +1,7 @@
 # Upstream ggml CUDA scale acceptance
 
+[简体中文](LLAMA-SCALE.zh-CN.md)
+
 Archived experiment. Commands in this record that use fixture-relative paths run from [the original fixture directory](../tests/llama-scale/).
 
 These fixtures verify the llama.cpp scale operator at revision

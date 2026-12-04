@@ -1,5 +1,7 @@
 # `vector_add` sm_86 kernel fixture
 
+[简体中文](https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/kernels/README.zh-CN.md)
+
 This directory provides a small kernel for the CUDA Driver API prototype:
 
 ```c

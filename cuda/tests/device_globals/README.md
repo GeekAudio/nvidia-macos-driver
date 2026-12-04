@@ -1,5 +1,7 @@
 # Device global symbol regression
 
+[简体中文](https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/tests/device_globals/README.zh-CN.md)
+
 `device_globals_probe.ptx` is a minimal native `sm_86` module with an
 initialized writable `.global`, an initialized `.const`, and a kernel that
 reads and updates them. From the unpacked SDK directory, build its cubin with the SDK's `ptxjit`

@@ -1,5 +1,7 @@
 # cuSOLVER device kernels
 
+[简体中文](CUSOLVER.zh-CN.md)
+
 Archived development reference. See the [experiment index](README.md) for scope.
 
 ## Cholesky

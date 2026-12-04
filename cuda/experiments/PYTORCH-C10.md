@@ -1,5 +1,7 @@
 # PyTorch 2.8 C10 CUDA validation on Intel macOS
 
+[简体中文](PYTORCH-C10.zh-CN.md)
+
 Archived experiment. Commands in this record that use fixture-relative paths run from [the original fixture directory](../tests/pytorch-c10/).
 
 The validation target builds PyTorch's C10 base and CUDA libraries. It adds

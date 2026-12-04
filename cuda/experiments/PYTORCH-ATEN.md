@@ -1,5 +1,7 @@
 # PyTorch 2.8 ATen CUDA Hardshrink validation
 
+[简体中文](PYTORCH-ATEN.zh-CN.md)
+
 Archived experiment. Commands in this record that use fixture-relative paths run from [the original fixture directory](../tests/pytorch-aten/).
 
 This harness uses the unmodified PyTorch v2.8.0 CUDA implementations of

@@ -1,5 +1,7 @@
 # Local LLM inference on Intel macOS
 
+[简体中文](#简体中文)
+
 This release runs local GGUF models through the llama.cpp CUDA backend and
 the NVK renderer. It targets an Intel x86-64 Mac with a working
 [NVIDIA macOS driver](https://github.com/GeekAudio/nvidia-macos-driver)
@@ -42,11 +44,35 @@ contains the installer, the payload's checksum manifest, and
 
 ## 简体中文
 
-本发布仅适用于 Intel x86-64 macOS 上的本地大模型推理。使用 RTX 3080
-10 GB、已启用的 NVIDIA macOS 驱动和自己的 GGUF 模型。模型训练、微调和训练
-框架不在支持范围内。
+本发布面向 Intel x86-64 macOS，通过 llama.cpp CUDA 后端和 NVK 渲染器运行本地
+GGUF 模型。已验证的环境为具有可用
+[NVIDIA macOS 驱动](https://github.com/GeekAudio/nvidia-macos-driver)的 RTX 3080 10 GB。
+更多信息见[显卡与工作负载兼容列表](https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/INFERENCE-COMPATIBILITY.md#简体中文)。
+请自行准备 GGUF 模型。模型训练、微调和训练框架不在支持范围内。
 
-在 Releases 下载 ZIP，按发布说明核对整包 SHA-256，解压后运行
-`bash ./install.sh`。安装器会检查当前 CUDA 设备和实际 GPU 运算，通过后才
-切换用户目录里的推理版本。运行 `llama-infer --list-devices` 可检查设备，
-推理日志中的 GPU 层数可确认卸载结果。
+### 安装与运行
+
+从 GitHub Release 下载 `Hackintosh-cuda-vX.Y.Z.zip`，将文件的 SHA-256 与发布说明中
+的值核对。在下载目录运行下面的命令，并将 `vX.Y.Z` 替换为实际版本。
+
+```sh
+release='Hackintosh-cuda-vX.Y.Z'
+shasum -a 256 "$release.zip"
+unzip "$release.zip"
+cd "$release"
+bash ./install.sh
+```
+
+安装器会核对包内文件、验证 CUDA 设备并运行 GPU 向量测试。它将对应版本安装到用户的
+Library 目录，验证通过后再激活。NVIDIA 驱动和 OpenCore 需单独安装。
+
+```sh
+runner="$HOME/Library/Application Support/GeekAudio/Hackintosh-cuda-Inference/current/llama-infer"
+"$runner" --list-devices
+"$runner" -m "/path/to/Qwen3-8B-Q4_K_M.gguf" -ngl 37 -t 4 -c 256 -b 1 -ub 1 \
+    --temp 0 --no-conversation -n 20 -p 'The capital of France is'
+```
+
+查看日志中的 `CUDA0` 和 GPU 卸载层数。用 `bash ./install.sh --check` 可以复查当前版本，
+用 `bash ./install.sh --rollback vX.Y.Z` 可以激活已安装的旧版本，需填写实际版本号。
+ZIP 包内包含安装脚本、文件校验清单和用于显卡兼容检查的 `tools/extract-cubin.py`。

@@ -1,5 +1,7 @@
 # cuDNN forward operation fixtures
 
+[简体中文](#简体中文)
+
 These SDK fixtures cover forward cuDNN operation paths. The
 [inference compatibility page](../../INFERENCE-COMPATIBILITY.md) defines the
 supported release workload and hardware.
@@ -13,3 +15,18 @@ supported release workload and hardware.
 
 See the [kernel ABI and historical test records](https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/experiments/CUDNN-KERNELS.md)
 for launch layouts, rebuild commands, hashes, and experimental operations.
+
+## 简体中文
+
+这些开发 SDK 测试用于验证 cuDNN 前向算子。[推理兼容列表](../../INFERENCE-COMPATIBILITY.md#简体中文)
+记录发布版实际支持的工作负载和硬件。
+
+| 测试镜像 | 前向路径 |
+| --- | --- |
+| `conv2d_f32`、`conv3d` | 隐式 GEMM 卷积，覆盖数值测试使用的张量和滤波器布局。 |
+| `batchnorm_inference_f32` | 使用给定统计量的传统四维 BatchNorm。FP16 数据配 FP32 参数，BF16 数据配 BF16 参数。 |
+| `softmax_f32`、`activation_f32`、`resample_f32`、`resample3d_f32` | SDK 前向测试覆盖的 Softmax、激活和池化。 |
+| `sdpa_forward` | 缩放点积注意力，覆盖实测掩码、广播加性偏置、attention sink 和 CUDA Graph 回放。 |
+
+启动参数布局、重建命令、哈希和实验算子见
+[内核 ABI 和历史验证记录](https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/experiments/CUDNN-KERNELS.zh-CN.md)。

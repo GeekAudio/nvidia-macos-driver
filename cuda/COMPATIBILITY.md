@@ -1,5 +1,7 @@
 # CUDA compatibility for local inference
 
+[简体中文](COMPATIBILITY.zh-CN.md)
+
 The released workload is llama.cpp b12921 running Qwen3-8B Q4_K_M on the
 GeForce RTX 3080 10 GB through the CUDA backend on x86-64 macOS 26.7.4
 (`25G424`). See the [GPU and workload list](INFERENCE-COMPATIBILITY.md)

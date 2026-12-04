@@ -25,11 +25,23 @@ documented in the [experiment archive](experiments/README.md).
 
 ## 简体中文
 
+显卡列入推理发布支持前，需使用打包后的运行环境依次验证 PCI 身份、NVK CUDA 模块导入、
+GPU 数值执行和整模型推理。表中每项结论只适用于记录的硬件、系统与驱动组合。
+
 | 显卡 | CUDA 目标 | 状态 |
 | --- | --- | --- |
-| RTX 3080 10 GB（`10de:2206`） | `sm_86` | 已发布。Intel macOS 26.7.4 上，llama.cpp b12921 运行 Qwen3-8B Q4_K_M，37 层全部卸载到 GPU。已测中英文提示在 CUDA Graph 开关两种配置下输出一致。 |
-| RTX 4060 Ti（`10de:2803`、`10de:2805`） | `sm_89` | 开发版 SDK 已加入 PCI 识别和原生 cubin 加载入口。已核对社区样本的哈希、ELF 架构和入口。还需真机验证 NVK 导入、数值执行和整模型卸载。 |
+| RTX 3080 10 GB（`10de:2206`） | `sm_86` | 已发布。Intel macOS 26.7.4（`25G424`）、NVK 修订 `2b6055263594`，llama.cpp b12921 运行 Qwen3-8B Q4_K_M，37 层全部卸载到 CUDA0。已测中英文提示在 CUDA Graph 开关两种配置下输出一致。 |
+| RTX 4060 Ti（`10de:2803`、`10de:2805`） | `sm_89` | 等待社区真机验证。[Issue #1](https://github.com/GeekAudio/Hackintosh-cuda/issues/1) 的 3.0.5 系统渲染器导入失败。开发版 SDK 已加入 PCI 识别，Gist 和 vector-add 镜像已通过离线检查及更新版 NVK 链接器测试。详见[复测步骤](GPU-EVIDENCE.md#使用包内渲染器复测-issue-1)。 |
 
-其他显卡、模型、量化格式及上下文长度按实际配置验证。Ollama 等应用需要单独
-验证其 CUDA 构建和运行库。项目仅推进本地模型推理，训练与微调的历史记录见
+其他板卡需要各自的验证证据。查阅 NVIDIA 的
+[PCI ID 列表](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/README.md)和
+[计算能力列表](https://developer.nvidia.com/cuda/gpus)。
+
+| 应用或工作负载 | 支持范围 |
+| --- | --- |
+| llama.cpp b12921、Qwen3-8B Q4_K_M（GGUF） | RTX 3080 10 GB 上已通过 CUDA 后端验证。 |
+| 其他 GGUF 模型、量化及上下文长度 | 需按具体配置和可用显存验证。 |
+| Ollama 及其他推理应用 | CUDA 构建和运行库集成需要单独验证。 |
+
+项目仅推进本地模型推理，训练与微调的历史记录见
 [实验归档](experiments/README.md)。

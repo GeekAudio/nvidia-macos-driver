@@ -1,5 +1,7 @@
 # PyTorch Darwin CUDA toolchain probe
 
+[简体中文](PYTORCH-TOOLCHAIN.zh-CN.md)
+
 Archived experiment. Commands in this record that use fixture-relative paths run from [the original fixture directory](../tests/pytorch-toolchain/).
 
 This small harness tests the actual CUDA compiler integration gates for the

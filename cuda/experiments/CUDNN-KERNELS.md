@@ -1,5 +1,7 @@
 # cuDNN kernels
 
+[简体中文](CUDNN-KERNELS.zh-CN.md)
+
 Archived development reference. See the [experiment index](README.md) for scope.
 
 The 2D convolution kernels support forward, input gradient and filter gradient

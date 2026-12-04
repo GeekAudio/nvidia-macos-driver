@@ -61,4 +61,4 @@ GGUF 模型。[安装指南](cuda/inference/README.md)提供完整命令、显�
 
 - [显卡移植指南](cuda/GPU-PORTING.md)与[适配资料提取](cuda/GPU-EVIDENCE.md)
 - [提交显卡适配、推理故障或性能结果](https://github.com/GeekAudio/Hackintosh-cuda/issues/new/choose)
-- [SDK 源码与构建指南](cuda/README.md)、[API 测试覆盖](cuda/COMPATIBILITY.md)、[项目许可](LICENSE)和[第三方声明](NOTICE)
+- [SDK 源码与构建指南](cuda/README.zh-CN.md)、[API 测试覆盖](cuda/COMPATIBILITY.zh-CN.md)、[项目许可](LICENSE)和[第三方声明](NOTICE)

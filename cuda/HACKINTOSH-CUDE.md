@@ -18,7 +18,7 @@ Hackintosh-cuda is an experimental CUDA and cuDNN compatibility SDK for Intel x8
 
 Host threads can share the CUDA primary context and submit work through the Driver and Runtime APIs. Each thread has its own current-context stack and per-thread default stream. `cudaInitDevice` initializes the primary context without binding it. `cudaSetDevice` makes it current.
 
-[Compatibility matrix and hardware evidence](cuda/COMPATIBILITY.md) · [llama.cpp build and GPU test](cuda/tests/ggml-graph/README.md)
+[Compatibility matrix and hardware evidence](cuda/COMPATIBILITY.md) · [GPU architecture porting and RTX 4060 Ti](cuda/GPU-PORTING.md) · [llama.cpp build and GPU test](cuda/tests/ggml-graph/README.md)
 
 ### Build and test
 
@@ -60,7 +60,7 @@ Hackintosh-cuda 是面向 Intel x86-64 macOS 的实验性 CUDA 和 cuDNN 兼容 
 
 多个宿主线程可共享 CUDA 主上下文，并通过 Driver 和 Runtime 接口提交运算。各线程拥有独立的当前上下文栈与默认流。`cudaInitDevice` 初始化主上下文，`cudaSetDevice` 将其绑定为当前上下文。
 
-[兼容性矩阵与真机证据](cuda/COMPATIBILITY.md) · [llama.cpp 构建与显卡验证](cuda/tests/ggml-graph/README.md)
+[兼容性矩阵与真机证据](cuda/COMPATIBILITY.md) · [显卡移植与 RTX 4060 Ti](cuda/GPU-PORTING.md) · [llama.cpp 构建与显卡验证](cuda/tests/ggml-graph/README.md)
 
 ### 构建与测试
 

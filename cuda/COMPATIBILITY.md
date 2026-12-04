@@ -1819,13 +1819,16 @@ against an Apple Clang C++ object. The patched PyTorch discovery probe loads
 the CUDA Runtime and cuDNN and verifies a 513-element GPU vector result.
 
 PyTorch 2.8's `BatchNorm2d` training selects cuDNN for contiguous and
-channels-last FP32 and FP16 tensors with FP32 parameters and statistics.
+channels-last FP32 and FP16 tensors with FP32 parameters and statistics. The
+optional PyTorch patch adds the same cuDNN route for rank-4 BF16 training
+with FP32 affine tensors. The fixture checks dispatch for neighboring ranks,
+inference, and omitted affine parameters.
 Each RTX 3080 test compares 420 outputs, 420 input gradients, the scale and
 bias gradients, and updated running statistics with an FP64 CPU reference.
-Forward and backward retain the tested layout and data type. This PyTorch
-build selects its native CUDA implementation for BF16 BatchNorm2d. Native
-cuDNN clients can use the SDK's BF16 training entry points directly.
-[Framework test](tests/pytorch-toolchain/pytorch_batchnorm_training.py)
+Forward and backward retain the tested layout and data type. Without the
+optional patch, PyTorch retains its native CUDA route for BF16 BatchNorm2d.
+[Framework test](tests/pytorch-toolchain/pytorch_batchnorm_training.py) ·
+[Patch instructions](tests/pytorch-toolchain/README.md#bf16-batchnorm-training-through-cudnn)
 The PyTorch 2.8 CUDA objects link into an x86-64 Mach-O `libtorch_cuda`
 dylib with Xcode's classic linker (`-Wl,-ld_classic`) and classic Mach-O
 rebases (`-Wl,-no_fixup_chains`). A native Python 3.12 extension

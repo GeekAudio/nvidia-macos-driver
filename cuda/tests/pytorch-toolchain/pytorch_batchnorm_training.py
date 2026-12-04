@@ -107,17 +107,46 @@ def check_batchnorm(memory_format, layout_name, data_type):
         else:
             close(actual, reference, label)
 
-    test_name = f"FP16 {layout_name}" if data_type == torch.float16 else layout_name
+    precision = {torch.float16: "FP16", torch.bfloat16: "BF16"}.get(data_type)
+    test_name = f"{precision} {layout_name}" if precision else layout_name
     print(f"PASS PyTorch BatchNorm2d training selected cuDNN backend ({test_name}), "
           f"{output.numel()} output values, input/scale/bias gradients, "
           "updated running statistics, CPU float64 oracle")
+
+
+def check_bf16_backend_selection():
+    cudnn = torch._C._BatchNormBackend.Cudnn
+    native = torch._C._BatchNormBackend.Native
+    affine = torch.empty(4, dtype=torch.float32, device="cuda")
+    narrow_bias = torch.empty(4, dtype=torch.bfloat16, device="cuda")
+    cases = (
+        ("rank-4 training", (3, 4, 7, 5), affine, True, cudnn),
+        ("rank-4 inference", (3, 4, 7, 5), affine, False, native),
+        ("rank-3 training", (3, 4, 7), affine, True, native),
+        ("rank-5 training", (3, 4, 2, 7, 5), affine, True, native),
+        ("BF16 bias", (3, 4, 7, 5), narrow_bias, True, native),
+    )
+    for label, shape, bias, training, expected in cases:
+        data = torch.empty(shape, dtype=torch.bfloat16, device="cuda")
+        actual = torch._C._select_batch_norm_backend(
+            data, affine, bias, affine, affine, training, 1e-4,
+        )
+        if actual != expected:
+            raise RuntimeError(f"BF16 {label} selected {actual}, expected {expected}")
+    no_affine = torch.ops.aten._batch_norm_impl_index.default(
+        torch.zeros((3, 4, 7, 5), dtype=torch.bfloat16, device="cuda"),
+        None, None, None, None, True, 0.2, 1e-4, True,
+    )
+    if int(no_affine[4]) != 0 or no_affine[0].dtype != torch.bfloat16:
+        raise RuntimeError("BF16 training without affine tensors must retain the native path")
+    print("PASS PyTorch BF16 BatchNorm selects cuDNN only for validated training configurations")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("torch_prefix", type=pathlib.Path)
     parser.add_argument("--cudnn-version", type=int, default=92801)
-    data_types = {"fp32": torch.float32, "fp16": torch.float16}
+    data_types = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
     parser.add_argument("--dtype", choices=data_types, default="fp32",
                         help="Data tensor type. Parameters and statistics use FP32.")
     args = parser.parse_args()
@@ -136,6 +165,8 @@ def main():
     torch.backends.cudnn.allow_tf32 = False
 
     data_type = data_types[args.dtype]
+    if data_type == torch.bfloat16:
+        check_bf16_backend_selection()
     check_batchnorm(torch.contiguous_format, "contiguous", data_type)
     check_batchnorm(torch.channels_last, "channels-last", data_type)
 

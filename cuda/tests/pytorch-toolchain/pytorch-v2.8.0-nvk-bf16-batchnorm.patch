@@ -1,0 +1,72 @@
+diff --git a/aten/src/ATen/native/Normalization.cpp b/aten/src/ATen/native/Normalization.cpp
+index ecad7d7..08ba275 100644
+--- a/aten/src/ATen/native/Normalization.cpp
++++ b/aten/src/ATen/native/Normalization.cpp
+@@ -504,8 +504,12 @@ BatchNormBackend _select_batch_norm_backend(
+   if (
+       input.is_cuda()
+-      && input.scalar_type() != at::kBFloat16 && weight.scalar_type() != at::kBFloat16
++      && weight.defined() && bias.defined()
++      && weight.scalar_type() != at::kBFloat16
++      && (input.scalar_type() != at::kBFloat16
++        || (training && input.dim() == 4
++          && weight.scalar_type() == at::kFloat
++          && bias.scalar_type() == at::kFloat))
+       && (input.scalar_type() != at::kHalf
+         || weight.scalar_type() == at::kFloat)
+-      && weight.defined() && bias.defined()
+       && ((running_mean.defined() && running_var.defined())
+         || (!running_mean.defined() && !running_var.defined() && training))
+@@ -529,6 +533,6 @@ BatchNormBackend _select_batch_norm_backend(
+       && input.scalar_type() != at::kDouble
+       && (detail::getCUDAHooks().versionMIOpen() >= 30400 || input.scalar_type() != at::kBFloat16)
+-      && weight.scalar_type() == at::kFloat // only FP32 weight for FP32 or FP16/BF16(mixed) input
+       && weight.defined() && bias.defined()
++      && weight.scalar_type() == at::kFloat // only FP32 weight for FP32 or FP16/BF16(mixed) input
+       && ((running_mean.defined() && running_var.defined())
+         || (!running_mean.defined() && !running_var.defined() && training))
+diff --git a/aten/src/ATen/native/cudnn/BatchNorm.cpp b/aten/src/ATen/native/cudnn/BatchNorm.cpp
+index c9e2fb3..54fa4c1 100644
+--- a/aten/src/ATen/native/cudnn/BatchNorm.cpp
++++ b/aten/src/ATen/native/cudnn/BatchNorm.cpp
+@@ -147,5 +147,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> cudnn_batch_norm(
+   }
+   checkAllSameGPU(c, {input, weight, bias, running_mean, running_var});
+-  if (input->scalar_type() == ScalarType::Half) {
++  if (input->scalar_type() == ScalarType::Half ||
++      (input->scalar_type() == ScalarType::BFloat16 && training &&
++       input->dim() == 4 && weight->scalar_type() == ScalarType::Float &&
++       bias->scalar_type() == ScalarType::Float)) {
+     checkScalarType(c, weight, ScalarType::Float);
+   } else {
+@@ -181,6 +184,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> cudnn_batch_norm(
+       4}; // descriptor for weight, bias, running_mean, etc.
+
+-  Constant one(dataType, 1);
+-  Constant zero(dataType, 0);
++  const auto alphaBetaType =
++      dataType == CUDNN_DATA_BFLOAT16 ? CUDNN_DATA_FLOAT : dataType;
++  Constant one(alphaBetaType, 1);
++  Constant zero(alphaBetaType, 0);
+   Tensor save_mean, save_var;
+
+@@ -299,5 +304,7 @@ std::tuple<Tensor, Tensor, Tensor> cudnn_batch_norm_backward(
+   checkAllDefined(c, {input, grad_output, weight, save_mean, save_var});
+   checkAllSameGPU(c, {input, grad_output, weight, save_mean, save_var});
+-  if (input->scalar_type() == ScalarType::Half) {
++  if (input->scalar_type() == ScalarType::Half ||
++      (input->scalar_type() == ScalarType::BFloat16 && input->dim() == 4 &&
++       weight->scalar_type() == ScalarType::Float)) {
+     checkScalarType(c, weight, ScalarType::Float);
+   } else {
+@@ -337,6 +344,8 @@ std::tuple<Tensor, Tensor, Tensor> cudnn_batch_norm_backward(
+       4}; // descriptor for weight, save_mean, etc.
+
+-  Constant one(dataType, 1);
+-  Constant zero(dataType, 0);
++  const auto alphaBetaType =
++      dataType == CUDNN_DATA_BFLOAT16 ? CUDNN_DATA_FLOAT : dataType;
++  Constant one(alphaBetaType, 1);
++  Constant zero(alphaBetaType, 0);
+
+   auto op = CUDNN_BATCHNORM_OPS_BN;

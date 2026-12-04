@@ -213,6 +213,27 @@ PYTHONPATH="$TORCH_PYTHON_ROOT" python3 \
   tests/pytorch-toolchain/pytorch_python_smoke.py "$TORCH_PYTHON_ROOT"
 ```
 
+### BF16 BatchNorm training through cuDNN
+
+Apply the optional patch to the PyTorch v2.8.0 source before building it for
+this SDK. It selects cuDNN for rank-4 BF16 training with FP32 affine tensors.
+FP32 and FP16 behavior follows the standard path. Other BF16 configurations
+retain PyTorch's native dispatch.
+
+```sh
+git -C "$PYTORCH_SOURCE" apply "$PWD/tests/pytorch-toolchain/pytorch-v2.8.0-nvk-bf16-batchnorm.patch"
+```
+
+After building PyTorch, run the fixture from the unpacked SDK with that
+build and its SDK libraries selected. It checks both contiguous and
+channels-last layouts, the cuDNN dispatch boundary, forward output, input and
+affine gradients, and updated running statistics against an FP64 reference.
+
+```sh
+PYTHONPATH="$TORCH_PYTHON_ROOT" python3 \
+  tests/pytorch-toolchain/pytorch_batchnorm_training.py "$TORCH_PYTHON_ROOT" --dtype bf16
+```
+
 The PyTorch CUDA rules set `NVK_CUDA_HOST_ABI_COMPAT_VERSION=17` by default
 to match the C++ ABI of the Apple Clang compiler used by the PyTorch CXX
 objects. The wrapper passes this setting to the host frontend only.

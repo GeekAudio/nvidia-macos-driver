@@ -968,7 +968,7 @@ for file in README.md CMakeLists.txt link_probe.cpp vector_add.cu stage-toolkit.
     pytorch_batchnorm_training.py \
     cmake-4.5.1-darwin-cuda.patch pytorch-v2.8.0-darwin-cuda.patch \
     pytorch_tensorbase_abi_probe.cu cutlass-ad7b2f5-darwin-libcxx.patch \
-    pytorch-v2.8.0-nvk-sm86-only.patch; do
+    pytorch-v2.8.0-nvk-sm86-only.patch pytorch-v2.8.0-nvk-bf16-batchnorm.patch; do
     copy_source "cuda/tests/pytorch-toolchain/$file" "tests/pytorch-toolchain/$file"
 done
 copy_source cuda/tests/pytorch-toolchain/run-probe.sh tests/pytorch-toolchain/run-probe.sh 755
@@ -4779,6 +4779,7 @@ for relative_file in \
     tests/pytorch-toolchain/pytorch_tensorbase_abi_probe.cu \
     tests/pytorch-toolchain/cutlass-ad7b2f5-darwin-libcxx.patch \
     tests/pytorch-toolchain/pytorch-v2.8.0-nvk-sm86-only.patch \
+    tests/pytorch-toolchain/pytorch-v2.8.0-nvk-bf16-batchnorm.patch \
     tests/pytorch-aten/lazy-nvrtc-darwin.patch \
     tests/pytorch-aten/verify-jiterator.py \
     tests/cudnn_frontend.cpp \

@@ -79,7 +79,8 @@ cmake --build full-build --target ggml-cuda --parallel 2
 ```
 
 该目标选中固定上游配置对应的全部 152 个编译单元，包含所选模板实例。
-以 sm_86 构建，关闭 VMM、对等拷贝和 Flash Attention。在配置时传
+默认以 sm_86 构建，关闭 VMM、对等拷贝和 Flash Attention。Ada 测试使用独立的构建目录，
+配置 `-DNVK_CUDA_GPU_ARCH=sm_89` 并使用以 `KERNEL_SM=89` 构建的 SDK。在配置时传
 `-DGGML_CUDA_GRAPHS=ON` 可启用上游 CUDA Graph 执行路径。
 严格链接会在应用启动前诊断缺失的导入。链接成功后，仍需让图客户端加载
 `full-build/libggml-cuda.dylib` 检查数值执行。
@@ -87,24 +88,24 @@ cmake --build full-build --target ggml-cuda --parallel 2
 `quantize.cu` 构建规则为 llama.cpp b12921 使用固定源码的多镜像流程。它要求上游文件
 与 `source.sha256` 中的 `quantize.cu` 哈希完全匹配，并保持
 `quantize-registration-abi.txt` 中的 38 名称 Darwin 主机注册 ABI。
-编译器生成的主机模块保留全部 38 个注册及完整原始 sm_86 镜像。
-流程使用官方 `ptxjit --kernels-used` 将 26 个 Q8_1 入口链接进第二份镜像，
+编译器生成的主机模块保留全部 38 个注册及目标架构的完整原始镜像。
+流程通过 `ptxjit --kernels-used` 调用 nvJitLink，将 26 个 Q8_1 入口链接进第二份镜像，
 其余 12 个仍使用原始镜像，所有上游注册和内核均保留。
 生成的检查验证四个已初始化的 PTX 字符串全局变量仅归 `no_device_code` 所有，
 两个模块因此无需共享可变设备全局变量。
 
-该流程针对固定源码、其主机注册 ABI 及 sm_86。按 `compile-cu-object` 的要求设置
+该流程针对固定源码和其主机注册 ABI。按 `compile-cu-object` 的要求设置
 `NVK_CUDA_SDK_BIN`、`CUBLAS_INCLUDE`、`NVML_INCLUDE`、`NVJITLINK` 和 `NVFATBIN`。
 选定 SDK 的 `bin/ptxjit`、`bin/make_nvfatbin` 是量化对象规则的依赖。
 流程将完整 PTX/cubin/fatbin、选出的 Q8 镜像、目标文件和自检报告保存在生成目录，
-所有验证通过后再原子切换 `current` 软链接。Ampere 的 Q4 图测试使用 `GGML_CUDA_PDL=0`。
+所有验证通过后再原子切换 `current` 软链接。NVK 的 Q4 图测试使用 `GGML_CUDA_PDL=0`。
 
 同一目标为固定版本的 `ggml-cuda.cu` 构建仅作用于主机侧的最大分配量适配。
 它检查上游源码哈希，只修改设备缓冲区类型的 `get_max_size` 回调，
 并调用 `libcuda_nvk` 的私有 `nvkCudaDeviceGetMaxAllocationSize`。
 查询成功时取 Vulkan `maxBufferSize` 和 `maxMemoryAllocationSize` 的较小值。
 临时查询失败会记录警告，沿用 ggml 原来的 `SIZE_MAX` 行为。
-流程同时构建原版和适配版，并仅在两者的 sm_86 PTX 和 cubin 逐字节一致时发布适配对象。
+流程同时构建原版和适配版，并在两者针对同一架构的 PTX 和 cubin 逐字节一致后发布适配对象。
 随后固定版本的 ggml 分配器按报告的上限将张量分组到缓冲区中。
 
 构建后端目标后，再构建并运行容量探针。

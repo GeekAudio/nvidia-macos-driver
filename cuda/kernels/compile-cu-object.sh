@@ -6,9 +6,10 @@ usage() {
 Usage: compile-cu-object.sh [clang flags] [-c] [-o output.o] source.cu
 
 Compile one CUDA translation unit into an x86_64 macOS Mach-O object. Device
-entries are compiled for sm_86, linked with NVIDIA nvJitLink, packaged into an
-NVIDIA fatbin, and embedded in the object. A translation unit with no PTX
-.entry is compiled as host-only and receives no fabricated GPU image.
+entries default to sm_86; pass --cuda-gpu-arch=sm_89 to opt into Ada. Device
+code is linked with NVIDIA nvJitLink, packaged into an NVIDIA fatbin, and
+embedded in the object. A translation unit with no PTX .entry is compiled as
+host-only and receives no fabricated GPU image.
 
 Environment:
   CLANG                    LLVM Clang with CUDA and NVPTX support (default: clang)
@@ -162,6 +163,8 @@ DEP_MODE=""
 DEP_FILE=""
 DEP_TARGETS=()
 END_OPTIONS=0
+CUDA_GPU_ARCH="sm_86"
+CUDA_ARCH_EXPLICIT=0
 
 while (($#)); do
     arg="$1"
@@ -221,10 +224,16 @@ while (($#)); do
             fi
             shift
             ;;
-        --cuda-gpu-arch=sm_86)
+        --cuda-gpu-arch=sm_86|--cuda-gpu-arch=sm_89)
+            requested_arch="${arg#*=}"
+            if ((CUDA_ARCH_EXPLICIT)) && [[ "$requested_arch" != "$CUDA_GPU_ARCH" ]]; then
+                fail "conflicting CUDA GPU architectures: $CUDA_GPU_ARCH and $requested_arch"
+            fi
+            CUDA_GPU_ARCH="$requested_arch"
+            CUDA_ARCH_EXPLICIT=1
             ;;
         --cuda-gpu-arch=*)
-            fail "this SDK compiler builds CUDA device code for sm_86: $arg"
+            fail "this SDK compiler supports sm_86 and sm_89: $arg"
             ;;
         -x)
             (($#)) || fail "$arg requires an argument"
@@ -250,6 +259,28 @@ while (($#)); do
             ;;
     esac
 done
+
+case "$CUDA_GPU_ARCH" in
+    sm_86)
+        CUDA_PTX_FEATURE="+ptx70"
+        DEVICE_CUBIN_NAME="device.sm_86.cubin"
+        DEVICE_FATBIN_NAME="device.fatbin"
+        FATBIN_MODULE_SUFFIX="sm86"
+        PTXJIT_ARCH_FLAGS=()
+        ;;
+    sm_89)
+        # GGML's Ada FP8 conversions use .e4m3x2/.e5m2x2, which need PTX 8.1+.
+        # LLVM 21 and CUDA 12.9 nvJitLink both support PTX 8.7.
+        CUDA_PTX_FEATURE="+ptx87"
+        DEVICE_CUBIN_NAME="device.sm_89.cubin"
+        DEVICE_FATBIN_NAME="device.sm_89.fatbin"
+        FATBIN_MODULE_SUFFIX="sm89"
+        PTXJIT_ARCH_FLAGS=("--arch=$CUDA_GPU_ARCH")
+        ;;
+    *)
+        fail "unsupported CUDA GPU architecture: $CUDA_GPU_ARCH"
+        ;;
+esac
 
 [[ -n "$SOURCE_ARG" ]] || { usage >&2; exit 64; }
 [[ "$SOURCE_ARG" == *.cu ]] || fail "input must be a .cu translation unit: $SOURCE_ARG"
@@ -335,8 +366,8 @@ DEVICE_FLAGS=(
     -nostdinc++
     -isystem "$MACOS_SYSROOT/usr/include/c++/v1"
     --cuda-device-only
-    --cuda-gpu-arch=sm_86
-    -Xclang -target-feature -Xclang +ptx70
+    "--cuda-gpu-arch=$CUDA_GPU_ARCH"
+    -Xclang -target-feature -Xclang "$CUDA_PTX_FEATURE"
     -Xclang -fcuda-allow-variadic-functions
     -nocudainc
     -nocudalib
@@ -356,17 +387,18 @@ if [[ -n "$CUDA_LIBDEVICE" ]]; then
     DEVICE_FLAGS+=(-Xclang -mlink-builtin-bitcode -Xclang "$CUDA_LIBDEVICE")
 fi
 
-printf 'Clang: %s\nHost target: %s\n' "$CLANG" "$HOST_TARGET"
+printf 'Clang: %s\nHost target: %s\nCUDA target: %s (%s)\n' \
+    "$CLANG" "$HOST_TARGET" "$CUDA_GPU_ARCH" "$CUDA_PTX_FEATURE"
 printf 'macOS SDK: %s\nCUDA runtime: %s\nCUDA CRT: %s\nCCCL: %s\n' \
     "$MACOS_SYSROOT" "$CUDA_RUNTIME_INCLUDE" "$CUDA_CRT_INCLUDE" "$CCCL_INCLUDE"
 printf 'Clang CUDA wrapper: %s\nWrapper-required cuRAND headers: %s\n' \
     "$CLANG_CUDA_RUNTIME_WRAPPER" "$CURAND_INCLUDE"
 
 "$CLANG" "${DEVICE_FLAGS[@]}" "${DEVICE_DEP_FLAGS[@]}" -S -emit-llvm "$SOURCE_PATH" -o "$WORK_DIR/device.ll"
-"$LLC" -march=nvptx64 -mcpu=sm_86 -mattr=+ptx70 -O=2 \
+"$LLC" -march=nvptx64 -mcpu="$CUDA_GPU_ARCH" -mattr="$CUDA_PTX_FEATURE" -O=2 \
     -o "$WORK_DIR/device.ptx" "$WORK_DIR/device.ll"
-grep -Fqx '.target sm_86' "$WORK_DIR/device.ptx" ||
-    fail "device PTX does not declare .target sm_86"
+grep -Fqx ".target $CUDA_GPU_ARCH" "$WORK_DIR/device.ptx" ||
+    fail "device PTX does not declare .target $CUDA_GPU_ARCH"
 
 HAS_DEVICE_ENTRY=0
 if grep -Eq '^[[:space:]]*(\.visible[[:space:]]+)?\.entry[[:space:]]' "$WORK_DIR/device.ptx"; then
@@ -379,7 +411,7 @@ fi
 HOST_FLAGS=(
     "--target=$HOST_TARGET"
     --cuda-host-only
-    --cuda-gpu-arch=sm_86
+    "--cuda-gpu-arch=$CUDA_GPU_ARCH"
     -Xclang -fcuda-allow-variadic-functions
     -nocudainc
     -nocudalib
@@ -407,14 +439,15 @@ if ((HAS_DEVICE_ENTRY)); then
     [[ -x "$PTXJIT" ]] || fail "device entries require executable PTXJIT: $PTXJIT"
     [[ -x "$MAKE_NVFATBIN" ]] || fail "device entries require executable MAKE_NVFATBIN: $MAKE_NVFATBIN"
 
-    "$PTXJIT" "$NVJITLINK" "$WORK_DIR/device.ptx" "$WORK_DIR/device.sm_86.cubin"
+    "$PTXJIT" "${PTXJIT_ARCH_FLAGS[@]}" \
+        "$NVJITLINK" "$WORK_DIR/device.ptx" "$WORK_DIR/$DEVICE_CUBIN_NAME"
     MODULE_NAME="$(basename -- "${SOURCE_PATH%.cu}")"
     MODULE_NAME="$(printf '%s' "$MODULE_NAME" | LC_ALL=C tr -c '[:alnum:]_' '_')"
     [[ -n "$MODULE_NAME" ]] || MODULE_NAME="translation_unit"
-    "$MAKE_NVFATBIN" "$NVFATBIN" "$WORK_DIR/device.sm_86.cubin" \
-        "$WORK_DIR/device.fatbin" "nvk_${MODULE_NAME}_sm86"
-    HOST_FLAGS+=( -Xclang -fcuda-include-gpubinary -Xclang "$WORK_DIR/device.fatbin" )
-    printf 'Embedded sm_86 device entries from %s\n' "$SOURCE_PATH"
+    "$MAKE_NVFATBIN" "$NVFATBIN" "$WORK_DIR/$DEVICE_CUBIN_NAME" \
+        "$WORK_DIR/$DEVICE_FATBIN_NAME" "nvk_${MODULE_NAME}_${FATBIN_MODULE_SUFFIX}"
+    HOST_FLAGS+=( -Xclang -fcuda-include-gpubinary -Xclang "$WORK_DIR/$DEVICE_FATBIN_NAME" )
+    printf 'Embedded %s device entries from %s\n' "$CUDA_GPU_ARCH" "$SOURCE_PATH"
 else
     printf 'No PTX .entry found; emitting a host-only object without an embedded GPU image.\n'
 fi
@@ -424,7 +457,7 @@ fi
 if ((HAS_DEVICE_ENTRY)); then
     python3 "$ENTRY_CHECKER" --host-ir "$WORK_DIR/host.ll" \
         --ptx "$WORK_DIR/device.ptx" \
-        --cubin "$WORK_DIR/device.sm_86.cubin"
+        --cubin "$WORK_DIR/$DEVICE_CUBIN_NAME"
 else
     python3 "$ENTRY_CHECKER" --host-ir "$WORK_DIR/host.ll"
 fi
@@ -444,8 +477,8 @@ if [[ -n "${NVK_SAVE_COMPILE_TEMPS:-}" ]]; then
     cp -- "$WORK_DIR/device.ll" "$NVK_SAVE_COMPILE_TEMPS/device.ll"
     cp -- "$WORK_DIR/device.ptx" "$NVK_SAVE_COMPILE_TEMPS/device.ptx"
     if ((HAS_DEVICE_ENTRY)); then
-        cp -- "$WORK_DIR/device.sm_86.cubin" "$NVK_SAVE_COMPILE_TEMPS/device.sm_86.cubin"
-        cp -- "$WORK_DIR/device.fatbin" "$NVK_SAVE_COMPILE_TEMPS/device.fatbin"
+        cp -- "$WORK_DIR/$DEVICE_CUBIN_NAME" "$NVK_SAVE_COMPILE_TEMPS/$DEVICE_CUBIN_NAME"
+        cp -- "$WORK_DIR/$DEVICE_FATBIN_NAME" "$NVK_SAVE_COMPILE_TEMPS/$DEVICE_FATBIN_NAME"
     fi
 fi
 

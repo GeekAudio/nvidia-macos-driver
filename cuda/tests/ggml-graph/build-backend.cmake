@@ -19,6 +19,15 @@ if(NOT entry_checker)
 endif()
 set(CUBLAS_INCLUDE "$ENV{CUBLAS_INCLUDE}" CACHE PATH "Official cuBLAS headers")
 set(NVML_INCLUDE "$ENV{NVML_INCLUDE}" CACHE PATH "Official NVML headers")
+set(NVK_CUDA_GPU_ARCH "sm_86" CACHE STRING "Native CUDA device target")
+set_property(CACHE NVK_CUDA_GPU_ARCH PROPERTY STRINGS sm_86 sm_89)
+if(NOT NVK_CUDA_GPU_ARCH MATCHES "^sm_(86|89)$")
+    message(FATAL_ERROR "NVK_CUDA_GPU_ARCH must be sm_86 or sm_89")
+endif()
+set(cuda_object_root "${CMAKE_CURRENT_BINARY_DIR}/cuda-objects")
+if(NOT NVK_CUDA_GPU_ARCH STREQUAL "sm_86")
+    string(APPEND cuda_object_root "/${NVK_CUDA_GPU_ARCH}")
+endif()
 set(quantize_split_recipe "${CMAKE_CURRENT_LIST_DIR}/build-quantize-split.sh")
 set(quantize_split_assembler "${CMAKE_CURRENT_LIST_DIR}/assemble-quantize-split.py")
 set(quantize_ptxjit "$ENV{PTXJIT}")
@@ -76,11 +85,12 @@ foreach(unit IN LISTS units)
                 message(FATAL_ERROR "Missing CUDA max-allocation adapter input ${input}")
             endif()
         endforeach()
-        set(adapter_root "${CMAKE_CURRENT_BINARY_DIR}/cuda-objects/ggml-cuda-max-allocation")
+        set(adapter_root "${cuda_object_root}/ggml-cuda-max-allocation")
         set(object "${adapter_root}/current/ggml-cuda.cu.o")
         add_custom_command(OUTPUT "${object}"
             COMMAND "${CMAKE_COMMAND}" -E env
                 "GGML_SOURCE_DIR=${GGML_SOURCE_DIR}"
+                "NVK_CUDA_GPU_ARCH=${NVK_CUDA_GPU_ARCH}"
                 "NVK_CUDA_SDK_BIN=${NVK_CUDA_SDK_BIN}"
                 "NVML_INCLUDE=${NVML_INCLUDE}"
                 "CUBLAS_INCLUDE=${CUBLAS_INCLUDE}"
@@ -105,12 +115,13 @@ foreach(unit IN LISTS units)
                 message(FATAL_ERROR "Missing quantize split recipe input ${input}")
             endif()
         endforeach()
-        set(split_root "${CMAKE_CURRENT_BINARY_DIR}/cuda-objects/quantize-split")
+        set(split_root "${cuda_object_root}/quantize-split")
         set(object "${split_root}/current/quantize.cu.o")
         set(glue_object "${split_root}/current/quantize-split-glue.o")
         add_custom_command(OUTPUT "${object}" "${glue_object}"
             COMMAND "${CMAKE_COMMAND}" -E env
                 "GGML_SOURCE_DIR=${GGML_SOURCE_DIR}"
+                "NVK_CUDA_GPU_ARCH=${NVK_CUDA_GPU_ARCH}"
                 "NVK_CUDA_SDK_BIN=${NVK_CUDA_SDK_BIN}"
                 "NVML_INCLUDE=${NVML_INCLUDE}"
                 "CUBLAS_INCLUDE=${CUBLAS_INCLUDE}"
@@ -129,11 +140,12 @@ foreach(unit IN LISTS units)
             VERBATIM)
         list(APPEND objects "${object}" "${glue_object}")
     else()
-        set(object "${CMAKE_CURRENT_BINARY_DIR}/cuda-objects/${relative_unit}.o")
+        set(object "${cuda_object_root}/${relative_unit}.o")
         get_filename_component(object_dir "${object}" DIRECTORY)
         add_custom_command(OUTPUT "${object}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${object_dir}"
-            COMMAND "${COMPILE_CU_OBJECT}" ${compile_flags} -c "${unit}" -o "${object}"
+            COMMAND "${COMPILE_CU_OBJECT}" "--cuda-gpu-arch=${NVK_CUDA_GPU_ARCH}"
+                ${compile_flags} -c "${unit}" -o "${object}"
             DEPENDS "${unit}" "${COMPILE_CU_OBJECT}" "${entry_checker}" ${cuda_headers} ${public_headers}
             VERBATIM)
         list(APPEND objects "${object}")

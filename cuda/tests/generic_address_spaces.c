@@ -46,7 +46,7 @@ static int check_kernel(CUmodule module, CUstream stream, CUdeviceptr allocation
 int main(int argc, char **argv)
 {
     if (argc != 2) {
-        fprintf(stderr, "usage: %s generic_address_spaces.sm_86.cubin\n", argv[0]);
+        fprintf(stderr, "usage: %s generic_address_spaces.cubin\n", argv[0]);
         return 2;
     }
     CUdevice device = 0;
@@ -70,6 +70,6 @@ int main(int argc, char **argv)
     CUDA_CHECK(cuDevicePrimaryCtxRelease(device));
     if (failed)
         return 1;
-    puts("PASS SM86 generic shared and local addresses, 256 guarded GPU values");
+    puts("PASS generic shared and local addresses, 256 guarded GPU values");
     return 0;
 }

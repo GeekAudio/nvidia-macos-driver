@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Compile stock and adapted ggml-cuda.cu, proving the host callback does not
-# change the upstream sm_86 PTX or cubin.
+# change the upstream GPU PTX or cubin.
 : "${GGML_SOURCE_DIR:?set to the pinned llama.cpp ggml directory}"
 : "${NVK_CUDA_SDK_BIN:?set to the compatible CUDA SDK bin directory}"
 : "${NVML_INCLUDE:?set to official headers containing nvml.h}"
@@ -30,6 +30,12 @@ make_nvfatbin=${MAKE_NVFATBIN:-$sdk_bin/make_nvfatbin}
 entry_checker=${ENTRY_CHECKER:-$sdk_bin/verify_host_entries.py}
 nvjitlink=${NVJITLINK:-}
 nvfatbin=${NVFATBIN:-}
+gpu_arch=${NVK_CUDA_GPU_ARCH:-sm_86}
+case "$gpu_arch" in
+    sm_86|sm_89) ;;
+    *) echo "build-cuda-max-allocation-adapter: unsupported GPU target $gpu_arch" >&2; exit 2 ;;
+esac
+device_cubin="device.$gpu_arch.cubin"
 
 for required in "$cuda_src/ggml-cuda.cu" "$script_dir/source.sha256" \
     "$script_dir/prepare-cuda-max-allocation-adapter.py" "$compile" "$ptxjit" \
@@ -77,14 +83,14 @@ python3 "$script_dir/prepare-cuda-max-allocation-adapter.py" \
     --output "$stage/patched-source/ggml-cuda.cu"
 
 echo "Compiling the pinned stock ggml-cuda.cu for kernel-image comparison"
-NVK_SAVE_COMPILE_TEMPS="$stage/stock/temps" "$compile" "${flags[@]}" -c \
+NVK_SAVE_COMPILE_TEMPS="$stage/stock/temps" "$compile" "--cuda-gpu-arch=$gpu_arch" "${flags[@]}" -c \
     "$cuda_src/ggml-cuda.cu" -o "$stage/stock/ggml-cuda.cu.o"
 
 echo "Compiling the host max-allocation adapter from a temporary source copy"
-NVK_SAVE_COMPILE_TEMPS="$stage/adapted/temps" "$compile" "${flags[@]}" -c \
+NVK_SAVE_COMPILE_TEMPS="$stage/adapted/temps" "$compile" "--cuda-gpu-arch=$gpu_arch" "${flags[@]}" -c \
     "$stage/patched-source/ggml-cuda.cu" -o "$stage/ggml-cuda.cu.o"
 
-for artifact in device.ptx device.sm_86.cubin; do
+for artifact in device.ptx "$device_cubin"; do
     stock="$stage/stock/temps/$artifact"
     adapted="$stage/adapted/temps/$artifact"
     [[ -s "$stock" && -s "$adapted" ]] || {
@@ -105,13 +111,13 @@ if ! grep -q '_nvkCudaDeviceGetMaxAllocationSize' <<< "$undefined_symbols"; then
 fi
 
 stock_ptx_sha=$(shasum -a 256 "$stage/stock/temps/device.ptx" | awk '{print $1}')
-stock_cubin_sha=$(shasum -a 256 "$stage/stock/temps/device.sm_86.cubin" | awk '{print $1}')
+stock_cubin_sha=$(shasum -a 256 "$stage/stock/temps/$device_cubin" | awk '{print $1}')
 adapter_source_sha=$(shasum -a 256 "$stage/patched-source/ggml-cuda.cu" | awk '{print $1}')
 cat > "$stage/max-allocation-adapter-proof.txt" <<EOF
 Upstream llama.cpp b12921 ggml-cuda.cu SHA-256: $actual_sha
 Generated host-adapter source SHA-256: $adapter_source_sha
-Stock and adapted sm_86 PTX SHA-256: $stock_ptx_sha
-Stock and adapted sm_86 cubin SHA-256: $stock_cubin_sha
+Stock and adapted $gpu_arch PTX SHA-256: $stock_ptx_sha
+Stock and adapted $gpu_arch cubin SHA-256: $stock_cubin_sha
 Host adapter imports: nvkCudaDeviceGetMaxAllocationSize(CUdevice)
 Buffer limit: queried min(maxBufferSize, maxMemoryAllocationSize, SIZE_MAX)
 Upstream GPU kernels and cubin bytes: identical

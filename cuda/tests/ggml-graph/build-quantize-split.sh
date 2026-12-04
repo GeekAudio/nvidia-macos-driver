@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Build the pinned b12921 quantize.cu host object with all registrations intact,
-# routing its Q8_1 entries to a separately linked sm_86 image.
+# routing its Q8_1 entries to a separately linked native image.
 : "${GGML_SOURCE_DIR:?set to the pinned llama.cpp ggml directory}"
 : "${NVK_CUDA_SDK_BIN:?set to the compatible CUDA SDK bin directory}"
 : "${NVML_INCLUDE:?set to official headers containing nvml.h}"
@@ -29,11 +29,20 @@ compile=${COMPILE_CU_OBJECT:-$sdk_bin/compile-cu-object}
 ptxjit=${PTXJIT:-$sdk_bin/ptxjit}
 make_nvfatbin=${MAKE_NVFATBIN:-$sdk_bin/make_nvfatbin}
 entry_checker=${ENTRY_CHECKER:-$sdk_bin/verify_host_entries.py}
+cuda_gpu_arch=${NVK_CUDA_GPU_ARCH:-sm_86}
 nvjitlink=${NVJITLINK:-}
 nvfatbin=${NVFATBIN:-}
 clang=${CLANG:-clang}
 host_target=${HOST_TARGET:-$("$clang" -dumpmachine)}
 macos_sysroot=${MACOS_SYSROOT:-$(xcrun --sdk macosx --show-sdk-path)}
+
+case "$cuda_gpu_arch" in
+    sm_86|sm_89) ;;
+    *)
+        echo "build-quantize-split: NVK_CUDA_GPU_ARCH must be sm_86 or sm_89" >&2
+        exit 2
+        ;;
+esac
 
 for required in "$cuda_src/quantize.cu" "$script_dir/source.sha256" \
     "$script_dir/quantize-registration-abi.txt" "$script_dir/quantize-split-glue.c.in" \
@@ -81,12 +90,21 @@ temps="$stage/compiler-temps"
 mkdir -p -- "$temps"
 
 echo "Compiling pinned quantize.cu with $compile"
-NVK_SAVE_COMPILE_TEMPS="$temps" "$compile" "${flags[@]}" -c \
+compile_arch_flags=()
+if [[ "$cuda_gpu_arch" == sm_89 ]]; then
+    compile_arch_flags=(--cuda-gpu-arch=sm_89)
+fi
+NVK_SAVE_COMPILE_TEMPS="$temps" "$compile" "${flags[@]}" \
+    "${compile_arch_flags[@]}" -c \
     "$cuda_src/quantize.cu" -o "$stage/original-quantize.cu.o"
 
 ptx="$temps/device.ptx"
-full_cubin="$temps/device.sm_86.cubin"
-full_fatbin="$temps/device.fatbin"
+full_cubin="$temps/device.$cuda_gpu_arch.cubin"
+if [[ "$cuda_gpu_arch" == sm_86 ]]; then
+    full_fatbin="$temps/device.fatbin"
+else
+    full_fatbin="$temps/device.sm_89.fatbin"
+fi
 host_ir="$temps/host.ll"
 for generated in "$ptx" "$full_cubin" "$full_fatbin" "$host_ir"; do
     [[ -s "$generated" ]] || { echo "build-quantize-split: compiler did not preserve $generated" >&2; exit 1; }
@@ -94,15 +112,22 @@ done
 
 assembler=(python3 "$script_dir/assemble-quantize-split.py"
     --host-ir "$host_ir" --ptx "$ptx" --full-cubin "$full_cubin"
+    --target-arch "$cuda_gpu_arch"
     --abi-manifest "$script_dir/quantize-registration-abi.txt"
     --entry-checker "$entry_checker" --output-dir "$stage")
 "${assembler[@]}" --mode select
 
 echo "Linking the selected Q8_1 entries with the official nvJitLink library"
-"$ptxjit" --kernels-used "$nvjitlink" "$ptx" "$stage/q8-only.cubin" \
-    "$stage/q8-kernels.txt"
+if [[ "$cuda_gpu_arch" == sm_86 ]]; then
+    "$ptxjit" --kernels-used "$nvjitlink" "$ptx" "$stage/q8-only.cubin" \
+        "$stage/q8-kernels.txt"
+else
+    "$ptxjit" --arch="$cuda_gpu_arch" --kernels-used "$nvjitlink" "$ptx" \
+        "$stage/q8-only.cubin" "$stage/q8-kernels.txt"
+fi
+metadata_name="nvk_quantize_q8_subset_${cuda_gpu_arch//_/}"
 "$make_nvfatbin" "$nvfatbin" "$stage/q8-only.cubin" "$stage/q8-only.fatbin" \
-    nvk_quantize_q8_subset_sm86
+    "$metadata_name"
 
 "${assembler[@]}" --mode prepare --q8-cubin "$stage/q8-only.cubin" \
     --q8-fatbin "$stage/q8-only.fatbin" --glue-template "$script_dir/quantize-split-glue.c.in"

@@ -73,6 +73,18 @@ def parse_sections(cubin: bytes) -> tuple[dict[str, tuple[int, bytes]], set[str]
     return sections, {name[6:] for name in sections if name.startswith(".text.")}
 
 
+def physical_sm(cubin: bytes) -> int:
+    if len(cubin) < 64 or cubin[:7] != b"\x7fELF\x02\x01\x01":
+        fail("input is not a little-endian ELF64 CUDA cubin")
+    flags = struct.unpack_from("<I", cubin, 48)[0]
+    abi = cubin[8]
+    if abi == 7:
+        return flags & 0xFF
+    if abi == 8:
+        return (flags >> 8) & 0xFF
+    fail(f"unsupported CUDA ELF ABI version {abi}")
+
+
 def undefined_symbols(cubin: bytes) -> set[str]:
     _sections, _text = parse_sections(cubin)
     shoff = struct.unpack_from("<Q", cubin, 40)[0]
@@ -203,6 +215,7 @@ def main() -> int:
     parser.add_argument("--host-ir", required=True)
     parser.add_argument("--ptx", required=True)
     parser.add_argument("--full-cubin", required=True)
+    parser.add_argument("--target-arch", choices=("sm_86", "sm_89"), default="sm_86")
     parser.add_argument("--abi-manifest", required=True)
     parser.add_argument("--entry-checker", required=True)
     parser.add_argument("--output-dir", required=True)
@@ -216,6 +229,12 @@ def main() -> int:
 
     try:
         checker, host_ir, ptx, full_cubin, expected, q8_names, non_q8, full_text, proof = load_inputs(args)
+        expected_sm = int(args.target_arch.removeprefix("sm_"))
+        ptx_target = re.findall(r"(?m)^\s*\.target\s+sm_(\d+)\b", ptx)
+        if ptx_target != [str(expected_sm)]:
+            fail(f"PTX must declare exactly one .target {args.target_arch}")
+        if physical_sm(full_cubin) != expected_sm:
+            fail(f"full cubin does not target {args.target_arch}")
         output = Path(args.output_dir)
         output.mkdir(parents=True, exist_ok=True)
         if args.mode == "select":
@@ -228,6 +247,8 @@ def main() -> int:
             fail("prepare/verify require --q8-cubin and --q8-fatbin")
         q8_cubin = Path(args.q8_cubin).read_bytes()
         q8_fatbin = Path(args.q8_fatbin).read_bytes()
+        if physical_sm(q8_cubin) != expected_sm:
+            fail(f"Q8 cubin does not target {args.target_arch}")
         q8_text = checker.cubin_text_names(q8_cubin)
         entry_set = set(expected)
         if set(q8_text)&entry_set != set(q8_names):

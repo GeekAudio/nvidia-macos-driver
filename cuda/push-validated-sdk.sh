@@ -16,6 +16,7 @@ if [[ $snapshot != "$commit" ]]; then
     git -C "$repo" diff --quiet "$commit" "$snapshot" -- . \
       ':!cuda/HACKINTOSH-CUDE.md' ':!cuda/README.md' ':!cuda/COMPATIBILITY.md' \
       ':!cuda/GPU-PORTING.md' ':!cuda/GPU-EVIDENCE.md' ':!cuda/INFERENCE-COMPATIBILITY.md' \
+      ':!cuda/experiments/README.md' ':!cuda/experiments/TRAINING.md' \
       ':!cuda/github-issues/' ':!cuda/inference/' ':!cuda/push-validated-sdk.sh' ||
     fail 'Use the exact validated commit when CUDA build inputs change.'
 fi

@@ -5,15 +5,13 @@
 <h1 align="center">Hackintosh-cuda</h1>
 
 <p align="center">
-  <a href="#install-and-run">Install</a> · <a href="#gpu-support">GPU support</a> · <a href="#简体中文">简体中文</a>
+  <a href="#install-and-run">Install</a> · <a href="#gpu-support">GPU support</a> · <a href="#training-and-fine-tuning">Training</a> · <a href="#简体中文">简体中文</a>
 </p>
 
 Hackintosh-cuda runs local large language models on NVIDIA GPUs under Intel
 x86-64 macOS. The inference release includes llama.cpp, the CUDA compatibility
 libraries it uses, and the NVK renderer. Development is focused on local GGUF
-inference, GPU compatibility, and performance. Training and fine-tuning are
-outside the project scope. Earlier framework and training experiments are
-documented in the [archive](cuda/experiments/README.md).
+inference, GPU compatibility, and performance.
 
 ## GPU support
 
@@ -39,6 +37,13 @@ extract it and run `bash ./install.sh`. Bring your own GGUF model. The
 [installation guide](cuda/inference/README.md) includes the full commands,
 device check and rollback.
 
+## Training and fine-tuning
+
+The inference ZIP supports running local GGUF models with llama.cpp. Full-model
+training, LoRA, and QLoRA remain experimental. The
+[training support guide](cuda/experiments/TRAINING.md) covers the existing
+PyTorch and cuDNN tests and what to include in a training compatibility report.
+
 - [GPU porting guide](cuda/GPU-PORTING.md) and [hardware evidence collection](cuda/GPU-EVIDENCE.md)
 - [Report a GPU port, inference failure, or performance result](https://github.com/GeekAudio/Hackintosh-cuda/issues/new/choose)
 - [SDK source and build guide](cuda/README.md), [API test coverage](cuda/COMPATIBILITY.md), [license](LICENSE), and [third-party notices](NOTICE)
@@ -47,8 +52,7 @@ device check and rollback.
 
 Hackintosh-cuda 用于在 Intel x86-64 macOS 上通过 NVIDIA 显卡部署本地大模型。
 推理发布包包含 llama.cpp、它调用的 CUDA 兼容库和 NVK 渲染器。开发仅推进本地
-GGUF 模型推理、显卡兼容和推理性能。项目不做模型训练和微调适配，
-历史框架及训练实验见[实验归档](cuda/experiments/README.md)。
+GGUF 模型推理、显卡兼容和推理性能。
 
 ### 显卡支持
 
@@ -71,6 +75,12 @@ Ollama 需要单独验证 CUDA 后端。详见[兼容性说明](cuda/INFERENCE-C
 RTX 5080 和 RTX 5060 请选择整合预览版。下载 ZIP，核对发布说明中的 SHA-256，再解压并运行
 包内的 `bash ./install.sh`。准备自己的
 GGUF 模型。[安装指南](cuda/inference/README.md)提供完整命令、显卡检查和回滚方法。
+
+### 训练与微调
+
+发布包支持通过 llama.cpp 运行本地 GGUF 模型。全量训练、LoRA 和 QLoRA
+属于实验范围。[训练支持说明](cuda/experiments/TRAINING.md#简体中文)列出了
+现有 PyTorch 和 cuDNN 测试，以及如何提交训练兼容性结果。
 
 - [显卡移植指南](cuda/GPU-PORTING.md)与[适配资料提取](cuda/GPU-EVIDENCE.md)
 - [提交显卡适配、推理故障或性能结果](https://github.com/GeekAudio/Hackintosh-cuda/issues/new/choose)

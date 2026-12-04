@@ -10,6 +10,7 @@ the [inference guide](../inference/README.md).
 
 | Record | Contents |
 | --- | --- |
+| [Training support guide](TRAINING.md) | Release scope, the PyTorch GPU probe, and training compatibility reports. |
 | [SDK build and usage](SDK-GUIDE.md), [API validation](SDK-API-VALIDATION.md), [developer SDK regression recipes](SDK-REGRESSION.txt) | Earlier compiler, sparse and dense library, GPU, and framework compatibility work. |
 | [cuDNN kernels](CUDNN-KERNELS.md) | Forward fixtures and archived backward and training experiments. |
 | [PyTorch toolchain](PYTORCH-TOOLCHAIN.md), [ATen](PYTORCH-ATEN.md), [C10](PYTORCH-C10.md) | Native framework build, allocator, operator, and gradient experiments. |
@@ -27,6 +28,7 @@ regression record use the extracted developer SDK as the working directory.
 
 | 记录 | 内容 |
 | --- | --- |
+| [训练支持说明](TRAINING.md#简体中文) | 发布包支持范围、PyTorch 真机探针和训练兼容性报告。 |
 | [SDK 构建和使用](SDK-GUIDE.zh-CN.md)、[API 验证](SDK-API-VALIDATION.zh-CN.md)、[开发 SDK 回归命令](SDK-REGRESSION.zh-CN.txt) | 早期编译器、稀疏和稠密计算库、GPU 及框架兼容工作。 |
 | [cuDNN 内核](CUDNN-KERNELS.zh-CN.md) | 前向测试，以及已归档的反向传播和训练实验。 |
 | [PyTorch 工具链](PYTORCH-TOOLCHAIN.zh-CN.md)、[ATen](PYTORCH-ATEN.zh-CN.md)、[C10](PYTORCH-C10.zh-CN.md) | 原生框架构建、内存分配器、算子及梯度实验。 |

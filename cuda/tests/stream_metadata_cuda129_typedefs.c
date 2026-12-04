@@ -1,0 +1,7 @@
+#include <cuda.h>
+#include <cudaTypedefs.h>
+
+PFN_cuStreamGetId_v12000 nvk_cuda129_stream_get_id;
+PFN_cuStreamGetId_v12000_ptsz nvk_cuda129_stream_get_id_ptsz;
+PFN_cuStreamGetDevice_v12080 nvk_cuda129_stream_get_device;
+PFN_cuStreamGetDevice_v12080_ptsz nvk_cuda129_stream_get_device_ptsz;

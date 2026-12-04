@@ -365,6 +365,8 @@ required_build_files=(
     driver_link
     driver_library
     driver_module_introspection
+    stream_metadata_identity_gpu
+    stream_metadata_identity_gpu_ptds
     runtime_library
     driver_proc_address
     driver_copy3d
@@ -408,6 +410,8 @@ required_build_files=(
     pitched_copy3d_ptds
     pitched_memset
     pitched_memset_ptds
+    driver_memset_16_32
+    driver_memset_16_32_ptds
     pitched_alloc
     device_attributes
     device_pci
@@ -887,6 +891,7 @@ copy_source cuda/driver_copy3d.c cuda/driver_copy3d.c
 copy_source cuda/tests/driver_proc_address.c tests/driver_proc_address.c
 copy_source cuda/tests/driver_library.c tests/driver_library.c
 copy_source cuda/tests/driver_module_introspection.c tests/driver_module_introspection.c
+copy_source cuda/tests/driver_memset_16_32.c tests/driver_memset_16_32.c
 copy_source cuda/tests/runtime_library.c tests/runtime_library.c
 copy_source cuda/tests/driver_copy3d.c tests/driver_copy3d.c
 copy_source cuda/tests/driver_copy2d.c tests/driver_copy2d.c
@@ -958,6 +963,7 @@ copy_source cuda/driver_state_lock.c cuda/driver_state_lock.c
 copy_source cuda/driver_state_lock.h cuda/driver_state_lock.h
 copy_source cuda/context_thread_state.c cuda/context_thread_state.c
 copy_source cuda/context_thread_state.h cuda/context_thread_state.h
+copy_source cuda/stream_metadata_ids.h cuda/stream_metadata_ids.h
 copy_source cuda/init_coordinator.h cuda/init_coordinator.h
 copy_source cuda/tests/cuda_user_object_host.c tests/cuda_user_object_host.c
 copy_source cuda/tests/cuda_graph_user_object_host.c tests/cuda_graph_user_object_host.c
@@ -975,6 +981,12 @@ copy_source cuda/tests/run_init_coordinator_host.sh tests/run_init_coordinator_h
 copy_source cuda/tests/context_thread_state_host.c tests/context_thread_state_host.c
 copy_source cuda/tests/runtime_context_destroyed_error_host.c tests/runtime_context_destroyed_error_host.c
 copy_source cuda/tests/run_context_thread_state_host.sh tests/run_context_thread_state_host.sh 755
+copy_source cuda/tests/stream_metadata_ids_cpu.c tests/stream_metadata_ids_cpu.c
+copy_source cuda/tests/stream_metadata_local_driver_abi.c tests/stream_metadata_local_driver_abi.c
+copy_source cuda/tests/stream_metadata_local_runtime_abi.c tests/stream_metadata_local_runtime_abi.c
+copy_source cuda/tests/stream_metadata_cuda129_typedefs.c tests/stream_metadata_cuda129_typedefs.c
+copy_source cuda/tests/run_stream_metadata_cpu.sh tests/run_stream_metadata_cpu.sh 755
+copy_source cuda/tests/stream_metadata_identity_gpu.c tests/stream_metadata_identity_gpu.c
 copy_source cuda/tests/library_streams.c tests/library_streams.c
 copy_source cuda/tests/async_memory.cu tests/async_memory.cu
 copy_source cuda/tests/memory_pools.c tests/memory_pools.c
@@ -3045,6 +3057,8 @@ From this extracted directory, run:
   ./bin/pitched_copy3d_ptds
   ./bin/pitched_memset
   ./bin/pitched_memset_ptds
+  ./bin/driver_memset_16_32
+  ./bin/driver_memset_16_32_ptds
   ./bin/device_pci
   ./bin/device_attributes
   ./bin/device_flags
@@ -3055,6 +3069,8 @@ From this extracted directory, run:
   ./bin/driver_proc_address ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/driver_library ./cuda/kernels/vector_add.sm_86.cubin --lazy
   ./bin/driver_module_introspection ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/stream_metadata_identity_gpu
+  ./bin/stream_metadata_identity_gpu_ptds
   ./bin/driver_library ./cuda/kernels/vector_add.sm_86.cubin --eager --file
   ./bin/runtime_library ./cuda/kernels/vector_add.sm_86.cubin --set-attribute
   ./bin/driver_copy3d
@@ -3755,6 +3771,8 @@ for relative_file in \
     bin/driver_proc_address \
     bin/driver_library \
     bin/driver_module_introspection \
+    bin/stream_metadata_identity_gpu \
+    bin/stream_metadata_identity_gpu_ptds \
     bin/runtime_library \
     bin/driver_copy3d \
     bin/driver_copy3d_ptds \
@@ -4006,6 +4024,8 @@ for relative_file in \
     tests/pitched_copy3d.c \
     bin/pitched_memset \
     bin/pitched_memset_ptds \
+    bin/driver_memset_16_32 \
+    bin/driver_memset_16_32_ptds \
     tests/pitched_memset.c \
     bin/libcusolver_nvk.dylib \
     bin/libcusolver.dylib \
@@ -4281,6 +4301,7 @@ for relative_file in \
     tests/driver_proc_address.c \
     tests/driver_library.c \
     tests/driver_module_introspection.c \
+    tests/driver_memset_16_32.c \
     tests/runtime_library.c \
     tests/driver_copy3d.c \
     tests/driver_copy2d.c \
@@ -4315,6 +4336,7 @@ for relative_file in \
     cuda/driver_state_lock.h \
     cuda/context_thread_state.c \
     cuda/context_thread_state.h \
+    cuda/stream_metadata_ids.h \
     cuda/init_coordinator.h \
     tests/cuda_user_object_host.c \
     tests/cuda_graph_user_object_host.c \
@@ -4334,6 +4356,12 @@ for relative_file in \
     tests/context_thread_state_host.c \
     tests/runtime_context_destroyed_error_host.c \
     tests/run_context_thread_state_host.sh \
+    tests/stream_metadata_ids_cpu.c \
+    tests/stream_metadata_local_driver_abi.c \
+    tests/stream_metadata_local_runtime_abi.c \
+    tests/stream_metadata_cuda129_typedefs.c \
+    tests/run_stream_metadata_cpu.sh \
+    tests/stream_metadata_identity_gpu.c \
     cuda/nvrtc_api.c \
     cuda/nvrtc_transport.c \
     cuda/nvrtc_compile_internal.h \

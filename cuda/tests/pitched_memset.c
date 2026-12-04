@@ -6,6 +6,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+_Static_assert(sizeof(CUDA_MEMSET_NODE_PARAMS) == sizeof(struct cudaMemsetParams),
+               "Driver and Runtime memset node parameters share an ABI");
+_Static_assert(offsetof(CUDA_MEMSET_NODE_PARAMS, dst) ==
+                   offsetof(struct cudaMemsetParams, dst) &&
+               offsetof(CUDA_MEMSET_NODE_PARAMS, pitch) ==
+                   offsetof(struct cudaMemsetParams, pitch) &&
+               offsetof(CUDA_MEMSET_NODE_PARAMS, value) ==
+                   offsetof(struct cudaMemsetParams, value) &&
+               offsetof(CUDA_MEMSET_NODE_PARAMS, elementSize) ==
+                   offsetof(struct cudaMemsetParams, elementSize) &&
+               offsetof(CUDA_MEMSET_NODE_PARAMS, width) ==
+                   offsetof(struct cudaMemsetParams, width) &&
+               offsetof(CUDA_MEMSET_NODE_PARAMS, height) ==
+                   offsetof(struct cudaMemsetParams, height),
+               "Driver and Runtime memset parameter fields share offsets");
+
 #define GUARD2 ((size_t)29)
 #define PITCH2 ((size_t)31)
 #define ROWS2 ((size_t)7)
@@ -43,6 +59,14 @@
         (void)cuGetErrorName(status_, &name_); \
         fprintf(stderr, "%s:%d: %s failed: %s (%d)\n", __FILE__, __LINE__, \
                 #call, name_ ? name_ : "CUDA Driver error", (int)status_); \
+        goto cleanup; \
+    } \
+} while (0)
+
+#define CHECK(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "%s:%d: check failed: %s\n", \
+                __FILE__, __LINE__, #condition); \
         goto cleanup; \
     } \
 } while (0)
@@ -257,6 +281,40 @@ int main(void)
     capture_active = 0;
     if (!verify_single_memset_graph(graph, &graph_node))
         goto cleanup;
+    struct cudaMemsetParams runtime_params;
+    memset(&runtime_params, 0xa5, sizeof(runtime_params));
+    RT(cudaGraphMemsetNodeGetParams(graph_node, &runtime_params));
+    CHECK(runtime_params.dst == target2d && runtime_params.pitch == PITCH2 &&
+          runtime_params.value == 0x97 && runtime_params.elementSize == 1 &&
+          runtime_params.width == WIDTH2 && runtime_params.height == HEIGHT2);
+    CUDA_MEMSET_NODE_PARAMS driver_params;
+    memset(&driver_params, 0xa5, sizeof(driver_params));
+    DR(cuGraphMemsetNodeGetParams((CUgraphNode)graph_node, &driver_params));
+    CHECK(driver_params.dst == (CUdeviceptr)(uintptr_t)target2d &&
+          driver_params.pitch == PITCH2 && driver_params.value == 0x97 &&
+          driver_params.elementSize == 1 && driver_params.width == WIDTH2 &&
+          driver_params.height == HEIGHT2);
+    cudaGraphNode_t empty_node = NULL;
+    RT(cudaGraphAddEmptyNode(&empty_node, graph, &graph_node, 1));
+    struct cudaMemsetParams runtime_before = runtime_params;
+    CHECK(cudaGraphMemsetNodeGetParams(empty_node, &runtime_params) ==
+          cudaErrorInvalidValue);
+    CHECK(runtime_params.dst == runtime_before.dst &&
+          runtime_params.pitch == runtime_before.pitch &&
+          runtime_params.value == runtime_before.value &&
+          runtime_params.elementSize == runtime_before.elementSize &&
+          runtime_params.width == runtime_before.width &&
+          runtime_params.height == runtime_before.height);
+    (void)cudaGetLastError();
+    CUDA_MEMSET_NODE_PARAMS driver_before = driver_params;
+    CHECK(cuGraphMemsetNodeGetParams((CUgraphNode)empty_node, &driver_params) ==
+          CUDA_ERROR_INVALID_VALUE);
+    CHECK(driver_params.dst == driver_before.dst &&
+          driver_params.pitch == driver_before.pitch &&
+          driver_params.value == driver_before.value &&
+          driver_params.elementSize == driver_before.elementSize &&
+          driver_params.width == driver_before.width &&
+          driver_params.height == driver_before.height);
     RT(cudaGraphInstantiate(&graph_exec, graph, 0));
     RT(cudaGraphLaunch(graph_exec, stream));
     RT(cudaStreamSynchronize(stream));
@@ -338,6 +396,38 @@ int main(void)
     capture_active = 0;
     if (!verify_single_memset_graph(graph, &graph_node))
         goto cleanup;
+    runtime_params = (struct cudaMemsetParams){
+        .dst = target2d, .pitch = PITCH2, .value = 0x97,
+        .elementSize = 1, .width = WIDTH2, .height = HEIGHT2
+    };
+    struct cudaMemsetParams runtime_sentinel = runtime_params;
+    CHECK(cudaGraphMemsetNodeGetParams(graph_node, &runtime_params) ==
+          cudaErrorNotSupported);
+    CHECK(runtime_params.dst == runtime_sentinel.dst &&
+          runtime_params.pitch == runtime_sentinel.pitch &&
+          runtime_params.value == runtime_sentinel.value &&
+          runtime_params.elementSize == runtime_sentinel.elementSize &&
+          runtime_params.width == runtime_sentinel.width &&
+          runtime_params.height == runtime_sentinel.height);
+    (void)cudaGetLastError();
+    CUDA_MEMSET_NODE_PARAMS unsupported_params = {
+        .dst = (CUdeviceptr)(uintptr_t)target2d,
+        .pitch = PITCH2,
+        .value = 0x97,
+        .elementSize = 1,
+        .width = WIDTH2,
+        .height = HEIGHT2
+    };
+    CUDA_MEMSET_NODE_PARAMS unsupported_sentinel = unsupported_params;
+    CHECK(cuGraphMemsetNodeGetParams((CUgraphNode)graph_node,
+                                    &unsupported_params) ==
+          CUDA_ERROR_NOT_SUPPORTED);
+    CHECK(unsupported_params.dst == unsupported_sentinel.dst &&
+          unsupported_params.pitch == unsupported_sentinel.pitch &&
+          unsupported_params.value == unsupported_sentinel.value &&
+          unsupported_params.elementSize == unsupported_sentinel.elementSize &&
+          unsupported_params.width == unsupported_sentinel.width &&
+          unsupported_params.height == unsupported_sentinel.height);
     RT(cudaGraphInstantiate(&graph_exec, graph, 0));
     RT(cudaGraphLaunch(graph_exec, stream));
     RT(cudaStreamSynchronize(stream));

@@ -177,6 +177,7 @@ ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(O
 
 .PHONY: all test test-user-object-host test-graph-user-object-host test-user-object-abi test-user-object-runtime-abi test-device-reset test-driver-proc-address test-cudnn-pooling test-cudnn-norm test-cudnn-norm-frontend test-cudnn-norm-backward test-cudnn-norm-backward-frontend test-cudnn-sdpa test-cudnn-sdpa-frontend test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-cublas-geqrf-batched test-cublas-gels-batched test-cusolver-lu test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 .PHONY: test-context-thread-state-host test-cusparse-bsrsv2 test-cusparse-bsrsv2-static
+.PHONY: test-stream-metadata-host test-stream-metadata-gpu test-stream-metadata-gpu-ptds
 .PHONY: test-backend-fence-wait-host
 .PHONY: test-cufft-thread-safety-host
 .PHONY: test-cusolver-host-registry-threads
@@ -192,8 +193,10 @@ ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(O
 .PHONY: test-context-local-storage
 all: $(OUT)/cufft_library_metadata
 all: $(OUT)/cufft_plan_many64_abi $(OUT)/cufft_plan_many64_gpu $(OUT)/driver_module_introspection
+all: $(OUT)/stream_metadata_identity_gpu $(OUT)/stream_metadata_identity_gpu_ptds
 all: $(OUT)/cuda_jit_flags_gpu
 all: $(OUT)/pitched_memset $(OUT)/pitched_memset_ptds
+all: $(OUT)/driver_memset_16_32 $(OUT)/driver_memset_16_32_ptds
 all: $(OUT)/driver_copy2d $(OUT)/driver_copy2d_ptds $(OUT)/cusolver_potri $(OUT)/cublas_reductions_double $(OUT)/nvrtc_pch_artifact $(OUT)/cusolver_ormqr $(OUT)/driver_copy3d $(OUT)/driver_copy3d_ptds $(OUT)/cublas_vectors_double $(OUT)/cusparse_spsv $(OUT)/cusparse_spgemm $(OUT)/fft_plan_many $(OUT)/cudnn_tensor_utilities $(OUT)/cublas_reductions $(OUT)/cusolver_orgqr $(OUT)/cublas_vectors $(OUT)/cusparse_coo $(OUT)/fft_double $(OUT)/cudnn_op_tensor $(OUT)/cusolver_qr $(OUT)/nvrtc_extended_abi $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds $(OUT)/curand_philox
 all: $(OUT)/cusolver_gesvd_gpu
 all: $(OUT)/cusolver_complex_gesvd_gpu
@@ -241,7 +244,7 @@ all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmu
 $(OUT):
 	mkdir -p "$@"
 
-$(LIB): Makefile $(DRIVER_SOURCES) $(ZSTD_SOURCES) $(ZSTD_HEADERS) driver_state_lock.h backend.h va_guard.h context_thread_state.h cuda_subset.h cuda_user_object.h cuda_graph_internal.h driver_link_internal.h driver_library_internal.h cubin_elf.h cubin_entries.h ptx_loader.h fatbin_image.h module_image_internal.h runtime_internal.h init_coordinator.h include/cuda_runtime_api.h | $(OUT)
+$(LIB): Makefile $(DRIVER_SOURCES) $(ZSTD_SOURCES) $(ZSTD_HEADERS) driver_state_lock.h backend.h va_guard.h context_thread_state.h stream_metadata_ids.h cuda_subset.h cuda_user_object.h cuda_graph_internal.h driver_link_internal.h driver_library_internal.h cubin_elf.h cubin_entries.h ptx_loader.h fatbin_image.h module_image_internal.h runtime_internal.h init_coordinator.h include/cuda_runtime_api.h | $(OUT)
 	$(CC) $(CPPFLAGS) -I"$(VULKAN_HEADERS)" $(CFLAGS) -std=c11 $(WARNINGS) -DZSTD_DISABLE_ASM \
 	    -dynamiclib -Wl,-install_name,@rpath/libcuda_nvk.dylib \
 	    '-Wl,-exported_symbol,_cu[A-Z]*' '-Wl,-exported_symbol,_nvkCuModuleLoadCubin' \
@@ -679,6 +682,22 @@ $(OUT)/driver_link: tests/driver_link.c cuda_subset.h $(OUT)/libcuda.dylib
 $(OUT)/driver_proc_address: tests/driver_proc_address.c cuda_subset.h include/cuda.h include/cuda_runtime_api.h $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcuda_nvk -lcudart_nvk $(LDFLAGS) -o "$@"
+
+$(OUT)/stream_metadata_identity_gpu_ptds: PTDS_FLAGS = -DCUDA_API_PER_THREAD_DEFAULT_STREAM
+$(OUT)/stream_metadata_identity_gpu $(OUT)/stream_metadata_identity_gpu_ptds: tests/stream_metadata_identity_gpu.c include/cuda.h include/cuda_runtime_api.h $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib
+	$(CC) $(CPPFLAGS) $(PTDS_FLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -pthread -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
+
+$(OUT)/driver_memset_16_32_ptds: PTDS_FLAGS = -DCUDA_API_PER_THREAD_DEFAULT_STREAM
+$(OUT)/driver_memset_16_32 $(OUT)/driver_memset_16_32_ptds: tests/driver_memset_16_32.c include/cuda.h $(OUT)/libcuda.dylib
+	$(CC) $(CPPFLAGS) $(PTDS_FLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcuda_nvk $(LDFLAGS) -o "$@"
+
+test-stream-metadata-gpu: $(OUT)/stream_metadata_identity_gpu
+	"$(OUT)/stream_metadata_identity_gpu"
+
+test-stream-metadata-gpu-ptds: $(OUT)/stream_metadata_identity_gpu_ptds
+	"$(OUT)/stream_metadata_identity_gpu_ptds"
 
 $(OUT)/cuda_user_object_host: tests/cuda_user_object_host.c cuda_user_object.c cuda_user_object.h cuda_subset.h | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude -pthread \
@@ -1323,13 +1342,19 @@ test-init-coordinator-host:
 test-context-thread-state-host:
 	CC="$(CC)" sh tests/run_context_thread_state_host.sh
 
+test-stream-metadata-host:
+	CC="$(CC)" sh tests/run_stream_metadata_cpu.sh
+
 test-backend-fence-wait-host:
 	CC="$(CC)" VULKAN_HEADERS="$(VULKAN_HEADERS)" sh tests/run_backend_fence_wait_host.sh
 
 test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap test-init-coordinator-host test-context-thread-state-host test-backend-fence-wait-host test-cufft-thread-safety-host
 test: test-cusolver-host-registry-threads test-cusparse-host-threads test-cublaslt-registry-host test-cublas-threading-host
+test: test-stream-metadata-host
 	"$(OUT)/device_reset" "$(KERNEL)"
 	"$(OUT)/driver_proc_address" "$(KERNEL)"
+	"$(OUT)/stream_metadata_identity_gpu"
+	"$(OUT)/stream_metadata_identity_gpu_ptds"
 	"$(OUT)/driver_library" "$(KERNEL)" --lazy
 	"$(OUT)/driver_module_introspection" "$(KERNEL)"
 	"$(OUT)/driver_library" "$(KERNEL)" --eager --file
@@ -1353,6 +1378,8 @@ test: test-cusolver-host-registry-threads test-cusparse-host-threads test-cublas
 	"$(OUT)/pitched_copy3d_ptds"
 	"$(OUT)/pitched_memset"
 	"$(OUT)/pitched_memset_ptds"
+	"$(OUT)/driver_memset_16_32"
+	"$(OUT)/driver_memset_16_32_ptds"
 	"$(OUT)/pitched_alloc"
 	"$(OUT)/device_flags"
 	"$(OUT)/device_pci"

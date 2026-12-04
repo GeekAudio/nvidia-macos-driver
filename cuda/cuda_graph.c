@@ -2570,6 +2570,45 @@ CUresult cuGraphMemFreeNodeGetParams(CUgraphNode handle, CUdeviceptr *out)
     return CUDA_SUCCESS;
 }
 
+CUresult cuGraphMemsetNodeGetParams(CUgraphNode handle,
+                                    CUDA_MEMSET_NODE_PARAMS *out)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    GraphNode *node;
+    CUresult result = get_graph_node(handle, &node);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (node->type != CU_GRAPH_NODE_TYPE_MEMSET ||
+        node->command.memory.operation != GRAPH_FILL)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    const CudaGraphMemory *memory = &node->command.memory;
+    /* CUDA_MEMSET_NODE_PARAMS only describes a 2D layout. The internal NVK
+     * capture record can retain depth and slice pitch for 3D replay, but
+     * flattening that shape here would return parameters that do not describe
+     * the captured operation. */
+    if (memory->depth > 1)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    const size_t element_size = memory->element_size;
+    if ((element_size != 1 && element_size != 2 && element_size != 4) ||
+        memory->bytes % element_size != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    const uint32_t mask = UINT32_MAX >> (32 - 8 * element_size);
+
+    CUDA_MEMSET_NODE_PARAMS params = {
+        .dst = memory->destination,
+        .pitch = memory->pitch,
+        .value = memory->fill_pattern & mask,
+        .elementSize = (unsigned int)element_size,
+        .width = memory->bytes / element_size,
+        .height = memory->height
+    };
+    *out = params;
+    return CUDA_SUCCESS;
+}
+
 CUresult cuGraphKernelNodeGetAttribute(CUgraphNode node, CUkernelNodeAttrID attribute,
                                        CUkernelNodeAttrValue *value)
 {
@@ -2817,11 +2856,14 @@ static CUresult replay_node(const GraphNode *node, CUstream stream, bool auto_fr
     case GRAPH_COPY_D_TO_D:
         return cuMemcpyDtoDAsync_v2(m->destination, m->source, m->bytes, stream);
     case GRAPH_FILL:
-        if (m->height > 1 || m->depth > 1)
-            return nvkCuMemsetPitched(m->destination, m->value, m->bytes,
-                                       m->height, m->depth, m->pitch,
-                                       m->slice_pitch, stream, 0);
-        return cuMemsetD8Async(m->destination, m->value, m->bytes, stream);
+        if ((m->element_size != 1 && m->element_size != 2 &&
+             m->element_size != 4) || m->bytes % m->element_size != 0)
+            return CUDA_ERROR_INVALID_VALUE;
+        return nvkCuMemsetPitchedPattern(m->destination, m->fill_pattern,
+                                         m->element_size,
+                                         m->bytes / m->element_size, m->height,
+                                         m->depth, m->pitch, m->slice_pitch,
+                                         stream, 0);
     }
     return CUDA_ERROR_INVALID_VALUE;
 }
@@ -3531,10 +3573,20 @@ static void graph_dot_write_node(FILE *out, const GraphNode *node, size_t id,
         break;
     }
     case CU_GRAPH_NODE_TYPE_MEMSET:
-        if (flags & CU_GRAPH_DEBUG_DOT_FLAGS_MEMSET_NODE_PARAMS)
-            fprintf(out, "\\nbytes=%zu value=%u dst=0x%" PRIx64,
-                    node->command.memory.bytes, (unsigned int)node->command.memory.value,
-                    node->command.memory.destination);
+        if (flags & CU_GRAPH_DEBUG_DOT_FLAGS_MEMSET_NODE_PARAMS) {
+            const CudaGraphMemory *memory = &node->command.memory;
+            if (memory->element_size == 1) {
+                fprintf(out, "\nbytes=%zu value=%u dst=0x%" PRIx64,
+                        memory->bytes, (unsigned int)(memory->fill_pattern & 0xffu),
+                        memory->destination);
+            } else {
+                fprintf(out, "\nbytes=%zu element=%zu width=%zu pattern=0x%08" PRIx32
+                             " dst=0x%" PRIx64,
+                        memory->bytes, memory->element_size,
+                        memory->bytes / memory->element_size,
+                        memory->fill_pattern, memory->destination);
+            }
+        }
         break;
     case CU_GRAPH_NODE_TYPE_EVENT_RECORD:
     case CU_GRAPH_NODE_TYPE_WAIT_EVENT:

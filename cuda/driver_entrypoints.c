@@ -70,12 +70,40 @@ CUresult cuMemsetD8Async_ptsz(CUdeviceptr dst, unsigned char value, size_t bytes
     return cuMemsetD8Async(dst, value, bytes, per_thread(stream));
 }
 
+CUresult cuMemsetD16Async_ptsz(CUdeviceptr dst, unsigned short value,
+                               size_t elements, CUstream stream)
+{
+    return cuMemsetD16Async(dst, value, elements, per_thread(stream));
+}
+
+CUresult cuMemsetD32Async_ptsz(CUdeviceptr dst, unsigned int value,
+                               size_t elements, CUstream stream)
+{
+    return cuMemsetD32Async(dst, value, elements, per_thread(stream));
+}
+
 CUresult cuMemsetD2D8Async_ptsz(CUdeviceptr destination, size_t pitch,
                                unsigned char value, size_t width, size_t height,
                                CUstream stream)
 {
     return cuMemsetD2D8Async(destination, pitch, value, width, height,
                              per_thread(stream));
+}
+
+CUresult cuMemsetD2D16Async_ptsz(CUdeviceptr destination, size_t pitch,
+                                unsigned short value, size_t width, size_t height,
+                                CUstream stream)
+{
+    return cuMemsetD2D16Async(destination, pitch, value, width, height,
+                              per_thread(stream));
+}
+
+CUresult cuMemsetD2D32Async_ptsz(CUdeviceptr destination, size_t pitch,
+                                unsigned int value, size_t width, size_t height,
+                                CUstream stream)
+{
+    return cuMemsetD2D32Async(destination, pitch, value, width, height,
+                              per_thread(stream));
 }
 
 CUresult cuMemAllocAsync_ptsz(CUdeviceptr *out, size_t bytes, CUstream stream)
@@ -105,6 +133,16 @@ CUresult cuStreamGetFlags_ptsz(CUstream stream, unsigned *flags)
 CUresult cuStreamGetPriority_ptsz(CUstream stream, int *priority)
 {
     return cuStreamGetPriority(per_thread(stream), priority);
+}
+
+CUresult cuStreamGetId_ptsz(CUstream stream, unsigned long long *stream_id)
+{
+    return cuStreamGetId(per_thread(stream), stream_id);
+}
+
+CUresult cuStreamGetDevice_ptsz(CUstream stream, CUdevice *device)
+{
+    return cuStreamGetDevice(per_thread(stream), device);
 }
 
 CUresult cuStreamGetCtx_ptsz(CUstream stream, CUcontext *context)
@@ -317,6 +355,7 @@ static const Entry entries[] = {
     API(cuGraphAddMemFreeNode, 11040),
     API(cuGraphMemAllocNodeGetParams, 11040),
     API(cuGraphMemFreeNodeGetParams, 11040),
+    API(cuGraphMemsetNodeGetParams, 10000),
     API(cuGraphInstantiate, 10000),
     VERSIONED(cuGraphInstantiate, cuGraphInstantiate_v2, 11000),
     VERSIONED(cuGraphInstantiate, cuGraphInstantiateWithFlags, 11040),
@@ -398,10 +437,22 @@ static const Entry entries[] = {
     STREAM(cuMemcpy3D, cuMemcpy3D_v2, 3020, cuMemcpy3D_v2_ptds),
     STREAM(cuMemcpy3DAsync, cuMemcpy3DAsync_v2, 3020, cuMemcpy3DAsync_v2_ptsz),
     STREAM(cuMemsetD8, cuMemsetD8_v2, 3020, cuMemsetD8_v2_ptds),
+    API(cuMemsetD16, 2000),
+    API(cuMemsetD32, 2000),
+    STREAM(cuMemsetD16, cuMemsetD16_v2, 3020, cuMemsetD16_v2_ptds),
+    STREAM(cuMemsetD32, cuMemsetD32_v2, 3020, cuMemsetD32_v2_ptds),
     STREAM(cuMemsetD8Async, cuMemsetD8Async, 3020, cuMemsetD8Async_ptsz),
+    STREAM(cuMemsetD16Async, cuMemsetD16Async, 3020, cuMemsetD16Async_ptsz),
+    STREAM(cuMemsetD32Async, cuMemsetD32Async, 3020, cuMemsetD32Async_ptsz),
     API(cuMemsetD2D8, 2000),
     STREAM(cuMemsetD2D8, cuMemsetD2D8_v2, 3020, cuMemsetD2D8_v2_ptds),
     STREAM(cuMemsetD2D8Async, cuMemsetD2D8Async, 3020, cuMemsetD2D8Async_ptsz),
+    API(cuMemsetD2D16, 2000),
+    STREAM(cuMemsetD2D16, cuMemsetD2D16_v2, 3020, cuMemsetD2D16_v2_ptds),
+    STREAM(cuMemsetD2D16Async, cuMemsetD2D16Async, 3020, cuMemsetD2D16Async_ptsz),
+    API(cuMemsetD2D32, 2000),
+    STREAM(cuMemsetD2D32, cuMemsetD2D32_v2, 3020, cuMemsetD2D32_v2_ptds),
+    STREAM(cuMemsetD2D32Async, cuMemsetD2D32Async, 3020, cuMemsetD2D32Async_ptsz),
     API(cuModuleGetFunction, 2000),
     API(cuModuleGetFunctionCount, 12040),
     API(cuModuleEnumerateFunctions, 12040),
@@ -423,6 +474,8 @@ static const Entry entries[] = {
     STREAM(cuStreamGetCaptureInfo, cuStreamGetCaptureInfo_v3, 12030, cuStreamGetCaptureInfo_v3_ptsz),
     STREAM(cuStreamGetCtx, cuStreamGetCtx, 9020, cuStreamGetCtx_ptsz),
     STREAM(cuStreamGetCtx, cuStreamGetCtx_v2, 12050, cuStreamGetCtx_v2_ptsz),
+    STREAM(cuStreamGetId, cuStreamGetId, 12000, cuStreamGetId_ptsz),
+    STREAM(cuStreamGetDevice, cuStreamGetDevice, 12080, cuStreamGetDevice_ptsz),
     STREAM(cuStreamGetFlags, cuStreamGetFlags, 5050, cuStreamGetFlags_ptsz),
     STREAM(cuStreamGetPriority, cuStreamGetPriority, 5050, cuStreamGetPriority_ptsz),
     STREAM(cuStreamIsCapturing, cuStreamIsCapturing, 10000, cuStreamIsCapturing_ptsz),

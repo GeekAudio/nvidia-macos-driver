@@ -118,6 +118,16 @@ typedef struct CUDA_KERNEL_NODE_PARAMS_v2_st {
 } CUDA_KERNEL_NODE_PARAMS_v2;
 typedef CUDA_KERNEL_NODE_PARAMS_v2 CUDA_KERNEL_NODE_PARAMS;
 
+typedef struct CUDA_MEMSET_NODE_PARAMS_st {
+    CUdeviceptr dst;
+    size_t pitch;
+    unsigned int value;
+    unsigned int elementSize;
+    size_t width;
+    size_t height;
+} CUDA_MEMSET_NODE_PARAMS_v1;
+typedef CUDA_MEMSET_NODE_PARAMS_v1 CUDA_MEMSET_NODE_PARAMS;
+
 typedef enum CUmemAllocationType_enum {
     CU_MEM_ALLOCATION_TYPE_INVALID = 0,
     CU_MEM_ALLOCATION_TYPE_PINNED = 1,
@@ -664,6 +674,10 @@ CUresult cuLaunchHostFunc_ptsz(CUstream stream, CUhostFn fn, void *userData);
 CUresult cuIpcGetEventHandle(CUipcEventHandle *handle, CUevent event);
 CUresult cuIpcOpenEventHandle(CUevent *event, CUipcEventHandle handle);
 CUresult cuStreamGetPriority(CUstream stream, int *priority);
+CUresult cuStreamGetId(CUstream stream, unsigned long long *stream_id);
+CUresult cuStreamGetDevice(CUstream stream, CUdevice *device);
+CUresult cuStreamGetId_ptsz(CUstream stream, unsigned long long *stream_id);
+CUresult cuStreamGetDevice_ptsz(CUstream stream, CUdevice *device);
 CUresult cuStreamGetCtx(CUstream stream, CUcontext *context);
 CUresult cuStreamGetCtx_v2(CUstream stream,
                            CUcontext *context,
@@ -699,6 +713,7 @@ CUresult cuGraphAddMemFreeNode(CUgraphNode *out, CUgraph graph,
                                CUdeviceptr address);
 CUresult cuGraphMemAllocNodeGetParams(CUgraphNode node, CUDA_MEM_ALLOC_NODE_PARAMS *out);
 CUresult cuGraphMemFreeNodeGetParams(CUgraphNode node, CUdeviceptr *out);
+CUresult cuGraphMemsetNodeGetParams(CUgraphNode node, CUDA_MEMSET_NODE_PARAMS *out);
 CUresult cuDeviceGraphMemTrim(CUdevice device);
 CUresult cuDeviceGetGraphMemAttribute(CUdevice device, CUgraphMem_attribute attr, void *value);
 CUresult cuDeviceSetGraphMemAttribute(CUdevice device, CUgraphMem_attribute attr, void *value);
@@ -826,6 +841,12 @@ CUresult cuMemcpyDtoH_v2(void *destination, CUdeviceptr source, size_t bytes);
 CUresult cuMemcpyDtoD_v2(CUdeviceptr destination, CUdeviceptr source, size_t bytes);
 CUresult cuMemsetD8(CUdeviceptr destination, unsigned char value, unsigned int bytes);
 CUresult cuMemsetD8_v2(CUdeviceptr destination, unsigned char value, size_t bytes);
+CUresult cuMemsetD16(unsigned int destination, unsigned short value,
+                     unsigned int elements);
+CUresult cuMemsetD32(unsigned int destination, unsigned int value,
+                     unsigned int elements);
+CUresult cuMemsetD16_v2(CUdeviceptr destination, unsigned short value, size_t elements);
+CUresult cuMemsetD32_v2(CUdeviceptr destination, unsigned int value, size_t elements);
 CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination, const void *source,
                               size_t bytes, CUstream stream);
 CUresult cuMemcpyDtoHAsync_v2(void *destination, CUdeviceptr source,
@@ -846,6 +867,24 @@ CUresult cuMemsetD2D8_v2(CUdeviceptr destination, size_t pitch,
 CUresult cuMemsetD2D8Async(CUdeviceptr destination, size_t pitch,
                            unsigned char value, size_t width, size_t height,
                            CUstream stream);
+CUresult cuMemsetD2D16(unsigned int destination, unsigned int pitch,
+                       unsigned short value, unsigned int width, unsigned int height);
+CUresult cuMemsetD2D16_v2(CUdeviceptr destination, size_t pitch,
+                          unsigned short value, size_t width, size_t height);
+CUresult cuMemsetD2D16Async(CUdeviceptr destination, size_t pitch,
+                            unsigned short value, size_t width, size_t height,
+                            CUstream stream);
+CUresult cuMemsetD2D32(unsigned int destination, unsigned int pitch,
+                       unsigned int value, unsigned int width, unsigned int height);
+CUresult cuMemsetD2D32_v2(CUdeviceptr destination, size_t pitch,
+                          unsigned int value, size_t width, size_t height);
+CUresult cuMemsetD2D32Async(CUdeviceptr destination, size_t pitch,
+                            unsigned int value, size_t width, size_t height,
+                            CUstream stream);
+CUresult cuMemsetD16Async(CUdeviceptr destination, unsigned short value,
+                          size_t elements, CUstream stream);
+CUresult cuMemsetD32Async(CUdeviceptr destination, unsigned int value,
+                          size_t elements, CUstream stream);
 CUresult cuMemHostAlloc(void **pointer, size_t bytes, unsigned int flags);
 CUresult cuMemHostRegister_v2(void *pointer, size_t bytes, unsigned int flags);
 CUresult cuMemHostUnregister(void *pointer);
@@ -913,6 +952,11 @@ CUresult nvkCuMemsetPitched(CUdeviceptr destination, unsigned char value,
                             size_t width, size_t height, size_t depth,
                             size_t pitch, size_t slice_pitch,
                             CUstream stream, int synchronous);
+CUresult nvkCuMemsetPitchedPattern(CUdeviceptr destination, uint32_t pattern,
+                                   size_t element_size, size_t width_elements,
+                                   size_t height, size_t depth, size_t pitch,
+                                   size_t slice_pitch, CUstream stream,
+                                   int synchronous);
 CUresult nvkCuMemcpy3DPreflight(CUstream stream,
                                 CUdeviceptr device_source,
                                 const void *host_source,
@@ -996,9 +1040,19 @@ CUresult cuMemcpyDtoDAsync_v2_ptsz(CUdeviceptr dst, CUdeviceptr src, size_t byte
 CUresult cuMemcpy2DAsync_v2_ptsz(const CUDA_MEMCPY2D *copy, CUstream stream);
 CUresult cuMemcpy3DAsync_v2_ptsz(const CUDA_MEMCPY3D *copy, CUstream stream);
 CUresult cuMemsetD8Async_ptsz(CUdeviceptr dst, unsigned char value, size_t bytes, CUstream stream);
+CUresult cuMemsetD16Async_ptsz(CUdeviceptr dst, unsigned short value,
+                               size_t elements, CUstream stream);
+CUresult cuMemsetD32Async_ptsz(CUdeviceptr dst, unsigned int value,
+                               size_t elements, CUstream stream);
 CUresult cuMemsetD2D8Async_ptsz(CUdeviceptr destination, size_t pitch,
                                 unsigned char value, size_t width, size_t height,
                                 CUstream stream);
+CUresult cuMemsetD2D16Async_ptsz(CUdeviceptr destination, size_t pitch,
+                                 unsigned short value, size_t width, size_t height,
+                                 CUstream stream);
+CUresult cuMemsetD2D32Async_ptsz(CUdeviceptr destination, size_t pitch,
+                                 unsigned int value, size_t width, size_t height,
+                                 CUstream stream);
 CUresult cuStreamQuery_ptsz(CUstream stream);
 CUresult cuStreamSynchronize_ptsz(CUstream stream);
 CUresult cuStreamGetFlags_ptsz(CUstream stream, unsigned *flags);
@@ -1015,8 +1069,14 @@ CUresult cuMemcpy2D_v2_ptds(const CUDA_MEMCPY2D *copy);
 CUresult cuMemcpy2DUnaligned_v2_ptds(const CUDA_MEMCPY2D *copy);
 CUresult cuMemcpy3D_v2_ptds(const CUDA_MEMCPY3D *copy);
 CUresult cuMemsetD8_v2_ptds(CUdeviceptr dst, unsigned char value, size_t bytes);
+CUresult cuMemsetD16_v2_ptds(CUdeviceptr dst, unsigned short value, size_t elements);
+CUresult cuMemsetD32_v2_ptds(CUdeviceptr dst, unsigned int value, size_t elements);
 CUresult cuMemsetD2D8_v2_ptds(CUdeviceptr destination, size_t pitch,
                              unsigned char value, size_t width, size_t height);
+CUresult cuMemsetD2D16_v2_ptds(CUdeviceptr destination, size_t pitch,
+                               unsigned short value, size_t width, size_t height);
+CUresult cuMemsetD2D32_v2_ptds(CUdeviceptr destination, size_t pitch,
+                               unsigned int value, size_t width, size_t height);
 
 /* CUDA's public source spellings select the appropriate 64-bit entry point. */
 #ifndef CUDA_SUBSET_NO_V2_SOURCE_ALIASES
@@ -1039,7 +1099,11 @@ static inline CUresult cuGetProcAddress_v2_ptsz(const char *symbol, void **funct
 #define cuMemcpyDtoH cuMemcpyDtoH_v2_ptds
 #define cuMemcpyDtoD cuMemcpyDtoD_v2_ptds
 #define cuMemsetD8 cuMemsetD8_v2_ptds
+#define cuMemsetD16 cuMemsetD16_v2_ptds
+#define cuMemsetD32 cuMemsetD32_v2_ptds
 #define cuMemsetD2D8 cuMemsetD2D8_v2_ptds
+#define cuMemsetD2D16 cuMemsetD2D16_v2_ptds
+#define cuMemsetD2D32 cuMemsetD2D32_v2_ptds
 #define cuLaunchKernel cuLaunchKernel_ptsz
 #define cuLaunchHostFunc cuLaunchHostFunc_ptsz
 #define cuMemcpyHtoDAsync cuMemcpyHtoDAsync_v2_ptsz
@@ -1051,11 +1115,17 @@ static inline CUresult cuGetProcAddress_v2_ptsz(const char *symbol, void **funct
 #define cuMemcpy3D cuMemcpy3D_v2_ptds
 #define cuMemcpy3DAsync cuMemcpy3DAsync_v2_ptsz
 #define cuMemsetD8Async cuMemsetD8Async_ptsz
+#define cuMemsetD16Async cuMemsetD16Async_ptsz
+#define cuMemsetD32Async cuMemsetD32Async_ptsz
 #define cuMemsetD2D8Async cuMemsetD2D8Async_ptsz
+#define cuMemsetD2D16Async cuMemsetD2D16Async_ptsz
+#define cuMemsetD2D32Async cuMemsetD2D32Async_ptsz
 #define cuStreamQuery cuStreamQuery_ptsz
 #define cuStreamSynchronize cuStreamSynchronize_ptsz
 #define cuStreamGetFlags cuStreamGetFlags_ptsz
 #define cuStreamGetPriority cuStreamGetPriority_ptsz
+#define cuStreamGetId cuStreamGetId_ptsz
+#define cuStreamGetDevice cuStreamGetDevice_ptsz
 #define cuStreamGetCtx cuStreamGetCtx_ptsz
 #define cuStreamGetCtx_v2 cuStreamGetCtx_v2_ptsz
 #define cuEventRecord cuEventRecord_ptsz
@@ -1066,7 +1136,11 @@ static inline CUresult cuGetProcAddress_v2_ptsz(const char *symbol, void **funct
 #define cuMemcpyDtoH cuMemcpyDtoH_v2
 #define cuMemcpyDtoD cuMemcpyDtoD_v2
 #define cuMemsetD8 cuMemsetD8_v2
+#define cuMemsetD16 cuMemsetD16_v2
+#define cuMemsetD32 cuMemsetD32_v2
 #define cuMemsetD2D8 cuMemsetD2D8_v2
+#define cuMemsetD2D16 cuMemsetD2D16_v2
+#define cuMemsetD2D32 cuMemsetD2D32_v2
 #define cuMemcpyHtoDAsync cuMemcpyHtoDAsync_v2
 #define cuMemcpyDtoHAsync cuMemcpyDtoHAsync_v2
 #define cuMemcpyDtoDAsync cuMemcpyDtoDAsync_v2

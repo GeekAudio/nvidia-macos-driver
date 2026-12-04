@@ -28,6 +28,7 @@
 #define cufftPlanMany nvk_cufft_plan_many_impl
 #define cufftMakePlanMany nvk_cufft_make_plan_many_impl
 #define cufftMakePlanMany64 nvk_cufft_make_plan_many64_impl
+#define cufftGetSizeMany nvk_cufft_get_size_many_impl
 #define cufftGetSizeMany64 nvk_cufft_get_size_many64_impl
 #define cufftSetAutoAllocation nvk_cufft_set_auto_allocation_impl
 #define cufftGetSize nvk_cufft_get_size_impl
@@ -56,6 +57,9 @@ cufftResult CUFFTAPI nvk_cufft_make_plan_many64_impl(
     cufftHandle, int, long long int *, long long int *, long long int,
     long long int, long long int *, long long int, long long int,
     cufftType, long long int, size_t *);
+cufftResult CUFFTAPI nvk_cufft_get_size_many_impl(
+    cufftHandle, int, int *, int *, int, int, int *, int, int,
+    cufftType, int, size_t *);
 cufftResult CUFFTAPI nvk_cufft_get_size_many64_impl(
     cufftHandle, int, long long int *, long long int *, long long int,
     long long int, long long int *, long long int, long long int,
@@ -1712,6 +1716,43 @@ cufftResult CUFFTAPI cufftMakePlanMany64(
         arguments.batch, work_size);
 }
 
+cufftResult CUFFTAPI cufftGetSizeMany(
+    cufftHandle id, int rank, int *n, int *inembed,
+    int istride, int idist, int *onembed, int ostride, int odist,
+    cufftType type, int batch, size_t *work_size)
+{
+    if (!work_size)
+        return CUFFT_INVALID_VALUE;
+    *work_size = 0;
+    struct nvk_cufft_plan *plan = NULL;
+    cufftResult status = validate_plan_record(id, &plan);
+    if (status != CUFFT_SUCCESS)
+        return status;
+    if (rank <= 0)
+        return CUFFT_INVALID_VALUE;
+    if (rank > 2)
+        return CUFFT_NOT_SUPPORTED;
+    if (!n)
+        return CUFFT_INVALID_VALUE;
+
+    long long int dimensions[2] = {0, 0};
+    long long int input_embed[2] = {0, 0};
+    long long int output_embed[2] = {0, 0};
+    const bool advanced_layout = inembed && onembed;
+    for (int axis = 0; axis < rank; ++axis) {
+        dimensions[axis] = n[axis];
+        if (advanced_layout) {
+            input_embed[axis] = inembed[axis];
+            output_embed[axis] = onembed[axis];
+        }
+    }
+
+    return nvk_cufft_get_size_many64_impl(
+        id, rank, dimensions, advanced_layout ? input_embed : NULL,
+        istride, idist, advanced_layout ? output_embed : NULL,
+        ostride, odist, type, batch, work_size);
+}
+
 cufftResult CUFFTAPI cufftGetSizeMany64(
     cufftHandle id, int rank, long long int *n, long long int *inembed,
     long long int istride, long long int idist, long long int *onembed,
@@ -2503,6 +2544,7 @@ cufftResult CUFFTAPI cufftGetProperty(libraryPropertyType type, int *value)
 #undef cufftPlanMany
 #undef cufftMakePlanMany
 #undef cufftMakePlanMany64
+#undef cufftGetSizeMany
 #undef cufftGetSizeMany64
 #undef cufftSetAutoAllocation
 #undef cufftGetSize
@@ -2558,6 +2600,12 @@ CUFFT_LOCKED_API(cufftMakePlanMany64, nvk_cufft_make_plan_many64_impl,
                   long long int idist, long long int *onembed,
                   long long int ostride, long long int odist,
                   cufftType type, long long int batch, size_t *work_size),
+                 (id, rank, n, inembed, istride, idist, onembed, ostride,
+                  odist, type, batch, work_size))
+CUFFT_LOCKED_API(cufftGetSizeMany, nvk_cufft_get_size_many_impl,
+                 (cufftHandle id, int rank, int *n, int *inembed,
+                  int istride, int idist, int *onembed, int ostride,
+                  int odist, cufftType type, int batch, size_t *work_size),
                  (id, rank, n, inembed, istride, idist, onembed, ostride,
                   odist, type, batch, work_size))
 CUFFT_LOCKED_API(cufftGetSizeMany64, nvk_cufft_get_size_many64_impl,

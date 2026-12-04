@@ -641,6 +641,15 @@ struct cudaMemAllocNodeParams {
     void *dptr;
 };
 
+typedef struct cudaMemsetParams {
+    void *dst;
+    size_t pitch;
+    unsigned int value;
+    unsigned int elementSize;
+    size_t width;
+    size_t height;
+} cudaMemsetParams;
+
 enum cudaGraphMemAttributeType {
     cudaGraphMemAttrUsedMemCurrent = 0,
     cudaGraphMemAttrUsedMemHigh = 1,
@@ -1179,6 +1188,8 @@ cudaError_t CUDARTAPI cudaGraphAddMemFreeNode(cudaGraphNode_t *out, cudaGraph_t 
 cudaError_t CUDARTAPI cudaGraphMemAllocNodeGetParams(cudaGraphNode_t node,
                                                     struct cudaMemAllocNodeParams *out);
 cudaError_t CUDARTAPI cudaGraphMemFreeNodeGetParams(cudaGraphNode_t node, void **out);
+cudaError_t CUDARTAPI cudaGraphMemsetNodeGetParams(cudaGraphNode_t node,
+                                                    cudaMemsetParams *out);
 cudaError_t CUDARTAPI cudaDeviceGraphMemTrim(int device);
 cudaError_t CUDARTAPI cudaDeviceGetGraphMemAttribute(int device, enum cudaGraphMemAttributeType attr,
                                                      void *value);
@@ -1281,8 +1292,14 @@ cudaError_t CUDARTAPI cudaEventElapsedTime_v2(float *milliseconds,
 cudaError_t CUDARTAPI cudaStreamGetFlags(cudaStream_t stream,
                                          unsigned int *flags);
 cudaError_t CUDARTAPI cudaStreamGetPriority(cudaStream_t stream, int *priority);
+cudaError_t CUDARTAPI cudaStreamGetId(cudaStream_t stream,
+                                      unsigned long long *stream_id);
+cudaError_t CUDARTAPI cudaStreamGetDevice(cudaStream_t stream, int *device);
 cudaError_t CUDARTAPI cudaStreamGetFlags_ptsz(cudaStream_t stream, unsigned int *flags);
 cudaError_t CUDARTAPI cudaStreamGetPriority_ptsz(cudaStream_t stream, int *priority);
+cudaError_t CUDARTAPI cudaStreamGetId_ptsz(cudaStream_t stream,
+                                           unsigned long long *stream_id);
+cudaError_t CUDARTAPI cudaStreamGetDevice_ptsz(cudaStream_t stream, int *device);
 
 cudaError_t CUDARTAPI cudaGetLastError(void);
 cudaError_t CUDARTAPI cudaPeekAtLastError(void);
@@ -1352,6 +1369,8 @@ cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion_ptsz(
 #define cudaStreamSynchronize cudaStreamSynchronize_ptsz
 #define cudaStreamGetFlags cudaStreamGetFlags_ptsz
 #define cudaStreamGetPriority cudaStreamGetPriority_ptsz
+#define cudaStreamGetId cudaStreamGetId_ptsz
+#define cudaStreamGetDevice cudaStreamGetDevice_ptsz
 #define cudaStreamBeginCapture cudaStreamBeginCapture_ptsz
 #define cudaStreamEndCapture cudaStreamEndCapture_ptsz
 #define cudaStreamIsCapturing cudaStreamIsCapturing_ptsz

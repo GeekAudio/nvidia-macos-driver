@@ -118,6 +118,13 @@ cufftResult CUFFTAPI cufftMakePlanMany64(cufftHandle plan,
                                          cufftType type,
                                          long long int batch,
                                          size_t *workSize);
+cufftResult CUFFTAPI cufftGetSizeMany(cufftHandle handle,
+                                      int rank, int *n,
+                                      int *inembed, int istride, int idist,
+                                      int *onembed, int ostride, int odist,
+                                      cufftType type, int batch,
+                                      size_t *workArea);
+
 cufftResult CUFFTAPI cufftGetSizeMany64(cufftHandle plan,
                                         int rank,
                                         long long int *n,

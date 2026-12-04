@@ -55,12 +55,13 @@ Two host threads on the same primary context ran independent FP32 complex
 transforms and matched 48 RTX results against a CPU DFT. The host regression
 exercises concurrent plan creation and disposal across six logical contexts.
 
-`cufftMakePlanMany64` and `cufftGetSizeMany64` use the existing
-rank-1 strided and rank-2 packed planning paths. The query leaves the
-caller's plan unchanged. Geometry beyond the implementation's signed
-32-bit range is rejected before narrowing. RTX 3080 tests cover batched
-FP32 C2C transforms in both layouts against a CPU DFT, workspace size and
-guards. [PlanMany64 test](tests/cufft_plan_many64_gpu.c)
+`cufftMakePlanMany64`, `cufftGetSizeMany64` and `cufftGetSizeMany` use the
+existing rank-1 strided and rank-2 packed planning paths. The workspace
+queries leave the caller's plan unchanged. Geometry beyond the
+implementation's signed 32-bit range is rejected before narrowing.
+RTX 3080 tests compare both workspace queries, set a caller-owned work
+area with a guard, and verify batched FP32 C2C transforms in both layouts
+against a CPU DFT. [Planning and query test](tests/cufft_plan_many64_gpu.c)
 
 ### cuBLASLt exported calls and GEMM limits
 
@@ -216,10 +217,21 @@ through both interfaces with no attached profiler. CUPTI and profiling
 data collection are outside this scope.
 [Profiler test](tests/cuda_profiler_control.c)
 
+### CUDA stream identity
+
+`cuStreamGetId`, `cudaStreamGetId`, `cuStreamGetDevice` and
+`cudaStreamGetDevice` identify the stream and its device. Driver and Runtime
+share IDs. Explicit streams keep their ID for their lifetime. The legacy
+stream has an ID per context, and per-thread default streams have an ID per
+host-thread/context pair. The RTX 3080 test covers both default-stream
+compilation modes, context push/pop, stream recreation, device zero, and
+the CUDA 12.0 and 12.8 resolver boundaries.
+[Stream test](tests/stream_metadata_identity_gpu.c)
+
 ### CUDA Graph capture and replay
 
 The Driver and Runtime share graph handles. An explicit or per-thread stream
-can capture cubin kernels, byte fills, device copies and asynchronous copies
+can capture cubin kernels, typed device fills, device copies and asynchronous copies
 to or from SDK-allocated pinned host buffers. Captured standard events carry
 dependencies for forks and joins. Graph inspection reports node types,
 dependencies and the default edge annotations. Kernel node queries report
@@ -1554,6 +1566,16 @@ offsets, padded host/device copies, the 3020 lookup boundary, PTDS/PTSZ
 resolution and rejection guards. CUDA array and unified-memory endpoints
 remain open. [ABI and hardware test](tests/driver_copy2d.c)
 
+### CUDA Driver 16-bit and 32-bit fills
+
+`cuMemsetD16`, `cuMemsetD32`, `cuMemsetD2D16`, `cuMemsetD2D32` and
+their asynchronous forms write linear device memory. Counts and widths
+are in elements, and row pitches are in bytes. The RTX 3080 tests cover
+unaligned-to-four-byte 16-bit destinations, guarded row padding, graph
+capture and replay, and legacy, PTDS and PTSZ resolver entries. The graph
+getters return the original element size and width in elements.
+[Fill test](tests/driver_memset_16_32.c) · [CUDA synchronization behavior](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-driver-api/api-sync-behavior.html#memset)
+
 ### CUDA Driver 3D memory
 
 `cuMemcpy3D_v2` and `cuMemcpy3DAsync_v2`, including their PTDS/PTSZ symbols,
@@ -1576,6 +1598,10 @@ both default-stream modes. [Hardware test](tests/pitched_copy3d.c)
 and the Driver `cuMemsetD2D8` family fill pitched, linear storage without
 overwriting row or slice padding. The backing range is validated before
 submission, and a captured fill becomes one CUDA Graph memset node.
+`cuGraphMemsetNodeGetParams` and `cudaGraphMemsetNodeGetParams` query a
+captured fill that fits the two-dimensional parameter layout. Volumetric
+fills can replay, and their full slice geometry has no representation in
+these getters. Tests query the same node through both public ABIs.
 [Pitched fill test](tests/pitched_memset.c)
 
 ### cuRAND Philox

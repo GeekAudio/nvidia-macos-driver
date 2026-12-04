@@ -213,6 +213,30 @@ cudaError_t CUDARTAPI cudaGraphMemFreeNodeGetParams(cudaGraphNode_t node, void *
     return nvkCudaRuntimeSetLastError(nvkCudaRuntimeFromDriver(result));
 }
 
+cudaError_t CUDARTAPI cudaGraphMemsetNodeGetParams(cudaGraphNode_t node,
+                                                    cudaMemsetParams *out)
+{
+    if (!out)
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+
+    CUDA_MEMSET_NODE_PARAMS params;
+    CUresult result = cuGraphMemsetNodeGetParams(node, &params);
+    if (result == CUDA_SUCCESS) {
+        *out = (cudaMemsetParams){
+            .dst = (void *)(uintptr_t)params.dst,
+            .pitch = params.pitch,
+            .value = params.value,
+            .elementSize = params.elementSize,
+            .width = params.width,
+            .height = params.height
+        };
+    }
+    return nvkCudaRuntimeSetLastError(nvkCudaRuntimeFromDriver(result));
+}
+
 cudaError_t CUDARTAPI cudaDeviceGraphMemTrim(int device)
 {
     POOL_CALL(cuDeviceGraphMemTrim(device));

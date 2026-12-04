@@ -8,6 +8,7 @@
 struct CudaThreadPtds {
     uintptr_t context_token;
     uint64_t serial;
+    uint64_t stream_id;
     struct CudaThreadPtds *next;
 };
 
@@ -375,6 +376,48 @@ cuda_thread_context_ptds_get(uintptr_t token, uint64_t *serial)
         ? find_ptds_link_locked(state, token) : NULL;
     *serial = link && *link ? (*link)->serial : 0;
     return unlock_thread_state(CUDA_THREAD_STATE_SUCCESS);
+}
+
+int
+cuda_thread_context_ptds_get_stream_id(uintptr_t token, uint64_t *stream_id)
+{
+    if (token == 0 || !stream_id)
+        return CUDA_THREAD_STATE_UNKNOWN;
+    struct CudaThreadState *state = NULL;
+    int status = lock_thread_state(false, &state);
+    if (status != CUDA_THREAD_STATE_SUCCESS)
+        return status;
+    struct CudaThreadPtds **link = state
+        ? find_ptds_link_locked(state, token) : NULL;
+    *stream_id = link && *link ? (*link)->stream_id : 0;
+    return unlock_thread_state(CUDA_THREAD_STATE_SUCCESS);
+}
+
+int
+cuda_thread_context_ptds_set_stream_id(uintptr_t token,
+                                       uint64_t candidate_stream_id,
+                                       uint64_t *stream_id)
+{
+    if (token == 0 || candidate_stream_id == 0 || !stream_id)
+        return CUDA_THREAD_STATE_UNKNOWN;
+    struct CudaThreadState *state = NULL;
+    int status = lock_thread_state(true, &state);
+    if (status != CUDA_THREAD_STATE_SUCCESS)
+        return status;
+    struct CudaThreadPtds **link = find_ptds_link_locked(state, token);
+    if (!*link) {
+        *link = calloc(1, sizeof(**link));
+        if (!*link)
+            status = CUDA_THREAD_STATE_OUT_OF_MEMORY;
+        else
+            (*link)->context_token = token;
+    }
+    if (status == CUDA_THREAD_STATE_SUCCESS) {
+        if ((*link)->stream_id == 0)
+            (*link)->stream_id = candidate_stream_id;
+        *stream_id = (*link)->stream_id;
+    }
+    return unlock_thread_state(status);
 }
 
 int

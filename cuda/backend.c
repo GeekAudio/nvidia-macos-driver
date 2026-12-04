@@ -2678,15 +2678,18 @@ record_fill_row(CudaVkBuffer *buffer, VkCommandBuffer command_buffer,
 }
 
 int
-cuda_vk_buffer_fill_pitched_async(CudaVkBuffer *buffer, size_t offset,
-                                  uint8_t value, size_t width, size_t height,
-                                  size_t depth, size_t pitch, size_t slice_pitch,
-                                  size_t span, uint64_t *submission_serial,
-                                  char *error, size_t error_capacity)
+cuda_vk_buffer_fill_pitched_pattern_async(
+    CudaVkBuffer *buffer, size_t offset, uint32_t pattern, size_t element_size,
+    size_t width, size_t height, size_t depth, size_t pitch, size_t slice_pitch,
+    size_t span, uint64_t *submission_serial, char *error, size_t error_capacity)
 {
     if (submission_serial)
         *submission_serial = 0;
-    if (!submission_serial || !buffer_range_valid(buffer, offset, span))
+    if (!submission_serial || !buffer_range_valid(buffer, offset, span) ||
+        (element_size != 1 && element_size != 2 && element_size != 4) ||
+        offset % element_size != 0 || width % element_size != 0 ||
+        (height > 1 && pitch % element_size != 0) ||
+        (depth > 1 && slice_pitch % element_size != 0))
         return set_error(error, error_capacity,
                          "asynchronous fill range is invalid");
     if (span == 0)
@@ -2707,12 +2710,12 @@ cuda_vk_buffer_fill_pitched_async(CudaVkBuffer *buffer, size_t offset,
     CudaVkBuffer *staging = NULL;
     if (((offset | width) & 3u) || (height > 1 && (pitch & 3u)) ||
         (depth > 1 && (slice_pitch & 3u))) {
-        /* Every unaligned edge reads up to three bytes of the same value. */
-        const size_t edge_size = 3;
+        /* Edge bytes repeat the element pattern used by vkCmdFillBuffer. */
+        const size_t edge_size = sizeof(pattern);
         if (buffer_create_internal(context, edge_size, 0, 0, &staging,
                                    error, error_capacity) != 0)
             return -1;
-        memset(staging->mapped, value, edge_size);
+        memcpy(staging->mapped, &pattern, edge_size);
         if (buffer_cache_operation(staging, 1, 0, edge_size,
                                    error, error_capacity) != 0) {
             buffer_finalize(staging);
@@ -2730,12 +2733,11 @@ cuda_vk_buffer_fill_pitched_async(CudaVkBuffer *buffer, size_t offset,
         return -1;
     }
     transfer_barrier(context, command_buffer, 1);
-    uint32_t word = (uint32_t)value * 0x01010101u;
     for (size_t slice = 0; slice < depth; ++slice) {
         size_t slice_offset = offset + slice * slice_pitch;
         for (size_t row = 0; row < height; ++row)
             record_fill_row(buffer, command_buffer, staging,
-                            slice_offset + row * pitch, width, word);
+                            slice_offset + row * pitch, width, pattern);
     }
     transfer_barrier(context, command_buffer, 0);
     VkResult result = context->vk.EndCommandBuffer(command_buffer);
@@ -2749,6 +2751,19 @@ cuda_vk_buffer_fill_pitched_async(CudaVkBuffer *buffer, size_t offset,
     return submit_recorded_command(context, command_buffer, NULL,
                                    staging, NULL,
                                    submission_serial, error, error_capacity);
+}
+
+int
+cuda_vk_buffer_fill_pitched_async(CudaVkBuffer *buffer, size_t offset,
+                                  uint8_t value, size_t width, size_t height,
+                                  size_t depth, size_t pitch, size_t slice_pitch,
+                                  size_t span, uint64_t *submission_serial,
+                                  char *error, size_t error_capacity)
+{
+    uint32_t pattern = (uint32_t)value * UINT32_C(0x01010101);
+    return cuda_vk_buffer_fill_pitched_pattern_async(
+        buffer, offset, pattern, 1, width, height, depth, pitch, slice_pitch,
+        span, submission_serial, error, error_capacity);
 }
 
 int

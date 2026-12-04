@@ -1837,6 +1837,27 @@ cudaError_t CUDARTAPI cudaStreamGetPriority(cudaStream_t stream, int *priority)
     return remember_error(from_driver(cuStreamGetPriority(stream, priority)));
 }
 
+cudaError_t CUDARTAPI cudaStreamGetId(cudaStream_t stream,
+                                      unsigned long long *stream_id)
+{
+    if (!stream_id)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    return remember_error(from_driver(cuStreamGetId(stream, stream_id)));
+}
+
+cudaError_t CUDARTAPI cudaStreamGetDevice(cudaStream_t stream, int *device)
+{
+    if (!device)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    return remember_error(from_driver(cuStreamGetDevice(stream, device)));
+}
+
 cudaError_t CUDARTAPI cudaStreamGetFlags_ptsz(cudaStream_t stream, unsigned int *flags)
 {
     return cudaStreamGetFlags(stream ? stream : cudaStreamPerThread, flags);
@@ -1845,6 +1866,17 @@ cudaError_t CUDARTAPI cudaStreamGetFlags_ptsz(cudaStream_t stream, unsigned int 
 cudaError_t CUDARTAPI cudaStreamGetPriority_ptsz(cudaStream_t stream, int *priority)
 {
     return cudaStreamGetPriority(stream ? stream : cudaStreamPerThread, priority);
+}
+
+cudaError_t CUDARTAPI cudaStreamGetId_ptsz(cudaStream_t stream,
+                                           unsigned long long *stream_id)
+{
+    return cudaStreamGetId(stream ? stream : cudaStreamPerThread, stream_id);
+}
+
+cudaError_t CUDARTAPI cudaStreamGetDevice_ptsz(cudaStream_t stream, int *device)
+{
+    return cudaStreamGetDevice(stream ? stream : cudaStreamPerThread, device);
 }
 
 cudaError_t CUDARTAPI cudaEventCreate(cudaEvent_t *event)

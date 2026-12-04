@@ -41,6 +41,12 @@ int cuda_thread_context_ptds_invalidate(uintptr_t token);
  * stream. Missing slots read as serial zero. */
 int cuda_thread_context_ptds_ensure(uintptr_t token);
 int cuda_thread_context_ptds_get(uintptr_t token, uint64_t *serial);
+/* Each PTDS stream belongs to a host thread and context. A zero returned ID
+ * means this thread has not queried that context's PTDS ID yet. */
+int cuda_thread_context_ptds_get_stream_id(uintptr_t token, uint64_t *stream_id);
+int cuda_thread_context_ptds_set_stream_id(uintptr_t token,
+                                           uint64_t candidate_stream_id,
+                                           uint64_t *stream_id);
 int cuda_thread_context_ptds_record(uintptr_t token,
                                     uint64_t dependency,
                                     uint64_t *serial);

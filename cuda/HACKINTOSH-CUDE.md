@@ -23,8 +23,9 @@ separate CUDA backend validation. See the [compatibility details](cuda/INFERENCE
 
 ## Install and run
 
-Use the [inference release](https://github.com/GeekAudio/Hackintosh-cuda/releases/latest)
-on a [validated GPU](#gpu-support) with the
+Use the [stable inference release](https://github.com/GeekAudio/Hackintosh-cuda/releases/latest)
+for RTX 3080, or the [combined RTX 3080 and RTX 5080 preview](https://github.com/GeekAudio/Hackintosh-cuda/releases/tag/v0.2.0)
+with the
 [NVIDIA macOS driver](https://github.com/GeekAudio/nvidia-macos-driver) already
 working. Download the release ZIP, check the SHA-256 in the release notes,
 extract it and run `bash ./install.sh`. Bring your own GGUF model. The
@@ -56,9 +57,11 @@ Ollama 需要单独验证 CUDA 后端。详见[兼容性说明](cuda/INFERENCE-C
 ### 安装与运行
 
 确认已有工作的 [NVIDIA macOS 驱动](https://github.com/GeekAudio/nvidia-macos-driver)，
-并按[显卡支持表](#显卡支持)核对显卡。从
-[推理发布页](https://github.com/GeekAudio/Hackintosh-cuda/releases/latest)
-下载 ZIP，按发布说明核对 SHA-256，再解压并运行包内的 `bash ./install.sh`。准备自己的
+并按[显卡支持表](#显卡支持)核对显卡。RTX 3080 可选
+[稳定版](https://github.com/GeekAudio/Hackintosh-cuda/releases/latest)或
+[RTX 3080 与 RTX 5080 整合预览版](https://github.com/GeekAudio/Hackintosh-cuda/releases/tag/v0.2.0)，
+RTX 5080 请选择整合预览版。下载 ZIP，核对发布说明中的 SHA-256，再解压并运行
+包内的 `bash ./install.sh`。准备自己的
 GGUF 模型。[安装指南](cuda/inference/README.md)提供完整命令、显卡检查和回滚方法。
 
 - [显卡移植指南](cuda/GPU-PORTING.md)与[适配资料提取](cuda/GPU-EVIDENCE.md)

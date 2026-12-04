@@ -5379,7 +5379,8 @@ CUresult cuMemcpyDtoD_v2_ptds(CUdeviceptr destination, CUdeviceptr source, size_
 
 static CUresult fill_device_stream(CUdeviceptr destination,
                                     unsigned char value,
-                                    size_t bytes,
+                                    size_t width, size_t height, size_t depth,
+                                    size_t pitch, size_t slice_pitch,
                                     CUstream stream,
                                     bool synchronous)
 {
@@ -5397,16 +5398,35 @@ static CUresult fill_device_stream(CUdeviceptr destination,
     result = validate_stream_for_context(stream, context);
     if (result != CUDA_SUCCESS)
         return result;
-    if (bytes == 0)
+    if (!width || !height || !depth)
         return CUDA_SUCCESS;
     if (!destination)
         return CUDA_ERROR_INVALID_VALUE;
+    if (height == 1 && depth == 1) {
+        pitch = width;
+    } else {
+        int max_pitch = 0;
+        result = cuDeviceGetAttribute(&max_pitch, CU_DEVICE_ATTRIBUTE_MAX_PITCH, 0);
+        if (result != CUDA_SUCCESS)
+            return result;
+        if (pitch < width || max_pitch <= 0 || pitch > (size_t)max_pitch)
+            return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (height - 1 > (SIZE_MAX - width) / pitch)
+        return CUDA_ERROR_INVALID_VALUE;
+    size_t span = (height - 1) * pitch + width;
+    if (depth > 1) {
+        if (slice_pitch < span || depth - 1 > (SIZE_MAX - span) / slice_pitch)
+            return CUDA_ERROR_INVALID_VALUE;
+        span += (depth - 1) * slice_pitch;
+    }
+
     CudaCaptureStream *capture;
     result = nvk_graph_capture_target(context->handle, stream, &capture);
     if (result != CUDA_SUCCESS)
         return result;
     CUgraph owner = nvk_graph_capture_owner(capture);
-    result = find_buffer_range_scoped(context, destination, bytes, &allocation, &offset, owner, false);
+    result = find_buffer_range_scoped(context, destination, span, &allocation, &offset, owner, false);
     if (result != CUDA_SUCCESS)
         return result;
     const bool wait_for_host = synchronous && cuda_vk_buffer_is_host_pinned(allocation->vk);
@@ -5416,12 +5436,15 @@ static CUresult fill_device_stream(CUdeviceptr destination,
     CudaGraphReplayPhase phase = nvk_graph_replay_phase();
     if (capture)
         return nvk_graph_capture_memory(capture, &(CudaGraphMemory){
-            .operation = GRAPH_FILL, .destination = destination, .bytes = bytes, .value = value});
+            .operation = GRAPH_FILL, .destination = destination, .bytes = width,
+            .pitch = pitch, .slice_pitch = slice_pitch, .height = height,
+            .depth = depth, .value = value});
     if (phase == GRAPH_REPLAY_VALIDATE)
         return CUDA_SUCCESS;
 
-    int backend_result = cuda_vk_buffer_fill_async(
-        allocation->vk, offset, value, bytes, &serial, error, sizeof(error));
+    int backend_result = cuda_vk_buffer_fill_pitched_async(
+        allocation->vk, offset, value, width, height, depth, pitch, slice_pitch,
+        span, &serial, error, sizeof(error));
     result = finish_async_copy(context, stream, serial, backend_result, "device memset", error);
     if (result == CUDA_SUCCESS && wait_for_host)
         result = wait_for_submission(context, serial);
@@ -5432,13 +5455,54 @@ CUresult cuMemsetD8Async(CUdeviceptr destination, unsigned char value,
                          size_t bytes, CUstream stream)
 {
     NVK_CUDA_DRIVER_GUARD();
-    return fill_device_stream(destination, value, bytes, stream, false);
+    return fill_device_stream(destination, value, bytes, 1, 1, bytes, 0,
+                              stream, false);
 }
 
 CUresult cuMemsetD8_v2_ptds(CUdeviceptr destination, unsigned char value, size_t bytes)
 {
     NVK_CUDA_DRIVER_GUARD();
-    return fill_device_stream(destination, value, bytes, CU_STREAM_PER_THREAD, true);
+    return fill_device_stream(destination, value, bytes, 1, 1, bytes, 0,
+                              CU_STREAM_PER_THREAD, true);
+}
+
+CUresult nvkCuMemsetPitched(CUdeviceptr destination, unsigned char value,
+                            size_t width, size_t height, size_t depth,
+                            size_t pitch, size_t slice_pitch,
+                            CUstream stream, int synchronous)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    return fill_device_stream(destination, value, width, height, depth, pitch,
+                              slice_pitch, stream, synchronous != 0);
+}
+
+CUresult cuMemsetD2D8Async(CUdeviceptr destination, size_t pitch,
+                           unsigned char value, size_t width, size_t height,
+                           CUstream stream)
+{
+    return nvkCuMemsetPitched(destination, value, width, height, 1, pitch, 0,
+                              stream, 0);
+}
+
+CUresult cuMemsetD2D8_v2_ptds(CUdeviceptr destination, size_t pitch,
+                             unsigned char value, size_t width, size_t height)
+{
+    return nvkCuMemsetPitched(destination, value, width, height, 1, pitch, 0,
+                              CU_STREAM_PER_THREAD, 1);
+}
+
+CUresult cuMemsetD2D8_v2(CUdeviceptr destination, size_t pitch,
+                        unsigned char value, size_t width, size_t height)
+{
+    return nvkCuMemsetPitched(destination, value, width, height, 1, pitch, 0,
+                              CU_STREAM_LEGACY, 1);
+}
+
+#undef cuMemsetD2D8
+CUresult cuMemsetD2D8(unsigned int destination, unsigned int pitch,
+                      unsigned char value, unsigned int width, unsigned int height)
+{
+    return cuMemsetD2D8_v2(destination, pitch, value, width, height);
 }
 
 static CUresult memset_device_range(CUdeviceptr destination,

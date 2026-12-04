@@ -23,6 +23,7 @@ typedef struct {
     void *host_destination;
     const void *host_source;
     size_t bytes;
+    size_t pitch, slice_pitch, height, depth;
     unsigned char value;
 } CudaGraphMemory;
 

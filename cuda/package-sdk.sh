@@ -404,6 +404,8 @@ required_build_files=(
     pitched_copy
     pitched_copy3d
     pitched_copy3d_ptds
+    pitched_memset
+    pitched_memset_ptds
     pitched_alloc
     device_attributes
     device_pci
@@ -496,6 +498,7 @@ required_build_files=(
     fft_double
     fft_plan_many
     fft_xt_workarea
+    cufft_library_metadata
     cudnn_op_tensor
     cudnn_tensor_utilities
     curand_philox
@@ -664,7 +667,7 @@ copy_source cuda/tests/cublas_lu_batched_gpu.c tests/cublas_lu_batched_gpu.c
 copy_source cuda/tests/cublas_lu_batched_official_abi.c tests/cublas_lu_batched_official_abi.c
 copy_source cuda/tests/cublas_complex_gemv_abi.c tests/cublas_complex_gemv_abi.c
 copy_source cuda/tests/cublaslt_matmul.c tests/cublaslt_matmul.c
-for component in blas_handle default_stream_handles pitched_copy pitched_copy3d pitched_alloc device_attributes device_pci device_flags; do
+for component in blas_handle default_stream_handles pitched_copy pitched_copy3d pitched_memset pitched_alloc device_attributes device_pci device_flags; do
     copy_source "cuda/tests/$component.c" "tests/$component.c"
 done
 copy_source cuda/tests/runtime_capabilities.c tests/runtime_capabilities.c
@@ -932,6 +935,7 @@ for script in build-kernel.sh build-host-slice.sh build-jiterator.sh; do
 done
 for file in README.md CMakeLists.txt link_probe.cpp vector_add.cu stage-toolkit.py \
     nvk-cuda-toolkit.cmake nvk-clang-cuda-rules.cmake pytorch_python_smoke.py \
+    pytorch_batchnorm_training.py \
     cmake-4.5.1-darwin-cuda.patch pytorch-v2.8.0-darwin-cuda.patch \
     pytorch_tensorbase_abi_probe.cu cutlass-ad7b2f5-darwin-libcxx.patch \
     pytorch-v2.8.0-nvk-sm86-only.patch; do
@@ -974,6 +978,7 @@ copy_source cuda/tests/fft.c tests/fft.c
 copy_source cuda/tests/fft_double.c tests/fft_double.c
 copy_source cuda/tests/fft_plan_many.c tests/fft_plan_many.c
 copy_source cuda/tests/fft_xt_workarea.c tests/fft_xt_workarea.c
+copy_source cuda/tests/cufft_library_metadata.c tests/cufft_library_metadata.c
 copy_source cuda/tests/cudnn_op_tensor.c tests/cudnn_op_tensor.c
 copy_source cuda/tests/cudnn_tensor_utilities.c tests/cudnn_tensor_utilities.c
 copy_source cuda/tests/cusparse_spmv.c tests/cusparse_spmv.c
@@ -3030,6 +3035,8 @@ From this extracted directory, run:
   ./bin/pitched_copy
   ./bin/pitched_copy3d
   ./bin/pitched_copy3d_ptds
+  ./bin/pitched_memset
+  ./bin/pitched_memset_ptds
   ./bin/device_pci
   ./bin/device_attributes
   ./bin/device_flags
@@ -3150,6 +3157,7 @@ From this extracted directory, run:
   ./bin/fft_double
   ./bin/fft_plan_many
   ./bin/fft_xt_workarea
+  ./bin/cufft_library_metadata
   ./bin/cudnn_op_tensor
   ./bin/cudnn_tensor_utilities
   ./bin/cudnn_metadata
@@ -3982,6 +3990,9 @@ for relative_file in \
     bin/pitched_copy3d \
     bin/pitched_copy3d_ptds \
     tests/pitched_copy3d.c \
+    bin/pitched_memset \
+    bin/pitched_memset_ptds \
+    tests/pitched_memset.c \
     bin/libcusolver_nvk.dylib \
     bin/libcusolver.dylib \
     bin/cusolver_cholesky \
@@ -4580,9 +4591,11 @@ for relative_file in \
     bin/fft_double \
     bin/fft_plan_many \
     bin/fft_xt_workarea \
+    bin/cufft_library_metadata \
     tests/fft_double.c \
     tests/fft_plan_many.c \
     tests/fft_xt_workarea.c \
+    tests/cufft_library_metadata.c \
     include/cufftXt.h \
     cuda/kernels/cufft/fft64_abi.h \
     bin/cudnn_op_tensor \
@@ -4630,6 +4643,7 @@ for relative_file in \
     tests/pytorch-toolchain/nvk-cuda-toolkit.cmake \
     tests/pytorch-toolchain/nvk-clang-cuda-rules.cmake \
     tests/pytorch-toolchain/pytorch_python_smoke.py \
+    tests/pytorch-toolchain/pytorch_batchnorm_training.py \
     tests/pytorch-toolchain/cmake-4.5.1-darwin-cuda.patch \
     tests/pytorch-toolchain/pytorch-v2.8.0-darwin-cuda.patch \
     tests/pytorch-toolchain/pytorch_tensorbase_abi_probe.cu \

@@ -39,6 +39,7 @@ struct CudaRegistration {
     void **handle;
     struct nvk_fatbin_module_image image;
     CUlibrary library;
+    bool unregister_pending;
     CudaRegisteredModule *modules;
     CudaKernelRegistration *kernels;
     CudaGlobalRegistration *globals;
@@ -79,7 +80,7 @@ static _Thread_local CudaLaunchConfiguration *g_launch_configurations;
 static CudaRegistration *find_registration_locked(void **handle)
 {
     for (CudaRegistration *item = g_registrations; item; item = item->next)
-        if (item->handle == handle)
+        if (item->handle == handle && !item->unregister_pending)
             return item;
     return NULL;
 }
@@ -87,6 +88,8 @@ static CudaRegistration *find_registration_locked(void **handle)
 static CudaKernelRegistration *find_kernel_locked(CudaRegistration *registration,
                                                    const void *host_function)
 {
+    if (registration->unregister_pending)
+        return NULL;
     for (CudaKernelRegistration *item = registration->kernels; item; item = item->next)
         if ((const void *)item->host_function == host_function)
             return item;
@@ -111,6 +114,8 @@ static bool has_registered_host_kernel(const void *host_function)
 static CudaGlobalRegistration *find_global_locked(CudaRegistration *registration,
                                                    const void *host_variable)
 {
+    if (registration->unregister_pending)
+        return NULL;
     for (CudaGlobalRegistration *item = registration->globals; item; item = item->next)
         if (item->host_variable == host_variable)
             return item;
@@ -336,25 +341,60 @@ void CUDARTAPI __cudaRegisterVar(void **fat_binary_handle,
     nvkCudaRuntimeSetLastError(cudaSuccess);
 }
 
-static void destroy_registration(CudaRegistration *registration)
+/* Unload ordinary modules while retaining enough state to retry a partial
+ * teardown if context synchronization or stream capture prevents an unload. */
+static CUresult unload_registered_modules_locked(CudaRegistration *registration)
+{
+    CudaRegisteredModule **link = &registration->modules;
+    while (*link) {
+        CudaRegisteredModule *loaded = *link;
+        unsigned long long context_id = 0;
+        CUresult result = cuCtxGetId(loaded->context, &context_id);
+        if (result == CUDA_ERROR_INVALID_CONTEXT ||
+            result == CUDA_ERROR_CONTEXT_IS_DESTROYED) {
+            *link = loaded->next;
+            free(loaded);
+            continue;
+        }
+        if (result != CUDA_SUCCESS)
+            return result;
+
+        CUcontext current = NULL;
+        result = cuCtxGetCurrent(&current);
+        if (result != CUDA_SUCCESS)
+            return result;
+        bool pushed = current != loaded->context;
+        if (pushed) {
+            result = cuCtxPushCurrent_v2(loaded->context);
+            if (result != CUDA_SUCCESS)
+                return result;
+        }
+
+        result = cuModuleUnload(loaded->module);
+        CUresult pop_result = CUDA_SUCCESS;
+        if (pushed) {
+            CUcontext popped = NULL;
+            pop_result = cuCtxPopCurrent_v2(&popped);
+            if (pop_result == CUDA_SUCCESS && popped != loaded->context)
+                pop_result = CUDA_ERROR_INVALID_CONTEXT;
+        }
+
+        if (result == CUDA_SUCCESS) {
+            *link = loaded->next;
+            free(loaded);
+        } else {
+            return result;
+        }
+        if (pop_result != CUDA_SUCCESS)
+            return pop_result;
+    }
+    return CUDA_SUCCESS;
+}
+
+static void free_registration(CudaRegistration *registration)
 {
     CudaKernelRegistration *kernel = registration->kernels;
     CudaGlobalRegistration *global = registration->globals;
-
-    while (registration->modules) {
-        CudaRegisteredModule *loaded = registration->modules;
-        CUcontext current;
-        if (cuCtxGetCurrent(&current) == CUDA_SUCCESS) {
-            if (current == loaded->context) {
-                (void)cuModuleUnload(loaded->module);
-            } else if (cuCtxPushCurrent_v2(loaded->context) == CUDA_SUCCESS) {
-                (void)cuModuleUnload(loaded->module);
-                (void)cuCtxPopCurrent_v2(&current);
-            }
-        }
-        registration->modules = loaded->next;
-        free(loaded);
-    }
 
     while (kernel) {
         CudaKernelRegistration *next = kernel->next;
@@ -382,16 +422,24 @@ void __cudaUnregisterFatBinary(void **fat_binary_handle)
     for (link = &g_registrations; *link; link = &(*link)->next) {
         if ((*link)->handle != fat_binary_handle)
             continue;
-        if ((*link)->library) {
-            CUresult result = nvkCuRuntimeLibraryUnload((*link)->library);
-            if (result != CUDA_SUCCESS) {
-                error = map_driver_error(result);
-                break;
-            }
-            (*link)->library = NULL;
+        CudaRegistration *registration = *link;
+        registration->unregister_pending = true;
+        CUresult result = CUDA_SUCCESS;
+        if (registration->library) {
+            result = nvkCuRuntimeLibraryUnload(registration->library);
+            if (result == CUDA_SUCCESS)
+                registration->library = NULL;
         }
-        removed = *link;
+        if (result == CUDA_SUCCESS)
+            result = unload_registered_modules_locked(registration);
+        if (result != CUDA_SUCCESS) {
+            error = map_driver_error(result);
+            break;
+        }
+
+        removed = registration;
         *link = removed->next;
+        removed->next = NULL;
         break;
     }
     pthread_mutex_unlock(&g_registration_lock);
@@ -402,7 +450,7 @@ void __cudaUnregisterFatBinary(void **fat_binary_handle)
         return;
     }
 
-    destroy_registration(removed);
+    free_registration(removed);
     nvkCudaRuntimeSetLastError(cudaSuccess);
 }
 

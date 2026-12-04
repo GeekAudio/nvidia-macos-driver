@@ -2817,6 +2817,10 @@ static CUresult replay_node(const GraphNode *node, CUstream stream, bool auto_fr
     case GRAPH_COPY_D_TO_D:
         return cuMemcpyDtoDAsync_v2(m->destination, m->source, m->bytes, stream);
     case GRAPH_FILL:
+        if (m->height > 1 || m->depth > 1)
+            return nvkCuMemsetPitched(m->destination, m->value, m->bytes,
+                                       m->height, m->depth, m->pitch,
+                                       m->slice_pitch, stream, 0);
         return cuMemsetD8Async(m->destination, m->value, m->bytes, stream);
     }
     return CUDA_ERROR_INVALID_VALUE;

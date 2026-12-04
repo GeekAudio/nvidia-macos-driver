@@ -2324,6 +2324,33 @@ cufftResult CUFFTAPI cufftDestroy(cufftHandle id)
     return sync_status;
 }
 
+cufftResult CUFFTAPI cufftGetVersion(int *version)
+{
+    if (!version)
+        return CUFFT_INVALID_VALUE;
+    *version = CUFFT_VERSION;
+    return CUFFT_SUCCESS;
+}
+
+cufftResult CUFFTAPI cufftGetProperty(libraryPropertyType type, int *value)
+{
+    if (!value)
+        return CUFFT_INVALID_VALUE;
+    switch (type) {
+    case MAJOR_VERSION:
+        *value = CUFFT_VER_MAJOR;
+        return CUFFT_SUCCESS;
+    case MINOR_VERSION:
+        *value = CUFFT_VER_MINOR;
+        return CUFFT_SUCCESS;
+    case PATCH_LEVEL:
+        *value = CUFFT_VER_PATCH;
+        return CUFFT_SUCCESS;
+    default:
+        return CUFFT_INVALID_TYPE;
+    }
+}
+
 #undef cufftPlan1d
 #undef cufftPlan2d
 #undef cufftCreate

@@ -838,6 +838,13 @@ CUresult cuMemcpy3D_v2(const CUDA_MEMCPY3D *copy);
 CUresult cuMemcpy3DAsync_v2(const CUDA_MEMCPY3D *copy, CUstream stream);
 CUresult cuMemsetD8Async(CUdeviceptr destination, unsigned char value,
                          size_t bytes, CUstream stream);
+CUresult cuMemsetD2D8(unsigned int destination, unsigned int pitch,
+                      unsigned char value, unsigned int width, unsigned int height);
+CUresult cuMemsetD2D8_v2(CUdeviceptr destination, size_t pitch,
+                         unsigned char value, size_t width, size_t height);
+CUresult cuMemsetD2D8Async(CUdeviceptr destination, size_t pitch,
+                           unsigned char value, size_t width, size_t height,
+                           CUstream stream);
 CUresult cuMemHostAlloc(void **pointer, size_t bytes, unsigned int flags);
 CUresult cuMemHostRegister_v2(void *pointer, size_t bytes, unsigned int flags);
 CUresult cuMemHostUnregister(void *pointer);
@@ -901,6 +908,10 @@ CUresult nvkCuDeviceGetMemoryInfo(size_t *free_bytes, size_t *total_bytes);
 /* Internal preflight bridge used by pitched Driver copies. Host and device
  * ranges are checked against the current context, capture owner, and VMM
  * mapping/access metadata before any row of a 3D copy is submitted. */
+CUresult nvkCuMemsetPitched(CUdeviceptr destination, unsigned char value,
+                            size_t width, size_t height, size_t depth,
+                            size_t pitch, size_t slice_pitch,
+                            CUstream stream, int synchronous);
 CUresult nvkCuMemcpy3DPreflight(CUstream stream,
                                 CUdeviceptr device_source,
                                 const void *host_source,
@@ -978,6 +989,9 @@ CUresult cuMemcpyDtoDAsync_v2_ptsz(CUdeviceptr dst, CUdeviceptr src, size_t byte
 CUresult cuMemcpy2DAsync_v2_ptsz(const CUDA_MEMCPY2D *copy, CUstream stream);
 CUresult cuMemcpy3DAsync_v2_ptsz(const CUDA_MEMCPY3D *copy, CUstream stream);
 CUresult cuMemsetD8Async_ptsz(CUdeviceptr dst, unsigned char value, size_t bytes, CUstream stream);
+CUresult cuMemsetD2D8Async_ptsz(CUdeviceptr destination, size_t pitch,
+                                unsigned char value, size_t width, size_t height,
+                                CUstream stream);
 CUresult cuStreamQuery_ptsz(CUstream stream);
 CUresult cuStreamSynchronize_ptsz(CUstream stream);
 CUresult cuStreamGetFlags_ptsz(CUstream stream, unsigned *flags);
@@ -994,6 +1008,8 @@ CUresult cuMemcpy2D_v2_ptds(const CUDA_MEMCPY2D *copy);
 CUresult cuMemcpy2DUnaligned_v2_ptds(const CUDA_MEMCPY2D *copy);
 CUresult cuMemcpy3D_v2_ptds(const CUDA_MEMCPY3D *copy);
 CUresult cuMemsetD8_v2_ptds(CUdeviceptr dst, unsigned char value, size_t bytes);
+CUresult cuMemsetD2D8_v2_ptds(CUdeviceptr destination, size_t pitch,
+                             unsigned char value, size_t width, size_t height);
 
 /* CUDA's public source spellings select the appropriate 64-bit entry point. */
 #ifndef CUDA_SUBSET_NO_V2_SOURCE_ALIASES
@@ -1016,6 +1032,7 @@ static inline CUresult cuGetProcAddress_v2_ptsz(const char *symbol, void **funct
 #define cuMemcpyDtoH cuMemcpyDtoH_v2_ptds
 #define cuMemcpyDtoD cuMemcpyDtoD_v2_ptds
 #define cuMemsetD8 cuMemsetD8_v2_ptds
+#define cuMemsetD2D8 cuMemsetD2D8_v2_ptds
 #define cuLaunchKernel cuLaunchKernel_ptsz
 #define cuLaunchHostFunc cuLaunchHostFunc_ptsz
 #define cuMemcpyHtoDAsync cuMemcpyHtoDAsync_v2_ptsz
@@ -1027,6 +1044,7 @@ static inline CUresult cuGetProcAddress_v2_ptsz(const char *symbol, void **funct
 #define cuMemcpy3D cuMemcpy3D_v2_ptds
 #define cuMemcpy3DAsync cuMemcpy3DAsync_v2_ptsz
 #define cuMemsetD8Async cuMemsetD8Async_ptsz
+#define cuMemsetD2D8Async cuMemsetD2D8Async_ptsz
 #define cuStreamQuery cuStreamQuery_ptsz
 #define cuStreamSynchronize cuStreamSynchronize_ptsz
 #define cuStreamGetFlags cuStreamGetFlags_ptsz
@@ -1041,6 +1059,7 @@ static inline CUresult cuGetProcAddress_v2_ptsz(const char *symbol, void **funct
 #define cuMemcpyDtoH cuMemcpyDtoH_v2
 #define cuMemcpyDtoD cuMemcpyDtoD_v2
 #define cuMemsetD8 cuMemsetD8_v2
+#define cuMemsetD2D8 cuMemsetD2D8_v2
 #define cuMemcpyHtoDAsync cuMemcpyHtoDAsync_v2
 #define cuMemcpyDtoHAsync cuMemcpyDtoHAsync_v2
 #define cuMemcpyDtoDAsync cuMemcpyDtoDAsync_v2

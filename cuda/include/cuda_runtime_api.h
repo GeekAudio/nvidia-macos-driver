@@ -1060,6 +1060,25 @@ cudaError_t CUDARTAPI cudaMemsetAsync(void *device_pointer,
                                       cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
 cudaError_t CUDARTAPI cudaMemsetAsync_ptsz(void *device_pointer, int value, size_t bytes,
                                            cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaMemset2D(void *pointer, size_t pitch, int value,
+                                   size_t width, size_t height);
+cudaError_t CUDARTAPI cudaMemset2D_ptds(void *pointer, size_t pitch, int value,
+                                        size_t width, size_t height);
+cudaError_t CUDARTAPI cudaMemset2DAsync(void *pointer, size_t pitch, int value,
+                                        size_t width, size_t height,
+                                        cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaMemset2DAsync_ptsz(void *pointer, size_t pitch,
+    int value, size_t width, size_t height,
+    cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaMemset3D(struct cudaPitchedPtr pitched, int value,
+                                   struct cudaExtent extent);
+cudaError_t CUDARTAPI cudaMemset3D_ptds(struct cudaPitchedPtr pitched, int value,
+                                        struct cudaExtent extent);
+cudaError_t CUDARTAPI cudaMemset3DAsync(struct cudaPitchedPtr pitched, int value,
+    struct cudaExtent extent, cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
+cudaError_t CUDARTAPI cudaMemset3DAsync_ptsz(struct cudaPitchedPtr pitched,
+    int value, struct cudaExtent extent,
+    cudaStream_t stream NVK_CUDART_DEFAULT_STREAM);
 cudaError_t CUDARTAPI cudaDeviceReset(void);
 cudaError_t CUDARTAPI cudaThreadExit(void);
 cudaError_t CUDARTAPI cudaDeviceSynchronize(void);
@@ -1325,6 +1344,10 @@ cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion_ptsz(
 #define cudaMemcpy3DAsync cudaMemcpy3DAsync_ptsz
 #define cudaMemset cudaMemset_ptds
 #define cudaMemsetAsync cudaMemsetAsync_ptsz
+#define cudaMemset2D cudaMemset2D_ptds
+#define cudaMemset2DAsync cudaMemset2DAsync_ptsz
+#define cudaMemset3D cudaMemset3D_ptds
+#define cudaMemset3DAsync cudaMemset3DAsync_ptsz
 #define cudaStreamQuery cudaStreamQuery_ptsz
 #define cudaStreamSynchronize cudaStreamSynchronize_ptsz
 #define cudaStreamGetFlags cudaStreamGetFlags_ptsz

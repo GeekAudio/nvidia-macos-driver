@@ -44,6 +44,32 @@ static cudaError_t runtime_library_finish_driver(
     return runtime_library_finish(runtime_library_map_driver_error(result, context));
 }
 
+static bool runtime_library_jit_option_is_valid(enum cudaJitOption option)
+{
+    switch (option) {
+    case cudaJitMaxRegisters:
+    case cudaJitThreadsPerBlock:
+    case cudaJitWallTime:
+    case cudaJitInfoLogBuffer:
+    case cudaJitInfoLogBufferSizeBytes:
+    case cudaJitErrorLogBuffer:
+    case cudaJitErrorLogBufferSizeBytes:
+    case cudaJitOptimizationLevel:
+    case cudaJitFallbackStrategy:
+    case cudaJitGenerateDebugInfo:
+    case cudaJitLogVerbose:
+    case cudaJitGenerateLineInfo:
+    case cudaJitCacheMode:
+    case cudaJitPositionIndependentCode:
+    case cudaJitMinCtaPerSm:
+    case cudaJitMaxThreadsPerBlock:
+    case cudaJitOverrideDirectiveValues:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static cudaError_t runtime_library_load(
     cudaLibrary_t *library, const void *input, bool from_file,
     enum cudaJitOption *jit_options, void **jit_values,
@@ -61,12 +87,27 @@ static cudaError_t runtime_library_load(
 
     CUjit_option driver_jit_options[RUNTIME_LIBRARY_MAX_JIT_OPTIONS];
     CUlibraryOption driver_library_options[CU_LIBRARY_NUM_OPTIONS];
-    for (unsigned int index = 0; index < jit_count; ++index)
+    uint64_t seen_jit_options = 0;
+    for (unsigned int index = 0; index < jit_count; ++index) {
+        enum cudaJitOption option = jit_options[index];
+        if (!runtime_library_jit_option_is_valid(option))
+            return runtime_library_finish(cudaErrorInvalidValue);
+        uint64_t bit = UINT64_C(1) << (unsigned int)option;
+        if (seen_jit_options & bit)
+            return runtime_library_finish(cudaErrorInvalidValue);
+        seen_jit_options |= bit;
         driver_jit_options[index] = (CUjit_option)(int)jit_options[index];
+    }
+
+    unsigned int seen_library_options = 0;
     for (unsigned int index = 0; index < library_count; ++index) {
         int option = (int)library_options[index];
         if (option < 0 || option >= CU_LIBRARY_NUM_OPTIONS)
             return runtime_library_finish(cudaErrorInvalidValue);
+        unsigned int bit = 1u << (unsigned int)option;
+        if (seen_library_options & bit)
+            return runtime_library_finish(cudaErrorInvalidValue);
+        seen_library_options |= bit;
         driver_library_options[index] = (CUlibraryOption)option;
     }
 

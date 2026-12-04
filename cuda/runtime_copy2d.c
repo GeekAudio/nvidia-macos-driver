@@ -435,6 +435,98 @@ cudaError_t CUDARTAPI cudaMemcpy2DAsync_ptsz(void *destination,
                              stream ? stream : cudaStreamPerThread);
 }
 
+static cudaError_t memset_pitched(void *pointer, int value, size_t width,
+                                   size_t height, size_t depth, size_t pitch,
+                                   size_t slice_pitch, cudaStream_t stream,
+                                   bool synchronous)
+{
+    if (!width || !height || !depth)
+        return cudaSuccess;
+    cudaError_t result = cuda_runtime_ensure_context();
+    if (result != cudaSuccess)
+        return return_error(result);
+
+    return driver_error(nvkCuMemsetPitched((CUdeviceptr)(uintptr_t)pointer,
+                                          (unsigned char)value, width, height,
+                                          depth, pitch, slice_pitch, stream,
+                                          synchronous));
+}
+
+cudaError_t CUDARTAPI cudaMemset2D(void *pointer, size_t pitch, int value,
+                                   size_t width, size_t height)
+{
+    return memset_pitched(pointer, value, width, height, 1, pitch, 0,
+                          cudaStreamLegacy, true);
+}
+
+cudaError_t CUDARTAPI cudaMemset2D_ptds(void *pointer, size_t pitch, int value,
+                                        size_t width, size_t height)
+{
+    return memset_pitched(pointer, value, width, height, 1, pitch, 0,
+                          cudaStreamPerThread, true);
+}
+
+cudaError_t CUDARTAPI cudaMemset2DAsync(void *pointer, size_t pitch, int value,
+                                        size_t width, size_t height,
+                                        cudaStream_t stream)
+{
+    return memset_pitched(pointer, value, width, height, 1, pitch, 0, stream,
+                          false);
+}
+
+cudaError_t CUDARTAPI cudaMemset2DAsync_ptsz(void *pointer, size_t pitch,
+                                             int value, size_t width, size_t height,
+                                             cudaStream_t stream)
+{
+    return cudaMemset2DAsync(pointer, pitch, value, width, height,
+                             stream ? stream : cudaStreamPerThread);
+}
+
+static cudaError_t memset3d(struct cudaPitchedPtr pitched, int value,
+                             struct cudaExtent extent, cudaStream_t stream,
+                             bool synchronous)
+{
+    if (!extent.width || !extent.height || !extent.depth)
+        return cudaSuccess;
+    size_t slice_pitch = 0;
+    if (extent.depth > 1) {
+        if (!pitched.pitch || pitched.ysize < extent.height ||
+            pitched.ysize > SIZE_MAX / pitched.pitch)
+            return return_error(cudaErrorInvalidValue);
+        slice_pitch = pitched.pitch * pitched.ysize;
+    }
+    return memset_pitched(pitched.ptr, value, extent.width, extent.height,
+                          extent.depth, pitched.pitch, slice_pitch, stream,
+                          synchronous);
+}
+
+cudaError_t CUDARTAPI cudaMemset3D(struct cudaPitchedPtr pitched, int value,
+                                   struct cudaExtent extent)
+{
+    return memset3d(pitched, value, extent, cudaStreamLegacy, true);
+}
+
+cudaError_t CUDARTAPI cudaMemset3D_ptds(struct cudaPitchedPtr pitched, int value,
+                                        struct cudaExtent extent)
+{
+    return memset3d(pitched, value, extent, cudaStreamPerThread, true);
+}
+
+cudaError_t CUDARTAPI cudaMemset3DAsync(struct cudaPitchedPtr pitched, int value,
+                                        struct cudaExtent extent,
+                                        cudaStream_t stream)
+{
+    return memset3d(pitched, value, extent, stream, false);
+}
+
+cudaError_t CUDARTAPI cudaMemset3DAsync_ptsz(struct cudaPitchedPtr pitched,
+                                             int value, struct cudaExtent extent,
+                                             cudaStream_t stream)
+{
+    return cudaMemset3DAsync(pitched, value, extent,
+                             stream ? stream : cudaStreamPerThread);
+}
+
 typedef struct Runtime3DPlan {
     uintptr_t destination;
     uintptr_t source;

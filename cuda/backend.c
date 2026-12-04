@@ -2647,35 +2647,68 @@ cuda_vk_buffer_copy_async(CudaVkBuffer *destination,
                               submission_serial, error, error_capacity);
 }
 
-int
-cuda_vk_buffer_fill_async(CudaVkBuffer *buffer,
-                          size_t offset,
-                          uint8_t value,
-                          size_t size,
-                          uint64_t *submission_serial,
-                          char *error,
-                          size_t error_capacity)
+static void
+record_fill_row(CudaVkBuffer *buffer, VkCommandBuffer command_buffer,
+                CudaVkBuffer *staging, size_t offset, size_t size,
+                uint32_t word)
 {
-    if (submission_serial)
-        *submission_serial = 0;
-    if (!submission_serial || !buffer_range_valid(buffer, offset, size))
-        return set_error(error, error_capacity,
-                         "asynchronous fill range is invalid");
-    if (size == 0)
-        return 0;
     CudaVkContext *context = buffer->context;
-    if (context->poisoned || context->destroy_requested)
-        return context_unavailable_error(context, error, error_capacity);
-
     size_t prefix = (4 - (offset & 3u)) & 3u;
     if (prefix > size)
         prefix = size;
     size_t remaining = size - prefix;
     size_t middle = remaining & ~(size_t)3u;
     size_t suffix = remaining - middle;
-    size_t edge_size = prefix + suffix;
+
+    if (prefix != 0) {
+        VkBufferCopy region = { .dstOffset = offset, .size = prefix };
+        context->vk.CmdCopyBuffer(command_buffer, staging->buffer,
+                                  buffer->buffer, 1, &region);
+    }
+    if (middle != 0)
+        context->vk.CmdFillBuffer(command_buffer, buffer->buffer,
+                                  offset + prefix, middle, word);
+    if (suffix != 0) {
+        VkBufferCopy region = {
+            .dstOffset = offset + prefix + middle, .size = suffix,
+        };
+        context->vk.CmdCopyBuffer(command_buffer, staging->buffer,
+                                  buffer->buffer, 1, &region);
+    }
+}
+
+int
+cuda_vk_buffer_fill_pitched_async(CudaVkBuffer *buffer, size_t offset,
+                                  uint8_t value, size_t width, size_t height,
+                                  size_t depth, size_t pitch, size_t slice_pitch,
+                                  size_t span, uint64_t *submission_serial,
+                                  char *error, size_t error_capacity)
+{
+    if (submission_serial)
+        *submission_serial = 0;
+    if (!submission_serial || !buffer_range_valid(buffer, offset, span))
+        return set_error(error, error_capacity,
+                         "asynchronous fill range is invalid");
+    if (span == 0)
+        return 0;
+    CudaVkContext *context = buffer->context;
+    if (context->poisoned || context->destroy_requested)
+        return context_unavailable_error(context, error, error_capacity);
+
+    if (pitch == width || height == 1) {
+        width += (height - 1) * pitch;
+        height = 1;
+        if (slice_pitch == width) {
+            width = span;
+            depth = 1;
+        }
+    }
+
     CudaVkBuffer *staging = NULL;
-    if (edge_size != 0) {
+    if (((offset | width) & 3u) || (height > 1 && (pitch & 3u)) ||
+        (depth > 1 && (slice_pitch & 3u))) {
+        /* Every unaligned edge reads up to three bytes of the same value. */
+        const size_t edge_size = 3;
         if (buffer_create_internal(context, edge_size, 0, 0, &staging,
                                    error, error_capacity) != 0)
             return -1;
@@ -2697,28 +2730,12 @@ cuda_vk_buffer_fill_async(CudaVkBuffer *buffer,
         return -1;
     }
     transfer_barrier(context, command_buffer, 1);
-    if (prefix != 0) {
-        VkBufferCopy region = {
-            .srcOffset = 0,
-            .dstOffset = offset,
-            .size = prefix,
-        };
-        context->vk.CmdCopyBuffer(command_buffer, staging->buffer,
-                                  buffer->buffer, 1, &region);
-    }
-    if (middle != 0) {
-        uint32_t word = (uint32_t)value * 0x01010101u;
-        context->vk.CmdFillBuffer(command_buffer, buffer->buffer,
-                                  offset + prefix, middle, word);
-    }
-    if (suffix != 0) {
-        VkBufferCopy region = {
-            .srcOffset = prefix,
-            .dstOffset = offset + prefix + middle,
-            .size = suffix,
-        };
-        context->vk.CmdCopyBuffer(command_buffer, staging->buffer,
-                                  buffer->buffer, 1, &region);
+    uint32_t word = (uint32_t)value * 0x01010101u;
+    for (size_t slice = 0; slice < depth; ++slice) {
+        size_t slice_offset = offset + slice * slice_pitch;
+        for (size_t row = 0; row < height; ++row)
+            record_fill_row(buffer, command_buffer, staging,
+                            slice_offset + row * pitch, width, word);
     }
     transfer_barrier(context, command_buffer, 0);
     VkResult result = context->vk.EndCommandBuffer(command_buffer);
@@ -2732,6 +2749,16 @@ cuda_vk_buffer_fill_async(CudaVkBuffer *buffer,
     return submit_recorded_command(context, command_buffer, NULL,
                                    staging, NULL,
                                    submission_serial, error, error_capacity);
+}
+
+int
+cuda_vk_buffer_fill_async(CudaVkBuffer *buffer, size_t offset, uint8_t value,
+                          size_t size, uint64_t *submission_serial, char *error,
+                          size_t error_capacity)
+{
+    return cuda_vk_buffer_fill_pitched_async(buffer, offset, value, size, 1, 1,
+                                            size, 0, size, submission_serial,
+                                            error, error_capacity);
 }
 
 static int

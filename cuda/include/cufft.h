@@ -27,6 +27,13 @@
 extern "C" {
 #endif
 
+/* CUDA 12.9 packages cuFFT 11.4.1. */
+#define CUFFT_VER_MAJOR 11
+#define CUFFT_VER_MINOR 4
+#define CUFFT_VER_PATCH 1
+#define CUFFT_VER_BUILD 4
+#define CUFFT_VERSION 11401
+
 typedef int cufftHandle;
 typedef float cufftReal;
 typedef double cufftDoubleReal;
@@ -104,6 +111,8 @@ cufftResult CUFFTAPI cufftGetSize(cufftHandle plan, size_t *workSize);
 cufftResult CUFFTAPI cufftSetWorkArea(cufftHandle plan, void *workArea);
 cufftResult CUFFTAPI cufftSetStream(cufftHandle plan,
                                     cudaStream_t stream);
+cufftResult CUFFTAPI cufftGetVersion(int *version);
+cufftResult CUFFTAPI cufftGetProperty(libraryPropertyType type, int *value);
 cufftResult CUFFTAPI cufftDestroy(cufftHandle plan);
 cufftResult CUFFTAPI cufftExecC2C(cufftHandle plan,
                                   cufftComplex *input,

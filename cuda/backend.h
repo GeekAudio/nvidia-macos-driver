@@ -261,6 +261,11 @@ int cuda_vk_buffer_fill_async(CudaVkBuffer *buffer,
                               uint64_t *submission_serial,
                               char *error,
                               size_t error_capacity);
+int cuda_vk_buffer_fill_pitched_async(CudaVkBuffer *buffer, size_t offset,
+                                      uint8_t value, size_t width, size_t height,
+                                      size_t depth, size_t pitch, size_t slice_pitch,
+                                      size_t span, uint64_t *submission_serial,
+                                      char *error, size_t error_capacity);
 int cuda_vk_buffer_upload(CudaVkBuffer *buffer,
                           size_t offset,
                           const void *source,

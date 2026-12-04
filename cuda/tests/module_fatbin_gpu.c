@@ -250,6 +250,122 @@ static void runtime_test(const char *path, const uint8_t *image, int ptx_retry)
     puts("PASS Runtime registration, unregistration, reset, and re-registration");
 }
 
+static void runtime_unregister_retry_test(const uint8_t *image)
+{
+    FatbinWrapper wrapper = {FATBIN_WRAPPER_MAGIC, 1, image, NULL};
+    void **registration = __cudaRegisterFatBinary(&wrapper);
+    if (!registration) {
+        RT(cudaGetLastError());
+        fprintf(stderr, "__cudaRegisterFatBinary rejected retry fixture\n");
+        exit(EXIT_FAILURE);
+    }
+    RT(cudaGetLastError());
+    __cudaRegisterFunction(registration,
+                           (const char *)(uintptr_t)&host_vector_add_stub,
+                           (char *)"vector_add", "vector_add", -1,
+                           NULL, NULL, NULL, NULL, NULL);
+    RT(cudaGetLastError());
+    RT(cudaSetDevice(0));
+
+    uint32_t host_a[ELEMENT_COUNT], host_b[ELEMENT_COUNT];
+    uint32_t host_output[ELEMENT_COUNT + 2u];
+    void *device_a = NULL, *device_b = NULL, *device_output = NULL;
+    fill_vectors(host_a, host_b, host_output);
+    RT(cudaMalloc(&device_a, sizeof(host_a)));
+    RT(cudaMalloc(&device_b, sizeof(host_b)));
+    RT(cudaMalloc(&device_output, sizeof(host_output)));
+    RT(cudaMemcpy(device_a, host_a, sizeof(host_a), cudaMemcpyHostToDevice));
+    RT(cudaMemcpy(device_b, host_b, sizeof(host_b), cudaMemcpyHostToDevice));
+    RT(cudaMemcpy(device_output, host_output, sizeof(host_output),
+                  cudaMemcpyHostToDevice));
+
+    unsigned count = ELEMENT_COUNT;
+    void *device_output_inner = (uint8_t *)device_output + sizeof(uint32_t);
+    void *arguments[] = {&device_a, &device_b, &device_output_inner, &count};
+    cudaLaunchConfig_t config = {
+        .gridDim = {(ELEMENT_COUNT + THREADS_PER_BLOCK - 1u) /
+                        THREADS_PER_BLOCK,
+                    1, 1},
+        .blockDim = {THREADS_PER_BLOCK, 1, 1},
+        .dynamicSmemBytes = 0,
+        .stream = NULL,
+        .attrs = NULL,
+        .numAttrs = 0
+    };
+    RT(cudaLaunchKernelExC(&config, (const void *)&host_vector_add_stub,
+                           arguments));
+    RT(cudaDeviceSynchronize());
+    RT(cudaMemcpy(host_output, device_output, sizeof(host_output),
+                  cudaMemcpyDeviceToHost));
+    verify_vectors(host_a, host_b, host_output,
+                   "Runtime retry fixture initial materialization");
+
+    cudaStream_t capture = NULL;
+    cudaGraph_t graph = NULL;
+    RT(cudaStreamCreate(&capture));
+    RT(cudaStreamBeginCapture(capture, cudaStreamCaptureModeGlobal));
+    __cudaUnregisterFatBinary(registration);
+    cudaError_t first_unregister_error = cudaPeekAtLastError();
+    if (first_unregister_error != cudaErrorStreamCaptureUnsupported ||
+        cudaGetLastError() != cudaErrorStreamCaptureUnsupported) {
+        fprintf(stderr,
+                "first unregister error was %s (%d), expected stream-capture-unsupported\n",
+                cudaGetErrorName(first_unregister_error),
+                (int)first_unregister_error);
+        exit(EXIT_FAILURE);
+    }
+    cudaError_t capture_end = cudaStreamEndCapture(capture, &graph);
+    if (capture_end != cudaErrorStreamCaptureInvalidated || graph != NULL) {
+        fprintf(stderr,
+                "end capture returned %s (%d), expected invalidated capture\n",
+                cudaGetErrorName(capture_end), (int)capture_end);
+        exit(EXIT_FAILURE);
+    }
+    cudaKernel_t pending_kernel = NULL;
+    cudaError_t pending_lookup = cudaGetKernel(
+        &pending_kernel, (const void *)&host_vector_add_stub);
+    if (pending_lookup != cudaErrorInvalidDeviceFunction || pending_kernel) {
+        fprintf(stderr,
+                "pending registration lookup returned %s (%d), expected invalid-device-function\n",
+                cudaGetErrorName(pending_lookup), (int)pending_lookup);
+        exit(EXIT_FAILURE);
+    }
+    (void)cudaGetLastError();
+    cudaError_t pending_launch = cudaLaunchKernelExC(
+        &config, (const void *)&host_vector_add_stub, arguments);
+    if (pending_launch != cudaErrorInvalidDeviceFunction) {
+        fprintf(stderr,
+                "pending registration launch returned %s (%d), expected invalid-device-function\n",
+                cudaGetErrorName(pending_launch), (int)pending_launch);
+        exit(EXIT_FAILURE);
+    }
+    (void)cudaGetLastError();
+
+    __cudaUnregisterFatBinary(registration);
+    RT(cudaGetLastError());
+    pending_kernel = NULL;
+    if (cudaGetKernel(&pending_kernel,
+                      (const void *)&host_vector_add_stub) !=
+            cudaErrorInvalidDeviceFunction || pending_kernel) {
+        fprintf(stderr,
+                "unregistered host kernel identity remained discoverable\n");
+        exit(EXIT_FAILURE);
+    }
+    (void)cudaGetLastError();
+    __cudaUnregisterFatBinary(registration);
+    if (cudaGetLastError() != cudaErrorInvalidResourceHandle) {
+        fprintf(stderr, "completed registration remained discoverable after retry\n");
+        exit(EXIT_FAILURE);
+    }
+    puts("PASS Runtime unregister reports capture failure, retains pending registration, and succeeds on retry");
+
+    RT(cudaStreamDestroy(capture));
+    RT(cudaFree(device_output));
+    RT(cudaFree(device_b));
+    RT(cudaFree(device_a));
+    RT(cudaDeviceReset());
+}
+
 static CUmodule load_driver_data(const void *image, const char *route)
 {
     CUmodule module = NULL;
@@ -353,9 +469,10 @@ int main(int argc, char **argv)
     if (argc != 3 || (strcmp(argv[1], "all") &&
                       strcmp(argv[1], "runtime") &&
                       strcmp(argv[1], "runtime-ptx") &&
+                      strcmp(argv[1], "runtime-unregister-retry") &&
                       strcmp(argv[1], "driver"))) {
         fprintf(stderr,
-                "usage: %s {all|runtime|runtime-ptx|driver} <vendor-fatbin>\n",
+                "usage: %s {all|runtime|runtime-ptx|runtime-unregister-retry|driver} <vendor-fatbin>\n",
                 argv[0]);
         return EXIT_FAILURE;
     }
@@ -367,6 +484,10 @@ int main(int argc, char **argv)
         !strcmp(argv[1], "runtime-ptx")) {
         CU(cuInit(0));
         runtime_test(argv[2], image, !strcmp(argv[1], "runtime-ptx"));
+    }
+    if (!strcmp(argv[1], "runtime-unregister-retry")) {
+        CU(cuInit(0));
+        runtime_unregister_retry_test(image);
     }
     if (!strcmp(argv[1], "all") || !strcmp(argv[1], "driver"))
         driver_test(argv[2], image);

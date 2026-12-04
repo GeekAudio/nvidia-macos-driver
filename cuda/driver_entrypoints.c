@@ -70,6 +70,14 @@ CUresult cuMemsetD8Async_ptsz(CUdeviceptr dst, unsigned char value, size_t bytes
     return cuMemsetD8Async(dst, value, bytes, per_thread(stream));
 }
 
+CUresult cuMemsetD2D8Async_ptsz(CUdeviceptr destination, size_t pitch,
+                               unsigned char value, size_t width, size_t height,
+                               CUstream stream)
+{
+    return cuMemsetD2D8Async(destination, pitch, value, width, height,
+                             per_thread(stream));
+}
+
 CUresult cuMemAllocAsync_ptsz(CUdeviceptr *out, size_t bytes, CUstream stream)
 {
     return cuMemAllocAsync(out, bytes, per_thread(stream));
@@ -389,6 +397,9 @@ static const Entry entries[] = {
     STREAM(cuMemcpy3DAsync, cuMemcpy3DAsync_v2, 3020, cuMemcpy3DAsync_v2_ptsz),
     STREAM(cuMemsetD8, cuMemsetD8_v2, 3020, cuMemsetD8_v2_ptds),
     STREAM(cuMemsetD8Async, cuMemsetD8Async, 3020, cuMemsetD8Async_ptsz),
+    API(cuMemsetD2D8, 2000),
+    STREAM(cuMemsetD2D8, cuMemsetD2D8_v2, 3020, cuMemsetD2D8_v2_ptds),
+    STREAM(cuMemsetD2D8Async, cuMemsetD2D8Async, 3020, cuMemsetD2D8Async_ptsz),
     API(cuModuleGetFunction, 2000),
     API(cuModuleGetLoadingMode, 11070),
     VERSIONED(cuModuleGetGlobal, cuModuleGetGlobal_v2, 3020),

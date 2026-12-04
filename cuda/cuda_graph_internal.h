@@ -118,6 +118,7 @@ CUresult nvk_graph_allocate_on_launch(CudaGraphAllocation *block, CUstream strea
 CUresult nvk_graph_free_on_launch(CudaGraphAllocation *block, CUstream stream);
 CUresult nvk_graph_capture_memory(CudaCaptureStream *target,
                                   const CudaGraphMemory *command);
+CUresult nvk_graph_capture_host(CudaCaptureStream *target, CUhostFn function, void *data);
 CUresult nvk_graph_validate_memset_destination(
     const CUDA_MEMSET_NODE_PARAMS *params, CUgraph owner, size_t *width_bytes,
     CudaGraphFillAllocationKind *kind);

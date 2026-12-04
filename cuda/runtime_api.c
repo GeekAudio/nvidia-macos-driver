@@ -1459,6 +1459,50 @@ cudaError_t CUDARTAPI cudaGraphChildGraphNodeGetGraph(
     DRIVER_GRAPH_CALL(cuGraphChildGraphNodeGetGraph(node, child_graph));
 }
 
+cudaError_t CUDARTAPI cudaGraphAddHostNode(
+    cudaGraphNode_t *out, cudaGraph_t graph,
+    const cudaGraphNode_t *dependencies, size_t count,
+    const struct cudaHostNodeParams *candidate)
+{
+    if (!candidate)
+        return remember_error(cudaErrorInvalidValue);
+    const CUDA_HOST_NODE_PARAMS params = {
+        .fn = (CUhostFn)candidate->fn,
+        .userData = candidate->userData
+    };
+    DRIVER_GRAPH_CALL(cuGraphAddHostNode(out, graph, dependencies, count,
+                                         &params));
+}
+
+cudaError_t CUDARTAPI cudaGraphHostNodeGetParams(
+    cudaGraphNode_t node, struct cudaHostNodeParams *candidate)
+{
+    if (!candidate)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    CUDA_HOST_NODE_PARAMS params = {0};
+    CUresult result = cuGraphHostNodeGetParams(node, &params);
+    if (result == CUDA_SUCCESS) {
+        candidate->fn = (cudaHostFn_t)params.fn;
+        candidate->userData = params.userData;
+    }
+    return remember_error(from_driver(result));
+}
+
+cudaError_t CUDARTAPI cudaGraphHostNodeSetParams(
+    cudaGraphNode_t node, const struct cudaHostNodeParams *candidate)
+{
+    if (!candidate)
+        return remember_error(cudaErrorInvalidValue);
+    const CUDA_HOST_NODE_PARAMS params = {
+        .fn = (CUhostFn)candidate->fn,
+        .userData = candidate->userData
+    };
+    DRIVER_GRAPH_CALL(cuGraphHostNodeSetParams(node, &params));
+}
+
 struct RuntimeGraphKernelNodeAdd {
     cudaGraphNode_t *node;
     cudaGraph_t graph;
@@ -1679,6 +1723,19 @@ cudaError_t CUDARTAPI cudaGraphExecMemsetNodeSetParams(
     CUDA_MEMSET_NODE_PARAMS params = driver_graph_memset_params(candidate);
     return remember_error(from_driver(cuGraphExecMemsetNodeSetParams(
         exec, node, &params, context)));
+}
+
+cudaError_t CUDARTAPI cudaGraphExecHostNodeSetParams(
+    cudaGraphExec_t exec, cudaGraphNode_t node,
+    const struct cudaHostNodeParams *candidate)
+{
+    if (!candidate)
+        return remember_error(cudaErrorInvalidValue);
+    const CUDA_HOST_NODE_PARAMS params = {
+        .fn = (CUhostFn)candidate->fn,
+        .userData = candidate->userData
+    };
+    DRIVER_GRAPH_CALL(cuGraphExecHostNodeSetParams(exec, node, &params));
 }
 
 cudaError_t CUDARTAPI cudaGraphAddEventRecordNode(

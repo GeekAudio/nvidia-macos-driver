@@ -36,11 +36,30 @@ static int run_case(cudnnHandle_t handle,
                     const float *expected, const float *host_x,
                     const float *host_w, const float *host_bias,
                     float *device_x, float *device_w, float *device_z,
-                    float *device_bias, float *device_y, int in_place) {
+                    float *device_bias, float *device_y, int in_place,
+                    cudnnActivationMode_t activation_mode,
+                    cudnnConvolutionFwdAlgo_t algorithm, const char *label) {
   const size_t input_count = 6, output_count = 12;
   float initial_y[12], actual[12];
   for (size_t i = 0; i < output_count; ++i)
     initial_y[i] = -17.0f + (float)i;
+
+  if (activation_mode == CUDNN_ACTIVATION_IDENTITY) {
+    size_t negative_count = 0;
+    for (size_t i = 0; i < output_count; ++i)
+      negative_count += expected[i] < 0.0f;
+    if (negative_count == 0) {
+      fprintf(stderr, "%s case has no negative reference values\n", label);
+      return 0;
+    }
+  }
+
+  if (cudnnSetActivationDescriptor(activation_desc, activation_mode,
+                                   CUDNN_NOT_PROPAGATE_NAN, 0.0) !=
+      CUDNN_STATUS_SUCCESS) {
+    fprintf(stderr, "could not set %s activation descriptor\n", label);
+    return 0;
+  }
 
   if (cudaMemcpy(device_x, host_x, input_count * sizeof(float),
                  cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -62,10 +81,10 @@ static int run_case(cudnnHandle_t handle,
   const void *z = in_place ? (const void *)device_y : (const void *)device_z;
   cudnnStatus_t status = cudnnConvolutionBiasActivationForward(
       handle, &alpha1, x_desc, device_x, w_desc, device_w, conv_desc,
-      CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM, NULL, 0, &alpha2, z_desc, z,
-      bias_desc, device_bias, activation_desc, y_desc, device_y);
+      algorithm, NULL, 0, &alpha2, z_desc, z, bias_desc, device_bias,
+      activation_desc, y_desc, device_y);
   if (status != CUDNN_STATUS_SUCCESS) {
-    fprintf(stderr, "fused forward (%s z) failed: %s (%d)\n",
+    fprintf(stderr, "fused forward %s (%s z) failed: %s (%d)\n", label,
             in_place ? "in-place" : "separate",
             cudnnGetErrorString(status), (int)status);
     return 0;
@@ -79,10 +98,11 @@ static int run_case(cudnnHandle_t handle,
   }
   for (size_t i = 0; i < output_count; ++i) {
     const float tolerance = 2.0e-5f + 2.0e-5f * fabsf(expected[i]);
-    if (fabsf(actual[i] - expected[i]) > tolerance) {
+    if (!(fabsf(actual[i] - expected[i]) <= tolerance)) {
       fprintf(stderr,
-              "fused forward (%s z) y[%zu]: expected %.8g, got %.8g\n",
-              in_place ? "in-place" : "separate", i, expected[i], actual[i]);
+              "fused forward %s (%s z) y[%zu]: expected %.8g, got %.8g\n",
+              label, in_place ? "in-place" : "separate", i, expected[i],
+              actual[i]);
       return 0;
     }
   }
@@ -95,14 +115,15 @@ int main(void) {
   const float host_bias[2] = {0.25f, -0.5f};
   const float host_z[12] = {1.0f, -2.0f, 0.5f, -1.0f, 3.0f, 1.0f,
                             0.5f, 1.0f, -1.0f, 2.0f, -4.0f, 0.25f};
-  float expected[12];
+  float expected_relu[12], expected_identity[12];
   const float alpha1 = 0.5f, alpha2 = 1.5f;
   for (size_t channel = 0; channel < 2; ++channel) {
     for (size_t i = 0; i < 6; ++i) {
       const size_t index = channel * 6 + i;
       float value = alpha1 * host_x[i] * host_w[channel] +
                     alpha2 * host_z[index] + host_bias[channel];
-      expected[index] = value > 0.0f ? value : 0.0f;
+      expected_relu[index] = value > 0.0f ? value : 0.0f;
+      expected_identity[index] = value;
     }
   }
 
@@ -137,8 +158,16 @@ int main(void) {
   CHECK_CUDNN(cudnnSetConvolution2dDescriptor(
       conv_desc, 0, 0, 1, 1, 1, 1, CUDNN_CROSS_CORRELATION,
       CUDNN_DATA_FLOAT));
-  CHECK_CUDNN(cudnnSetActivationDescriptor(
-      activation_desc, CUDNN_ACTIVATION_RELU, CUDNN_NOT_PROPAGATE_NAN, 0.0));
+  size_t precomp_workspace_bytes = 1;
+  CHECK_CUDNN(cudnnGetConvolutionForwardWorkspaceSize(
+      handle, x_desc, w_desc, conv_desc, y_desc,
+      CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM,
+      &precomp_workspace_bytes));
+  if (precomp_workspace_bytes != 0) {
+    fprintf(stderr, "implicit-precomp fused workspace expected 0, got %zu\n",
+            precomp_workspace_bytes);
+    goto cleanup;
+  }
   CHECK_CUDA(cudaMalloc((void **)&device_x, sizeof(host_x)));
   CHECK_CUDA(cudaMalloc((void **)&device_w, sizeof(host_w)));
   CHECK_CUDA(cudaMalloc((void **)&device_z, sizeof(host_z)));
@@ -146,14 +175,95 @@ int main(void) {
   CHECK_CUDA(cudaMalloc((void **)&device_y, sizeof(host_z)));
 
   if (!run_case(handle, x_desc, w_desc, conv_desc, z_desc, bias_desc,
-                activation_desc, y_desc, host_z, expected, host_x, host_w,
+                activation_desc, y_desc, host_z, expected_relu, host_x, host_w,
                 host_bias, device_x, device_w, device_z, device_bias,
-                device_y, 0) ||
+                device_y, 0, CUDNN_ACTIVATION_RELU,
+                CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM,
+                "ReLU IMPLICIT_GEMM") ||
       !run_case(handle, x_desc, w_desc, conv_desc, z_desc, bias_desc,
-                activation_desc, y_desc, host_z, expected, host_x, host_w,
+                activation_desc, y_desc, host_z, expected_relu, host_x, host_w,
                 host_bias, device_x, device_w, device_z, device_bias,
-                device_y, 1))
+                device_y, 1, CUDNN_ACTIVATION_RELU,
+                CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM,
+                "ReLU IMPLICIT_GEMM") ||
+      !run_case(handle, x_desc, w_desc, conv_desc, z_desc, bias_desc,
+                activation_desc, y_desc, host_z, expected_relu, host_x, host_w,
+                host_bias, device_x, device_w, device_z, device_bias,
+                device_y, 0, CUDNN_ACTIVATION_RELU,
+                CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM,
+                "ReLU IMPLICIT_PRECOMP_GEMM") ||
+      !run_case(handle, x_desc, w_desc, conv_desc, z_desc, bias_desc,
+                activation_desc, y_desc, host_z, expected_relu, host_x, host_w,
+                host_bias, device_x, device_w, device_z, device_bias,
+                device_y, 1, CUDNN_ACTIVATION_RELU,
+                CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM,
+                "ReLU IMPLICIT_PRECOMP_GEMM") ||
+      !run_case(handle, x_desc, w_desc, conv_desc, z_desc, bias_desc,
+                activation_desc, y_desc, host_z, expected_identity, host_x,
+                host_w, host_bias, device_x, device_w, device_z, device_bias,
+                device_y, 0, CUDNN_ACTIVATION_IDENTITY,
+                CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM,
+                "IDENTITY IMPLICIT_PRECOMP_GEMM") ||
+      !run_case(handle, x_desc, w_desc, conv_desc, z_desc, bias_desc,
+                activation_desc, y_desc, host_z, expected_identity, host_x,
+                host_w, host_bias, device_x, device_w, device_z, device_bias,
+                device_y, 1, CUDNN_ACTIVATION_IDENTITY,
+                CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM,
+                "IDENTITY IMPLICIT_PRECOMP_GEMM"))
     goto cleanup;
+
+  {
+    const float zero = 0.0f;
+    float direct[12];
+    CHECK_CUDNN(cudnnConvolutionForward(
+        handle, &alpha1, x_desc, device_x, w_desc, device_w, conv_desc,
+        CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM, NULL,
+        precomp_workspace_bytes, &zero, y_desc, device_y));
+    CHECK_CUDA(cudaMemcpy(direct, device_y, sizeof(direct), cudaMemcpyDeviceToHost));
+    for (size_t channel = 0; channel < 2; ++channel) {
+      for (size_t i = 0; i < 6; ++i) {
+        const size_t index = channel * 6 + i;
+        const float expected = alpha1 * host_x[i] * host_w[channel];
+        if (direct[index] != expected) {
+          fprintf(stderr, "PRECOMP forward y[%zu]: expected %.8g, got %.8g\n",
+                  index, expected, direct[index]);
+          goto cleanup;
+        }
+      }
+    }
+  }
+
+  /* IDENTITY is only supported by the fused precomputed-GEMM algorithm. */
+  {
+    const float sentinel[12] = {31.0f, 32.0f, 33.0f, 34.0f, 35.0f, 36.0f,
+                                37.0f, 38.0f, 39.0f, 40.0f, 41.0f, 42.0f};
+    float after[12];
+    CHECK_CUDA(cudaMemcpy(device_y, sentinel, sizeof(sentinel),
+                          cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(device_z, host_z, sizeof(host_z),
+                          cudaMemcpyHostToDevice));
+    CHECK_CUDNN(cudnnSetActivationDescriptor(
+        activation_desc, CUDNN_ACTIVATION_IDENTITY,
+        CUDNN_NOT_PROPAGATE_NAN, 0.0));
+    cudnnStatus_t status = cudnnConvolutionBiasActivationForward(
+        handle, &alpha1, x_desc, device_x, w_desc, device_w, conv_desc,
+        CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM, NULL, 0, &alpha2, z_desc,
+        device_z, bias_desc, device_bias, activation_desc, y_desc, device_y);
+    if (status != CUDNN_STATUS_NOT_SUPPORTED) {
+      fprintf(stderr,
+              "IDENTITY IMPLICIT_GEMM returned %s (%d), expected NOT_SUPPORTED\n",
+              cudnnGetErrorString(status), (int)status);
+      goto cleanup;
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaMemcpy(after, device_y, sizeof(after),
+                          cudaMemcpyDeviceToHost));
+    if (memcmp(after, sentinel, sizeof(after)) != 0) {
+      fprintf(stderr,
+              "rejected IDENTITY IMPLICIT_GEMM call modified the destination\n");
+      goto cleanup;
+    }
+  }
 
   /* Invalid activation mode must be rejected before changing the destination. */
   {
@@ -185,8 +295,9 @@ int main(void) {
     }
   }
 
-  puts("PASS cuDNN fused convolution+bias+ReLU FP32, separate/in-place z, "
-       "and invalid-call no-write preflight");
+  puts("PASS cuDNN fused FP32 convolution+bias: ReLU IMPLICIT_GEMM and "
+       "ReLU/IDENTITY IMPLICIT_PRECOMP_GEMM with separate/in-place residuals, "
+       "plus unsupported-call no-write checks");
   passed = 1;
 cleanup:
   if (device_y)

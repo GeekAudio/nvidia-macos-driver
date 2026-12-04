@@ -3148,12 +3148,17 @@ CUresult cuLaunchHostFunc(CUstream stream, CUhostFn function, void *data)
         result = current_context(&context);
     if (result == CUDA_SUCCESS)
         result = validate_stream_for_context(stream, context);
+    CudaCaptureStream *capture = NULL;
     if (result == CUDA_SUCCESS)
-        result = nvk_graph_check_stream(context->handle, stream);
+        result = nvk_graph_capture_target(context->handle, stream, &capture);
     if (result != CUDA_SUCCESS)
         return result;
     if (!cuda_vk_supports_host_functions(context->vk))
         return CUDA_ERROR_NOT_SUPPORTED;
+    if (capture)
+        return nvk_graph_capture_host(capture, function, data);
+    if (nvk_graph_replay_phase() == GRAPH_REPLAY_VALIDATE)
+        return CUDA_SUCCESS;
 
     uint64_t serial = 0;
     char error[256] = {0};

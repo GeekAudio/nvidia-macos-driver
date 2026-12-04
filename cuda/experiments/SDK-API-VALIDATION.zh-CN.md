@@ -89,9 +89,28 @@ NVIDIA 释放一些带有弱 ELF 绑定功能的即时内核条目。在连接�
 <a id="stream-host-functions"></a>
 ### 流式主机函数
 
-Driver 和 Runtime 主机功能等待 GPU 前的工作并运行于一个主机工人。 稍后的 Vulkan 队列工作等待回调完成。 RTX 3080 固定程序在回调前检查了被钉住的 GPU 回调，回调被屏蔽时未完成的事件，返回后又检查了 GPU 的结果。 它覆盖了版本的全线搜索和流流销毁。IPC 事件能力被报告为无法使用，事件处理导入和导出返回 `NOT_SUPPORTED`。主机功能的图解捕获不在此范围之内。 Kernels在提交后对遗留默认流返回进行排队。在RTX 3080,号启动时，在等待之前的主机功能时，使用空流和 `CU_STREAM_LEGACY` 返回。完成活动尚未结束，直到回调释放该流，每个运行符合17矢量结果，并保留了输出保护。
+Driver 和 Runtime 的主机函数等待前序 GPU 工作完成，再由主机线程执行回调。
+同一 Vulkan 队列的后续工作等待回调完成。RTX 3080 测试验证了回调前的锁页内存回读、
+回调阻塞期间事件仍未完成，以及回调后的 GPU 运算结果。测试也覆盖按版本查询
+每线程默认流入口和流的销毁。IPC 事件导入和导出返回 `NOT_SUPPORTED`。
+
+在回调尚未返回时，使用空流或 `CU_STREAM_LEGACY` 提交 kernel 后即可返回。
+完成事件在回调放行后才结束，两个测试均核对了 17 个向量结果和输出保护区。
 
 [硬件测试](../tests/cuda_host_function.c) · [CUDA 同步行为](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-driver-api/api-sync-behavior.html)
+
+### CUDA Graph 主机节点
+
+Driver 和 Runtime Graph 支持显式添加主机节点，也可捕获 `cudaLaunchHostFunc`。
+重放时，回调按图依赖提交到上下文的主机函数队列，完成状态记录在启动流上。
+源图、克隆图和执行实例各自保留
+回调参数，已经提交的回调继续使用提交时的函数与参数。
+
+RTX 3080 测试确认捕获阶段回调不会提前运行，重放时回调能读到前序 GPU 写入锁页
+内存的数据，后续 GPU 拷贝也能读到回调写入的值。每次重放执行一次回调，测试同时
+覆盖 Driver 和 Runtime 的节点参数与快照行为。
+[GPU 回归](../tests/cuda_graph_host_nodes_gpu.c) ·
+[CUDA 12.9 Graph API](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-runtime-api/group__CUDART__GRAPH.html)
 
 <a id="host-thread-device-discovery"></a>
 ### 主机线索设备发现
@@ -235,6 +254,18 @@ Nd 设置和获取器的变换和过滤支持两个或三个空间轴。 遗留�
 一个根据官方 cuDNN 9.28.1 头文件编辑的客户检查了 48-byte 算法结果 ABI, 询问了12 等级、储存类型和布局组合的所有三个方向，并在 RTX 3080. 上执行了返回的算法，它检查了无效的查询能力和形状、 首选往返旅行、 未写第二记录和数字结果。同一客户端对 12 配置的所有六个查找和 FindEx 入口进行计时。 它将 7,608 FindEx 输出与独立的 CPU 引用和检查保护区、 结果能力、 串流完成、 无效的间隔、 重叠和抓取拒绝进行对比。 测试了默认流和清晰的无阻断流。 [革命倒退](../tests/cudnn_graph.c)
 
 `cudnnConvolutionBackwardBias`通过FP32累积和主机 FP32 缩放的分批和空间位置减少每个频道。输入梯度和偏差梯度使用匹配的 FP32、 FP16 或 BF16 储存。 Rank-4 和 rank-5 数据可能使用不重叠的正步。输出形状有单吨的分批和空间尺寸。6次 RTX 3080 测试检查了 54 偏差梯度值、 投影和卫士，每频道输入 195 或 525。 测试覆盖了 0 beta , 现有 NaN, 非零beta , 事件排序，CUDA Graph , 输入被修改，之前的拒绝写着坏形状、 缩放和重叠。 [遗留物ABI和硬件测试](../tests/cudnn_graph.c) · [NVIDIA 遗产演变](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.12.0/api/cudnn-cnn-library.html)
+
+### cuDNN 融合卷积与偏置
+
+显式选择 `IMPLICIT_PRECOMP_GEMM` 时使用现有 GPU 卷积内核，调用方工作区大小为零。
+`cudnnConvolutionBiasActivationForward` 的 FP32 路径支持两种隐式卷积算法
+搭配 ReLU，以及 `IMPLICIT_PRECOMP_GEMM` 搭配 IDENTITY。IDENTITY 保留卷积、
+残差与偏置之和中的负值。
+
+RTX 3080 回归将普通 PRECOMP 前向和各支持的融合组合与 CPU 参考值对比，
+覆盖独立和原地残差，并验证 IDENTITY 搭配错误算法时输出保持原值。
+[GPU 回归](../tests/cudnn_convolution_bias_activation.c) ·
+[NVIDIA 融合卷积 API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.1/api/cudnn-cnn-library.html#cudnnconvolutionbiasactivationforward)
 
 <a id="cudnn-typed-legacy-activations"></a>
 ### cuDNN 键入的遗留启动

@@ -548,6 +548,17 @@ typedef struct CUgraph_st *cudaGraph_t;
 typedef struct CUgraphExec_st *cudaGraphExec_t;
 typedef struct CUuserObject_st *cudaUserObject_t;
 typedef void (CUDART_CB *cudaHostFn_t)(void *userData);
+
+struct cudaHostNodeParams {
+    cudaHostFn_t fn;
+    void *userData;
+};
+
+struct cudaHostNodeParamsV2 {
+    cudaHostFn_t fn;
+    void *userData;
+};
+
 typedef struct cudaIpcEventHandle_st {
     char reserved[64];
 } cudaIpcEventHandle_t;
@@ -614,6 +625,7 @@ struct cudaGraphNodeParams {
     int reserved0[3];
     union {
         long long reserved1[29];
+        struct cudaHostNodeParamsV2 host;
         struct cudaChildGraphNodeParams graph;
         char asBytes[232];
     };
@@ -1149,6 +1161,14 @@ cudaError_t CUDARTAPI cudaGraphAddChildGraphNode(
     size_t count, cudaGraph_t child_graph);
 cudaError_t CUDARTAPI cudaGraphChildGraphNodeGetGraph(
     cudaGraphNode_t node, cudaGraph_t *child_graph);
+cudaError_t CUDARTAPI cudaGraphAddHostNode(
+    cudaGraphNode_t *out, cudaGraph_t graph,
+    const cudaGraphNode_t *dependencies, size_t count,
+    const struct cudaHostNodeParams *params);
+cudaError_t CUDARTAPI cudaGraphHostNodeGetParams(
+    cudaGraphNode_t node, struct cudaHostNodeParams *params);
+cudaError_t CUDARTAPI cudaGraphHostNodeSetParams(
+    cudaGraphNode_t node, const struct cudaHostNodeParams *params);
 cudaError_t CUDARTAPI cudaGraphAddKernelNode(
     cudaGraphNode_t *node, cudaGraph_t graph,
     const cudaGraphNode_t *dependencies, size_t count,
@@ -1276,6 +1296,9 @@ cudaError_t CUDARTAPI cudaGraphExecDestroy(cudaGraphExec_t exec);
 cudaError_t CUDARTAPI cudaGraphExecKernelNodeSetParams(
     cudaGraphExec_t exec, cudaGraphNode_t node,
     const struct cudaKernelNodeParams *params);
+cudaError_t CUDARTAPI cudaGraphExecHostNodeSetParams(
+    cudaGraphExec_t exec, cudaGraphNode_t node,
+    const struct cudaHostNodeParams *params);
 cudaError_t CUDARTAPI cudaGraphExecChildGraphNodeSetParams(
     cudaGraphExec_t exec, cudaGraphNode_t node, cudaGraph_t child_graph);
 cudaError_t CUDARTAPI cudaGraphExecUpdate(cudaGraphExec_t exec, cudaGraph_t graph,

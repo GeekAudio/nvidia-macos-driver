@@ -131,6 +131,7 @@ nvJitLink 同样从经过核验的用户缓存使用匹配的外部 NVIDIA 12.9.
   ./bin/cuda_graph_kernel_node_params_gpu ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_graph_kernel_node_params_runtime_gpu ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_graph_exec_event_setters
+  ./bin/cuda_graph_host_nodes_gpu
   ./bin/cuda_graph_node_enabled ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_profiler_control
   ./bin/cuda_device_discovery_threads

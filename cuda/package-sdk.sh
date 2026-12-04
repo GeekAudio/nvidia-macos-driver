@@ -503,6 +503,7 @@ required_build_files=(
     cuda_graph_kernel_node_params_gpu
     cuda_graph_kernel_node_params_runtime_gpu
     cuda_graph_exec_event_setters
+    cuda_graph_host_nodes_gpu
     cuda_graph_node_enabled
     cuda_profiler_control
     cuda_device_discovery_threads
@@ -968,6 +969,7 @@ copy_source cuda/tests/cuda_graph_kernel_node_params_runtime_gpu.cpp tests/cuda_
 copy_source cuda/tests/cuda_graph_kernel_node_params_runtime_host.c tests/cuda_graph_kernel_node_params_runtime_host.c
 copy_source cuda/tests/cuda_graph_runtime_kernel_node_params_official_abi.c tests/cuda_graph_runtime_kernel_node_params_official_abi.c
 copy_source cuda/tests/cuda_graph_exec_event_setters.c tests/cuda_graph_exec_event_setters.c
+copy_source cuda/tests/cuda_graph_host_nodes_gpu.c tests/cuda_graph_host_nodes_gpu.c
 copy_source cuda/tests/cuda_graph_node_enabled.c tests/cuda_graph_node_enabled.c
 copy_source cuda/tests/cuda_graph_exec_kernel_params_abi.c tests/cuda_graph_exec_kernel_params_abi.c
 copy_source cuda/tests/cuda_graph_exec_event_setters_abi.c tests/cuda_graph_exec_event_setters_abi.c
@@ -3384,6 +3386,7 @@ for relative_file in \
     bin/cuda_graph_kernel_node_params_gpu \
     bin/cuda_graph_kernel_node_params_runtime_gpu \
     bin/cuda_graph_exec_event_setters \
+    bin/cuda_graph_host_nodes_gpu \
     bin/cuda_graph_node_enabled \
     bin/cuda_profiler_control \
     bin/cuda_device_discovery_threads \
@@ -3931,6 +3934,7 @@ for relative_file in \
     tests/cuda_graph_kernel_node_params_runtime_host.c \
     tests/cuda_graph_runtime_kernel_node_params_official_abi.c \
     tests/cuda_graph_exec_event_setters.c \
+    tests/cuda_graph_host_nodes_gpu.c \
     tests/cuda_graph_node_enabled.c \
     tests/cuda_graph_exec_kernel_params_abi.c \
     tests/cuda_graph_exec_event_setters_abi.c \

@@ -23,6 +23,7 @@ typedef struct GraphNode {
     union {
         CudaGraphKernel kernel;
         CudaGraphMemory memory;
+        CUDA_HOST_NODE_PARAMS host;
         CUevent event;
         struct {
             CUDA_MEM_ALLOC_NODE_PARAMS params;
@@ -676,6 +677,39 @@ static GraphNode *new_event_node(CUgraphNodeType type, CUevent event)
     return node;
 }
 
+static GraphNode *new_host_node(const CUDA_HOST_NODE_PARAMS *params)
+{
+    GraphNode *node = new_node(CU_GRAPH_NODE_TYPE_HOST);
+    if (node)
+        node->command.host = *params;
+    return node;
+}
+
+static CUresult replace_host_node(GraphNode **slot, const CUDA_HOST_NODE_PARAMS *params)
+{
+    if (!params || !params->fn)
+        return CUDA_ERROR_INVALID_VALUE;
+    GraphNode *original = *slot;
+    if (original->references == 1) {
+        original->command.host = *params;
+        return CUDA_SUCCESS;
+    }
+
+    GraphNode *replacement = new_host_node(params);
+    if (!replacement)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    replacement->handle = original->handle;
+    replacement->cloned_from = original->cloned_from;
+    CUresult result = retain_cloned_node_owner(original, replacement);
+    if (result != CUDA_SUCCESS) {
+        free_node(replacement);
+        return result;
+    }
+    *slot = replacement;
+    free_node(original);
+    return CUDA_SUCCESS;
+}
+
 static bool event_node_type(CUgraphNodeType type)
 {
     return type == CU_GRAPH_NODE_TYPE_EVENT_RECORD || type == CU_GRAPH_NODE_TYPE_WAIT_EVENT;
@@ -832,6 +866,13 @@ CUresult nvk_graph_capture_memory(CudaCaptureStream *target, const CudaGraphMemo
     if (node)
         node->command.memory = *command;
     return capture_node(target, node);
+}
+
+CUresult nvk_graph_capture_host(CudaCaptureStream *target, CUhostFn function, void *data)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    CUDA_HOST_NODE_PARAMS params = {.fn = function, .userData = data};
+    return capture_node(target, new_host_node(&params));
 }
 
 CUresult nvk_graph_capture_kernel(CudaCaptureStream *target,
@@ -1817,6 +1858,74 @@ CUresult cuGraphAddKernelNode_v2(CUgraphNode *out, CUgraph graph,
         params.sharedMemBytes, params.kernelParams, params.extra);
 }
 
+CUresult cuGraphAddHostNode(CUgraphNode *out, CUgraph handle,
+                            const CUgraphNode *dependencies, size_t count,
+                            const CUDA_HOST_NODE_PARAMS *params)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!out)
+        return CUDA_ERROR_INVALID_VALUE;
+    *out = NULL;
+    if (!params || !params->fn)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraph graph = find_graph(context, handle);
+    if (!graph)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (graph->invalidated)
+        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+
+    GraphNode *node = new_host_node(params);
+    if (!node)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    result = append_node(graph, node, dependencies, count);
+    if (result != CUDA_SUCCESS) {
+        free_node(node);
+        return result;
+    }
+    *out = node->handle;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphHostNodeGetParams(CUgraphNode handle, CUDA_HOST_NODE_PARAMS *params)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!params)
+        return CUDA_ERROR_INVALID_VALUE;
+    GraphNode *node = NULL;
+    CUresult result = get_graph_node(handle, &node);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (node->type != CU_GRAPH_NODE_TYPE_HOST)
+        return CUDA_ERROR_INVALID_VALUE;
+    *params = node->command.host;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphHostNodeSetParams(CUgraphNode handle, const CUDA_HOST_NODE_PARAMS *params)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!params || !params->fn)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUgraph graph = NULL;
+    size_t index = 0;
+    GraphNode *node = NULL;
+    CUresult result = locate_graph_node(handle, &graph, &index, &node);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (node->type != CU_GRAPH_NODE_TYPE_HOST)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (graph->streams)
+        return CUDA_ERROR_ILLEGAL_STATE;
+    if (graph->invalidated)
+        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    return replace_host_node(&graph->nodes[index], params);
+}
+
 static CUresult replace_node_child_graph(GraphNode **slot, CUgraph candidate,
                                          unsigned depth)
 {
@@ -1872,7 +1981,8 @@ CUresult cuGraphNodeSetParams(CUgraphNode handle, CUgraphNodeParams *node_params
 
     CUgraph graph = NULL;
     GraphNode *node = NULL;
-    result = locate_graph_node(handle, &graph, NULL, &node);
+    size_t index = 0;
+    result = locate_graph_node(handle, &graph, &index, &node);
     if (result != CUDA_SUCCESS)
         return result;
     if (!graph || !node)
@@ -1888,6 +1998,16 @@ CUresult cuGraphNodeSetParams(CUgraphNode handle, CUgraphNodeParams *node_params
     memcpy(&params, node_params, sizeof(params));
     if (params.type != node->type)
         return CUDA_ERROR_INVALID_VALUE;
+    if (params.type == CU_GRAPH_NODE_TYPE_HOST) {
+        CUgraphNodeParams expected;
+        memset(&expected, 0, sizeof(expected));
+        expected.type = CU_GRAPH_NODE_TYPE_HOST;
+        expected.host = params.host;
+        if (memcmp(&params, &expected, sizeof(params)) != 0)
+            return CUDA_ERROR_INVALID_VALUE;
+        CUDA_HOST_NODE_PARAMS host = {.fn = params.host.fn, .userData = params.host.userData};
+        return replace_host_node(&graph->nodes[index], &host);
+    }
     if (params.type == CU_GRAPH_NODE_TYPE_MEM_ALLOC ||
         params.type == CU_GRAPH_NODE_TYPE_MEM_FREE)
         return CUDA_ERROR_NOT_SUPPORTED;
@@ -2097,6 +2217,9 @@ static CUresult clone_graph_node(const GraphNode *source, unsigned depth,
     case CU_GRAPH_NODE_TYPE_WAIT_EVENT:
     case CU_GRAPH_NODE_TYPE_EVENT_RECORD:
         clone->command.event = source->command.event;
+        break;
+    case CU_GRAPH_NODE_TYPE_HOST:
+        clone->command.host = source->command.host;
         break;
     case CU_GRAPH_NODE_TYPE_MEM_ALLOC:
     case CU_GRAPH_NODE_TYPE_MEM_FREE:
@@ -3418,6 +3541,25 @@ static size_t exec_source_node_index(CUgraphExec exec, CUgraphNode handle)
     return SIZE_MAX;
 }
 
+CUresult cuGraphExecHostNodeSetParams(CUgraphExec handle, CUgraphNode node,
+                                       const CUDA_HOST_NODE_PARAMS *params)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!params || !params->fn)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext context;
+    CUresult result = graph_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUgraphExec exec = find_exec(context, handle);
+    size_t index = exec_source_node_index(exec, node);
+    if (index == SIZE_MAX || !find_graph(context, exec->source_graph) ||
+        exec->nodes[index]->type != CU_GRAPH_NODE_TYPE_HOST)
+        return CUDA_ERROR_INVALID_VALUE;
+    /* The backend snapshots callback and argument when the graph is enqueued. */
+    return replace_host_node(&exec->nodes[index], params);
+}
+
 static bool graph_node_enable_supported(CUgraphNodeType type)
 {
     return type == CU_GRAPH_NODE_TYPE_KERNEL ||
@@ -3512,6 +3654,8 @@ CudaGraphReplayPhase nvk_graph_replay_phase(void)
 
 static CUresult replay_node(const GraphNode *node, CUstream stream, bool auto_free)
 {
+    if (node->type == CU_GRAPH_NODE_TYPE_HOST)
+        return cuLaunchHostFunc(stream, node->command.host.fn, node->command.host.userData);
     if (event_node_type(node->type)) {
         const bool wait = node->type == CU_GRAPH_NODE_TYPE_WAIT_EVENT;
         CUevent event = node->command.event;

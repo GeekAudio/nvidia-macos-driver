@@ -3268,6 +3268,11 @@ cudnnStatus_t nvk_cudnn_execute_convolution(cudnnHandle_t handle,
                              direction, true);
 }
 
+static bool supported_forward_algorithm(cudnnConvolutionFwdAlgo_t algo) {
+  return algo == CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM ||
+         algo == CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
+}
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardWorkspaceSize(
     cudnnHandle_t handle, const cudnnTensorDescriptor_t x_desc,
     const cudnnFilterDescriptor_t w_desc,
@@ -3283,7 +3288,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetConvolutionForwardWorkspaceSize(
       !find_convolution((cudnnConvolutionDescriptor_t)conv_desc) ||
       !find_tensor((cudnnTensorDescriptor_t)y_desc))
     return CUDNN_STATUS_BAD_PARAM;
-  if (algo != CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM)
+  if (!supported_forward_algorithm(algo))
     return CUDNN_STATUS_NOT_SUPPORTED;
   size_t x_bytes, w_bytes, y_bytes;
   status = validate_convolution_descriptors(x_desc, w_desc, y_desc, conv_desc,
@@ -3305,12 +3310,9 @@ static cudnnStatus_t nvk_cudnn_convolution_forward_impl(
   cudnnStatus_t status = validate_handle(candidate, &handle);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  (void)workspace;
-  if (!alpha || !beta || algo != CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM)
-    return algo == CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM
-               ? CUDNN_STATUS_BAD_PARAM
-               : CUDNN_STATUS_NOT_SUPPORTED;
-  if (workspace_size != 0 && !workspace)
+  if (!supported_forward_algorithm(algo))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (!alpha || !beta || (workspace_size != 0 && !workspace))
     return CUDNN_STATUS_BAD_PARAM;
   cudnnTensorDescriptor_t xd = find_tensor((cudnnTensorDescriptor_t)x_desc);
   cudnnTensorDescriptor_t yd = find_tensor((cudnnTensorDescriptor_t)y_desc);
@@ -3378,7 +3380,9 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBiasActivationForward(
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (algo != CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM) {
+  const bool identity = activation->mode == CUDNN_ACTIVATION_IDENTITY;
+  if (!supported_forward_algorithm(algo) ||
+      (identity && algo != CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM)) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
@@ -3386,8 +3390,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBiasActivationForward(
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (activation->mode != CUDNN_ACTIVATION_RELU ||
-      activation->nan_propagation != CUDNN_NOT_PROPAGATE_NAN) {
+  if (!identity && (activation->mode != CUDNN_ACTIVATION_RELU ||
+                    activation->nan_propagation != CUDNN_NOT_PROPAGATE_NAN)) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
@@ -3499,9 +3503,11 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBiasActivationForward(
   status = ensure_tensor_update_kernel(handle);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = ensure_activation_state(handle);
-  if (status != CUDNN_STATUS_SUCCESS)
-    goto done;
+  if (!identity) {
+    status = ensure_activation_state(handle);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+  }
 
   status = execute_convolution(
       handle, xd, wd, yd, conv, x, w, y, &convolution_alpha,
@@ -3515,9 +3521,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnConvolutionBiasActivationForward(
       goto done;
   }
   status = launch_tensor_update(handle, &bias_params);
-  if (status != CUDNN_STATUS_SUCCESS)
-    goto done;
-  status = cudnnActivationForward(handle, activation, &one, yd, y, &zero, yd, y);
+  if (status == CUDNN_STATUS_SUCCESS && !identity)
+    status = cudnnActivationForward(handle, activation, &one, yd, y, &zero, yd, y);
 done:
   nvk_cudnn_error_record(status, "cudnnConvolutionBiasActivationForward", NULL);
   return status;

@@ -111,6 +111,17 @@ CUresult nvkCudaGraphRuntimeNodeGetFunctionToken(
     CUgraphNode node, NvkCudaGraphRuntimeFunctionToken *token);
 typedef void (*CUhostFn)(void *userData);
 
+typedef struct CUDA_HOST_NODE_PARAMS_st {
+    CUhostFn fn;
+    void *userData;
+} CUDA_HOST_NODE_PARAMS_v1;
+typedef CUDA_HOST_NODE_PARAMS_v1 CUDA_HOST_NODE_PARAMS;
+
+typedef struct CUDA_HOST_NODE_PARAMS_v2_st {
+    CUhostFn fn;
+    void *userData;
+} CUDA_HOST_NODE_PARAMS_v2;
+
 /* Packed launch-parameter options accepted through cuLaunchKernel's `extra`
  * array and the corresponding CUDA Graph kernel-node parameter fields. */
 #define CU_LAUNCH_PARAM_END_AS_INT 0x00
@@ -366,6 +377,7 @@ typedef struct CUgraphNodeParams_st {
     int reserved0[3];
     union {
         long long reserved1[29];
+        CUDA_HOST_NODE_PARAMS_v2 host;
         CUDA_CHILD_GRAPH_NODE_PARAMS graph;
         char asBytes[232];
     };
@@ -763,6 +775,13 @@ CUresult cuGraphDestroyNode(CUgraphNode node);
 CUresult cuGraphClone(CUgraph *clone, CUgraph original_graph);
 CUresult cuGraphNodeFindInClone(CUgraphNode *clone_node,
                                 CUgraphNode original_node, CUgraph cloned_graph);
+CUresult cuGraphAddHostNode(CUgraphNode *out, CUgraph graph,
+                            const CUgraphNode *dependencies, size_t count,
+                            const CUDA_HOST_NODE_PARAMS *params);
+CUresult cuGraphHostNodeGetParams(CUgraphNode node,
+                                  CUDA_HOST_NODE_PARAMS *params);
+CUresult cuGraphHostNodeSetParams(CUgraphNode node,
+                                  const CUDA_HOST_NODE_PARAMS *params);
 CUresult cuGraphAddChildGraphNode(CUgraphNode *out, CUgraph graph,
                                   const CUgraphNode *dependencies, size_t count,
                                   CUgraph child_graph);
@@ -863,6 +882,8 @@ CUresult cuGraphExecKernelNodeSetParams(CUgraphExec exec, CUgraphNode node,
                                         const CUDA_KERNEL_NODE_PARAMS_v1 *params);
 CUresult cuGraphExecKernelNodeSetParams_v2(CUgraphExec exec, CUgraphNode node,
                                            const CUDA_KERNEL_NODE_PARAMS_v2 *params);
+CUresult cuGraphExecHostNodeSetParams(CUgraphExec exec, CUgraphNode node,
+                                      const CUDA_HOST_NODE_PARAMS *params);
 CUresult cuGraphExecChildGraphNodeSetParams(CUgraphExec exec, CUgraphNode node,
                                             CUgraph child_graph);
 CUresult cuGraphExecUpdate_v2(CUgraphExec exec, CUgraph graph, CUgraphExecUpdateResultInfo *info);

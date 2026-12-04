@@ -250,6 +250,40 @@ static void check_graph_kernel_node_entrypoints(void)
                   CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);
 }
 
+static void check_graph_host_node_entrypoints(void)
+{
+    static const struct {
+        const char *name;
+        int since;
+        void *symbol;
+    } entries[] = {
+        { "cuGraphAddHostNode", 10000, (void *)cuGraphAddHostNode },
+        { "cuGraphHostNodeGetParams", 10000, (void *)cuGraphHostNodeGetParams },
+        { "cuGraphHostNodeSetParams", 10000, (void *)cuGraphHostNodeSetParams },
+        { "cuGraphExecHostNodeSetParams", 10020,
+          (void *)cuGraphExecHostNodeSetParams },
+    };
+    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
+        check_missing(entries[i].name, entries[i].since - 1,
+                      CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);
+        check(resolve(entries[i].name, entries[i].since, 0) == entries[i].symbol,
+              entries[i].name);
+        check(resolve(entries[i].name, 12090, 0) == entries[i].symbol,
+              "latest Driver and Runtime resolver address");
+    }
+
+    BIND(add, cuGraphAddHostNode, "cuGraphAddHostNode", 10000, 0);
+    BIND(get, cuGraphHostNodeGetParams, "cuGraphHostNodeGetParams", 10000, 0);
+    BIND(set, cuGraphHostNodeSetParams, "cuGraphHostNodeSetParams", 10000, 0);
+    BIND(exec_set, cuGraphExecHostNodeSetParams,
+         "cuGraphExecHostNodeSetParams", 10020, 0);
+    check(add == cuGraphAddHostNode && get == cuGraphHostNodeGetParams &&
+          set == cuGraphHostNodeSetParams &&
+          exec_set == cuGraphExecHostNodeSetParams,
+          "typed CUDA host-node entrypoint ABI");
+    puts("PASS CUDA Driver and Runtime host-node resolver versions and ABI");
+}
+
 static void check_event_timing(CUevent disabled)
 {
     BIND(elapsed, cuEventElapsedTime, "cuEventElapsedTime", 12070, 0);
@@ -373,6 +407,7 @@ int main(int argc, char **argv)
     check(address == (void *)cuInit, "four-argument resolver success");
     check_graph_dependency_entrypoints();
     check_graph_kernel_node_entrypoints();
+    check_graph_host_node_entrypoints();
     check_library_resolver_entries();
     typedef CUresult (*ModernLookup)(const char *, void **, int, uint64_t,
                                      CUdriverProcAddressQueryResult *);

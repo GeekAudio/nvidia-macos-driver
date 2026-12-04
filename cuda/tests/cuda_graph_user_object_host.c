@@ -1024,6 +1024,16 @@ CUresult cuFuncGetAttribute(int *value, CUfunction_attribute attribute,
     return CUDA_SUCCESS;
 }
 
+CUresult cuLaunchHostFunc(CUstream stream, CUhostFn function, void *data)
+{
+    (void)stream;
+    if (!function)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (nvk_graph_replay_phase() == GRAPH_REPLAY_ENQUEUE)
+        function(data);
+    return CUDA_SUCCESS;
+}
+
 CUresult cuLaunchKernel(CUfunction function, unsigned int gx, unsigned int gy,
                         unsigned int gz, unsigned int bx, unsigned int by,
                         unsigned int bz, unsigned int shared, CUstream stream,

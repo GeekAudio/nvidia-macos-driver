@@ -207,6 +207,20 @@ CUresult cuStreamGetCaptureInfo_v3_ptsz(CUstream stream, CUstreamCaptureStatus *
     return cuStreamGetCaptureInfo_v3(per_thread(stream), status, id, graph, dependencies,
                                      edge_data, count);
 }
+CUresult cuStreamUpdateCaptureDependencies_ptsz(CUstream stream,
+    CUgraphNode *dependencies, size_t count, unsigned int flags)
+{
+    return cuStreamUpdateCaptureDependencies(per_thread(stream), dependencies,
+                                              count, flags);
+}
+CUresult cuStreamUpdateCaptureDependencies_v2_ptsz(CUstream stream,
+    CUgraphNode *dependencies, const CUgraphEdgeData *dependency_data,
+    size_t count, unsigned int flags)
+{
+    return cuStreamUpdateCaptureDependencies_v2(per_thread(stream), dependencies,
+                                                dependency_data, count, flags);
+}
+
 CUresult cuGraphLaunch_ptsz(CUgraphExec exec, CUstream stream)
 {
     return cuGraphLaunch(exec, per_thread(stream));
@@ -346,6 +360,7 @@ static const Entry entries[] = {
     API(cuGraphGetEdges, 10000),
     VERSIONED(cuGraphGetEdges, cuGraphGetEdges_v2, 12030),
     API(cuGraphGetNodes, 10000),
+    API(cuGraphGetRootNodes, 10000),
     API(cuGraphNodeGetDependencies, 10000),
     VERSIONED(cuGraphNodeGetDependencies, cuGraphNodeGetDependencies_v2, 12030),
     API(cuGraphNodeGetDependentNodes, 10000),
@@ -484,6 +499,10 @@ static const Entry entries[] = {
     STREAM(cuStreamIsCapturing, cuStreamIsCapturing, 10000, cuStreamIsCapturing_ptsz),
     STREAM(cuStreamQuery, cuStreamQuery, 2000, cuStreamQuery_ptsz),
     STREAM(cuStreamSynchronize, cuStreamSynchronize, 2000, cuStreamSynchronize_ptsz),
+    STREAM(cuStreamUpdateCaptureDependencies, cuStreamUpdateCaptureDependencies, 11030,
+           cuStreamUpdateCaptureDependencies_ptsz),
+    STREAM(cuStreamUpdateCaptureDependencies, cuStreamUpdateCaptureDependencies_v2, 12030,
+           cuStreamUpdateCaptureDependencies_v2_ptsz),
     STREAM(cuStreamWaitEvent, cuStreamWaitEvent, 3020, cuStreamWaitEvent_ptsz),
     API(cuThreadExchangeStreamCaptureMode, 10010)
 };

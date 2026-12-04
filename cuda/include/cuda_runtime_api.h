@@ -793,6 +793,11 @@ typedef enum cudaStreamCaptureStatus {
     cudaStreamCaptureStatusInvalidated = 2
 } cudaStreamCaptureStatus;
 
+enum cudaStreamUpdateCaptureDependenciesFlags {
+    cudaStreamAddCaptureDependencies = 0,
+    cudaStreamSetCaptureDependencies = 1
+};
+
 typedef enum cudaMemoryType {
     cudaMemoryTypeUnregistered = 0,
     cudaMemoryTypeHost = 1,
@@ -1143,6 +1148,8 @@ cudaError_t CUDARTAPI cudaGraphAddMemsetNode(
     const cudaGraphNode_t *dependencies, size_t count,
     const struct cudaMemsetParams *params);
 cudaError_t CUDARTAPI cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t *nodes, size_t *count);
+cudaError_t CUDARTAPI cudaGraphGetRootNodes(
+    cudaGraph_t graph, cudaGraphNode_t *root_nodes, size_t *count);
 cudaError_t CUDARTAPI cudaGraphDebugDotPrint(cudaGraph_t graph, const char *path, unsigned int flags);
 cudaError_t CUDARTAPI cudaGraphGetEdges(cudaGraph_t graph, cudaGraphNode_t *from,
                                         cudaGraphNode_t *to, size_t *count);
@@ -1183,6 +1190,13 @@ cudaError_t CUDARTAPI cudaGraphRemoveDependencies_v2(cudaGraph_t graph,
 cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v3(cudaStream_t stream, enum cudaStreamCaptureStatus *status,
     unsigned long long *id, cudaGraph_t *graph, const cudaGraphNode_t **dependencies,
     const cudaGraphEdgeData **edge_data, size_t *count);
+cudaError_t CUDARTAPI cudaStreamUpdateCaptureDependencies(
+    cudaStream_t stream, cudaGraphNode_t *dependencies, size_t count,
+    unsigned int flags NVK_CUDART_DEFAULT_FLAGS);
+cudaError_t CUDARTAPI cudaStreamUpdateCaptureDependencies_v2(
+    cudaStream_t stream, cudaGraphNode_t *dependencies,
+    const cudaGraphEdgeData *dependency_data, size_t count,
+    unsigned int flags NVK_CUDART_DEFAULT_FLAGS);
 cudaError_t CUDARTAPI cudaGraphAddMemAllocNode(cudaGraphNode_t *out, cudaGraph_t graph,
                                               const cudaGraphNode_t *dependencies, size_t count,
                                               struct cudaMemAllocNodeParams *params);
@@ -1268,6 +1282,12 @@ cudaError_t CUDARTAPI cudaStreamWaitEvent(cudaStream_t stream,
                                           unsigned int flags NVK_CUDART_DEFAULT_FLAGS);
 cudaError_t CUDARTAPI cudaStreamWaitEvent_ptsz(cudaStream_t stream, cudaEvent_t event,
                                                unsigned int flags NVK_CUDART_DEFAULT_FLAGS);
+cudaError_t CUDARTAPI cudaStreamUpdateCaptureDependencies_ptsz(
+    cudaStream_t stream, cudaGraphNode_t *dependencies, size_t count,
+    unsigned int flags);
+cudaError_t CUDARTAPI cudaStreamUpdateCaptureDependencies_v2_ptsz(
+    cudaStream_t stream, cudaGraphNode_t *dependencies,
+    const cudaGraphEdgeData *dependency_data, size_t count, unsigned int flags);
 
 cudaError_t CUDARTAPI cudaEventCreate(cudaEvent_t *event);
 cudaError_t CUDARTAPI cudaEventCreateWithFlags(cudaEvent_t *event,
@@ -1384,6 +1404,8 @@ cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion_ptsz(
 #define cudaStreamEndCapture cudaStreamEndCapture_ptsz
 #define cudaStreamIsCapturing cudaStreamIsCapturing_ptsz
 #define cudaStreamWaitEvent cudaStreamWaitEvent_ptsz
+#define cudaStreamUpdateCaptureDependencies cudaStreamUpdateCaptureDependencies_ptsz
+#define cudaStreamUpdateCaptureDependencies_v2 cudaStreamUpdateCaptureDependencies_v2_ptsz
 #define cudaEventRecord cudaEventRecord_ptsz
 #define cudaEventRecordWithFlags cudaEventRecordWithFlags_ptsz
 #define cudaGraphLaunch cudaGraphLaunch_ptsz

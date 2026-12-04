@@ -487,6 +487,8 @@ required_build_files=(
     legacy_argument_sizes
     stream_events
     cuda_graph
+    stream_capture_dependencies_cpu
+    stream_capture_dependencies_resolver
     cuda_graph_clone
     cuda_graph_child
     cuda_graph_mutation
@@ -928,6 +930,10 @@ copy_source cuda/kernels/legacy_argument_sizes.sm_86.nvfatbin cuda/kernels/legac
 copy_source cuda/kernels/rebuild-legacy-argument-sizes.sh cuda/kernels/rebuild-legacy-argument-sizes.sh 755
 copy_source cuda/tests/stream_events.cu tests/stream_events.cu
 copy_source cuda/tests/cuda_graph.c tests/cuda_graph.c
+copy_source cuda/tests/stream_capture_dependencies_cpu.c tests/stream_capture_dependencies_cpu.c
+copy_source cuda/tests/stream_capture_dependencies_resolver.c tests/stream_capture_dependencies_resolver.c
+copy_source cuda/tests/stream_capture_dependencies_subset_abi.c tests/stream_capture_dependencies_subset_abi.c
+copy_source cuda/tests/stream_capture_dependencies_official_abi.c tests/stream_capture_dependencies_official_abi.c
 copy_source cuda/tests/cuda_graph_clone.c tests/cuda_graph_clone.c
 copy_source cuda/tests/cuda_graph_child.c tests/cuda_graph_child.c
 copy_source cuda/tests/cuda_graph_mutation.c tests/cuda_graph_mutation.c
@@ -960,6 +966,7 @@ done
 copy_source cuda/tests/pytorch-toolchain/run-probe.sh tests/pytorch-toolchain/run-probe.sh 755
 copy_source cuda/cuda_graph.c cuda/cuda_graph.c
 copy_source cuda/cuda_graph_internal.h cuda/cuda_graph_internal.h
+copy_source cuda/stream_capture_dependencies_internal.h cuda/stream_capture_dependencies_internal.h
 copy_source cuda/cuda_user_object.c cuda/cuda_user_object.c
 copy_source cuda/cuda_user_object.h cuda/cuda_user_object.h
 copy_source cuda/runtime_user_object.c cuda/runtime_user_object.c
@@ -3130,6 +3137,8 @@ From this extracted directory, run:
   ./bin/clang_host_vector_add
   ./bin/stream_events
   ./bin/cuda_graph ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/stream_capture_dependencies_cpu
+  ./bin/stream_capture_dependencies_resolver
   ./bin/cuda_graph_clone ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_graph_child ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cuda_graph_mutation
@@ -3797,6 +3806,8 @@ for relative_file in \
     bin/driver_vmm \
     bin/runtime_graph_dependencies \
     bin/cuda_graph \
+    bin/stream_capture_dependencies_cpu \
+    bin/stream_capture_dependencies_resolver \
     bin/cuda_graph_clone \
     bin/cuda_graph_child \
     bin/cuda_graph_mutation \
@@ -4334,6 +4345,10 @@ for relative_file in \
     tests/driver_vmm.c \
     tests/runtime_graph_dependencies.c \
     tests/cuda_graph.c \
+    tests/stream_capture_dependencies_cpu.c \
+    tests/stream_capture_dependencies_resolver.c \
+    tests/stream_capture_dependencies_subset_abi.c \
+    tests/stream_capture_dependencies_official_abi.c \
     tests/cuda_graph_clone.c \
     tests/cuda_graph_mutation.c \
     tests/cuda_graph_node_set_params.c \
@@ -4346,6 +4361,7 @@ for relative_file in \
     tests/graph_dot.c \
     cuda/cuda_graph.c \
     cuda/cuda_graph_internal.h \
+    cuda/stream_capture_dependencies_internal.h \
     include/cuda_profiler_api.h \
     cuda/cuda_user_object.c \
     cuda/cuda_user_object.h \

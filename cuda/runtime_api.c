@@ -1389,6 +1389,24 @@ cudaError_t CUDARTAPI cudaStreamIsCapturing(cudaStream_t stream, enum cudaStream
     return cudaStreamGetCaptureInfo_v2(stream, status, NULL, NULL, NULL, NULL);
 }
 
+cudaError_t CUDARTAPI cudaStreamUpdateCaptureDependencies(
+    cudaStream_t stream, cudaGraphNode_t *dependencies, size_t count,
+    unsigned int flags)
+{
+    DRIVER_GRAPH_CALL(cuStreamUpdateCaptureDependencies(stream, dependencies,
+                                                        count, flags));
+}
+
+cudaError_t CUDARTAPI cudaStreamUpdateCaptureDependencies_v2(
+    cudaStream_t stream, cudaGraphNode_t *dependencies,
+    const cudaGraphEdgeData *dependency_data, size_t count,
+    unsigned int flags)
+{
+    DRIVER_GRAPH_CALL(cuStreamUpdateCaptureDependencies_v2(
+        stream, dependencies, (const CUgraphEdgeData *)dependency_data,
+        count, flags));
+}
+
 cudaError_t CUDARTAPI cudaGraphCreate(cudaGraph_t *graph, unsigned int flags)
 {
     DRIVER_GRAPH_CALL(cuGraphCreate(graph, flags));
@@ -1548,6 +1566,12 @@ cudaError_t CUDARTAPI cudaGraphExecEventWaitNodeSetEvent(
 cudaError_t CUDARTAPI cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t *nodes, size_t *count)
 {
     DRIVER_GRAPH_CALL(cuGraphGetNodes(graph, nodes, count));
+}
+
+cudaError_t CUDARTAPI cudaGraphGetRootNodes(
+    cudaGraph_t graph, cudaGraphNode_t *root_nodes, size_t *count)
+{
+    DRIVER_GRAPH_CALL(cuGraphGetRootNodes(graph, root_nodes, count));
 }
 
 cudaError_t CUDARTAPI cudaGraphDebugDotPrint(cudaGraph_t graph, const char *path, unsigned int flags)
@@ -1868,6 +1892,23 @@ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v3_ptsz(
 cudaError_t CUDARTAPI cudaStreamIsCapturing_ptsz(cudaStream_t stream, enum cudaStreamCaptureStatus *status)
 {
     return cudaStreamIsCapturing(stream ? stream : cudaStreamPerThread, status);
+}
+
+cudaError_t CUDARTAPI cudaStreamUpdateCaptureDependencies_ptsz(
+    cudaStream_t stream, cudaGraphNode_t *dependencies, size_t count,
+    unsigned int flags)
+{
+    return cudaStreamUpdateCaptureDependencies(
+        stream ? stream : cudaStreamPerThread, dependencies, count, flags);
+}
+
+cudaError_t CUDARTAPI cudaStreamUpdateCaptureDependencies_v2_ptsz(
+    cudaStream_t stream, cudaGraphNode_t *dependencies,
+    const cudaGraphEdgeData *dependency_data, size_t count, unsigned int flags)
+{
+    return cudaStreamUpdateCaptureDependencies_v2(
+        stream ? stream : cudaStreamPerThread, dependencies, dependency_data,
+        count, flags);
 }
 
 cudaError_t CUDARTAPI cudaGraphLaunch_ptsz(cudaGraphExec_t exec, cudaStream_t stream)

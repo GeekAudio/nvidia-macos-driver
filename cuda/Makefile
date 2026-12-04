@@ -178,6 +178,7 @@ ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(O
 .PHONY: all test test-user-object-host test-graph-user-object-host test-user-object-abi test-user-object-runtime-abi test-device-reset test-driver-proc-address test-cudnn-pooling test-cudnn-norm test-cudnn-norm-frontend test-cudnn-norm-backward test-cudnn-norm-backward-frontend test-cudnn-sdpa test-cudnn-sdpa-frontend test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-cublas-geqrf-batched test-cublas-gels-batched test-cusolver-lu test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 .PHONY: test-context-thread-state-host test-cusparse-bsrsv2 test-cusparse-bsrsv2-static
 .PHONY: test-stream-metadata-host test-stream-metadata-gpu test-stream-metadata-gpu-ptds
+.PHONY: test-stream-capture-dependencies-host test-stream-capture-dependencies-abi
 .PHONY: test-backend-fence-wait-host
 .PHONY: test-cufft-thread-safety-host
 .PHONY: test-cusolver-host-registry-threads
@@ -198,6 +199,7 @@ all: $(OUT)/cuda_jit_flags_gpu $(OUT)/driver_link_max_registers_gpu $(OUT)/cudnn
 all: $(OUT)/pitched_memset $(OUT)/pitched_memset_ptds
 all: $(OUT)/driver_memset_16_32 $(OUT)/driver_memset_16_32_ptds
 all: $(OUT)/cuda_graph_memset_nodes
+all: $(OUT)/stream_capture_dependencies_cpu $(OUT)/stream_capture_dependencies_resolver
 all: $(OUT)/driver_copy2d $(OUT)/driver_copy2d_ptds $(OUT)/cusolver_potri $(OUT)/cublas_reductions_double $(OUT)/nvrtc_pch_artifact $(OUT)/cusolver_ormqr $(OUT)/driver_copy3d $(OUT)/driver_copy3d_ptds $(OUT)/cublas_vectors_double $(OUT)/cusparse_spsv $(OUT)/cusparse_spgemm $(OUT)/fft_plan_many $(OUT)/cudnn_tensor_utilities $(OUT)/cublas_reductions $(OUT)/cusolver_orgqr $(OUT)/cublas_vectors $(OUT)/cusparse_coo $(OUT)/fft_double $(OUT)/cudnn_op_tensor $(OUT)/cusolver_qr $(OUT)/nvrtc_extended_abi $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds $(OUT)/curand_philox
 all: $(OUT)/cusolver_gesvd_gpu
 all: $(OUT)/cusolver_complex_gesvd_gpu
@@ -245,7 +247,7 @@ all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmu
 $(OUT):
 	mkdir -p "$@"
 
-$(LIB): Makefile $(DRIVER_SOURCES) $(ZSTD_SOURCES) $(ZSTD_HEADERS) driver_state_lock.h backend.h va_guard.h context_thread_state.h stream_metadata_ids.h cuda_subset.h cuda_user_object.h cuda_graph_internal.h driver_link_internal.h driver_library_internal.h cubin_elf.h cubin_entries.h ptx_loader.h fatbin_image.h module_image_internal.h runtime_internal.h init_coordinator.h include/cuda_runtime_api.h | $(OUT)
+$(LIB): Makefile $(DRIVER_SOURCES) $(ZSTD_SOURCES) $(ZSTD_HEADERS) driver_state_lock.h backend.h va_guard.h context_thread_state.h stream_metadata_ids.h cuda_subset.h cuda_user_object.h cuda_graph_internal.h stream_capture_dependencies_internal.h driver_link_internal.h driver_library_internal.h cubin_elf.h cubin_entries.h ptx_loader.h fatbin_image.h module_image_internal.h runtime_internal.h init_coordinator.h include/cuda_runtime_api.h | $(OUT)
 	$(CC) $(CPPFLAGS) -I"$(VULKAN_HEADERS)" $(CFLAGS) -std=c11 $(WARNINGS) -DZSTD_DISABLE_ASM \
 	    -dynamiclib -Wl,-install_name,@rpath/libcuda_nvk.dylib \
 	    '-Wl,-exported_symbol,_cu[A-Z]*' '-Wl,-exported_symbol,_nvkCuModuleLoadCubin' \
@@ -707,7 +709,7 @@ $(OUT)/cuda_user_object_host: tests/cuda_user_object_host.c cuda_user_object.c c
 test-user-object-host: $(OUT)/cuda_user_object_host
 	"$(OUT)/cuda_user_object_host"
 
-$(OUT)/cuda_graph_user_object_host: tests/cuda_graph_user_object_host.c runtime_user_object.c driver_state_lock.c driver_state_lock.h cuda_graph.c cuda_graph_internal.h cuda_user_object.c cuda_user_object.h cuda_subset.h runtime_internal.h include/cuda_runtime_api.h | $(OUT)
+$(OUT)/cuda_graph_user_object_host: tests/cuda_graph_user_object_host.c runtime_user_object.c driver_state_lock.c driver_state_lock.h cuda_graph.c cuda_graph_internal.h stream_capture_dependencies_internal.h cuda_user_object.c cuda_user_object.h cuda_subset.h runtime_internal.h include/cuda_runtime_api.h | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude -I. \
 	    -ffunction-sections -fdata-sections -pthread \
 	    tests/cuda_graph_user_object_host.c runtime_user_object.c driver_state_lock.c cuda_graph.c cuda_user_object.c \
@@ -1351,12 +1353,37 @@ test-context-thread-state-host:
 test-stream-metadata-host:
 	CC="$(CC)" sh tests/run_stream_metadata_cpu.sh
 
+$(OUT)/stream_capture_dependencies_cpu: tests/stream_capture_dependencies_cpu.c stream_capture_dependencies_internal.h cuda_subset.h | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. "$<" $(LDFLAGS) -o "$@"
+
+$(OUT)/stream_capture_dependencies_resolver: tests/stream_capture_dependencies_resolver.c cuda_subset.h include/cuda_runtime_api.h $(RUNTIME) $(LIB) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. "$<" \
+	    $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
+
+test-stream-capture-dependencies-host: $(OUT)/stream_capture_dependencies_cpu $(OUT)/stream_capture_dependencies_resolver
+	"$(OUT)/stream_capture_dependencies_cpu"
+	"$(OUT)/stream_capture_dependencies_resolver"
+	$(CC) $(CPPFLAGS) -std=c11 $(WARNINGS) -I. -fsyntax-only tests/stream_capture_dependencies_subset_abi.c
+	$(CC) $(CPPFLAGS) -std=c11 $(WARNINGS) -I. -fsyntax-only \
+	    -DCUDA_API_PER_THREAD_DEFAULT_STREAM tests/stream_capture_dependencies_subset_abi.c
+
+test-stream-capture-dependencies-abi:
+	@test -f "$(OFFICIAL_CUDA_12_9_INCLUDE)/cuda.h" && \
+	    test -f "$(OFFICIAL_CUDA_12_9_NVCC_INCLUDE)/crt/host_defines.h" || \
+	    { echo "Set OFFICIAL_CUDA_12_9_INCLUDE and OFFICIAL_CUDA_12_9_NVCC_INCLUDE to the CUDA 12.9 headers"; exit 2; }
+	$(CC) $(CPPFLAGS) -std=c11 $(WARNINGS) -fsyntax-only \
+	    -isystem "$(OFFICIAL_CUDA_12_9_INCLUDE)" -isystem "$(OFFICIAL_CUDA_12_9_NVCC_INCLUDE)" \
+	    tests/stream_capture_dependencies_official_abi.c
+	$(CC) $(CPPFLAGS) -std=c11 $(WARNINGS) -fsyntax-only -D__CUDA_API_PER_THREAD_DEFAULT_STREAM \
+	    -isystem "$(OFFICIAL_CUDA_12_9_INCLUDE)" -isystem "$(OFFICIAL_CUDA_12_9_NVCC_INCLUDE)" \
+	    tests/stream_capture_dependencies_official_abi.c
+
 test-backend-fence-wait-host:
 	CC="$(CC)" VULKAN_HEADERS="$(VULKAN_HEADERS)" sh tests/run_backend_fence_wait_host.sh
 
 test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap test-init-coordinator-host test-context-thread-state-host test-backend-fence-wait-host test-cufft-thread-safety-host
 test: test-cusolver-host-registry-threads test-cusparse-host-threads test-cublaslt-registry-host test-cublas-threading-host
-test: test-stream-metadata-host
+test: test-stream-metadata-host test-stream-capture-dependencies-host
 	"$(OUT)/device_reset" "$(KERNEL)"
 	"$(OUT)/driver_proc_address" "$(KERNEL)"
 	"$(OUT)/stream_metadata_identity_gpu"
@@ -1576,10 +1603,10 @@ test-device-reset: $(OUT)/device_reset
 	"$(OUT)/device_reset" "$(KERNEL)"
 
 # Use NVIDIA's Frontend, cuDNN and CUDA headers via CUDNN_FRONTEND_CPPFLAGS.
-test-cudnn-frontend: $(DNN) $(RUNTIME) $(DNN_KERNEL) $(DNN_BACKWARD_KERNEL) $(DNN_CONV3D_KERNEL) $(DNN_POINTWISE_KERNEL) tests/cudnn_frontend.cpp tests/cudnn_test_float16.h $(DNN_BATCHNORM_GRAPH_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL) $(DNN_RESAMPLE_KERNEL) $(DNN_RESAMPLE3D_KERNEL)
+test-cudnn-frontend: $(DNN) $(RUNTIME) $(DNN_KERNEL) $(DNN_BACKWARD_KERNEL) $(DNN_CONV3D_KERNEL) $(DNN_POINTWISE_KERNEL) tests/cudnn_frontend.cpp tests/cudnn_test_float16.h $(DNN_BATCHNORM_GRAPH_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL) $(DNN_RESAMPLE_KERNEL) $(DNN_RESAMPLE3D_KERNEL) $(DNN_REDUCE_KERNEL)
 	$(CXX) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -std=c++17 $(CUDNN_FRONTEND_CPPFLAGS) tests/cudnn_frontend.cpp \
 	    $(LOCAL_LINK) -lcudnn_nvk -lcudart_nvk $(LDFLAGS) -o "$(OUT)/cudnn_frontend"
-	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_CONV3D_CUBIN="$(abspath $(DNN_CONV3D_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" NVK_CUDNN_BATCHNORM_GRAPH_CUBIN="$(abspath $(DNN_BATCHNORM_GRAPH_KERNEL))" NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" NVK_CUDNN_RESAMPLE_CUBIN="$(abspath $(DNN_RESAMPLE_KERNEL))" NVK_CUDNN_RESAMPLE3D_CUBIN="$(abspath $(DNN_RESAMPLE3D_KERNEL))" "$(OUT)/cudnn_frontend"
+	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_CONV3D_CUBIN="$(abspath $(DNN_CONV3D_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" NVK_CUDNN_BATCHNORM_GRAPH_CUBIN="$(abspath $(DNN_BATCHNORM_GRAPH_KERNEL))" NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" NVK_CUDNN_RESAMPLE_CUBIN="$(abspath $(DNN_RESAMPLE_KERNEL))" NVK_CUDNN_RESAMPLE3D_CUBIN="$(abspath $(DNN_RESAMPLE3D_KERNEL))" NVK_CUDNN_REDUCE_CUBIN="$(abspath $(DNN_REDUCE_KERNEL))" "$(OUT)/cudnn_frontend"
 
 # Requires the official NVIDIA cuDNN Frontend, cuDNN and CUDA headers via CUDNN_FRONTEND_CPPFLAGS.
 test-cudnn-norm-frontend: $(DNN) $(RUNTIME) $(DNN_NORM_KERNEL) tests/cudnn_norm_frontend.cpp tests/cudnn_test_float16.h $(DNN_HEADERS)

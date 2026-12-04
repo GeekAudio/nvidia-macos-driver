@@ -80,8 +80,11 @@ static bool reduce_tensor_type_valid(cudnnDataType_t type) {
 }
 
 static uint32_t reduce_storage_type_code(cudnnDataType_t type) {
-  return type == CUDNN_DATA_HALF ? NVK_CUDNN_REDUCE_TYPE_F16
-                                 : NVK_CUDNN_REDUCE_TYPE_F32;
+  if (type == CUDNN_DATA_HALF)
+    return NVK_CUDNN_REDUCE_TYPE_F16;
+  if (type == CUDNN_DATA_BFLOAT16)
+    return NVK_CUDNN_REDUCE_TYPE_BF16;
+  return NVK_CUDNN_REDUCE_TYPE_F32;
 }
 
 static cudnnStatus_t reduce_validate_tensor(
@@ -280,9 +283,10 @@ cudnnStatus_t nvk_cudnn_reduce_graph_prepare(cudnnHandle_t handle) {
 }
 
 static bool reduce_graph_tensor_span(int rank, const int64_t *dimensions,
-                                     const int64_t *strides, size_t *span) {
+                                     const int64_t *strides,
+                                     size_t element_bytes, size_t *span) {
   if (rank < 2 || rank > (int)NVK_CUDNN_REDUCE_RANK || !dimensions ||
-      !strides || !span)
+      !strides || !span || !element_bytes)
     return false;
   uint64_t last_element = 0;
   for (int axis = 0; axis < rank; ++axis) {
@@ -297,14 +301,15 @@ static bool reduce_graph_tensor_span(int rank, const int64_t *dimensions,
     last_element += extent * stride;
   }
   if (last_element == UINT64_MAX ||
-      last_element + 1u > SIZE_MAX / sizeof(float))
+      last_element + 1u > SIZE_MAX / element_bytes)
     return false;
-  *span = (size_t)(last_element + 1u) * sizeof(float);
+  *span = (size_t)(last_element + 1u) * element_bytes;
   return true;
 }
 
 cudnnStatus_t nvk_cudnn_reduce_graph_launch(
-    cudnnHandle_t handle, cudnnReduceTensorOp_t operation, int rank,
+    cudnnHandle_t handle, cudnnReduceTensorOp_t operation,
+    cudnnDataType_t x_type, int rank,
     const int64_t *x_dimensions, const int64_t *x_strides,
     const int64_t *y_dimensions, const int64_t *y_strides,
     size_t x_span_bytes, size_t y_span_bytes, const void *x, void *y) {
@@ -314,13 +319,16 @@ cudnnStatus_t nvk_cudnn_reduce_graph_launch(
   if (operation != CUDNN_REDUCE_TENSOR_ADD &&
       operation != CUDNN_REDUCE_TENSOR_MAX)
     return CUDNN_STATUS_NOT_SUPPORTED;
+  const size_t x_element_bytes = nvk_cudnn_float_storage_bytes(x_type);
+  if (!x_element_bytes)
+    return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
 
   size_t actual_x_span = 0;
   size_t actual_y_span = 0;
   if (!reduce_graph_tensor_span(rank, x_dimensions, x_strides,
-                                &actual_x_span) ||
+                                x_element_bytes, &actual_x_span) ||
       !reduce_graph_tensor_span(rank, y_dimensions, y_strides,
-                                &actual_y_span) ||
+                                sizeof(float), &actual_y_span) ||
       actual_x_span != x_span_bytes || actual_y_span != y_span_bytes)
     return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
 
@@ -363,7 +371,7 @@ cudnnStatus_t nvk_cudnn_reduce_graph_launch(
   if (!has_reduced_axis)
     return CUDNN_STATUS_BAD_PARAM;
 
-  status = reduce_validate_device_pointer(x, x_span_bytes, sizeof(float));
+  status = reduce_validate_device_pointer(x, x_span_bytes, x_element_bytes);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   status = reduce_validate_device_pointer(y, y_span_bytes, sizeof(float));
@@ -379,6 +387,7 @@ cudnnStatus_t nvk_cudnn_reduce_graph_launch(
   params.nan_propagation = 1u;
   params.output_elements = output_elements;
   params.reduce_elements = reduction_elements;
+  params.storage_types = reduce_storage_type_code(x_type);
   params.alpha = 1.0f;
   params.beta = 0.0f;
   return reduce_launch_params(handle, &params);

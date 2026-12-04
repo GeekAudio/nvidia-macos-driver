@@ -21,6 +21,7 @@ enum nvk_cudnn_reduce_operation {
 enum nvk_cudnn_reduce_storage_type {
   NVK_CUDNN_REDUCE_TYPE_F32 = 0,
   NVK_CUDNN_REDUCE_TYPE_F16 = 1,
+  NVK_CUDNN_REDUCE_TYPE_BF16 = 2,
   NVK_CUDNN_REDUCE_TYPE_SHIFT = 2,
   NVK_CUDNN_REDUCE_TYPE_MASK = 3
 };

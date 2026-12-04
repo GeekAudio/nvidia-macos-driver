@@ -61,6 +61,10 @@ int main(void)
     REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
     REQUIRE(cudaGraphCreate(&graph, 0) == cudaSuccess);
     REQUIRE(cudaGraphCreate(&other, 0) == cudaSuccess);
+    cudaGraphNode_t roots[2] = {(cudaGraphNode_t)(uintptr_t)1, NULL};
+    size_t root_count = 1;
+    REQUIRE(cudaGraphGetRootNodes(graph, roots, &root_count) == cudaSuccess);
+    REQUIRE(root_count == 0 && !roots[0]);
     REQUIRE(cudaGraphAddEmptyNode(&foreign, other, NULL, 0) == cudaSuccess);
 
     CUDA_MEMSET_NODE_PARAMS first_params = {
@@ -103,6 +107,20 @@ int main(void)
     cudaGraphNode_t from[2], to[2];
     REQUIRE(cudaGraphGetEdges(graph, from, to, &count) == cudaSuccess);
     REQUIRE(count == 1 && from[0] == dependency && to[0] == second);
+    root_count = 2;
+    REQUIRE(cuGraphGetRootNodes((CUgraph)graph, roots, &root_count) == CUDA_SUCCESS);
+    REQUIRE(root_count == 1 && roots[0] == dependency && !roots[1]);
+    REQUIRE(cudaGraphRemoveDependencies(graph, from, to, count) == cudaSuccess);
+    REQUIRE(cudaGraphGetRootNodes(graph, NULL, &root_count) == cudaSuccess);
+    REQUIRE(root_count == 2);
+    roots[1] = foreign;
+    root_count = 1;
+    REQUIRE(cudaGraphGetRootNodes(graph, roots, &root_count) == cudaSuccess);
+    REQUIRE(root_count == 1 && roots[0] == dependency && roots[1] == foreign);
+    REQUIRE(cudaGraphAddDependencies(graph, from, to, count) == cudaSuccess);
+    root_count = 0;
+    REQUIRE(cudaGraphGetRootNodes(graph, NULL, &root_count) == cudaSuccess);
+    REQUIRE(root_count == 1);
     REQUIRE(cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess);
     REQUIRE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess);
 
@@ -191,5 +209,6 @@ int main(void)
     REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
     REQUIRE(cudaFree(replacement) == cudaSuccess);
     puts("PASS Driver and Runtime typed graph memset creation, snapshot edits, executable updates and guards");
+    puts("PASS Driver and Runtime graph roots after dependency removal and restoration");
     return 0;
 }

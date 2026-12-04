@@ -2191,7 +2191,7 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
                           binding_count);
   case NVK_CUDNN_GRAPH_REDUCTION:
     return nvk_cudnn_reduce_graph_launch(
-        handle, node->reduction_operation, node->x.rank,
+        handle, node->reduction_operation, node->x.data_type, node->x.rank,
         node->x.dimensions, node->x.strides,
         node->y.dimensions, node->y.strides,
         node->x.storage_bytes, node->y.storage_bytes,

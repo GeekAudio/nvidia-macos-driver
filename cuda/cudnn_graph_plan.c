@@ -1989,6 +1989,8 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
                           node->view.op_kind == NVK_CUDNN_GRAPH_SDPA_BACKWARD;
         const bool softmax =
             node->view.op_kind == NVK_CUDNN_GRAPH_SOFTMAX_FORWARD;
+        const bool reduction =
+            node->view.op_kind == NVK_CUDNN_GRAPH_REDUCTION;
         const bool sdpa_band = role >= NVK_CUDNN_GRAPH_SDPA_LEFT_FILL &&
                                role <= NVK_CUDNN_GRAPH_SDPA_RIGHT_SEQ_KV;
         bool integer_tensor = role == NVK_CUDNN_GRAPH_RESAMPLE_INDEX ||
@@ -2026,7 +2028,7 @@ static cudnnStatus_t read_operation(cudnnBackendDescriptor_t descriptor,
             resample || convolution_descriptor != NULL ||
                 node->view.op_kind == NVK_CUDNN_GRAPH_MATMUL ||
                 node->view.op_kind == NVK_CUDNN_GRAPH_POINTWISE ||
-                feature_norm || sdpa || softmax,
+                feature_norm || sdpa || softmax || reduction,
             pointwise_predicate_tensor, node->view.op_kind == NVK_CUDNN_GRAPH_RNG,
             &tensor);
         if (status != CUDNN_STATUS_SUCCESS)
@@ -3057,7 +3059,7 @@ static cudnnStatus_t validate_reduction_node(
         (node->reduction_operation != CUDNN_REDUCE_TENSOR_ADD &&
          node->reduction_operation != CUDNN_REDUCE_TENSOR_MAX))
         return CUDNN_STATUS_NOT_SUPPORTED;
-    if (node->x.data_type != CUDNN_DATA_FLOAT ||
+    if (!nvk_cudnn_float_storage_bytes(node->x.data_type) ||
         node->y.data_type != CUDNN_DATA_FLOAT)
         return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
     if (!tensor_has_nonoverlapping_positive_strides(&node->x) ||

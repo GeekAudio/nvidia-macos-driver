@@ -53,6 +53,21 @@ struct Buffer {
     Buffer &operator=(const Buffer &) = delete;
 };
 
+struct Replay {
+    cudaStream_t stream{};
+    cudaGraph_t graph{};
+    cudaGraphExec_t executable{};
+
+    Replay() { check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking)); }
+    ~Replay() {
+        if (executable) cudaGraphExecDestroy(executable);
+        if (graph) cudaGraphDestroy(graph);
+        cudaStreamDestroy(stream);
+    }
+    Replay(const Replay &) = delete;
+    Replay &operator=(const Replay &) = delete;
+};
+
 void open_libraries() {
     namespace fe = cudnn_frontend;
     Dl_info info{};
@@ -410,19 +425,8 @@ void run_mixed_convolution_bias_relu(cudnnDataType_t type, bool volume) {
     namespace fe = cudnn_frontend;
     const auto storage = type == CUDNN_DATA_HALF ? fe::DataType_t::HALF : fe::DataType_t::BFLOAT16;
     const int depth = volume ? 2 : 1;
+    Replay replay;
     Handle handle;
-    struct Replay {
-        cudaStream_t stream{};
-        cudaGraph_t graph{};
-        cudaGraphExec_t executable{};
-
-        Replay() { check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking)); }
-        ~Replay() {
-            if (executable) cudaGraphExecDestroy(executable);
-            if (graph) cudaGraphDestroy(graph);
-            cudaStreamDestroy(stream);
-        }
-    } replay;
     check(cudnnSetStream(handle.value, replay.stream));
     fe::graph::Graph graph;
     graph.set_io_data_type(storage).set_intermediate_data_type(fe::DataType_t::FLOAT)
@@ -1236,6 +1240,140 @@ void run_resample_volume(Handle &handle, cudnnDataType_t type,
                 format, static_cast<int>(mode), output_span, max_pool ? " and 24 indices" : "");
 }
 
+void run_low_precision_reduction(cudnnDataType_t storage_type, bool virtual_output) {
+    namespace fe = cudnn_frontend;
+    Replay replay;
+    Handle handle;
+    check(cudnnSetStream(handle.value, replay.stream));
+    const auto frontend_type = storage_type == CUDNN_DATA_HALF
+        ? fe::DataType_t::HALF : fe::DataType_t::BFLOAT16;
+    constexpr int batch = 2;
+    constexpr int channels = 3;
+    constexpr int height = 2;
+    constexpr int width = 4;
+    constexpr size_t input_span = 145;
+    constexpr size_t output_span = 65;
+    const std::vector<int64_t> input_dimensions{batch, channels, height, width};
+    const std::vector<int64_t> input_strides{80, 24, 10, 2};
+    const std::vector<int64_t> reduced_dimensions{batch, 1, height, width};
+    const std::vector<int64_t> reduced_strides{48, 48, 10, 2};
+
+    fe::graph::Graph graph;
+    graph.set_io_data_type(frontend_type)
+         .set_intermediate_data_type(fe::DataType_t::FLOAT)
+         .set_compute_data_type(fe::DataType_t::FLOAT);
+    auto x = graph.tensor(fe::graph::Tensor_attributes()
+        .set_name("reduction_x")
+        .set_dim(input_dimensions)
+        .set_stride(input_strides)
+        .set_data_type(frontend_type));
+    auto reduced = graph.reduction(x,
+        fe::graph::Reduction_attributes()
+            .set_name("reduction")
+            .set_mode(virtual_output ? fe::ReductionMode_t::MAX : fe::ReductionMode_t::ADD)
+            .set_compute_data_type(fe::DataType_t::FLOAT));
+    reduced->set_is_virtual(virtual_output)
+            .set_dim(reduced_dimensions)
+            .set_stride(reduced_strides)
+            .set_data_type(fe::DataType_t::FLOAT);
+    auto y = virtual_output
+        ? graph.pointwise(reduced,
+            fe::graph::Pointwise_attributes()
+                .set_name("reduction_identity")
+                .set_mode(fe::PointwiseMode_t::IDENTITY)
+                .set_compute_data_type(fe::DataType_t::FLOAT))
+        : reduced;
+    y->set_output(true)
+     .set_dim(reduced_dimensions)
+     .set_stride(reduced_strides)
+     .set_data_type(fe::DataType_t::FLOAT);
+
+    check(graph.validate());
+    check(graph.build_operation_graph(handle.value));
+    check(graph.create_execution_plans({fe::HeurMode_t::A}));
+    check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
+    int64_t workspace_bytes = 0;
+    check(graph.get_workspace_size(workspace_bytes));
+    if ((virtual_output && workspace_bytes <= 0) ||
+        (!virtual_output && workspace_bytes != 0))
+        throw std::runtime_error("unexpected workspace for Frontend reduction graph");
+
+    const uint16_t sentinel = cudnn_test_encode16(storage_type, -19.25f);
+    std::vector<uint16_t> input(input_span, sentinel);
+    constexpr float output_sentinel = -19.25f;
+    std::vector<float> output(output_span, output_sentinel);
+    std::vector<bool> output_element(output_span, false);
+    for (int b = 0; b < batch; ++b)
+        for (int c = 0; c < channels; ++c)
+            for (int h = 0; h < height; ++h)
+                for (int w = 0; w < width; ++w) {
+                    const size_t offset = static_cast<size_t>(b) * 80 +
+                        static_cast<size_t>(c) * 24 +
+                        static_cast<size_t>(h) * 10 +
+                        static_cast<size_t>(w) * 2;
+                    const float value = static_cast<float>(b * 7 - c * 3 + h * 2 + w) * 0.137f;
+                    input[offset] = cudnn_test_encode16(storage_type, value);
+                }
+
+    Buffer dx(input.size() * sizeof(uint16_t));
+    Buffer dy(output.size() * sizeof(float));
+    Buffer workspace(static_cast<size_t>(workspace_bytes));
+    check(cudaMemcpy(dx.ptr, input.data(), input.size() * sizeof(uint16_t),
+                     cudaMemcpyHostToDevice));
+    check(cudaMemcpy(dy.ptr, output.data(), output.size() * sizeof(float),
+                     cudaMemcpyHostToDevice));
+    std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void *> bindings{
+        {x, dx.ptr}, {y, dy.ptr}};
+    check(graph.execute(handle.value, bindings, workspace.ptr));
+    const auto verify_output = [&] {
+        check(cudaStreamSynchronize(replay.stream));
+        check(cudaMemcpy(output.data(), dy.ptr, output.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost));
+
+        for (int b = 0; b < batch; ++b)
+            for (int h = 0; h < height; ++h)
+                for (int w = 0; w < width; ++w) {
+                    float expected = virtual_output ? -INFINITY : 0.0f;
+                    for (int c = 0; c < channels; ++c) {
+                        const size_t input_offset = static_cast<size_t>(b) * 80 +
+                            static_cast<size_t>(c) * 24 +
+                            static_cast<size_t>(h) * 10 +
+                            static_cast<size_t>(w) * 2;
+                        const float source = cudnn_test_decode16(storage_type, input[input_offset]);
+                        expected = virtual_output ? std::max(expected, source) : expected + source;
+                    }
+                    const size_t output_offset = static_cast<size_t>(b) * 48 +
+                        static_cast<size_t>(h) * 10 +
+                        static_cast<size_t>(w) * 2;
+                    output_element[output_offset] = true;
+                    if (!(std::fabs(output[output_offset] - expected) <= 1e-6f))
+                        throw std::runtime_error("cuDNN Frontend FP32 reduction output disagrees with CPU oracle");
+                }
+        for (size_t offset = 0; offset < output.size(); ++offset)
+            if (!output_element[offset] && output[offset] != output_sentinel)
+                throw std::runtime_error("cuDNN Frontend reduction overwrote a pitched output hole");
+    };
+    verify_output();
+
+    check(cudaStreamBeginCapture(replay.stream, cudaStreamCaptureModeThreadLocal));
+    check(graph.execute(handle.value, bindings, workspace.ptr));
+    check(cudaStreamEndCapture(replay.stream, &replay.graph));
+    check(cudaGraphInstantiate(&replay.executable, replay.graph, 0));
+    for (uint16_t &value : input)
+        value ^= UINT16_C(0x8000);
+    std::fill(output.begin(), output.end(), output_sentinel);
+    check(cudaMemcpy(dx.ptr, input.data(), input.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(dy.ptr, output.data(), output.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaGraphLaunch(replay.executable, replay.stream));
+    verify_output();
+
+    std::printf("PASS cuDNN Frontend %s input -> FP32 %s reduction (%s output), pitched strides, %d values and guards, replay, %lld workspace bytes\n",
+                storage_type == CUDNN_DATA_HALF ? "FP16" : "BF16",
+                virtual_output ? "MAX" : "ADD",
+                virtual_output ? "virtual" : "external",
+                batch * height * width, static_cast<long long>(workspace_bytes));
+}
+
 void run() {
     open_libraries();
     Handle handle;
@@ -1268,6 +1406,10 @@ void run() {
     run_batchnorm_inference(handle, false);
     run_batchnorm_training(handle, true);
     run_batchnorm_training(handle, false);
+    for (const auto type : {CUDNN_DATA_HALF, CUDNN_DATA_BFLOAT16}) {
+        run_low_precision_reduction(type, false);
+        run_low_precision_reduction(type, true);
+    }
 }
 }  // namespace
 

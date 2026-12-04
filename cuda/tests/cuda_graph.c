@@ -1,6 +1,7 @@
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -243,7 +244,7 @@ static void check_driver_edge_annotations(CUfunction kernel, cudaStream_t stream
     unsigned length = Elements;
     void *arguments[] = {&A, &B, &C, &length};
     CUstream driver_stream = (CUstream)stream;
-    DR(cuStreamBeginCapture_v2(driver_stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
+    DR(cuStreamBeginCapture(driver_stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
     DR(cuLaunchKernel(kernel, (Elements + Threads - 1) / Threads, 1, 1,
                       Threads, 1, 1, 0, driver_stream, arguments, NULL));
     DR(cuLaunchKernel(kernel, (Elements + Threads - 1) / Threads, 1, 1,
@@ -332,6 +333,230 @@ static void check_driver_edge_annotations(CUfunction kernel, cudaStream_t stream
     ASSERT(count == 0);
     DR(cuGraphDestroy(graph));
     puts("PASS Driver graph v2 annotation preservation, exact removal and unsupported execution guard");
+}
+
+static void check_stream_update_capture_dependencies(CUfunction kernel,
+    cudaStream_t stream, cudaStream_t branch, uint32_t *a, uint32_t *b,
+    uint32_t *output)
+{
+    CUstream driver_stream = (CUstream)stream;
+    CUdeviceptr A = (CUdeviceptr)(uintptr_t)a;
+    CUdeviceptr B = (CUdeviceptr)(uintptr_t)b;
+    CUdeviceptr C = (CUdeviceptr)(uintptr_t)output;
+    unsigned length = Elements;
+    void *arguments[] = {&A, &B, &C, &length};
+    CUgraphNode dependencies[2];
+    const CUgraphNode *observed = NULL;
+    const CUgraphEdgeData *observed_data = NULL;
+    CUstreamCaptureStatus status;
+    CUgraph graph = NULL;
+    size_t count = 0;
+
+    ASSERT(cuStreamUpdateCaptureDependencies(driver_stream, NULL, 0, 0) ==
+           CUDA_ERROR_ILLEGAL_STATE);
+    RT(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    DR(cuLaunchKernel(kernel, (Elements + Threads - 1) / Threads, 1, 1,
+                      Threads, 1, 1, 0, driver_stream, arguments, NULL));
+    DR(cuStreamGetCaptureInfo_v3(driver_stream, &status, NULL, &graph,
+                                 &observed, &observed_data, &count));
+    ASSERT(status == CU_STREAM_CAPTURE_STATUS_ACTIVE && graph && count == 1 &&
+           observed && observed_data);
+    const CUgraphNode first_kernel = observed[0];
+
+    /* Runtime v1 and Driver v1 are both available while capture is active. */
+    dependencies[0] = first_kernel;
+    RT(cudaStreamUpdateCaptureDependencies(stream, dependencies, 1,
+                                            cudaStreamAddCaptureDependencies));
+    DR(cuLaunchKernel(kernel, (Elements + Threads - 1) / Threads, 1, 1,
+                      Threads, 1, 1, 0, driver_stream, arguments, NULL));
+
+    const CUgraphEdgeData programmatic = {
+        .from_port = CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC,
+        .type = CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
+    };
+    dependencies[0] = first_kernel;
+    RT(cudaStreamUpdateCaptureDependencies_v2(stream, dependencies,
+        (const cudaGraphEdgeData *)&programmatic, 1,
+        cudaStreamAddCaptureDependencies));
+    DR(cuStreamGetCaptureInfo_v3(driver_stream, &status, NULL, NULL,
+                                 &observed, &observed_data, &count));
+    ASSERT(status == CU_STREAM_CAPTURE_STATUS_ACTIVE && count == 2 &&
+           observed[1] == first_kernel);
+    const CUgraphEdgeData zero = {0};
+    ASSERT(memcmp(&observed_data[0], &zero, sizeof(zero)) == 0);
+    ASSERT(memcmp(&observed_data[1], &programmatic, sizeof(programmatic)) == 0);
+    const CUgraphNode *lossy_dependencies = NULL;
+    ASSERT(cuStreamGetCaptureInfo_v2(driver_stream, &status, NULL, NULL,
+        &lossy_dependencies, &count) == CUDA_ERROR_LOSSY_QUERY);
+
+    /* SET removes the prior stream frontier and keeps its v2 edge annotation. */
+    dependencies[0] = first_kernel;
+    DR(cuStreamUpdateCaptureDependencies_v2(driver_stream, dependencies,
+        &programmatic, 1, CU_STREAM_SET_CAPTURE_DEPENDENCIES));
+    dependencies[0] = first_kernel;
+    ASSERT(cuStreamUpdateCaptureDependencies_v2(driver_stream, dependencies,
+        &programmatic, 1, 2) == CUDA_ERROR_INVALID_VALUE);
+    DR(cuStreamGetCaptureInfo_v3(driver_stream, &status, NULL, NULL,
+                                 &observed, &observed_data, &count));
+    ASSERT(status == CU_STREAM_CAPTURE_STATUS_ACTIVE && count == 1 &&
+           observed[0] == first_kernel &&
+           memcmp(&observed_data[0], &programmatic, sizeof(programmatic)) == 0);
+
+    DR(cuLaunchKernel(kernel, (Elements + Threads - 1) / Threads, 1, 1,
+                      Threads, 1, 1, 0, driver_stream, arguments, NULL));
+    DR(cuStreamEndCapture(driver_stream, &graph));
+    CUgraphNode nodes[3], from[3], to[3];
+    CUgraphEdgeData edge_data[3];
+    count = 3;
+    DR(cuGraphGetNodes(graph, nodes, &count));
+    ASSERT(count == 3 && nodes[0] == first_kernel);
+    count = 3;
+    DR(cuGraphGetEdges_v2(graph, from, to, edge_data, &count));
+    ASSERT(count == 2);
+    size_t ordinary = 0, annotated = 0;
+    for (size_t i = 0; i < count; ++i) {
+        ordinary += from[i] == nodes[0] && to[i] == nodes[1] &&
+                    memcmp(&edge_data[i], &zero, sizeof(zero)) == 0;
+        annotated += from[i] == nodes[0] && to[i] == nodes[2] &&
+                     memcmp(&edge_data[i], &programmatic, sizeof(programmatic)) == 0;
+    }
+    ASSERT(ordinary == 1 && annotated == 1);
+    DR(cuGraphDestroy(graph));
+    puts("PASS Driver/Runtime stream capture dependency add, set, PTDS-safe ABI and edge metadata");
+
+    /* A programmatic dependency cannot rejoin a branch, whether it is
+     * still pending at end capture or already connected to an origin node. */
+    cudaEvent_t fork_event;
+    RT(cudaEventCreateWithFlags(&fork_event, cudaEventDisableTiming));
+    for (int connect_edge = 0; connect_edge < 2; ++connect_edge) {
+        RT(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        RT(cudaEventRecord(fork_event, stream));
+        RT(cudaStreamWaitEvent(branch, fork_event, 0));
+        DR(cuLaunchKernel(kernel, (Elements + Threads - 1) / Threads, 1, 1,
+                          Threads, 1, 1, 0, (CUstream)branch, arguments, NULL));
+        DR(cuStreamGetCaptureInfo_v3((CUstream)branch, &status, NULL, NULL,
+                                     &observed, &observed_data, &count));
+        ASSERT(status == CU_STREAM_CAPTURE_STATUS_ACTIVE && count == 1);
+        CUgraphNode branch_node = observed[0];
+        DR(cuStreamUpdateCaptureDependencies_v2(driver_stream, &branch_node,
+            &programmatic, 1, CU_STREAM_ADD_CAPTURE_DEPENDENCIES));
+        if (connect_edge)
+            DR(cuLaunchKernel(kernel, (Elements + Threads - 1) / Threads, 1, 1,
+                              Threads, 1, 1, 0, driver_stream, arguments, NULL));
+        ASSERT(cuStreamEndCapture(driver_stream, &graph) ==
+               CUDA_ERROR_STREAM_CAPTURE_UNJOINED && !graph);
+    }
+    RT(cudaEventDestroy(fork_event));
+    puts("PASS programmatic capture dependencies require a full branch join");
+}
+
+static void run_capture_dependency_detach_case(
+    cudaStream_t origin, cudaStream_t first_branch, cudaStream_t second_branch,
+    uint32_t *device, bool clear_frontier, bool capture_future_work)
+{
+    cudaEvent_t fork_event, first_branch_tail, joined_tail;
+    RT(cudaEventCreateWithFlags(&fork_event, cudaEventDisableTiming));
+    RT(cudaEventCreateWithFlags(&first_branch_tail, cudaEventDisableTiming));
+    RT(cudaEventCreateWithFlags(&joined_tail, cudaEventDisableTiming));
+
+    RT(cudaStreamBeginCapture(origin, cudaStreamCaptureModeThreadLocal));
+    RT(cudaMemsetAsync(device, 0x31, sizeof(*device), origin));
+    RT(cudaEventRecord(fork_event, origin));
+    RT(cudaStreamWaitEvent(first_branch, fork_event, 0));
+    RT(cudaMemsetAsync(device, 0x42, sizeof(*device), first_branch));
+    RT(cudaEventRecord(first_branch_tail, first_branch));
+    RT(cudaStreamWaitEvent(second_branch, first_branch_tail, 0));
+    RT(cudaMemsetAsync(device, 0x53, sizeof(*device), first_branch));
+    RT(cudaEventRecord(joined_tail, first_branch));
+    RT(cudaStreamWaitEvent(origin, joined_tail, 0));
+
+    enum cudaStreamCaptureStatus status;
+    const cudaGraphNode_t *frontier = NULL;
+    size_t count = 0;
+    RT(cudaStreamGetCaptureInfo(origin, &status, NULL, NULL, &frontier, &count));
+    ASSERT(status == cudaStreamCaptureStatusActive && count == 2 && frontier);
+    const cudaGraphNode_t retained_origin_node = frontier[0];
+    if (clear_frontier) {
+        RT(cudaStreamUpdateCaptureDependencies(origin, NULL, 0,
+                                               cudaStreamSetCaptureDependencies));
+    } else {
+        cudaGraphNode_t retained[] = {retained_origin_node};
+        RT(cudaStreamUpdateCaptureDependencies(origin, retained, 1,
+                                               cudaStreamSetCaptureDependencies));
+    }
+    RT(cudaStreamGetCaptureInfo(origin, &status, NULL, NULL, &frontier, &count));
+    ASSERT(status == cudaStreamCaptureStatusActive &&
+           count == (clear_frontier ? 0u : 1u));
+    if (!clear_frontier)
+        ASSERT(frontier[0] == retained_origin_node);
+
+    if (capture_future_work)
+        RT(cudaMemsetAsync(device, 0x64, sizeof(*device), first_branch));
+    cudaGraph_t graph = NULL;
+    const cudaError_t end_result = cudaStreamEndCapture(origin, &graph);
+    if (capture_future_work) {
+        ASSERT(end_result == cudaErrorStreamCaptureUnjoined && graph == NULL);
+    } else {
+        ASSERT(end_result == cudaSuccess && graph);
+        size_t node_count = 0;
+        RT(cudaGraphGetNodes(graph, NULL, &node_count));
+        ASSERT(node_count == 3);
+        cudaGraphExec_t exec;
+        RT(cudaGraphInstantiate(&exec, graph, 0));
+        uint32_t actual[2] = {0};
+        RT(cudaMemsetAsync(device, 0x79, sizeof(actual), origin));
+        RT(cudaGraphLaunch(exec, origin));
+        RT(cudaStreamSynchronize(origin));
+        RT(cudaMemcpy(actual, device, sizeof(actual), cudaMemcpyDeviceToHost));
+        ASSERT(actual[0] == UINT32_C(0x53535353) &&
+               actual[1] == UINT32_C(0x79797979));
+        RT(cudaGraphExecDestroy(exec));
+        RT(cudaGraphDestroy(graph));
+    }
+
+    RT(cudaEventDestroy(joined_tail));
+    RT(cudaEventDestroy(first_branch_tail));
+    RT(cudaEventDestroy(fork_event));
+}
+
+static void check_capture_dependency_set_detaches(cudaStream_t origin,
+                                                   uint32_t *device)
+{
+    cudaStream_t first_branch, second_branch;
+    RT(cudaStreamCreateWithFlags(&first_branch, cudaStreamNonBlocking));
+    RT(cudaStreamCreateWithFlags(&second_branch, cudaStreamNonBlocking));
+
+    /* Empty SET keeps the removed tail and its ancestors exempt from UNJOINED. */
+    run_capture_dependency_detach_case(origin, first_branch, second_branch,
+                                       device, true, false);
+    /* Work captured after the removed tail is not covered by that exemption. */
+    run_capture_dependency_detach_case(origin, first_branch, second_branch,
+                                       device, false, true);
+
+    /* Clearing a participant's dependencies cannot join a different branch
+     * that still has an ancestor of the cleared dependency pending. */
+    cudaEvent_t fork_event, branch_event;
+    RT(cudaEventCreateWithFlags(&fork_event, cudaEventDisableTiming));
+    RT(cudaEventCreateWithFlags(&branch_event, cudaEventDisableTiming));
+    RT(cudaStreamBeginCapture(origin, cudaStreamCaptureModeThreadLocal));
+    RT(cudaMemsetAsync(device, 0x11, sizeof(*device), origin));
+    RT(cudaEventRecord(fork_event, origin));
+    RT(cudaStreamWaitEvent(first_branch, fork_event, 0));
+    RT(cudaMemsetAsync(device, 0x22, sizeof(*device), first_branch));
+    RT(cudaEventRecord(branch_event, first_branch));
+    RT(cudaStreamWaitEvent(second_branch, branch_event, 0));
+    RT(cudaMemsetAsync(device, 0x33, sizeof(*device), first_branch));
+    RT(cudaStreamUpdateCaptureDependencies(first_branch, NULL, 0,
+                                           cudaStreamSetCaptureDependencies));
+    cudaGraph_t graph = NULL;
+    ASSERT(cudaStreamEndCapture(origin, &graph) == cudaErrorStreamCaptureUnjoined &&
+           graph == NULL);
+    RT(cudaEventDestroy(branch_event));
+    RT(cudaEventDestroy(fork_event));
+
+    RT(cudaStreamDestroy(second_branch));
+    RT(cudaStreamDestroy(first_branch));
+    puts("PASS stream dependency SET detached ancestors, guarded GPU replay and future-work rejection");
 }
 
 static void check_explicit_event_nodes(cudaStream_t stream)
@@ -547,6 +772,8 @@ typedef CUresult (*BeginCapture)(CUstream, CUstreamCaptureMode);
 typedef CUresult (*CaptureInfo)(CUstream, CUstreamCaptureStatus *, unsigned long long *,
                                 CUgraph *, const CUgraphNode **, const CUgraphEdgeData **, size_t *);
 typedef CUresult (*EndCapture)(CUstream, CUgraph *);
+typedef CUresult (*UpdateCapture)(CUstream, CUgraphNode *, const CUgraphEdgeData *,
+                                  size_t, unsigned int);
 
 static void check_driver_ptds(uint32_t *device)
 {
@@ -564,6 +791,10 @@ static void check_driver_ptds(uint32_t *device)
                         CU_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM, &found));
     ASSERT(address && found == CU_GET_PROC_ADDRESS_SUCCESS);
     EndCapture end = (EndCapture)address;
+    DR(cuGetProcAddress("cuStreamUpdateCaptureDependencies", &address, 12090,
+                        CU_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM, &found));
+    ASSERT(address && found == CU_GET_PROC_ADDRESS_SUCCESS);
+    UpdateCapture update = (UpdateCapture)address;
 
     DR(begin(NULL, CU_STREAM_CAPTURE_MODE_RELAXED));
     DR(cuMemsetD8Async((CUdeviceptr)(uintptr_t)device, 0, vector_bytes, CU_STREAM_PER_THREAD));
@@ -576,6 +807,9 @@ static void check_driver_ptds(uint32_t *device)
     ASSERT(status == CU_STREAM_CAPTURE_STATUS_ACTIVE && count == 1 && dependencies && edges);
     const CUgraphEdgeData zero = {0};
     ASSERT(memcmp(edges, &zero, sizeof(zero)) == 0);
+    DR(update(NULL, NULL, NULL, 0, CU_STREAM_SET_CAPTURE_DEPENDENCIES));
+    DR(info(NULL, &status, NULL, NULL, &dependencies, &edges, &count));
+    ASSERT(status == CU_STREAM_CAPTURE_STATUS_ACTIVE && count == 0);
     DR(end(NULL, &graph));
     CUgraphExec exec;
     DR(cuGraphInstantiate(&exec, graph, 0));
@@ -704,6 +938,8 @@ int main(int argc, char **argv)
     check_update(origin, d_a);
     check_driver_dependency_mutation(origin, d_a);
     check_driver_edge_annotations(kernel, origin, d_a, d_b, d_output + 1);
+    check_stream_update_capture_dependencies(kernel, origin, branch, d_a, d_b, d_output + 1);
+    check_capture_dependency_set_detaches(origin, d_a);
 
     RT(cudaEventDestroy(replay_done));
     RT(cudaStreamDestroy(branch));

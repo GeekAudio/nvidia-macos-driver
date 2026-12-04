@@ -49,7 +49,7 @@ trap 'rm -f "$scratch/index"; rmdir "$scratch"' EXIT
 index_git() { GIT_INDEX_FILE="$scratch/index" git -C "$repo" "$@"; }
 index_git read-tree --empty
 git -C "$repo" ls-tree -r "$snapshot" -- cuda/ LICENSE NOTICE .gitignore .gitattributes \
-  dlss/elfhost.c dlss/elfhost.h dlss/lnxlibc.c dlss/lnxlibc.h licenses/nvk-rust-crates.txt |
+  dlss/elfhost.c dlss/elfhost.h dlss/lnxlibc.c dlss/lnxlibc.h dlss/zstd/ licenses/nvk-rust-crates.txt |
   index_git update-index --index-info
 readme=$(git -C "$repo" rev-parse --verify "$snapshot:cuda/HACKINTOSH-CUDE.md")
 index_git update-index --force-remove -- cuda/HACKINTOSH-CUDE.md

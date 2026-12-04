@@ -7,6 +7,7 @@
 #include "cuda_graph_internal.h"
 #include "context_local_storage.h"
 #include "driver_link_internal.h"
+#include "fatbin_image.h"
 #include "init_coordinator.h"
 #include "ptx_loader.h"
 
@@ -1671,7 +1672,7 @@ static CUresult read_kernel_resources(const uint8_t *image,
     return CUDA_SUCCESS;
 }
 
-static CUresult read_cubin_file(const char *path, uint8_t **image, size_t *image_size)
+static CUresult read_module_image_file(const char *path, uint8_t **image, size_t *image_size)
 {
     struct stat file_status;
     int file_descriptor = -1;
@@ -1686,9 +1687,8 @@ static CUresult read_cubin_file(const char *path, uint8_t **image, size_t *image
     if (file_descriptor < 0)
         return errno == ENOENT ? CUDA_ERROR_FILE_NOT_FOUND : CUDA_ERROR_INVALID_VALUE;
     if (fstat(file_descriptor, &file_status) != 0 || !S_ISREG(file_status.st_mode) ||
-        file_status.st_size < 0 ||
-        (uint64_t)file_status.st_size > CUDA_CUBIN_MAX_SIZE ||
-        file_status.st_size < 0x40)
+        file_status.st_size < (off_t)CUDA_FATBIN_HEADER_SIZE ||
+        (uint64_t)file_status.st_size > CUDA_FATBIN_MAX_SIZE + CUDA_FATBIN_MAX_HEADER_SIZE)
         goto done;
 
     bytes = malloc((size_t)file_status.st_size);
@@ -1707,7 +1707,8 @@ static CUresult read_cubin_file(const char *path, uint8_t **image, size_t *image
         bytes_read += (size_t)amount;
     }
 
-    if (!valid_cubin_elf(bytes, bytes_read))
+    if (read_u32_le(bytes) != CUDA_FATBIN_MAGIC &&
+        (bytes_read > CUDA_CUBIN_MAX_SIZE || !valid_cubin_elf(bytes, bytes_read)))
         goto done;
 
     *image = bytes;
@@ -5503,7 +5504,7 @@ CUresult cuModuleLoad(CUmodule *module, const char *path)
     if (context_result != CUDA_SUCCESS)
         return context_result;
 
-    CUresult result = read_cubin_file(path, &image, &image_size);
+    CUresult result = read_module_image_file(path, &image, &image_size);
     if (result == CUDA_ERROR_INVALID_IMAGE) {
         char error[512] = {0};
         if (nvk_ptx_compile_file(path, &image, &image_size,
@@ -5519,7 +5520,10 @@ CUresult cuModuleLoad(CUmodule *module, const char *path)
     if (result != CUDA_SUCCESS)
         return result;
 
-    result = nvkCuModuleLoadCubin(module, image, image_size);
+    if (read_u32_le(image) == CUDA_FATBIN_MAGIC)
+        result = nvk_cu_module_load_fatbin_file_data(module, image, image_size);
+    else
+        result = nvkCuModuleLoadCubin(module, image, image_size);
     free(image);
     return result;
 }

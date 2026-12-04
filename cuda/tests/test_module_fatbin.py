@@ -17,6 +17,10 @@ def main():
     cuda = Path(__file__).resolve().parents[1]
     compiler = ["clang", "-std=c11", "-Wall", "-Wextra", "-Werror"]
     sanitized = [*compiler, "-g", "-fsanitize=address,undefined", "-I."]
+    zstd_sources = sorted((cuda.parent / "dlss/zstd/common").glob("*.c"))
+    zstd_sources += sorted((cuda.parent / "dlss/zstd/decompress").glob("*.c"))
+    if not zstd_sources:
+        raise RuntimeError("vendored Zstandard decoder sources are missing")
     cubin = "kernels/vector_add.sm_86.cubin"
 
     def run(*command, env=None):
@@ -34,10 +38,11 @@ def main():
         run(*compiler, "-I../dlss", "tests/make_module_fatbin.c", "../dlss/elfhost.c",
             "../dlss/lnxlibc.c", "-liconv", "-pthread", "-o", generator)
         run(generator, args.nvfatbin.resolve(), "kernels/vector_add.ptx", cubin, fixtures)
-        run(*sanitized, "tests/fatbin_image.c", "fatbin_image.c", "-o", parser_test)
-        run(parser_test)
+        run(*sanitized, "-DZSTD_DISABLE_ASM", "tests/fatbin_image.c", "fatbin_image.c",
+            *zstd_sources, "-o", parser_test)
+        run(parser_test, fixtures, cubin)
         run(*sanitized, "tests/module_fatbin.c", "module_image.c", "fatbin_image.c",
-            "ptx_loader.c", "-o", loader_test)
+            "ptx_loader.c", "-DZSTD_DISABLE_ASM", *zstd_sources, "-o", loader_test)
 
         env = os.environ.copy()
         env.pop("NVK_CUDA_NVJITLINK", None)

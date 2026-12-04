@@ -11,19 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CUDA_FATBIN_WRAPPER_MAGIC UINT32_C(0x466243b1)
-#define CUDA_FATBIN_VERSION 1
-#define CUDA_FATBIN_HEADER_SIZE 16
-#define CUDA_FATBIN_MAX_SIZE (256u * 1024u * 1024u)
 #define CUDA_LEGACY_MAX_ARGUMENTS 256u
 #define CUDA_LEGACY_MAX_PARAMETER_BYTES 65536u
-
-typedef struct FatbinWrapper {
-    uint32_t magic;
-    uint32_t version;
-    const uint8_t *data;
-    const void *filename_or_fatbins;
-} FatbinWrapper;
 
 typedef struct CudaRegistration CudaRegistration;
 
@@ -53,8 +42,7 @@ typedef struct CudaGlobalRegistration {
 
 struct CudaRegistration {
     void **handle;
-    uint8_t *cubin;
-    size_t cubin_size;
+    struct nvk_fatbin_module_image image;
     CudaRegisteredModule *modules;
     CudaKernelRegistration *kernels;
     CudaGlobalRegistration *globals;
@@ -91,59 +79,6 @@ typedef struct CudaLaunchConfiguration {
 } CudaLaunchConfiguration;
 
 static _Thread_local CudaLaunchConfiguration *g_launch_configurations;
-
-static uint32_t read_u32_le(const uint8_t *bytes)
-{
-    return (uint32_t)bytes[0] |
-           ((uint32_t)bytes[1] << 8) |
-           ((uint32_t)bytes[2] << 16) |
-           ((uint32_t)bytes[3] << 24);
-}
-
-/* The input comes from a compiler-generated static fatbin wrapper. Its
- * declared size is still checked before any entry or payload is traversed. */
-static CUresult find_sm86_cubin(const void *wrapper_pointer,
-                                const uint8_t **cubin,
-                                size_t *cubin_size)
-{
-    const FatbinWrapper *wrapper = wrapper_pointer;
-    const uint8_t *fatbin;
-    uint16_t header_size;
-    uint64_t fat_size;
-    uint64_t total_size;
-
-    if (!wrapper || !cubin || !cubin_size)
-        return CUDA_ERROR_INVALID_VALUE;
-
-    if (wrapper->magic != CUDA_FATBIN_WRAPPER_MAGIC)
-        return CUDA_ERROR_INVALID_IMAGE;
-    if (wrapper->version != 1)
-        return CUDA_ERROR_NOT_SUPPORTED;
-    if (!wrapper->data)
-        return CUDA_ERROR_INVALID_IMAGE;
-
-    fatbin = wrapper->data;
-    header_size = (uint16_t)fatbin[6] | ((uint16_t)fatbin[7] << 8);
-    fat_size = (uint64_t)read_u32_le(fatbin + 8) |
-               ((uint64_t)read_u32_le(fatbin + 12) << 32);
-    if (header_size < CUDA_FATBIN_HEADER_SIZE || header_size > 4096 ||
-        fat_size == 0 || fat_size > CUDA_FATBIN_MAX_SIZE ||
-        fat_size > SIZE_MAX - header_size)
-        return CUDA_ERROR_INVALID_IMAGE;
-
-    total_size = (uint64_t)header_size + fat_size;
-    if (total_size > SIZE_MAX)
-        return CUDA_ERROR_INVALID_IMAGE;
-
-    switch (nvk_fatbin_find_cubin(fatbin, (size_t)total_size, cubin, cubin_size)) {
-    case NVK_FATBIN_IMAGE_SUCCESS:
-        return CUDA_SUCCESS;
-    case NVK_FATBIN_IMAGE_UNSUPPORTED:
-        return CUDA_ERROR_NOT_SUPPORTED;
-    default:
-        return CUDA_ERROR_INVALID_IMAGE;
-    }
-}
 
 static CudaRegistration *find_registration_locked(void **handle)
 {
@@ -187,6 +122,10 @@ static cudaError_t map_driver_error(CUresult result)
     case CUDA_ERROR_INVALID_IMAGE:
     case CUDA_ERROR_NOT_FOUND:
         return cudaErrorInvalidDeviceFunction;
+    case CUDA_ERROR_INVALID_PTX:
+        return cudaErrorInvalidPtx;
+    case CUDA_ERROR_JIT_COMPILER_NOT_FOUND:
+        return cudaErrorJitCompilerNotFound;
     case CUDA_ERROR_INVALID_CONTEXT:
     case CUDA_ERROR_NOT_INITIALIZED:
         return cudaErrorDeviceUninitialized;
@@ -205,30 +144,25 @@ static cudaError_t map_driver_error(CUresult result)
 
 void **__cudaRegisterFatBinary(void *fat_binary_wrapper)
 {
-    const uint8_t *image = NULL;
-    size_t image_size = 0;
+    struct nvk_fatbin_module_image selected = {0};
     CudaRegistration *registration;
-    CUresult result = find_sm86_cubin(fat_binary_wrapper, &image, &image_size);
+    CUresult result = nvkCuSelectFatbinImage(fat_binary_wrapper, &selected);
 
     if (result != CUDA_SUCCESS) {
+        free(selected.storage);
         nvkCudaRuntimeSetLastError(map_driver_error(result));
         return NULL;
     }
 
     registration = calloc(1, sizeof(*registration));
     if (!registration) {
+        free(selected.storage);
         nvkCudaRuntimeSetLastError(cudaErrorMemoryAllocation);
         return NULL;
     }
 
-    registration->cubin = malloc(image_size);
-    if (!registration->cubin) {
-        free(registration);
-        nvkCudaRuntimeSetLastError(cudaErrorMemoryAllocation);
-        return NULL;
-    }
-    memcpy(registration->cubin, image, image_size);
-    registration->cubin_size = image_size;
+    /* The compiler wrapper can disappear when its host module is unloaded. */
+    registration->image = selected;
     registration->handle = (void **)registration;
 
     pthread_mutex_lock(&g_registration_lock);
@@ -421,7 +355,7 @@ static void destroy_registration(CudaRegistration *registration)
         free(global);
         global = next;
     }
-    free(registration->cubin);
+    free(registration->image.storage);
     free(registration);
 }
 
@@ -473,8 +407,7 @@ static cudaError_t resolve_registered_module_locked(CudaRegistration *registrati
         CudaRegisteredModule *loaded = calloc(1, sizeof(*loaded));
         if (!loaded)
             return cudaErrorMemoryAllocation;
-        result = nvkCuModuleLoadCubin(&loaded->module, registration->cubin,
-                                      registration->cubin_size);
+        result = nvkCuModuleLoadFatbinImage(&loaded->module, &registration->image);
         if (result != CUDA_SUCCESS) {
             free(loaded);
             return map_driver_error(result);

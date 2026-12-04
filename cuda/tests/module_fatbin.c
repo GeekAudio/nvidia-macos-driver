@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 /* Link the Driver's real module loader and PTX sidecar without a GPU backend.
  * The importer verifies the exact native cubin or checks the JIT output for a
@@ -99,6 +101,58 @@ static void load_with_logs(const void *data, CUresult expected)
         assert(strstr(error, "NVK_CUDA_NVJITLINK"));
 }
 
+static bool test_fatbin_crosses_readable_regions(const uint8_t *fatbin,
+                                                  size_t fatbin_size)
+{
+    long page_length = sysconf(_SC_PAGESIZE);
+    if (page_length <= 0 || fatbin_size > (size_t)page_length)
+        return false;
+    size_t page_size = (size_t)page_length;
+    uint8_t *mapping = mmap(NULL, page_size * 2, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mapping == MAP_FAILED)
+        return false;
+
+    uint8_t *image = mapping + page_size - 128;
+    memcpy(image, fatbin, fatbin_size);
+    if (mprotect(mapping + page_size, page_size, PROT_READ) != 0) {
+        munmap(mapping, page_size * 2);
+        return false;
+    }
+
+    expect_native = true;
+    CUmodule module = NULL;
+    CUresult result = cuModuleLoadData(&module, image);
+    if (result != CUDA_SUCCESS || module != &test_module) {
+        fprintf(stderr, "raw fatbin crossing RW/R Mach regions returned %d\n", result);
+        munmap(mapping, page_size * 2);
+        return false;
+    }
+    struct {
+        uint32_t magic;
+        uint32_t version;
+        const void *data;
+        const void *reserved;
+    } wrapper = {UINT32_C(0x466243b1), 1, image, NULL};
+    load_with_logs(&wrapper, CUDA_SUCCESS);
+
+    if (mprotect(mapping + page_size, page_size, PROT_NONE) != 0) {
+        munmap(mapping, page_size * 2);
+        return false;
+    }
+    module = NULL;
+    result = cuModuleLoadData(&module, image);
+    if (result != CUDA_ERROR_INVALID_IMAGE || module) {
+        fprintf(stderr, "raw fatbin crossing into PROT_NONE returned %d\n", result);
+        munmap(mapping, page_size * 2);
+        return false;
+    }
+    load_with_logs(&wrapper, CUDA_ERROR_INVALID_IMAGE);
+    munmap(mapping, page_size * 2);
+    puts("PASS CPU Driver fatbin across adjacent RW/R regions and PROT_NONE guard");
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3) {
@@ -114,7 +168,9 @@ int main(int argc, char **argv)
         {"ptx-only-compressed.fatbin", CUDA_ERROR_JIT_COMPILER_NOT_FOUND},
         {"cubin-compressed.fatbin", CUDA_SUCCESS},
         {"mixed-compressed.fatbin", CUDA_SUCCESS},
-        {"ptx-only-size.fatbin", CUDA_ERROR_NOT_SUPPORTED},
+        {"ptx-only-size.fatbin", CUDA_ERROR_JIT_COMPILER_NOT_FOUND},
+        {"cubin-only-size.fatbin", CUDA_SUCCESS},
+        {"mixed-size.fatbin", CUDA_SUCCESS},
         {"ptx-only-options.fatbin", CUDA_ERROR_NOT_SUPPORTED},
     };
     const char *linker = getenv("NVK_CUDA_NVJITLINK");
@@ -155,6 +211,16 @@ int main(int argc, char **argv)
         free(data);
     }
     printf("PTX sidecar %s\n", have_linker ? "compiled PTX to sm_86 cubin" : "unconfigured error verified");
+    char cross_region_path[PATH_MAX];
+    int path_length = snprintf(cross_region_path, sizeof(cross_region_path),
+                               "%s/cubin-only-size.fatbin", argv[1]);
+    assert(path_length > 0 && (size_t)path_length < sizeof(cross_region_path));
+    size_t cross_region_size = 0;
+    uint8_t *cross_region_fatbin = read_fixture(cross_region_path, &cross_region_size);
+    bool region_test_passed = test_fatbin_crosses_readable_regions(cross_region_fatbin,
+                                                                  cross_region_size);
+    free(cross_region_fatbin);
     free(native_cubin);
+    assert(region_test_passed);
     return EXIT_SUCCESS;
 }

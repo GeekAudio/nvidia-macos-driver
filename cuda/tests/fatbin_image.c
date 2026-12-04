@@ -1,4 +1,5 @@
 #include "../fatbin_image.h"
+#include "../../dlss/zstd/zstd.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -20,6 +21,7 @@ enum {
 #define FATBIN_PTX_64BIT_FLAGS UINT64_C(0x15)
 #define FATBIN_PTX_32BIT_FLAGS UINT64_C(0x14)
 #define FATBIN_LZ4_FLAGS UINT64_C(0x2015)
+#define FATBIN_ZSTD_FLAGS UINT64_C(0x8015)
 #define FATBIN_UNKNOWN_COMPRESSION_FLAGS UINT64_C(0x1015)
 #define FATBIN_PTX_VERSION_7_0 UINT32_C(0x00070000)
 
@@ -44,6 +46,25 @@ static void write_u64(uint8_t *bytes, uint64_t value)
 {
     for (unsigned int index = 0; index < 8; ++index)
         bytes[index] = (uint8_t)(value >> (8 * index));
+}
+
+static uint16_t read_u16(const uint8_t *bytes)
+{
+    return (uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8);
+}
+
+static uint32_t read_u32(const uint8_t *bytes)
+{
+    return (uint32_t)bytes[0] |
+           ((uint32_t)bytes[1] << 8) |
+           ((uint32_t)bytes[2] << 16) |
+           ((uint32_t)bytes[3] << 24);
+}
+
+static uint64_t read_u64(const uint8_t *bytes)
+{
+    return (uint64_t)read_u32(bytes) |
+           ((uint64_t)read_u32(bytes + 4) << 32);
 }
 
 static void builder_init(struct fatbin_builder *builder)
@@ -222,7 +243,7 @@ static bool test_native_cubin_priority(void)
                        cubin, sizeof(cubin), false);
 }
 
-static bool test_runtime_cubin_api_compatibility(void)
+static bool test_module_selection_api(void)
 {
     uint8_t cubin[64];
     struct fatbin_builder cubin_builder;
@@ -232,12 +253,8 @@ static bool test_runtime_cubin_api_compatibility(void)
                         cubin, sizeof(cubin)))
         return false;
 
-    const uint8_t *selected = NULL;
-    size_t selected_size = 0;
-    int result = nvk_fatbin_find_cubin(cubin_builder.bytes, cubin_builder.size,
-                                       &selected, &selected_size);
-    if (result != NVK_FATBIN_IMAGE_SUCCESS || selected_size != sizeof(cubin) ||
-        memcmp(selected, cubin, sizeof(cubin)) != 0)
+    if (!select_kind(&cubin_builder, NVK_FATBIN_IMAGE_SUCCESS,
+                     NVK_FATBIN_MODULE_CUBIN, cubin, sizeof(cubin), false))
         return false;
 
     static const uint8_t ptx[] = ".version 7.0";
@@ -246,9 +263,155 @@ static bool test_runtime_cubin_api_compatibility(void)
     if (!builder_append(&ptx_builder, FATBIN_KIND_PTX, FATBIN_SM_86,
                         FATBIN_PTX_64BIT_FLAGS, 0, 0, ptx, sizeof(ptx) - 1))
         return false;
-    return nvk_fatbin_find_cubin(ptx_builder.bytes, ptx_builder.size,
-                                 &selected, &selected_size) ==
-           NVK_FATBIN_IMAGE_UNSUPPORTED;
+    return select_kind(&ptx_builder, NVK_FATBIN_IMAGE_SUCCESS,
+                       NVK_FATBIN_MODULE_PTX, ptx, sizeof(ptx) - 1, false);
+}
+
+static uint8_t *read_file(const char *path, size_t *size_out)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return NULL;
+    if (fseek(file, 0, SEEK_END) != 0) {
+        fclose(file);
+        return NULL;
+    }
+    long length = ftell(file);
+    if (length <= 0 || (unsigned long)length > 256u * 1024u * 1024u ||
+        fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return NULL;
+    }
+    uint8_t *bytes = malloc((size_t)length);
+    if (!bytes) {
+        fclose(file);
+        return NULL;
+    }
+    bool failed = fread(bytes, 1, (size_t)length, file) != (size_t)length ||
+                  ferror(file);
+    if (fclose(file) != 0)
+        failed = true;
+    if (failed) {
+        free(bytes);
+        return NULL;
+    }
+    *size_out = (size_t)length;
+    return bytes;
+}
+
+static uint8_t *read_named_fixture(const char *directory, const char *name,
+                                   size_t *size)
+{
+    char path[4096];
+    int length = snprintf(path, sizeof(path), "%s/%s", directory, name);
+    return length > 0 && (size_t)length < sizeof(path) ? read_file(path, size) : NULL;
+}
+
+static bool image_matches(const uint8_t *fatbin, size_t fatbin_size,
+                          enum nvk_fatbin_module_kind kind,
+                          const uint8_t *expected, size_t expected_size,
+                          bool owned)
+{
+    struct nvk_fatbin_module_image image = {0};
+    int result = nvk_fatbin_select_module(fatbin, fatbin_size, &image);
+    bool matches = result == NVK_FATBIN_IMAGE_SUCCESS && image.kind == kind &&
+                   image.size == expected_size && image.data &&
+                   (!expected_size || !memcmp(image.data, expected, expected_size)) &&
+                   ((image.storage != NULL) == owned);
+    free(image.storage);
+    return matches;
+}
+
+static bool image_is_invalid(const uint8_t *fatbin, size_t fatbin_size)
+{
+    struct nvk_fatbin_module_image image = {0};
+    int result = nvk_fatbin_select_module(fatbin, fatbin_size, &image);
+    free(image.storage);
+    return result == NVK_FATBIN_IMAGE_INVALID;
+}
+
+static bool test_nvfatbin_zstd_fixtures(const char *directory,
+                                        const char *cubin_path)
+{
+    size_t ptx_size = 0, plain_size = 0, cubin_size = 0, mixed_size = 0;
+    size_t cubin_input_size = 0;
+    uint8_t *ptx = read_named_fixture(directory, "ptx-only-size.fatbin", &ptx_size);
+    uint8_t *plain = read_named_fixture(directory, "ptx-only-uncompressed.fatbin",
+                                        &plain_size);
+    uint8_t *cubin = read_named_fixture(directory, "cubin-only-size.fatbin", &cubin_size);
+    uint8_t *mixed = read_named_fixture(directory, "mixed-size.fatbin", &mixed_size);
+    uint8_t *cubin_input = read_file(cubin_path, &cubin_input_size);
+    bool passed = false;
+    if (!ptx || !plain || !cubin || !mixed || !cubin_input)
+        goto done;
+
+    /* nvFatbin normalizes PTX; compare size-mode output to its plain output. */
+    struct nvk_fatbin_module_image plain_ptx = {0};
+    int plain_status = nvk_fatbin_select_module(plain, plain_size, &plain_ptx);
+    if (plain_status != NVK_FATBIN_IMAGE_SUCCESS ||
+        plain_ptx.kind != NVK_FATBIN_MODULE_PTX || plain_ptx.storage ||
+        !image_matches(ptx, ptx_size, NVK_FATBIN_MODULE_PTX,
+                       plain_ptx.data, plain_ptx.size, true)) {
+        free(plain_ptx.storage);
+        goto done;
+    }
+    free(plain_ptx.storage);
+    if (!image_matches(cubin, cubin_size, NVK_FATBIN_MODULE_CUBIN,
+                       cubin_input, cubin_input_size, true) ||
+        !image_matches(mixed, mixed_size, NVK_FATBIN_MODULE_CUBIN,
+                       cubin_input, cubin_input_size, true))
+        goto done;
+
+    /* The single PTX Zstandard frame starts at the first entry's data. */
+    size_t entry_offset = read_u16(ptx + 6);
+    uint8_t *entry = ptx + entry_offset;
+    size_t entry_header_size = read_u32(entry + 4);
+    size_t stored_size = (size_t)read_u64(entry + 8);
+    size_t compressed_size = read_u32(entry + 16);
+    size_t decoded_size = (size_t)read_u64(entry + 56);
+    uint8_t *frame = entry + entry_header_size;
+    size_t frame_size = ZSTD_findFrameCompressedSize(frame, compressed_size);
+    if (read_u16(entry) != FATBIN_KIND_PTX ||
+        read_u64(entry + 40) != FATBIN_ZSTD_FLAGS ||
+        stored_size != compressed_size || ZSTD_isError(frame_size) ||
+        frame_size != compressed_size ||
+        ZSTD_getFrameContentSize(frame, compressed_size) != decoded_size ||
+        decoded_size != plain_ptx.size + 1)
+        goto done;
+
+    uint8_t *malformed = malloc(ptx_size + frame_size);
+    if (!malformed)
+        goto done;
+    memcpy(malformed, ptx, ptx_size);
+    write_u32(malformed + entry_offset + 16, (uint32_t)(compressed_size - 1));
+    bool rejected = image_is_invalid(malformed, ptx_size); /* truncated frame */
+    memcpy(malformed, ptx, ptx_size);
+    write_u64(malformed + entry_offset + 56, decoded_size + 1);
+    rejected = rejected && image_is_invalid(malformed, ptx_size); /* wrong output size */
+    memcpy(malformed, ptx, ptx_size);
+    write_u64(malformed + entry_offset + 40, FATBIN_LZ4_FLAGS);
+    rejected = rejected && image_is_invalid(malformed, ptx_size); /* Zstd bytes, LZ4 flag */
+    memcpy(malformed, ptx, ptx_size);
+    memcpy(malformed + ptx_size, frame, frame_size);
+    write_u64(malformed + entry_offset + 8, stored_size + frame_size);
+    write_u32(malformed + entry_offset + 16,
+              (uint32_t)(compressed_size + frame_size));
+    write_u64(malformed + 8,
+              read_u64(ptx + 8) + frame_size);
+    rejected = rejected && image_is_invalid(malformed, ptx_size + frame_size);
+    free(malformed);
+    if (!rejected)
+        goto done;
+
+    puts("PASS nvFatbin size-mode PTX/cubin/mixed and malformed Zstandard cases");
+    passed = true;
+done:
+    free(cubin_input);
+    free(mixed);
+    free(cubin);
+    free(plain);
+    free(ptx);
+    return passed;
 }
 
 static bool test_highest_compatible_ptx(void)
@@ -458,14 +621,19 @@ static bool test_container_shapes(void)
     return true;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc != 1 && argc != 3) {
+        fprintf(stderr, "usage: %s [fixture-directory vector_add.sm_86.cubin]\n",
+                argv[0]);
+        return EXIT_FAILURE;
+    }
     if (!test_plain_ptx_and_padding())
         return fail("plain PTX and padding selection");
     if (!test_native_cubin_priority())
         return fail("native cubin priority");
-    if (!test_runtime_cubin_api_compatibility())
-        return fail("Runtime cubin extraction compatibility");
+    if (!test_module_selection_api())
+        return fail("module selection API compatibility");
     if (!test_highest_compatible_ptx())
         return fail("highest compatible PTX selection");
     if (!test_duplicate_highest_ptx_is_invalid())
@@ -482,7 +650,9 @@ int main(void)
         return fail("malformed LZ4 lengths");
     if (!test_container_shapes())
         return fail("container shape validation");
+    if (argc == 3 && !test_nvfatbin_zstd_fixtures(argv[1], argv[2]))
+        return fail("NVIDIA nvFatbin Zstandard fixtures");
 
-    puts("PASS PTX, cubin, LZ4, selection, and fatbin shape cases");
+    puts("PASS plain PTX, cubin, LZ4, selection, and fatbin shape cases");
     return EXIT_SUCCESS;
 }

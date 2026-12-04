@@ -263,7 +263,20 @@ Optional Clang routes are documented for development:
 - `kernels/README.md` shows how to compile a Clang CUDA host-only `<<< >>>` stub against an embedded prebuilt NVIDIA cubin fatbin. This compiles the host launch wrapper; it does not compile the device kernel.
 - [`kernels/build-cu-app.sh`](kernels/build-cu-app.sh) builds one `.cu` source into an executable by compiling its device code with Clang/LLVM, linking the cubin with nvJitLink, packaging it with NVIDIA nvFatbin, and compiling the host launch stub. It requires explicitly supplied `libnvJitLink.so.12` and `libnvfatbin.so.12`; neither those libraries nor the LLVM toolchain are bundled.
 
-Optional PTX loading uses the `ptxjit` helper beside `libcuda_nvk.dylib`: `cuModuleLoad` accepts PTX file paths, and `cuModuleLoadDataEx` accepts in-memory PTX with zero options or the limited info/error log buffer and verbose options (`CU_JIT_INFO_LOG_BUFFER`, `CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES`, `CU_JIT_ERROR_LOG_BUFFER`, `CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES`, `CU_JIT_LOG_VERBOSE`). Other JIT options are unsupported. Set `NVK_CUDA_NVJITLINK` to a compatible x86-64 Linux `libnvJitLink.so.12`. The helper runs offline, uses NVIDIA nvJitLink 12.9 entry points, targets `sm_86`, and enforces limits of 64 MiB PTX, 256 MiB output cubin, and 60 seconds per compilation. PTX JIT from memory and uncompressed cubin fatbins both pass the GPU memory-loading checks; `make -C cuda test-ptx` exercises file and memory PTX loading when `NVK_CUDA_NVJITLINK` is set. The public Driver linker also accepts ordered PTX and cubin inputs through `cuLinkAddData` and `cuLinkAddFile`. A completed link state owns its output until `cuLinkDestroy`. Load the image before releasing the state. Compressed and PTX-only fatbins remain unsupported.
+The Driver loads fatbins from files or memory. The compiler's v1 host wrapper
+also works with Driver memory loading and Runtime registration. A fatbin can
+contain plain, raw-LZ4 or Zstandard-compressed entries. The loader prefers an
+`sm_86` cubin and can fall back to compatible PTX. Runtime registration owns
+the selected image and loads it in the current context on first use.
+
+Optional PTX loading uses the `ptxjit` helper beside `libcuda_nvk.dylib`. Set
+`NVK_CUDA_NVJITLINK` to a compatible x86-64 Linux `libnvJitLink.so.12`. The helper
+runs offline, targets `sm_86` and limits each compilation to 64 MiB of PTX,
+256 MiB of output cubin and 60 seconds. `cuModuleLoadDataEx` accepts the info
+and error log buffer options and `CU_JIT_LOG_VERBOSE`. Use `make -C cuda test-ptx`
+for standalone PTX file and memory checks. The Driver linker also accepts PTX
+and cubin inputs through `cuLinkAddData` and `cuLinkAddFile`. Load the linked
+image before releasing the state with `cuLinkDestroy`.
 
 To rebuild the optional PTX fixture and run both loading paths:
 

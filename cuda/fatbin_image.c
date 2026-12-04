@@ -1,13 +1,11 @@
 #include "fatbin_image.h"
 #include "cubin_elf.h"
+#include "../dlss/zstd/zstd.h"
 
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define CUDA_FATBIN_MAGIC UINT32_C(0xba55ed50)
-#define CUDA_FATBIN_VERSION 1
-#define CUDA_FATBIN_HEADER_SIZE 16
 #define CUDA_FATBIN_OBJECT_HEADER_MIN 64
 #define CUDA_FATBIN_KIND_PTX 1
 #define CUDA_FATBIN_KIND_ELF 2
@@ -15,8 +13,8 @@
 #define CUDA_FATBIN_64_BIT UINT64_C(1)
 #define CUDA_FATBIN_COMPRESSED_FLAGS UINT64_C(0x000000000000b000)
 #define CUDA_FATBIN_LZ4_FLAG UINT64_C(0x2000)
-#define CUDA_FATBIN_ZSTD_MAGIC UINT32_C(0xfd2fb528)
-#define CUDA_FATBIN_MAX_SIZE (256u * 1024u * 1024u)
+/* Observed in nvFatbin 12.9.82 output; the public format docs do not define it. */
+#define CUDA_FATBIN_ZSTD_FLAG UINT64_C(0x8000)
 #define CUDA_FATBIN_MAX_PTX_SIZE (64u * 1024u * 1024u)
 #define CUDA_FATBIN_MAX_OBJECTS 4096
 
@@ -68,7 +66,8 @@ static bool begin_fatbin(const uint8_t *fatbin, size_t fatbin_size,
     uint16_t header_size = read_u16_le(fatbin + 6);
     uint64_t payload_size = read_u64_le(fatbin + 8);
     /* Reject trailing data outside the region declared by the container. */
-    if (header_size < CUDA_FATBIN_HEADER_SIZE || header_size > 4096 ||
+    if (header_size < CUDA_FATBIN_HEADER_SIZE ||
+        header_size > CUDA_FATBIN_MAX_HEADER_SIZE ||
         header_size > fatbin_size || payload_size != fatbin_size - header_size ||
         payload_size == 0 || payload_size > CUDA_FATBIN_MAX_SIZE)
         return false;
@@ -118,43 +117,6 @@ static bool is_uncompressed(const struct fatbin_entry *entry)
 {
     return !(entry->flags & CUDA_FATBIN_COMPRESSED_FLAGS) &&
            entry->compressed_size == 0 && entry->decompressed_size == 0;
-}
-
-int nvk_fatbin_find_cubin(const uint8_t *fatbin,
-                          size_t fatbin_size,
-                          const uint8_t **cubin,
-                          size_t *cubin_size)
-{
-    struct fatbin_cursor cursor;
-    if (!cubin || !cubin_size || !begin_fatbin(fatbin, fatbin_size, &cursor))
-        return NVK_FATBIN_IMAGE_INVALID;
-    const uint8_t *selected = NULL;
-    size_t selected_size = 0;
-    bool unsupported_sm86_elf = false;
-    struct fatbin_entry entry;
-    int status;
-    while ((status = next_fatbin_entry(&cursor, &entry)) > 0) {
-        if (entry.kind != CUDA_FATBIN_KIND_ELF || entry.sm != CUDA_FATBIN_SM86)
-            continue;
-        if (!entry.size)
-            return NVK_FATBIN_IMAGE_INVALID;
-        if (!is_uncompressed(&entry) || !nvk_cubin_elf_is_sm86(entry.data, entry.size)) {
-            unsupported_sm86_elf = true;
-            continue;
-        }
-        if (selected)
-            return NVK_FATBIN_IMAGE_INVALID;
-        selected = entry.data;
-        selected_size = entry.size;
-    }
-    if (status < 0)
-        return status;
-    if (unsupported_sm86_elf || !selected)
-        return NVK_FATBIN_IMAGE_UNSUPPORTED;
-
-    *cubin = selected;
-    *cubin_size = selected_size;
-    return NVK_FATBIN_IMAGE_SUCCESS;
 }
 
 /* Decode a single raw LZ4 block. The fatbin supplies both exact lengths.
@@ -220,6 +182,7 @@ static bool decode_lz4_block(const uint8_t *input, size_t input_size,
 enum fatbin_encoding {
     FATBIN_PLAIN,
     FATBIN_LZ4,
+    FATBIN_ZSTD,
     FATBIN_UNSUPPORTED_ENCODING,
     FATBIN_INVALID_ENCODING,
 };
@@ -230,17 +193,36 @@ static enum fatbin_encoding entry_encoding(const struct fatbin_entry *entry)
         return FATBIN_INVALID_ENCODING;
     if (is_uncompressed(entry))
         return FATBIN_PLAIN;
-    /* NVIDIA nvFatbin 12.9 produces raw LZ4 under this flag. Other flag
-     * combinations and Zstandard frames are outside the supported format. */
-    if ((entry->flags & CUDA_FATBIN_COMPRESSED_FLAGS) != CUDA_FATBIN_LZ4_FLAG)
+    uint64_t codec_flags = entry->flags & CUDA_FATBIN_COMPRESSED_FLAGS;
+    /* Preserve raw LZ4 and accept only the observed nvFatbin Zstandard flag. */
+    if (codec_flags != CUDA_FATBIN_LZ4_FLAG &&
+        codec_flags != CUDA_FATBIN_ZSTD_FLAG)
         return FATBIN_UNSUPPORTED_ENCODING;
     if (!entry->compressed_size || entry->compressed_size > entry->size ||
         entry->size - entry->compressed_size > 7 || !entry->decompressed_size ||
         entry->decompressed_size > CUDA_FATBIN_MAX_SIZE)
         return FATBIN_INVALID_ENCODING;
-    if (entry->compressed_size >= 4 && read_u32_le(entry->data) == CUDA_FATBIN_ZSTD_MAGIC)
-        return FATBIN_UNSUPPORTED_ENCODING;
-    return FATBIN_LZ4;
+    return codec_flags == CUDA_FATBIN_ZSTD_FLAG ? FATBIN_ZSTD : FATBIN_LZ4;
+}
+
+/* Decode exactly one complete Zstandard frame into the advertised bounded
+ * output. The nvFatbin entry's compressed_size excludes any trailing padding. */
+static bool decode_zstd_frame(const uint8_t *input, size_t input_size,
+                               uint8_t *output, size_t output_size)
+{
+    size_t frame_size = ZSTD_findFrameCompressedSize(input, input_size);
+    if (ZSTD_isError(frame_size) || frame_size != input_size)
+        return false;
+
+    unsigned long long frame_content_size =
+        ZSTD_getFrameContentSize(input, input_size);
+    if (frame_content_size == ZSTD_CONTENTSIZE_ERROR ||
+        (frame_content_size != ZSTD_CONTENTSIZE_UNKNOWN &&
+         frame_content_size != (unsigned long long)output_size))
+        return false;
+
+    size_t decoded_size = ZSTD_decompress(output, output_size, input, input_size);
+    return !ZSTD_isError(decoded_size) && decoded_size == output_size;
 }
 
 static bool ptx_has_jit_options(const struct fatbin_entry *entry)
@@ -266,7 +248,8 @@ static bool ptx_has_jit_options(const struct fatbin_entry *entry)
 static int materialize_module(const struct fatbin_entry *entry,
                                struct nvk_fatbin_module_image *image)
 {
-    if (entry_encoding(entry) == FATBIN_INVALID_ENCODING)
+    enum fatbin_encoding encoding = entry_encoding(entry);
+    if (encoding == FATBIN_INVALID_ENCODING)
         return NVK_FATBIN_IMAGE_INVALID;
     bool ptx = entry->kind == CUDA_FATBIN_KIND_PTX;
     const uint8_t *data = entry->data;
@@ -280,7 +263,10 @@ static int materialize_module(const struct fatbin_entry *entry,
         storage = malloc(size);
         if (!storage)
             return NVK_FATBIN_IMAGE_NO_MEMORY;
-        if (!decode_lz4_block(data, entry->compressed_size, storage, size)) {
+        bool decoded = encoding == FATBIN_ZSTD
+                           ? decode_zstd_frame(data, entry->compressed_size, storage, size)
+                           : decode_lz4_block(data, entry->compressed_size, storage, size);
+        if (!decoded) {
             free(storage);
             return NVK_FATBIN_IMAGE_INVALID;
         }

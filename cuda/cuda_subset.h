@@ -11,8 +11,8 @@
  * including pinned host allocations.
  * Streams are ordered on one shared Vulkan queue, with API-level serial
  * tracking. Events use completion serials on that queue. Modules
- * accept compatible ELF64 CUDA cubins (EM_CUDA 190) and uncompressed
- * sm_86 cubin fatbins. Optional bounded PTX loading from a file or memory
+ * accept compatible ELF64 CUDA cubins (EM_CUDA 190) and fatbins with plain,
+ * raw LZ4 or Zstandard entries. Optional bounded PTX loading from a file or memory
  * uses the sidecar nvJitLink helper. cuModuleLoadDataEx supports optional
  * info and error logs. PTX JIT is not part of the default build. */
 #ifdef __cplusplus
@@ -861,8 +861,14 @@ CUresult cuLinkComplete(CUlinkState state,
                         void **cubin_out,
                         size_t *size_out);
 CUresult cuLinkDestroy(CUlinkState state);
-/* Internal loader used by the Runtime stub with a bounded embedded cubin. */
+/* Internal module loaders and Runtime registration bridge. On success the
+ * selector returns a compact allocation owned by the caller in image->storage. */
+struct nvk_fatbin_module_image;
 CUresult nvkCuModuleLoadCubin(CUmodule *module, const void *image, size_t image_size);
+CUresult nvkCuSelectFatbinImage(const void *wrapper, struct nvk_fatbin_module_image *image);
+CUresult nvkCuModuleLoadFatbinImage(CUmodule *module,
+                                    const struct nvk_fatbin_module_image *image);
+CUresult nvk_cu_module_load_fatbin_file_data(CUmodule *module, const void *data, size_t size);
 /* Private Driver bridge for current-context memory-budget information. */
 CUresult nvkCuDeviceGetMemoryInfo(size_t *free_bytes, size_t *total_bytes);
 /* Internal preflight bridge used by pitched Driver copies. Host and device

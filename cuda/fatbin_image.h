@@ -4,20 +4,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define CUDA_FATBIN_MAGIC UINT32_C(0xba55ed50)
+#define CUDA_FATBIN_VERSION 1
+#define CUDA_FATBIN_HEADER_SIZE 16u
+#define CUDA_FATBIN_MAX_HEADER_SIZE 4096u
+/* Maximum declared payload bytes after the outer header. */
+#define CUDA_FATBIN_MAX_SIZE (256u * 1024u * 1024u)
+
 enum {
     NVK_FATBIN_IMAGE_SUCCESS = 0,
     NVK_FATBIN_IMAGE_INVALID = -1,
     NVK_FATBIN_IMAGE_UNSUPPORTED = -2,
     NVK_FATBIN_IMAGE_NO_MEMORY = -3,
 };
-
-/* Parse a CUDA fatbin whose start and available byte count are both known.
- * Returns an uncompressed ELF cubin for sm_86 only. The output pointer borrows
- * storage from `fatbin` and remains valid for as long as that buffer does. */
-int nvk_fatbin_find_cubin(const uint8_t *fatbin,
-                          size_t fatbin_size,
-                          const uint8_t **cubin,
-                          size_t *cubin_size);
 
 enum nvk_fatbin_module_kind {
     NVK_FATBIN_MODULE_CUBIN,

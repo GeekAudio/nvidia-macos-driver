@@ -254,6 +254,7 @@ git_input_paths=(
     dlss/elfhost.h
     dlss/lnxlibc.c
     dlss/lnxlibc.h
+    dlss/zstd/
 )
 dirty_inputs=$(git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=all \
     --ignore-submodules=all -- "${git_input_paths[@]}")
@@ -532,6 +533,8 @@ required_build_files=(
     cusolver_gesvd_gpu
     cusolver_complex_gesvd_gpu
     make_nvfatbin
+    make_module_fatbin
+    module_fatbin_gpu
     host_register
 )
 for name in "${required_build_files[@]}"; do
@@ -1100,6 +1103,8 @@ copy_source cuda/cusolver_api.c cuda/cusolver_api.c
 copy_source cuda/cusolver_gesvdj_impl.inc cuda/cusolver_gesvdj_impl.inc
 copy_source cuda/tests/clang_host_compat.h tests/clang_host_compat.h
 copy_source cuda/tests/make_nvfatbin.c tests/make_nvfatbin.c
+copy_source cuda/tests/make_module_fatbin.c tests/make_module_fatbin.c
+copy_source cuda/tests/module_fatbin_gpu.c tests/module_fatbin_gpu.c
 
 for component in README.md gemm.cu gemm_abi.h gemm.ptx gemm.sm_86.cubin \
     gemm_device_helpers.h gemm_type_codes.h gemm_batched_ptrarray.cu \
@@ -1552,6 +1557,7 @@ copy_source dlss/elfhost.c dlss/elfhost.c
 copy_source dlss/elfhost.h dlss/elfhost.h
 copy_source dlss/lnxlibc.c dlss/lnxlibc.c
 copy_source dlss/lnxlibc.h dlss/lnxlibc.h
+copy_source dlss/zstd/LICENSE licenses/zstd/LICENSE
 copy_source LICENSE LICENSE
 
 verify_sha256() {
@@ -3222,6 +3228,16 @@ libnvfatbin.so.12 to the small helper. The shared library remains external:
     ./cuda/kernels/vector_add.sm_86.cubin \
     "$OUTPUT_DIR/vector_add.sm_86.nvfatbin" vector_add
 
+For Driver and Runtime fatbin validation, generate plain, raw-LZ4 and
+Zstandard samples with make_module_fatbin. Set NVK_CUDA_NVJITLINK for the
+PTX-only sample. The GPU test checks guarded results for each loading path.
+
+  FIXTURES=$(mktemp -d)
+  ./bin/make_module_fatbin /path/to/libnvfatbin.so.12 \
+    ./cuda/kernels/vector_add.ptx ./cuda/kernels/vector_add.sm_86.cubin "$FIXTURES"
+  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 \
+    ./bin/module_fatbin_gpu all "$FIXTURES/ptx-only-size.fatbin"
+
 Link a native host application
 
 Use these headers with the matching libraries in ./bin. Keep the SDK at its
@@ -3591,6 +3607,7 @@ This archive contains built libraries, matching headers, examples, tests,
 fixtures, and checksums. It does not contain the driver source or CUDA compiler
 toolchain. The root LICENSE governs this repository component.
 licenses/macuda/LICENSE covers the separately identified macuda GEMM fixture.
+licenses/zstd/LICENSE covers the Zstandard decoder used for CUDA fatbins.
 See cuda/kernels/README.md and cuda/kernels/macuda/README.md for fixture
 provenance and source details. tests/clang_host_stub.cu and
 tests/clang_host_compat.h are the Clang host-launch source. tests/make_nvfatbin.c
@@ -4647,6 +4664,11 @@ for relative_file in \
     cuda/runtime_memory_pool.c \
     cuda/runtime_internal.h \
     bin/make_nvfatbin \
+    bin/make_module_fatbin \
+    bin/module_fatbin_gpu \
+    tests/make_module_fatbin.c \
+    tests/module_fatbin_gpu.c \
+    licenses/zstd/LICENSE \
     tests/clang_host_stub.cu \
     tests/clang_host_compat.h \
     tests/cudnn_backward.c \

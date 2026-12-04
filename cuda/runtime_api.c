@@ -1986,6 +1986,8 @@ const char *CUDARTAPI cudaGetErrorName(cudaError_t error)
     case cudaErrorDeviceUninitialized: return "cudaErrorDeviceUninitialized";
     case cudaErrorContextIsDestroyed: return "cudaErrorContextIsDestroyed";
     case cudaErrorInvalidKernelImage: return "cudaErrorInvalidKernelImage";
+    case cudaErrorInvalidPtx: return "cudaErrorInvalidPtx";
+    case cudaErrorJitCompilerNotFound: return "cudaErrorJitCompilerNotFound";
     case cudaErrorOperatingSystem: return "cudaErrorOperatingSystem";
     case cudaErrorInvalidResourceHandle: return "cudaErrorInvalidResourceHandle";
     case cudaErrorNotSupported: return "cudaErrorNotSupported";
@@ -2028,7 +2030,9 @@ const char *CUDARTAPI cudaGetErrorString(cudaError_t error)
     case cudaErrorNotReady: return "the requested stream or event has unfinished GPU work";
     case cudaErrorDeviceUninitialized: return "there is no valid current CUDA context";
     case cudaErrorContextIsDestroyed: return "the current CUDA context has been destroyed";
-    case cudaErrorInvalidKernelImage: return "the kernel image is not a supported cubin";
+    case cudaErrorInvalidKernelImage: return "the kernel image is invalid or unsupported";
+    case cudaErrorInvalidPtx: return "PTX compilation failed";
+    case cudaErrorJitCompilerNotFound: return "the PTX JIT compiler is unavailable";
     case cudaErrorOperatingSystem: return "an operating system call failed";
     case cudaErrorInvalidResourceHandle: return "a CUDA resource handle is invalid";
     case cudaErrorNotSupported: return "the requested CUDA Runtime API operation is not supported";

@@ -267,6 +267,12 @@ int main(int argc, char **argv)
                             argv[4], "ptx-only-size.fatbin",
                             "size", NULL, true, false) && success;
     success = build_fixture(&api, ptx, ptx_size, cubin, cubin_size,
+                            argv[4], "cubin-only-size.fatbin",
+                            "size", NULL, false, true) && success;
+    success = build_fixture(&api, ptx, ptx_size, cubin, cubin_size,
+                            argv[4], "mixed-size.fatbin",
+                            "size", NULL, true, true) && success;
+    success = build_fixture(&api, ptx, ptx_size, cubin, cubin_size,
                             argv[4], "ptx-only-options.fatbin",
                             "none", "-ftz=true", true, false) && success;
 

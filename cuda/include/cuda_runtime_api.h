@@ -68,6 +68,8 @@ typedef enum cudaError {
     cudaErrorContextIsDestroyed = 709,
     cudaErrorDeviceUninitialized = 201,
     cudaErrorInvalidKernelImage = 200,
+    cudaErrorInvalidPtx = 218,
+    cudaErrorJitCompilerNotFound = 221,
     cudaErrorOperatingSystem = 304,
     cudaErrorUnknown = 999,
     cudaErrorHostMemoryAlreadyRegistered = 712,

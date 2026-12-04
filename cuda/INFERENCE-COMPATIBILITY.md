@@ -19,7 +19,9 @@ Other boards require individual evidence. NVIDIA publishes [PCI IDs](https://git
 | llama.cpp b12921, Qwen3-8B Q4_K_M (GGUF) | Verified through the CUDA backend on the RTX 3080 10 GB. |
 | Other GGUF models, quantizations and context sizes | Validate the exact configuration and available VRAM. |
 | Ollama and other inference applications | Require a separately verified CUDA-enabled build and runtime integration. |
-| PyTorch training, fine-tuning and distributed training | Outside the release support scope. Source-tree training paths remain experimental. |
+
+Training and fine-tuning are outside the project scope. Earlier work is
+documented in the [experiment archive](experiments/README.md).
 
 ## 简体中文
 
@@ -29,4 +31,5 @@ Other boards require individual evidence. NVIDIA publishes [PCI IDs](https://git
 | RTX 4060 Ti（`10de:2803`、`10de:2805`） | `sm_89` | 开发版 SDK 已加入 PCI 识别和原生 cubin 加载入口。已核对社区样本的哈希、ELF 架构和入口。还需真机验证 NVK 导入、数值执行和整模型卸载。 |
 
 其他显卡、模型、量化格式及上下文长度按实际配置验证。Ollama 等应用需要单独
-验证其 CUDA 构建和运行库。发布包仅支持本地模型推理，训练与微调仅保留源码实验。
+验证其 CUDA 构建和运行库。项目仅推进本地模型推理，训练与微调的历史记录见
+[实验归档](experiments/README.md)。

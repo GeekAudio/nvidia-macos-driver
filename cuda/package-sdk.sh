@@ -3113,600 +3113,29 @@ renderer_default=system-path
 EOF
 fi
 
+copy_source cuda/experiments/SDK-REGRESSION.txt experiments/SDK-REGRESSION.txt
 cat > "$package_root/README.txt" <<'EOF'
-NVK CUDA Compatibility SDK for Intel macOS
+Hackintosh-cuda development SDK
 
-This experimental SDK provides limited CUDA Driver and Runtime APIs, cuBLAS,
-descriptor-based cuBLASLt matrix multiplication, cuSPARSE real CSR/CSC/COO
-SpMV and strided-batch SpMM, cuSOLVER Cholesky, LU, QR and real or complex
-symmetric and Hermitian eigenpairs,
-cuFFT FP32 and FP64 1D transforms, cuRAND Philox, a limited
-NVRTC-compatible compiler API, and cuDNN-compatible convolution, pooling,
-softmax and operation graphs. A limited nvJitLink API
-adapter supports PTX linking and device-LTO linking through an isolated worker.
-CUDA Graph supports selected kernel and memory nodes, event wait and record
-nodes, event-linked stream capture, executable update and replay. Its event
-record nodes update CUDA events using GPU timestamps when timing is enabled.
-The CUDA 12.9 per-thread default-stream ABI covers the implemented copies,
-fills, stream queries and launch paths on the SDK's CUDA owner thread.
-It is for native x86_64 macOS host programs that load compatible NVIDIA sm_86 cubins. Its GPU
-backend is a native NVIDIA NVK Vulkan ICD. An SDK-local renderer may be a
-self-built NVK build or the separately identified official NullMoth v3.1
-binary. It is not an NVIDIA CUDA Toolkit and does not include NVCC, NVIDIA
-CUDA driver libraries, or a model. The NVRTC adapter loads matching NVIDIA
-12.9.86 Linux x86_64 NVRTC libraries from a user cache; it does not bundle
-those vendor binaries. The nvJitLink adapter likewise uses the matched
-external NVIDIA 12.9.86 linker from a verified user cache.
+For local GGUF inference, use the inference release and installation guide:
+https://github.com/GeekAudio/Hackintosh-cuda/releases/latest
+https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/inference/README.md
 
-Requirements
+This development SDK is for compatibility and regression checks. Training,
+fine-tuning, and framework experiments are outside the inference support scope.
+Experimental test instructions are in experiments/SDK-REGRESSION.txt.
+Run its commands from the SDK root.
+The experiment index is at:
+https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/experiments/README.md
 
-- Intel x86_64 macOS.
-- An installed NVK driver with a compatible NVIDIA GPU and
-  VK_NVX_binary_import. RTX 3080 / GA102 sm_86 is the tested configuration.
-- Xcode Command Line Tools to compile native macOS host programs.
+Verify file integrity with:
 
-Use the test programs
-
-From this extracted directory, run:
-
-  ./bin/vector_add ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/function_resources ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/matmul ./cuda/kernels/macuda/gemm.sm_86.cubin
-  ./bin/runtime_vector_add ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/runtime_launch_config ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/legacy_argument_sizes
-  NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin ./bin/runtime_matmul
-  NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin ./bin/gemm_ex
-  NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin \
-    NVK_CUBLAS_GEMM_BATCHED_EX_CUBIN=./cuda/kernels/cublaslt/gemm_batched_ptrarray.sm_86.cubin \
-    ./bin/cublas_gemm_batched_ex
-  NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin \
-    NVK_CUBLAS_STRSM_BATCHED_CUBIN=./cuda/kernels/cublas/strsm_batched.sm_86.cubin \
-    ./bin/cublas_strsm_batched
-  NVK_CUDA_GEMM_CUBIN=./cuda/kernels/macuda/gemm.sm_86.cubin \
-    NVK_CUBLAS_GEQRF_BATCHED_CUBIN=./cuda/kernels/cublas/geqrf_batched.sm_86.cubin \
-    ./bin/cublas_geqrf_batched_gpu
-  NVK_CUBLAS_GELS_BATCHED_CUBIN=./cuda/kernels/cublas/gels_batched.sm_86.cubin \
-    ./bin/cublas_gels_batched_gpu
-  ./bin/cublaslt_matmul
-  ./bin/pitched_alloc
-  ./bin/pitched_copy
-  ./bin/pitched_copy3d
-  ./bin/pitched_copy3d_ptds
-  ./bin/pitched_memset
-  ./bin/pitched_memset_ptds
-  ./bin/driver_memset_16_32
-  ./bin/driver_memset_16_32_ptds
-  ./bin/cuda_graph_memset_nodes
-  ./bin/device_pci
-  ./bin/device_attributes
-  ./bin/device_flags
-  ./bin/device_va_guard
-  ./bin/device_max_allocation_size
-  ./bin/device_reset ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/runtime_capabilities
-  ./bin/driver_proc_address ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/driver_library ./cuda/kernels/vector_add.sm_86.cubin --lazy
-  ./bin/driver_module_introspection ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/stream_metadata_identity_gpu
-  ./bin/stream_metadata_identity_gpu_ptds
-  ./bin/driver_library ./cuda/kernels/vector_add.sm_86.cubin --eager --file
-  ./bin/runtime_library ./cuda/kernels/vector_add.sm_86.cubin --set-attribute
-  ./bin/driver_copy3d
-  ./bin/driver_copy3d_ptds
-  ./bin/driver_copy2d
-  ./bin/driver_copy2d_ptds
-  ./bin/driver_vmm ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/runtime_graph_dependencies ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/cache-nvrtc
-  ./bin/cache-nvrtc --verify
-  ./bin/cache-nvjitlink --verify
-  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/cuda_jit_flags_gpu ./cuda/kernels/vector_add.ptx
-  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/cuda_jit_flags_gpu ./cuda/kernels/vector_add.ptx --runtime-file
-  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/driver_link_max_registers_gpu
-  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/nvrtc_compile_run
-  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/nvrtc_compile_run --flow-callback
-  ./bin/nvrtc_extended_abi
-  ./bin/nvrtc_extended_abi --compile-optix
-  ./bin/nvrtc_pch_artifact
-  ./bin/nvrtc_flow_callback
-  ./bin/nvrtc_type_name
-  ./bin/occupancy
-  ./bin/default_stream_handles
-  ./bin/blas_handle
-  ./bin/ggml_scale_driver ./tests/llama-scale/scale.sm_86.cubin
-  NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin ./bin/cudnn_forward
-  NVK_CUDNN_SOFTMAX_CUBIN=./cuda/kernels/cudnn/softmax_f32.sm_86.cubin ./bin/cudnn_softmax
-  NVK_CUDNN_ACTIVATION_CUBIN=./cuda/kernels/cudnn/activation_f32.sm_86.cubin \
-    ./bin/cudnn_activation
-  NVK_CUDNN_POOLING_CUBIN=./cuda/kernels/cudnn/pooling_f32.sm_86.cubin \
-    NVK_CUDNN_RESAMPLE_CUBIN=./cuda/kernels/cudnn/resample_f32.sm_86.cubin \
-    ./bin/cudnn_pooling
-  ./bin/cudnn_batchnorm
-  NVK_CUDNN_NORM_FORWARD_CUBIN=./cuda/kernels/cudnn/norm_forward.sm_86.cubin \
-    ./bin/cudnn_norm
-  NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin \
-    NVK_CUDNN_NORM_BACKWARD_CUBIN=./cuda/kernels/cudnn/norm_backward.sm_86.cubin \
-    ./bin/cudnn_norm_backward
-  ./bin/cudnn_sdpa
-  NVK_CUDNN_CUBIN=./cuda/kernels/cudnn/conv2d_f32.sm_86.cubin \
-    NVK_CUDNN_BACKWARD_CUBIN=./cuda/kernels/cudnn/conv2d_backward_f32.sm_86.cubin \
-    ./bin/cudnn_backward
-  ./bin/cudnn_graph
-  ./bin/clang_host_vector_add
-  ./bin/stream_events
-  ./bin/cuda_graph ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/stream_capture_dependencies_cpu
-  ./bin/stream_capture_to_graph_cpu
-  ./bin/stream_capture_to_graph_rtx ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/stream_capture_dependencies_resolver
-  ./bin/cuda_graph_clone ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/cuda_graph_child ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/cuda_graph_mutation
-  ./bin/cuda_graph_node_set_params
-  ./bin/cuda_graph_exec_kernel_params ./cuda/kernels/vector_add.sm_86.cubin \
-    ./cuda/kernels/legacy_argument_sizes.sm_86.cubin
-  ./bin/cuda_graph_kernel_node_params_gpu ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/cuda_graph_kernel_node_params_runtime_gpu ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/cuda_graph_exec_event_setters
-  ./bin/cuda_graph_node_enabled ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/cuda_profiler_control
-  ./bin/cuda_device_discovery_threads
-  ./bin/cuda_host_function ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/cuda_multihost_graph
-  sh ./tests/run_init_coordinator_host.sh
-  ./bin/graph_dot ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/library_streams
-  ./bin/async_memory
-  ./bin/memory_pools
-  ./bin/graph_memory
-  ./bin/fft
-  ./bin/cusparse_spmv
-  ./bin/cusparse_spmm
-  ./bin/cusparse_coo
-  ./bin/cusparse_spsv
-  ./bin/cusparse_legacy_gpu
-  ./bin/cusparse_csrgeam2_gpu
-  ./bin/cusparse_bsrmm_gpu
-  ./bin/cusparse_bsrsv2_gpu
-  ./bin/cusparse_bsrsv2_complex_gpu
-  ./bin/cusparse_bsrsm2_gpu
-  python3 ./tests/cusparse_bsrsm2_oracle.py
-  ./bin/cusparse_bsrsv2_oracle_test
-  python3 ./tests/cusparse_bsrsv2_complex_oracle.py
-  ./bin/cusparse_legacy_sort_gpu
-  ./bin/cusparse_legacy_csr_sort_gpu
-  ./bin/cusparse_spsm_gpu
-  ./bin/cusparse_sddmm_gpu
-  ./bin/cusparse_spgemm
-  ./bin/cusolver_cholesky
-  ./bin/cusolver_cholesky_batched_gpu
-  ./bin/cusolver_complex_cholesky_gpu
-  ./bin/cusolver_potri
-  ./bin/cusolver_lu
-  ./bin/cusolver_complex_lu_gpu
-  ./bin/cusolver_qr
-  ./bin/cusolver_xgeqrf_generic_gpu
-  ./bin/cusolver_complex_geqrf_gpu
-  ./bin/cusolver_complex_ungqr_gpu
-  ./bin/cusolver_complex_unmqr_gpu
-  ./bin/cusolver_complex_gesvd_gpu
-  ./bin/cusolver_sytrs_gpu
-  ./bin/cusolver_gesvdj_gpu
-  ./bin/cusolver_orgqr
-  ./bin/cusolver_ormqr
-  ./bin/curand_philox
-  ./bin/cublas_vectors
-  ./bin/cublas_vectors_double
-  ./bin/cublas_reductions
-  ./bin/cublas_reductions_double
-  ./bin/cublas_complex_dot_gpu
-  ./bin/cublas_complex_gemv_gpu
-  ./bin/cublas_gemv_strided_batched_gpu
-  ./bin/cublas_trsm_typed_gpu
-  ./bin/cublas_lu_batched_gpu
-  ./bin/cublas_dgemm_double_gpu
-  ./bin/cublas_complex_gemm_gpu
-  ./bin/fft_double
-  ./bin/fft_plan_many
-  ./bin/fft_xt_workarea
-  ./bin/cufft_library_metadata
-  ./bin/cufft_plan_many64_abi
-  ./bin/cufft_plan_many64_gpu
-  ./bin/cufft_rank3_cpu
-  ./bin/cufft_plan3d_abi
-  ./bin/cufft_plan3d_c2c_gpu
-  ./bin/cufft_plan3d_z2z_gpu
-  ./bin/cufft_plan3d_real_gpu
-  ./bin/cufft_rank3_real_cpu
-  ./bin/cufft_plan3d_real64_gpu
-  ./bin/cufft_plan3d_padded_gpu
-  ./bin/cufft_embedded_complex_gpu
-  ./bin/cufft_rank3_real64_cpu
-  ./bin/cufft_estimate_cpu
-  ./bin/cuda_kernel_trace_gpu ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/cupti_runtime_driver_join_gpu ./cuda/kernels/vector_add.sm_86.cubin
-  ./bin/cudnn_op_tensor
-  ./bin/cudnn_tensor_utilities
-  ./bin/cudnn_metadata
-  ./bin/cudnn_rnn_descriptor
-  ./bin/cudnn_rnn_lstm_f32_cuda
-  ./bin/cudnn_rnn_lstm_training_f32_cuda
-  ./bin/cudnn_reorder_filter_gpu
-  ./bin/cudnn_graph_cuda
-  ./bin/cudnn_spatial_transformer_gpu
-  ./bin/cudnn_runtime_error
-  ./bin/cudnn_gnn_agg_simple_cuda
-  ./bin/cudnn_gnn_mha_gat_cuda
-  ./bin/cudnn_gnn_mha_gat_backward_cuda
-  ./bin/cudnn_gnn_mha_gat_v2_cuda
-  ./bin/cudnn_gnn_mha_gat_v2_backward_cuda
-  ./bin/cudnn_attn_f32_gpu_regression
-  ./bin/cudnn_mha_training_f32_gpu_regression
-  ./bin/cudnn_mha_training_projected_f32_gpu_regression
-  ./bin/cudnn_b2b_causal_conv1d_gpu
-  ./bin/cudnn_fft_causal_conv1d_gpu
-  ./bin/cudnn_fft_causal_conv1d_backward_gpu
-  ./bin/cudnn_longfft_causal_conv1d_size_query
-  ./bin/cudnn_longfft_causal_conv1d_gpu
-  ./bin/cudnn_legacy_fusedops_bn_finalize_gpu
-  ./bin/cudnn_rnn_tanh_f32_cuda
-  ./bin/cudnn_rnn_tanh_training_f32_cuda
-  ./bin/cudnn_gnn_agg_maxmin_cuda
-  ./bin/cudnn_ctc_gpu_regression
-  ./bin/cudnn_causal_conv1d_gpu_regression
-  ./bin/cudnn_causal_conv1d_nwh_gpu_regression
-  ./bin/cudnn_seq_data
-  ./bin/cudnn_error_callback
-  ./bin/cudnn_transform_tensor
-  ./bin/cudnn_transform_tensor_ex
-  ./bin/cudnn_derive_filter_regression
-  ./bin/cudnn_folded_conv_backward_data_probe
-  ./bin/cudnn_conv2d_backward_fft_gpu
-  ./bin/cudnn_im2col
-  ./bin/cudnn_normalization
-  ./bin/cudnn_lrn_reference
-  ./bin/cudnn_divnorm_cpu_oracle
-  ./bin/cudnn_divnorm_gpu > cudnn_divnorm_gpu.log
-  python3 ./tests/check-cudnn-divnorm-gpu.py < cudnn_divnorm_gpu.log
-  ./bin/cudnn_reduce
-  ./bin/cudnn_reduce_half_float
-  ./bin/cudnn_dropout
-  ./bin/cudnn_batchnorm_ex
-  ./bin/cudnn_batchnorm_training_mixed_gpu
-  ./bin/cudnn_batchnorm_inference_mixed_gpu
-  ./bin/cudnn_convolution_bias_activation
-  ./bin/host_register ./cuda/kernels/vector_add.sm_86.cubin
-
-Each executable has an @loader_path runpath to the libraries in ./bin.
-The cuBLAS, cuDNN, cuFFT, cuSPARSE and cuSOLVER libraries find their default
-fixtures relative to the installed libraries. NVK_CUFFT_CUBIN,
-NVK_CUSPARSE_SPMV_CUBIN, NVK_CUSPARSE_SPMM_CUBIN, NVK_CUSOLVER_CUBIN,
-NVK_CUSOLVER_LU_CUBIN and NVK_CUSOLVER_COMPLEX_GESVD_CUBIN override their
-respective image paths. Set NVK_CUSOLVER_CUBIN, NVK_CUSOLVER_LU_CUBIN and
-NVK_CUSOLVER_COMPLEX_GESVD_CUBIN explicitly when running SDK workspace tests.
-The driver library opens the NVK ICD directly. Selection priority is an
-explicit ICD path passed to context creation, CUDA_VK_ICD_LIBRARY, the SDK's
-../renderer/libvulkan_nouveau.dylib when bundled, then
-/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib. Set CUDA_VK_ICD_LIBRARY to
-an absolute dylib path to select a renderer for that process. VK_DRIVER_FILES
-does not select this direct library lookup.
-Support for linked device calls using relocation type 58 depends on the exact
-native NVK renderer selected; the CUDA compatibility SDK does not implement
-that relocation itself.
-
-The Clang host-launch sample embeds the checked-in NVIDIA-generated fatbin and
-submits its kernel through the Runtime API. cuda/kernels/vector_add.clang.ptx
-is a separate PTX image generated from vector_add.cu for inspection; the sample
-uses the prebuilt cubin embedded in the fatbin. The package includes build
-scripts and sources, but no LLVM toolchain or NVIDIA .so files.
-
-Build one CUDA source into an executable
-
-The optional script compiles the supplied .cu device source with Clang/LLVM,
-links its sm_86 PTX using nvJitLink, wraps the cubin with NVIDIA nvFatbin, and
-builds a macOS host executable. It needs an LLVM build with NVPTX support plus
-compatible Linux x86_64 libnvJitLink.so.12 and libnvfatbin.so.12 files supplied
-by you. The SDK does not download or bundle those tools or libraries.
-
-  OUTPUT_DIR=$(mktemp -d)
-  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 \
-  NVK_CUDA_NVFATBIN=/path/to/libnvfatbin.so.12 \
-  CLANG=/path/to/llvm/bin/clang LLC=/path/to/llvm/bin/llc \
-  HOST_CLANG=clang++ \
-    ./cuda/kernels/build-cu-app.sh \
-    ./tests/clang_host_stub.cu "$OUTPUT_DIR/vector_add"
-
-To create a fatbin directly from an existing cubin, provide NVIDIA's
-libnvfatbin.so.12 to the small helper. The shared library remains external:
-
-  ./bin/make_nvfatbin /path/to/libnvfatbin.so.12 \
-    ./cuda/kernels/vector_add.sm_86.cubin \
-    "$OUTPUT_DIR/vector_add.sm_86.nvfatbin" vector_add
-
-For Driver and Runtime fatbin validation, generate plain, raw-LZ4 and
-Zstandard samples with make_module_fatbin. Set NVK_CUDA_NVJITLINK for the
-PTX-only sample. The GPU test checks guarded results for each loading path.
-
-  FIXTURES=$(mktemp -d)
-  ./bin/make_module_fatbin /path/to/libnvfatbin.so.12 \
-    ./cuda/kernels/vector_add.ptx ./cuda/kernels/vector_add.sm_86.cubin "$FIXTURES"
-  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 \
-    ./bin/module_fatbin_gpu all "$FIXTURES/ptx-only-size.fatbin"
-
-Link a native host application
-
-Use these headers with the matching libraries in ./bin. Keep the SDK at its
-final location before compiling, then embed that location as an rpath. For
-example:
-
-  clang++ -I/path/to/sdk/include app.cpp \
-    -L/path/to/sdk/bin -lcudart -lcublasLt -lcublas -lcuda \
-    -Wl,-rpath,/path/to/sdk/bin -o app
-
-The implementation supports one owner thread. Explicit streams queue kernels
-on one NVK compute queue and support event-based ordering and completion.
-Pinned host transfers, device copies and fills can be submitted on streams.
-Use an event or synchronize before accessing their results. Ordinary pageable
-host downloads complete before the call returns. cudaHostRegister page-locks
-ordinary host memory with the OS for Portable and ReadOnly use. HtoD uploads
-copy into backend staging before returning, while DtoH downloads complete
-before returning. External host-range mapping, Mapped and IoMemory registration
-are not supported. cudaHostGetDevicePointer
-returns a device address only for the SDK's own Vulkan-backed cudaHostAlloc
-buffers; it does not fabricate an alias for externally registered pointers.
-The cuFFT subset executes
-batched, contiguous FP32 and FP64 1D transforms on the GPU, including in-place real
-transforms with cuFFT padding. The cuBLAS subset provides FP32, FP16, and
-BF16 GEMM, including strided batches and `cublasGemmBatchedEx` device-pointer
-arrays. The pointer-array path supports FP32/FP16/BF16 inputs with FP32
-accumulation, FP32 output, host alpha/beta, and the default algorithm;
-`cublasSgemmBatched` shares its FP32 implementation. The caller supplies valid
-device-resident A/B/C arrays and non-overlapping C outputs. See
-`tests/cublas_gemm_batched_ex.c` and `cuda/kernels/cublaslt/README.md`.
-The cuBLAS subset also provides FP32 `cublasStrsmBatched` for left/right,
-upper/lower, N/T/C and unit/non-unit triangular solves. Its A/B pointer arrays
-remain device-resident and are consumed in the selected stream. See
-`tests/cublas_strsm_batched.c` and `cuda/kernels/cublas/README.md`.
-The cuDNN subset
-provides FP32/FP16/BF16 2D and 3D convolution forward, backward-data and
-backward-filter with FP32 accumulation, positive-stride data tensors and
-packed OIHW/OHWI or OIDHW/ODHWI filters. Legacy v7 queries select the
-implemented FMA algorithms. Find and FindEx measure them with GPU events, and
-FindEx overwrites the caller's destination tensor. Backward-bias performs FP32 reductions from
-FP32/FP16/BF16 input. It also provides FP32 softmax forward/backward for INSTANCE and
-CHANNEL modes, FP32/FP16/BF16 2D and 3D pooling forward/backward and FP32 rank-4 batch normalization inference and training with input and parameter gradients. The Backend API executes FP32/FP16/BF16 convolution, supports FP32 destinations
-from narrow convolution inputs, and provides mixed-storage pointwise operations,
-INT32 index generation and comparisons with packed predicates, binary selection,
-FP32 matrix multiplication, FP32/FP16/BF16 2D and 3D Resample pooling and batch normalization inference and training graphs. See tests/cudnn_graph.c for
-examples of batch broadcasting, pitched matrices and virtual intermediates.
-The kernel rebuild script verifies the sm_86 legacy pooling and Backend
-Resample PTX/cubin fixtures. From the SDK root, supply LLVM, NVIDIA's Linux
-nvJitLink library and the SDK's bundled `ptxjit` helper.
-
-  CLANG=/path/to/llvm/bin/clang LLC=/path/to/llvm/bin/llc \
-  PTXJIT="$PWD/bin/ptxjit" NVJITLINK=/path/to/libnvJitLink.so.12 \
-    ./cuda/kernels/cudnn/rebuild-pooling-f32.sh
-
-Pass `resample` to the same command to build the FP32, FP16 and BF16 Resample entries. The script
-checks the 168-byte legacy pooling, 200-byte 2D Resample and 240-byte 3D Resample parameter blocks, ELF64 CUDA
-ABI and sm_86 target, device symbols, and the pinned PTX/cubin hashes.
-The Runtime `cudaLaunchKernelExC` path accepts no launch attributes or
-`cudaLaunchAttributeIgnore`; other known attributes return not-supported, and
-unknown IDs/configuration errors are rejected. Function attributes are read
-from cubin metadata and can be unavailable when the image does not establish
-all requested values; Runtime `cudaFuncGetAttributes` may fail as a whole when
-a required field is missing. When the image lacks recorded ptxas options, the
-Driver cache-mode query returns CUDA_ERROR_NOT_SUPPORTED and the Runtime
-cacheModeCA field uses the SDK default of 0.
-
-The cuBLASLt library exports these 16 calls: `cublasLtCreate`,
-`cublasLtDestroy`, `cublasLtMatrixLayoutCreate`,
-`cublasLtMatrixLayoutDestroy`, `cublasLtMatrixLayoutSetAttribute`,
-`cublasLtMatrixLayoutGetAttribute`, `cublasLtMatmulDescCreate`,
-`cublasLtMatmulDescDestroy`, `cublasLtMatmulDescSetAttribute`,
-`cublasLtMatmulDescGetAttribute`, `cublasLtMatmulPreferenceCreate`,
-`cublasLtMatmulPreferenceDestroy`, `cublasLtMatmulPreferenceSetAttribute`,
-`cublasLtMatmulPreferenceGetAttribute`, `cublasLtMatmulAlgoGetHeuristic`, and
-`cublasLtMatmul`. Its GEMM path requires A/B to share FP32, FP16, or BF16 type;
-C/D share an output type matching A/B or FP32. It uses FP32 accumulation and
-host FP32 alpha/beta values. Supported layouts are 2D row-major or column-major
-with leading dimensions, strided batches and single/zero-stride input
-broadcast. Output batches cannot overlap; in-place C/D requires the same
-layout descriptor, and omitted Cdesc uses Ddesc. The supported operation uses
-the default epilogue and one zero-workspace heuristic algorithm. Other types,
-compute modes, epilogues, pointer modes, batch modes, and algorithms are not
-implemented. The cubin path can be overridden with
-`NVK_CUBLASLT_GEMM_CUBIN`.
-
-The operator graph guide in tests/ggml-graph/README.md includes an application
-that calls ggml_backend_graph_compute. Use bin/compile-cu-object with official
-CUDA headers, libdevice and the NVIDIA link and fatbin libraries to compile
-external .cu translation units to native macOS objects on this host.
-
-The command above runs the checked-in llama.cpp b12921 `scale.cu` FP32 cubin
-directly through the Driver API. It checks 10 input/layout/stride/tail cases,
-CPU-reference outputs, padding and guards. The `tests/llama-scale/` directory
-also contains the source rebuild and wrapper reproduction materials. During
-validation, the `ggml_cuda_op_scale` wrapper used real ggml tensors and
-`scale_bias` values: 10 FP32 cases matched exactly (maximum absolute error 0)
-and one 257-element BF16 case matched bit for bit. The wrapper test used the
-default launch branch, a non-default stream, strict PTX/binary-version queries
-(86/86 in 11 calls), `ggml-base`, and minimal context/device/PDL shims; it did
-not link the full CUDA backend. This is not end-to-end llama.cpp CUDA or model
-support. An unoptimized image with private stack use and text relocations
-failed; the cause has not been isolated. The included
-`tests/llama-scale/rebuild-scale.sh` rebuilds from the pinned upstream source
-and requires its source checkout, official CUDA 12.9 headers/libdevice and
-Linux compiler libraries, LLVM with NVPTX, plus the NVIDIA link/fatbin tools.
-
-The optional C++ example uses NVIDIA cuDNN Frontend v1.33.0 headers with
-cuDNN 9.28.1 and CUDA 12.9 headers, including CRT, CCCL and NVRTC headers.
-From the extracted SDK, set FRONTEND_INCLUDE, CUDNN_INCLUDE and CUDA_INCLUDE
-to those official include directories. Add -isystem for any separate CUDA
-component include directories, then build and run:
-
-  clang++ -std=c++17 -O2 tests/cudnn_frontend.cpp \
-    -isystem "$FRONTEND_INCLUDE" -isystem "$CUDNN_INCLUDE" -isystem "$CUDA_INCLUDE" \
-    -L"$PWD/bin" -lcudnn -lcudart -Wl,-rpath,@executable_path/bin -o frontend-example
-  ./frontend-example
-
-The official Frontend normalization example is included as
-`tests/cudnn_norm_frontend.cpp`. In the source checkout, supply the same
-official include directories through `CUDNN_FRONTEND_CPPFLAGS` and run:
-
-  make -C cuda test-cudnn-norm-frontend \
-    CUDNN_FRONTEND_CPPFLAGS="-isystem $FRONTEND_INCLUDE -isystem $CUDNN_INCLUDE -isystem $CUDA_INCLUDE"
-
-The official Frontend backward normalization example is included as
-`tests/cudnn_norm_backward_frontend.cpp`; build it with the same official
-include flags using `make -C cuda test-cudnn-norm-backward-frontend`.
-
-Run `bin/cudnn_sdpa` for the Backend SDPA forward and backward regression. The same source
-exercises NVIDIA Frontend with `-DNVK_TEST_FRONTEND` and the official
-headers, or through `make -C cuda test-cudnn-sdpa-frontend`.
-
-The version queries identify this SDK's reference ABIs. The bundled headers
-declare its supported entry points.
-
-Optional Numba 0.59.1 @cuda.jit compilation
-
-The SDK includes a limited libNVVM-compatible ABI adapter and the nvvm_compile
-worker. Numba's LLVM NVVM IR is compiled with a native LLVM 21.1.8 build that
-has NVPTX support, then the CUDA Driver linker uses NVIDIA nvJitLink 12.9.86
-to produce an sm_86 cubin. The SDK does not bundle LLVM, NVIDIA's official
-libdevice, nvJitLink, or Python packages. Use an isolated Python environment
-with Numba 0.59.1 and NumPy, and supply these external paths:
-
-- NVK_CUDA_LLVM_BIN: native LLVM 21.1.8 bin directory containing llvm-link, opt, and llc.
-- NVK_CUDA_LIBDEVICE: official CUDA libdevice.10.bc.
-- NVK_CUDA_NVJITLINK: compatible Linux x86_64 nvJitLink 12.9.86 library.
-- NVK_CUDA_PYTHON: Python executable from the environment containing Numba 0.59.1.
-
-From the extracted SDK directory, install Numba and run the mixed-type and
-explicit libdevice tests:
-
-  python3.9 -m venv .venv
-  .venv/bin/python -m pip install 'numba==0.59.1' 'numpy<1.27'
-  NVK_CUDA_LLVM_BIN="/path/to/llvm-21.1.8/bin" \
-  NVK_CUDA_LIBDEVICE="/path/to/cuda/nvvm/libdevice/libdevice.10.bc" \
-  NVK_CUDA_NVJITLINK="/path/to/libnvJitLink.so.12" \
-  NVK_CUDA_PYTHON="$PWD/.venv/bin/python" \
-    ./bin/numba-cuda-python tests/numba_jit.py --libdevice --nextafter
-
-That test compiles and launches Numba kernels, checks a mixed float32/int32/
-float64 CPU reference and guards, then exercises an explicit libdevice sin
-call. Run the NVVM ABI smoke test with the same official libdevice file:
-
-  NVK_CUDA_LLVM_BIN=/path/to/llvm/bin \
-    ./bin/nvvm_abi --libdevice /path/to/cuda/nvvm/libdevice/libdevice.10.bc
-
-Optional NVRTC compile and launch
-
-The SDK provides a limited NVRTC-compatible ABI adapter. It loads the matching
-official NVIDIA CUDA 12.9.86 Linux x86_64 NVRTC and builtins libraries from a
-private user cache; those vendor binaries are not part of the SDK archive.
-Populate or verify that cache with:
-
-  ./bin/cache-nvrtc
-  ./bin/cache-nvrtc --verify
-
-The default cache is ~/Library/Caches/GeekAudio/NVK-CUDA/nvrtc-12.9.86.
-The helper verifies the official wheel SHA-256 and each extracted library,
-header and license. To use an already downloaded wheel or another cache path:
-
-  ./bin/cache-nvrtc \
-    --wheel /path/to/nvidia_cuda_nvrtc_cu12-12.9.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl
-  ./bin/cache-nvrtc --cache-dir /path/to/nvrtc-12.9.86 --verify
-
-For a custom compiler cache, set NVK_CUDA_LIBNVRTC and NVK_CUDA_NVRTC_BUILTINS
-to the absolute paths of the matching libnvrtc.so.12 and libnvrtc-builtins.so.12.9.
-The sm_86 CUBIN path loads the compiled image directly. Loading virtual PTX
-requires the external nvJitLink library selected by NVK_CUDA_NVJITLINK.
-
-The native smoke test exercises the NVRTC C ABI. The Numba test uses upstream
-Numba 0.59.1 to compile CUDA C++ to PTX, load it through the Driver API, launch
-on a stream, and check the result and guards. Run it through the existing
-Numba wrapper, which creates a temporary CUDA_HOME alias for the SDK NVRTC
-library:
-
-  NVK_CUDA_LLVM_BIN="/path/to/llvm-21.1.8/bin" \
-  NVK_CUDA_LIBDEVICE="/path/to/libdevice.10.bc" \
-  NVK_CUDA_NVJITLINK="/path/to/libnvJitLink.so.12" \
-  NVK_CUDA_PYTHON="$PWD/.venv/bin/python" \
-    ./bin/numba-cuda-python tests/numba_nvrtc.py
-
-Optional NVRTC device LTO and nvJitLink API
-
-The SDK also provides limited local nvJitLink API wrappers. They load the
-matching NVIDIA CUDA 12.9.86 Linux x86_64 library from a private user cache
-through a sibling worker; the vendor library is not bundled. Populate or
-verify its cache with:
-
-  ./bin/cache-nvjitlink
-  ./bin/cache-nvjitlink --verify
-
-Check NVRTC architecture queries and two-module device-LTO output without
-launching a GPU kernel:
-
-  ./bin/nvrtc_lto
-  ./bin/nvrtc_lto --emit-dir ./nvrtc-lto
-
-The second command writes `caller.ltoir` and `callee.ltoir`. The public
-nvJitLink client checks PTX linking, error logs, cubin execution and guards;
-pass the generated LTOIR directory to exercise LTO linking as well:
-
-  NVK_CUDA_NVJITLINK="$HOME/Library/Caches/GeekAudio/NVK-CUDA/nvJitLink-12.9.86/libnvJitLink.so.12" \
-    ./bin/nvjitlink_public
-  NVK_CUDA_NVJITLINK="$HOME/Library/Caches/GeekAudio/NVK-CUDA/nvJitLink-12.9.86/libnvJitLink.so.12" \
-    ./bin/nvjitlink_public --lto-dir ./nvrtc-lto
-
-To exercise the unmodified NVIDIA CUDA Samples v12.9 `jitLto.cpp` client,
-provide its source from a v12.9 checkout. The verifier checks the pinned
-source digest and all 4096 displayed FP32 results:
-
-  python3 tests/verify_jit_lto_sample.py /path/to/cuda-samples-v12.9/jitLto.cpp
-
-These vendor-dependent checks are opt-in and are not part of the default
-`make test` suite.
-
-To run the vector kernel through NVIDIA's original Linux x86_64 libNVVM,
-provide the CUDA 12.9.86 library separately. The isolated worker loads it
-through the SDK's ELF bridge. Select the virtual architecture before compiling
-the IR and verify the original PTX target before submitting it to nvJitLink:
-
-  NVK_CUDA_LIBNVVM=/path/to/libnvvm.so \
-  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 \
-    ./bin/nvvm_vector --arch compute_86 --expect-target sm_86
-
-The vendor compiler's default virtual sm_52 cubin is not accepted by the
-NVK renderers tested here. The type-58 R_CUDA_ABS47_34 external-call behavior
-depends on the selected renderer. Use --require-external-call to require that
-the external device function actually executes. To run Numba with NVIDIA's
-original compiler, reuse the external paths above and run both libdevice and
-nextafter checks:
-
-  NVK_CUDA_LIBNVVM=/path/to/libnvvm.so \
-  NVK_CUDA_LIBDEVICE=/path/to/libdevice.10.bc \
-  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 \
-    ./bin/numba-cuda-python tests/numba_jit.py --libdevice --nextafter
-
-The split PTX linker test loads and launches the composed module, and checks
-malformed input and bounded logs:
-
-  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/driver_link
-  env -u NVK_CUDA_NVJITLINK ./bin/driver_link --expect-no-compiler
-
-The separate `tests/numba_cuda.py` check still exercises Numba device arrays
-with a prebuilt vector-add cubin and does not need the LLVM or NVVM compile
-path. PTX module loading and driver linking need the separately supplied
-NVK_CUDA_NVJITLINK library; these optional paths do not bundle or install
-NVIDIA software.
-
+  shasum -a 256 -c SHA256SUMS
 EOF
 
+printf '\n' >> "$package_root/experiments/SDK-REGRESSION.txt"
 if [[ -n $RENDERER_ARCHIVE ]]; then
-    cat >> "$package_root/README.txt" <<'EOF'
+    cat >> "$package_root/experiments/SDK-REGRESSION.txt" <<'EOF'
 Optional bundled NullMoth 3.1 renderer and relocation type 58
 
 This package includes the official NullMoth v3.1 NVK renderer at
@@ -3736,7 +3165,7 @@ all 26 nextafter values matched bit for bit.
 
 EOF
 elif [[ -n $RENDERER_BUILD_DIR ]]; then
-    cat >> "$package_root/README.txt" <<EOF
+    cat >> "$package_root/experiments/SDK-REGRESSION.txt" <<EOF
 Self-built NVK renderer and hardware evidence
 
 This package contains a renderer built from $self_renderer_source_project at
@@ -3760,17 +3189,17 @@ $self_renderer_test_report_sha256.
 
 Select this renderer explicitly for an individual process:
 
-  CUDA_VK_ICD_LIBRARY="$PWD/renderer/libvulkan_nouveau.dylib" \\
+  CUDA_VK_ICD_LIBRARY="\$PWD/renderer/libvulkan_nouveau.dylib" \\
     ./bin/driver_link --require-external-call
 
 Recheck the bundled raw virtual sm_52 image and vendor NVVM target with your
 external NVIDIA libraries:
 
-  CUDA_VK_ICD_LIBRARY="$PWD/renderer/libvulkan_nouveau.dylib" \\
+  CUDA_VK_ICD_LIBRARY="\$PWD/renderer/libvulkan_nouveau.dylib" \\
   NVK_CUDA_LIBNVVM=/path/to/libnvvm.so \\
   NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 \\
     ./bin/nvvm_vector --expect-target sm_52
-  CUDA_VK_ICD_LIBRARY="$PWD/renderer/libvulkan_nouveau.dylib" \\
+  CUDA_VK_ICD_LIBRARY="\$PWD/renderer/libvulkan_nouveau.dylib" \\
     ./bin/vector_add ./renderer/tests/virtual52-sm86.cubin
 
 The SDK does not replace or install a machine-wide renderer. The test evidence
@@ -3779,7 +3208,7 @@ CUDA binary or API.
 
 EOF
 else
-    cat >> "$package_root/README.txt" <<'EOF'
+    cat >> "$package_root/experiments/SDK-REGRESSION.txt" <<'EOF'
 This system-only variant falls back to the installed ICD when no explicit path
 or CUDA_VK_ICD_LIBRARY override is set. Type-58 external-call support depends
 on the renderer selected by that process. A separately packaged SDK can bundle
@@ -3795,7 +3224,7 @@ for that process.
 EOF
 fi
 
-cat >> "$package_root/README.txt" <<'EOF'
+cat >> "$package_root/experiments/SDK-REGRESSION.txt" <<'EOF'
 
 Build and licensing
 

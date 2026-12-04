@@ -2,7 +2,8 @@
 
 [简体中文](#简体中文)
 
-Use the [porting guide](GPU-PORTING.md) for code changes and file selection.
+Use the [porting guide](GPU-PORTING.md) for inference-related GPU changes and
+file selection.
 Post a [GPU compatibility report](https://github.com/GeekAudio/Hackintosh-cuda/issues/new?template=gpu-port.yml)
 with the following hardware details and the highest completed test stage.
 

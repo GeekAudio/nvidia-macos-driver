@@ -4,9 +4,10 @@
 
 Hackintosh-cuda runs local large language models on NVIDIA GPUs under Intel
 x86-64 macOS. The inference release includes llama.cpp, the CUDA compatibility
-libraries it uses, and the NVK renderer. It is intended for local GGUF inference.
-Model training and fine-tuning are outside the release support scope. Training
-code and tests in the source tree are experimental.
+libraries it uses, and the NVK renderer. Development is focused on local GGUF
+inference, GPU compatibility, and performance. Training and fine-tuning are
+outside the project scope. Earlier framework and training experiments are
+documented in the [archive](cuda/experiments/README.md).
 
 ## GPU support
 
@@ -36,8 +37,9 @@ device check and rollback.
 ## 简体中文
 
 Hackintosh-cuda 用于在 Intel x86-64 macOS 上通过 NVIDIA 显卡部署本地大模型。
-推理发布包包含 llama.cpp、它调用的 CUDA 兼容库和 NVK 渲染器，仅支持本地
-GGUF 模型推理。模型训练和微调不在发布支持范围内，源码里的训练代码与测试仅供实验。
+推理发布包包含 llama.cpp、它调用的 CUDA 兼容库和 NVK 渲染器。开发仅推进本地
+GGUF 模型推理、显卡兼容和推理性能。项目不做模型训练和微调适配，
+历史框架及训练实验见[实验归档](cuda/experiments/README.md)。
 
 ### 显卡支持
 

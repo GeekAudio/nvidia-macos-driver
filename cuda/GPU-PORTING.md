@@ -2,7 +2,7 @@
 
 [简体中文](#简体中文)
 
-This guide applies to NVIDIA boards on Intel x86-64 macOS. Hackintosh-cuda uses the macOS kernel driver and NVK Vulkan renderer to execute CUDA kernels. See the [inference compatibility list](INFERENCE-COMPATIBILITY.md) for validated boards and workloads and the [evidence collection guide](GPU-EVIDENCE.md) for new board reports.
+This guide covers qualifying NVIDIA boards for local inference on Intel x86-64 macOS. Hackintosh-cuda uses the macOS kernel driver and NVK Vulkan renderer to execute CUDA kernels. See the [inference compatibility list](INFERENCE-COMPATIBILITY.md) for validated boards and workloads and the [evidence collection guide](GPU-EVIDENCE.md) for new board reports.
 
 ## Choose the porting scope
 
@@ -44,8 +44,8 @@ On Intel macOS, the [SDK NVRTC workflow](README.md#compile-cuda-c-at-runtime) ca
 1. **Driver and renderer.** Verify that the [macOS driver](https://github.com/GeekAudio/nvidia-macos-driver) initializes the board and that NVK enumerates the intended NVIDIA device with a compute queue, buffer device addresses and `VK_NVX_binary_import`. Record the macOS build, kernel driver revision and renderer revision. Check the [NVK patch](renderer/nvk-module-globals.patch) for module globals and architecture-dependent shared and local address setup. [Vulkan cubin import extension](https://docs.vulkan.org/refpages/latest/refpages/source/VK_NVX_binary_import.html)
 2. **Device identification.** Extend [`device_info.c`](device_info.c) with confirmed device IDs and compute capabilities. Check that both the Driver and Runtime report the actual capability, memory and launch limits. Use the same per-device target for module loading, JIT, linking and library selection. On a multi-GPU host, confirm that every test ran on the intended NVIDIA device.
 3. **Image loading and execution.** Check native ELF validation in [`cubin_elf.h`](cubin_elf.h), mixed image selection in [`fatbin_image.c`](fatbin_image.c), and target selection in [`ptx_loader.c`](ptx_loader.c), [`driver_link.c`](driver_link.c) and [`kernels/ptxjit.c`](kernels/ptxjit.c). Check Runtime fatbin registration and the [CUDA host-object compiler](kernels/compile-cu-object.sh) as well. Several paths currently assume `sm_86`. Test native cubins from disk and memory, compatible PTX, mixed fatbins and rejection of unsupported images. Check kernel arguments, device symbols and memory address spaces.
-4. **Libraries and workloads.** Rebuild or qualify the device images each library actually uses. Verify Runtime kernel launch, memory copies, stream and event ordering, and CUDA Graph capture and replay. Compare the claimed cuBLAS, cuBLASLt, cuFFT, cuRAND, cuSOLVER, cuSPARSE and cuDNN results with references. Record the operations, data types, layouts and tolerances tested. For application support, run its CUDA backend and record GPU device selection and offload, for example with [llama.cpp](tests/ggml-graph/README.md).
-5. **Package and regression.** Update kernel lookup, [build fixtures](Makefile), and [SDK packaging](README.md#package-a-relocatable-sdk) together. Verify the extracted package, its `VERSION` and `SHA256SUMS`, and the libraries and renderer it actually loads. Repeat the smoke tests on the target board and run regressions on previously verified hardware. Publish the tested board, macOS and driver combination with the measured coverage.
+4. **Inference libraries and workload.** Qualify the device images used by the inference backend. Verify memory copies, stream and event ordering, CUDA Graph capture and replay, and compare inference operators against references. Run [llama.cpp](tests/ggml-graph/README.md) with a full model. Record the GPU, layer offload, output and any throughput measurements.
+5. **Package and regression.** Update kernel lookup, [build fixtures](Makefile), and [inference packaging](README.md#build-an-inference-release) together. Verify the extracted package, its `VERSION` and `SHA256SUMS`, and the libraries and renderer it actually loads. Repeat the smoke tests on the target board and run regressions on previously verified hardware. Publish the tested board, macOS and driver combination with the measured coverage.
 
 ### First hardware test
 
@@ -63,7 +63,7 @@ cuda/build/vector_add --memory "$CUBIN"
 | --- | --- |
 | `make -C cuda probe` | The intended NVIDIA GPU appears with the expected `Compute capability` line. If initialization fails, inspect the driver, active renderer and compute features. If only the capability line is missing or wrong, inspect the PCI mapping. |
 | Both `vector_add` runs | Each prints `PASS vector_add` for 1, 64, 65 and 4099 elements with output values and guards checked. Errors before Vulkan import point to image selection or ELF validation. `vkCreateCuModuleNVX` errors point to the renderer import stage. Launch, synchronization or value failures warrant checking the kernel ABI and execution. |
-| Expanded suite | Run [device-global tests](tests/device_globals/README.md), `make -C cuda test-generic-address-spaces` and `make -C cuda test` after porting their fixtures and expected results. A test using a prebuilt image may still be exercising the original target. |
+| Expanded suite | Run [device-global tests](tests/device_globals/README.md), `make -C cuda test-generic-address-spaces` after porting their fixtures. Then run the full model with the CUDA backend. A test using a prebuilt image may still be exercising the original target. |
 
 In a community report, include the board and PCI IDs, macOS build, kernel driver and NVK revisions, SDK commit, compiler version, exact commands and target flags, image SHA-256, and the first failure or the measured results. Report compilation, module import, numerical execution, library coverage and application coverage as separate results. A GPU shown in System Information establishes board identification.
 
@@ -73,7 +73,7 @@ The RTX 4060 Ti is an Ada GPU with compute capability 8.9. Run the build command
 
 ## 简体中文
 
-本指南适用于 Intel x86-64 macOS 上的 NVIDIA 板卡。Hackintosh-cuda 通过 macOS 内核驱动和 NVK Vulkan 渲染器执行 CUDA kernel。已验证的板卡和工作负载见[推理兼容列表](INFERENCE-COMPATIBILITY.md)，新显卡测试和提交方法见[适配资料提取](GPU-EVIDENCE.md)。
+本指南用于在 Intel x86-64 macOS 上验证 NVIDIA 板卡的本地推理适配。Hackintosh-cuda 通过 macOS 内核驱动和 NVK Vulkan 渲染器执行 CUDA kernel。已验证的板卡和工作负载见[推理兼容列表](INFERENCE-COMPATIBILITY.md)，新显卡测试和提交方法见[适配资料提取](GPU-EVIDENCE.md)。
 
 ### 选择移植路线
 
@@ -99,10 +99,10 @@ The RTX 4060 Ti is an Ada GPU with compute capability 8.9. Run the build command
 1. **驱动和渲染器。** 记录 macOS 构建号、[内核驱动](https://github.com/GeekAudio/nvidia-macos-driver)和 NVK 版本。确认 NVK 枚举到目标 NVIDIA 设备，并提供计算队列、buffer device address 和 `VK_NVX_binary_import`。查阅 [NVK 补丁](renderer/nvk-module-globals.patch)中的模块全局变量和共享、局部地址空间设置。
 2. **设备识别。** 在 [`device_info.c`](device_info.c) 中加入已核验的设备 ID 和计算能力，检查 Driver 和 Runtime 报告的能力、显存及启动限制。让模块加载、JIT、链接和库选择基于同一个设备目标。多显卡机器要核对每项测试实际使用的 GPU。
 3. **镜像加载与运行。** 检查 [cubin ELF](cubin_elf.h)、[fatbin](fatbin_image.c)、[PTX 加载](ptx_loader.c)、[Driver 链接](driver_link.c)、[nvJitLink 工具](kernels/ptxjit.c)、Runtime 注册和 [CUDA 对象编译器](kernels/compile-cu-object.sh)中的架构假设。验证 cubin 的文件和内存加载、PTX JIT、混合 fatbin 选择及不兼容镜像报错，检查内核参数和设备地址空间。
-4. **计算库和应用。** 重编或验证实际使用的库内核，检查 Runtime 启动、拷贝、流和事件顺序及 CUDA Graph。逐库比较 cuBLAS、cuBLASLt、cuFFT、cuRAND、cuSOLVER、cuSPARSE、cuDNN 的结果，记录算子、精度、布局和容差。验证应用时保留 CUDA 后端和 GPU 卸载日志，例如 [llama.cpp](tests/ggml-graph/README.md)。
-5. **安装包和回归。** 同步更新镜像查找、[构建测试](Makefile)和[打包流程](README.md#package-a-relocatable-sdk)。核对解包后的 `VERSION`、`SHA256SUMS` 和实际载入的库、渲染器。在新板卡上复测，并在已有支持板卡上做回归。公布实际通过测试的板卡、macOS、驱动组合和覆盖范围。
+4. **推理库和应用。** 验证推理后端实际使用的内核、拷贝、流和事件顺序及 CUDA Graph，并将算子结果与参考值对比。用 [llama.cpp](tests/ggml-graph/README.md) 跑完整模型，记录 CUDA 设备、GPU 卸载层数和输出，以及实际测得的吞吐。
+5. **安装包和回归。** 同步更新镜像查找、[构建测试](Makefile)和[推理打包流程](README.md#build-an-inference-release)。核对解包后的 `VERSION`、`SHA256SUMS` 和实际载入的库、渲染器。在新板卡上复测，并在已有支持板卡上做回归。公布实际通过测试的板卡、macOS、驱动组合和覆盖范围。
 
-按[首次真机测试](#first-hardware-test)运行命令，指定与编译相同的 `TARGET`。设备初始化失败时先查驱动、渲染器和计算特性。仅缺 `Compute capability` 或能力值有误时查 PCI 映射。加载在 Vulkan 导入前失败时查 ELF 和镜像选择，`vkCreateCuModuleNVX` 失败时查 NVK 导入。两种加载方式各应通过 1、64、65、4099 个元素的计算结果和边界检查。完成测试镜像适配后，再跑设备全局变量、共享及局部地址空间和完整回归。
+按[首次真机测试](#first-hardware-test)运行命令，指定与编译相同的 `TARGET`。设备初始化失败时先查驱动、渲染器和计算特性。仅缺 `Compute capability` 或能力值有误时查 PCI 映射。加载在 Vulkan 导入前失败时查 ELF 和镜像选择，`vkCreateCuModuleNVX` 失败时查 NVK 导入。两种加载方式各应通过 1、64、65、4099 个元素的计算结果和边界检查。完成测试镜像适配后，再验证设备全局变量、共享及局部地址空间，以及整模型推理。
 
 社区报告应附板卡及 PCI ID、macOS 构建号、驱动和 NVK 版本、SDK 提交、编译器版本、复现命令、目标参数、镜像 SHA-256，以及第一个错误或实际数值。分别记录编译、导入、真机运算、库和应用结果。系统信息可用于核对板卡身份。
 

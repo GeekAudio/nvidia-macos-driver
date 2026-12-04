@@ -36,6 +36,9 @@ to the Driver probe. This tests lookup by name before function resolution,
 address and size queries, partial writes, copies from constant memory, and
 cleanup when the module unloads.
 
+Use `--library-address-api` to run the same checks through CUDA 12
+`cuLibraryLoadData`, `cuLibraryGetGlobal`, and `cuLibraryUnload`.
+
 `runtime_device_globals.cu` checks compiler-generated host registration,
 symbol addresses and sizes, synchronous and asynchronous copies with nonzero
 offsets, stream ordering, and kernel access. Configure the CUDA 12.9 headers,

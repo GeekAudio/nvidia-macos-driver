@@ -278,6 +278,14 @@ for standalone PTX file and memory checks. The Driver linker also accepts PTX
 and cubin inputs through `cuLinkAddData` and `cuLinkAddFile`. Load the linked
 image before releasing the state with `cuLinkDestroy`.
 
+`cuLibraryLoadData` and `cuLibraryLoadFromFile` accept the same supported
+code formats without a current context. A `CUlibrary` owns the imported modules.
+`cuLibraryGetKernel` returns a library-owned handle, and `cuKernelGetFunction`
+resolves it to a function in the current context. The default loading mode is
+`LAZY`. Set `CUDA_MODULE_LOADING=EAGER` before using the Driver's loading APIs
+to import libraries into existing and newly created contexts. Run both modes
+with the public [Driver library fixture](tests/driver_library.c).
+
 To rebuild the optional PTX fixture and run both loading paths:
 
 ```sh

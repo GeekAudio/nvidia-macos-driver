@@ -47,6 +47,21 @@ typedef enum CUjitInputType_enum {
     CU_JIT_INPUT_NVVM = 5,
     CU_JIT_NUM_INPUT_TYPES = 6
 } CUjitInputType;
+typedef enum CUlibraryOption_enum {
+    CU_LIBRARY_HOST_UNIVERSAL_FUNCTION_AND_DATA_TABLE = 0,
+    CU_LIBRARY_BINARY_IS_PRESERVED = 1,
+    CU_LIBRARY_NUM_OPTIONS = 2
+} CUlibraryOption;
+typedef struct CUlibraryHostUniversalFunctionAndDataTable_st {
+    void *functionTable;
+    size_t functionWindowSize;
+    void *dataTable;
+    size_t dataWindowSize;
+} CUlibraryHostUniversalFunctionAndDataTable;
+typedef enum CUmoduleLoadingMode_enum {
+    CU_MODULE_EAGER_LOADING = 0x1,
+    CU_MODULE_LAZY_LOADING = 0x2
+} CUmoduleLoadingMode;
 typedef enum CUjit_target_enum {
     CU_TARGET_COMPUTE_86 = 86
 } CUjit_target;
@@ -60,6 +75,7 @@ typedef struct CUuuid_st {
 typedef struct CUctx_st *CUcontext;
 typedef struct CUgreenCtx_st *CUgreenCtx;
 typedef struct CUmod_st *CUmodule;
+typedef struct CUlib_st *CUlibrary;
 typedef struct CUfunc_st *CUfunction;
 typedef struct CUkern_st *CUkernel;
 typedef struct CUarray_st *CUarray;
@@ -542,6 +558,7 @@ enum {
     CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED = 713,
     CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE = 708,
     CUDA_ERROR_CONTEXT_IS_DESTROYED = 709,
+    CUDA_ERROR_NOT_PERMITTED = 800,
     CUDA_ERROR_NOT_SUPPORTED = 801,
     CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED = 900,
     CUDA_ERROR_STREAM_CAPTURE_INVALIDATED = 901,
@@ -882,8 +899,34 @@ CUresult nvkCuMemcpy3DPreflight(CUstream stream,
                                 size_t bytes,
                                 int asynchronous);
 CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *name);
+CUresult cuModuleGetLoadingMode(CUmoduleLoadingMode *mode);
 CUresult cuModuleGetGlobal_v2(CUdeviceptr *address, size_t *size,
                                CUmodule module, const char *name);
+CUresult cuLibraryLoadData(CUlibrary *library, const void *code,
+                           CUjit_option *jit_options, void **jit_option_values,
+                           unsigned int num_jit_options,
+                           CUlibraryOption *library_options, void **library_option_values,
+                           unsigned int num_library_options);
+CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *file_name,
+                               CUjit_option *jit_options, void **jit_option_values,
+                               unsigned int num_jit_options,
+                               CUlibraryOption *library_options, void **library_option_values,
+                               unsigned int num_library_options);
+CUresult cuLibraryUnload(CUlibrary library);
+CUresult cuLibraryGetKernel(CUkernel *kernel, CUlibrary library, const char *name);
+CUresult cuLibraryGetKernelCount(unsigned int *count, CUlibrary library);
+CUresult cuLibraryEnumerateKernels(CUkernel *kernels, unsigned int num_kernels,
+                                   CUlibrary library);
+CUresult cuLibraryGetModule(CUmodule *module, CUlibrary library);
+CUresult cuLibraryGetGlobal(CUdeviceptr *address, size_t *size,
+                            CUlibrary library, const char *name);
+CUresult cuKernelGetFunction(CUfunction *function, CUkernel kernel);
+CUresult cuKernelGetName(const char **name, CUkernel kernel);
+CUresult cuKernelGetLibrary(CUlibrary *library, CUkernel kernel);
+CUresult cuKernelGetParamInfo(CUkernel kernel, size_t param_index,
+                              size_t *param_offset, size_t *param_size);
+CUresult cuKernelGetAttribute(int *value, CUfunction_attribute attribute,
+                              CUkernel kernel, CUdevice device);
 CUresult cuFuncSetAttribute(CUfunction function, CUfunction_attribute attribute, int value);
 CUresult cuFuncGetAttribute(int *value,
                             CUfunction_attribute attribute,

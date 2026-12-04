@@ -166,7 +166,7 @@ DNN_LEGACY_TESTS += $(OUT)/cudnn_reorder_filter_gpu
 DNN_LEGACY_TESTS += $(OUT)/cudnn_causal_conv1d_gpu_regression $(OUT)/cudnn_causal_conv1d_nwh_gpu_regression
 WARNINGS = -Wall -Wextra -Werror
 LOCAL_LINK = -L"$(OUT)" -Wl,-rpath,@loader_path
-DRIVER_SOURCES = driver_state_lock.c backend.c va_guard.c context_thread_state.c cuda_subset.c context_local_storage.c cuda_user_object.c cuda_graph.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c driver_entrypoints.c driver_copy3d.c
+DRIVER_SOURCES = driver_state_lock.c backend.c va_guard.c context_thread_state.c cuda_subset.c context_local_storage.c cuda_user_object.c cuda_graph.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c driver_library.c cubin_entries.c driver_entrypoints.c driver_copy3d.c
 RUNTIME_SOURCES = runtime_api.c runtime_user_object.c runtime_entrypoints.c runtime_launch.c runtime_pci.c runtime_pitched_alloc.c runtime_copy2d.c runtime_capabilities.c runtime_host_register.c runtime_occupancy.c runtime_memory_pool.c
 ELF_HOST = ../dlss/elfhost.c ../dlss/lnxlibc.c
 ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
@@ -230,13 +230,13 @@ all: $(OUT)/cudnn_rnn_dynamic_f32_cuda
 all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $(OUT)/device_va_guard
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
 all: $(OUT)/graph_memory $(OUT)/memory_pools $(OUT)/device_max_allocation_size $(OUT)/cusparse_spmv $(OUT)/cusparse_spmm $(OUT)/cusolver_cholesky $(OUT)/cusolver_lu $(OUT)/device_reset $(OUT)/cuda_graph
-all: $(OUT)/make_module_fatbin $(OUT)/module_fatbin_gpu
+all: $(OUT)/make_module_fatbin $(OUT)/module_fatbin_gpu $(OUT)/driver_library
 all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublas_gemm_batched_ex $(OUT)/cublas_strsm_batched $(OUT)/cublas_geqrf_batched_gpu $(OUT)/cublas_gels_batched_gpu $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_activation $(OUT)/cudnn_batchnorm $(OUT)/cudnn_graph $(OUT)/cudnn_pooling $(OUT)/cudnn_norm $(OUT)/cudnn_norm_backward $(OUT)/cudnn_sdpa $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/legacy_argument_sizes $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin $(OUT)/host_register $(OUT)/driver_proc_address $(OUT)/nvrtc_compile_run $(NVRTC_WORKER) $(NVJITLINK_WORKER) $(OUT)/nvrtc_lto $(OUT)/nvjitlink_public
 
 $(OUT):
 	mkdir -p "$@"
 
-$(LIB): Makefile $(DRIVER_SOURCES) $(ZSTD_SOURCES) $(ZSTD_HEADERS) driver_state_lock.h backend.h va_guard.h context_thread_state.h cuda_subset.h cuda_user_object.h cuda_graph_internal.h driver_link_internal.h cubin_elf.h ptx_loader.h fatbin_image.h runtime_internal.h init_coordinator.h include/cuda_runtime_api.h | $(OUT)
+$(LIB): Makefile $(DRIVER_SOURCES) $(ZSTD_SOURCES) $(ZSTD_HEADERS) driver_state_lock.h backend.h va_guard.h context_thread_state.h cuda_subset.h cuda_user_object.h cuda_graph_internal.h driver_link_internal.h driver_library_internal.h cubin_elf.h cubin_entries.h ptx_loader.h fatbin_image.h module_image_internal.h runtime_internal.h init_coordinator.h include/cuda_runtime_api.h | $(OUT)
 	$(CC) $(CPPFLAGS) -I"$(VULKAN_HEADERS)" $(CFLAGS) -std=c11 $(WARNINGS) -DZSTD_DISABLE_ASM \
 	    -dynamiclib -Wl,-install_name,@rpath/libcuda_nvk.dylib \
 	    '-Wl,-exported_symbol,_cu[A-Z]*' '-Wl,-exported_symbol,_nvkCuModuleLoadCubin' \
@@ -1265,6 +1265,10 @@ $(OUT)/module_fatbin_gpu: tests/module_fatbin_gpu.c include/cuda.h include/cuda_
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
+$(OUT)/driver_library: tests/driver_library.c include/cuda.h cuda_subset.h $(LIB)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcuda_nvk $(LDFLAGS) -o "$@"
+
 probe: $(VECTOR)
 	"$(VECTOR)" --probe
 
@@ -1282,6 +1286,8 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap test-init-coordinator-ho
 test: test-cusolver-host-registry-threads test-cusparse-host-threads test-cublaslt-registry-host test-cublas-threading-host
 	"$(OUT)/device_reset" "$(KERNEL)"
 	"$(OUT)/driver_proc_address" "$(KERNEL)"
+	"$(OUT)/driver_library" "$(KERNEL)" --lazy
+	"$(OUT)/driver_library" "$(KERNEL)" --eager --file
 	"$(OUT)/cuda_profiler_control"
 	"$(OUT)/cuda_device_discovery_threads"
 	"$(OUT)/cuda_host_function" "$(KERNEL)"

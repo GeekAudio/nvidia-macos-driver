@@ -85,7 +85,14 @@ static int check_values(const unsigned int *actual, unsigned int writable,
 typedef CUresult (*get_global_fn)(CUdeviceptr *, size_t *, CUmodule,
                                   const char *);
 
-static int check_global_addresses(CUmodule module, CUdeviceptr output,
+static CUresult query_global(get_global_fn get_global, CUmodule module, CUlibrary library,
+                             CUdeviceptr *address, size_t *size, const char *name)
+{
+    return library ? cuLibraryGetGlobal(address, size, library, name)
+                   : get_global(address, size, module, name);
+}
+
+static int check_global_addresses(CUmodule module, CUlibrary library, CUdeviceptr output,
                                   CUdeviceptr *writable, unsigned *initial)
 {
     void *entrypoint = NULL;
@@ -99,18 +106,18 @@ static int check_global_addresses(CUmodule module, CUdeviceptr output,
     get_global_fn get_global = (get_global_fn)entrypoint;
 
     size_t size = 0;
-    DRIVER_CHECK(get_global(NULL, &size, module, "writable_value"));
+    DRIVER_CHECK(query_global(get_global, module, library, NULL, &size, "writable_value"));
     if (size != sizeof(uint32_t))
         return 0;
-    DRIVER_CHECK(get_global(writable, NULL, module, "writable_value"));
+    DRIVER_CHECK(query_global(get_global, module, library, writable, NULL, "writable_value"));
     CUdeviceptr constant = 0;
-    DRIVER_CHECK(get_global(&constant, &size, module, "constant_value"));
+    DRIVER_CHECK(query_global(get_global, module, library, &constant, &size, "constant_value"));
     if (!*writable || !constant || *writable == constant ||
         size != sizeof(uint32_t))
         return 0;
 
     CUdeviceptr missing = *writable;
-    if (get_global(&missing, &size, module, "missing_symbol") !=
+    if (query_global(get_global, module, library, &missing, &size, "missing_symbol") !=
             CUDA_ERROR_NOT_FOUND ||
         missing != *writable || size != sizeof(uint32_t)) {
         fputs("missing symbol lookup changed an output or returned the wrong status\n", stderr);
@@ -146,8 +153,10 @@ cleanup:
 
 int main(int argc, char **argv)
 {
-    if (argc < 2 || argc > 3 || (argc == 3 && strcmp(argv[2], "--address-api"))) {
-        fprintf(stderr, "usage: driver_device_globals <device_globals.sm_86.cubin> [--address-api]\n");
+    const int library_mode = argc == 3 && strcmp(argv[2], "--library-address-api") == 0;
+    if (argc < 2 || argc > 3 || (argc == 3 && !library_mode && strcmp(argv[2], "--address-api"))) {
+        fprintf(stderr, "usage: driver_device_globals <device_globals.sm_86.cubin> "
+                        "[--address-api|--library-address-api]\n");
         return 2;
     }
 
@@ -156,6 +165,7 @@ int main(int argc, char **argv)
     CUdevice device = 0;
     CUcontext context = NULL;
     CUmodule module = NULL;
+    CUlibrary library = NULL;
     CUfunction function = NULL;
     CUdeviceptr device_output = 0;
     CUdeviceptr writable = 0;
@@ -167,10 +177,16 @@ int main(int argc, char **argv)
 
     DRIVER_CHECK(cuInit(0));
     DRIVER_CHECK(cuDeviceGet(&device, 0));
+    if (library_mode)
+        DRIVER_CHECK(cuLibraryLoadData(&library, cubin, NULL, NULL, 0, NULL, NULL, 0));
     DRIVER_CHECK(cuCtxCreate_v2(&context, 0, device));
-    DRIVER_CHECK(cuModuleLoadData(&module, cubin));
+    if (library)
+        DRIVER_CHECK(cuLibraryGetModule(&module, library));
+    else
+        DRIVER_CHECK(cuModuleLoadData(&module, cubin));
     DRIVER_CHECK(cuMemAlloc_v2(&device_output, 3 * sizeof(unsigned int)));
-    if (argc == 3 && !check_global_addresses(module, device_output, &writable, &initial)) {
+    if (argc == 3 &&
+        !check_global_addresses(module, library, device_output, &writable, &initial)) {
         fputs("Driver global address and copy checks failed\n", stderr);
         goto cleanup;
     }
@@ -189,14 +205,22 @@ int main(int argc, char **argv)
     }
 
     if (writable) {
-        DRIVER_CHECK(cuModuleUnload(module));
+        if (library) {
+            DRIVER_CHECK(cuLibraryUnload(library));
+            library = NULL;
+        } else {
+            DRIVER_CHECK(cuModuleUnload(module));
+        }
         module = NULL;
         unsigned value = 0;
         if (cuMemcpyDtoH_v2(&value, writable, sizeof(value)) != CUDA_ERROR_INVALID_VALUE) {
             fputs("unloaded module still exposes its global storage\n", stderr);
             goto cleanup;
         }
-        puts("PASS Driver global addresses: writable and constant copies, partial writes, and module lifetime");
+        if (library_mode)
+            puts("PASS Driver library global addresses: writable and constant copies, partial writes, and unload");
+        else
+            puts("PASS Driver global addresses: writable and constant copies, partial writes, and module lifetime");
     }
     puts("PASS Driver cubin globals: initial data and persistent mutation across two launches");
     exit_status = EXIT_SUCCESS;
@@ -205,7 +229,10 @@ cleanup:
     if (device_output &&
         !report_cuda_error(cuMemFree_v2(device_output), "cuMemFree_v2"))
         exit_status = EXIT_FAILURE;
-    if (module &&
+    if (library &&
+        !report_cuda_error(cuLibraryUnload(library), "cuLibraryUnload"))
+        exit_status = EXIT_FAILURE;
+    if (module && !library &&
         !report_cuda_error(cuModuleUnload(module), "cuModuleUnload"))
         exit_status = EXIT_FAILURE;
     if (context &&

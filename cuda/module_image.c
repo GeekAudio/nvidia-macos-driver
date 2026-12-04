@@ -1,8 +1,12 @@
 #include "cuda_subset.h"
 
+#include "cubin_elf.h"
 #include "fatbin_image.h"
+#include "module_image_internal.h"
 #include "ptx_loader.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <mach/vm_map.h>
@@ -11,6 +15,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define NVK_CUBIN_MAX_SIZE (256u * 1024u * 1024u)
 #define NVK_PTX_MAX_SIZE (64u * 1024u * 1024u)
@@ -110,7 +116,27 @@ static CUresult copy_from_vm(mach_vm_address_t source,
     return CUDA_SUCCESS;
 }
 
-static CUresult derive_cubin_size(mach_vm_address_t source,
+static CUresult copy_cubin_image_bytes(const uint8_t *bounded_bytes,
+                                       mach_vm_address_t source,
+                                       uint64_t available,
+                                       uint64_t offset,
+                                       void *destination,
+                                       size_t size)
+{
+    uint64_t address;
+    if (offset > available || size > available - offset)
+        return CUDA_ERROR_INVALID_IMAGE;
+    if (bounded_bytes) {
+        memcpy(destination, bounded_bytes + (size_t)offset, size);
+        return CUDA_SUCCESS;
+    }
+    if (!add_u64(source, offset, &address))
+        return CUDA_ERROR_INVALID_IMAGE;
+    return copy_from_vm(address, destination, size);
+}
+
+static CUresult derive_cubin_size(const uint8_t *bounded_bytes,
+                                  mach_vm_address_t source,
                                   mach_vm_address_t region_end,
                                   uint8_t header[64],
                                   size_t *image_size)
@@ -134,7 +160,7 @@ static CUresult derive_cubin_size(mach_vm_address_t source,
 
     if (available < 64)
         return CUDA_ERROR_INVALID_IMAGE;
-    result = copy_from_vm(source, header, 64);
+    result = copy_cubin_image_bytes(bounded_bytes, source, available, 0, header, 64);
     if (result != CUDA_SUCCESS)
         return result;
     if (memcmp(header, "\x7f" "ELF", 4) != 0 || header[4] != 2 ||
@@ -173,16 +199,15 @@ static CUresult derive_cubin_size(mach_vm_address_t source,
     for (uint16_t index = 0; index < phnum; ++index) {
         uint64_t relative;
         uint64_t entry_offset;
-        uint64_t entry_address;
         uint64_t file_end;
         uint64_t offset;
         uint64_t file_size;
 
         if (!multiply_u64(index, phentsize, &relative) ||
-            !add_u64(phoff, relative, &entry_offset) ||
-            !add_u64(source, entry_offset, &entry_address))
+            !add_u64(phoff, relative, &entry_offset))
             return CUDA_ERROR_INVALID_IMAGE;
-        result = copy_from_vm(entry_address, entry, 56);
+        result = copy_cubin_image_bytes(bounded_bytes, source, available,
+                                        entry_offset, entry, 56);
         if (result != CUDA_SUCCESS)
             return CUDA_ERROR_INVALID_IMAGE;
         offset = read_u64_le(entry + 8);
@@ -196,17 +221,17 @@ static CUresult derive_cubin_size(mach_vm_address_t source,
 
     for (uint16_t index = 0; index < shnum; ++index) {
         uint64_t relative;
-        uint64_t entry_address;
+        uint64_t entry_offset;
         uint64_t offset;
         uint64_t section_size;
         uint64_t section_end;
         uint32_t section_type;
 
         if (!multiply_u64(index, shentsize, &relative) ||
-            !add_u64(shoff, relative, &entry_address) ||
-            !add_u64(source, entry_address, &entry_address))
+            !add_u64(shoff, relative, &entry_offset))
             return CUDA_ERROR_INVALID_IMAGE;
-        result = copy_from_vm(entry_address, entry, 64);
+        result = copy_cubin_image_bytes(bounded_bytes, source, available,
+                                        entry_offset, entry, 64);
         if (result != CUDA_SUCCESS)
             return CUDA_ERROR_INVALID_IMAGE;
         section_type = read_u32_le(entry + 4);
@@ -227,25 +252,44 @@ static CUresult derive_cubin_size(mach_vm_address_t source,
     return CUDA_SUCCESS;
 }
 
-static CUresult load_elf_image(CUmodule *module,
-                               mach_vm_address_t address,
-                               mach_vm_address_t region_end)
+static CUresult compile_ptx_to_cubin(const uint8_t *source,
+                                     size_t source_size,
+                                     uint32_t ptx_version,
+                                     char *error,
+                                     size_t error_size,
+                                     uint8_t **cubin_out,
+                                     size_t *cubin_size_out)
 {
-    uint8_t header[64];
-    uint8_t *image;
-    size_t image_size = 0;
-    CUresult result = derive_cubin_size(address, region_end, header, &image_size);
-    if (result != CUDA_SUCCESS)
-        return result;
+    uint8_t *cubin = NULL;
+    size_t cubin_size = 0;
 
-    image = malloc(image_size);
-    if (!image)
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    result = copy_from_vm(address, image, image_size);
-    if (result == CUDA_SUCCESS)
-        result = nvkCuModuleLoadCubin(module, image, image_size);
-    free(image);
-    return result;
+    if (!cubin_out || !cubin_size_out)
+        return CUDA_ERROR_INVALID_VALUE;
+    *cubin_out = NULL;
+    *cubin_size_out = 0;
+
+    int compile_result = nvk_ptx_compile_memory((const char *)source, source_size, ptx_version,
+                                                &cubin, &cubin_size, error, error_size);
+    if (compile_result == NVK_PTX_INVALID_SOURCE) {
+        free(cubin);
+        return CUDA_ERROR_INVALID_PTX;
+    }
+    if (compile_result == NVK_PTX_COMPILER_NOT_FOUND) {
+        free(cubin);
+        return CUDA_ERROR_JIT_COMPILER_NOT_FOUND;
+    }
+    if (compile_result != NVK_PTX_SUCCESS) {
+        free(cubin);
+        return CUDA_ERROR_UNKNOWN;
+    }
+
+    if (!cubin || cubin_size == 0 || cubin_size > NVK_CUBIN_MAX_SIZE) {
+        free(cubin);
+        return CUDA_ERROR_INVALID_IMAGE;
+    }
+    *cubin_out = cubin;
+    *cubin_size_out = cubin_size;
+    return CUDA_SUCCESS;
 }
 
 static CUresult compile_and_load_ptx(CUmodule *module, const uint8_t *source,
@@ -254,16 +298,12 @@ static CUresult compile_and_load_ptx(CUmodule *module, const uint8_t *source,
 {
     uint8_t *cubin = NULL;
     size_t cubin_size = 0;
-    int compile_result = nvk_ptx_compile_memory((const char *)source, source_size, ptx_version,
-                                                &cubin, &cubin_size, error, error_size);
-    if (compile_result == NVK_PTX_INVALID_SOURCE)
-        return CUDA_ERROR_INVALID_PTX;
-    if (compile_result == NVK_PTX_COMPILER_NOT_FOUND)
-        return CUDA_ERROR_JIT_COMPILER_NOT_FOUND;
-    if (compile_result != NVK_PTX_SUCCESS)
-        return CUDA_ERROR_UNKNOWN;
+    CUresult result = compile_ptx_to_cubin(source, source_size, ptx_version,
+                                           error, error_size, &cubin, &cubin_size);
+    if (result != CUDA_SUCCESS)
+        return result;
 
-    CUresult result = nvkCuModuleLoadCubin(module, cubin, cubin_size);
+    result = nvkCuModuleLoadCubin(module, cubin, cubin_size);
     free(cubin);
     return result;
 }
@@ -311,7 +351,8 @@ CUresult nvk_cu_module_load_fatbin_file_data(CUmodule *module, const void *data,
 }
 
 static CUresult select_fatbin_blob(mach_vm_address_t fatbin_address,
-                                   struct nvk_fatbin_module_image *image)
+                                   struct nvk_fatbin_module_image *image,
+                                   bool compact)
 {
     uint8_t header[CUDA_FATBIN_HEADER_SIZE];
     uint8_t *fatbin;
@@ -341,17 +382,32 @@ static CUresult select_fatbin_blob(mach_vm_address_t fatbin_address,
         result = select_fatbin(fatbin, (size_t)total_size, image);
         if (result == CUDA_SUCCESS && !image->storage) {
             image->storage = fatbin;
+            if (compact) {
+                mach_vm_address_t base = (mach_vm_address_t)(uintptr_t)fatbin;
+                mach_vm_address_t data = (mach_vm_address_t)(uintptr_t)image->data;
+                uint64_t offset;
+                if (data < base || (offset = data - base) > total_size ||
+                    image->size > total_size - offset) {
+                    image->storage = NULL;
+                    result = CUDA_ERROR_INVALID_IMAGE;
+                    goto done;
+                }
+                memmove(fatbin, image->data, image->size);
+                image->data = fatbin;
+            }
             return CUDA_SUCCESS;
         }
     } else {
         result = CUDA_ERROR_INVALID_IMAGE;
     }
+done:
     free(fatbin);
     return result;
 }
 
 static CUresult select_fatbin_wrapper(mach_vm_address_t wrapper_address,
-                                      struct nvk_fatbin_module_image *image)
+                                      struct nvk_fatbin_module_image *image,
+                                      bool compact)
 {
     struct FatbinWrapper64 wrapper;
     CUresult result;
@@ -366,13 +422,14 @@ static CUresult select_fatbin_wrapper(mach_vm_address_t wrapper_address,
     if (wrapper.data == 0)
         return CUDA_ERROR_INVALID_IMAGE;
 
-    return select_fatbin_blob((mach_vm_address_t)wrapper.data, image);
+    return select_fatbin_blob((mach_vm_address_t)wrapper.data, image, compact);
 }
 
 CUresult nvkCuSelectFatbinImage(const void *wrapper, struct nvk_fatbin_module_image *image)
 {
     *image = (struct nvk_fatbin_module_image){0};
-    CUresult result = select_fatbin_wrapper((mach_vm_address_t)(uintptr_t)wrapper, image);
+    CUresult result = select_fatbin_wrapper((mach_vm_address_t)(uintptr_t)wrapper,
+                                            image, false);
     if (result != CUDA_SUCCESS || image->data == image->storage)
         return result;
 
@@ -390,10 +447,10 @@ CUresult nvkCuSelectFatbinImage(const void *wrapper, struct nvk_fatbin_module_im
     return CUDA_SUCCESS;
 }
 
-static CUresult load_ptx_image(CUmodule *module,
-                               mach_vm_address_t address,
-                               mach_vm_address_t region_end,
-                               char *error, size_t error_size)
+static CUresult copy_ptx_source(mach_vm_address_t address,
+                                mach_vm_address_t region_end,
+                                uint8_t **source_out,
+                                size_t *source_size_out)
 {
     const uint64_t available = region_end - address;
     const size_t maximum = available > NVK_PTX_MAX_SIZE + 1u
@@ -404,6 +461,10 @@ static CUresult load_ptx_image(CUmodule *module,
     size_t source_size = 0;
     CUresult result = CUDA_ERROR_INVALID_IMAGE;
 
+    if (!source_out || !source_size_out)
+        return CUDA_ERROR_INVALID_VALUE;
+    *source_out = NULL;
+    *source_size_out = 0;
     if (maximum == 0)
         return CUDA_ERROR_INVALID_IMAGE;
     source = malloc(maximum);
@@ -434,20 +495,199 @@ static CUresult load_ptx_image(CUmodule *module,
         result = CUDA_ERROR_INVALID_IMAGE;
         goto done;
     }
-    result = compile_and_load_ptx(module, source, source_size, 0, error, error_size);
+    *source_out = source;
+    *source_size_out = source_size;
+    return CUDA_SUCCESS;
 
 done:
     free(source);
     return result;
 }
 
+static CUresult copy_cubin_image(const uint8_t *bounded_bytes,
+                                 mach_vm_address_t address,
+                                 mach_vm_address_t region_end,
+                                 uint8_t **cubin_out,
+                                 size_t *cubin_size_out)
+{
+    uint8_t header[64];
+    uint8_t *cubin;
+    size_t cubin_size = 0;
+    CUresult result;
+
+    if (!cubin_out || !cubin_size_out)
+        return CUDA_ERROR_INVALID_VALUE;
+    *cubin_out = NULL;
+    *cubin_size_out = 0;
+    result = derive_cubin_size(bounded_bytes, address, region_end, header, &cubin_size);
+    if (result != CUDA_SUCCESS)
+        return result;
+    cubin = malloc(cubin_size);
+    if (!cubin)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    if (bounded_bytes)
+        memcpy(cubin, bounded_bytes, cubin_size);
+    else {
+        result = copy_from_vm(address, cubin, cubin_size);
+        if (result != CUDA_SUCCESS) {
+            free(cubin);
+            return result;
+        }
+    }
+    if (!nvk_cubin_elf_is_sm86(cubin, cubin_size)) {
+        free(cubin);
+        return CUDA_ERROR_INVALID_IMAGE;
+    }
+    *cubin_out = cubin;
+    *cubin_size_out = cubin_size;
+    return CUDA_SUCCESS;
+}
+
+static CUresult copy_cubin_from_vm(mach_vm_address_t address,
+                                   mach_vm_address_t region_end,
+                                   uint8_t **cubin_out,
+                                   size_t *cubin_size_out)
+{
+    return copy_cubin_image(NULL, address, region_end, cubin_out, cubin_size_out);
+}
+
+static CUresult cubin_size_from_bytes(const uint8_t *bytes,
+                                      size_t bytes_size,
+                                      size_t *cubin_size_out)
+{
+    mach_vm_address_t address = (mach_vm_address_t)(uintptr_t)bytes;
+    mach_vm_address_t region_end;
+    uint8_t header[64];
+    size_t cubin_size = 0;
+    CUresult result;
+
+    if (!bytes || !cubin_size_out || bytes_size > UINT64_MAX - address)
+        return CUDA_ERROR_INVALID_IMAGE;
+    region_end = address + bytes_size;
+    result = derive_cubin_size(bytes, address, region_end, header, &cubin_size);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!nvk_cubin_elf_is_sm86(bytes, cubin_size))
+        return CUDA_ERROR_INVALID_IMAGE;
+    *cubin_size_out = cubin_size;
+    return CUDA_SUCCESS;
+}
+
+static CUresult copy_selected_cubin(struct nvk_fatbin_module_image *selected,
+                                    char *error,
+                                    size_t error_size,
+                                    uint8_t **cubin_out,
+                                    size_t *cubin_size_out)
+{
+    if (!selected || !selected->data || !cubin_out || !cubin_size_out)
+        return CUDA_ERROR_INVALID_VALUE;
+    *cubin_out = NULL;
+    *cubin_size_out = 0;
+
+    if (selected->kind == NVK_FATBIN_MODULE_PTX)
+        return compile_ptx_to_cubin(selected->data, selected->size,
+                                    selected->ptx_version, error, error_size,
+                                    cubin_out, cubin_size_out);
+    if (selected->kind != NVK_FATBIN_MODULE_CUBIN || selected->size == 0 ||
+        selected->size > NVK_CUBIN_MAX_SIZE)
+        return CUDA_ERROR_INVALID_IMAGE;
+
+    if (selected->storage && selected->data == selected->storage) {
+        *cubin_out = selected->storage;
+        *cubin_size_out = selected->size;
+        selected->storage = NULL;
+        return CUDA_SUCCESS;
+    }
+
+    uint8_t *cubin = malloc(selected->size);
+    if (!cubin)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    memcpy(cubin, selected->data, selected->size);
+    *cubin_out = cubin;
+    *cubin_size_out = selected->size;
+    return CUDA_SUCCESS;
+}
+
+static CUresult materialize_fatbin_at(mach_vm_address_t address,
+                                      bool wrapper,
+                                      char *error,
+                                      size_t error_size,
+                                      uint8_t **cubin_out,
+                                      size_t *cubin_size_out)
+{
+    struct nvk_fatbin_module_image selected = {0};
+    CUresult result = wrapper ? select_fatbin_wrapper(address, &selected, true)
+                              : select_fatbin_blob(address, &selected, true);
+    if (result == CUDA_SUCCESS)
+        result = copy_selected_cubin(&selected, error, error_size,
+                                     cubin_out, cubin_size_out);
+    free(selected.storage);
+    return result;
+}
+
+static CUresult materialize_ptx_at(mach_vm_address_t address,
+                                   mach_vm_address_t region_end,
+                                   char *error,
+                                   size_t error_size,
+                                   uint8_t **cubin_out,
+                                   size_t *cubin_size_out)
+{
+    uint8_t *source = NULL;
+    size_t source_size = 0;
+    CUresult result = copy_ptx_source(address, region_end, &source, &source_size);
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    result = compile_ptx_to_cubin(source, source_size, 0, error, error_size,
+                                  cubin_out, cubin_size_out);
+    free(source);
+    return result;
+}
+
+static CUresult materialize_module_image(const void *image,
+                                         char *error,
+                                         size_t error_size,
+                                         uint8_t **cubin_out,
+                                         size_t *cubin_size_out)
+{
+    mach_vm_address_t region_end;
+    mach_vm_address_t image_address = (mach_vm_address_t)(uintptr_t)image;
+    uint8_t magic[4];
+    CUresult result;
+
+    if (!cubin_out || !cubin_size_out)
+        return CUDA_ERROR_INVALID_VALUE;
+    *cubin_out = NULL;
+    *cubin_size_out = 0;
+    if (!image)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = readable_region_end(image, &region_end);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = copy_from_vm(image_address, magic, sizeof(magic));
+    if (result != CUDA_SUCCESS)
+        return result;
+
+    if (memcmp(magic, "\x7f" "ELF", sizeof(magic)) == 0)
+        return copy_cubin_from_vm(image_address, region_end, cubin_out, cubin_size_out);
+
+    const uint32_t image_magic = read_u32_le(magic);
+    if (image_magic == NVK_FATBIN_WRAPPER_MAGIC)
+        return materialize_fatbin_at(image_address, true, error, error_size,
+                                     cubin_out, cubin_size_out);
+    if (image_magic == CUDA_FATBIN_MAGIC)
+        return materialize_fatbin_at(image_address, false, error, error_size,
+                                     cubin_out, cubin_size_out);
+    return materialize_ptx_at(image_address, region_end, error, error_size,
+                              cubin_out, cubin_size_out);
+}
+
 static CUresult load_module_data(CUmodule *module, const void *image,
                                  char *error, size_t error_size)
 {
     CUcontext context = NULL;
-    mach_vm_address_t region_end;
-    mach_vm_address_t image_address = (mach_vm_address_t)(uintptr_t)image;
-    uint8_t magic[4];
+    uint8_t *cubin = NULL;
+    size_t cubin_size = 0;
     CUresult result;
 
     if (!module || !image)
@@ -458,27 +698,13 @@ static CUresult load_module_data(CUmodule *module, const void *image,
         return result;
     if (!context)
         return CUDA_ERROR_INVALID_CONTEXT;
-    result = readable_region_end(image, &region_end);
-    if (result != CUDA_SUCCESS)
-        return result;
-    result = copy_from_vm(image_address, magic, sizeof(magic));
-    if (result != CUDA_SUCCESS)
-        return result;
 
-    if (memcmp(magic, "\x7f" "ELF", sizeof(magic)) == 0)
-        return load_elf_image(module, image_address, region_end);
-    const uint32_t image_magic = read_u32_le(magic);
-    if (image_magic != NVK_FATBIN_WRAPPER_MAGIC && image_magic != CUDA_FATBIN_MAGIC)
-        return load_ptx_image(module, image_address, region_end, error, error_size);
-
-    struct nvk_fatbin_module_image selected = {0};
-    if (image_magic == NVK_FATBIN_WRAPPER_MAGIC)
-        result = select_fatbin_wrapper(image_address, &selected);
-    else
-        result = select_fatbin_blob(image_address, &selected);
+    result = materialize_module_image(image, error, error_size, &cubin, &cubin_size);
     if (result == CUDA_SUCCESS)
-        result = load_fatbin_image(module, &selected, error, error_size);
-    free(selected.storage);
+        result = nvkCuModuleLoadCubin(module, cubin, cubin_size);
+    free(cubin);
+    if (result != CUDA_SUCCESS)
+        *module = NULL;
     return result;
 }
 
@@ -488,13 +714,7 @@ CUresult cuModuleLoadData(CUmodule *module, const void *image)
     return load_module_data(module, image, error, sizeof(error));
 }
 
-struct jit_log {
-    char *buffer;
-    size_t capacity;
-    void **size_slot;
-};
-
-static void write_jit_log(const struct jit_log *log, const char *message)
+static void write_jit_log(const struct nvk_cuda_jit_log *log, const char *message)
 {
     if (!log->size_slot)
         return;
@@ -510,6 +730,83 @@ static void write_jit_log(const struct jit_log *log, const char *message)
     *log->size_slot = (void *)(uintptr_t)written;
 }
 
+static CUresult parse_jit_options(unsigned count,
+                                  CUjit_option *options,
+                                  void **values,
+                                  struct nvk_cuda_jit_log *info,
+                                  struct nvk_cuda_jit_log *error,
+                                  bool *verbose)
+{
+    unsigned int seen = 0;
+
+    if (!info || !error || !verbose || (count && (!options || !values)))
+        return CUDA_ERROR_INVALID_VALUE;
+    *info = (struct nvk_cuda_jit_log){0};
+    *error = (struct nvk_cuda_jit_log){0};
+    *verbose = false;
+
+    for (unsigned int i = 0; i < count; ++i) {
+        const CUjit_option option = options[i];
+        uintptr_t value = (uintptr_t)values[i];
+        switch (option) {
+        case CU_JIT_INFO_LOG_BUFFER:
+            info->buffer = values[i];
+            break;
+        case CU_JIT_ERROR_LOG_BUFFER:
+            error->buffer = values[i];
+            break;
+        case CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES:
+        case CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES: {
+            if (value > UINT_MAX)
+                return CUDA_ERROR_INVALID_VALUE;
+            struct nvk_cuda_jit_log *log = option == CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES
+                                               ? info : error;
+            log->size_slot = &values[i];
+            log->capacity = value;
+            break;
+        }
+        case CU_JIT_LOG_VERBOSE:
+            *verbose = value != 0;
+            break;
+        default:
+            return CUDA_ERROR_NOT_SUPPORTED;
+        }
+        unsigned int bit = 1u << option;
+        if (seen & bit)
+            return CUDA_ERROR_INVALID_VALUE;
+        seen |= bit;
+    }
+
+    if ((info->buffer && !info->size_slot) || (info->capacity && !info->buffer) ||
+        (error->buffer && !error->size_slot) || (error->capacity && !error->buffer))
+        return CUDA_ERROR_INVALID_VALUE;
+    return CUDA_SUCCESS;
+}
+
+CUresult nvk_cuda_parse_jit_logs(unsigned count,
+                                 CUjit_option *options,
+                                 void **values,
+                                 struct nvk_cuda_jit_logs *logs)
+{
+    if (!logs)
+        return CUDA_ERROR_INVALID_VALUE;
+    *logs = (struct nvk_cuda_jit_logs){0};
+    return parse_jit_options(count, options, values, &logs->info, &logs->error,
+                              &logs->verbose);
+}
+
+void nvk_cuda_write_jit_logs(struct nvk_cuda_jit_logs *logs, CUresult result)
+{
+    if (!logs)
+        return;
+    const char *message = logs->diagnostic;
+    if (result != CUDA_SUCCESS && !message[0])
+        (void)cuGetErrorString(result, &message);
+    write_jit_log(&logs->error, (result != CUDA_SUCCESS && message) ? message : "");
+    write_jit_log(&logs->info, (logs->verbose && result == CUDA_SUCCESS)
+                                  ? "Loaded CUDA module." : "");
+}
+
 CUresult cuModuleLoadDataEx(CUmodule *module,
                             const void *image,
                             unsigned int num_options,
@@ -521,49 +818,217 @@ CUresult cuModuleLoadDataEx(CUmodule *module,
     if (!module || !image || !options || !option_values)
         return CUDA_ERROR_INVALID_VALUE;
     *module = NULL;
-    struct jit_log info = {0}, error = {0};
-    unsigned int seen = 0;
-    bool verbose = false;
-    for (unsigned int i = 0; i < num_options; ++i) {
-        const CUjit_option option = options[i];
-        uintptr_t value = (uintptr_t)option_values[i];
-        switch (option) {
-        case CU_JIT_INFO_LOG_BUFFER:
-            info.buffer = option_values[i];
-            break;
-        case CU_JIT_ERROR_LOG_BUFFER:
-            error.buffer = option_values[i];
-            break;
-        case CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES:
-        case CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES: {
-            if (value > UINT_MAX)
-                return CUDA_ERROR_INVALID_VALUE;
-            struct jit_log *log = option == CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES
-                                      ? &info : &error;
-            log->size_slot = &option_values[i];
-            log->capacity = value;
-            break;
-        }
-        case CU_JIT_LOG_VERBOSE:
-            verbose = value != 0;
-            break;
-        default:
-            return CUDA_ERROR_NOT_SUPPORTED;
-        }
-        unsigned int bit = 1u << option;
-        if (seen & bit)
-            return CUDA_ERROR_INVALID_VALUE;
-        seen |= bit;
-    }
-    if ((info.buffer && !info.size_slot) || (info.capacity && !info.buffer) ||
-        (error.buffer && !error.size_slot) || (error.capacity && !error.buffer))
+    struct nvk_cuda_jit_logs logs = {0};
+    CUresult result = nvk_cuda_parse_jit_logs(num_options, options, option_values, &logs);
+    if (result != CUDA_SUCCESS)
+        return result;
+    result = load_module_data(module, image, logs.diagnostic, sizeof(logs.diagnostic));
+    nvk_cuda_write_jit_logs(&logs, result);
+    return result;
+}
+
+CUresult nvk_cuda_library_cubin_from_data(const void *code,
+                                          char *diagnostic,
+                                          size_t diagnostic_size,
+                                          uint8_t **cubin,
+                                          size_t *size)
+{
+    CUresult result;
+
+    if (diagnostic && diagnostic_size)
+        diagnostic[0] = '\0';
+    if (cubin)
+        *cubin = NULL;
+    if (size)
+        *size = 0;
+    if (!cubin || !size || !code || (!diagnostic && diagnostic_size))
         return CUDA_ERROR_INVALID_VALUE;
-    char diagnostic[512] = {0};
-    CUresult result = load_module_data(module, image, diagnostic, sizeof(diagnostic));
-    const char *message = diagnostic;
-    if (result != CUDA_SUCCESS && !diagnostic[0])
-        (void)cuGetErrorString(result, &message);
-    write_jit_log(&error, (result != CUDA_SUCCESS && message) ? message : "");
-    write_jit_log(&info, (verbose && result == CUDA_SUCCESS) ? "Loaded CUDA module." : "");
+
+    result = materialize_module_image(code, diagnostic, diagnostic_size, cubin, size);
+    if (result != CUDA_SUCCESS) {
+        free(*cubin);
+        *cubin = NULL;
+        *size = 0;
+    }
+    return result;
+}
+
+static CUresult read_library_file(const char *path, uint8_t **bytes_out, size_t *size_out)
+{
+    struct stat file_status;
+    int descriptor = -1;
+    uint8_t *bytes = NULL;
+    size_t file_size;
+    size_t padded_size;
+    size_t bytes_read = 0;
+    CUresult result = CUDA_ERROR_INVALID_IMAGE;
+
+    if (!path || !*path || !bytes_out || !size_out)
+        return CUDA_ERROR_INVALID_VALUE;
+    *bytes_out = NULL;
+    *size_out = 0;
+
+    do {
+        descriptor = open(path, O_RDONLY | O_CLOEXEC);
+    } while (descriptor < 0 && errno == EINTR);
+    if (descriptor < 0)
+        return errno == ENOENT ? CUDA_ERROR_FILE_NOT_FOUND : CUDA_ERROR_INVALID_VALUE;
+
+    if (fstat(descriptor, &file_status) != 0 || !S_ISREG(file_status.st_mode) ||
+        file_status.st_size < 1 ||
+        (uint64_t)file_status.st_size > CUDA_FATBIN_MAX_SIZE + CUDA_FATBIN_MAX_HEADER_SIZE ||
+        (uint64_t)file_status.st_size >= SIZE_MAX)
+        goto done;
+    file_size = (size_t)file_status.st_size;
+    padded_size = (file_size < sizeof(uint32_t)) ? sizeof(uint32_t) : file_size;
+    if (padded_size == SIZE_MAX)
+        goto done;
+    bytes = calloc(padded_size + 1, 1);
+    if (!bytes) {
+        result = CUDA_ERROR_OUT_OF_MEMORY;
+        goto done;
+    }
+
+    while (bytes_read < file_size) {
+        ssize_t amount = read(descriptor, bytes + bytes_read, file_size - bytes_read);
+        if (amount < 0 && errno == EINTR)
+            continue;
+        if (amount <= 0)
+            goto done;
+        bytes_read += (size_t)amount;
+    }
+
+    *bytes_out = bytes;
+    *size_out = file_size;
+    bytes = NULL;
+    result = CUDA_SUCCESS;
+
+done:
+    free(bytes);
+    close(descriptor);
+    return result;
+}
+
+static CUresult materialize_file_image(const uint8_t *bytes,
+                                       size_t bytes_size,
+                                       char *error,
+                                       size_t error_size,
+                                       uint8_t **cubin_out,
+                                       size_t *cubin_size_out,
+                                       uint8_t **file_bytes_inout)
+{
+    uint32_t image_magic;
+
+    if (!bytes || !cubin_out || !cubin_size_out || !file_bytes_inout ||
+        *file_bytes_inout != bytes)
+        return CUDA_ERROR_INVALID_VALUE;
+    *cubin_out = NULL;
+    *cubin_size_out = 0;
+    if (bytes_size < sizeof(uint32_t))
+        return CUDA_ERROR_INVALID_IMAGE;
+
+    image_magic = read_u32_le(bytes);
+    if (image_magic == NVK_FATBIN_WRAPPER_MAGIC)
+        return CUDA_ERROR_INVALID_IMAGE;
+    if (image_magic == UINT32_C(0x464c457f)) {
+        size_t cubin_size = 0;
+        CUresult result = cubin_size_from_bytes(bytes, bytes_size, &cubin_size);
+        if (result == CUDA_SUCCESS) {
+            *cubin_out = *file_bytes_inout;
+            *cubin_size_out = cubin_size;
+            *file_bytes_inout = NULL;
+        }
+        return result;
+    }
+    if (image_magic == CUDA_FATBIN_MAGIC) {
+        if (bytes_size < CUDA_FATBIN_HEADER_SIZE ||
+            read_u16_le(bytes + 4) != CUDA_FATBIN_VERSION)
+            return CUDA_ERROR_INVALID_IMAGE;
+        uint16_t header_size = read_u16_le(bytes + 6);
+        uint64_t payload_size = read_u64_le(bytes + 8);
+        uint64_t total_size;
+        if (header_size < CUDA_FATBIN_HEADER_SIZE ||
+            header_size > CUDA_FATBIN_MAX_HEADER_SIZE || payload_size == 0 ||
+            payload_size > CUDA_FATBIN_MAX_SIZE ||
+            !add_u64(header_size, payload_size, &total_size) ||
+            total_size > bytes_size)
+            return CUDA_ERROR_INVALID_IMAGE;
+
+        struct nvk_fatbin_module_image selected = {0};
+        CUresult result = select_fatbin(bytes, (size_t)total_size, &selected);
+        if (result == CUDA_SUCCESS && selected.kind == NVK_FATBIN_MODULE_CUBIN) {
+            if (!selected.data || selected.size == 0 || selected.size > NVK_CUBIN_MAX_SIZE) {
+                result = CUDA_ERROR_INVALID_IMAGE;
+            } else if (selected.storage && selected.data == selected.storage) {
+                *cubin_out = selected.storage;
+                *cubin_size_out = selected.size;
+                selected.storage = NULL;
+            } else {
+                uintptr_t base = (uintptr_t)bytes;
+                uintptr_t data = (uintptr_t)selected.data;
+                uint64_t offset;
+                if (data >= base && (offset = data - base) <= bytes_size &&
+                    selected.size <= bytes_size - offset) {
+                    memmove(*file_bytes_inout, selected.data, selected.size);
+                    *cubin_out = *file_bytes_inout;
+                    *cubin_size_out = selected.size;
+                    *file_bytes_inout = NULL;
+                } else {
+                    uint8_t *cubin = malloc(selected.size);
+                    if (!cubin) {
+                        result = CUDA_ERROR_OUT_OF_MEMORY;
+                    } else {
+                        memcpy(cubin, selected.data, selected.size);
+                        *cubin_out = cubin;
+                        *cubin_size_out = selected.size;
+                    }
+                }
+            }
+        } else if (result == CUDA_SUCCESS) {
+            result = copy_selected_cubin(&selected, error, error_size,
+                                         cubin_out, cubin_size_out);
+        }
+        free(selected.storage);
+        return result;
+    }
+
+    size_t source_size = bytes_size;
+    if (source_size && bytes[source_size - 1] == '\0')
+        --source_size;
+    if (source_size == 0 || source_size > NVK_PTX_MAX_SIZE)
+        return CUDA_ERROR_INVALID_IMAGE;
+    return compile_ptx_to_cubin(bytes, source_size, 0, error, error_size,
+                                cubin_out, cubin_size_out);
+}
+
+CUresult nvk_cuda_library_cubin_from_file(const char *path,
+                                          char *diagnostic,
+                                          size_t diagnostic_size,
+                                          uint8_t **cubin,
+                                          size_t *size)
+{
+    uint8_t *bytes = NULL;
+    size_t bytes_size = 0;
+    CUresult result;
+
+    if (diagnostic && diagnostic_size)
+        diagnostic[0] = '\0';
+    if (cubin)
+        *cubin = NULL;
+    if (size)
+        *size = 0;
+    if (!cubin || !size || !path || !*path || (!diagnostic && diagnostic_size))
+        return CUDA_ERROR_INVALID_VALUE;
+
+    result = read_library_file(path, &bytes, &bytes_size);
+    if (result == CUDA_SUCCESS)
+        result = materialize_file_image(bytes, bytes_size, diagnostic, diagnostic_size,
+                                        cubin, size, &bytes);
+    free(bytes);
+    if (result != CUDA_SUCCESS) {
+        free(*cubin);
+        *cubin = NULL;
+        *size = 0;
+    }
     return result;
 }

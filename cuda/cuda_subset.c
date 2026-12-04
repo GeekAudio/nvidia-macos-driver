@@ -6,6 +6,7 @@
 #include "context_thread_state.h"
 #include "cuda_graph_internal.h"
 #include "context_local_storage.h"
+#include "driver_library_internal.h"
 #include "driver_link_internal.h"
 #include "fatbin_image.h"
 #include "init_coordinator.h"
@@ -80,7 +81,9 @@ struct CUevent_st {
 };
 
 struct CUmod_st {
+    CUmodule handle;
     CUcontext context;
+    CUlibrary library;
     CudaVkModule *vk;
     uint8_t *image;
     size_t image_size;
@@ -94,6 +97,7 @@ struct CudaKernelParameter {
 };
 
 struct CUfunc_st {
+    CUfunction handle;
     CUmodule module;
     CudaVkFunction *vk;
     const void *graph_identity;
@@ -210,6 +214,7 @@ static CUresult release_inactive_primary_context(void);
 static CUresult destroy_context_resources(CUcontext context,
                                            CUcontext replacement,
                                            bool preserve_async_allocations);
+static void unload_context_modules(CUcontext context);
 static bool host_allocation_context_matches(
     const struct CudaHostAllocation *allocation, CUcontext context);
 static bool context_stack_contains(CUcontext context);
@@ -1639,8 +1644,8 @@ static CUresult read_kernel_resources(const uint8_t *image,
         int register_limited_threads = 0;
         int compute_major = 0;
         int compute_minor = 0;
-        if (cuda_vk_context_vendor_id(g_vk_context) != 0x10de ||
-            cuda_vk_context_device_id(g_vk_context) != 0x2206)
+        if (g_device.properties.vendorID != 0x10de ||
+            g_device.properties.deviceID != 0x2206)
             result = CUDA_ERROR_NOT_SUPPORTED;
         if (result == CUDA_SUCCESS)
             result = cuDeviceGetAttribute(&compute_major,
@@ -1725,7 +1730,7 @@ done:
 static CUmodule find_live_module(CUmodule module)
 {
     for (CUmodule candidate = g_modules; candidate; candidate = candidate->next)
-        if (candidate == module && candidate->live)
+        if (candidate->handle == module && candidate->live)
             return candidate;
     return NULL;
 }
@@ -1733,7 +1738,7 @@ static CUmodule find_live_module(CUmodule module)
 static CUfunction find_live_function(CUfunction function)
 {
     for (CUfunction candidate = g_functions; candidate; candidate = candidate->next)
-        if (candidate == function && candidate->live)
+        if (candidate->handle == function && candidate->live)
             return candidate;
     return NULL;
 }
@@ -2055,16 +2060,16 @@ CUresult cuDeviceGetName(char *name, int length, CUdevice device)
     return CUDA_SUCCESS;
 }
 
-static CUcontext create_primary_context(unsigned int retain_count,
-                                         bool preserved_async_allocations)
+static CUresult create_primary_context(unsigned int retain_count,
+                                       bool preserved_async_allocations, CUcontext *out)
 {
     CUcontext context = calloc(1, sizeof(*context));
     if (!context)
-        return NULL;
+        return CUDA_ERROR_OUT_OF_MEMORY;
     context->handle = nvk_cuda_handle_token();
     if (!context->handle) {
         free(context);
-        return NULL;
+        return CUDA_ERROR_OUT_OF_MEMORY;
     }
     context->vk = g_vk_context;
     context->live = true;
@@ -2072,7 +2077,14 @@ static CUcontext create_primary_context(unsigned int retain_count,
     context->primary_retain_count = retain_count;
     context->flags = g_primary_context_flags;
     context->preserved_async_allocations = preserved_async_allocations;
-    return context;
+    CUresult result = nvk_cuda_library_prepare_context(context);
+    if (result != CUDA_SUCCESS) {
+        unload_context_modules(context);
+        free(context);
+        return result;
+    }
+    *out = context;
+    return CUDA_SUCCESS;
 }
 
 CUresult cuDevicePrimaryCtxRetain(CUcontext *context, CUdevice device)
@@ -2101,9 +2113,10 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *context, CUdevice device)
     if (result != CUDA_SUCCESS)
         return result;
 
-    CUcontext created = create_primary_context(1, false);
-    if (!created)
-        return CUDA_ERROR_OUT_OF_MEMORY;
+    CUcontext created;
+    result = create_primary_context(1, false, &created);
+    if (result != CUDA_SUCCESS)
+        return result;
     g_primary_context = created;
     *context = created->handle;
     return CUDA_SUCCESS;
@@ -2139,15 +2152,17 @@ static CUresult reset_primary_context(CUdevice device, bool from_runtime, CUcont
     const bool needs_replacement = retained != 0 || preserve_pool_allocations;
     CUcontext replacement = NULL;
     if (needs_replacement) {
-        replacement = create_primary_context(retained, preserve_pool_allocations);
-        if (!replacement)
-            return CUDA_ERROR_OUT_OF_MEMORY;
+        result = create_primary_context(retained, preserve_pool_allocations, &replacement);
+        if (result != CUDA_SUCCESS)
+            return result;
     }
 
     old->primary_retain_count = 0;
     result = destroy_context_resources(old, replacement, preserve_pool_allocations);
     if (result != CUDA_SUCCESS) {
         old->primary_retain_count = retained + (runtime_retain ? 1u : 0u);
+        if (replacement)
+            unload_context_modules(replacement);
         free(replacement);
         return result;
     }
@@ -2463,6 +2478,12 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
     created->live = true;
     created->primary = false;
     created->flags = flags;
+    result = nvk_cuda_library_prepare_context(created);
+    if (result != CUDA_SUCCESS) {
+        unload_context_modules(created);
+        free(created);
+        return result;
+    }
     g_explicit_context = created;
     result = context_thread_state_result(cuda_thread_context_ptds_ensure(
         (uintptr_t)created->handle));
@@ -2472,6 +2493,7 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
     if (result != CUDA_SUCCESS) {
         invalidate_context_in_thread_states(created);
         g_explicit_context = NULL;
+        unload_context_modules(created);
         created->vk = NULL;
         created->live = false;
         free(created);
@@ -2481,6 +2503,7 @@ CUresult cuCtxCreate_v2(CUcontext *context, unsigned int flags, CUdevice device)
     if (result != CUDA_SUCCESS) {
         invalidate_context_in_thread_states(created);
         g_explicit_context = NULL;
+        unload_context_modules(created);
         created->vk = NULL;
         created->live = false;
         free(created);
@@ -5578,30 +5601,34 @@ static void expose_weak_kernel_entries(const uint8_t *image, uint8_t *import_ima
     }
 }
 
-CUresult nvkCuModuleLoadCubin(CUmodule *module,
-                              const void *image,
-                              size_t image_size)
+CUresult nvk_cuda_library_require_initialized(void)
 {
-    NVK_CUDA_DRIVER_GUARD();
-    CUcontext context;
-    CUmodule created;
-    char error[512] = {0};
-    CUresult init_result = require_initialized();
-    if (init_result != CUDA_SUCCESS)
-        return init_result;
+    return require_initialized();
+}
 
-    CUresult result = current_context(&context);
-    if (result != CUDA_SUCCESS)
-        return result;
-    if (!module || !image || image_size == 0 || image_size > CUDA_CUBIN_MAX_SIZE)
+CUresult nvk_cuda_library_validate_image(const uint8_t *image, size_t size)
+{
+    if (!image || size == 0 || size > CUDA_CUBIN_MAX_SIZE)
         return CUDA_ERROR_INVALID_VALUE;
-    if (!valid_cubin_elf(image, image_size))
+    if (!valid_cubin_elf(image, size))
         return CUDA_ERROR_INVALID_IMAGE;
+    return CUDA_SUCCESS;
+}
 
-    created = calloc(1, sizeof(*created));
+static CUresult load_cubin_in_context(CUmodule *module, CUcontext context,
+                                      CUlibrary library, const uint8_t *image,
+                                      size_t image_size)
+{
+    char error[512] = {0};
+    CUmodule created = calloc(1, sizeof(*created));
     if (!created)
         return CUDA_ERROR_OUT_OF_MEMORY;
 
+    created->handle = library ? nvk_cuda_handle_token() : created;
+    if (!created->handle) {
+        free(created);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     uint8_t *image_copy = malloc(image_size);
     if (!image_copy) {
         free(created);
@@ -5619,13 +5646,62 @@ CUresult nvkCuModuleLoadCubin(CUmodule *module,
         return CUDA_ERROR_INVALID_IMAGE;
     }
     created->context = context;
+    created->library = library;
     created->image = image_copy;
     created->image_size = image_size;
     created->live = true;
     created->next = g_modules;
     g_modules = created;
-    *module = created;
+    *module = created->handle;
     return CUDA_SUCCESS;
+}
+
+CUresult nvkCuModuleLoadCubin(CUmodule *module, const void *image, size_t image_size)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    CUcontext context;
+    CUresult result = require_initialized();
+    if (result == CUDA_SUCCESS)
+        result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!module)
+        return CUDA_ERROR_INVALID_VALUE;
+    result = nvk_cuda_library_validate_image(image, image_size);
+    if (result != CUDA_SUCCESS)
+        return result;
+    return load_cubin_in_context(module, context, NULL, image, image_size);
+}
+
+static CUresult resolve_library_context(CUcontext handle, CUcontext *context)
+{
+    if (!handle)
+        return current_context(context);
+    *context = find_context_by_handle(handle);
+    return *context ? CUDA_SUCCESS : CUDA_ERROR_CONTEXT_IS_DESTROYED;
+}
+
+CUresult nvk_cuda_library_materialize(CUlibrary library, const uint8_t *image, size_t size,
+                                      CUcontext context_handle, CUmodule *module)
+{
+    CUcontext context;
+    CUresult result = resolve_library_context(context_handle, &context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    for (CUmodule item = g_modules; item; item = item->next) {
+        if (item->live && item->library == library && item->context == context) {
+            *module = item->handle;
+            return CUDA_SUCCESS;
+        }
+    }
+    return load_cubin_in_context(module, context, library, image, size);
+}
+
+CUresult nvk_cuda_library_load_in_context(CUlibrary library, const uint8_t *image, size_t size,
+                                          CUcontext storage)
+{
+    CUmodule module;
+    return load_cubin_in_context(&module, storage, library, image, size);
 }
 
 CUresult cuModuleGetGlobal_v2(CUdeviceptr *address, size_t *size,
@@ -5687,20 +5763,12 @@ CUresult cuModuleGetGlobal_v2(CUdeviceptr *address, size_t *size,
     return CUDA_SUCCESS;
 }
 
-CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *name)
+static CUresult get_module_function(CUfunction *function, CUmodule module, CUcontext context,
+                                   const char *name)
 {
-    NVK_CUDA_DRIVER_GUARD();
-    CUcontext context;
     CUfunction created;
     CUmodule live_module;
     char error[512] = {0};
-    CUresult init_result = require_initialized();
-    if (init_result != CUDA_SUCCESS)
-        return init_result;
-    CUresult result = current_context(&context);
-
-    if (result != CUDA_SUCCESS)
-        return result;
     live_module = find_live_module(module);
     if (!function || !name || !*name)
         return CUDA_ERROR_INVALID_VALUE;
@@ -5711,7 +5779,7 @@ CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *
      * separate callers resolve the same entry through different API paths. */
     for (CUfunction item = g_functions; item; item = item->next) {
         if (item->module == live_module && item->live && strcmp(item->name, name) == 0) {
-            *function = item;
+            *function = item->handle;
             return CUDA_SUCCESS;
         }
     }
@@ -5722,7 +5790,7 @@ CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *
     if (!created)
         return CUDA_ERROR_OUT_OF_MEMORY;
     memcpy(created->name, name, name_size);
-    result = read_kernel_parameters(live_module->image, live_module->image_size,
+    CUresult result = read_kernel_parameters(live_module->image, live_module->image_size,
                                     name, created->parameters,
                                     &created->parameter_count);
     if (result != CUDA_SUCCESS) {
@@ -5744,12 +5812,35 @@ CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *
         free(created);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
+    created->handle = live_module->library ? (CUfunction)created->graph_identity : created;
     created->module = live_module;
     created->live = true;
     created->next = g_functions;
     g_functions = created;
-    *function = created;
+    *function = created->handle;
     return CUDA_SUCCESS;
+}
+
+CUresult cuModuleGetFunction(CUfunction *function, CUmodule module, const char *name)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    CUcontext context;
+    CUresult result = require_initialized();
+    if (result == CUDA_SUCCESS)
+        result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    return get_module_function(function, module, context, name);
+}
+
+CUresult nvk_cuda_library_module_function(CUfunction *function, CUmodule module,
+                                          CUcontext context_handle, const char *name)
+{
+    CUcontext context;
+    CUresult result = resolve_library_context(context_handle, &context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    return get_module_function(function, module, context, name);
 }
 
 CUresult cuFuncGetAttribute(int *value,
@@ -5844,8 +5935,47 @@ CUresult cuFuncSetAttribute(CUfunction function, CUfunction_attribute attribute,
         return result;
     if (static_bytes > device_limit || value > device_limit - static_bytes)
         return CUDA_ERROR_INVALID_VALUE;
-    function->resource_values[attribute] = value;
-    function->resource_status[attribute] = CUDA_SUCCESS;
+    CUfunction live_function = find_live_function(function);
+    live_function->resource_values[attribute] = value;
+    live_function->resource_status[attribute] = CUDA_SUCCESS;
+    return CUDA_SUCCESS;
+}
+
+CUresult nvk_cuda_library_kernel_attribute(const uint8_t *image, size_t size,
+                                           const char *name, int *value,
+                                           CUfunction_attribute attribute, CUdevice device)
+{
+    if (device != 0)
+        return CUDA_ERROR_INVALID_DEVICE;
+    if (attribute < CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (attribute > CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    struct CUfunc_st resources = {0};
+    CUresult result = read_kernel_resources(image, size, name, &resources);
+    if (result == CUDA_SUCCESS)
+        result = resources.resource_status[attribute];
+    if (result == CUDA_SUCCESS)
+        *value = resources.resource_values[attribute];
+    return result;
+}
+
+CUresult nvk_cuda_library_kernel_param(const uint8_t *image, size_t size,
+                                       const char *name, size_t index,
+                                       size_t *offset, size_t *param_size)
+{
+    struct CudaKernelParameter parameters[CUDA_KERNEL_MAX_PARAMETERS];
+    uint32_t count;
+    CUresult result = read_kernel_parameters(image, size, name, parameters, &count);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (index >= count)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (param_size && parameters[index].size == 0)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    *offset = parameters[index].offset;
+    if (param_size)
+        *param_size = parameters[index].size;
     return CUDA_SUCCESS;
 }
 
@@ -5929,11 +6059,29 @@ CUresult cuLaunchKernel(CUfunction function,
     CUresult init_result = require_initialized();
     if (init_result != CUDA_SUCCESS)
         return init_result;
-    CUresult result = current_context(&context);
-
+    live_function = find_live_function(function);
+    bool library_kernel = !live_function && nvk_cuda_library_has_kernel((CUkernel)function);
+    CUresult result;
+    if (library_kernel && stream && stream != CU_STREAM_LEGACY &&
+        stream != CU_STREAM_PER_THREAD) {
+        CUstream live_stream = find_live_stream(stream);
+        if (!live_stream)
+            return CUDA_ERROR_INVALID_HANDLE;
+        context = live_stream->context;
+        cuda_vk_context_set_wait_mode(context->vk, context_wait_mode(context));
+        result = CUDA_SUCCESS;
+    } else {
+        result = current_context(&context);
+    }
     if (result != CUDA_SUCCESS)
         return result;
-    live_function = find_live_function(function);
+    if (library_kernel) {
+        result = nvk_cuda_library_resolve_kernel(&function, (CUkernel)function,
+                                                 context->handle);
+        if (result != CUDA_SUCCESS)
+            return result;
+        live_function = find_live_function(function);
+    }
     if (!live_function || !live_function->module->live)
         return CUDA_ERROR_INVALID_HANDLE;
     if (live_function->module->context != context)
@@ -5991,8 +6139,8 @@ CUresult cuLaunchKernel(CUfunction function,
 
 static void unload_module(CUmodule module)
 {
-    /* Both callers synchronized the queue before retiring the module. The
-     * ICD owns the physical storage and its VkBuffer views. */
+    /* The caller retires a synchronized module or discards an eager module
+     * before exposing it. The ICD owns storage and its VkBuffer views. */
     struct CudaAllocation **global_link = &g_allocations;
     while (*global_link) {
         struct CudaAllocation *global = *global_link;
@@ -6020,6 +6168,70 @@ static void unload_module(CUmodule module)
     free(module);
 }
 
+static void unload_context_modules(CUcontext context)
+{
+    CUmodule *link = &g_modules;
+    while (*link) {
+        CUmodule module = *link;
+        if (module->context == context) {
+            *link = module->next;
+            unload_module(module);
+        } else {
+            link = &module->next;
+        }
+    }
+}
+
+static void unlink_library_modules(CUlibrary library)
+{
+    CUmodule *link = &g_modules;
+    while (*link) {
+        CUmodule module = *link;
+        if (module->library == library) {
+            *link = module->next;
+            unload_module(module);
+        } else {
+            link = &module->next;
+        }
+    }
+}
+
+CUresult nvk_cuda_library_load_in_existing_contexts(CUlibrary library, const uint8_t *image,
+                                                     size_t size)
+{
+    CUresult result = CUDA_SUCCESS;
+    if (context_is_live(g_primary_context))
+        result = nvk_cuda_library_load_in_context(library, image, size, g_primary_context);
+    if (result == CUDA_SUCCESS && context_is_live(g_explicit_context))
+        result = nvk_cuda_library_load_in_context(library, image, size, g_explicit_context);
+    if (result != CUDA_SUCCESS)
+        unlink_library_modules(library);
+    return result;
+}
+
+CUresult nvk_cuda_library_unload_modules(CUlibrary library)
+{
+    bool has_modules = false;
+    for (CUmodule module = g_modules; module; module = module->next) {
+        if (module->library != library)
+            continue;
+        CUresult result = nvk_graph_check_context(module->context->handle, false);
+        if (result != CUDA_SUCCESS)
+            return result;
+        has_modules = true;
+    }
+    if (has_modules) {
+        char error[512] = {0};
+        if (cuda_vk_synchronize(g_vk_context, error, sizeof(error)) != 0) {
+            fprintf(stderr, "cuda_subset: library unload could not synchronize the GPU: %s\n",
+                    error[0] ? error : "unknown Vulkan backend error");
+            return CUDA_ERROR_UNKNOWN;
+        }
+    }
+    unlink_library_modules(library);
+    return CUDA_SUCCESS;
+}
+
 CUresult cuModuleUnload(CUmodule module)
 {
     NVK_CUDA_DRIVER_GUARD();
@@ -6037,10 +6249,12 @@ CUresult cuModuleUnload(CUmodule module)
         return result;
 
     for (link = &g_modules; *link; link = &(*link)->next) {
-        if (*link != module || !(*link)->live)
+        if ((*link)->handle != module || !(*link)->live)
             continue;
         if ((*link)->context != context)
             return CUDA_ERROR_INVALID_CONTEXT;
+        if ((*link)->library)
+            return CUDA_ERROR_NOT_PERMITTED;
         if (cuda_vk_synchronize(context->vk, error, sizeof(error)) != 0) {
             fprintf(stderr, "cuda_subset: module unload could not synchronize the GPU: %s\n",
                     error[0] ? error : "unknown Vulkan backend error");
@@ -6132,16 +6346,7 @@ static CUresult destroy_context_resources(CUcontext context,
         free(event);
     }
 
-    CUmodule *module_link = &g_modules;
-    while (*module_link) {
-        CUmodule module = *module_link;
-        if (module->context != context) {
-            module_link = &module->next;
-            continue;
-        }
-        *module_link = module->next;
-        unload_module(module);
-    }
+    unload_context_modules(context);
 
     struct CudaAllocation **allocation_link = &g_allocations;
     while (*allocation_link) {
@@ -6242,6 +6447,7 @@ static const char *error_name(CUresult error)
     case CUDA_ERROR_NOT_READY: return "CUDA_ERROR_NOT_READY";
     case CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED: return "CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED";
     case CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED: return "CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED";
+    case CUDA_ERROR_NOT_PERMITTED: return "CUDA_ERROR_NOT_PERMITTED";
     case CUDA_ERROR_NOT_SUPPORTED: return "CUDA_ERROR_NOT_SUPPORTED";
     case CUDA_ERROR_ILLEGAL_STATE: return "CUDA_ERROR_ILLEGAL_STATE";
     case CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED: return "CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED";
@@ -6281,6 +6487,7 @@ static const char *error_description(CUresult error)
     case CUDA_ERROR_NOT_READY: return "the requested stream or event work has not completed";
     case CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED: return "the host memory range overlaps a host allocation or a registered host range";
     case CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED: return "the host pointer is not the base of a registered host range";
+    case CUDA_ERROR_NOT_PERMITTED: return "the requested CUDA Driver API operation is not permitted";
     case CUDA_ERROR_NOT_SUPPORTED: return "the requested CUDA Driver API operation is outside the implemented subset";
     case CUDA_ERROR_ILLEGAL_STATE: return "the operation is not valid in the current state";
     case CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED: return "the operation is unsupported during stream capture";

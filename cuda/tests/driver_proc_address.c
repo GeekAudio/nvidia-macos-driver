@@ -48,6 +48,35 @@ static void check_missing(const char *name, int version, CUdriverProcAddressQuer
     __typeof__(&declaration) local = (__typeof__(&declaration))resolve(base, version, flags)
 #define OK(expr) check((expr) == CUDA_SUCCESS, #expr)
 
+static void check_library_resolver_entries(void)
+{
+    static const struct {
+        const char *name;
+        int since;
+    } entries[] = {
+        { "cuKernelGetAttribute", 12000 },
+        { "cuKernelGetFunction", 12000 },
+        { "cuKernelGetLibrary", 12050 },
+        { "cuKernelGetName", 12030 },
+        { "cuKernelGetParamInfo", 12040 },
+        { "cuLibraryEnumerateKernels", 12040 },
+        { "cuLibraryGetGlobal", 12000 },
+        { "cuLibraryGetKernel", 12000 },
+        { "cuLibraryGetKernelCount", 12040 },
+        { "cuLibraryGetModule", 12000 },
+        { "cuLibraryLoadData", 12000 },
+        { "cuLibraryLoadFromFile", 12000 },
+        { "cuLibraryUnload", 12000 },
+        { "cuModuleGetLoadingMode", 11070 },
+    };
+    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
+        resolve(entries[i].name, entries[i].since, 0);
+        check_missing(entries[i].name, entries[i].since - 1,
+                      CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);
+    }
+    puts("PASS CUDA 12.9 library and module-loading resolver ABI versions");
+}
+
 static void check_ptds_memory_entrypoints(void)
 {
     const unsigned ptsz = CU_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM;
@@ -319,6 +348,7 @@ int main(int argc, char **argv)
     OK(legacy("cuInit", &address, 11030, 0));
     check(address == (void *)cuInit, "four-argument resolver success");
     check_graph_dependency_entrypoints();
+    check_library_resolver_entries();
     typedef CUresult (*ModernLookup)(const char *, void **, int, uint64_t,
                                      CUdriverProcAddressQueryResult *);
     ModernLookup modern = (ModernLookup)resolve("cuGetProcAddress", 12000, 0);

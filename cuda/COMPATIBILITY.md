@@ -1447,6 +1447,23 @@ registration. The CPU tests exercise malformed frames and inaccessible memory
 at a mapping boundary.
 [CPU fixtures](tests/test_module_fatbin.py) · [GPU fixture](tests/module_fatbin_gpu.c)
 
+### CUDA Driver libraries and kernel handles
+
+`cuLibraryLoadData` and `cuLibraryLoadFromFile` retain cubin, fatbin or
+JIT-compiled PTX for use across contexts. With `CUDA_MODULE_LOADING=LAZY`,
+the Driver imports a module on first use in a context. With `EAGER`, it also
+imports into live contexts at library load and prepares later contexts at
+creation. Native kernel enumeration and parameter metadata are available
+before a context becomes current.
+
+`cuKernelGetFunction` returns a context-owned function. A `CUkernel` cast to
+`CUfunction` also works with `cuLaunchKernel`, which selects the context
+owning an explicit stream. A library's kernel handles survive context reset.
+`cuLibraryUnload` releases its borrowed modules, functions and device-global
+addresses. Managed symbols, host universal tables and per-device kernel
+attribute overrides remain open.
+[Library test](tests/driver_library.c) · [Resolver test](tests/driver_proc_address.c)
+
 ### CMake client using the CUDA SDK compiler
 
 CMake 4.5.1 built a native x86-64 Mach-O client with the SDK compiler and

@@ -227,9 +227,29 @@ context reset. Other private export tables require individual support.
 `cuProfilerStart`, `cuProfilerStop`, `cudaProfilerStart` and
 `cudaProfilerStop` expose the profiler control ABI. On RTX 3080 the test
 verified Driver context validation, versioned lookup and repeated calls
-through both interfaces with no attached profiler. CUPTI and profiling
-data collection are outside this scope.
+through both interfaces with no attached profiler.
 [Profiler test](tests/cuda_profiler_control.c)
+
+### CUPTI launch activities
+
+`libcupti_nvk.dylib` exposes a CUPTI 12.9 Activity subset with caller-owned
+buffers, record iteration, flushing, and process-wide dropped-record counts.
+Driver and Runtime kernel launch records carry a correlation ID. Context-scoped
+concurrent kernel tracing emits Kernel9 records with the same ID and Vulkan
+device timestamps mapped onto the host monotonic clock. Queue, submission and
+completion times are reported as unknown.
+
+Register callbacks, enable the Driver and Runtime activity kinds, and enable
+concurrent kernels for a live CUDA context through `cuptiActivityEnableContext`.
+Synchronize the launched work and flush before disabling activities. Global
+concurrent-kernel activation and additional activity kinds require further support.
+The RTX 3080 fixture checks ordinary Runtime launches, per-thread default-stream
+Runtime launches, and direct Driver launches through the PTDS entry point.
+It verifies correlation, matching CUDA results and guards, zero dropped records,
+and cessation of collection after disable. Callback subscriptions, metrics and
+profiler integrations outside this launch subset require separate qualification.
+[RTX regression](tests/cupti_runtime_driver_join_gpu.c) ·
+[CUPTI 12.9 Activity API](https://docs.nvidia.com/cupti/12.9/api/group__CUPTI__ACTIVITY__API.html)
 
 ### CUDA stream identity
 

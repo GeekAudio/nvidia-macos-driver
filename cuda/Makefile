@@ -168,6 +168,7 @@ DNN_LEGACY_TESTS += $(OUT)/cudnn_causal_conv1d_gpu_regression $(OUT)/cudnn_causa
 WARNINGS = -Wall -Wextra -Werror
 LOCAL_LINK = -L"$(OUT)" -Wl,-rpath,@loader_path
 DRIVER_SOURCES = driver_state_lock.c backend.c va_guard.c context_thread_state.c cuda_subset.c context_local_storage.c cuda_user_object.c cuda_graph.c device_info.c pitched_alloc.c module_image.c fatbin_image.c ptx_loader.c driver_link.c driver_library.c cubin_entries.c driver_entrypoints.c driver_copy3d.c
+DRIVER_SOURCES += calibrated_clock.c kernel_trace_queue.c trace_correlation.c cupti_activity_scope_bridge.c
 RUNTIME_SOURCES = runtime_api.c runtime_user_object.c runtime_entrypoints.c runtime_launch.c runtime_library.c runtime_pci.c runtime_pitched_alloc.c runtime_copy2d.c runtime_capabilities.c runtime_host_register.c runtime_occupancy.c runtime_memory_pool.c
 ELF_HOST = ../dlss/elfhost.c ../dlss/lnxlibc.c
 ELF_HEADERS = ../dlss/elfhost.h ../dlss/lnxlibc.h
@@ -175,6 +176,10 @@ ZSTD_DIR = ../dlss/zstd
 ZSTD_SOURCES = $(wildcard $(ZSTD_DIR)/common/*.c $(ZSTD_DIR)/decompress/*.c)
 ZSTD_HEADERS = $(wildcard $(ZSTD_DIR)/*.h $(ZSTD_DIR)/common/*.h $(ZSTD_DIR)/decompress/*.h)
 ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libcudnn.dylib $(OUT)/libcufft.dylib $(OUT)/libcurand.dylib $(OUT)/libcusparse.dylib $(OUT)/libcusolver.dylib $(OUT)/libnvvm.dylib $(OUT)/libnvrtc.dylib $(OUT)/libnvJitLink.dylib
+CUPTI = $(OUT)/libcupti_nvk.dylib
+CUPTI_SOURCES = cupti/activity_transport.c cupti/activity_api_scope.c cupti/activity_cuda_bridge.c cupti/trace_activity_adapter.c
+CUPTI_HEADERS = include/cupti.h include/cupti_activity.h include/cupti_result.h include/cupti_version.h cupti_activity_scope_abi.h kernel_trace_record.h $(wildcard cupti/*.h)
+ALIASES += $(OUT)/libcupti.dylib
 
 .PHONY: all test test-user-object-host test-graph-user-object-host test-graph-add-kernel-runtime-host test-user-object-abi test-user-object-runtime-abi test-device-reset test-driver-proc-address test-cudnn-pooling test-cudnn-norm test-cudnn-norm-frontend test-cudnn-norm-backward test-cudnn-norm-backward-frontend test-cudnn-sdpa test-cudnn-sdpa-frontend test-nvrtc-compile-run test-numba-nvrtc test-nvrtc-lto test-nvjitlink-public test-legacy-argument-sizes test-device-max-allocation-size test-occupancy-oracle test-cublas-batched test-cublas-strsm-batched test-cublas-geqrf-batched test-cublas-gels-batched test-cusolver-lu test-ptx test-cudnn-frontend test-link test-external-call test-nvvm test-nvvm-gpu test-numba-jit test-numba-libdevice probe
 .PHONY: test-context-thread-state-host test-cusparse-bsrsv2 test-cusparse-bsrsv2-static
@@ -247,12 +252,13 @@ all: $(OUT)/driver_link $(OUT)/nvvm_abi $(OUT)/nvvm_compile $(OUT)/nvvm_vector $
 all: $(OUT)/blas_handle $(OUT)/pitched_copy $(OUT)/pitched_alloc $(OUT)/device_pci $(OUT)/device_attributes $(OUT)/default_stream_handles $(OUT)/device_flags $(OUT)/runtime_capabilities $(OUT)/occupancy
 all: $(OUT)/graph_memory $(OUT)/memory_pools $(OUT)/device_max_allocation_size $(OUT)/cusparse_spmv $(OUT)/cusparse_spmm $(OUT)/cusolver_cholesky $(OUT)/cusolver_lu $(OUT)/device_reset $(OUT)/cuda_graph
 all: $(OUT)/make_module_fatbin $(OUT)/module_fatbin_gpu $(OUT)/driver_library $(OUT)/runtime_library
+all: $(OUT)/cuda_kernel_trace_gpu $(OUT)/cupti_runtime_driver_join_gpu
 all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmul $(OUT)/gemm_ex $(OUT)/cublas_gemm_batched_ex $(OUT)/cublas_strsm_batched $(OUT)/cublas_geqrf_batched_gpu $(OUT)/cublas_gels_batched_gpu $(OUT)/cublaslt_matmul $(OUT)/ggml_scale_driver $(OUT)/cudnn_forward $(OUT)/cudnn_backward $(OUT)/cudnn_softmax $(OUT)/cudnn_activation $(OUT)/cudnn_batchnorm $(OUT)/cudnn_graph $(OUT)/cudnn_pooling $(OUT)/cudnn_norm $(OUT)/cudnn_norm_backward $(OUT)/cudnn_sdpa $(OUT)/runtime_vector_add $(CLANG_HOST_TEST) $(OUT)/runtime_launch_config $(OUT)/legacy_argument_sizes $(OUT)/stream_events $(OUT)/library_streams $(OUT)/async_memory $(OUT)/fft $(OUT)/ptxjit $(OUT)/make_nvfatbin $(OUT)/host_register $(OUT)/driver_proc_address $(OUT)/nvrtc_compile_run $(NVRTC_WORKER) $(NVJITLINK_WORKER) $(OUT)/nvrtc_lto $(OUT)/nvjitlink_public
 
 $(OUT):
 	mkdir -p "$@"
 
-$(LIB): Makefile $(DRIVER_SOURCES) $(ZSTD_SOURCES) $(ZSTD_HEADERS) driver_state_lock.h backend.h va_guard.h context_thread_state.h stream_metadata_ids.h cuda_subset.h cuda_launch_params_internal.h cuda_user_object.h cuda_graph_internal.h stream_capture_dependencies_internal.h driver_link_internal.h driver_library_internal.h cubin_elf.h cubin_entries.h ptx_loader.h fatbin_image.h module_image_internal.h runtime_internal.h init_coordinator.h include/cuda_runtime_api.h | $(OUT)
+$(LIB): Makefile $(DRIVER_SOURCES) $(ZSTD_SOURCES) $(ZSTD_HEADERS) driver_state_lock.h backend.h kernel_trace_record.h calibrated_clock.h kernel_trace_queue.h trace_correlation.h cupti_activity_bridge.h cupti_activity_scope_abi.h va_guard.h context_thread_state.h stream_metadata_ids.h cuda_subset.h cuda_launch_params_internal.h cuda_user_object.h cuda_graph_internal.h stream_capture_dependencies_internal.h driver_link_internal.h driver_library_internal.h cubin_elf.h cubin_entries.h ptx_loader.h fatbin_image.h module_image_internal.h runtime_internal.h init_coordinator.h include/cuda_runtime_api.h | $(OUT)
 	$(CC) $(CPPFLAGS) -I"$(VULKAN_HEADERS)" $(CFLAGS) -std=c11 $(WARNINGS) -DZSTD_DISABLE_ASM \
 	    -dynamiclib -Wl,-install_name,@rpath/libcuda_nvk.dylib \
 	    '-Wl,-exported_symbol,_cu[A-Z]*' '-Wl,-exported_symbol,_nvkCuModuleLoadCubin' \
@@ -269,6 +275,10 @@ $(LIB): Makefile $(DRIVER_SOURCES) $(ZSTD_SOURCES) $(ZSTD_HEADERS) driver_state_
 	    '-Wl,-exported_symbol,_nvkCuRuntimeEnsureMapHost' \
 	    '-Wl,-exported_symbol,_nvkCuRequireContextThread' \
 	    '-Wl,-exported_symbol,_nvkCuRuntimeReset' \
+	    '-Wl,-exported_symbol,_nvkCudaTrace*' \
+	    '-Wl,-exported_symbol,_nvkCudaRegisterActivityScopeHooks' \
+	    '-Wl,-exported_symbol,_nvkCudaActivityScopeBegin' \
+	    '-Wl,-exported_symbol,_nvkCudaActivityScopeEnd' \
 	    '-Wl,-exported_symbol,_nvkCuRuntimeRetainPrimary' \
 	    '-Wl,-exported_symbol,_nvk_cuda_graph_validate_replace' \
 	    '-Wl,-exported_symbol,_nvk_cuda_graph_replace' \
@@ -281,7 +291,7 @@ $(OUT)/context_local_storage_cpu: tests/context_local_storage_cpu.c context_loca
 test-context-local-storage: $(OUT)/context_local_storage_cpu
 	"$(OUT)/context_local_storage_cpu"
 
-$(RUNTIME): Makefile $(RUNTIME_SOURCES) runtime_internal.h fatbin_image.h include/cuda_runtime_api.h include/cuda_runtime.h include/cuda_profiler_api.h cuda_subset.h $(LIB)
+$(RUNTIME): Makefile $(RUNTIME_SOURCES) runtime_internal.h fatbin_image.h include/cuda_runtime_api.h include/cuda_runtime.h include/cuda_profiler_api.h cuda_subset.h cupti_activity_bridge.h cupti_activity_scope_abi.h $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcudart_nvk.dylib \
 	    '-Wl,-exported_symbol,_cuda[A-Z]*' '-Wl,-exported_symbol,___cuda*' \
@@ -635,6 +645,15 @@ $(NVJITLINK): Makefile nvjitlink_api.c nvjitlink_transport.c $(NVJITLINK_HEADERS
 
 $(OUT)/libnvJitLink.dylib: $(NVJITLINK)
 	ln -sfn libnvJitLink_nvk.dylib "$@"
+
+$(CUPTI): Makefile $(CUPTI_SOURCES) $(CUPTI_HEADERS) cuda_subset.h cupti/public_cupti_exports.list | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -I. -std=c11 $(WARNINGS) -dynamiclib -pthread \
+	    -Wl,-install_name,@rpath/libcupti_nvk.dylib \
+	    -Wl,-exported_symbols_list,cupti/public_cupti_exports.list \
+	    $(CUPTI_SOURCES) $(LDFLAGS) -o "$@"
+
+$(OUT)/libcupti.dylib: $(CUPTI)
+	ln -sfn libcupti_nvk.dylib "$@"
 
 $(NVJITLINK_WORKER): Makefile kernels/nvjitlink_worker.c nvjitlink_internal.h nvjitlink_wire.h kernels/nvvm_locale.c kernels/nvvm_locale.h $(ELF_HOST) $(ELF_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I. -Iinclude -Ikernels -I../dlss -D_DARWIN_C_SOURCE -std=gnu11 $(WARNINGS) \
@@ -1435,6 +1454,7 @@ test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap test-init-coordinator-ho
 test: test-cusolver-host-registry-threads test-cusparse-host-threads test-cublaslt-registry-host test-cublas-threading-host
 test: test-stream-metadata-host test-stream-capture-dependencies-host test-cufft-rank3-cpu
 test: test-graph-user-object-host test-graph-add-kernel-runtime-host
+test: test-calibrated-clock-cpu test-kernel-trace-queue-cpu test-trace-correlation-public-launch-cpu
 	"$(OUT)/device_reset" "$(KERNEL)"
 	"$(OUT)/driver_proc_address" "$(KERNEL)"
 	"$(OUT)/stream_capture_to_graph_rtx" "$(KERNEL)"
@@ -1686,3 +1706,45 @@ test-cudnn-norm-backward: $(OUT)/cudnn_norm_backward
 test-ptx: $(VECTOR) $(OUT)/ptxjit
 	"$(VECTOR)" kernels/vector_add.clang.ptx
 	"$(VECTOR)" --memory kernels/vector_add.clang.ptx
+
+
+$(OUT)/calibrated_clock_cpu: tests/calibrated_clock_cpu.c calibrated_clock.c calibrated_clock.h | $(OUT)
+	$(CC) $(CPPFLAGS) -I"$(VULKAN_HEADERS)" $(CFLAGS) -std=c11 $(WARNINGS) -I. \
+	    tests/calibrated_clock_cpu.c calibrated_clock.c $(LDFLAGS) -lm -o "$@"
+
+$(OUT)/kernel_trace_queue_cpu: tests/kernel_trace_queue_cpu.c kernel_trace_queue.c kernel_trace_queue.h kernel_trace_record.h | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. \
+	    tests/kernel_trace_queue_cpu.c kernel_trace_queue.c $(LDFLAGS) -pthread -o "$@"
+
+$(OUT)/trace_correlation_public_launch_cpu: tests/trace_correlation_public_launch_cpu.c runtime_launch.c trace_correlation.c trace_correlation.h cupti_activity_scope_bridge.c cupti_activity_bridge.h cupti_activity_scope_abi.h driver_state_lock.c | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude -I. \
+	    -ffunction-sections -fdata-sections -pthread \
+	    tests/trace_correlation_public_launch_cpu.c runtime_launch.c \
+	    trace_correlation.c cupti_activity_scope_bridge.c driver_state_lock.c $(LDFLAGS) \
+	    -Wl,-dead_strip -o "$@"
+
+.PHONY: test-calibrated-clock-cpu test-kernel-trace-queue-cpu test-trace-correlation-public-launch-cpu
+test-calibrated-clock-cpu: $(OUT)/calibrated_clock_cpu
+	"$(OUT)/calibrated_clock_cpu"
+
+test-kernel-trace-queue-cpu: $(OUT)/kernel_trace_queue_cpu
+	"$(OUT)/kernel_trace_queue_cpu"
+
+test-trace-correlation-public-launch-cpu: $(OUT)/trace_correlation_public_launch_cpu
+	"$(OUT)/trace_correlation_public_launch_cpu"
+
+$(OUT)/cuda_kernel_trace_gpu: tests/cuda_kernel_trace_gpu.c $(LIB) $(KERNEL)
+	$(CC) $(CPPFLAGS) -I"$(VULKAN_HEADERS)" -I. -Iinclude $(CFLAGS) -std=c11 $(WARNINGS) "$<" \
+	    $(LOCAL_LINK) -lcuda_nvk $(LDFLAGS) -o "$@"
+
+.PHONY: test-kernel-trace-gpu
+test-kernel-trace-gpu: $(OUT)/cuda_kernel_trace_gpu $(KERNEL)
+	"$(OUT)/cuda_kernel_trace_gpu" "$(KERNEL)"
+
+$(OUT)/cupti_runtime_driver_join_gpu: tests/cupti_runtime_driver_join_gpu.c $(CUPTI_HEADERS) cupti_activity_bridge.h $(LIB) $(RUNTIME) $(CUPTI) $(KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -I. -std=c11 $(WARNINGS) "$<" \
+	    $(LOCAL_LINK) -lcuda_nvk -lcudart_nvk -lcupti_nvk $(LDFLAGS) -o "$@"
+
+.PHONY: test-cupti-activity-gpu
+test-cupti-activity-gpu: $(OUT)/cupti_runtime_driver_join_gpu
+	"$(OUT)/cupti_runtime_driver_join_gpu" "$(KERNEL)"

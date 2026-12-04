@@ -355,6 +355,9 @@ required_build_files=(
     libnvvm_nvk.dylib
     libnvrtc_nvk.dylib
     libnvJitLink_nvk.dylib
+    libcupti_nvk.dylib
+    cuda_kernel_trace_gpu
+    cupti_runtime_driver_join_gpu
     ptxjit
     cuda_jit_flags_gpu
     driver_link_max_registers_gpu
@@ -617,7 +620,7 @@ for name in "${required_build_files[@]}"; do
     copy_built "$name"
 done
 
-for link in libcuda libcudart libcublas libcublasLt libcudnn libcufft libcurand libcusparse libcusolver libnvvm libnvrtc libnvJitLink; do
+for link in libcuda libcudart libcublas libcublasLt libcudnn libcufft libcurand libcusparse libcusolver libnvvm libnvrtc libnvJitLink libcupti; do
     ln -s "${link}_nvk.dylib" "$package_root/bin/$link.dylib"
     [[ $(readlink "$package_root/bin/$link.dylib") == "${link}_nvk.dylib" &&
         -e $package_root/bin/$link.dylib ]] || fail "invalid compatibility symlink: $link.dylib"
@@ -628,6 +631,9 @@ copy_source cuda/cuda_subset.h include/cuda.h
 copy_source cuda/include/cuda_runtime.h include/cuda_runtime.h
 copy_source cuda/include/cuda_runtime_api.h include/cuda_runtime_api.h
 copy_source cuda/include/cuda_profiler_api.h include/cuda_profiler_api.h
+for header in cupti.h cupti_activity.h cupti_result.h cupti_version.h; do
+    copy_source "cuda/include/$header" "include/$header"
+done
 copy_source cuda/include/cublas_v2.h include/cublas_v2.h
 copy_source cuda/include/cuComplex.h include/cuComplex.h
 copy_source cuda/include/library_types.h include/library_types.h
@@ -997,6 +1003,19 @@ copy_source cuda/tests/cuda_user_object_runtime_abi.c tests/cuda_user_object_run
 copy_source cuda/tests/cuda_user_object_runtime_local_abi.cpp tests/cuda_user_object_runtime_local_abi.cpp
 copy_source cuda/tests/context_local_storage_cpu.c tests/context_local_storage_cpu.c
 copy_source cuda/tests/cuda_profiler_control.c tests/cuda_profiler_control.c
+copy_source cuda/tests/cuda_kernel_trace_gpu.c tests/cuda_kernel_trace_gpu.c
+copy_source cuda/tests/cupti_runtime_driver_join_gpu.c tests/cupti_runtime_driver_join_gpu.c
+copy_source cuda/tests/cupti_activity_abi.c tests/cupti_activity_abi.c
+for source in calibrated_clock.c calibrated_clock.h kernel_trace_queue.c kernel_trace_queue.h \
+    kernel_trace_record.h trace_correlation.c trace_correlation.h cupti_activity_bridge.h \
+    cupti_activity_scope_abi.h cupti_activity_scope_bridge.c; do
+    copy_source "cuda/$source" "cuda/$source"
+done
+for source in activity_transport activity_api_scope activity_cuda_bridge trace_activity_adapter; do
+    copy_source "cuda/cupti/$source.c" "cuda/cupti/$source.c"
+    copy_source "cuda/cupti/$source.h" "cuda/cupti/$source.h"
+done
+copy_source cuda/cupti/public_cupti_exports.list cuda/cupti/public_cupti_exports.list
 copy_source cuda/tests/cuda_device_discovery_threads.c tests/cuda_device_discovery_threads.c
 copy_source cuda/tests/cuda_host_function.c tests/cuda_host_function.c
 copy_source cuda/tests/cuda_multihost_graph.c tests/cuda_multihost_graph.c
@@ -3250,6 +3269,8 @@ From this extracted directory, run:
   ./bin/cufft_plan3d_c2c_gpu
   ./bin/cufft_plan3d_z2z_gpu
   ./bin/cufft_estimate_cpu
+  ./bin/cuda_kernel_trace_gpu ./cuda/kernels/vector_add.sm_86.cubin
+  ./bin/cupti_runtime_driver_join_gpu ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/cudnn_op_tensor
   ./bin/cudnn_tensor_utilities
   ./bin/cudnn_metadata
@@ -3818,6 +3839,10 @@ for relative_file in \
     bin/libnvrtc.dylib \
     bin/libnvJitLink_nvk.dylib \
     bin/libnvJitLink.dylib \
+    bin/libcupti_nvk.dylib \
+    bin/libcupti.dylib \
+    bin/cuda_kernel_trace_gpu \
+    bin/cupti_runtime_driver_join_gpu \
     bin/nvvm_compile \
     bin/nvrtc_compile \
     bin/nvjitlink_worker \
@@ -4408,6 +4433,15 @@ for relative_file in \
     cuda/cuda_launch_params_internal.h \
     cuda/stream_capture_dependencies_internal.h \
     include/cuda_profiler_api.h \
+    include/cupti.h \
+    include/cupti_activity.h \
+    include/cupti_result.h \
+    include/cupti_version.h \
+    tests/cuda_kernel_trace_gpu.c \
+    tests/cupti_runtime_driver_join_gpu.c \
+    tests/cupti_activity_abi.c \
+    cuda/cupti_activity_bridge.h \
+    cuda/kernel_trace_record.h \
     cuda/cuda_user_object.c \
     cuda/cuda_user_object.h \
     cuda/runtime_user_object.c \

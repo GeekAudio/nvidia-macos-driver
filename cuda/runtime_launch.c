@@ -2,6 +2,7 @@
 
 #include "cuda_subset.h"
 #include "fatbin_image.h"
+#include "cupti_activity_bridge.h"
 #include "runtime_internal.h"
 
 #include <pthread.h>
@@ -955,7 +956,7 @@ cudaError_t cudaSetupArgument(const void *argument, size_t size, size_t offset)
     return nvkCudaRuntimeSetLastError(cudaSuccess);
 }
 
-cudaError_t cudaLaunch(const char *host_stub)
+static cudaError_t cuda_launch_legacy_impl(const char *host_stub)
 {
     CudaRegistration *registration = NULL;
     CudaKernelRegistration *kernel = NULL;
@@ -1081,12 +1082,21 @@ done:
     return nvkCudaRuntimeSetLastError(result);
 }
 
-cudaError_t cudaLaunchKernel(const void *function,
-                             dim3 grid,
-                             dim3 block,
-                             void **arguments,
-                             size_t shared_memory_bytes,
-                             cudaStream_t stream)
+cudaError_t cudaLaunch(const char *host_stub)
+{
+    struct nvk_cuda_activity_scope scope;
+    nvkCudaActivityScopeBegin(&scope, NVK_CUPTI_ACTIVITY_KIND_RUNTIME, 13);
+    cudaError_t result = cuda_launch_legacy_impl(host_stub);
+    nvkCudaActivityScopeEnd(&scope, (uint32_t)result);
+    return result;
+}
+
+static cudaError_t cuda_launch_kernel_impl(const void *function,
+                                            dim3 grid,
+                                            dim3 block,
+                                            void **arguments,
+                                            size_t shared_memory_bytes,
+                                            cudaStream_t stream)
 {
     CudaRegistration *registration = NULL;
     CudaKernelRegistration *kernel = NULL;
@@ -1156,6 +1166,32 @@ cudaError_t cudaLaunchKernel(const void *function,
     return nvkCudaRuntimeSetLastError(result);
 }
 
+static cudaError_t cuda_launch_kernel_with_cbid(
+    uint32_t cbid, const void *function, dim3 grid, dim3 block,
+    void **arguments, size_t shared_memory_bytes, cudaStream_t stream)
+{
+    struct nvk_cuda_activity_scope scope;
+    nvkCudaActivityScopeBegin(&scope, NVK_CUPTI_ACTIVITY_KIND_RUNTIME, cbid);
+    cudaError_t result = cuda_launch_kernel_impl(
+        function, grid, block, arguments, shared_memory_bytes, stream);
+    /* Runtime's registration lock is released by the implementation first.
+     * CUPTI may deliver callbacks while appending this outermost scope. */
+    nvkCudaActivityScopeEnd(&scope, (uint32_t)result);
+    return result;
+}
+
+cudaError_t cudaLaunchKernel(const void *function,
+                             dim3 grid,
+                             dim3 block,
+                             void **arguments,
+                             size_t shared_memory_bytes,
+                             cudaStream_t stream)
+{
+    return cuda_launch_kernel_with_cbid(
+        NVK_CUPTI_RUNTIME_CID_CUDA_LAUNCH_KERNEL, function, grid, block,
+        arguments, shared_memory_bytes, stream);
+}
+
 cudaError_t CUDARTAPI cudaLaunchKernel_ptsz(const void *function,
                                             dim3 grid,
                                             dim3 block,
@@ -1163,9 +1199,10 @@ cudaError_t CUDARTAPI cudaLaunchKernel_ptsz(const void *function,
                                             size_t shared_memory_bytes,
                                             cudaStream_t stream)
 {
-    return cudaLaunchKernel(function, grid, block, arguments,
-                            shared_memory_bytes,
-                            stream ? stream : cudaStreamPerThread);
+    return cuda_launch_kernel_with_cbid(
+        NVK_CUPTI_RUNTIME_CID_CUDA_LAUNCH_KERNEL_PTSZ, function, grid, block,
+        arguments, shared_memory_bytes,
+        stream ? stream : cudaStreamPerThread);
 }
 
 unsigned CUDARTAPI __cudaPushCallConfiguration(dim3 grid,
@@ -1222,7 +1259,8 @@ cudaError_t CUDARTAPI __cudaPopCallConfiguration(dim3 *grid,
 static cudaError_t launch_kernel_ex(const cudaLaunchConfig_t *config,
                                     const void *function,
                                     void **arguments,
-                                    bool per_thread_default)
+                                    bool per_thread_default,
+                                    uint32_t cbid)
 {
     if (!config || !function)
         return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
@@ -1247,22 +1285,25 @@ static cudaError_t launch_kernel_ex(const cudaLaunchConfig_t *config,
     cudaStream_t stream = config->stream;
     if (per_thread_default && !stream)
         stream = cudaStreamPerThread;
-    return cudaLaunchKernel(function, config->gridDim, config->blockDim,
-                            arguments, config->dynamicSmemBytes, stream);
+    return cuda_launch_kernel_with_cbid(
+        cbid, function, config->gridDim, config->blockDim, arguments,
+        config->dynamicSmemBytes, stream);
 }
 
 cudaError_t CUDARTAPI cudaLaunchKernelExC(const cudaLaunchConfig_t *config,
                                           const void *function,
                                           void **arguments)
 {
-    return launch_kernel_ex(config, function, arguments, false);
+    return launch_kernel_ex(config, function, arguments, false,
+                            NVK_CUPTI_RUNTIME_CID_CUDA_LAUNCH_KERNEL_EX_C);
 }
 
 cudaError_t CUDARTAPI cudaLaunchKernelExC_ptsz(const cudaLaunchConfig_t *config,
                                                const void *function,
                                                void **arguments)
 {
-    return launch_kernel_ex(config, function, arguments, true);
+    return launch_kernel_ex(config, function, arguments, true,
+                            NVK_CUPTI_RUNTIME_CID_CUDA_LAUNCH_KERNEL_EX_C_PTSZ);
 }
 
 cudaError_t CUDARTAPI cudaLaunchCooperativeKernel_ptsz(

@@ -1,5 +1,8 @@
 #define _DARWIN_C_SOURCE 1
 #include "backend.h"
+#include "calibrated_clock.h"
+#include "kernel_trace_queue.h"
+#include "trace_correlation.h"
 #include "va_guard.h"
 
 #include <dlfcn.h>
@@ -89,6 +92,9 @@ struct CudaVkContext {
     VkQueue queue;
     uint32_t queue_family;
     uint32_t timestamp_valid_bits;
+    enum nvk_calibrated_clock_extension calibrated_clock_extension;
+    struct nvk_calibrated_clock calibrated_clock;
+    bool kernel_trace_enabled;
     int sparse_vmm_supported;
     VkCommandPool command_pool;
     VkPhysicalDeviceMemoryProperties memory_properties;
@@ -150,6 +156,7 @@ struct CudaVkModule {
 struct CudaVkFunction {
     CudaVkModule *module;
     VkCuFunctionNVX handle;
+    char *name;
     size_t live_submissions;
     int destroy_requested;
 };
@@ -171,7 +178,22 @@ struct CudaVkSubmission {
     uint64_t serial;
     CudaVkBuffer *retained_buffer;
     CudaVkTimestamp *retained_timestamp;
+    struct CudaVkKernelTrace *kernel_trace;
     struct CudaVkHostTask *host_task;
+};
+
+struct CudaVkKernelTrace {
+    VkQueryPool pool;
+    bool queue_slot_reserved;
+    bool before_submit_valid;
+    struct nvk_calibrated_clock_sample before_submit;
+    struct CudaVkKernelTraceInfo info;
+    uint32_t grid[3];
+    uint32_t block[3];
+    uint32_t shared_memory_bytes;
+    char *name;
+    uint64_t api_end_ns;
+    struct CudaVkKernelTraceRecord record;
 };
 
 struct CudaVkWaitTicket {
@@ -244,6 +266,12 @@ monotonic_time_ns(void)
         return 0;
     return (uint64_t)value.tv_sec * 1000000000ull +
            (uint64_t)value.tv_nsec;
+}
+
+uint64_t
+cuda_vk_monotonic_time_ns(void)
+{
+    return monotonic_time_ns();
 }
 
 static void
@@ -968,11 +996,153 @@ cleanup:
 /* Takes ownership of the command buffer and retained resources on every path. A
  * device-lost submit is kept in the queue and quarantined with its resources. */
 static int
+kernel_trace_discard(CudaVkContext *context,
+                     struct CudaVkKernelTrace *trace)
+{
+    if (!trace)
+        return 0;
+    if (trace->pool != VK_NULL_HANDLE && !context->poisoned &&
+        context->vk.DestroyQueryPool)
+        context->vk.DestroyQueryPool(context->device, trace->pool, NULL);
+    if (trace->queue_slot_reserved)
+        nvk_kernel_trace_queue_release_reservation();
+    free(trace->name);
+    free(trace->record.name);
+    free(trace);
+    return 0;
+}
+
+static int
+kernel_trace_create(CudaVkContext *context, CudaVkFunction *function,
+                    const struct CudaVkKernelTraceInfo *info,
+                    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+                    uint32_t block_x, uint32_t block_y, uint32_t block_z,
+                    uint32_t shared_memory_bytes,
+                    struct CudaVkKernelTrace **out)
+{
+    *out = NULL;
+    if (!cuda_vk_kernel_trace_supported(context)) {
+        nvk_kernel_trace_queue_note_drop();
+        return 0;
+    }
+
+    size_t name_length = strnlen(function->name,
+                                 NVK_KERNEL_TRACE_NAME_MAX_BYTES);
+    if (name_length == NVK_KERNEL_TRACE_NAME_MAX_BYTES) {
+        nvk_kernel_trace_queue_note_drop();
+        return 0;
+    }
+    if (nvk_kernel_trace_queue_reserve() != 0)
+        return 0;
+
+    struct CudaVkKernelTrace *trace = calloc(1, sizeof(*trace));
+    if (!trace) {
+        nvk_kernel_trace_queue_release_reservation();
+        nvk_kernel_trace_queue_note_drop();
+        return 0;
+    }
+    trace->queue_slot_reserved = true;
+    trace->name = malloc(name_length + 1);
+    if (!trace->name) {
+        (void)kernel_trace_discard(context, trace);
+        nvk_kernel_trace_queue_note_drop();
+        return 0;
+    }
+    memcpy(trace->name, function->name, name_length + 1);
+    nvk_cuda_kernel_trace_info_copy(&trace->info, info);
+    trace->grid[0] = grid_x;
+    trace->grid[1] = grid_y;
+    trace->grid[2] = grid_z;
+    trace->block[0] = block_x;
+    trace->block[1] = block_y;
+    trace->block[2] = block_z;
+    trace->shared_memory_bytes = shared_memory_bytes;
+
+    VkQueryPoolCreateInfo query_info = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = 2,
+    };
+    VkResult result = context->vk.CreateQueryPool(
+        context->device, &query_info, NULL, &trace->pool);
+    if (result != VK_SUCCESS) {
+        kernel_trace_discard(context, trace);
+        nvk_kernel_trace_queue_note_drop();
+        return 0;
+    }
+    *out = trace;
+    return 0;
+}
+
+static int
+kernel_trace_complete(CudaVkContext *context,
+                      struct CudaVkKernelTrace *trace)
+{
+    struct nvk_calibrated_clock_sample after = {0};
+    uint64_t raw[2] = {0, 0};
+    struct nvk_calibrated_clock_map map = {0};
+    uint64_t start_ns = 0, end_ns = 0;
+    uint64_t start_error = 0, end_error = 0;
+    bool valid = trace->before_submit_valid &&
+                 nvk_calibrated_clock_take_sample(
+                     &context->calibrated_clock, context->device, &after) ==
+                     NVK_CALIBRATED_CLOCK_READY &&
+                 context->vk.GetQueryPoolResults(
+                     context->device, trace->pool, 0, 2, sizeof(raw), raw,
+                     sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+                 nvk_calibrated_clock_build_map(
+                     &trace->before_submit, &after,
+                     context->timestamp_valid_bits,
+                     (long double)context->properties.limits.timestampPeriod,
+                     &map) &&
+                 nvk_calibrated_clock_to_host_ns(
+                     &map, raw[0], &start_ns, &start_error) ==
+                     NVK_CALIBRATED_CLOCK_READY &&
+                 nvk_calibrated_clock_to_host_ns(
+                     &map, raw[1], &end_ns, &end_error) ==
+                     NVK_CALIBRATED_CLOCK_READY &&
+                 end_ns >= start_ns;
+    if (valid) {
+        trace->record = (struct CudaVkKernelTraceRecord) {
+            .name = trace->name,
+            .api_start_ns = trace->info.api_start_ns,
+            .api_end_ns = trace->api_end_ns,
+            .start_ns = start_ns,
+            .end_ns = end_ns,
+            .completed_ns = end_ns,
+            .timestamp_error_bound_ns =
+                start_error > end_error ? start_error : end_error,
+            .raw_start_ticks = raw[0],
+            .raw_end_ticks = raw[1],
+            .device_id = 0,
+            .grid = {trace->grid[0], trace->grid[1], trace->grid[2]},
+            .block = {trace->block[0], trace->block[1], trace->block[2]},
+            .shared_memory_bytes = trace->shared_memory_bytes,
+        };
+        nvk_cuda_kernel_trace_record_set_identity(&trace->record,
+                                                   &trace->info);
+        trace->name = NULL;
+    } else {
+        nvk_kernel_trace_queue_note_drop();
+    }
+    if (trace->pool != VK_NULL_HANDLE)
+        context->vk.DestroyQueryPool(context->device, trace->pool, NULL);
+    trace->pool = VK_NULL_HANDLE;
+    int published = valid &&
+        nvk_kernel_trace_queue_push_reserved(&trace->record) == 0;
+    if (published)
+        trace->queue_slot_reserved = false;
+    (void)kernel_trace_discard(context, trace);
+    return published ? 1 : 0;
+}
+
+static int
 submit_recorded_command(CudaVkContext *context,
                         VkCommandBuffer command_buffer,
                         CudaVkFunction *function,
                         CudaVkBuffer *retained_buffer,
                         CudaVkTimestamp *retained_timestamp,
+                        struct CudaVkKernelTrace *kernel_trace,
                         uint64_t *submission_serial,
                         char *error,
                         size_t error_capacity)
@@ -985,6 +1155,7 @@ submit_recorded_command(CudaVkContext *context,
                                        1, &command_buffer);
         buffer_finalize(retained_buffer);
         cuda_vk_timestamp_release(retained_timestamp);
+        kernel_trace_discard(context, kernel_trace);
         return set_error(error, error_capacity,
                          "out of memory tracking GPU submission");
     }
@@ -1001,6 +1172,7 @@ submit_recorded_command(CudaVkContext *context,
         free(submission);
         buffer_finalize(retained_buffer);
         cuda_vk_timestamp_release(retained_timestamp);
+        kernel_trace_discard(context, kernel_trace);
         return vk_error(error, error_capacity, "vkCreateFence", result);
     }
 
@@ -1017,6 +1189,7 @@ submit_recorded_command(CudaVkContext *context,
         free(submission);
         buffer_finalize(retained_buffer);
         cuda_vk_timestamp_release(retained_timestamp);
+        kernel_trace_discard(context, kernel_trace);
         return vk_error(error, error_capacity, "vkQueueSubmit", result);
     }
 
@@ -1025,6 +1198,7 @@ submit_recorded_command(CudaVkContext *context,
     submission->fence = fence;
     submission->retained_buffer = retained_buffer;
     submission->retained_timestamp = retained_timestamp;
+    submission->kernel_trace = kernel_trace;
     append_submission(context, submission, function);
     if (result == VK_ERROR_DEVICE_LOST) {
         context->poisoned = 1;
@@ -1052,6 +1226,79 @@ cuda_vk_supports_timestamps(const CudaVkContext *context)
            context->timestamp_valid_bits <= 64 &&
            context->properties.limits.timestampPeriod > 0.0f &&
            context->vk.CreateQueryPool != NULL;
+}
+
+int
+cuda_vk_kernel_trace_supported(const CudaVkContext *context)
+{
+    return cuda_vk_supports_timestamps(context) &&
+           context->calibrated_clock.status == NVK_CALIBRATED_CLOCK_READY &&
+           context->calibrated_clock.get_calibrated_timestamps != NULL &&
+           context->vk.GetQueryPoolResults != NULL &&
+           context->vk.CmdResetQueryPool != NULL &&
+           context->vk.CmdWriteTimestamp != NULL &&
+           context->vk.DestroyQueryPool != NULL;
+}
+
+int
+cuda_vk_kernel_trace_enabled(const CudaVkContext *context)
+{
+    return context && context->kernel_trace_enabled;
+}
+
+int
+cuda_vk_kernel_trace_enable(CudaVkContext *context, int enabled,
+                            char *error, size_t error_capacity)
+{
+    if (!context || context->poisoned || context->destroy_requested)
+        return set_error(error, error_capacity,
+                         "kernel trace needs a live Vulkan context");
+    if (enabled && !cuda_vk_kernel_trace_supported(context))
+        return set_error(error, error_capacity,
+                         "calibrated CLOCK_MONOTONIC and DEVICE timestamps are unavailable (status %d)",
+                         (int)context->calibrated_clock.status);
+    context->kernel_trace_enabled = enabled != 0;
+    return 0;
+}
+
+int
+cuda_vk_kernel_trace_set_api_end(CudaVkContext *context,
+                                 uint64_t submission_serial,
+                                 uint64_t api_end_ns)
+{
+    if (!context || submission_serial == 0 || api_end_ns == 0)
+        return -1;
+    for (struct CudaVkSubmission *submission = context->submission_head;
+         submission; submission = submission->next) {
+        if (submission->serial != submission_serial ||
+            !submission->kernel_trace)
+            continue;
+        submission->kernel_trace->api_end_ns = api_end_ns;
+        return 0;
+    }
+    return -1;
+}
+
+int
+cuda_vk_kernel_trace_pop(uint64_t context_id,
+                         struct CudaVkKernelTraceRecord *record)
+{
+    return nvk_kernel_trace_queue_pop(context_id, record);
+}
+
+void
+cuda_vk_kernel_trace_record_release(struct CudaVkKernelTraceRecord *record)
+{
+    if (!record)
+        return;
+    free(record->name);
+    memset(record, 0, sizeof(*record));
+}
+
+uint64_t
+cuda_vk_kernel_trace_dropped(void)
+{
+    return nvk_kernel_trace_queue_dropped();
 }
 
 void
@@ -1112,7 +1359,7 @@ cuda_vk_record_timestamp(CudaVkContext *context, CudaVkTimestamp **slot,
         goto failed;
     }
     timestamp->references++;
-    if (submit_recorded_command(context, command, NULL, NULL, timestamp,
+    if (submit_recorded_command(context, command, NULL, NULL, timestamp, NULL,
                                 serial, error, error_capacity) != 0)
         goto failed;
     timestamp->serial = *serial;
@@ -1177,6 +1424,15 @@ context_finalize(CudaVkContext *context)
             context->poisoned = 1;
     }
     close_host_queue(context);
+    while (context->submission_head) {
+        struct CudaVkSubmission *submission = context->submission_head;
+        context->submission_head = submission->next;
+        if (submission->kernel_trace) {
+            nvk_kernel_trace_queue_note_drop();
+            (void)kernel_trace_discard(context, submission->kernel_trace);
+            submission->kernel_trace = NULL;
+        }
+    }
     if (!context->poisoned) {
         if (context->device != VK_NULL_HANDLE && context->command_pool != VK_NULL_HANDLE)
             context->vk.DestroyCommandPool(context->device, context->command_pool, NULL);
@@ -1217,6 +1473,7 @@ function_finalize(CudaVkFunction *function)
     CudaVkContext *context = module->context;
     if (!context->poisoned && function->handle != VK_NULL_HANDLE)
         context->vk.DestroyCuFunctionNVX(context->device, function->handle, NULL);
+    free(function->name);
     free(function);
     if (module->live_functions > 0)
         module->live_functions--;
@@ -1234,6 +1491,11 @@ retire_submission(CudaVkContext *context)
         context->submission_tail = NULL;
     context->pending_submission_count--;
     context->completed_serial = submission->serial;
+    if (submission->kernel_trace) {
+        struct CudaVkKernelTrace *trace = submission->kernel_trace;
+        submission->kernel_trace = NULL;
+        (void)kernel_trace_complete(context, trace);
+    }
     if (submission->wait_pins == 0)
         context->vk.DestroyFence(context->device, submission->fence, NULL);
     if (submission->command_buffer)
@@ -1488,14 +1750,19 @@ cuda_vk_context_create(CudaVkContext **out,
     if (context->memory_budget_available)
         extensions[extension_count++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
     if (context->timestamp_valid_bits) {
-        /* Calibrated timestamp extensions guarantee a device clock across
-         * submissions. NVK's compute queue uses that clock for its queries. */
+        /* The optional host-calibrated trace is enabled only when the
+         * CLOCK_MONOTONIC domain is advertised and queryable. */
         if (device_has_extension(context, context->physical_device,
-                                 VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, NULL, 0) == 1)
+                                 VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, NULL, 0) == 1) {
             extensions[extension_count++] = VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
-        else if (device_has_extension(context, context->physical_device,
-                                      VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, NULL, 0) == 1)
+            context->calibrated_clock_extension =
+                NVK_CALIBRATED_CLOCK_EXTENSION_KHR;
+        } else if (device_has_extension(context, context->physical_device,
+                                      VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, NULL, 0) == 1) {
             extensions[extension_count++] = VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+            context->calibrated_clock_extension =
+                NVK_CALIBRATED_CLOCK_EXTENSION_EXT;
+        }
     }
     context->address_features = (VkPhysicalDeviceBufferDeviceAddressFeatures) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
@@ -1526,6 +1793,18 @@ cuda_vk_context_create(CudaVkContext **out,
 
     if (load_device_dispatch(context, error, error_capacity) != 0)
         goto fail;
+    if (context->calibrated_clock_extension !=
+        NVK_CALIBRATED_CLOCK_EXTENSION_NONE) {
+        (void)nvk_calibrated_clock_probe_host_domain(
+            &context->calibrated_clock,
+            context->calibrated_clock_extension,
+            context->instance, context->physical_device,
+            context->GetInstanceProcAddr);
+        if (context->calibrated_clock.status == NVK_CALIBRATED_CLOCK_READY)
+            (void)nvk_calibrated_clock_load_device_function(
+                &context->calibrated_clock, context->device,
+                context->vk.GetDeviceProcAddr);
+    }
     if (context->sparse_vmm_supported) {
         context->vk.QueueBindSparse = (PFN_vkQueueBindSparse)
             context->vk.GetDeviceProcAddr(context->device, "vkQueueBindSparse");
@@ -2452,6 +2731,7 @@ submit_copy_command(CudaVkContext *context,
     }
     return submit_recorded_command(context, command_buffer, NULL,
                                    retained_buffer, NULL,
+                                   NULL,
                                    submission_serial, error, error_capacity);
 }
 
@@ -2750,6 +3030,7 @@ cuda_vk_buffer_fill_pitched_pattern_async(
     }
     return submit_recorded_command(context, command_buffer, NULL,
                                    staging, NULL,
+                                   NULL,
                                    submission_serial, error, error_capacity);
 }
 
@@ -3140,6 +3421,12 @@ cuda_vk_function_create(CudaVkModule *module,
     if (!function)
         return set_error(error, error_capacity, "out of memory creating CUDA function handle");
     function->module = module;
+    function->name = strdup(name);
+    if (!function->name) {
+        free(function);
+        return set_error(error, error_capacity,
+                         "out of memory copying CUDA function name");
+    }
     VkCuFunctionCreateInfoNVX info = {
         .sType = VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX,
         .module = module->handle,
@@ -3148,6 +3435,7 @@ cuda_vk_function_create(CudaVkModule *module,
     VkResult result = module->context->vk.CreateCuFunctionNVX(
         module->context->device, &info, NULL, &function->handle);
     if (result != VK_SUCCESS) {
+        free(function->name);
         free(function);
         return vk_error(error, error_capacity, "vkCreateCuFunctionNVX", result);
     }
@@ -3177,6 +3465,7 @@ cuda_vk_launch_async(CudaVkFunction *function,
                      uint32_t shared_memory_bytes,
                      size_t parameter_count,
                      const void *const *params,
+                     const struct CudaVkKernelTraceInfo *trace_info,
                      uint64_t *submission_serial,
                      char *error,
                      size_t error_capacity)
@@ -3211,10 +3500,23 @@ cuda_vk_launch_async(CudaVkFunction *function,
 
     if (prepare_submission_slot(context, error, error_capacity) != 0)
         return -1;
+    struct CudaVkKernelTrace *kernel_trace = NULL;
+    if (context->kernel_trace_enabled) {
+        if (trace_info) {
+            (void)kernel_trace_create(context, function, trace_info,
+                                grid_x, grid_y, grid_z,
+                                block_x, block_y, block_z,
+                                shared_memory_bytes, &kernel_trace);
+        } else {
+            nvk_kernel_trace_queue_note_drop();
+        }
+    }
     VkCommandBuffer command_buffer = VK_NULL_HANDLE;
     if (begin_command_buffer(context, &command_buffer,
-                             error, error_capacity) != 0)
+                             error, error_capacity) != 0) {
+        kernel_trace_discard(context, kernel_trace);
         return -1;
+    }
 
     VkMemoryBarrier host_to_device = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -3230,6 +3532,13 @@ cuda_vk_launch_async(CudaVkFunction *function,
                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                    0, 1, &host_to_device, 0, NULL, 0, NULL);
 
+    if (kernel_trace) {
+        context->vk.CmdResetQueryPool(command_buffer, kernel_trace->pool, 0, 2);
+        context->vk.CmdWriteTimestamp(command_buffer,
+                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                      kernel_trace->pool, 0);
+    }
+
     VkCuLaunchInfoNVX launch_info = {
         .sType = VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX,
         .function = function->handle,
@@ -3244,6 +3553,10 @@ cuda_vk_launch_async(CudaVkFunction *function,
         .pParams = params,
     };
     context->vk.CmdCuLaunchKernelNVX(command_buffer, &launch_info);
+    if (kernel_trace)
+        context->vk.CmdWriteTimestamp(command_buffer,
+                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                      kernel_trace->pool, 1);
 
     VkMemoryBarrier device_to_host = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -3257,10 +3570,18 @@ cuda_vk_launch_async(CudaVkFunction *function,
     VkResult result = context->vk.EndCommandBuffer(command_buffer);
     if (result != VK_SUCCESS) {
         context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
+        kernel_trace_discard(context, kernel_trace);
         return vk_error(error, error_capacity, "vkEndCommandBuffer", result);
+    }
+    if (kernel_trace) {
+        kernel_trace->before_submit_valid =
+            nvk_calibrated_clock_take_sample(
+                &context->calibrated_clock, context->device,
+                &kernel_trace->before_submit) == NVK_CALIBRATED_CLOCK_READY;
     }
     return submit_recorded_command(context, command_buffer, function,
                                    NULL, NULL,
+                                   kernel_trace,
                                    submission_serial, error, error_capacity);
 }
 
@@ -3284,6 +3605,7 @@ cuda_vk_launch(CudaVkFunction *function,
     if (cuda_vk_launch_async(function, grid_x, grid_y, grid_z,
                              block_x, block_y, block_z,
                              shared_memory_bytes, parameter_count, params,
+                             NULL,
                              &submission_serial, error, error_capacity) != 0)
         return -1;
     return cuda_vk_wait_serial(function->module->context, submission_serial,

@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "kernel_trace_record.h"
 
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
@@ -16,6 +17,7 @@ typedef struct CudaVkSparseMemory CudaVkSparseMemory;
 typedef struct CudaVkModule CudaVkModule;
 typedef struct CudaVkFunction CudaVkFunction;
 typedef struct CudaVkTimestamp CudaVkTimestamp;
+
 typedef struct CudaVkWaitTicket CudaVkWaitTicket;
 
 typedef struct CudaVkModuleGlobal {
@@ -110,9 +112,23 @@ int cuda_vk_launch_async(CudaVkFunction *function,
                          uint32_t shared_memory_bytes,
                          size_t parameter_count,
                          const void *const *params,
+                         const struct CudaVkKernelTraceInfo *trace_info,
                          uint64_t *submission_serial,
                          char *error,
                          size_t error_capacity);
+int cuda_vk_kernel_trace_supported(const CudaVkContext *context);
+int cuda_vk_kernel_trace_enabled(const CudaVkContext *context);
+uint64_t cuda_vk_monotonic_time_ns(void);
+int cuda_vk_kernel_trace_enable(CudaVkContext *context, int enabled,
+                                char *error, size_t error_capacity);
+int cuda_vk_kernel_trace_set_api_end(CudaVkContext *context,
+                                     uint64_t submission_serial,
+                                     uint64_t api_end_ns);
+int cuda_vk_kernel_trace_pop(uint64_t context_id,
+                             struct CudaVkKernelTraceRecord *record);
+void cuda_vk_kernel_trace_record_release(
+    struct CudaVkKernelTraceRecord *record);
+uint64_t cuda_vk_kernel_trace_dropped(void);
 int cuda_vk_completed_serial(CudaVkContext *context,
                              uint64_t *completed_serial,
                              char *error,

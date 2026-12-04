@@ -100,6 +100,19 @@ typedef void (*CUhostFn)(void *userData);
 #define CU_LAUNCH_PARAM_BUFFER_SIZE \
     ((void *)(uintptr_t)CU_LAUNCH_PARAM_BUFFER_SIZE_AS_INT)
 
+struct CudaVkKernelTraceRecord;
+/* NULL context drains the global process-owned queue; a non-NULL live context
+ * filters records to that context. The drop count is always process-wide and
+ * cumulative. Pop transfers record.name to the caller. Driver-side producers
+ * only stage records; clients must deliver them after Pop has returned. */
+CUresult nvkCudaTraceEnable(CUcontext context);
+CUresult nvkCudaTraceDisable(CUcontext context);
+CUresult nvkCudaTracePop(CUcontext context,
+                         struct CudaVkKernelTraceRecord *record,
+                         int *available);
+void nvkCudaTraceRecordRelease(struct CudaVkKernelTraceRecord *record);
+CUresult nvkCudaTraceDropped(CUcontext context, uint64_t *dropped);
+
 typedef enum CUuserObject_flags_enum {
     CU_USER_OBJECT_NO_DESTRUCTOR_SYNC = 1
 } CUuserObject_flags;

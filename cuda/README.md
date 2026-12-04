@@ -42,6 +42,12 @@ The build directory defaults to `cuda/build`; override it with `OUT=...`. `probe
 
 ## API coverage
 
+CUPTI launch activities are available through `libcupti_nvk.dylib` and the
+`libcupti.dylib` alias. The SDK ships local Activity headers. Run
+`make -C cuda test-cupti-activity-gpu` to check Runtime, Driver and Kernel9
+correlation with the selected NVK renderer.
+[Supported CUPTI activities](COMPATIBILITY.md#cupti-launch-activities)
+
 | Library | Supported subset |
 | --- | --- |
 | `libcuda_nvk.dylib` | Device query and UUID, a refcounted primary context plus one explicit context at a time, a current-context stack, device and pinned-host allocation, synchronous and asynchronous copies, byte memset, PTX/cubin linking, module/function lookup, and kernel launch on the default stream or an explicit stream. See [`cuda_subset.h`](cuda_subset.h). |

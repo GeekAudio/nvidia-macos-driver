@@ -1,5 +1,6 @@
 #define CUDA_SUBSET_NO_V2_SOURCE_ALIASES
 #include "cuda_subset.h"
+#include "cupti_activity_bridge.h"
 
 #include <stdbool.h>
 #include <string.h>
@@ -46,8 +47,10 @@ CUresult cuLaunchKernel_ptsz(CUfunction function, unsigned gx, unsigned gy, unsi
                             unsigned bx, unsigned by, unsigned bz, unsigned shared,
                             CUstream stream, void **parameters, void **extra)
 {
-    return cuLaunchKernel(function, gx, gy, gz, bx, by, bz, shared, per_thread(stream),
-                          parameters, extra);
+    return nvk_cuda_launch_kernel_with_cbid(
+        NVK_CUPTI_DRIVER_CID_CU_LAUNCH_KERNEL_PTSZ,
+        function, gx, gy, gz, bx, by, bz, shared, per_thread(stream),
+        parameters, extra);
 }
 
 CUresult cuMemcpyHtoDAsync_v2_ptsz(CUdeviceptr dst, const void *src, size_t bytes, CUstream stream)

@@ -1,0 +1,10 @@
+_cuptiGetVersion
+_cuptiGetResultString
+_cuptiActivityRegisterCallbacks
+_cuptiActivityEnable
+_cuptiActivityEnableContext
+_cuptiActivityDisable
+_cuptiActivityDisableContext
+_cuptiActivityFlushAll
+_cuptiActivityGetNextRecord
+_cuptiActivityGetNumDroppedRecords

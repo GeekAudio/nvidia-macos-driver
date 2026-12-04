@@ -1,6 +1,8 @@
 #include "cuda_subset.h"
 #include "cuda_launch_params_internal.h"
 #include "driver_state_lock.h"
+#include "cupti_activity_bridge.h"
+#include "trace_correlation.h"
 #include "stream_metadata_ids.h"
 
 #include "backend.h"
@@ -202,6 +204,7 @@ static CUstream g_streams;
 static CUevent g_events;
 static uintptr_t g_next_handle_token = (uintptr_t)0x10000u;
 static atomic_ullong g_next_stream_id = ATOMIC_VAR_INIT(1);
+static atomic_uint g_next_kernel_trace_correlation_id = ATOMIC_VAR_INIT(1);
 
 static CUresult context_thread_state_result(int result);
 static bool context_is_live(CUcontext context);
@@ -6589,11 +6592,102 @@ const char *nvk_graph_kernel_name(CUfunction function, const void *identity)
     return current && current->graph_identity == identity ? current->name : NULL;
 }
 
-CUresult cuLaunchKernel(CUfunction function,
-                        unsigned int grid_x, unsigned int grid_y, unsigned int grid_z,
-                        unsigned int block_x, unsigned int block_y, unsigned int block_z,
-                        unsigned int shared_memory_bytes, CUstream stream,
-                        void **kernel_parameters, void **extra)
+static CUresult
+trace_resolve_context(CUcontext handle, CUcontext *state)
+{
+    if (!state)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (handle) {
+        *state = find_context_by_handle(handle);
+        return context_is_live(*state) ? CUDA_SUCCESS : CUDA_ERROR_INVALID_CONTEXT;
+    }
+    return current_context(state);
+}
+
+CUresult nvkCudaTraceEnable(CUcontext handle)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult result = require_initialized();
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUcontext context = NULL;
+    result = trace_resolve_context(handle, &context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    char error[256] = {0};
+    if (cuda_vk_kernel_trace_enable(context->vk, 1, error, sizeof(error)) != 0) {
+        if (error[0])
+            fprintf(stderr, "cuda_subset: trace enable failed: %s\n", error);
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult nvkCudaTraceDisable(CUcontext handle)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult result = require_initialized();
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUcontext context = NULL;
+    result = trace_resolve_context(handle, &context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    return cuda_vk_kernel_trace_enable(context->vk, 0, NULL, 0) == 0
+               ? CUDA_SUCCESS : CUDA_ERROR_UNKNOWN;
+}
+
+CUresult nvkCudaTracePop(CUcontext handle,
+                         struct CudaVkKernelTraceRecord *record,
+                         int *available)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!record || !available)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult result = require_initialized();
+    if (result != CUDA_SUCCESS)
+        return result;
+    memset(record, 0, sizeof(*record));
+    if (!handle) {
+        *available = cuda_vk_kernel_trace_pop(0, record);
+        return CUDA_SUCCESS;
+    }
+    CUcontext context = find_context_by_handle(handle);
+    if (!context_is_live(context))
+        return CUDA_ERROR_INVALID_CONTEXT;
+    *available = cuda_vk_kernel_trace_pop(
+        (uint64_t)(uintptr_t)context->handle, record);
+    return CUDA_SUCCESS;
+}
+
+void nvkCudaTraceRecordRelease(struct CudaVkKernelTraceRecord *record)
+{
+    cuda_vk_kernel_trace_record_release(record);
+}
+
+CUresult nvkCudaTraceDropped(CUcontext handle, uint64_t *dropped)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (!dropped)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult result = require_initialized();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (handle) {
+        CUcontext context = find_context_by_handle(handle);
+        if (!context_is_live(context))
+            return CUDA_ERROR_INVALID_CONTEXT;
+    }
+    *dropped = cuda_vk_kernel_trace_dropped();
+    return CUDA_SUCCESS;
+}
+
+static CUresult cu_launch_kernel_impl(
+    CUfunction function,
+    unsigned int grid_x, unsigned int grid_y, unsigned int grid_z,
+    unsigned int block_x, unsigned int block_y, unsigned int block_z,
+    unsigned int shared_memory_bytes, CUstream stream,
+    void **kernel_parameters, void **extra)
 {
     NVK_CUDA_DRIVER_GUARD();
     CUcontext context;
@@ -6675,19 +6769,83 @@ CUresult cuLaunchKernel(CUfunction function,
     if (phase == GRAPH_REPLAY_VALIDATE)
         return CUDA_SUCCESS;
 
+    struct CudaVkKernelTraceInfo trace_info = {0};
+    const struct CudaVkKernelTraceInfo *trace_info_pointer = NULL;
+    if (cuda_vk_kernel_trace_enabled(context->vk)) {
+        unsigned long long stream_id = 0;
+        if (!stream || stream == CU_STREAM_LEGACY ||
+            stream == CU_STREAM_PER_THREAD) {
+            result = get_special_stream_id(
+                stream == CU_STREAM_PER_THREAD ? CU_STREAM_PER_THREAD
+                                               : CU_STREAM_LEGACY,
+                context, &stream_id);
+        } else {
+            CUstream live_stream = find_live_stream(stream);
+            if (!live_stream)
+                return CUDA_ERROR_INVALID_HANDLE;
+            stream_id = live_stream->id;
+            result = CUDA_SUCCESS;
+        }
+        if (result != CUDA_SUCCESS)
+            return result;
+        uint32_t correlation_id = nvk_cuda_trace_correlation_for_launch(
+            true, &g_next_kernel_trace_correlation_id);
+        trace_info = (struct CudaVkKernelTraceInfo) {
+            .context_id = (uint64_t)(uintptr_t)context->handle,
+            .stream_id = (uint64_t)stream_id,
+            .correlation_id = correlation_id,
+            .api_start_ns = cuda_vk_monotonic_time_ns(),
+        };
+        trace_info_pointer = &trace_info;
+    }
     if (cuda_vk_launch_async(live_function->vk,
                              grid_x, grid_y, grid_z,
                              block_x, block_y, block_z,
                              shared_memory_bytes,
                              live_function->parameter_count,
                              (const void *const *)kernel_parameters,
+                             trace_info_pointer,
                              &serial, error, sizeof(error)) != 0) {
         fprintf(stderr, "cuda_subset: kernel launch failed: %s\n",
                 error[0] ? error : "unknown NVK backend error");
         return CUDA_ERROR_UNKNOWN;
     }
+    if (trace_info_pointer &&
+        cuda_vk_kernel_trace_set_api_end(
+            context->vk, serial, cuda_vk_monotonic_time_ns()) != 0) {
+        fprintf(stderr, "cuda_subset: failed to close traced kernel API interval\n");
+    }
     record_stream_operation(context, stream, serial);
     return CUDA_SUCCESS;
+}
+
+CUresult nvk_cuda_launch_kernel_with_cbid(
+    uint32_t cbid, CUfunction function,
+    unsigned int grid_x, unsigned int grid_y, unsigned int grid_z,
+    unsigned int block_x, unsigned int block_y, unsigned int block_z,
+    unsigned int shared_memory_bytes, CUstream stream,
+    void **kernel_parameters, void **extra)
+{
+    struct nvk_cuda_activity_scope scope;
+    nvkCudaActivityScopeBegin(&scope, NVK_CUPTI_ACTIVITY_KIND_DRIVER, cbid);
+    CUresult result = cu_launch_kernel_impl(
+        function, grid_x, grid_y, grid_z, block_x, block_y, block_z,
+        shared_memory_bytes, stream, kernel_parameters, extra);
+    /* The implementation's Driver guard is cleaned up before this point. */
+    nvkCudaActivityScopeEnd(&scope, (uint32_t)result);
+    return result;
+}
+
+CUresult cuLaunchKernel(CUfunction function,
+                        unsigned int grid_x, unsigned int grid_y, unsigned int grid_z,
+                        unsigned int block_x, unsigned int block_y, unsigned int block_z,
+                        unsigned int shared_memory_bytes, CUstream stream,
+                        void **kernel_parameters, void **extra)
+{
+    return nvk_cuda_launch_kernel_with_cbid(
+        NVK_CUPTI_DRIVER_CID_CU_LAUNCH_KERNEL, function,
+        grid_x, grid_y, grid_z, block_x, block_y, block_z,
+        shared_memory_bytes, stream, kernel_parameters, extra);
 }
 
 static void unload_module(CUmodule module)

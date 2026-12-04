@@ -19,5 +19,12 @@ esac
 "$PTXJIT" "$NVJITLINK" "$tmp/$base.ptx" "$tmp/$base.sm_86.cubin"
 python3 "$script_dir/../cublaslt/verify_cubin.py" --entry "nvk_cudnn_$base${entry_suffix:-}" \
   --parameter-size "$size" --ptx "$tmp/$base.ptx" --cubin "$tmp/$base.sm_86.cubin"
+if [ "$base" = batchnorm_training_f32 ]; then
+  for entry in nvk_cudnn_batchnorm_training_f16_v1 nvk_cudnn_batchnorm_training_bf16_v1; do
+    python3 "$script_dir/../cublaslt/verify_cubin.py" \
+      --entry "$entry" --parameter-size "$size" \
+      --ptx "$tmp/$base.ptx" --cubin "$tmp/$base.sm_86.cubin"
+  done
+fi
 mkdir -p "$output_dir"
 cp "$tmp/$base.ptx" "$tmp/$base.sm_86.cubin" "$output_dir/"

@@ -6,6 +6,10 @@ struct Coordinates {
   uint64_t n, c, d, h, w;
 };
 
+struct Bfloat16 {
+  uint16_t bits;
+};
+
 DEVICE uint64_t offset(const uint32_t stride[5], Coordinates p) {
   return p.n * stride[0] + p.c * stride[1] + p.d * stride[2] +
          p.h * stride[3] + p.w * stride[4];
@@ -45,6 +49,36 @@ DEVICE void blend(float *dst, float value, float alpha, float beta) {
   *dst = alpha * value + prior;
 }
 
+DEVICE float load_data(float value) {
+  return value;
+}
+
+DEVICE float load_data(uint16_t bits) {
+  float value;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(value) : "h"(bits));
+  return value;
+}
+
+DEVICE float load_data(Bfloat16 storage) {
+  float value;
+  asm("cvt.f32.bf16 %0, %1;" : "=f"(value) : "h"(storage.bits));
+  return value;
+}
+
+DEVICE void blend(uint16_t *dst, float value, float alpha, float beta) {
+  const float prior = beta == 0.0f ? 0.0f : beta * load_data(*dst);
+  uint16_t bits;
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(bits) : "f"(alpha * value + prior));
+  *dst = bits;
+}
+
+DEVICE void blend(Bfloat16 *dst, float value, float alpha, float beta) {
+  const float prior = beta == 0.0f ? 0.0f : beta * load_data(*dst);
+  uint16_t bits;
+  asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(bits) : "f"(alpha * value + prior));
+  dst->bits = bits;
+}
+
 DEVICE bool is_infinite(float value) {
   return __builtin_isinf(value);
 }
@@ -68,15 +102,14 @@ DEVICE void update_average(float *dst, const float *prior, double statistic, dou
     *dst = (float)((1.0 - factor) * *prior + factor * statistic);
 }
 
-extern "C" __global__ void
-nvk_cudnn_batchnorm_training_f32_v4(nvk_cudnn_bn_training_params p) {
-  __attribute__((shared)) double scratch[NVK_CUDNN_BATCHNORM_BLOCK_SIZE];
+template <typename Storage>
+DEVICE void train(const nvk_cudnn_bn_training_params &p, double *scratch) {
   const uint64_t spatial_size = (uint64_t)p.dimensions[2] * p.dimensions[3] * p.dimensions[4];
   const uint64_t group_count = p.dimensions[1] * (p.spatial ? 1 : spatial_size);
   const uint64_t sample_count = p.dimensions[0] * (p.spatial ? spatial_size : 1);
-  const float *x = (const float *)p.x;
-  const float *dy = (const float *)p.dy;
-  float *out = (float *)p.output;
+  const Storage *x = (const Storage *)p.x;
+  const Storage *dy = (const Storage *)p.dy;
+  Storage *out = (Storage *)p.output;
   const float *scale = (const float *)p.scale;
   float *parameter_result = (float *)p.bias_or_dscale;
   float *saved_mean = (float *)p.saved_mean;
@@ -108,12 +141,12 @@ nvk_cudnn_batchnorm_training_f32_v4(nvk_cudnn_bn_training_params p) {
     } else {
       double local_sum = 0.0;
       for (uint64_t i = threadIdx.x; i < sample_count; i += blockDim.x)
-        local_sum += x[offset(p.x_stride, position(parameter, i, p))];
+        local_sum += load_data(x[offset(p.x_stride, position(parameter, i, p))]);
       precise_mean = block_sum(local_sum, scratch) / (double)sample_count;
 
       double local_squared_error = 0.0;
       for (uint64_t i = threadIdx.x; i < sample_count; i += blockDim.x) {
-        const double delta = x[offset(p.x_stride, position(parameter, i, p))] - precise_mean;
+        const double delta = load_data(x[offset(p.x_stride, position(parameter, i, p))]) - precise_mean;
         local_squared_error += delta * delta;
       }
       squared_error = block_sum(local_squared_error, scratch);
@@ -155,21 +188,21 @@ nvk_cudnn_batchnorm_training_f32_v4(nvk_cudnn_bn_training_params p) {
       const float bias = parameter_result[bias_index];
       for (uint64_t i = threadIdx.x; i < sample_count; i += blockDim.x) {
         const Coordinates at = position(parameter, i, p);
-        const double centered = (double)x[offset(p.x_stride, at)] - precise_mean;
+        const double centered = (double)load_data(x[offset(p.x_stride, at)]) - precise_mean;
         const float normalized = (float)(centered * inverse);
         const float value = scale[scale_index] * normalized + bias;
-        float *destination = out + offset(p.output_stride, at);
+        Storage *destination = out + offset(p.output_stride, at);
         blend(destination, value, p.alpha_data, p.beta_data);
         if (is_infinite(normalized) || is_infinite(value) ||
-            is_infinite(*destination))
+            is_infinite(load_data(*destination)))
           report_overflow(p);
       }
     } else {
       double scale_sum = 0.0, bias_sum = 0.0;
       for (uint64_t i = threadIdx.x; i < sample_count; i += blockDim.x) {
         const Coordinates at = position(parameter, i, p);
-        const float upstream = dy[offset(p.dy_stride, at)];
-        const double centered = (double)x[offset(p.x_stride, at)] - precise_mean;
+        const float upstream = load_data(dy[offset(p.dy_stride, at)]);
+        const double centered = (double)load_data(x[offset(p.x_stride, at)]) - precise_mean;
         const float normalized = (float)(centered * inverse);
         scale_sum += (double)upstream * normalized;
         bias_sum += upstream;
@@ -191,16 +224,34 @@ nvk_cudnn_batchnorm_training_f32_v4(nvk_cudnn_bn_training_params p) {
       const double avg_bias = dbias / (double)sample_count;
       for (uint64_t i = threadIdx.x; i < sample_count; i += blockDim.x) {
         const Coordinates at = position(parameter, i, p);
-        const double centered = (double)x[offset(p.x_stride, at)] - precise_mean;
+        const double centered = (double)load_data(x[offset(p.x_stride, at)]) - precise_mean;
         const float normalized = (float)(centered * inverse);
-        const double projected = dy[offset(p.dy_stride, at)] - avg_bias - normalized * avg_scale;
+        const double projected = load_data(dy[offset(p.dy_stride, at)]) - avg_bias - normalized * avg_scale;
         const float dx = (float)((double)scale[scale_index] * inverse * projected);
-        float *destination = out + offset(p.output_stride, at);
+        Storage *destination = out + offset(p.output_stride, at);
         blend(destination, dx, p.alpha_data, p.beta_data);
         if (is_infinite(normalized) || is_infinite(dx) ||
-            is_infinite(*destination))
+            is_infinite(load_data(*destination)))
           report_overflow(p);
       }
     }
   }
+}
+
+extern "C" __global__ void
+nvk_cudnn_batchnorm_training_f32_v4(nvk_cudnn_bn_training_params p) {
+  __attribute__((shared)) double scratch[NVK_CUDNN_BATCHNORM_BLOCK_SIZE];
+  train<float>(p, scratch);
+}
+
+extern "C" __global__ void
+nvk_cudnn_batchnorm_training_f16_v1(nvk_cudnn_bn_training_params p) {
+  __attribute__((shared)) double scratch[NVK_CUDNN_BATCHNORM_BLOCK_SIZE];
+  train<uint16_t>(p, scratch);
+}
+
+extern "C" __global__ void
+nvk_cudnn_batchnorm_training_bf16_v1(nvk_cudnn_bn_training_params p) {
+  __attribute__((shared)) double scratch[NVK_CUDNN_BATCHNORM_BLOCK_SIZE];
+  train<Bfloat16>(p, scratch);
 }

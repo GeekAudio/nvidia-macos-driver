@@ -39,15 +39,15 @@ def reference_forward_and_gradients(x, weight, bias, grad_output, running_mean,
             new_running_mean, new_running_var)
 
 
-def check_batchnorm(memory_format, layout_name):
+def check_batchnorm(memory_format, layout_name, data_type):
     seed = 4601
     generator = torch.Generator(device="cpu").manual_seed(seed)
     shape = (3, 4, 7, 5)
     channels = shape[1]
     epsilon = 1e-4
     momentum = 0.2
-    x_cpu = torch.randn(shape, generator=generator, dtype=torch.float32) * 0.4
-    grad_cpu = torch.randn(shape, generator=generator, dtype=torch.float32) * 0.3
+    x_cpu = (torch.randn(shape, generator=generator, dtype=torch.float32) * 0.4).to(data_type)
+    grad_cpu = (torch.randn(shape, generator=generator, dtype=torch.float32) * 0.3).to(data_type)
     weight_cpu = torch.linspace(0.65, 1.35, channels)
     bias_cpu = torch.linspace(-0.2, 0.3, channels)
     running_mean_cpu = torch.linspace(-0.15, 0.15, channels)
@@ -96,10 +96,19 @@ def check_batchnorm(memory_format, layout_name):
                       module.running_var)
     labels = ("BatchNorm2d output", "input gradient", "scale gradient",
               "bias gradient", "updated running mean", "updated running variance")
-    for actual, reference, label in zip(actual_outputs, expected, labels):
-        close(actual, reference, label)
+    for index, (actual, reference, label) in enumerate(zip(actual_outputs, expected, labels)):
+        output_type = data_type if index < 2 else torch.float32
+        if actual.dtype != output_type:
+            raise RuntimeError(f"{label} has dtype {actual.dtype}, expected {output_type}")
+        if output_type != torch.float32:
+            tolerance = 2 * torch.finfo(output_type).eps
+            close(actual, reference.to(output_type).double(), label,
+                  atol=tolerance, rtol=tolerance)
+        else:
+            close(actual, reference, label)
 
-    print(f"PASS PyTorch BatchNorm2d training selected cuDNN backend ({layout_name}), "
+    test_name = f"FP16 {layout_name}" if data_type == torch.float16 else layout_name
+    print(f"PASS PyTorch BatchNorm2d training selected cuDNN backend ({test_name}), "
           f"{output.numel()} output values, input/scale/bias gradients, "
           "updated running statistics, CPU float64 oracle")
 
@@ -108,6 +117,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("torch_prefix", type=pathlib.Path)
     parser.add_argument("--cudnn-version", type=int, default=92801)
+    data_types = {"fp32": torch.float32, "fp16": torch.float16}
+    parser.add_argument("--dtype", choices=data_types, default="fp32",
+                        help="Data tensor type. Parameters and statistics use FP32.")
     args = parser.parse_args()
 
     torch_origin = pathlib.Path(torch._C.__file__).resolve()
@@ -123,8 +135,9 @@ def main():
     torch.backends.cudnn.enabled = True
     torch.backends.cudnn.allow_tf32 = False
 
-    check_batchnorm(torch.contiguous_format, "contiguous")
-    check_batchnorm(torch.channels_last, "channels-last")
+    data_type = data_types[args.dtype]
+    check_batchnorm(torch.contiguous_format, "contiguous", data_type)
+    check_batchnorm(torch.channels_last, "channels-last", data_type)
 
 
 if __name__ == "__main__":

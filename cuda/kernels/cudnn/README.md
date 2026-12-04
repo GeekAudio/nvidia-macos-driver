@@ -208,12 +208,14 @@ CLANG=clang LLC=llc PTXJIT=./cuda/build/ptxjit NVJITLINK=/path/to/libnvJitLink.s
 
 ## Legacy batch normalization training
 
-`nvk_cudnn_batchnorm_training_f32_v3` accepts a 272-byte parameter block and
-launches 128 threads per block. Each block processes one or more independent
+`nvk_cudnn_batchnorm_training_f32_v4`, `nvk_cudnn_batchnorm_training_f16_v1`
+and `nvk_cudnn_batchnorm_training_bf16_v1` share a 280-byte parameter block
+and launch 128 threads per block. Each block processes one or more independent
 normalization groups using shared-memory reductions with FP64 accumulators.
-Its forward path can save FP32 mean and inverse standard deviation and update
-running statistics. Its backward path reduces scale and bias gradients before
-writing individual input gradients. The graph forward and backward paths share this kernel. They support separate
+The forward paths can save FP32 mean and inverse standard deviation and update
+running statistics. Their backward paths reduce scale and bias gradients before
+writing individual input gradients. FP16 and BF16 loads convert to FP32, and stores round to the tensor's storage type. Affine parameters and statistics use FP32. Graph forward
+and backward use the FP32 entry and support separate
 channel strides for scale, bias, saved and running statistics, and gradients.
 `NVK_CUDNN_BATCHNORM_TRAINING_CUBIN`
 overrides the bundled image. Supply an output directory and the `training`

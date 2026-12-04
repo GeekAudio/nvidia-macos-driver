@@ -791,6 +791,12 @@ static CUresult parse_jit_options(unsigned count,
         case CU_JIT_GENERATE_LINE_INFO:
             compile_options->generate_line_info = value != 0;
             break;
+        case CU_JIT_MAX_REGISTERS:
+            if (value > UINT32_MAX)
+                return CUDA_ERROR_INVALID_VALUE;
+            compile_options->has_max_registers = true;
+            compile_options->max_registers = (uint32_t)value;
+            break;
         default:
             return CUDA_ERROR_NOT_SUPPORTED;
         }

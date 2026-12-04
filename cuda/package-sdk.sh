@@ -357,6 +357,7 @@ required_build_files=(
     libnvJitLink_nvk.dylib
     ptxjit
     cuda_jit_flags_gpu
+    driver_link_max_registers_gpu
     nvvm_compile
     nvrtc_compile
     nvjitlink_worker
@@ -470,11 +471,13 @@ required_build_files=(
     cudnn_divnorm_cpu_oracle
     cudnn_divnorm_gpu
     cudnn_reduce
+    cudnn_reduce_half_float
     cudnn_dropout
     cudnn_convolution_bias_activation
     cudnn_pooling
     cudnn_batchnorm
     cudnn_batchnorm_ex
+    cudnn_batchnorm_training_mixed_gpu
     cudnn_norm
     cudnn_norm_backward
     cudnn_sdpa
@@ -851,6 +854,7 @@ copy_source cuda/tests/cudnn_normalization.c tests/cudnn_normalization.c
 copy_source cuda/tests/cudnn_lrn_reference.c tests/cudnn_lrn_reference.c
 copy_source cuda/tests/cudnn_lrn_abi.c tests/cudnn_lrn_abi.c
 copy_source cuda/tests/cudnn_reduce.c tests/cudnn_reduce.c
+copy_source cuda/tests/cudnn_reduce_half_float.c tests/cudnn_reduce_half_float.c
 copy_source cuda/tests/cudnn_dropout.c tests/cudnn_dropout.c
 copy_source cuda/tests/cudnn_convolution_bias_activation.c tests/cudnn_convolution_bias_activation.c
 copy_source cuda/runtime_api.c cuda/runtime_api.c
@@ -1140,6 +1144,7 @@ copy_source cuda/tests/make_nvfatbin.c tests/make_nvfatbin.c
 copy_source cuda/tests/make_module_fatbin.c tests/make_module_fatbin.c
 copy_source cuda/tests/module_fatbin_gpu.c tests/module_fatbin_gpu.c
 copy_source cuda/tests/cuda_jit_flags_gpu.c tests/cuda_jit_flags_gpu.c
+copy_source cuda/tests/driver_link_max_registers_gpu.c tests/driver_link_max_registers_gpu.c
 
 for component in README.md gemm.cu gemm_abi.h gemm.ptx gemm.sm_86.cubin \
     gemm_device_helpers.h gemm_type_codes.h gemm_batched_ptrarray.cu \
@@ -1457,6 +1462,7 @@ copy_source cuda/kernels/cudnn/rebuild-pooling-f32.sh \
 copy_source cuda/tests/cudnn_pooling.c tests/cudnn_pooling.c
 copy_source cuda/tests/cudnn_batchnorm.c tests/cudnn_batchnorm.c
 copy_source cuda/tests/cudnn_batchnorm_ex.c tests/cudnn_batchnorm_ex.c
+copy_source cuda/tests/cudnn_batchnorm_training_mixed_gpu.c tests/cudnn_batchnorm_training_mixed_gpu.c
 for file in batchnorm_inference_f32_abi.h batchnorm_inference_f32.cu batchnorm_inference_f32.ptx batchnorm_inference_f32.sm_86.cubin \
     batchnorm_training_f32_abi.h batchnorm_training_f32.cu batchnorm_training_f32.ptx batchnorm_training_f32.sm_86.cubin \
     batchnorm_graph_f32_abi.h batchnorm_graph_f32.cu batchnorm_graph_f32.ptx batchnorm_graph_f32.sm_86.cubin; do
@@ -2239,13 +2245,17 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     fail 'cuDNN batchnorm PTX/cubin ABI verification failed'
 
 bn_training_fixture="$REPO_ROOT/cuda/kernels/cudnn/batchnorm_training_f32"
-verify_nvptx_fixture "$bn_training_fixture.ptx" nvk_cudnn_batchnorm_training_f32_v4
-verify_sha256 "$bn_training_fixture.ptx" dbe9eff01f8236a88b4d4cc594625a12ee1a945dae1506ff106c77812f74fa98
-verify_sha256 "$bn_training_fixture.sm_86.cubin" 904b92b0e581bae39312312bbf6c0a6b032afc1d4917d8783dd79cf07ba991ec
-python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
-    --entry nvk_cudnn_batchnorm_training_f32_v4 --parameter-size 280 \
-    --ptx "$bn_training_fixture.ptx" --cubin "$bn_training_fixture.sm_86.cubin" ||
-    fail 'cuDNN batchnorm training PTX/cubin ABI verification failed'
+verify_sha256 "$bn_training_fixture.ptx" ea15f63eb22e5d692a4dfc09407c92df423dcd7a422819b490bc869d6f86bda6
+verify_sha256 "$bn_training_fixture.sm_86.cubin" 6262bb5c40cc680b202048d01f3b812c03da2b0848fd6fb7526b150b9316d8a1
+for bn_training_entry in nvk_cudnn_batchnorm_training_f32_v4 \
+                         nvk_cudnn_batchnorm_training_f16_v1 \
+                         nvk_cudnn_batchnorm_training_bf16_v1; do
+    verify_nvptx_fixture "$bn_training_fixture.ptx" "$bn_training_entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$bn_training_entry" --parameter-size 280 \
+        --ptx "$bn_training_fixture.ptx" --cubin "$bn_training_fixture.sm_86.cubin" ||
+        fail "cuDNN batchnorm training PTX/cubin ABI verification failed: $bn_training_entry"
+done
 bn_graph_fixture="$REPO_ROOT/cuda/kernels/cudnn/batchnorm_graph_f32"
 verify_nvptx_fixture "$bn_graph_fixture.ptx" nvk_cudnn_batchnorm_graph_f32
 verify_sha256 "$bn_graph_fixture.ptx" 6815da8006e0cebb2f49d8dca4d1b3bc236d5541aca6c34d5d090b202231745e
@@ -2603,10 +2613,10 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     fail 'cuDNN LRN PTX/cubin ABI verification failed'
 
 reduce_fixture="$REPO_ROOT/cuda/kernels/cudnn/reduce_f32"
-verify_sha256 "$reduce_fixture.ptx" d3e76038e642b852cb6f441125621114837b0d2d33e72e5f70a275bbb550495d
-verify_sha256 "$reduce_fixture.sm_86.cubin" 8f2818070c90090a0a93126eee95d83e3ea4b6e9163c736d8667c53785edcb26
+verify_sha256 "$reduce_fixture.ptx" 6042dd5172f57807c130e3164cf97d7774bd2fce25809b855d69940f57a95328
+verify_sha256 "$reduce_fixture.sm_86.cubin" ffa97a60de0d78d8927b168c2181d1cd5e5b9134dda778f49f54402e93395803
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
-    --entry nvk_cudnn_reduce_f32_v2 --parameter-size 160 \
+    --entry nvk_cudnn_reduce_f32_v3 --parameter-size 160 \
     --ptx "$reduce_fixture.ptx" --cubin "$reduce_fixture.sm_86.cubin" ||
     fail 'cuDNN reduce PTX/cubin ABI verification failed'
 
@@ -3084,6 +3094,7 @@ From this extracted directory, run:
   ./bin/cache-nvjitlink --verify
   NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/cuda_jit_flags_gpu ./cuda/kernels/vector_add.ptx
   NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/cuda_jit_flags_gpu ./cuda/kernels/vector_add.ptx --runtime-file
+  NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/driver_link_max_registers_gpu
   NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/nvrtc_compile_run
   NVK_CUDA_NVJITLINK=/path/to/libnvJitLink.so.12 ./bin/nvrtc_compile_run --flow-callback
   ./bin/nvrtc_extended_abi
@@ -3231,8 +3242,10 @@ From this extracted directory, run:
   ./bin/cudnn_divnorm_gpu > cudnn_divnorm_gpu.log
   python3 ./tests/check-cudnn-divnorm-gpu.py < cudnn_divnorm_gpu.log
   ./bin/cudnn_reduce
+  ./bin/cudnn_reduce_half_float
   ./bin/cudnn_dropout
   ./bin/cudnn_batchnorm_ex
+  ./bin/cudnn_batchnorm_training_mixed_gpu
   ./bin/cudnn_convolution_bias_activation
   ./bin/host_register ./cuda/kernels/vector_add.sm_86.cubin
 
@@ -4279,8 +4292,10 @@ for relative_file in \
     bin/cudnn_divnorm_cpu_oracle \
     bin/cudnn_divnorm_gpu \
     bin/cudnn_reduce \
+    bin/cudnn_reduce_half_float \
     bin/cudnn_dropout \
     bin/cudnn_batchnorm_ex \
+    bin/cudnn_batchnorm_training_mixed_gpu \
     bin/cudnn_convolution_bias_activation \
     include/cudnn_graph.h \
     include/cudnn_backend.h \
@@ -4597,6 +4612,7 @@ for relative_file in \
     tests/compile_cudnn_divnorm_official_abi.sh \
     tests/audit-cudnn-exports.py \
     tests/cudnn_reduce.c \
+    tests/cudnn_reduce_half_float.c \
     cuda/cudnn_reduce_internal.h \
     tests/cudnn_dropout.c \
     tests/cudnn_convolution_bias_activation.c \
@@ -4609,6 +4625,7 @@ for relative_file in \
     cuda/cudnn_pooling_internal.h \
     tests/cudnn_batchnorm.c \
     tests/cudnn_batchnorm_ex.c \
+    tests/cudnn_batchnorm_training_mixed_gpu.c \
     cuda/kernels/cudnn/batchnorm_inference_f32.cu \
     cuda/kernels/cudnn/batchnorm_inference_f32.ptx \
     cuda/kernels/cudnn/batchnorm_inference_f32.sm_86.cubin \
@@ -4758,6 +4775,8 @@ for relative_file in \
     tests/module_fatbin_gpu.c \
     bin/cuda_jit_flags_gpu \
     tests/cuda_jit_flags_gpu.c \
+    bin/driver_link_max_registers_gpu \
+    tests/driver_link_max_registers_gpu.c \
     licenses/zstd/LICENSE \
     tests/clang_host_stub.cu \
     tests/clang_host_compat.h \

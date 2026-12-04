@@ -22,7 +22,7 @@ NVK_DEVICE_INLINE float nvk_cudnn_reduce_f32_sqrt(float value) {
   return result;
 }
 
-extern "C" __global__ void nvk_cudnn_reduce_f32_v2(
+extern "C" __global__ void nvk_cudnn_reduce_f32_v3(
     const nvk_cudnn_reduce_f32_params params) {
   const nvk_cudnn_reduce_f32_params *p = &params;
   const uint64_t output_index =
@@ -76,9 +76,9 @@ extern "C" __global__ void nvk_cudnn_reduce_f32_v2(
     }
     const uint64_t input_offset =
         nvk_cudnn_reduce_f32_offset(input_coordinates, p->x_strides);
-    const float source = ((const float *)(uintptr_t)p->x)[input_offset];
-    /* Legacy cuDNN scales each input before reducing: reduce_op(alpha * A). */
-    const float value = p->alpha * source;
+    const uint32_t input_type = p->storage_types & NVK_CUDNN_REDUCE_TYPE_MASK;
+    const float source = nvk_gemm_load(p->x, input_offset, input_type);
+    const float value = source;
     const bool is_minmax = p->operation == NVK_CUDNN_REDUCE_MIN ||
                            p->operation == NVK_CUDNN_REDUCE_MAX;
     if (value != value && is_minmax) {
@@ -144,10 +144,14 @@ extern "C" __global__ void nvk_cudnn_reduce_f32_v2(
     accumulator = nvk_cudnn_reduce_f32_sqrt(accumulator);
   }
 
-  float output = accumulator;
+  const uint32_t output_type =
+      (p->storage_types >> NVK_CUDNN_REDUCE_TYPE_SHIFT) &
+      NVK_CUDNN_REDUCE_TYPE_MASK;
+  /* cudnnReduceTensor defines C = alpha * reduce_op(A) + beta * C. */
+  float output = p->alpha * accumulator;
   if (p->beta != 0.0f)
-    output += p->beta * ((const float *)(uintptr_t)p->y)[output_offset];
-  ((float *)(uintptr_t)p->y)[output_offset] = output;
+    output += p->beta * nvk_gemm_load(p->y, output_offset, output_type);
+  nvk_gemm_store(p->y, output_offset, output_type, output);
   if (p->indices)
     ((uint32_t *)(uintptr_t)p->indices)[output_index] = winner;
 }

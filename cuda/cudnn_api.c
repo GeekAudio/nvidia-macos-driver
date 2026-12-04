@@ -200,6 +200,8 @@ struct cudnnContext {
   CUfunction bn_inference_function;
   CUmodule bn_training_module;
   CUfunction bn_training_function;
+  CUfunction bn_training_f16_function;
+  CUfunction bn_training_bf16_function;
   CUmodule bn_graph_module;
   CUfunction bn_graph_function;
   CUmodule sdpa_forward_module;
@@ -4893,6 +4895,7 @@ done:
 typedef struct {
   const void *address;
   size_t span;
+  size_t alignment;
   bool writable;
 } BatchnormBuffer;
 
@@ -4903,7 +4906,8 @@ static cudnnStatus_t batchnorm_check_buffers(const BatchnormBuffer *buffers,
     const BatchnormBuffer *buffer = &buffers[i];
     if (!buffer->address)
       continue; // Optional pairs are validated at the public entry point.
-    if ((uintptr_t)buffer->address % sizeof(float))
+    if (buffer->alignment == 0 ||
+        (uintptr_t)buffer->address % buffer->alignment != 0)
       return CUDNN_STATUS_BAD_PARAM;
     cudnnStatus_t status = checked_span_for_device_pointer(buffer->address, buffer->span);
     if (status != CUDNN_STATUS_SUCCESS)
@@ -4922,6 +4926,11 @@ static cudnnStatus_t batchnorm_check_buffers(const BatchnormBuffer *buffers,
   return CUDNN_STATUS_SUCCESS;
 }
 
+static bool batchnorm_training_storage_supported(cudnnDataType_t type) {
+  return type == CUDNN_DATA_FLOAT || type == CUDNN_DATA_HALF ||
+         type == CUDNN_DATA_BFLOAT16;
+}
+
 static cudnnStatus_t batchnorm_training_descriptors(
     cudnnBatchNormMode_t mode, cudnnTensorDescriptor_t x,
     cudnnTensorDescriptor_t output, cudnnTensorDescriptor_t dy,
@@ -4932,8 +4941,10 @@ static cudnnStatus_t batchnorm_training_descriptors(
       !softmax_dimensions_equal(x, output) ||
       (p->backward && (!dy || !dy->configured || !softmax_dimensions_equal(x, dy))))
     return CUDNN_STATUS_BAD_PARAM;
-  if (x->data_type != CUDNN_DATA_FLOAT || output->data_type != CUDNN_DATA_FLOAT ||
-      parameter->data_type != CUDNN_DATA_FLOAT || (dy && dy->data_type != CUDNN_DATA_FLOAT))
+  if (!batchnorm_training_storage_supported(x->data_type) ||
+      output->data_type != x->data_type ||
+      parameter->data_type != CUDNN_DATA_FLOAT ||
+      (dy && dy->data_type != x->data_type))
     return CUDNN_STATUS_NOT_SUPPORTED;
 
   p->spatial = mode != CUDNN_BATCHNORM_PER_ACTIVATION;
@@ -4961,20 +4972,38 @@ static cudnnStatus_t batchnorm_training_descriptors(
   return CUDNN_STATUS_SUCCESS;
 }
 
-cudnnStatus_t nvk_cudnn_batchnorm_training_launch(
-    cudnnHandle_t handle, const nvk_cudnn_bn_training_params *p) {
+static cudnnStatus_t batchnorm_training_launch_typed(
+    cudnnHandle_t handle, const nvk_cudnn_bn_training_params *p,
+    cudnnDataType_t data_type) {
   cudnnStatus_t status = nvk_cudnn_batchnorm_training_prepare(handle);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
+  CUfunction *function = &handle->bn_training_function;
+  if (data_type != CUDNN_DATA_FLOAT) {
+    const bool half = data_type == CUDNN_DATA_HALF;
+    const char *entry = half ? "nvk_cudnn_batchnorm_training_f16_v1"
+                             : "nvk_cudnn_batchnorm_training_bf16_v1";
+    function = half ? &handle->bn_training_f16_function
+                    : &handle->bn_training_bf16_function;
+    status = prepare_graph_kernel(handle->bn_training_module, entry,
+                                  sizeof(*p), function);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+  }
   uint64_t groups = p->dimensions[1];
   if (!p->spatial)
     groups *= (uint64_t)p->dimensions[2] * p->dimensions[3] * p->dimensions[4];
   // The kernel cycles through groups when the tensor exceeds one grid.
   unsigned blocks = groups > 65535 ? 65535u : (unsigned)groups;
   void *args[] = {(void *)p};
-  return map_driver_error(cuLaunchKernel(handle->bn_training_function, blocks,
+  return map_driver_error(cuLaunchKernel(*function, blocks,
       1, 1, NVK_CUDNN_BATCHNORM_BLOCK_SIZE, 1, 1, 0,
       (CUstream)handle->stream, args, NULL));
+}
+
+cudnnStatus_t nvk_cudnn_batchnorm_training_launch(
+    cudnnHandle_t handle, const nvk_cudnn_bn_training_params *p) {
+  return batchnorm_training_launch_typed(handle, p, CUDNN_DATA_FLOAT);
 }
 
 static cudnnStatus_t batchnorm_forward_training_impl(
@@ -5005,10 +5034,15 @@ static cudnnStatus_t batchnorm_forward_training_impl(
       find_tensor(parameter_desc), &p, &xs, &ys, NULL, &ps);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
+  const size_t data_alignment =
+      xd->data_type == CUDNN_DATA_FLOAT ? sizeof(float) : sizeof(uint16_t);
   const BatchnormBuffer buffers[] = {
-      {x, xs, false}, {y, ys, true}, {scale, ps, false}, {bias, ps, false},
-      {running_mean, ps, true}, {running_variance, ps, true},
-      {saved_mean, ps, true}, {saved_inverse, ps, true}};
+      {x, xs, data_alignment, false}, {y, ys, data_alignment, true},
+      {scale, ps, sizeof(float), false}, {bias, ps, sizeof(float), false},
+      {running_mean, ps, sizeof(float), true},
+      {running_variance, ps, sizeof(float), true},
+      {saved_mean, ps, sizeof(float), true},
+      {saved_inverse, ps, sizeof(float), true}};
   status = batchnorm_check_buffers(buffers, sizeof(buffers) / sizeof(buffers[0]),
                                   x == y && softmax_strides_equal(xd, yd));
   if (status != CUDNN_STATUS_SUCCESS)
@@ -5021,7 +5055,7 @@ static cudnnStatus_t batchnorm_forward_training_impl(
     if (status != CUDNN_STATUS_SUCCESS)
       goto done;
   }
-  status = nvk_cudnn_batchnorm_training_launch(handle, &p);
+  status = batchnorm_training_launch_typed(handle, &p, xd->data_type);
   if (status == CUDNN_STATUS_SUCCESS && p.runtime_error_state)
     status = runtime_error_record_batchnorm(handle, (CUstream)handle->stream);
 done:
@@ -5066,16 +5100,21 @@ static cudnnStatus_t batchnorm_backward_impl(
       .scale = (uintptr_t)scale, .bias_or_dscale = (uintptr_t)dscale,
       .dbias = (uintptr_t)dbias, .saved_mean = (uintptr_t)saved_mean,
       .saved_inverse = (uintptr_t)saved_inverse, .epsilon = epsilon, .backward = 1};
+  cudnnTensorDescriptor_t x_view = find_tensor(x_desc);
   cudnnTensorDescriptor_t dx_view = find_tensor(dx_desc), dy_view = find_tensor(dy_desc);
   size_t xs, dxs, dys, ps;
-  status = batchnorm_training_descriptors(mode, find_tensor(x_desc), dx_view,
+  status = batchnorm_training_descriptors(mode, x_view, dx_view,
       dy_view, find_tensor(parameter_desc), &p, &xs, &dxs, &dys, &ps);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
+  const size_t data_alignment =
+      x_view->data_type == CUDNN_DATA_FLOAT ? sizeof(float) : sizeof(uint16_t);
   const BatchnormBuffer buffers[] = {
-      {dy, dys, false}, {dx, dxs, true}, {x, xs, false}, {scale, ps, false},
-      {dscale, ps, true}, {dbias, ps, true},
-      {saved_mean, ps, false}, {saved_inverse, ps, false}};
+      {dy, dys, data_alignment, false}, {dx, dxs, data_alignment, true},
+      {x, xs, data_alignment, false}, {scale, ps, sizeof(float), false},
+      {dscale, ps, sizeof(float), true}, {dbias, ps, sizeof(float), true},
+      {saved_mean, ps, sizeof(float), false},
+      {saved_inverse, ps, sizeof(float), false}};
   status = batchnorm_check_buffers(buffers, sizeof(buffers) / sizeof(buffers[0]),
                                   dx == dy && softmax_strides_equal(dx_view, dy_view));
   if (status != CUDNN_STATUS_SUCCESS)
@@ -5090,7 +5129,7 @@ static cudnnStatus_t batchnorm_backward_impl(
     if (status != CUDNN_STATUS_SUCCESS)
       goto done;
   }
-  status = nvk_cudnn_batchnorm_training_launch(handle, &p);
+  status = batchnorm_training_launch_typed(handle, &p, x_view->data_type);
   if (status == CUDNN_STATUS_SUCCESS && p.runtime_error_state)
     status = runtime_error_record_batchnorm(handle, (CUstream)handle->stream);
 done:
@@ -5219,7 +5258,8 @@ cudnnGetBatchNormalizationTrainingExReserveSpaceSize(
   cudnnTensorDescriptor_t x = find_tensor(x_desc);
   if (status == CUDNN_STATUS_SUCCESS && (!x || !x->configured))
     status = CUDNN_STATUS_BAD_PARAM;
-  if (status == CUDNN_STATUS_SUCCESS && x->data_type != CUDNN_DATA_FLOAT)
+  if (status == CUDNN_STATUS_SUCCESS &&
+      !batchnorm_training_storage_supported(x->data_type))
     status = CUDNN_STATUS_NOT_SUPPORTED;
   if (status == CUDNN_STATUS_SUCCESS)
     status = tensor4d_span_bytes(x, false, &x_span);

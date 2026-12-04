@@ -157,7 +157,7 @@ DNN_HEADERS += kernels/cudnn/rnn_lstm_training_f32_abi.h kernels/cudnn/rnn_lstm_
 DNN_HEADERS += cudnn_reorder_internal.h
 DNN_HEADERS += include/cudnn_subquadratic_ops.h kernels/cudnn/causal_conv1d_f32_abi.h
 DNN_HEADERS += cudnn_api_lock.h
-DNN_LEGACY_TESTS = $(addprefix $(OUT)/,cudnn_metadata cudnn_transform_tensor cudnn_transform_tensor_ex cudnn_lrn_reference cudnn_reduce cudnn_convolution_bias_activation cudnn_dropout cudnn_batchnorm_ex cudnn_seq_data cudnn_error_callback)
+DNN_LEGACY_TESTS = $(addprefix $(OUT)/,cudnn_metadata cudnn_transform_tensor cudnn_transform_tensor_ex cudnn_lrn_reference cudnn_reduce cudnn_reduce_half_float cudnn_convolution_bias_activation cudnn_dropout cudnn_batchnorm_ex cudnn_seq_data cudnn_error_callback)
 DNN_LEGACY_TESTS += $(OUT)/cudnn_im2col $(OUT)/cudnn_normalization $(OUT)/cudnn_derive_filter_regression $(OUT)/cudnn_rnn_descriptor
 DNN_LEGACY_TESTS += $(OUT)/cudnn_spatial_transformer_gpu $(OUT)/cudnn_runtime_error
 DNN_LEGACY_TESTS += $(OUT)/cudnn_divnorm_cpu_oracle $(OUT)/cudnn_divnorm_gpu
@@ -194,7 +194,7 @@ ALIASES = $(OUT)/libcuda.dylib $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(O
 all: $(OUT)/cufft_library_metadata
 all: $(OUT)/cufft_plan_many64_abi $(OUT)/cufft_plan_many64_gpu $(OUT)/driver_module_introspection
 all: $(OUT)/stream_metadata_identity_gpu $(OUT)/stream_metadata_identity_gpu_ptds
-all: $(OUT)/cuda_jit_flags_gpu
+all: $(OUT)/cuda_jit_flags_gpu $(OUT)/driver_link_max_registers_gpu $(OUT)/cudnn_batchnorm_training_mixed_gpu
 all: $(OUT)/pitched_memset $(OUT)/pitched_memset_ptds
 all: $(OUT)/driver_memset_16_32 $(OUT)/driver_memset_16_32_ptds
 all: $(OUT)/driver_copy2d $(OUT)/driver_copy2d_ptds $(OUT)/cusolver_potri $(OUT)/cublas_reductions_double $(OUT)/nvrtc_pch_artifact $(OUT)/cusolver_ormqr $(OUT)/driver_copy3d $(OUT)/driver_copy3d_ptds $(OUT)/cublas_vectors_double $(OUT)/cusparse_spsv $(OUT)/cusparse_spgemm $(OUT)/fft_plan_many $(OUT)/cudnn_tensor_utilities $(OUT)/cublas_reductions $(OUT)/cusolver_orgqr $(OUT)/cublas_vectors $(OUT)/cusparse_coo $(OUT)/fft_double $(OUT)/cudnn_op_tensor $(OUT)/cusolver_qr $(OUT)/nvrtc_extended_abi $(OUT)/pitched_copy3d $(OUT)/pitched_copy3d_ptds $(OUT)/curand_philox
@@ -1122,12 +1122,16 @@ test-cudnn-divnorm: $(OUT)/cudnn_divnorm_cpu_oracle $(OUT)/cudnn_divnorm_gpu
 	NVK_CUDNN_DIVNORM_CUBIN="$(abspath $(DNN_DIVNORM_KERNEL))" "$(OUT)/cudnn_divnorm_gpu" > "$(OUT)/cudnn_divnorm_gpu.log"
 	python3 tests/check-cudnn-divnorm-gpu.py < "$(OUT)/cudnn_divnorm_gpu.log"
 $(OUT)/cudnn_reduce: $(DNN_REDUCE_KERNEL)
+$(OUT)/cudnn_reduce_half_float: $(DNN_REDUCE_KERNEL)
 $(OUT)/cudnn_dropout: CUDNN_TEST_CPPFLAGS = -I.
 $(OUT)/cudnn_dropout: $(DNN_DROPOUT_KERNEL)
 $(OUT)/cudnn_convolution_bias_activation: $(DNN_KERNEL) $(DNN_ACTIVATION_KERNEL)
 $(OUT)/cudnn_graph: tests/cudnn_test_float16.h $(DNN_KERNEL) $(DNN_BACKWARD_KERNEL) $(DNN_CONV3D_KERNEL) $(DNN_BIAS_KERNEL) $(DNN_POINTWISE_KERNEL) $(DNN_BATCHNORM_GRAPH_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL) $(DNN_RESAMPLE_KERNEL) $(DNN_RESAMPLE3D_KERNEL)
 $(OUT)/cudnn_batchnorm: $(DNN_BATCHNORM_KERNEL) $(DNN_BATCHNORM_TRAINING_KERNEL)
 $(OUT)/cudnn_batchnorm_ex: $(DNN_BATCHNORM_TRAINING_KERNEL)
+$(OUT)/cudnn_batchnorm_training_mixed_gpu: tests/cudnn_batchnorm_training_mixed_gpu.c tests/cudnn_test_float16.h $(DNN_HEADERS) include/cuda_runtime_api.h $(OUT)/libcudnn.dylib $(OUT)/libcudart.dylib $(DNN_BATCHNORM_TRAINING_KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcudnn_nvk -lcudart_nvk $(LDFLAGS) -o "$@"
 $(OUT)/cudnn_norm: $(DNN_NORM_KERNEL) $(DNN_POINTWISE_KERNEL)
 $(OUT)/cudnn_norm_backward: $(DNN_NORM_BACKWARD_KERNEL)
 
@@ -1315,14 +1319,15 @@ $(OUT)/make_module_fatbin: tests/make_module_fatbin.c $(ELF_HOST) $(ELF_HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I../dlss \
 	    tests/make_module_fatbin.c $(ELF_HOST) -liconv -pthread $(LDFLAGS) -o "$@"
 
-$(OUT)/module_fatbin_gpu $(OUT)/cuda_jit_flags_gpu: $(OUT)/%: tests/%.c include/cuda.h include/cuda_runtime_api.h $(RUNTIME) $(LIB)
+$(OUT)/module_fatbin_gpu $(OUT)/cuda_jit_flags_gpu $(OUT)/driver_link_max_registers_gpu: $(OUT)/%: tests/%.c include/cuda.h include/cuda_runtime_api.h $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
 .PHONY: test-ptx-jit-flags
-test-ptx-jit-flags: $(OUT)/ptxjit $(OUT)/cuda_jit_flags_gpu
+test-ptx-jit-flags: $(OUT)/ptxjit $(OUT)/cuda_jit_flags_gpu $(OUT)/driver_link_max_registers_gpu
 	NVK_CUDA_NVJITLINK="$(NVK_CUDA_NVJITLINK)" "$(OUT)/cuda_jit_flags_gpu" kernels/vector_add.ptx
 	NVK_CUDA_NVJITLINK="$(NVK_CUDA_NVJITLINK)" "$(OUT)/cuda_jit_flags_gpu" kernels/vector_add.ptx --runtime-file
+	NVK_CUDA_NVJITLINK="$(NVK_CUDA_NVJITLINK)" "$(OUT)/driver_link_max_registers_gpu"
 
 $(OUT)/driver_library $(OUT)/driver_module_introspection: $(OUT)/%: tests/%.c include/cuda.h cuda_subset.h $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
@@ -1420,6 +1425,7 @@ test: test-stream-metadata-host
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_ACTIVATION_CUBIN="$(abspath $(DNN_ACTIVATION_KERNEL))" "$(OUT)/cudnn_activation"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BATCHNORM_CUBIN="$(abspath $(DNN_BATCHNORM_KERNEL))" NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" "$(OUT)/cudnn_batchnorm"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" "$(OUT)/cudnn_batchnorm_ex"
+	NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" "$(OUT)/cudnn_batchnorm_training_mixed_gpu"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_POOLING_CUBIN="$(abspath $(DNN_POOLING_KERNEL))" NVK_CUDNN_RESAMPLE_CUBIN="$(abspath $(DNN_RESAMPLE_KERNEL))" "$(OUT)/cudnn_pooling"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" "$(OUT)/cudnn_backward"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_OP_TENSOR_CUBIN="$(abspath $(DNN_OP_TENSOR_KERNEL))" "$(OUT)/cudnn_op_tensor"
@@ -1471,6 +1477,7 @@ test: test-stream-metadata-host
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_LRN_CUBIN="$(abspath $(DNN_LRN_KERNEL))" "$(OUT)/cudnn_lrn_reference"
 	$(MAKE) test-cudnn-divnorm
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_REDUCE_CUBIN="$(abspath $(DNN_REDUCE_KERNEL))" "$(OUT)/cudnn_reduce"
+	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_REDUCE_CUBIN="$(abspath $(DNN_REDUCE_KERNEL))" "$(OUT)/cudnn_reduce_half_float"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_DROPOUT_CUBIN="$(abspath $(DNN_DROPOUT_KERNEL))" "$(OUT)/cudnn_dropout"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_ACTIVATION_CUBIN="$(abspath $(DNN_ACTIVATION_KERNEL))" "$(OUT)/cudnn_convolution_bias_activation"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_CONV3D_CUBIN="$(abspath $(DNN_CONV3D_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" NVK_CUDNN_BATCHNORM_GRAPH_CUBIN="$(abspath $(DNN_BATCHNORM_GRAPH_KERNEL))" NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" NVK_CUDNN_RESAMPLE_CUBIN="$(abspath $(DNN_RESAMPLE_KERNEL))" NVK_CUDNN_RESAMPLE3D_CUBIN="$(abspath $(DNN_RESAMPLE3D_KERNEL))" NVK_CUDNN_CONV_BIAS_CUBIN="$(abspath $(DNN_BIAS_KERNEL))" "$(OUT)/cudnn_graph"

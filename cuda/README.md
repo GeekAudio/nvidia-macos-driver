@@ -274,8 +274,11 @@ Optional PTX loading uses the `ptxjit` helper beside `libcuda_nvk.dylib`. Set
 runs offline, targets `sm_86` and limits each compilation to 64 MiB of PTX,
 256 MiB of output cubin and 60 seconds. Driver and Runtime library loads
 and `cuModuleLoadDataEx` forward the debug and line-information options as
-nvJitLink `-g` and `-lineinfo`. `cuLinkCreate` accepts debug-info generation
-(`-g`). CUDA 12.9 treats line information as a compiler option.
+nvJitLink `-g` and `-lineinfo`. For PTX inputs, `cuLinkCreate` accepts
+`CU_JIT_GENERATE_DEBUG_INFO` and `CU_JIT_MAX_REGISTERS`, forwarded as
+`-g` and `-maxrregcount`. The PTX module loader and Driver/Runtime library
+loaders also accept the register limit. nvJitLink applies its architecture-specific minimum
+register allowance. CUDA 12.9 treats line information as a compiler option.
 The original cubin keeps its debug records. The NVK import view skips
 relocations targeting the non-loadable NVIDIA line table.
 Use `make -C cuda test-ptx-jit-flags` to load and run the compiled kernels

@@ -348,6 +348,12 @@ static CUresult parse_create_options(unsigned int count,
         case CU_JIT_GENERATE_DEBUG_INFO:
             parsed->compile_options.generate_debug_info = value != 0;
             break;
+        case CU_JIT_MAX_REGISTERS:
+            if (value > UINT32_MAX)
+                return CUDA_ERROR_INVALID_VALUE;
+            parsed->compile_options.has_max_registers = true;
+            parsed->compile_options.max_registers = (uint32_t)value;
+            break;
         default:
             /* Valid CUDA options outside the implemented linker subset must
              * not be silently treated as if they affected compilation. */

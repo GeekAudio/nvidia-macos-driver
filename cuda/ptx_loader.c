@@ -433,6 +433,37 @@ run_helper(const char *helper, const char *nvjitlink,
            const char *error_path, char *info_log, size_t info_capacity,
            char *error_log, size_t error_capacity)
 {
+    const bool limit_registers = compile_options &&
+                                 compile_options->has_max_registers;
+    char max_registers_option[48];
+    if (limit_registers) {
+        int length = snprintf(max_registers_option, sizeof(max_registers_option),
+                              "--max-registers=%u", compile_options->max_registers);
+        if (length < 0 || (size_t)length >= sizeof(max_registers_option))
+            return set_error(error_log, error_capacity,
+                             "cannot format linker register limit");
+    }
+
+    char *arguments[11];
+    size_t argument_count = 0;
+    arguments[argument_count++] = (char *)helper;
+    arguments[argument_count++] = (char *)"--link";
+    arguments[argument_count++] = (char *)(verbose ? "--verbose" : "--quiet");
+    if (compile_options && (compile_options->generate_debug_info ||
+                            compile_options->generate_line_info || limit_registers)) {
+        arguments[argument_count++] = (char *)(compile_options->generate_debug_info
+                                              ? "--debug-info" : "--no-debug-info");
+        arguments[argument_count++] = (char *)(compile_options->generate_line_info
+                                              ? "--line-info" : "--no-line-info");
+        if (limit_registers)
+            arguments[argument_count++] = max_registers_option;
+    }
+    arguments[argument_count++] = (char *)nvjitlink;
+    arguments[argument_count++] = (char *)directory;
+    arguments[argument_count++] = (char *)output_path;
+    arguments[argument_count++] = (char *)manifest_path;
+    arguments[argument_count] = NULL;
+
     posix_spawnattr_t attributes;
     posix_spawn_file_actions_t actions;
     pid_t child = -1;
@@ -471,28 +502,8 @@ run_helper(const char *helper, const char *nvjitlink,
                          strerror(spawn_result));
     }
 
-    bool use_compile_flags = compile_options &&
-        (compile_options->generate_debug_info || compile_options->generate_line_info);
-    char *const legacy_arguments[] = {
-        (char *)helper, (char *)"--link",
-        (char *)(verbose ? "--verbose" : "--quiet"),
-        (char *)nvjitlink, (char *)directory,
-        (char *)output_path, (char *)manifest_path, NULL
-    };
-    char *const flagged_arguments[] = {
-        (char *)helper, (char *)"--link",
-        (char *)(verbose ? "--verbose" : "--quiet"),
-        (char *)(compile_options && compile_options->generate_debug_info
-                     ? "--debug-info" : "--no-debug-info"),
-        (char *)(compile_options && compile_options->generate_line_info
-                     ? "--line-info" : "--no-line-info"),
-        (char *)nvjitlink, (char *)directory,
-        (char *)output_path, (char *)manifest_path, NULL
-    };
     spawn_result = posix_spawn(&child, helper, &actions, &attributes,
-                               use_compile_flags ? flagged_arguments
-                                                 : legacy_arguments,
-                               environ);
+                               arguments, environ);
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attributes);
     if (spawn_result != 0) {

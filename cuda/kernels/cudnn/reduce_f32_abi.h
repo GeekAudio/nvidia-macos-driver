@@ -18,6 +18,13 @@ enum nvk_cudnn_reduce_operation {
   NVK_CUDNN_REDUCE_NORM2 = 7
 };
 
+enum nvk_cudnn_reduce_storage_type {
+  NVK_CUDNN_REDUCE_TYPE_F32 = 0,
+  NVK_CUDNN_REDUCE_TYPE_F16 = 1,
+  NVK_CUDNN_REDUCE_TYPE_SHIFT = 2,
+  NVK_CUDNN_REDUCE_TYPE_MASK = 3
+};
+
 typedef struct nvk_cudnn_reduce_f32_params {
   uint64_t x;
   uint64_t y;
@@ -29,6 +36,8 @@ typedef struct nvk_cudnn_reduce_f32_params {
   uint32_t operation;
   uint32_t nan_propagation;
   uint32_t reduce_dimensions[NVK_CUDNN_REDUCE_RANK];
+  /* Occupies the existing four-byte ABI padding at offset 132. */
+  uint32_t storage_types;
   uint64_t output_elements;
   uint64_t reduce_elements;
   float alpha;
@@ -56,6 +65,8 @@ static_assert(offsetof(nvk_cudnn_reduce_f32_params, output_elements) == 136,
               "cuDNN reduce parameter ABI offsets");
 static_assert(offsetof(nvk_cudnn_reduce_f32_params, reduce_elements) == 144,
               "cuDNN reduce parameter ABI offsets");
+static_assert(offsetof(nvk_cudnn_reduce_f32_params, storage_types) == 132,
+              "cuDNN reduce parameter ABI offsets");
 static_assert(offsetof(nvk_cudnn_reduce_f32_params, alpha) == 152,
               "cuDNN reduce parameter ABI offsets");
 static_assert(offsetof(nvk_cudnn_reduce_f32_params, beta) == 156,
@@ -66,6 +77,8 @@ _Static_assert(sizeof(nvk_cudnn_reduce_f32_params) == 160,
 _Static_assert(offsetof(nvk_cudnn_reduce_f32_params, indices) == 16,
                "cuDNN reduce parameter ABI offsets");
 _Static_assert(offsetof(nvk_cudnn_reduce_f32_params, output_elements) == 136,
+               "cuDNN reduce parameter ABI offsets");
+_Static_assert(offsetof(nvk_cudnn_reduce_f32_params, storage_types) == 132,
                "cuDNN reduce parameter ABI offsets");
 _Static_assert(offsetof(nvk_cudnn_reduce_f32_params, beta) == 156,
                "cuDNN reduce parameter ABI offsets");

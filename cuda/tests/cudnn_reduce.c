@@ -72,6 +72,7 @@ static void fill_input(float input[INPUT_FLOATS]) {
 static float reference_reduce(cudnnReduceTensorOp_t operation, int n, int w,
                               float alpha, bool propagate_nan,
                               const float input[INPUT_FLOATS]) {
+  /* NVIDIA's contract scales the completed reduction, not each input. */
   float value = 0.0f;
   uint32_t count = 0;
   switch (operation) {
@@ -90,7 +91,7 @@ static float reference_reduce(cudnnReduceTensorOp_t operation, int n, int w,
   for (int c = 0; c < 2; ++c) {
     for (int h = 0; h < 3; ++h) {
       const float source = input[input_offset(n, c, h, w)];
-      const float input_value = alpha * source;
+      const float input_value = source;
       const bool is_minmax = operation == CUDNN_REDUCE_TENSOR_MIN ||
                              operation == CUDNN_REDUCE_TENSOR_MAX;
       if (isnan(input_value) && is_minmax) {
@@ -136,12 +137,13 @@ static float reference_reduce(cudnnReduceTensorOp_t operation, int n, int w,
     value /= (float)count;
   if (operation == CUDNN_REDUCE_TENSOR_NORM2)
     value = sqrtf(value);
-  return value;
+  return alpha * value;
 }
 
 static uint32_t reference_reduce_index(cudnnReduceTensorOp_t operation, int n,
                                        int w, bool propagate_nan,
                                        const float input[INPUT_FLOATS]) {
+  /* MIN/MAX indices identify extrema in unscaled A. */
   float best = operation == CUDNN_REDUCE_TENSOR_MIN ? INFINITY : -INFINITY;
   uint32_t best_index = UINT32_MAX;
   for (int c = 0; c < 2; ++c) {
@@ -380,7 +382,7 @@ int main(void) {
     CHECK_CUDA(cudaMemset(device_indices, 0xff, sizeof(host_indices)));
     CHECK_CUDNN(cudnnReduceTensor(
         handle, reduce_desc, device_indices, sizeof(host_indices), NULL, 0,
-        &alpha, input_desc, device_input, &zero_beta, output_desc,
+        &negative_alpha, input_desc, device_input, &zero_beta, output_desc,
         device_output));
     CHECK_CUDA(cudaDeviceSynchronize());
     CHECK_CUDA(cudaMemcpy(host_output, device_output, sizeof(host_output),
@@ -394,7 +396,8 @@ int main(void) {
         const uint32_t expected_index =
             reference_reduce_index(operation, n, w, false, host_input);
         const float expected_value =
-            reference_reduce(operation, n, w, alpha, false, host_input);
+            reference_reduce(operation, n, w, negative_alpha, false,
+                             host_input);
         REQUIRE(host_indices[logical_index] == expected_index,
                 "op %d index (%d,%d): got %u, expected %u", (int)operation,
                 n, w, host_indices[logical_index], expected_index);

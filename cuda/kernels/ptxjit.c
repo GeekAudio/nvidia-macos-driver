@@ -773,9 +773,30 @@ static int link_loaded_inputs(const char *output_path,
 static int link_inputs(const char *library_path, const char *directory,
                        const char *output_path, const char *manifest_path,
                        bool verbose, bool generate_debug_info,
-                       bool generate_line_info) {
+                       bool generate_line_info, bool has_max_registers,
+                       uint32_t max_registers) {
     if (!initialize_nvjitlink_api(library_path))
         return 2;
+
+    const char *options[5];
+    char max_registers_option[48];
+    size_t option_count = 0;
+    options[option_count++] = "-arch=sm_86";
+    if (verbose)
+        options[option_count++] = "-verbose";
+    if (generate_debug_info)
+        options[option_count++] = "-g";
+    if (generate_line_info)
+        options[option_count++] = "-lineinfo";
+    if (has_max_registers) {
+        int count = snprintf(max_registers_option, sizeof(max_registers_option),
+                             "-maxrregcount=%u", max_registers);
+        if (count < 0 || (size_t)count >= sizeof(max_registers_option)) {
+            fprintf(stderr, "ptxjit: cannot format maximum register count\n");
+            return 3;
+        }
+        options[option_count++] = max_registers_option;
+    }
 
     link_input inputs[JL_MAX_INPUTS] = {0};
     size_t input_count = 0;
@@ -788,16 +809,6 @@ static int link_inputs(const char *library_path, const char *directory,
         }
         return 1;
     }
-
-    const char *options[4];
-    size_t option_count = 0;
-    options[option_count++] = "-arch=sm_86";
-    if (verbose)
-        options[option_count++] = "-verbose";
-    if (generate_debug_info)
-        options[option_count++] = "-g";
-    if (generate_line_info)
-        options[option_count++] = "-lineinfo";
     size_t cubin_size = 0;
     int result = link_loaded_inputs(output_path, inputs, input_count, options,
                                     option_count, false, &cubin_size);
@@ -924,6 +935,26 @@ static bool parse_compile_flag(const char *value, const char *enabled,
     return false;
 }
 
+static bool parse_max_registers(const char *argument, uint32_t *registers_out) {
+    static const char prefix[] = "--max-registers=";
+    if (strncmp(argument, prefix, sizeof(prefix) - 1u) != 0)
+        return false;
+    const char *value = argument + sizeof(prefix) - 1u;
+    if (!value[0])
+        return false;
+    uint32_t registers = 0;
+    for (const char *cursor = value; *cursor; ++cursor) {
+        if (*cursor < '0' || *cursor > '9')
+            return false;
+        unsigned int digit = (unsigned int)(*cursor - '0');
+        if (registers > (UINT32_MAX - digit) / 10u)
+            return false;
+        registers = registers * 10u + digit;
+    }
+    *registers_out = registers;
+    return true;
+}
+
 int main(int argc, char **argv) {
     if (argc == 6 && strcmp(argv[1], "--kernels-used") == 0)
         return link_ptx_kernels_used(argv[2], argv[3], argv[4], argv[5]);
@@ -982,7 +1013,7 @@ int main(int argc, char **argv) {
         }
         free(data);
         int result = link_inputs(argv[1], directory, argv[3],
-                                 manifest_path, false, false, false);
+                                 manifest_path, false, false, false, false, 0);
         unlink(input_path);
         unlink(manifest_path);
         rmdir(directory);
@@ -992,25 +1023,33 @@ int main(int argc, char **argv) {
     bool verbose = false;
     bool generate_debug_info = false;
     bool generate_line_info = false;
-    bool extended_options = argc == 9;
-    bool valid_options = extended_options
+    uint32_t max_registers = 0;
+    bool has_extended_options = argc == 9 || argc == 10;
+    bool has_register_option = argc == 10;
+    bool valid_options = has_extended_options
         ? parse_compile_flag(argv[3], "--debug-info", "--no-debug-info",
                              &generate_debug_info) &&
           parse_compile_flag(argv[4], "--line-info", "--no-line-info",
-                             &generate_line_info)
+                             &generate_line_info) &&
+          (!has_register_option ||
+           parse_max_registers(argv[5], &max_registers))
         : argc == 7;
-    if ((argc != 7 && !extended_options) ||
+    if ((argc != 7 && !has_extended_options) ||
         strcmp(argv[1], "--link") != 0 ||
         !parse_verbose(argv[2], &verbose) || !valid_options) {
         fprintf(stderr,
-                "usage: ptxjit --link [--verbose|--quiet] [--debug-info|--no-debug-info] [--line-info|--no-line-info] <libnvJitLink.so.12> <private-dir> <output.cubin> <manifest>\n"
+                "usage: ptxjit --link [--verbose|--quiet] [--debug-info|--no-debug-info] [--line-info|--no-line-info] [--max-registers=<N>] <libnvJitLink.so.12> <private-dir> <output.cubin> <manifest>\n"
                 "   or: ptxjit --kernels-used <libnvJitLink.so.12> <input.ptx> <output.cubin> <names.txt>\n"
                 "   or: ptxjit <libnvJitLink.so.12> <input.ptx> <output.cubin>\n");
         return 2;
     }
-    if (extended_options)
+    if (has_register_option)
+        return link_inputs(argv[6], argv[7], argv[8], argv[9], verbose,
+                           generate_debug_info, generate_line_info,
+                           true, max_registers);
+    if (has_extended_options)
         return link_inputs(argv[5], argv[6], argv[7], argv[8], verbose,
-                           generate_debug_info, generate_line_info);
+                           generate_debug_info, generate_line_info, false, 0);
     return link_inputs(argv[3], argv[4], argv[5], argv[6], verbose,
-                       false, false);
+                       false, false, false, 0);
 }

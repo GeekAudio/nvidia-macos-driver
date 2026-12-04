@@ -29,14 +29,16 @@ typedef struct nvk_ptx_link_input {
 typedef struct nvk_ptx_compile_options {
     bool generate_debug_info;
     bool generate_line_info;
+    bool has_max_registers;
+    uint32_t max_registers;
 } nvk_ptx_compile_options;
 
 /* Link ordered PTX and/or sm_86 cubin inputs using the optional nvJitLink
  * sidecar. PTX sizes include exactly one final NUL; cubin sizes are exact.
  * The input aggregate is bounded to 256 MiB (PTX payload to 16 MiB), output
- * to 256 MiB, and the helper to 60 seconds. Target is fixed at sm_86. Only
- * debug and line-information generation plus verbose logging are configurable;
- * other linker options are not accepted.
+ * to 256 MiB, and the helper to 60 seconds. Target is fixed at sm_86. Debug
+ * and line-information generation, a maximum register count and verbose
+ * logging are configurable; other linker options are not accepted.
  * On success, caller owns *image_out and must free it. Logs are independently
  * bounded/NUL-terminated when their buffers and capacities are provided. */
 int nvk_ptx_link_memory_with_options(const nvk_ptx_link_input *inputs,

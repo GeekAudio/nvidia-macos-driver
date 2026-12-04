@@ -19,7 +19,7 @@
 
 #define CUDNN_REDUCE_CUBIN_ENV "NVK_CUDNN_REDUCE_CUBIN"
 #define CUDNN_REDUCE_MAX_ELEMENTS UINT64_C(0x80000000)
-#define CUDNN_REDUCE_KERNEL_NAME "nvk_cudnn_reduce_f32_v2"
+#define CUDNN_REDUCE_KERNEL_NAME "nvk_cudnn_reduce_f32_v3"
 #define CUDNN_REDUCE_CONTEXT_SLOTS 4
 
 struct cudnnReduceTensorStruct {
@@ -75,6 +75,15 @@ static bool reduce_indices_type_valid(cudnnIndicesType_t type) {
          type == CUDNN_64BIT_INDICES || type == CUDNN_8BIT_INDICES;
 }
 
+static bool reduce_tensor_type_valid(cudnnDataType_t type) {
+  return type == CUDNN_DATA_FLOAT || type == CUDNN_DATA_HALF;
+}
+
+static uint32_t reduce_storage_type_code(cudnnDataType_t type) {
+  return type == CUDNN_DATA_HALF ? NVK_CUDNN_REDUCE_TYPE_F16
+                                 : NVK_CUDNN_REDUCE_TYPE_F32;
+}
+
 static cudnnStatus_t reduce_validate_tensor(
     cudnnTensorDescriptor_t descriptor, bool output,
     nvk_cudnn_pooling_tensor_view *view, size_t *span) {
@@ -84,7 +93,7 @@ static cudnnStatus_t reduce_validate_tensor(
     return status;
   if (view->rank < 4 || view->rank > 5)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-  if (view->data_type != CUDNN_DATA_FLOAT)
+  if (!reduce_tensor_type_valid(view->data_type))
     return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
   if (view->format != CUDNN_TENSOR_NCHW &&
       view->format != CUDNN_TENSOR_NHWC)
@@ -229,10 +238,11 @@ static cudnnStatus_t reduce_kernel_for_current_context(CUfunction *function) {
 }
 
 static cudnnStatus_t reduce_validate_device_pointer(const void *pointer,
-                                                    size_t span) {
+                                                    size_t span,
+                                                    size_t alignment) {
   if (!pointer)
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
-  if (((uintptr_t)pointer & (sizeof(float) - 1u)) != 0)
+  if (!alignment || ((uintptr_t)pointer % alignment) != 0)
     return CUDNN_STATUS_BAD_PARAM_MISALIGNED_POINTER;
   return nvk_cudnn_pooling_internal_validate_device_span(pointer, span);
 }
@@ -353,10 +363,10 @@ cudnnStatus_t nvk_cudnn_reduce_graph_launch(
   if (!has_reduced_axis)
     return CUDNN_STATUS_BAD_PARAM;
 
-  status = reduce_validate_device_pointer(x, x_span_bytes);
+  status = reduce_validate_device_pointer(x, x_span_bytes, sizeof(float));
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  status = reduce_validate_device_pointer(y, y_span_bytes);
+  status = reduce_validate_device_pointer(y, y_span_bytes, sizeof(float));
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   if (nvk_cudnn_pooling_internal_ranges_overlap(x, x_span_bytes, y,
@@ -606,7 +616,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnReduceTensor(
       status = CUDNN_STATUS_INVALID_VALUE;
       goto done;
     }
-    status = reduce_validate_device_pointer(indices, indices_bytes);
+    status = reduce_validate_device_pointer(indices, indices_bytes,
+                                            sizeof(uint32_t));
     if (status != CUDNN_STATUS_SUCCESS)
       goto done;
     if (nvk_cudnn_pooling_internal_ranges_overlap(
@@ -617,10 +628,14 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnReduceTensor(
       goto done;
     }
   }
-  status = reduce_validate_device_pointer(a, problem.input_span);
+  status = reduce_validate_device_pointer(
+      a, problem.input_span,
+      nvk_cudnn_float_storage_bytes(problem.input.data_type));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = reduce_validate_device_pointer(c, problem.output_span);
+  status = reduce_validate_device_pointer(
+      c, problem.output_span,
+      nvk_cudnn_float_storage_bytes(problem.output.data_type));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   if (nvk_cudnn_pooling_internal_ranges_overlap(
@@ -641,6 +656,10 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnReduceTensor(
     params.y_strides[axis] = (uint32_t)problem.output.strides[axis];
     params.reduce_dimensions[axis] = problem.reduction_dimensions[axis];
   }
+  params.storage_types =
+      reduce_storage_type_code(problem.input.data_type) |
+      (reduce_storage_type_code(problem.output.data_type) <<
+       NVK_CUDNN_REDUCE_TYPE_SHIFT);
   params.operation = (uint32_t)descriptor->operation;
   params.nan_propagation =
       descriptor->nan_propagation == CUDNN_PROPAGATE_NAN ? 1u : 0u;

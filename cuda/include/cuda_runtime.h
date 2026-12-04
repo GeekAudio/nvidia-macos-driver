@@ -9,20 +9,6 @@
 extern "C" {
 #endif
 
-/* This launch path accepts registered, uncompressed sm_86 ELF entries. */
-cudaError_t CUDARTAPI cudaLaunchKernel(const void *function,
-                                      dim3 grid,
-                                      dim3 block,
-                                      void **arguments,
-                                      size_t shared_memory_bytes,
-                                      cudaStream_t stream);
-cudaError_t CUDARTAPI cudaLaunchKernel_ptsz(const void *function,
-                                           dim3 grid, dim3 block, void **arguments,
-                                           size_t shared_memory_bytes, cudaStream_t stream);
-#if defined(CUDA_API_PER_THREAD_DEFAULT_STREAM) && !defined(cudaLaunchKernel)
-#define cudaLaunchKernel cudaLaunchKernel_ptsz
-#endif
-
 /* CUDA 12.9 host launch-configuration ABI used by modern CUDA launch lowering. */
 unsigned CUDARTAPI __cudaPushCallConfiguration(dim3 grid,
                                                dim3 block

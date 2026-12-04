@@ -68,12 +68,17 @@ typedef enum cudaError {
     cudaErrorContextIsDestroyed = 709,
     cudaErrorDeviceUninitialized = 201,
     cudaErrorInvalidKernelImage = 200,
+    cudaErrorNoKernelImageForDevice = 209,
     cudaErrorInvalidPtx = 218,
     cudaErrorJitCompilerNotFound = 221,
+    cudaErrorUnsupportedPtxVersion = 222,
+    cudaErrorFileNotFound = 301,
     cudaErrorOperatingSystem = 304,
+    cudaErrorSymbolNotFound = 500,
     cudaErrorUnknown = 999,
     cudaErrorHostMemoryAlreadyRegistered = 712,
     cudaErrorHostMemoryNotRegistered = 713,
+    cudaErrorNotPermitted = 800,
     cudaErrorNotSupported = 801,
     cudaErrorStreamCaptureUnsupported = 900,
     cudaErrorStreamCaptureInvalidated = 901,
@@ -113,6 +118,11 @@ static_assert(cudaErrorContextIsDestroyed == 709,
               "CUDA Runtime context-destroyed error ABI");
 static_assert(cudaErrorLossyQuery == 402,
               "CUDA Runtime cudaErrorLossyQuery ABI");
+static_assert(cudaErrorNoKernelImageForDevice == 209 &&
+              cudaErrorFileNotFound == 301 &&
+              cudaErrorSymbolNotFound == 500 &&
+              cudaErrorNotPermitted == 800,
+              "CUDA Runtime library/kernel error ABI");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(cudaErrorNotReady == 600, "CUDA Runtime cudaErrorNotReady ABI");
 _Static_assert(cudaErrorInvalidConfiguration == 9,
@@ -126,6 +136,11 @@ _Static_assert(cudaErrorContextIsDestroyed == 709,
                "CUDA Runtime context-destroyed error ABI");
 _Static_assert(cudaErrorLossyQuery == 402,
                "CUDA Runtime cudaErrorLossyQuery ABI");
+_Static_assert(cudaErrorNoKernelImageForDevice == 209 &&
+               cudaErrorFileNotFound == 301 &&
+               cudaErrorSymbolNotFound == 500 &&
+               cudaErrorNotPermitted == 800,
+               "CUDA Runtime library/kernel error ABI");
 #endif
 
 typedef enum cudaMemcpyKind {
@@ -256,7 +271,8 @@ typedef enum cudaDeviceAttr {
     cudaDevAttrComputeCapabilityMajor = 75,
     cudaDevAttrComputeCapabilityMinor = 76,
     cudaDevAttrSingleToDoublePrecisionPerfRatio = 87,
-    cudaDevAttrCooperativeLaunch = 95
+    cudaDevAttrCooperativeLaunch = 95,
+    cudaDevAttrMaxSharedMemoryPerBlockOptin = 97
 } cudaDeviceAttr;
 
 /* CUDA Runtime 12.9 x86_64 ABI. Fields whose values cannot be established by
@@ -409,7 +425,14 @@ struct cudaFuncAttributes {
 };
 enum cudaFuncAttribute {
     cudaFuncAttributeMaxDynamicSharedMemorySize = 8,
-    cudaFuncAttributePreferredSharedMemoryCarveout = 9
+    cudaFuncAttributePreferredSharedMemoryCarveout = 9,
+    cudaFuncAttributeClusterDimMustBeSet = 10,
+    cudaFuncAttributeRequiredClusterWidth = 11,
+    cudaFuncAttributeRequiredClusterHeight = 12,
+    cudaFuncAttributeRequiredClusterDepth = 13,
+    cudaFuncAttributeNonPortableClusterSizeAllowed = 14,
+    cudaFuncAttributeClusterSchedulingPolicyPreference = 15,
+    cudaFuncAttributeMax = 16
 };
 #ifndef cudaOccupancyDefault
 #define cudaOccupancyDefault 0x00
@@ -421,6 +444,7 @@ cudaError_t CUDARTAPI cudaFuncSetAttribute(const void *function,
                                           enum cudaFuncAttribute attribute, int value);
 cudaError_t CUDARTAPI cudaFuncGetAttributes(struct cudaFuncAttributes *attributes,
                                            const void *function);
+cudaError_t CUDARTAPI cudaFuncGetName(const char **name, const void *function);
 cudaError_t CUDARTAPI cudaFuncGetParamInfo(const void *function,
                                            size_t paramIndex,
                                            size_t *paramOffset,
@@ -438,6 +462,35 @@ typedef struct CUstream_st *cudaStream_t;
 #define cudaStreamPerThread ((cudaStream_t)0x2)
 typedef struct CUevent_st *cudaEvent_t;
 typedef struct CUmemoryPool_st *cudaMemPool_t;
+
+/* CUDA Runtime 12.9 handles and option enums used by the library API. */
+typedef struct CUkern_st *cudaKernel_t;
+typedef struct CUlib_st *cudaLibrary_t;
+
+enum cudaJitOption {
+    cudaJitMaxRegisters = 0,
+    cudaJitThreadsPerBlock = 1,
+    cudaJitWallTime = 2,
+    cudaJitInfoLogBuffer = 3,
+    cudaJitInfoLogBufferSizeBytes = 4,
+    cudaJitErrorLogBuffer = 5,
+    cudaJitErrorLogBufferSizeBytes = 6,
+    cudaJitOptimizationLevel = 7,
+    cudaJitFallbackStrategy = 10,
+    cudaJitGenerateDebugInfo = 11,
+    cudaJitLogVerbose = 12,
+    cudaJitGenerateLineInfo = 13,
+    cudaJitCacheMode = 14,
+    cudaJitPositionIndependentCode = 30,
+    cudaJitMinCtaPerSm = 31,
+    cudaJitMaxThreadsPerBlock = 32,
+    cudaJitOverrideDirectiveValues = 33
+};
+
+enum cudaLibraryOption {
+    cudaLibraryHostUniversalFunctionAndDataTable = 0,
+    cudaLibraryBinaryIsPreserved = 1
+};
 
 enum cudaMemAllocationType {
     cudaMemAllocationTypeInvalid = 0,
@@ -787,6 +840,43 @@ cudaError_t CUDARTAPI cudaGetDeviceProperties_v2(struct cudaDeviceProp *prop,
                                                   int device);
 #define cudaGetDeviceProperties cudaGetDeviceProperties_v2
 
+cudaError_t CUDARTAPI cudaGetKernel(cudaKernel_t *kernel,
+                                    const void *entry_function_address);
+cudaError_t CUDARTAPI cudaLibraryLoadData(
+    cudaLibrary_t *library, const void *code,
+    enum cudaJitOption *jit_options, void **jit_option_values,
+    unsigned int num_jit_options,
+    enum cudaLibraryOption *library_options, void **library_option_values,
+    unsigned int num_library_options);
+cudaError_t CUDARTAPI cudaLibraryLoadFromFile(
+    cudaLibrary_t *library, const char *file_name,
+    enum cudaJitOption *jit_options, void **jit_option_values,
+    unsigned int num_jit_options,
+    enum cudaLibraryOption *library_options, void **library_option_values,
+    unsigned int num_library_options);
+cudaError_t CUDARTAPI cudaLibraryUnload(cudaLibrary_t library);
+cudaError_t CUDARTAPI cudaLibraryGetKernel(cudaKernel_t *kernel,
+                                           cudaLibrary_t library,
+                                           const char *name);
+cudaError_t CUDARTAPI cudaLibraryGetGlobal(void **device_pointer,
+                                          size_t *bytes,
+                                          cudaLibrary_t library,
+                                          const char *name);
+cudaError_t CUDARTAPI cudaLibraryGetKernelCount(unsigned int *count,
+                                                cudaLibrary_t library);
+cudaError_t CUDARTAPI cudaLibraryEnumerateKernels(cudaKernel_t *kernels,
+                                                  unsigned int num_kernels,
+                                                  cudaLibrary_t library);
+cudaError_t CUDARTAPI cudaKernelSetAttributeForDevice(
+    cudaKernel_t kernel, enum cudaFuncAttribute attribute, int value,
+    int device);
+
+cudaError_t CUDARTAPI cudaLaunchKernel(const void *function, dim3 grid, dim3 block,
+                                      void **arguments, size_t shared_memory_bytes,
+                                      cudaStream_t stream);
+cudaError_t CUDARTAPI cudaLaunchKernel_ptsz(const void *function, dim3 grid, dim3 block,
+                                           void **arguments, size_t shared_memory_bytes,
+                                           cudaStream_t stream);
 cudaError_t CUDARTAPI cudaLaunchKernelExC(const cudaLaunchConfig_t *config,
                                           const void *function,
                                           void **arguments);
@@ -1247,6 +1337,7 @@ cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion_ptsz(
 #define cudaEventRecordWithFlags cudaEventRecordWithFlags_ptsz
 #define cudaGraphLaunch cudaGraphLaunch_ptsz
 #define cudaLaunchKernelExC cudaLaunchKernelExC_ptsz
+#define cudaLaunchKernel cudaLaunchKernel_ptsz
 #define cudaLaunchHostFunc cudaLaunchHostFunc_ptsz
 #define cudaLaunchCooperativeKernel cudaLaunchCooperativeKernel_ptsz
 #define cudaGetDriverEntryPoint cudaGetDriverEntryPoint_ptsz

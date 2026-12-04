@@ -1460,9 +1460,24 @@ before a context becomes current.
 `CUfunction` also works with `cuLaunchKernel`, which selects the context
 owning an explicit stream. A library's kernel handles survive context reset.
 `cuLibraryUnload` releases its borrowed modules, functions and device-global
-addresses. Managed symbols, host universal tables and per-device kernel
-attribute overrides remain open.
+addresses. `cuKernelSetAttribute` can set the dynamic shared-memory limit for
+a device. Managed symbols and host universal tables remain unsupported.
 [Library test](tests/driver_library.c) · [Resolver test](tests/driver_proc_address.c)
+
+### CUDA Runtime libraries
+
+`cudaLibraryLoadData` and `cudaLibraryLoadFromFile` accept cubin, fatbin and
+PTX and return a library handle shared with the Driver API. Applications can
+enumerate kernels and query context-local globals through the Runtime.
+A `cudaKernel_t` can be passed to Runtime launch and function-query APIs.
+An explicit stream selects the context for the kernel launch.
+
+`cudaGetKernel` exposes the existing module behind a compiler-registered
+host stub. Both launch forms retain the same device and constant globals.
+The kernel handle survives Runtime context reset and can resolve a fresh
+context module. The per-device dynamic shared memory setting survives reset
+within the library's lifetime, and a function-level setting takes precedence.
+[Runtime test](tests/runtime_library.c) · [Registered globals test](tests/device_globals/runtime_device_globals.cu)
 
 ### CMake client using the CUDA SDK compiler
 

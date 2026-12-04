@@ -15,6 +15,7 @@
 #define CUDA_LEGACY_MAX_PARAMETER_BYTES 65536u
 
 typedef struct CudaRegistration CudaRegistration;
+typedef struct nvk_cuda_registered_module CudaRegisteredModule;
 
 typedef struct CudaKernelRegistration {
     const char *host_function;
@@ -23,12 +24,6 @@ typedef struct CudaKernelRegistration {
     CUfunction function;
     struct CudaKernelRegistration *next;
 } CudaKernelRegistration;
-
-typedef struct CudaRegisteredModule {
-    CUcontext context;
-    CUmodule module;
-    struct CudaRegisteredModule *next;
-} CudaRegisteredModule;
 
 typedef struct CudaGlobalRegistration {
     const void *host_variable;
@@ -43,6 +38,7 @@ typedef struct CudaGlobalRegistration {
 struct CudaRegistration {
     void **handle;
     struct nvk_fatbin_module_image image;
+    CUlibrary library;
     CudaRegisteredModule *modules;
     CudaKernelRegistration *kernels;
     CudaGlobalRegistration *globals;
@@ -97,6 +93,21 @@ static CudaKernelRegistration *find_kernel_locked(CudaRegistration *registration
     return NULL;
 }
 
+static bool has_registered_host_kernel(const void *host_function)
+{
+    bool found = false;
+    pthread_mutex_lock(&g_registration_lock);
+    for (CudaRegistration *registration = g_registrations;
+         registration; registration = registration->next) {
+        if (find_kernel_locked(registration, host_function)) {
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_registration_lock);
+    return found;
+}
+
 static CudaGlobalRegistration *find_global_locked(CudaRegistration *registration,
                                                    const void *host_variable)
 {
@@ -137,8 +148,10 @@ static cudaError_t map_driver_error(CUresult result)
         return cudaErrorNotReady;
     case CUDA_ERROR_NOT_SUPPORTED:
         return cudaErrorNotSupported;
+    case CUDA_ERROR_NOT_PERMITTED:
+        return cudaErrorNotPermitted;
     default:
-        return cudaErrorUnknown;
+        return nvkCudaRuntimeFromDriver(result);
     }
 }
 
@@ -363,11 +376,20 @@ void __cudaUnregisterFatBinary(void **fat_binary_handle)
 {
     CudaRegistration **link;
     CudaRegistration *removed = NULL;
+    cudaError_t error = cudaSuccess;
 
     pthread_mutex_lock(&g_registration_lock);
     for (link = &g_registrations; *link; link = &(*link)->next) {
         if ((*link)->handle != fat_binary_handle)
             continue;
+        if ((*link)->library) {
+            CUresult result = nvkCuRuntimeLibraryUnload((*link)->library);
+            if (result != CUDA_SUCCESS) {
+                error = map_driver_error(result);
+                break;
+            }
+            (*link)->library = NULL;
+        }
         removed = *link;
         *link = removed->next;
         break;
@@ -375,7 +397,8 @@ void __cudaUnregisterFatBinary(void **fat_binary_handle)
     pthread_mutex_unlock(&g_registration_lock);
 
     if (!removed) {
-        nvkCudaRuntimeSetLastError(cudaErrorInvalidResourceHandle);
+        nvkCudaRuntimeSetLastError(error != cudaSuccess ? error :
+                                   cudaErrorInvalidResourceHandle);
         return;
     }
 
@@ -420,6 +443,24 @@ static cudaError_t resolve_registered_module_locked(CudaRegistration *registrati
     return cudaSuccess;
 }
 
+static cudaError_t resolve_registration_module_locked(CudaRegistration *registration,
+                                                      CUcontext current,
+                                                      CUmodule *module)
+{
+    if (!registration || !module)
+        return cudaErrorInvalidValue;
+    if (!registration->library)
+        return resolve_registered_module_locked(registration, current, module);
+
+    CUcontext active = NULL;
+    CUresult result = cuCtxGetCurrent(&active);
+    if (result != CUDA_SUCCESS)
+        return map_driver_error(result);
+    if (active != current)
+        return cudaErrorInvalidResourceHandle;
+    return map_driver_error(cuLibraryGetModule(module, registration->library));
+}
+
 static cudaError_t resolve_kernel_function_locked(CudaRegistration *registration,
                                                   CudaKernelRegistration *kernel)
 {
@@ -431,7 +472,8 @@ static cudaError_t resolve_kernel_function_locked(CudaRegistration *registration
         return cudaSuccess;
 
     CUmodule module;
-    cudaError_t error = resolve_registered_module_locked(registration, current, &module);
+    cudaError_t error = resolve_registration_module_locked(registration, current,
+                                                           &module);
     if (error != cudaSuccess)
         return error;
 
@@ -489,7 +531,7 @@ cudaError_t nvkCudaRuntimeWithGlobal(
     }
 
     CUmodule module;
-    error = resolve_registered_module_locked(owner, current, &module);
+    error = resolve_registration_module_locked(owner, current, &module);
     if (error != cudaSuccess)
         goto done;
 
@@ -531,6 +573,27 @@ cudaError_t nvkCudaRuntimeWithFunction(
     if (!host_function || !operation)
         return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
 
+    if (!has_registered_host_kernel(host_function)) {
+        CUlibrary library = NULL;
+        CUresult driver_result = cuKernelGetLibrary(&library,
+                                                     (CUkernel)host_function);
+        if (driver_result == CUDA_SUCCESS) {
+            result = cuda_runtime_ensure_context();
+            if (result != cudaSuccess)
+                return nvkCudaRuntimeSetLastError(result);
+
+            CUfunction function = NULL;
+            driver_result = cuKernelGetFunction(&function,
+                                                 (CUkernel)host_function);
+            result = driver_result == CUDA_SUCCESS
+                ? operation(function, data) : map_driver_error(driver_result);
+            return nvkCudaRuntimeSetLastError(result);
+        }
+        if (driver_result != CUDA_ERROR_INVALID_HANDLE &&
+            driver_result != CUDA_ERROR_INVALID_VALUE)
+            return nvkCudaRuntimeSetLastError(map_driver_error(driver_result));
+    }
+
     result = cuda_runtime_ensure_context();
     if (result != cudaSuccess)
         return nvkCudaRuntimeSetLastError(result);
@@ -548,6 +611,102 @@ cudaError_t nvkCudaRuntimeWithFunction(
         if (result == cudaSuccess)
             result = operation(kernel->function, data);
     }
+    pthread_mutex_unlock(&g_registration_lock);
+    return nvkCudaRuntimeSetLastError(result);
+}
+
+static void free_registered_module_tracking(CudaRegistration *registration)
+{
+    while (registration->modules) {
+        CudaRegisteredModule *module = registration->modules;
+        registration->modules = module->next;
+        free(module);
+    }
+}
+
+static cudaError_t prune_stale_registered_modules_locked(
+    CudaRegistration *registration)
+{
+    CudaRegisteredModule **link = &registration->modules;
+    while (*link) {
+        unsigned long long context_id = 0;
+        CUresult result = cuCtxGetId((*link)->context, &context_id);
+        if (result == CUDA_ERROR_INVALID_CONTEXT ||
+            result == CUDA_ERROR_CONTEXT_IS_DESTROYED) {
+            CudaRegisteredModule *stale = *link;
+            *link = stale->next;
+            free(stale);
+            continue;
+        }
+        if (result != CUDA_SUCCESS)
+            return map_driver_error(result);
+        link = &(*link)->next;
+    }
+    return cudaSuccess;
+}
+
+cudaError_t CUDARTAPI cudaGetKernel(cudaKernel_t *kernel_out,
+                                    const void *entry_function_address)
+{
+    if (!kernel_out || !entry_function_address)
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+
+    cudaError_t result = cuda_runtime_ensure_context();
+    if (result != cudaSuccess)
+        return nvkCudaRuntimeSetLastError(result);
+
+    CUcontext current = NULL;
+    CUresult driver_result = cuCtxGetCurrent(&current);
+    if (driver_result != CUDA_SUCCESS)
+        return nvkCudaRuntimeSetLastError(map_driver_error(driver_result));
+
+    pthread_mutex_lock(&g_registration_lock);
+    CudaRegistration *registration = NULL;
+    CudaKernelRegistration *registered_kernel = NULL;
+    for (registration = g_registrations; registration;
+         registration = registration->next) {
+        registered_kernel = find_kernel_locked(registration,
+                                               entry_function_address);
+        if (registered_kernel)
+            break;
+    }
+
+    if (!registration || !registered_kernel) {
+        result = cudaErrorInvalidDeviceFunction;
+        goto done;
+    }
+
+    if (!registration->library) {
+        result = prune_stale_registered_modules_locked(registration);
+        if (result != cudaSuccess)
+            goto done;
+
+        CUmodule current_module = NULL;
+        result = resolve_registered_module_locked(registration, current,
+                                                  &current_module);
+        if (result != cudaSuccess)
+            goto done;
+
+        CUlibrary adopted_library = NULL;
+        driver_result = nvkCuRuntimeLibraryAdopt(&adopted_library,
+                                                  current_module,
+                                                  registration->modules);
+        if (driver_result != CUDA_SUCCESS) {
+            result = map_driver_error(driver_result);
+            goto done;
+        }
+        registration->library = adopted_library;
+        free_registered_module_tracking(registration);
+    }
+
+    CUkernel driver_kernel = NULL;
+    driver_result = cuLibraryGetKernel(&driver_kernel, registration->library,
+                                       registered_kernel->device_function);
+    if (driver_result == CUDA_SUCCESS)
+        *kernel_out = (cudaKernel_t)driver_kernel;
+    result = map_driver_error(driver_result);
+
+done:
     pthread_mutex_unlock(&g_registration_lock);
     return nvkCudaRuntimeSetLastError(result);
 }
@@ -574,6 +733,26 @@ cudaError_t CUDARTAPI cudaFuncGetParamInfo(const void *function,
     if (!function || !paramOffset || !paramSize)
         return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
 
+    if (!has_registered_host_kernel(function)) {
+        CUlibrary library = NULL;
+        CUresult driver_result = cuKernelGetLibrary(&library,
+                                                    (CUkernel)function);
+        if (driver_result == CUDA_SUCCESS) {
+            size_t offset = 0;
+            size_t size = 0;
+            driver_result = cuKernelGetParamInfo((CUkernel)function, paramIndex,
+                                                  &offset, &size);
+            if (driver_result == CUDA_SUCCESS) {
+                *paramOffset = offset;
+                *paramSize = size;
+            }
+            return nvkCudaRuntimeSetLastError(map_driver_error(driver_result));
+        }
+        if (driver_result != CUDA_ERROR_INVALID_HANDLE &&
+            driver_result != CUDA_ERROR_INVALID_VALUE)
+            return nvkCudaRuntimeSetLastError(map_driver_error(driver_result));
+    }
+
     struct CudaRuntimeParamInfoQuery query = {
         .param_index = paramIndex,
         .param_offset = paramOffset,
@@ -586,6 +765,39 @@ cudaError_t CUDARTAPI cudaFuncGetParamInfo(const void *function,
     if (result == cudaErrorInvalidDeviceFunction)
         result = cudaErrorInvalidValue;
     return nvkCudaRuntimeSetLastError(result);
+}
+
+cudaError_t CUDARTAPI cudaFuncGetName(const char **name_out,
+                                      const void *function)
+{
+    if (!name_out || !function)
+        return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+
+    pthread_mutex_lock(&g_registration_lock);
+    for (CudaRegistration *registration = g_registrations;
+         registration; registration = registration->next) {
+        CudaKernelRegistration *kernel = find_kernel_locked(registration, function);
+        if (!kernel)
+            continue;
+        *name_out = kernel->device_function;
+        pthread_mutex_unlock(&g_registration_lock);
+        return nvkCudaRuntimeSetLastError(cudaSuccess);
+    }
+    pthread_mutex_unlock(&g_registration_lock);
+
+    CUlibrary library = NULL;
+    CUresult driver_result = cuKernelGetLibrary(&library, (CUkernel)function);
+    if (driver_result == CUDA_SUCCESS) {
+        const char *name = NULL;
+        driver_result = cuKernelGetName(&name, (CUkernel)function);
+        if (driver_result == CUDA_SUCCESS)
+            *name_out = name;
+        return nvkCudaRuntimeSetLastError(map_driver_error(driver_result));
+    }
+    if (driver_result != CUDA_ERROR_INVALID_HANDLE &&
+        driver_result != CUDA_ERROR_INVALID_VALUE)
+        return nvkCudaRuntimeSetLastError(map_driver_error(driver_result));
+    return nvkCudaRuntimeSetLastError(cudaErrorInvalidDeviceFunction);
 }
 
 static void clear_legacy_launch(void)
@@ -601,6 +813,21 @@ cudaError_t nvkCudaRuntimeResetLaunchState(CUcontext context, bool unload_module
     pthread_mutex_lock(&g_registration_lock);
     for (CudaRegistration *item = g_registrations; item && result == CUDA_SUCCESS;
          item = item->next) {
+        if (item->library) {
+            if (unload_modules)
+                result = nvkCuRuntimeLibraryResetContext(item->library, context);
+            if (result != CUDA_SUCCESS)
+                break;
+            for (CudaKernelRegistration *kernel = item->kernels;
+                 kernel; kernel = kernel->next) {
+                if (kernel->context == context) {
+                    kernel->context = NULL;
+                    kernel->function = NULL;
+                }
+            }
+            continue;
+        }
+
         CudaRegisteredModule **link = &item->modules;
         while (*link && (*link)->context != context)
             link = &(*link)->next;
@@ -822,6 +1049,33 @@ cudaError_t cudaLaunchKernel(const void *function,
         return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
     if (shared_memory_bytes > UINT_MAX)
         return nvkCudaRuntimeSetLastError(cudaErrorInvalidValue);
+
+    CUresult driver_result;
+    if (!has_registered_host_kernel(function)) {
+        CUlibrary library = NULL;
+        driver_result = cuKernelGetLibrary(&library, (CUkernel)function);
+        if (driver_result == CUDA_SUCCESS) {
+            /* Explicit streams identify their context and allow contextless
+             * CUkernel launch. Runtime default streams need the current Runtime
+             * context initialized before dispatching through the Driver API. */
+            if (!stream || stream == cudaStreamLegacy ||
+                stream == cudaStreamPerThread) {
+                result = cuda_runtime_ensure_context();
+                if (result != cudaSuccess)
+                    return nvkCudaRuntimeSetLastError(result);
+            }
+            driver_result = cuLaunchKernel((CUfunction)function,
+                                           grid.x, grid.y, grid.z,
+                                           block.x, block.y, block.z,
+                                           (unsigned int)shared_memory_bytes,
+                                           (CUstream)stream, arguments, NULL);
+            return nvkCudaRuntimeSetLastError(map_driver_error(driver_result));
+        }
+        if (driver_result != CUDA_ERROR_INVALID_HANDLE &&
+            driver_result != CUDA_ERROR_INVALID_VALUE)
+            return nvkCudaRuntimeSetLastError(map_driver_error(driver_result));
+    }
+
     result = cuda_runtime_ensure_context();
     if (result != cudaSuccess)
         return nvkCudaRuntimeSetLastError(result);
@@ -843,11 +1097,11 @@ cudaError_t cudaLaunchKernel(const void *function,
         return nvkCudaRuntimeSetLastError(result);
     }
 
-    CUresult driver_result = cuLaunchKernel(kernel->function,
-                                            grid.x, grid.y, grid.z,
-                                            block.x, block.y, block.z,
-                                            (unsigned int)shared_memory_bytes,
-                                            stream, arguments, NULL);
+    driver_result = cuLaunchKernel(kernel->function,
+                                   grid.x, grid.y, grid.z,
+                                   block.x, block.y, block.z,
+                                   (unsigned int)shared_memory_bytes,
+                                   stream, arguments, NULL);
     pthread_mutex_unlock(&g_registration_lock);
 
     result = map_driver_error(driver_result);

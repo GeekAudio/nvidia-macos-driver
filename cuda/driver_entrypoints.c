@@ -323,6 +323,7 @@ static const Entry entries[] = {
     API(cuIpcGetEventHandle, 4010),
     API(cuIpcOpenEventHandle, 4010),
     API(cuKernelGetAttribute, 12000),
+    API(cuKernelSetAttribute, 12000),
     API(cuKernelGetFunction, 12000),
     API(cuKernelGetLibrary, 12050),
     API(cuKernelGetName, 12030),

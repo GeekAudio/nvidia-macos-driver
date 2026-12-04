@@ -106,6 +106,7 @@ struct CUfunc_st {
     int resource_values[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES + 1];
     CUresult resource_status[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES + 1];
     CUresult resource_scan_status;
+    bool max_dynamic_shared_function_override_set;
     bool live;
     struct CUfunc_st *next;
     char name[];
@@ -1599,11 +1600,9 @@ static CUresult read_kernel_resources(const uint8_t *image,
                              0) == CUDA_SUCCESS && shared_limit > 0;
     if (shared_limit_known) {
         int static_bytes = function->resource_values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES];
-        if (static_bytes <= shared_limit) {
-            function->resource_values[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] =
-                shared_limit - static_bytes;
-            function->resource_status[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = CUDA_SUCCESS;
-        }
+        function->resource_values[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] =
+            static_bytes <= shared_limit ? shared_limit - static_bytes : 0;
+        function->resource_status[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = CUDA_SUCCESS;
     }
 
     result = read_function_constant_bytes(image, image_size, name,
@@ -5624,7 +5623,7 @@ static CUresult load_cubin_in_context(CUmodule *module, CUcontext context,
     if (!created)
         return CUDA_ERROR_OUT_OF_MEMORY;
 
-    created->handle = library ? nvk_cuda_handle_token() : created;
+    created->handle = nvk_cuda_handle_token();
     if (!created->handle) {
         free(created);
         return CUDA_ERROR_OUT_OF_MEMORY;
@@ -5799,6 +5798,16 @@ static CUresult get_module_function(CUfunction *function, CUmodule module, CUcon
     }
     created->resource_scan_status = read_kernel_resources(
         live_module->image, live_module->image_size, name, created);
+    if (created->resource_scan_status == CUDA_SUCCESS && live_module->library) {
+        int kernel_limit;
+        if (nvk_cuda_library_get_dynamic_shared_setting(live_module->library, name,
+                                                        &kernel_limit)) {
+            created->resource_values[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] =
+                kernel_limit;
+            created->resource_status[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] =
+                CUDA_SUCCESS;
+        }
+    }
     if (cuda_vk_function_create(live_module->vk, name, &created->vk,
                                  error, sizeof(error)) != 0) {
         fprintf(stderr, "cuda_subset: kernel function '%s' not found: %s\n", name,
@@ -5812,7 +5821,7 @@ static CUresult get_module_function(CUfunction *function, CUmodule module, CUcon
         free(created);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    created->handle = live_module->library ? (CUfunction)created->graph_identity : created;
+    created->handle = (CUfunction)created->graph_identity;
     created->module = live_module;
     created->live = true;
     created->next = g_functions;
@@ -5841,6 +5850,20 @@ CUresult nvk_cuda_library_module_function(CUfunction *function, CUmodule module,
     if (result != CUDA_SUCCESS)
         return result;
     return get_module_function(function, module, context, name);
+}
+
+void nvk_cuda_library_set_live_dynamic_shared(CUlibrary library, const char *name, int value)
+{
+    for (CUfunction function = g_functions; function; function = function->next) {
+        /* cuFuncSetAttribute has precedence over the device-wide kernel
+         * setting regardless of which setter was called most recently. */
+        if (!function->live || !function->module || !function->module->live ||
+            function->module->library != library || function->max_dynamic_shared_function_override_set ||
+            strcmp(function->name, name) != 0)
+            continue;
+        function->resource_values[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = value;
+        function->resource_status[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = CUDA_SUCCESS;
+    }
 }
 
 CUresult cuFuncGetAttribute(int *value,
@@ -5929,7 +5952,7 @@ CUresult cuFuncSetAttribute(CUfunction function, CUfunction_attribute attribute,
                                          function);
     if (result != CUDA_SUCCESS)
         return result;
-    result = cuDeviceGetAttribute(&device_limit, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+    result = cuDeviceGetAttribute(&device_limit, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
                                   0);
     if (result != CUDA_SUCCESS)
         return result;
@@ -5938,6 +5961,7 @@ CUresult cuFuncSetAttribute(CUfunction function, CUfunction_attribute attribute,
     CUfunction live_function = find_live_function(function);
     live_function->resource_values[attribute] = value;
     live_function->resource_status[attribute] = CUDA_SUCCESS;
+    live_function->max_dynamic_shared_function_override_set = true;
     return CUDA_SUCCESS;
 }
 
@@ -6229,6 +6253,61 @@ CUresult nvk_cuda_library_unload_modules(CUlibrary library)
         }
     }
     unlink_library_modules(library);
+    return CUDA_SUCCESS;
+}
+
+CUresult nvk_cuda_library_runtime_image(CUmodule module,
+                                        const struct nvk_cuda_registered_module *modules,
+                                        const uint8_t **image, size_t *size)
+{
+    CUmodule source = NULL;
+    for (const struct nvk_cuda_registered_module *item = modules; item; item = item->next) {
+        CUcontext context = find_context_by_handle(item->context);
+        if (!context)
+            continue;
+        CUmodule live = find_live_module(item->module);
+        if (!live || live->library || live->context != context)
+            return CUDA_ERROR_INVALID_HANDLE;
+        if (item->module == module)
+            source = live;
+    }
+    if (!source)
+        return CUDA_ERROR_INVALID_HANDLE;
+    *image = source->image;
+    *size = source->image_size;
+    return CUDA_SUCCESS;
+}
+
+void nvk_cuda_library_adopt_runtime_modules(CUlibrary library,
+                                             const struct nvk_cuda_registered_module *modules)
+{
+    for (const struct nvk_cuda_registered_module *item = modules; item; item = item->next) {
+        CUmodule live = find_live_module(item->module);
+        /* A destroyed context's record can remain in the Runtime list. */
+        if (live && live->context->handle == item->context)
+            live->library = library;
+    }
+}
+
+CUresult nvk_cuda_library_reset_runtime_context(CUlibrary library, CUcontext token)
+{
+    for (CUmodule *link = &g_modules; *link; link = &(*link)->next) {
+        CUmodule module = *link;
+        if (module->library != library || module->context->handle != token)
+            continue;
+        CUresult result = nvk_graph_check_context(token, false);
+        if (result != CUDA_SUCCESS)
+            return result;
+        char error[512] = {0};
+        if (cuda_vk_synchronize(module->context->vk, error, sizeof(error)) != 0) {
+            fprintf(stderr, "cuda_subset: Runtime library reset could not synchronize the GPU: %s\n",
+                    error[0] ? error : "unknown Vulkan backend error");
+            return CUDA_ERROR_UNKNOWN;
+        }
+        *link = module->next;
+        unload_module(module);
+        break;
+    }
     return CUDA_SUCCESS;
 }
 

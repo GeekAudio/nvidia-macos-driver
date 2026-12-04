@@ -47,6 +47,8 @@ int main()
     unsigned int *device_output = nullptr;
     unsigned int *pinned_input = nullptr;
     unsigned int *pinned_output = nullptr;
+    unsigned int *kernel_output = nullptr;
+    void *kernel_arguments[1] = {nullptr};
     void *writable_address = nullptr;
     void *constant_address = nullptr;
     size_t writable_size = 0;
@@ -60,6 +62,8 @@ int main()
     unsigned int synchronous_constant_result = 0;
     unsigned int async_writable = 21;
     unsigned int async_constant = 23;
+    cudaKernel_t registered_kernel = nullptr;
+    cudaKernel_t repeated_kernel = nullptr;
     unsigned int unregistered_value = 0;
     void *unregistered_address = reinterpret_cast<void *>(std::uintptr_t{0x1234});
     size_t unregistered_size = 17;
@@ -225,7 +229,61 @@ int main()
                      "kernel constant global read"))
         goto cleanup;
 
+    /* Resolve the compiler-registered entry after its ordinary launch, then
+     * launch its Runtime handle and verify the same module globals continue
+     * from the state observed above. */
+    if (!check(cudaGetKernel(&registered_kernel,
+                             reinterpret_cast<const void *>(&device_globals_probe)),
+               "cudaGetKernel(device_globals_probe)"))
+        goto cleanup;
+    if (!registered_kernel ||
+        !check(cudaGetKernel(&repeated_kernel,
+                             reinterpret_cast<const void *>(&device_globals_probe)),
+               "repeat cudaGetKernel(device_globals_probe)") ||
+        repeated_kernel != registered_kernel) {
+        std::fprintf(stderr, "cudaGetKernel did not return a stable registered handle\n");
+        goto cleanup;
+    }
+
+    kernel_output = device_output;
+    kernel_arguments[0] = &kernel_output;
+    if (!check(cudaLaunchKernel(reinterpret_cast<const void *>(registered_kernel),
+                                dim3(1, 1, 1), dim3(1, 1, 1), kernel_arguments,
+                                0, stream),
+               "launch registered device_globals_probe handle"))
+        goto cleanup;
+    if (!check(cudaMemcpyFromSymbolAsync(&pinned_output[0], writable_value,
+                                         sizeof(pinned_output[0]), sizeof(unsigned int),
+                                         cudaMemcpyDeviceToHost, stream),
+               "read writable global after handle launch"))
+        goto cleanup;
+    if (!check(cudaMemcpyFromSymbolAsync(&pinned_output[1], constant_value,
+                                         sizeof(pinned_output[1]), sizeof(unsigned int),
+                                         cudaMemcpyDeviceToHost, stream),
+               "read constant global after handle launch"))
+        goto cleanup;
+    if (!check(cudaMemcpyAsync(&pinned_output[2], device_output,
+                              3 * sizeof(*device_output),
+                              cudaMemcpyDeviceToHost, stream),
+               "read handle launch output"))
+        goto cleanup;
+    if (!check(cudaStreamSynchronize(stream),
+               "synchronize registered handle launch"))
+        goto cleanup;
+    if (!check_value(pinned_output[0], async_writable + 2,
+                     "handle launch continued registered writable global") ||
+        !check_value(pinned_output[1], async_constant,
+                     "handle launch used registered constant global") ||
+        !check_value(pinned_output[2], 7 + 5,
+                     "handle launch read registered globals") ||
+        !check_value(pinned_output[3], async_writable + 2,
+                     "handle launch updated registered writable global") ||
+        !check_value(pinned_output[4], async_constant,
+                     "handle launch read registered constant global"))
+        goto cleanup;
+
     std::printf("PASS device globals: symbol addresses, sizes, sync/async copies, and kernel access\n");
+    std::printf("PASS cudaGetKernel: stable registered handle shares device globals after regular launch\n");
     exit_status = EXIT_SUCCESS;
 
 cleanup:

@@ -507,6 +507,7 @@ typedef enum CUdevice_attribute_enum {
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76,
     CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO = 87,
     CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH = 95,
+    CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN = 97,
     CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED = 102,
     CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED = 103,
     CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_WIN32_HANDLE_SUPPORTED = 104,
@@ -885,6 +886,15 @@ CUresult nvkCuModuleLoadCubin(CUmodule *module, const void *image, size_t image_
 CUresult nvkCuSelectFatbinImage(const void *wrapper, struct nvk_fatbin_module_image *image);
 CUresult nvkCuModuleLoadFatbinImage(CUmodule *module,
                                     const struct nvk_fatbin_module_image *image);
+struct nvk_cuda_registered_module {
+    CUcontext context;
+    CUmodule module;
+    struct nvk_cuda_registered_module *next;
+};
+CUresult nvkCuRuntimeLibraryAdopt(CUlibrary *library, CUmodule current_module,
+                                  const struct nvk_cuda_registered_module *modules);
+CUresult nvkCuRuntimeLibraryResetContext(CUlibrary library, CUcontext context);
+CUresult nvkCuRuntimeLibraryUnload(CUlibrary library);
 CUresult nvk_cu_module_load_fatbin_file_data(CUmodule *module, const void *data, size_t size);
 /* Private Driver bridge for current-context memory-budget information. */
 CUresult nvkCuDeviceGetMemoryInfo(size_t *free_bytes, size_t *total_bytes);
@@ -926,6 +936,8 @@ CUresult cuKernelGetLibrary(CUlibrary *library, CUkernel kernel);
 CUresult cuKernelGetParamInfo(CUkernel kernel, size_t param_index,
                               size_t *param_offset, size_t *param_size);
 CUresult cuKernelGetAttribute(int *value, CUfunction_attribute attribute,
+                              CUkernel kernel, CUdevice device);
+CUresult cuKernelSetAttribute(CUfunction_attribute attribute, int value,
                               CUkernel kernel, CUdevice device);
 CUresult cuFuncSetAttribute(CUfunction function, CUfunction_attribute attribute, int value);
 CUresult cuFuncGetAttribute(int *value,

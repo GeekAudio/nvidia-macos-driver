@@ -15,6 +15,8 @@ struct CUlib_st {
     size_t size;
     char **names;
     unsigned int count;
+    bool compiler_owned;
+    int *max_dynamic_shared_values;
     struct CUlib_st *next;
     CUkernel kernels[];
 };
@@ -48,6 +50,8 @@ CUresult nvk_cuda_library_prepare_context(CUcontext storage)
     if (!g_libraries || loading_mode() != CU_MODULE_EAGER_LOADING)
         return CUDA_SUCCESS;
     for (struct CUlib_st *library = g_libraries; library; library = library->next) {
+        if (library->compiler_owned)
+            continue;
         CUresult result = nvk_cuda_library_load_in_context(library->handle, library->image,
                                                             library->size, storage);
         if (result != CUDA_SUCCESS)
@@ -64,17 +68,52 @@ static struct CUlib_st *find_library(CUlibrary handle)
     return NULL;
 }
 
-static const char *find_kernel(CUkernel handle, struct CUlib_st **owner)
+static const char *find_kernel_index(CUkernel handle, struct CUlib_st **owner,
+                                     unsigned int *kernel_index)
 {
     for (struct CUlib_st *library = g_libraries; library; library = library->next) {
         for (unsigned int index = 0; index < library->count; ++index) {
             if (library->kernels[index] == handle) {
                 *owner = library;
+                if (kernel_index)
+                    *kernel_index = index;
                 return library->names[index];
             }
         }
     }
     return NULL;
+}
+
+static const char *find_kernel(CUkernel handle, struct CUlib_st **owner)
+{
+    return find_kernel_index(handle, owner, NULL);
+}
+
+void nvk_cuda_library_forget_kernel_settings(CUlibrary handle)
+{
+    struct CUlib_st *library = find_library(handle);
+    if (!library)
+        return;
+    free(library->max_dynamic_shared_values);
+    library->max_dynamic_shared_values = NULL;
+}
+
+int nvk_cuda_library_get_dynamic_shared_setting(CUlibrary handle, const char *name,
+                                                 int *value)
+{
+    if (!name || !value)
+        return 0;
+    struct CUlib_st *library = find_library(handle);
+    if (!library || !library->max_dynamic_shared_values)
+        return 0;
+    for (unsigned int index = 0; index < library->count; ++index) {
+        if (strcmp(library->names[index], name) == 0 &&
+            library->max_dynamic_shared_values[index] >= 0) {
+            *value = library->max_dynamic_shared_values[index];
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void free_names(char **names, unsigned int count)
@@ -84,7 +123,8 @@ static void free_names(char **names, unsigned int count)
     free(names);
 }
 
-static CUresult register_library(CUlibrary *handle, uint8_t *image, size_t size)
+static CUresult register_library(CUlibrary *handle, uint8_t *image, size_t size,
+                                  bool compiler_owned)
 {
     char **names = NULL;
     unsigned int count = 0;
@@ -117,7 +157,8 @@ static CUresult register_library(CUlibrary *handle, uint8_t *image, size_t size)
     library->size = size;
     library->names = names;
     library->count = count;
-    if (loading_mode() == CU_MODULE_EAGER_LOADING) {
+    library->compiler_owned = compiler_owned;
+    if (!compiler_owned && loading_mode() == CU_MODULE_EAGER_LOADING) {
         result = nvk_cuda_library_load_in_existing_contexts(library->handle, image, size);
         if (result != CUDA_SUCCESS) {
             free_names(names, count);
@@ -171,7 +212,7 @@ static CUresult load_library(CUlibrary *library, const void *input, bool from_fi
         result = nvk_cuda_library_cubin_from_data(input, logs.diagnostic,
                                                    sizeof(logs.diagnostic), &image, &size);
     if (result == CUDA_SUCCESS)
-        result = register_library(library, image, size);
+        result = register_library(library, image, size, false);
     if (result != CUDA_SUCCESS)
         free(image);
     nvk_cuda_write_jit_logs(&logs, result);
@@ -198,9 +239,44 @@ CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *path,
                         options, option_count);
 }
 
-CUresult cuLibraryUnload(CUlibrary handle)
+CUresult nvkCuRuntimeLibraryAdopt(CUlibrary *library, CUmodule current_module,
+                                  const struct nvk_cuda_registered_module *modules)
 {
     NVK_CUDA_DRIVER_GUARD();
+    if (!library || !modules)
+        return CUDA_ERROR_INVALID_VALUE;
+    *library = NULL;
+    CUresult result = nvk_cuda_library_require_initialized();
+    if (result != CUDA_SUCCESS)
+        return result;
+    const uint8_t *source;
+    size_t size;
+    result = nvk_cuda_library_runtime_image(current_module, modules, &source, &size);
+    if (result != CUDA_SUCCESS)
+        return result;
+    uint8_t *image = malloc(size);
+    if (!image)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    memcpy(image, source, size);
+    result = register_library(library, image, size, true);
+    if (result == CUDA_SUCCESS)
+        nvk_cuda_library_adopt_runtime_modules(*library, modules);
+    else
+        free(image);
+    return result;
+}
+
+CUresult nvkCuRuntimeLibraryResetContext(CUlibrary handle, CUcontext context)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    struct CUlib_st *library = find_library(handle);
+    if (!library || !library->compiler_owned)
+        return CUDA_ERROR_INVALID_HANDLE;
+    return nvk_cuda_library_reset_runtime_context(handle, context);
+}
+
+static CUresult unload_library(CUlibrary handle, bool compiler_owned)
+{
     CUresult result = nvk_cuda_library_require_initialized();
     if (result != CUDA_SUCCESS)
         return result;
@@ -209,16 +285,31 @@ CUresult cuLibraryUnload(CUlibrary handle)
         link = &(*link)->next;
     if (!*link)
         return CUDA_ERROR_INVALID_VALUE;
+    if ((*link)->compiler_owned != compiler_owned)
+        return CUDA_ERROR_NOT_PERMITTED;
 
     result = nvk_cuda_library_unload_modules(handle);
     if (result != CUDA_SUCCESS)
         return result;
     struct CUlib_st *library = *link;
+    nvk_cuda_library_forget_kernel_settings(handle);
     *link = library->next;
     free_names(library->names, library->count);
     free(library->image);
     free(library);
     return CUDA_SUCCESS;
+}
+
+CUresult cuLibraryUnload(CUlibrary handle)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    return unload_library(handle, false);
+}
+
+CUresult nvkCuRuntimeLibraryUnload(CUlibrary handle)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    return unload_library(handle, true);
 }
 
 CUresult cuLibraryGetKernel(CUkernel *kernel, CUlibrary handle, const char *name)
@@ -370,6 +461,70 @@ CUresult cuKernelGetAttribute(int *value, CUfunction_attribute attribute,
     const char *name = find_kernel(kernel, &library);
     if (!name)
         return CUDA_ERROR_INVALID_HANDLE;
-    return nvk_cuda_library_kernel_attribute(library->image, library->size,
-                                             name, value, attribute, device);
+    CUresult result = nvk_cuda_library_kernel_attribute(library->image, library->size,
+                                                        name, value, attribute, device);
+    if (result == CUDA_SUCCESS &&
+        attribute == CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES) {
+        int configured;
+        if (nvk_cuda_library_get_dynamic_shared_setting(library->handle, name,
+                                                        &configured))
+            *value = configured;
+    }
+    return result;
+}
+
+CUresult cuKernelSetAttribute(CUfunction_attribute attribute, int value,
+                              CUkernel kernel, CUdevice device)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult result = nvk_cuda_library_require_initialized();
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (device != 0)
+        return CUDA_ERROR_INVALID_DEVICE;
+
+    const int attribute_id = (int)attribute;
+    if (attribute_id < 0 || attribute_id > 15)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (attribute_id < CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (attribute_id != CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (value < 0)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    struct CUlib_st *library;
+    unsigned int index;
+    const char *name = find_kernel_index(kernel, &library, &index);
+    if (!name)
+        return CUDA_ERROR_INVALID_HANDLE;
+
+    int static_bytes = 0;
+    result = nvk_cuda_library_kernel_attribute(library->image, library->size, name,
+                                                &static_bytes,
+                                                CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+                                                device);
+    if (result != CUDA_SUCCESS)
+        return result;
+    int device_limit = 0;
+    result = cuDeviceGetAttribute(&device_limit,
+                                  CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+                                  device);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (static_bytes < 0 || static_bytes > device_limit ||
+        value > device_limit - static_bytes)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    if (!library->max_dynamic_shared_values) {
+        int *values = malloc(sizeof(*values) * library->count);
+        if (!values)
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        for (unsigned int kernel_index = 0; kernel_index < library->count; ++kernel_index)
+            values[kernel_index] = -1;
+        library->max_dynamic_shared_values = values;
+    }
+    library->max_dynamic_shared_values[index] = value;
+    nvk_cuda_library_set_live_dynamic_shared(library->handle, name, value);
+    return CUDA_SUCCESS;
 }

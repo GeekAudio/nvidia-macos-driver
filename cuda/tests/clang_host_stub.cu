@@ -30,6 +30,8 @@ int main()
     void *device_left = nullptr;
     void *device_right = nullptr;
     void *device_output = nullptr;
+    cudaKernel_t registered_kernel = nullptr;
+    cudaKernel_t repeated_kernel = nullptr;
     bool passed = false;
     unsigned long long checksum = 0;
 
@@ -108,6 +110,51 @@ int main()
         }
         if (!outputs_match)
             break;
+
+        /* The registered entry must remain discoverable after a normal launch,
+         * and launching the returned opaque handle must use the same stub. */
+        if (!check(cudaGetKernel(&registered_kernel, fn),
+                   "cudaGetKernel(vector_add)") ||
+            !registered_kernel ||
+            !check(cudaGetKernel(&repeated_kernel, fn),
+                   "repeat cudaGetKernel(vector_add)") ||
+            repeated_kernel != registered_kernel) {
+            std::fprintf(stderr, "cudaGetKernel did not return a stable registered handle\n");
+            break;
+        }
+
+        const unsigned int *kernel_left =
+            static_cast<const unsigned int *>(device_left);
+        const unsigned int *kernel_right =
+            static_cast<const unsigned int *>(device_right);
+        unsigned int *kernel_output = static_cast<unsigned int *>(device_output);
+        unsigned int kernel_count = count;
+        void *kernel_arguments[] = {
+            &kernel_left, &kernel_right, &kernel_output, &kernel_count
+        };
+        if (!check(cudaLaunchKernel(reinterpret_cast<const void *>(registered_kernel),
+                                   dim3((count + 63u) / 64u), dim3(64u),
+                                   kernel_arguments, 0, nullptr),
+                   "launch registered cudaKernel_t") ||
+            !check(cudaDeviceSynchronize(), "synchronize registered cudaKernel_t") ||
+            !check(cudaMemcpy(output, device_output, sizeof(output),
+                              cudaMemcpyDeviceToHost),
+                   "cudaMemcpy(handle output)"))
+            break;
+
+        for (unsigned int index = 0; index < count; ++index) {
+            const unsigned int expected = left[index] + right[index];
+            if (output[index] != expected) {
+                std::fprintf(stderr,
+                             "cudaKernel_t index=%u expected=%08x got=%08x\n",
+                             index, expected, output[index]);
+                outputs_match = false;
+                break;
+            }
+        }
+        if (!outputs_match)
+            break;
+        std::printf("PASS cudaGetKernel: stable registered vector_add handle launched after regular launch\n");
         passed = true;
     } while (false);
 

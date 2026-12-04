@@ -55,6 +55,7 @@ static void check_library_resolver_entries(void)
         int since;
     } entries[] = {
         { "cuKernelGetAttribute", 12000 },
+        { "cuKernelSetAttribute", 12000 },
         { "cuKernelGetFunction", 12000 },
         { "cuKernelGetLibrary", 12050 },
         { "cuKernelGetName", 12030 },

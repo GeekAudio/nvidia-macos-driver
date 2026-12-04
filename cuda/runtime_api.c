@@ -60,6 +60,16 @@ static cudaError_t from_driver(CUresult result)
         return cudaErrorInvalidDevice;
     case CUDA_ERROR_INVALID_IMAGE:
         return cudaErrorInvalidKernelImage;
+    case CUDA_ERROR_NO_BINARY_FOR_GPU:
+        return cudaErrorNoKernelImageForDevice;
+    case CUDA_ERROR_INVALID_PTX:
+        return cudaErrorInvalidPtx;
+    case CUDA_ERROR_JIT_COMPILER_NOT_FOUND:
+        return cudaErrorJitCompilerNotFound;
+    case CUDA_ERROR_UNSUPPORTED_PTX_VERSION:
+        return cudaErrorUnsupportedPtxVersion;
+    case CUDA_ERROR_FILE_NOT_FOUND:
+        return cudaErrorFileNotFound;
     case CUDA_ERROR_OPERATING_SYSTEM:
         return cudaErrorOperatingSystem;
     case CUDA_ERROR_INVALID_CONTEXT:
@@ -74,6 +84,8 @@ static cudaError_t from_driver(CUresult result)
         return cudaErrorHostMemoryNotRegistered;
     case CUDA_ERROR_NOT_READY:
         return cudaErrorNotReady;
+    case CUDA_ERROR_NOT_PERMITTED:
+        return cudaErrorNotPermitted;
     case CUDA_ERROR_NOT_SUPPORTED:
         return cudaErrorNotSupported;
     case CUDA_ERROR_ILLEGAL_STATE:
@@ -1986,10 +1998,15 @@ const char *CUDARTAPI cudaGetErrorName(cudaError_t error)
     case cudaErrorDeviceUninitialized: return "cudaErrorDeviceUninitialized";
     case cudaErrorContextIsDestroyed: return "cudaErrorContextIsDestroyed";
     case cudaErrorInvalidKernelImage: return "cudaErrorInvalidKernelImage";
+    case cudaErrorNoKernelImageForDevice: return "cudaErrorNoKernelImageForDevice";
     case cudaErrorInvalidPtx: return "cudaErrorInvalidPtx";
     case cudaErrorJitCompilerNotFound: return "cudaErrorJitCompilerNotFound";
+    case cudaErrorUnsupportedPtxVersion: return "cudaErrorUnsupportedPtxVersion";
+    case cudaErrorFileNotFound: return "cudaErrorFileNotFound";
+    case cudaErrorSymbolNotFound: return "cudaErrorSymbolNotFound";
     case cudaErrorOperatingSystem: return "cudaErrorOperatingSystem";
     case cudaErrorInvalidResourceHandle: return "cudaErrorInvalidResourceHandle";
+    case cudaErrorNotPermitted: return "cudaErrorNotPermitted";
     case cudaErrorNotSupported: return "cudaErrorNotSupported";
     case cudaErrorIllegalState: return "cudaErrorIllegalState";
     case cudaErrorStreamCaptureUnsupported: return "cudaErrorStreamCaptureUnsupported";
@@ -2031,10 +2048,15 @@ const char *CUDARTAPI cudaGetErrorString(cudaError_t error)
     case cudaErrorDeviceUninitialized: return "there is no valid current CUDA context";
     case cudaErrorContextIsDestroyed: return "the current CUDA context has been destroyed";
     case cudaErrorInvalidKernelImage: return "the kernel image is invalid or unsupported";
+    case cudaErrorNoKernelImageForDevice: return "the library contains no compatible image for this GPU";
     case cudaErrorInvalidPtx: return "PTX compilation failed";
     case cudaErrorJitCompilerNotFound: return "the PTX JIT compiler is unavailable";
+    case cudaErrorUnsupportedPtxVersion: return "the PTX version is unsupported";
+    case cudaErrorFileNotFound: return "the requested file was not found";
+    case cudaErrorSymbolNotFound: return "the name does not match a symbol in the CUDA library";
     case cudaErrorOperatingSystem: return "an operating system call failed";
     case cudaErrorInvalidResourceHandle: return "a CUDA resource handle is invalid";
+    case cudaErrorNotPermitted: return "the requested CUDA Runtime API operation is not permitted";
     case cudaErrorNotSupported: return "the requested CUDA Runtime API operation is not supported";
     case cudaErrorIllegalState:
     case cudaErrorStreamCaptureUnsupported:

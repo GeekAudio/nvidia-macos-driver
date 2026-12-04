@@ -236,6 +236,18 @@ cuDeviceGetAttribute(int *value, CUdevice_attribute attribute, CUdevice device)
          * smaller Vulkan workgroup limit when NVK exposes a stricter ceiling. */
         *value = minimum_u32(limits->maxComputeSharedMemorySize, 48u * 1024u);
         return CUDA_SUCCESS;
+    case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN:
+        /* NVK executes CUDA kernels through Vulkan workgroups. The advertised
+         * opt-in ceiling must therefore stay within the physical workgroup
+         * shared-memory limit instead of claiming CUDA-only capacity. */
+        if (properties.vendorID != 0x10de || properties.deviceID != 0x2206)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        if (limits->maxComputeSharedMemorySize > (uint32_t)INT_MAX)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        /* CUDA CC 8.6 allows 99 KiB per block; report no more than either
+         * that architectural limit or the Vulkan backend's actual ceiling. */
+        *value = (int)minimum_u32(limits->maxComputeSharedMemorySize, 99u * 1024u);
+        return CUDA_SUCCESS;
     case CU_DEVICE_ATTRIBUTE_WARP_SIZE:
         *value = 32;
         return CUDA_SUCCESS;

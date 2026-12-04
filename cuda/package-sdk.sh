@@ -363,6 +363,7 @@ required_build_files=(
     nvvm_vector
     driver_link
     driver_library
+    runtime_library
     driver_proc_address
     driver_copy3d
     driver_copy3d_ptds
@@ -874,6 +875,7 @@ copy_source cuda/driver_entrypoints.c cuda/driver_entrypoints.c
 copy_source cuda/driver_copy3d.c cuda/driver_copy3d.c
 copy_source cuda/tests/driver_proc_address.c tests/driver_proc_address.c
 copy_source cuda/tests/driver_library.c tests/driver_library.c
+copy_source cuda/tests/runtime_library.c tests/runtime_library.c
 copy_source cuda/tests/driver_copy3d.c tests/driver_copy3d.c
 copy_source cuda/tests/driver_copy2d.c tests/driver_copy2d.c
 for file in README.md device_globals_probe.ptx driver_device_globals.c runtime_device_globals.cu; do
@@ -3032,6 +3034,7 @@ From this extracted directory, run:
   ./bin/driver_proc_address ./cuda/kernels/vector_add.sm_86.cubin
   ./bin/driver_library ./cuda/kernels/vector_add.sm_86.cubin --lazy
   ./bin/driver_library ./cuda/kernels/vector_add.sm_86.cubin --eager --file
+  ./bin/runtime_library ./cuda/kernels/vector_add.sm_86.cubin --set-attribute
   ./bin/driver_copy3d
   ./bin/driver_copy3d_ptds
   ./bin/driver_copy2d
@@ -3718,6 +3721,7 @@ for relative_file in \
     bin/driver_link \
     bin/driver_proc_address \
     bin/driver_library \
+    bin/runtime_library \
     bin/driver_copy3d \
     bin/driver_copy3d_ptds \
     bin/driver_copy2d \
@@ -4237,6 +4241,7 @@ for relative_file in \
     cuda/driver_copy3d.c \
     tests/driver_proc_address.c \
     tests/driver_library.c \
+    tests/runtime_library.c \
     tests/driver_copy3d.c \
     tests/driver_copy2d.c \
     tests/device_globals/README.md \

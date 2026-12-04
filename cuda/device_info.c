@@ -1,6 +1,7 @@
 #include "cuda_subset.h"
 
 #include "backend.h"
+#include "device_target.h"
 #include "include/cuda_runtime_api.h"
 #include "runtime_internal.h"
 
@@ -70,13 +71,12 @@ compute_capability(const VkPhysicalDeviceProperties *properties,
                    int *major,
                    int *minor)
 {
-    /* NVIDIA lists the GeForce RTX 3080 at CC 8.6. PCI device 2206 is the
-     * desktop RTX 3080 on this backend. Do not infer CC from driverVersion. */
-    if (properties->vendorID != 0x10de || properties->deviceID != 0x2206)
+    const unsigned sm = nvk_cuda_device_sm(properties->vendorID, properties->deviceID);
+    if (!sm)
         return CUDA_ERROR_NOT_SUPPORTED;
 
-    *major = 8;
-    *minor = 6;
+    *major = (int)(sm / 10);
+    *minor = (int)(sm % 10);
     return CUDA_SUCCESS;
 }
 

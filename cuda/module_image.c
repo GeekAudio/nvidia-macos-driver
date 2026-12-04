@@ -537,7 +537,7 @@ static CUresult copy_cubin_image(const uint8_t *bounded_bytes,
             return result;
         }
     }
-    if (!nvk_cubin_elf_is_sm86(cubin, cubin_size)) {
+    if (!nvk_cubin_elf_has_native_target(cubin, cubin_size)) {
         free(cubin);
         return CUDA_ERROR_INVALID_IMAGE;
     }
@@ -570,7 +570,7 @@ static CUresult cubin_size_from_bytes(const uint8_t *bytes,
     result = derive_cubin_size(bytes, address, region_end, header, &cubin_size);
     if (result != CUDA_SUCCESS)
         return result;
-    if (!nvk_cubin_elf_is_sm86(bytes, cubin_size))
+    if (!nvk_cubin_elf_has_native_target(bytes, cubin_size))
         return CUDA_ERROR_INVALID_IMAGE;
     *cubin_size_out = cubin_size;
     return CUDA_SUCCESS;

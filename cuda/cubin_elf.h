@@ -33,11 +33,9 @@ nvk_cubin_read_u32_le(const uint8_t *bytes)
            ((uint32_t)bytes[3] << 24);
 }
 
-/* This project loads 64-bit little-endian NVIDIA ELF cubins for sm_86 and
- * supports the ABI 7 / ABI 8 flag layouts present in its CUDA 12.9 and
- * bundled kernels. The virtual-SM field is intentionally ignored. */
-static inline bool
-nvk_cubin_elf_is_sm86(const void *image_pointer, size_t image_size)
+/* The physical target is independent of the virtual SM in e_flags. */
+static inline unsigned
+nvk_cubin_elf_physical_sm(const void *image_pointer, size_t image_size)
 {
     const uint8_t *image = image_pointer;
     if (!image || image_size < 64 ||
@@ -45,18 +43,28 @@ nvk_cubin_elf_is_sm86(const void *image_pointer, size_t image_size)
         image[4] != 2 || image[5] != 1 || image[6] != 1 ||
         nvk_cubin_read_u16_le(image + 0x10) != 2 ||
         nvk_cubin_read_u16_le(image + 0x12) != 190)
-        return false;
+        return 0;
 
     const uint32_t e_flags = nvk_cubin_read_u32_le(image + 0x30);
     switch (image[8]) { /* EI_ABIVERSION */
     case NVK_CUDA_ELF_ABI_VERSION_V1:
-        return (e_flags & NVK_EF_CUDA_SM_MASK) == NVK_EF_CUDA_SM86;
+        return e_flags & NVK_EF_CUDA_SM_MASK;
     case NVK_CUDA_ELF_ABI_VERSION_V2:
-        return (e_flags & NVK_EF_CUDA_SM_V2_MASK) ==
-               (NVK_EF_CUDA_SM86 << 8);
+        return (e_flags & NVK_EF_CUDA_SM_V2_MASK) >> 8;
     default:
-        return false;
+        return 0;
     }
+}
+
+static inline bool nvk_cubin_elf_is_sm86(const void *image, size_t size)
+{
+    return nvk_cubin_elf_physical_sm(image, size) == NVK_EF_CUDA_SM86;
+}
+
+static inline bool nvk_cubin_elf_has_native_target(const void *image, size_t size)
+{
+    const unsigned sm = nvk_cubin_elf_physical_sm(image, size);
+    return sm == 86 || sm == 89;
 }
 
 #endif

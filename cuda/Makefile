@@ -263,7 +263,7 @@ all: $(ALIASES) $(VECTOR) $(GEMM) $(OUT)/function_resources $(OUT)/runtime_matmu
 $(OUT):
 	mkdir -p "$@"
 
-$(LIB): Makefile $(DRIVER_SOURCES) $(ZSTD_SOURCES) $(ZSTD_HEADERS) driver_state_lock.h backend.h kernel_trace_record.h calibrated_clock.h kernel_trace_queue.h trace_correlation.h cupti_activity_bridge.h cupti_activity_scope_abi.h va_guard.h context_thread_state.h stream_metadata_ids.h cuda_subset.h cuda_launch_params_internal.h cuda_user_object.h cuda_graph_internal.h stream_capture_dependencies_internal.h driver_link_internal.h driver_library_internal.h cubin_elf.h cubin_entries.h ptx_loader.h fatbin_image.h module_image_internal.h runtime_internal.h init_coordinator.h include/cuda_runtime_api.h | $(OUT)
+$(LIB): Makefile $(DRIVER_SOURCES) $(ZSTD_SOURCES) $(ZSTD_HEADERS) driver_state_lock.h backend.h kernel_trace_record.h calibrated_clock.h kernel_trace_queue.h trace_correlation.h cupti_activity_bridge.h cupti_activity_scope_abi.h va_guard.h context_thread_state.h stream_metadata_ids.h cuda_subset.h device_target.h cuda_launch_params_internal.h cuda_user_object.h cuda_graph_internal.h stream_capture_dependencies_internal.h driver_link_internal.h driver_library_internal.h cubin_elf.h cubin_entries.h ptx_loader.h fatbin_image.h module_image_internal.h runtime_internal.h init_coordinator.h include/cuda_runtime_api.h | $(OUT)
 	$(CC) $(CPPFLAGS) -I"$(VULKAN_HEADERS)" $(CFLAGS) -std=c11 $(WARNINGS) -DZSTD_DISABLE_ASM \
 	    -dynamiclib -Wl,-install_name,@rpath/libcuda_nvk.dylib \
 	    '-Wl,-exported_symbol,_cu[A-Z]*' '-Wl,-exported_symbol,_nvkCuModuleLoadCubin' \
@@ -966,7 +966,7 @@ $(OUT)/function_resources: tests/function_resources.c cuda_subset.h $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcuda_nvk $(LDFLAGS) -o "$@"
 
-$(OUT)/cubin_elf_test: tests/cubin_elf.c cubin_elf.h | $(OUT)
+$(OUT)/cubin_elf_test: tests/cubin_elf.c cubin_elf.h device_target.h | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) "$<" -o "$@"
 
 $(OUT)/device_va_guard: tests/device_va_guard.c va_guard.c va_guard.h | $(OUT)

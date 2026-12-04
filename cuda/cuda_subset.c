@@ -7,6 +7,7 @@
 
 #include "backend.h"
 #include "cubin_elf.h"
+#include "device_target.h"
 #include "context_thread_state.h"
 #include "cubin_entries.h"
 #include "cuda_graph_internal.h"
@@ -513,7 +514,7 @@ static uint32_t read_u32_le(const uint8_t *bytes)
 
 static bool valid_cubin_elf(const uint8_t *image, size_t image_size)
 {
-    if (!nvk_cubin_elf_is_sm86(image, image_size))
+    if (!nvk_cubin_elf_has_native_target(image, image_size))
         return false;
 
     const uint64_t section_table_offset = read_u64_le(image + 0x28);
@@ -5999,6 +6000,11 @@ CUresult nvk_cuda_library_validate_image(const uint8_t *image, size_t size)
     if (!image || size == 0 || size > CUDA_CUBIN_MAX_SIZE)
         return CUDA_ERROR_INVALID_VALUE;
     if (!valid_cubin_elf(image, size))
+        return CUDA_ERROR_INVALID_IMAGE;
+    const unsigned device_sm =
+        nvk_cuda_device_sm(g_device.properties.vendorID, g_device.properties.deviceID);
+    /* Unmapped devices retain the original sm_86 renderer probe behavior. */
+    if (nvk_cubin_elf_physical_sm(image, size) != (device_sm ? device_sm : 86))
         return CUDA_ERROR_INVALID_IMAGE;
     return CUDA_SUCCESS;
 }

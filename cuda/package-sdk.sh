@@ -1261,6 +1261,7 @@ copy_source cuda/kernels/cublas/rebuild_gels_batched.sh \
 copy_source cuda/kernels/README.md cuda/kernels/README.md
 copy_source cuda/kernels/ptxjit.c cuda/kernels/ptxjit.c
 copy_source cuda/cubin_elf.h cuda/cubin_elf.h
+copy_source cuda/device_target.h cuda/device_target.h
 for file in reductions_double_abi.h reductions_double.cu reductions_double.ptx reductions_double.sm_86.cubin; do
     copy_source "cuda/kernels/cublas/$file" "cuda/kernels/cublas/$file"
 done
@@ -1320,6 +1321,7 @@ copy_source cuda/kernels/cusparse/rebuild-bsrsm2.sh cuda/kernels/cusparse/rebuil
 copy_source cuda/kernels/compile-cu-sm86-ptx.sh cuda/kernels/compile-cu-sm86-ptx.sh 755
 copy_source cuda/kernels/build-cu-app.sh cuda/kernels/build-cu-app.sh 755
 copy_source cuda/kernels/vector_add.sm_86.cubin cuda/kernels/vector_add.sm_86.cubin
+copy_source cuda/kernels/vector_add.sm_89.cubin cuda/kernels/vector_add.sm_89.cubin
 copy_source cuda/kernels/generic_address_spaces.ptx cuda/kernels/generic_address_spaces.ptx
 copy_source cuda/kernels/generic_address_spaces.sm_86.cubin cuda/kernels/generic_address_spaces.sm_86.cubin
 copy_source cuda/kernels/vector_add.sm_86.nvfatbin cuda/kernels/vector_add.sm_86.nvfatbin
@@ -4985,6 +4987,7 @@ for relative_file in \
     cuda/kernels/rebuild-fixture-nvjitlink.sh \
     cuda/kernels/ptxjit.c \
     cuda/cubin_elf.h \
+    cuda/device_target.h \
     dlss/elfhost.c \
     dlss/elfhost.h \
     dlss/lnxlibc.c \

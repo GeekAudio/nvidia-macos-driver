@@ -70,8 +70,12 @@ done:
 int main(int argc, char **argv)
 {
     int from_memory = argc == 3 && strcmp(argv[1], "--memory") == 0;
-    if (!from_memory && (argc != 2 || strcmp(argv[1], "--memory") == 0)) {
-        fprintf(stderr, "usage: %s --probe | [--memory] vector_add_module\n", argv[0]);
+    int import_only = argc == 4 && strcmp(argv[1], "--import-only") == 0;
+    int from_file = argc == 2 && strcmp(argv[1], "--memory") != 0 &&
+                    strcmp(argv[1], "--import-only") != 0;
+    if (!from_file && !from_memory && !import_only) {
+        fprintf(stderr, "usage: %s --probe | [--memory] vector_add_module | --import-only module entry\n",
+                argv[0]);
         return EXIT_FAILURE;
     }
 
@@ -110,7 +114,13 @@ int main(int argc, char **argv)
         goto done;
     }
 
-    if (from_memory) {
+    if (import_only) {
+        TRY(cuModuleLoad(&module, argv[2]));
+        TRY(cuModuleGetFunction(&add, module, argv[3]));
+        printf("PASS CUDA module import and entry resolution: %s\n", argv[3]);
+        status = EXIT_SUCCESS;
+        goto done;
+    } else if (from_memory) {
         if (!load_from_memory(&module, argv[2])) goto done;
     } else {
         TRY(cuModuleLoad(&module, argv[1]));

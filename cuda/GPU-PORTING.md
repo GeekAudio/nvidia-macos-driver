@@ -428,10 +428,10 @@ inference workload uses them. An import count covers module creation only.
 
 The SDK library cubins and the cubins embedded in `libggml-cuda.dylib` are
 separate. Rebuild the backend from the pinned llama.cpp source and check
-its embedded images before running a GGUF model. The shipped inference
-packager currently requires the validated RTX 3080 `sm_86` SDK. The
-b12921 compiler recipe supports `sm_86` and opt-in `sm_89`. A new
-application target such as `sm_120` also needs compiler and backend work.
+its embedded images before running a GGUF model. The inference packager
+accepts the validated RTX 3080 SDK plus an optional `sm_120` profile. The
+b12921 compiler recipe supports `sm_86`, `sm_89`, and `sm_120`. The plain
+`sm_120` backend uses the upstream generic FP4 path.
 
 On the build host, set `GGML_SOURCE_DIR` to the pinned llama.cpp tree's
 `ggml` directory, `GGML_BASE_DYLIB` to its matching host library, and
@@ -556,8 +556,8 @@ Use `TARGET=sm_120`, `VIRTUAL_TARGET=compute_120`, and `KERNEL_SM=120`.
 The SDK maps `10de:2c02` to capability 12.0. Use the renderer from the
 working RTX 5080 driver first. The SDK can build the diagnostics and import
 native ABI 8 images for this target. Verify the matrix paths on the board.
-The current b12921 recipe needs a separate `sm_120` backend port before
-end-to-end model testing.
+Build the b12921 backend with `-DNVK_CUDA_GPU_ARCH=sm_120`. In the combined
+ZIP the launcher selects this backend only after the system NVK reports 12.0.
 
 ## 简体中文
 
@@ -693,7 +693,8 @@ cuBLAS 镜像和 `libggml-cuda.dylib` 的内嵌 CUDA 镜像是两套输入。按
 [中文工具链说明](tests/ggml-graph/README.zh-CN.md#构建上游后端)准备固定版
 llama.cpp 源码、匹配的主机库及 LLVM/CUDA 12.9 工具链。配置
 `-DNVK_CUDA_GPU_ARCH="$TARGET"`，使用同一架构构建的 SDK。b12921 现有脚本支持
-`sm_86` 和 `sm_89`。新目标需要先扩展编译器与应用后端，再检查每个 Mach-O
+`sm_86`、`sm_89` 和 `sm_120`。普通 `sm_120` 后端使用上游通用 FP4 路径。新增目标
+需要扩展编译器与应用后端，再检查每个 Mach-O
 对象的镜像、符号和严格链接结果。
 
 在目标机上先用 `--list-devices` 核对 `CUDA0`，再运行同节的 GGUF 命令。以
@@ -737,7 +738,7 @@ Qwen3-8B Q4_K_M 为例，`--verbose` 会打印模型加载和卸载记录。完�
 解压后的 `VERSION`、`SHA256SUMS`、相对动态库链接、签名和实际加载记录。正式
 安装包需要有适用该板卡的安装检查和激活验证。先从独立目录完成目标显卡的整模型
 复测，再在已有支持显卡做回归，最后才将板卡列入推理发布支持范围。当前
-[打包脚本](inference/package.sh)校验的是已经真机验收的 RTX 3080 配置。
+[打包脚本](inference/package.sh)接受已验收的 RTX 3080 SDK，并可加入 `sm_120` 配置。
 
 ### 示例：RTX 4060 Ti 怎么获取 `sm_89`
 
@@ -752,5 +753,5 @@ Qwen3-8B Q4_K_M 为例，`--verbose` 会打印模型加载和卸载记录。完�
 
 设置 `TARGET=sm_120`、`VIRTUAL_TARGET=compute_120`、`KERNEL_SM=120`。
 `10de:2c02` 应报告 12.0。使用 RTX 5080 已验证可工作的驱动及其 NVK，先做
-原生 ELF ABI 8、向量和矩阵检查。现有 SDK 可以构建这套诊断；b12921 的整模型
-测试还需要原生 `sm_120` 的应用后端。
+原生 ELF ABI 8、向量和矩阵检查。b12921 通过 `-DNVK_CUDA_GPU_ARCH=sm_120`
+构建原生后端。整合 ZIP 在系统 NVK 报告计算能力 12.0 后自动选择这套后端。

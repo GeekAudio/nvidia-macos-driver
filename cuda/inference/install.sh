@@ -22,12 +22,24 @@ esac
 verify_files() (
     cd "$1"
     grep -qxF 'profile=local-llm-inference' VERSION
-    grep -qxF 'target=sm_86' VERSION
+    if [[ -d targets ]]; then
+        grep -qxF 'layout=multi-sm-v1' VERSION
+    else
+        grep -qxF 'target=sm_86' VERSION
+    fi
     /usr/bin/shasum -a 256 -c SHA256SUMS >/dev/null
     while IFS=$'\t' read -r path target; do
         [[ $(readlink "$path") == "$target" && -f $path ]]
     done < SYMLINKS
-    for binary in bin/llama-completion bin/vector_add bin/*.dylib bin/*.so renderer/libvulkan_nouveau.dylib; do
+    shopt -s nullglob
+    binaries=(bin/llama-completion bin/*.dylib bin/*.so)
+    if [[ -d targets ]]; then
+        binaries+=(targets/*/bin/vector_add targets/*/bin/*.dylib targets/*/bin/*.so
+            targets/*/renderer/libvulkan_nouveau.dylib)
+    else
+        binaries+=(bin/vector_add renderer/libvulkan_nouveau.dylib)
+    fi
+    for binary in "${binaries[@]}"; do
         [[ -L $binary ]] || /usr/bin/codesign --verify --strict "$binary"
     done
 )
@@ -35,10 +47,20 @@ verify_files() (
 verify_gpu() (
     cd /
     devices=$("$1/llama-infer" --list-devices 2>&1) || fail "$devices"
-    printf '%s\n' "$devices" | grep -E '^[[:space:]]*CUDA0: NVIDIA GeForce RTX 3080 \(.*\) \(10240 MiB,' ||
-        fail 'CUDA0 must be an RTX 3080 10 GB with a working NVK driver for this release.'
     unset CUDA_VK_ICD_LIBRARY DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES
-    "$1/bin/vector_add" "$1/cuda/kernels/vector_add.sm_86.cubin"
+    if [[ -d $1/targets ]]; then
+        printf '%s\n' "$devices" | grep -E '^[[:space:]]*CUDA0: NVIDIA ' ||
+            fail 'CUDA0 was not available with the selected NVK renderer.'
+        source "$1/select-target.sh"
+        select_inference_target "$1"
+        printf 'Selected CUDA target %s\n' "$INFERENCE_SM"
+        CUDA_VK_ICD_LIBRARY="$INFERENCE_RENDERER" "$INFERENCE_PROFILE/bin/vector_add" \
+            "$INFERENCE_PROFILE/cuda/kernels/vector_add.$INFERENCE_SM.cubin"
+    else
+        printf '%s\n' "$devices" | grep -E '^[[:space:]]*CUDA0: NVIDIA GeForce RTX 3080 \(.*\) \(10240 MiB,' ||
+            fail 'CUDA0 must be an RTX 3080 10 GB with a working NVK driver for this release.'
+        "$1/bin/vector_add" "$1/cuda/kernels/vector_add.sm_86.cubin"
+    fi
 )
 
 if [[ $mode == --check ]]; then

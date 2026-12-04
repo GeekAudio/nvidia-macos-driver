@@ -32,7 +32,7 @@ nvjitlink=${NVJITLINK:-}
 nvfatbin=${NVFATBIN:-}
 gpu_arch=${NVK_CUDA_GPU_ARCH:-sm_86}
 case "$gpu_arch" in
-    sm_86|sm_89) ;;
+    sm_86|sm_89|sm_120) ;;
     *) echo "build-cuda-max-allocation-adapter: unsupported GPU target $gpu_arch" >&2; exit 2 ;;
 esac
 device_cubin="device.$gpu_arch.cubin"

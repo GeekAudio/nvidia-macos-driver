@@ -6,7 +6,8 @@ usage() {
 Usage: compile-cu-object.sh [clang flags] [-c] [-o output.o] source.cu
 
 Compile one CUDA translation unit into an x86_64 macOS Mach-O object. Device
-entries default to sm_86; pass --cuda-gpu-arch=sm_89 to opt into Ada. Device
+entries default to sm_86; pass --cuda-gpu-arch=sm_89 for Ada or
+--cuda-gpu-arch=sm_120 for Blackwell. Device
 code is linked with NVIDIA nvJitLink, packaged into an NVIDIA fatbin, and
 embedded in the object. A translation unit with no PTX .entry is compiled as
 host-only and receives no fabricated GPU image.
@@ -224,7 +225,7 @@ while (($#)); do
             fi
             shift
             ;;
-        --cuda-gpu-arch=sm_86|--cuda-gpu-arch=sm_89)
+        --cuda-gpu-arch=sm_86|--cuda-gpu-arch=sm_89|--cuda-gpu-arch=sm_120)
             requested_arch="${arg#*=}"
             if ((CUDA_ARCH_EXPLICIT)) && [[ "$requested_arch" != "$CUDA_GPU_ARCH" ]]; then
                 fail "conflicting CUDA GPU architectures: $CUDA_GPU_ARCH and $requested_arch"
@@ -233,14 +234,14 @@ while (($#)); do
             CUDA_ARCH_EXPLICIT=1
             ;;
         --cuda-gpu-arch=*)
-            fail "this SDK compiler supports sm_86 and sm_89: $arg"
+            fail "this SDK compiler supports sm_86, sm_89 and sm_120: $arg"
             ;;
         -x)
             (($#)) || fail "$arg requires an argument"
             [[ "$1" == cuda ]] || fail "expected -x cuda, got -x $1"
             shift
             ;;
-        -I|-D|-U|-isystem|-iquote|-idirafter|-include|-imacros|-Xclang|-Xpreprocessor|-Xassembler|-mllvm|-std|-arch|-isysroot)
+        -I|-D|-U|-isystem|-iquote|-idirafter|-include|-imacros|-ivfsoverlay|-Xclang|-Xpreprocessor|-Xassembler|-mllvm|-std|-arch|-isysroot)
             (($#)) || fail "$arg requires an argument"
             if [[ "$arg" == -Xclang && ( "$1" == -fgpu-rdc || "$1" == -fcuda-rdc ) ]]; then
                 fail "relocatable device code is not supported by this single-translation-unit tool: -Xclang $1"
@@ -268,13 +269,13 @@ case "$CUDA_GPU_ARCH" in
         FATBIN_MODULE_SUFFIX="sm86"
         PTXJIT_ARCH_FLAGS=()
         ;;
-    sm_89)
+    sm_89|sm_120)
         # GGML's Ada FP8 conversions use .e4m3x2/.e5m2x2, which need PTX 8.1+.
         # LLVM 21 and CUDA 12.9 nvJitLink both support PTX 8.7.
         CUDA_PTX_FEATURE="+ptx87"
-        DEVICE_CUBIN_NAME="device.sm_89.cubin"
-        DEVICE_FATBIN_NAME="device.sm_89.fatbin"
-        FATBIN_MODULE_SUFFIX="sm89"
+        DEVICE_CUBIN_NAME="device.$CUDA_GPU_ARCH.cubin"
+        DEVICE_FATBIN_NAME="device.$CUDA_GPU_ARCH.fatbin"
+        FATBIN_MODULE_SUFFIX="${CUDA_GPU_ARCH//_/}"
         PTXJIT_ARCH_FLAGS=("--arch=$CUDA_GPU_ARCH")
         ;;
     *)

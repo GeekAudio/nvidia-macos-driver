@@ -5,5 +5,16 @@ root=$(cd "$(dirname "$0")" && pwd -P)
 unset CUDA_VK_ICD_LIBRARY DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES GGML_BACKEND_PATH
 export DYLD_LIBRARY_PATH="$root/bin"
 export GGML_CUDA_PDL=0
-export NVK_CUDA_VA_GUARD_RANGE=0x200000000:0x1000000000
+if [[ -d $root/targets ]]; then
+    source "$root/select-target.sh"
+    select_inference_target "$root"
+    export CUDA_VK_ICD_LIBRARY="$INFERENCE_RENDERER"
+    export DYLD_LIBRARY_PATH="$INFERENCE_PROFILE/bin:$root/bin"
+    export GGML_BACKEND_PATH="$INFERENCE_PROFILE/bin/libggml-cuda.so"
+    if [[ $INFERENCE_SM == sm_86 ]]; then
+        export NVK_CUDA_VA_GUARD_RANGE=0x200000000:0x1000000000
+    fi
+else
+    export NVK_CUDA_VA_GUARD_RANGE=0x200000000:0x1000000000
+fi
 exec "$root/bin/llama-completion" --device CUDA0 "$@"

@@ -61,7 +61,13 @@ Driver PTX 加载依赖单独缓存的 nvJitLink。编译输出和显卡执行�
 
 将通过真机验证的开发 SDK 和 llama.cpp 构建产物交给
 [推理打包脚本](inference/package.sh)。输入依次为 SDK 目录、已准备好的 llama.cpp
-目录、发布版本和输出目录。[llama.cpp 构建与验收指南](tests/ggml-graph/README.zh-CN.md)
+目录、发布版本和输出目录。可选的第五个参数为 RTX 5080 配置目录。`bin/` 放入
+`KERNEL_SM=120` 的 Driver、Runtime、cuBLAS 和 cuBLASLt 库、`vector_add` 和
+严格链接后的 `sm_120` `libggml-cuda.dylib`，同架构镜像放入 `cuda/kernels/`。
+`VERSION` 记录 `target=sm_120`、匹配 SDK 的 `source_commit`、
+`llama_tools_commit=08dc1cea` 与 `cuda_graphs=enabled`，并用 `SHA256SUMS`
+校验配置目录。启动器为 RTX 5080 选用系统 NVK，为 RTX 3080 选用包内 NVK。
+[llama.cpp 构建与验收指南](tests/ggml-graph/README.zh-CN.md)
 说明如何准备并验证这些输入。发布前需解压检查推理包，并运行一套整模型推理。
 
 `package-sdk.sh` 用于组装构建和回归所需的开发 SDK。实验命令见

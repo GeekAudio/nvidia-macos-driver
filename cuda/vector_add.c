@@ -74,7 +74,7 @@ int main(int argc, char **argv)
     int from_file = argc == 2 && strcmp(argv[1], "--memory") != 0 &&
                     strcmp(argv[1], "--import-only") != 0;
     if (!from_file && !from_memory && !import_only) {
-        fprintf(stderr, "usage: %s --probe | [--memory] vector_add_module | --import-only module entry\n",
+        fprintf(stderr, "usage: %s --probe | --probe-target | [--memory] vector_add_module | --import-only module entry\n",
                 argv[0]);
         return EXIT_FAILURE;
     }
@@ -96,6 +96,13 @@ int main(int argc, char **argv)
     TRY(cuDeviceGetCount(&devices));
     if (!devices) goto done;
     TRY(cuDeviceGet(&dev, 0));
+    if (strcmp(argv[1], "--probe-target") == 0) {
+        int major = 0, minor = 0;
+        TRY(cuDeviceComputeCapability(&major, &minor, dev));
+        printf("CUDA target: sm_%d%d\n", major, minor);
+        status = EXIT_SUCCESS;
+        goto done;
+    }
     TRY(cuDeviceGetName(name, sizeof(name), dev));
     printf("GPU: %s\n", name);
     fflush(stdout);

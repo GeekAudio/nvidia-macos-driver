@@ -39,10 +39,13 @@ device check and rollback.
 
 ## Training and fine-tuning
 
-The inference ZIP supports running local GGUF models with llama.cpp. Full-model
-training, LoRA, and QLoRA remain experimental. The
-[training support guide](cuda/experiments/TRAINING.md) covers the existing
-PyTorch and cuDNN tests and what to include in a training compatibility report.
+**Can I train or fine-tune a model with Hackintosh-cuda?** The release ZIP
+supports local GGUF inference with llama.cpp only. Full-model training, LoRA,
+and QLoRA are experimental. On RTX 3080, the experimental SDK has verified
+selected PyTorch and cuDNN operators. End-to-end model training and fine-tuning
+still need validation. The
+[training guide](cuda/experiments/TRAINING.md) explains how to reproduce an
+operator test and how to deploy a model trained on a supported CUDA system.
 
 - [GPU porting guide](cuda/GPU-PORTING.md) and [hardware evidence collection](cuda/GPU-EVIDENCE.md)
 - [Report a GPU port, inference failure, or performance result](https://github.com/GeekAudio/Hackintosh-cuda/issues/new/choose)
@@ -78,9 +81,11 @@ GGUF 模型。[安装指南](cuda/inference/README.md)提供完整命令、显�
 
 ### 训练与微调
 
-发布包支持通过 llama.cpp 运行本地 GGUF 模型。全量训练、LoRA 和 QLoRA
-属于实验范围。[训练支持说明](cuda/experiments/TRAINING.md#简体中文)列出了
-现有 PyTorch 和 cuDNN 测试，以及如何提交训练兼容性结果。
+**Hackintosh-cuda 能训练或微调模型吗？** 发布的 ZIP 仅支持通过 llama.cpp
+运行本地 GGUF 模型。全量训练、LoRA 和 QLoRA 属于实验范围。实验 SDK 已在
+RTX 3080 上验证部分 PyTorch 和 cuDNN 算子，整模型端到端训练及微调仍待验证。
+[训练支持说明](cuda/experiments/TRAINING.md#简体中文)提供算子复测方法，以及
+在受支持的 CUDA 环境训练后如何部署模型。
 
 - [显卡移植指南](cuda/GPU-PORTING.md)与[适配资料提取](cuda/GPU-EVIDENCE.md)
 - [提交显卡适配、推理故障或性能结果](https://github.com/GeekAudio/Hackintosh-cuda/issues/new/choose)

@@ -90,6 +90,28 @@ main(void)
         return 1;
     }
 
+    if (properties.major == 8 && (properties.minor == 6 || properties.minor == 9)) {
+        int driver_limit = -1;
+        int runtime_limit = -1;
+        if (!check_driver(cuDeviceGetAttribute(
+                              &driver_limit, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, 0),
+                          CUDA_SUCCESS, "Driver opt-in shared memory") ||
+            !check_runtime(cudaDeviceGetAttribute(
+                               &runtime_limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0),
+                           cudaSuccess, "Runtime opt-in shared memory"))
+            return 1;
+        if (driver_limit <= 0 || (size_t)driver_limit < properties.sharedMemPerBlock ||
+            driver_limit > 99 * 1024 || runtime_limit != driver_limit ||
+            properties.sharedMemPerBlockOptin != (size_t)driver_limit) {
+            fprintf(stderr, "opt-in shared-memory mismatch: Driver=%d Runtime=%d property=%zu default=%zu\n",
+                    driver_limit, runtime_limit, properties.sharedMemPerBlockOptin,
+                    properties.sharedMemPerBlock);
+            return 1;
+        }
+        printf("PASS sm_%d%d shared memory: default=%zu bytes, opt-in=%d bytes\n",
+               properties.major, properties.minor, properties.sharedMemPerBlock, driver_limit);
+    }
+
     printf("device attributes passed: SMs=%d cooperative=0 VMM=%d\n",
            properties.multiProcessorCount, vmm_supported);
     return 0;

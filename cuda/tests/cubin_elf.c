@@ -84,6 +84,17 @@ int main(int argc, char **argv)
         return 1;
     }
     puts("PASS ABI 7/8 physical and virtual SM selection and PCI mapping");
+    if (nvk_cuda_device_optin_shared_limit(nvk_cuda_device_sm(0x10de, 0x2803),
+                                          96u * 1024u) != 96u * 1024u ||
+        nvk_cuda_device_optin_shared_limit(nvk_cuda_device_sm(0x10de, 0x2805),
+                                          128u * 1024u) != 99u * 1024u ||
+        nvk_cuda_device_optin_shared_limit(86, 128u * 1024u) != 99u * 1024u ||
+        nvk_cuda_device_optin_shared_limit(89, 0) != 0 ||
+        nvk_cuda_device_optin_shared_limit(120, 128u * 1024u) != 0) {
+        fputs("device opt-in shared-memory limit mismatch\n", stderr);
+        return 1;
+    }
+    puts("PASS Ada and Ampere shared-memory limits respect NVK and architecture");
     if (argc == 2) {
         FILE *input = fopen(argv[1], "rb");
         if (!input) {

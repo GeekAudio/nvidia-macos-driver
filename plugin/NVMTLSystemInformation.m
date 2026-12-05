@@ -25,7 +25,52 @@ static void nvmtl_layout_cuda_report(NSMutableAttributedString *storage)
     });
     NSArray<NSTextCheckingResult *> *matches =
         [rows matchesInString:text options:0 range:NSMakeRange(0, text.length)];
-    if (matches.count == 0) return;
+    if (matches.count == 0) {
+        // Sections without a Metal row (for example Hardware > PCI) never
+        // match the layout rule above. Their continuation still carries the
+        // tab that CUDASlotInfo writes, but System Information gives that
+        // continuation the value column's hanging indent, where the tab has
+        // no remaining stop and the version is clipped. Rebuild the
+        // continuation as a normal label/value row, borrowing the label and
+        // value attributes of the slot row above it so both columns line up.
+        // A page that has a Metal row is handled by the layout rule above;
+        // if it did not match, the row has already been moved and must keep
+        // the attributes it was given there.
+        if ([text containsString:@"Metal"]) return;
+
+        static NSRegularExpression *continuations;
+        static dispatch_once_t once_continuations;
+        dispatch_once(&once_continuations, ^{
+            continuations = [NSRegularExpression regularExpressionWithPattern:
+                @"\\n  CUDA 支持：\\t([0-9]{1,2}\\.[0-9]{1,2}（兼容接口）)"
+                options:0 error:NULL];
+        });
+        NSArray<NSTextCheckingResult *> *found =
+            [continuations matchesInString:text options:0 range:NSMakeRange(0, text.length)];
+        if (found.count == 0) return;
+        [storage beginEditing];
+        for (NSTextCheckingResult *match in found.reverseObjectEnumerator) {
+            NSRange whole = [match rangeAtIndex:0];
+            NSRange version = [match rangeAtIndex:1];
+            NSUInteger lineStart = whole.location;
+            while (lineStart > 0 && [text characterAtIndex:lineStart - 1] != '\n') lineStart--;
+            NSUInteger tab = lineStart;
+            while (tab < whole.location && [text characterAtIndex:tab] != '\t') tab++;
+            if (tab >= whole.location) continue;
+            NSDictionary *labelAttrs = [storage attributesAtIndex:lineStart effectiveRange:NULL];
+            NSDictionary *valueAttrs = [storage attributesAtIndex:tab + 1 effectiveRange:NULL];
+            NSString *label = @"  CUDA 支持：";
+            NSString *replacement = [NSString stringWithFormat:@"\n%@\t%@",
+                label, [text substringWithRange:version]];
+            [storage replaceCharactersInRange:whole withString:replacement];
+            NSUInteger labelStart = whole.location + 1;
+            [storage setAttributes:labelAttrs range:NSMakeRange(labelStart, label.length)];
+            [storage setAttributes:valueAttrs
+                range:NSMakeRange(labelStart + label.length + 1, version.length)];
+        }
+        [storage endEditing];
+        return;
+    }
 
     [storage beginEditing];
     // Start with the last match so each earlier section keeps its offsets.

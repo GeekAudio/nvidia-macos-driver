@@ -1,7 +1,7 @@
 #!/bin/bash
 
 select_inference_target() {
-    local root=$1 sm profile renderer policy probe failures=''
+    local root=$1 renderer_override=${2:-} sm profile renderer policy probe failures=''
     for sm in sm_86 sm_120; do
         profile="$root/targets/$sm"
         [[ -d $profile ]] || continue
@@ -11,6 +11,7 @@ select_inference_target() {
             system) renderer=/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib ;;
             *) printf 'Invalid NVK renderer policy for %s\n' "$sm" >&2; return 1 ;;
         esac
+        renderer=${renderer_override:-$renderer}
         if [[ ! -f $renderer ]]; then
             failures="$failures${sm}: renderer missing at $renderer"$'\n'
             continue

@@ -25,6 +25,28 @@ Other boards require individual evidence. NVIDIA publishes [PCI IDs](https://git
 Training and fine-tuning are outside the project scope. Earlier work is
 documented in the [experiment archive](experiments/README.md).
 
+## NullMoth v3.2 renderer
+
+On the RTX 3080 with Intel macOS 26.7.4, Hackintosh-cuda's llama.cpp b12921
+backend also ran against the original NVK dylib extracted from the
+[NullMoth v3.2 release](https://github.com/nullmoth/nvidia-macos-driver/releases/tag/v3.2).
+The renderer SHA-256 is
+`90913f3c71aebe0648bdc6c69932bd4baf64a436edb528ac2c8f87fa568d0ff2`.
+The two renderers were loaded in separate processes on the same host with the
+installed GeekAudio 3.0.5 driver stack. This verifies the upstream userspace
+renderer with that host configuration.
+
+- Driver API `vector_add` passed the numerical and guard checks for 1, 64,
+  65, and 4099 elements with file and memory module loads.
+- The v0.2.1 inference binaries put 37/37 Qwen3-8B Q4_K_M layers on CUDA0.
+  The English and Chinese completions matched across both renderers and
+  both CUDA Graph settings. Flash Attention was disabled by llama.cpp.
+- The official dylib lacks the experimental module-global bridge used by
+  the developer SDK. Its coverage here is the tested inference path.
+
+Launch against the selected upstream dylib with the
+[process-level renderer option](inference/README.md#use-the-original-nullmoth-nvk).
+
 ## 简体中文
 
 显卡列入推理发布支持前，需使用打包后的运行环境依次验证 PCI 身份、NVK CUDA 模块导入、
@@ -49,3 +71,21 @@ GPU 数值执行和整模型推理。表中每项结论只适用于记录的硬�
 
 项目仅推进本地模型推理，训练与微调的历史记录见
 [实验归档](experiments/README.md)。
+
+### NullMoth v3.2 原版渲染库
+
+在 Intel macOS 26.7.4 和 RTX 3080 上，Hackintosh-cuda 的 llama.cpp b12921
+后端也可使用从 [NullMoth v3.2 官方发布包](https://github.com/nullmoth/nvidia-macos-driver/releases/tag/v3.2)
+解压的原版 NVK。其 SHA-256 为
+`90913f3c71aebe0648bdc6c69932bd4baf64a436edb528ac2c8f87fa568d0ff2`。
+同一台机器使用已安装的 GeekAudio 3.0.5 驱动组合，两个独立进程分别加载原版和随包
+NVK。本次结论适用于该环境下的上游用户态渲染库。
+
+- Driver API 的 `vector_add` 分别从文件和内存加载模块，在 1、64、65 和 4099
+  元素的配置下均通过数值与边界检查。
+- v0.2.1 的推理二进制将 Qwen3-8B Q4_K_M 的 37/37 层卸载到 CUDA0。两套 NVK
+  在 CUDA Graph 开、关两种设置下生成的中、英文输出一致。llama.cpp 禁用了
+  Flash Attention。
+- 官方 dylib 缺少开发 SDK 使用的实验性模块全局变量接口。此处的验证范围是上述推理路径。
+
+使用[进程级渲染库选项](inference/README.md#使用-nullmoth-原版-nvk)启动推理。

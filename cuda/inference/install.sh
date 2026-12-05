@@ -46,8 +46,8 @@ verify_files() (
 
 verify_gpu() (
     cd /
-    devices=$("$1/llama-infer" --list-devices 2>&1) || fail "$devices"
     unset CUDA_VK_ICD_LIBRARY DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES
+    devices=$("$1/llama-infer" --list-devices 2>&1) || fail "$devices"
     if [[ -d $1/targets ]]; then
         printf '%s\n' "$devices" | grep -E '^[[:space:]]*CUDA0: NVIDIA ' ||
             fail 'CUDA0 was not available with the selected NVK renderer.'

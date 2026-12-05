@@ -45,6 +45,24 @@ run `bash ./install.sh --rollback vX.Y.Z` with its actual version. The ZIP
 contains the installer, the payload's checksum manifest, and
 `tools/extract-cubin.py` for GPU compatibility diagnostics.
 
+## Use the original NullMoth NVK
+
+Set `CUDA_VK_ICD_LIBRARY` when calling `llama-infer` to use a specific NVK
+dylib for device detection and inference. Pass the absolute path to the
+installed renderer or to the dylib extracted from the upstream release.
+Use a launcher that supports this override.
+
+```sh
+renderer=/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib
+CUDA_VK_ICD_LIBRARY="$renderer" "$runner" --list-devices
+CUDA_VK_ICD_LIBRARY="$renderer" "$runner" -m "/path/to/Qwen3-8B-Q4_K_M.gguf" \
+    -ngl 37 -t 4 -c 256 -b 1 -ub 1 --temp 0 --no-conversation -n 20 \
+    -p 'The capital of France is'
+```
+
+See the RTX 3080 comparison using the official NullMoth v3.2 renderer.
+[Compatibility results](https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/INFERENCE-COMPATIBILITY.md#nullmoth-v32-renderer)
+
 ## 简体中文
 
 本包在 Intel x86-64 macOS 上通过 llama.cpp CUDA 后端和 NVK 运行本地 GGUF
@@ -80,3 +98,11 @@ runner="$HOME/Library/Application Support/GeekAudio/Hackintosh-cuda-Inference/cu
 查看日志中的 `CUDA0` 和 GPU 卸载层数。用 `bash ./install.sh --check` 可以复查当前版本，
 用 `bash ./install.sh --rollback vX.Y.Z` 可以激活已安装的旧版本，需填写实际版本号。
 ZIP 包内包含安装脚本、文件校验清单和用于显卡兼容检查的 `tools/extract-cubin.py`。
+
+### 使用 NullMoth 原版 NVK
+
+运行支持此选项的 `llama-infer` 时，设置 `CUDA_VK_ICD_LIBRARY`，让显卡探测和
+推理使用同一套 NVK。填写系统已安装的渲染库绝对路径，或填写从官方发布包解压出的
+dylib 绝对路径。使用[上方命令](#use-the-original-nullmoth-nvk)执行设备检查和推理。
+RTX 3080 上的 NullMoth v3.2 原版 NVK 对照结果见
+[兼容列表](https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/INFERENCE-COMPATIBILITY.md#nullmoth-v32-原版渲染库)。

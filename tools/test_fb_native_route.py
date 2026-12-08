@@ -7,6 +7,12 @@ def function(signature):
     start = source.index(signature)
     return source[start:source.index('\n}\n', start) + 3]
 
+start = function('bool NVRMNVDAFramebuffer::start(IOService *provider)')
+assert start.index('publishDdcBrightness();') < start.index('if (!super::start(provider))')
+registration = function('void NVRMNVDAFramebuffer::publishDdcBrightness()')
+assert registration.index('probeBeforeDisplayMatch();') < registration.index('registerService(kIOServiceSynchronous)')
+assert 'fDdcBrightnessGate' not in function('bool NVRMNVDAFramebuffer::readDdcBrightness(')
+
 fixture = r'''
 #include <cassert>
 #include <cstdint>
@@ -14,6 +20,11 @@ fixture = r'''
 #include <cstdio>
 using UInt32 = uint32_t;
 using SInt32 = int32_t;
+using UInt64 = uint64_t;
+static UInt64 now = 1000;
+static constexpr unsigned kSecondScale = 1000;
+static UInt64 mach_absolute_time() { return now; }
+static void clock_interval_to_deadline(unsigned n, unsigned scale, UInt64 *end) { *end = now + n * scale; }
 struct OSSymbol {};
 static OSSymbol brightness, other;
 static const OSSymbol *gIODisplayBrightnessKey = &brightness;
@@ -56,9 +67,12 @@ struct IODisplay {
 };
 struct FB {
     bool reply = true;
+    UInt32 fDdcSinkGeneration = 3;
+    unsigned reads = 0;
     unsigned writes = 0;
     bool readDdcBrightness(UInt32 &value, UInt32 &max, UInt32 &gen, unsigned) {
-        value = 30; max = 100; gen = 3;
+        ++reads;
+        value = 30; max = 100; gen = fDdcSinkGeneration;
         return reply;
     }
     bool queueDdcBrightness(UInt32 value, UInt32 gen) {
@@ -73,12 +87,45 @@ struct NVRMExternalBrightness {
     OSDictionary *fParameters = nullptr;
     UInt32 fGeneration = 0, fMaximum = 0;
     unsigned fRetriesLeft = 0, fRetryDelayMs = 0;
+    UInt32 fAttachBrightness = 0, fAttachMaximum = 0, fAttachGeneration = 0;
+    UInt64 fAttachDeadline = 0;
+    void probeBeforeDisplayMatch();
+    bool readBrightness(UInt32 &, UInt32 &, UInt32 &, unsigned);
     bool publishParameters(IODisplay *, bool &);
     bool doIntegerSet(OSDictionary *, const OSSymbol *, UInt32);
 };
 '''
 checks = r'''
+static void checkDisplayMatch()
+{
+    FB fb;
+    NVRMExternalBrightness handler{&fb};
+    IODisplay display;
+    bool retry = false;
+    handler.probeBeforeDisplayMatch();
+    fb.reply = false;
+    assert(handler.publishParameters(&display, retry) && display.params && display.capability);
+    assert(fb.reads == 1);
+    UInt32 value = 0, maximum = 0, generation = 0;
+    assert(!handler.readBrightness(value, maximum, generation, 80));
+    assert(fb.reads == 2);
+    fb.reply = true;
+    handler.probeBeforeDisplayMatch();
+    ++fb.fDdcSinkGeneration;
+    fb.reply = false;
+    assert(!handler.readBrightness(value, maximum, generation, 80));
+    fb.reply = true;
+    handler.probeBeforeDisplayMatch();
+    now += 6000;
+    fb.reply = false;
+    assert(!handler.readBrightness(value, maximum, generation, 80));
+    handler.probeBeforeDisplayMatch();
+    fb.reply = true;
+    assert(handler.readBrightness(value, maximum, generation, 80) && generation == fb.fDdcSinkGeneration);
+}
+
 int main() {
+    checkDisplayMatch();
     FB fb;
     NVRMExternalBrightness handler{&fb};
     IODisplay display;
@@ -109,7 +156,8 @@ with tempfile.TemporaryDirectory() as name:
     cpp = Path(name) / 'route.cpp'
     exe = Path(name) / 'route'
     constants = '\n'.join(line for line in source.splitlines() if line.startswith('static constexpr unsigned kNVRMDdcProbe') and 'ReplyMs' in line)
-    cpp.write_text(fixture + constants + function('bool NVRMExternalBrightness::publishParameters') +
+    cpp.write_text(fixture + constants + function('void NVRMExternalBrightness::probeBeforeDisplayMatch') +
+        function('bool NVRMExternalBrightness::readBrightness') + function('bool NVRMExternalBrightness::publishParameters') +
         function('bool NVRMExternalBrightness::doIntegerSet') + checks)
     subprocess.run(['clang++', '-std=c++17', '-Wall', '-Werror', str(cpp), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

@@ -690,7 +690,8 @@ cudnnStatus_t nvk_cudnn_backend_lookup(
     pthread_mutex_unlock(&g_backend_registry_lock);
     return CUDNN_STATUS_BAD_PARAM;
   }
-  if (!pthread_equal(entry->owner, pthread_self())) {
+  if (!pthread_equal(entry->owner, pthread_self()) &&
+      !(entry->type == CUDNN_BACKEND_KERNEL_CACHE_DESCRIPTOR && entry->finalized)) {
     pthread_mutex_unlock(&g_backend_registry_lock);
     return CUDNN_STATUS_BAD_PARAM;
   }
@@ -1015,7 +1016,8 @@ static cudnnStatus_t set_attribute(
        * engine config, even after the caller has released the graph handle. */
       if (!children[i] || !child || child->magic != NVK_CUDNN_BACKEND_MAGIC ||
           (child->client_released && (!internal || !child->dependent_count)) ||
-          !pthread_equal(child->owner, entry->owner) ||
+          (!pthread_equal(child->owner, entry->owner) &&
+           !(child->type == CUDNN_BACKEND_KERNEL_CACHE_DESCRIPTOR && child->finalized)) ||
           (child->context && new_context && child->context != new_context) ||
           child == entry || reaches_descriptor_unlocked(child, entry)) {
         invalid = true;

@@ -1313,11 +1313,8 @@ All three shapes matched an independent CPU reference on the RTX 3080.
 
 This path enables `CUDNN_ATTR_OPERATIONGRAPH_IS_OVERRIDE_SHAPE_ENABLED`
 (attribute 805) on the graph, then passes the selected tensor UIDs, dimensions,
-and strides at execution time. It is distinct from
-`CUDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED` (attribute 803), the
-build-time dynamic-shape mode used for kernel-cache behavior; attribute 803
-remains unsupported. NVIDIA describes the distinction and the runtime contract
-in its [Dynamic Kernel Cache documentation](https://docs.nvidia.com/deeplearning/cudnn/latest/utilities/dynamic-kernel-cache/).
+and strides at execution time. NVIDIA describes this contract separately from
+build-time dynamic shapes in its [Dynamic Shapes and Kernel Cache documentation](https://docs.nvidia.com/cudnn/latest/utilities/dynamic-kernel-cache/).
 
 Workspace is specialization-specific. The plan's static
 `CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE` reports 1024 bytes for the declared
@@ -1337,6 +1334,29 @@ workspace one byte too small were rejected before the output changed. These
 results cover this FP32 graph and the tested RTX 3080 (`sm_86`).
 Run `make -C cuda test-cudnn-dynamic-shape` with `CUDNN_FRONTEND_CPPFLAGS` set
 for the official cuDNN Frontend, cuDNN, and CUDA headers.
+[Fixture](../tests/cudnn_dynamic_shape.cpp)
+
+### cuDNN Frontend dynamic kernel cache
+
+Graphs built with `CUDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED` can
+share an explicit Frontend `KernelCache` in the same CUDA context. Plan
+finalization resolves the required pointwise and Bernoulli kernel handles
+from the shipped cubin. The cache retains those handles by kernel ABI.
+Each plan still has its own tensor dimensions and workspace.
+
+On RTX 3080, five independently built FP32 NEG → ReLU graphs matched
+CPU references and preserved the output guards and row padding. Two
+contiguous shapes shared the first entry. The first pitched layout
+inserted a second entry and the next pitched layout reused it. The public
+engine-config query reported a miss before each insertion and a hit for
+both layout variants after insertion. Two host threads with independent
+cuDNN handles and streams also reused the finalized cache without
+changing its revision.
+
+The full-engine hit query covers plans whose kernels all use this cache.
+Mixed graphs can use the cached pointwise or Bernoulli kernels alongside
+the other operators' execution paths. Cache JSON serialization and
+runtime compilation remain outside this implementation.
 [Fixture](../tests/cudnn_dynamic_shape.cpp)
 
 ### cuDNN legacy divisive normalization

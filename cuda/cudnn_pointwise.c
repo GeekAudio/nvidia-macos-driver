@@ -18,12 +18,7 @@ struct PointwiseModuleCache {
   CUcontext context;
   unsigned long long context_id;
   CUmodule module;
-  CUfunction function;
-  CUfunction strided_function;
-  CUfunction host_value_function;
-  CUfunction softmax_function;
-  CUfunction predicate_function;
-  CUfunction bernoulli_function;
+  CUfunction functions[NVK_CUDNN_POINTWISE_KERNEL_COUNT];
   uint32_t max_grid_x;
   struct PointwiseModuleCache *next;
 };
@@ -165,7 +160,7 @@ static cudnnStatus_t ensure_kernel(struct PointwiseModuleCache **cache_out)
   }
 
   CUdevice device = 0;
-  result = cuDeviceGet(&device, 0);
+  result = cuCtxGetDevice(&device);
   if (result != CUDA_SUCCESS)
     return map_driver_error(result);
   int max_grid_x = 0;
@@ -185,7 +180,7 @@ static cudnnStatus_t ensure_kernel(struct PointwiseModuleCache **cache_out)
   result = cuModuleLoad(&entry->module, path);
   if (result != CUDA_SUCCESS)
     goto module_load_failed;
-  result = cuModuleGetFunction(&entry->function, entry->module,
+  result = cuModuleGetFunction(&entry->functions[NVK_CUDNN_POINTWISE_DENSE_KERNEL], entry->module,
                                POINTWISE_KERNEL_NAME);
   if (result != CUDA_SUCCESS) {
     (void)cuModuleUnload(entry->module);
@@ -230,107 +225,67 @@ static cudnnStatus_t load_packed_kernel(CUmodule module, const char *name,
   return CUDNN_STATUS_SUCCESS;
 }
 
-static cudnnStatus_t select_kernel(struct PointwiseModuleCache *entry,
-                                   bool strided, bool host_value,
-                                   bool safe_softmax, CUfunction *function)
+cudnnStatus_t nvk_cudnn_resolve_pointwise_kernel(
+    nvk_cudnn_pointwise_kernel_kind kind, nvk_cudnn_pointwise_kernel *kernel)
 {
-  if (safe_softmax) {
-    if (!strided || host_value)
-      return CUDNN_STATUS_NOT_SUPPORTED;
-    cudnnStatus_t status = load_packed_kernel(entry->module,
-        "nvk_cudnn_pointwise_softmax_v1", sizeof(nvk_cudnn_pointwise_params),
-        &entry->softmax_function);
-    if (status == CUDNN_STATUS_SUCCESS)
-      *function = entry->softmax_function;
-    return status;
-  }
-  if (!strided) {
-    if (host_value)
-      return CUDNN_STATUS_NOT_SUPPORTED;
-    *function = entry->function;
-    return CUDNN_STATUS_SUCCESS;
-  }
-  CUfunction *cache = host_value ? &entry->host_value_function : &entry->strided_function;
-  const char *name = host_value ? "nvk_cudnn_pointwise_strided_value_v1"
-                                : "nvk_cudnn_pointwise_strided_v3";
-  cudnnStatus_t status = load_packed_kernel(
-      entry->module, name, sizeof(nvk_cudnn_pointwise_params), cache);
-  if (status == CUDNN_STATUS_SUCCESS)
-    *function = *cache;
-  return status;
-}
-
-cudnnStatus_t nvk_cudnn_pointwise_prepare(bool strided, bool host_value,
-                                         bool safe_softmax)
-{
+  static const struct {
+    const char *name;
+    size_t parameter_size;
+  } packed[] = {
+      [NVK_CUDNN_POINTWISE_STRIDED_KERNEL] = {
+          "nvk_cudnn_pointwise_strided_v3", sizeof(nvk_cudnn_pointwise_params)},
+      [NVK_CUDNN_POINTWISE_HOST_VALUE_KERNEL] = {
+          "nvk_cudnn_pointwise_strided_value_v1", sizeof(nvk_cudnn_pointwise_params)},
+      [NVK_CUDNN_POINTWISE_SOFTMAX_KERNEL] = {
+          "nvk_cudnn_pointwise_softmax_v1", sizeof(nvk_cudnn_pointwise_params)},
+      [NVK_CUDNN_POINTWISE_PREDICATE_KERNEL] = {
+          "nvk_cudnn_pointwise_predicate_v1", sizeof(nvk_cudnn_pointwise_predicate_params)},
+      [NVK_CUDNN_POINTWISE_BERNOULLI_KERNEL] = {
+          "nvk_cudnn_rng_bernoulli_v1", sizeof(nvk_cudnn_rng_bernoulli_params)},
+  };
+  if ((unsigned)kind >= NVK_CUDNN_POINTWISE_KERNEL_COUNT)
+    return CUDNN_STATUS_BAD_PARAM;
   struct PointwiseModuleCache *entry = NULL;
   cudnnStatus_t status = ensure_kernel(&entry);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  CUfunction function;
-  return select_kernel(entry, strided, host_value, safe_softmax, &function);
+  CUfunction *function = &entry->functions[kind];
+  if (kind != NVK_CUDNN_POINTWISE_DENSE_KERNEL) {
+    status = load_packed_kernel(entry->module, packed[kind].name,
+                                packed[kind].parameter_size, function);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+  }
+  *kernel = (nvk_cudnn_pointwise_kernel){*function, entry->max_grid_x};
+  return CUDNN_STATUS_SUCCESS;
 }
 
-static cudnnStatus_t prepare_predicate_kernel(struct PointwiseModuleCache **entry)
-{
-  cudnnStatus_t status = ensure_kernel(entry);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  return load_packed_kernel((*entry)->module, "nvk_cudnn_pointwise_predicate_v1",
-                            sizeof(nvk_cudnn_pointwise_predicate_params),
-                            &(*entry)->predicate_function);
-}
-
-cudnnStatus_t nvk_cudnn_pointwise_predicate_prepare(void)
-{
-  struct PointwiseModuleCache *entry = NULL;
-  return prepare_predicate_kernel(&entry);
-}
-
-static cudnnStatus_t launch_pointwise(const struct PointwiseModuleCache *entry,
-                                      CUfunction function, uint64_t items,
-                                      void **parameters, cudaStream_t stream)
+static cudnnStatus_t launch_pointwise(const nvk_cudnn_pointwise_kernel *kernel,
+                                      uint64_t items, void **parameters,
+                                      cudaStream_t stream)
 {
   const uint64_t blocks = (items + POINTWISE_BLOCK_SIZE - 1u) / POINTWISE_BLOCK_SIZE;
-  if (blocks == 0 || blocks > entry->max_grid_x)
+  if (blocks == 0 || blocks > kernel->max_grid_x)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
   return map_driver_error(cuLaunchKernel(
-      function, (unsigned int)blocks, 1, 1, POINTWISE_BLOCK_SIZE, 1, 1,
+      kernel->function, (unsigned int)blocks, 1, 1, POINTWISE_BLOCK_SIZE, 1, 1,
       0, (CUstream)stream, parameters, NULL));
 }
 
-static cudnnStatus_t prepare_bernoulli_kernel(struct PointwiseModuleCache **entry)
-{
-  cudnnStatus_t status = ensure_kernel(entry);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  return load_packed_kernel((*entry)->module, "nvk_cudnn_rng_bernoulli_v1",
-                            sizeof(nvk_cudnn_rng_bernoulli_params),
-                            &(*entry)->bernoulli_function);
-}
-
-cudnnStatus_t nvk_cudnn_rng_bernoulli_prepare(void)
-{
-  struct PointwiseModuleCache *entry = NULL;
-  return prepare_bernoulli_kernel(&entry);
-}
-
 cudnnStatus_t nvk_cudnn_rng_bernoulli_execute(
-    nvk_cudnn_rng_bernoulli_params *p, cudaStream_t stream)
+    nvk_cudnn_rng_bernoulli_params *p, cudaStream_t stream,
+    const nvk_cudnn_pointwise_kernel *kernel)
 {
   if (!p || !p->y || !p->offset ||
       (!(p->flags & NVK_CUDNN_RNG_SEED_IMMEDIATE) && !p->seed))
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
-  struct PointwiseModuleCache *entry = NULL;
-  cudnnStatus_t status = prepare_bernoulli_kernel(&entry);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
   void *parameters[] = {p};
-  return launch_pointwise(entry, entry->bernoulli_function, p->count, parameters, stream);
+  return launch_pointwise(kernel, p->count, parameters, stream);
 }
 
 cudnnStatus_t nvk_cudnn_pointwise_predicate_execute(
-    nvk_cudnn_pointwise_predicate_params *p, cudaStream_t stream)
+    nvk_cudnn_pointwise_predicate_params *p, cudaStream_t stream,
+    const nvk_cudnn_pointwise_kernel *kernel)
 {
   if (!p || !p->z)
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
@@ -340,18 +295,15 @@ cudnnStatus_t nvk_cudnn_pointwise_predicate_execute(
                  (!p->b && p->b_type != NVK_CUDNN_POINTWISE_HOST_VALUE_F32) ||
                  (select && !p->t)))
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
-  struct PointwiseModuleCache *entry = NULL;
-  cudnnStatus_t status = prepare_predicate_kernel(&entry);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
   // Comparisons pack eight consecutive logical elements in each output byte.
   const uint64_t items = index || select ? p->count : ((uint64_t)p->count + 7u) / 8u;
   void *parameters[] = {p};
-  return launch_pointwise(entry, entry->predicate_function, items, parameters, stream);
+  return launch_pointwise(kernel, items, parameters, stream);
 }
 
 cudnnStatus_t nvk_cudnn_pointwise_execute(nvk_cudnn_pointwise_params *p,
-                                        bool strided, cudaStream_t stream)
+                                        bool strided, cudaStream_t stream,
+                                        const nvk_cudnn_pointwise_kernel *kernel)
 {
   const bool x_host_value =
       p && p->x_type == NVK_CUDNN_POINTWISE_HOST_VALUE_F32;
@@ -366,15 +318,24 @@ cudnnStatus_t nvk_cudnn_pointwise_execute(nvk_cudnn_pointwise_params *p,
       (pointwise_kind_uses_b(p->kind) && !b_host_value && !p->b) ||
       (!pointwise_kind_uses_b(p->kind) && b_host_value))
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
-  struct PointwiseModuleCache *entry = NULL;
-  cudnnStatus_t status = ensure_kernel(&entry);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  CUfunction function;
-  status = select_kernel(entry, strided, host_value,
-                         pointwise_kind_is_safe_softmax(p->kind), &function);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
+  nvk_cudnn_pointwise_kernel local;
+  if (!kernel) {
+    nvk_cudnn_pointwise_kernel_kind kind;
+    if (pointwise_kind_is_safe_softmax(p->kind)) {
+      if (!strided || host_value)
+        return CUDNN_STATUS_NOT_SUPPORTED;
+      kind = NVK_CUDNN_POINTWISE_SOFTMAX_KERNEL;
+    } else if (host_value) {
+      kind = NVK_CUDNN_POINTWISE_HOST_VALUE_KERNEL;
+    } else {
+      kind = strided ? NVK_CUDNN_POINTWISE_STRIDED_KERNEL
+                     : NVK_CUDNN_POINTWISE_DENSE_KERNEL;
+    }
+    cudnnStatus_t status = nvk_cudnn_resolve_pointwise_kernel(kind, &local);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+    kernel = &local;
+  }
 
   void *strided_parameters[] = {p};
   void *dense_parameters[] = {
@@ -385,6 +346,6 @@ cudnnStatus_t nvk_cudnn_pointwise_execute(nvk_cudnn_pointwise_params *p,
       &p->kind, &p->alpha1, &p->alpha2, &p->relu_lower,
       &p->relu_upper, &p->relu_slope, &p->propagate_nan,
       &p->elu_alpha, &p->swish_beta};
-  return launch_pointwise(entry, function, p->count,
+  return launch_pointwise(kernel, p->count,
                           strided ? strided_parameters : dense_parameters, stream);
 }

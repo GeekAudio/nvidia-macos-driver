@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -76,6 +77,16 @@ struct Event {
     ~Event() { if (value) (void)cudaEventDestroy(value); }
     Event(const Event &) = delete;
     Event &operator=(const Event &) = delete;
+};
+
+struct BackendDescriptor {
+    cudnnBackendDescriptor_t value{};
+    explicit BackendDescriptor(cudnnBackendDescriptorType_t type) {
+        check(cudnnBackendCreateDescriptor(type, &value), "create backend descriptor");
+    }
+    ~BackendDescriptor() { if (value) (void)cudnnBackendDestroyDescriptor(value); }
+    BackendDescriptor(const BackendDescriptor &) = delete;
+    BackendDescriptor &operator=(const BackendDescriptor &) = delete;
 };
 
 struct DeviceBuffer {
@@ -468,10 +479,13 @@ void run_dynamic_shape_acceptance() {
     Stream stream;
     check(cudnnSetStream(handle.value, stream.value), "cudnnSetStream");
 
+    auto cache = std::make_shared<fe::KernelCache>();
     fe::graph::Graph graph;
     graph.set_io_data_type(fe::DataType_t::FLOAT)
          .set_intermediate_data_type(fe::DataType_t::FLOAT)
          .set_compute_data_type(fe::DataType_t::FLOAT)
+         .set_dynamic_shape_enabled(true)
+         .set_kernel_cache(cache)
          .set_override_shape_enabled(true);
 
     const auto base_a_dims = base.a_dims();
@@ -533,6 +547,12 @@ void run_dynamic_shape_acceptance() {
     check(graph.create_execution_plans({fe::HeurMode_t::A, fe::HeurMode_t::FALLBACK}),
           "create execution plans");
     check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE), "build execution plan");
+    int64_t cached_entries = 0;
+    int64_t cache_revision = 0;
+    check(cache->size(cached_entries), "read mixed plan cache size");
+    check(cache->revision(cache_revision), "read mixed plan cache revision");
+    if (cached_entries <= 0 || cache_revision <= 0)
+        throw std::runtime_error("mixed plan did not cache pointwise kernels");
 
     const int64_t base_override_workspace = run_case(
         graph, handle.value, stream.value, a, b, bias, output, base,
@@ -552,6 +572,142 @@ void run_dynamic_shape_acceptance() {
         throw std::runtime_error("override execution changed the declared-shape workspace");
     if (larger_override_workspace <= base_replay_workspace)
         throw std::runtime_error("runtime workspace did not grow beyond the declared plan for the larger shape");
+    int64_t final_revision = 0;
+    check(cache->revision(final_revision), "read cache revision after runtime shape overrides");
+    if (final_revision != cache_revision)
+        throw std::runtime_error("runtime shape override mutated the build-time cache");
+    std::puts("PASS mixed cuBLAS and cached pointwise plan replays overrides without mutating cache");
+}
+
+struct CacheTestGraph : fg::Graph {
+    using fg::Graph::get_operation_graph;
+};
+
+void expect_cached_config(const CacheTestGraph &graph, const fe::KernelCache &cache,
+                          bool expected) {
+    auto op_graph = graph.get_operation_graph()->get_raw_desc();
+    BackendDescriptor engine(CUDNN_BACKEND_ENGINE_DESCRIPTOR);
+    BackendDescriptor config(CUDNN_BACKEND_ENGINECFG_DESCRIPTOR);
+    int64_t engine_index = 0;
+    check(cudnnBackendSetAttribute(engine.value, CUDNN_ATTR_ENGINE_OPERATION_GRAPH,
+                                    CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &op_graph),
+          "set cache-query engine graph");
+    check(cudnnBackendSetAttribute(engine.value, CUDNN_ATTR_ENGINE_GLOBAL_INDEX,
+                                    CUDNN_TYPE_INT64, 1, &engine_index),
+          "set cache-query engine index");
+    check(cudnnBackendFinalize(engine.value), "finalize cache-query engine");
+    check(cudnnBackendSetAttribute(config.value, CUDNN_ATTR_ENGINECFG_ENGINE,
+                                    CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &engine.value),
+          "set cache-query config engine");
+    check(cudnnBackendFinalize(config.value), "finalize cache-query config");
+    int64_t cached = -1;
+    check(cudnnBackendGetAttribute(cache.get_ptr(), CUDNN_ATTR_KERNEL_CACHE_IS_ENGINECFG_KERNEL_CACHED,
+                                    CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &cached, config.value),
+          "query whether config is cached");
+    if (cached != (expected ? 1 : 0))
+        throw std::runtime_error("unexpected engine cache hit/miss");
+}
+
+void run_cached_pointwise(cudnnHandle_t handle, cudaStream_t stream,
+                          const std::shared_ptr<fe::KernelCache> &cache,
+                          int64_t rows, int64_t columns, int64_t pitch,
+                          bool already_cached) {
+    const std::vector<int64_t> dims{1, 1, rows, columns};
+    const std::vector<int64_t> strides{rows * pitch, rows * pitch, pitch, 1};
+    const size_t span = static_cast<size_t>((rows - 1) * pitch + columns);
+    GuardedFloats input(span, kPaddingSentinel);
+    GuardedFloats initial(span, kPaddingSentinel);
+    GuardedFloats expected = initial;
+    std::vector<bool> logical(span, false);
+    for (int64_t row = 0; row < rows; ++row) {
+        for (int64_t col = 0; col < columns; ++col) {
+            const size_t index = offset_2d(row, col, pitch);
+            input.logical()[index] = static_cast<float>((row + col) % 7 - 3);
+            expected.logical()[index] = std::max(0.0f, -input.logical()[index]);
+            logical[index] = true;
+        }
+    }
+
+    CacheTestGraph graph;
+    graph.set_io_data_type(fe::DataType_t::FLOAT)
+         .set_intermediate_data_type(fe::DataType_t::FLOAT)
+         .set_compute_data_type(fe::DataType_t::FLOAT)
+         .set_dynamic_shape_enabled(true)
+         .set_kernel_cache(cache);
+    auto x = graph.tensor(fg::Tensor_attributes().set_uid(kUidA)
+                          .set_dim(dims).set_stride(strides));
+    auto negative = graph.pointwise(x, fg::Pointwise_attributes()
+                                    .set_mode(fe::PointwiseMode_t::NEG));
+    negative->set_uid(kUidProduct).set_dim(dims).set_stride(strides);
+    auto y = graph.pointwise(negative, fg::Pointwise_attributes()
+                             .set_mode(fe::PointwiseMode_t::RELU_FWD));
+    y->set_uid(kUidOutput).set_output(true).set_dim(dims).set_stride(strides);
+
+    check(graph.validate(), "validate cache graph");
+    check(graph.build_operation_graph(handle), "build dynamic operation graph");
+    expect_cached_config(graph, *cache, already_cached);
+    check(graph.create_execution_plans({fe::HeurMode_t::A}), "create cached execution plan");
+    check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE), "build cached execution plan");
+    expect_cached_config(graph, *cache, true);
+
+    int64_t workspace_size = 0;
+    check(graph.get_workspace_size(workspace_size), "query cached plan workspace");
+    DeviceBuffer a(input.bytes()), b(initial.bytes()), workspace(static_cast<size_t>(workspace_size));
+    upload(a, input, "upload cached input");
+    upload(b, initial, "upload cached output guards");
+    std::unordered_map<int64_t, void *> bindings{
+        {kUidA, static_cast<float *>(a.value) + kGuardElements},
+        {kUidOutput, static_cast<float *>(b.value) + kGuardElements},
+    };
+    check(graph.execute(handle, bindings, workspace.value), "execute cached plan");
+    check(cudaStreamSynchronize(stream), "synchronize cached plan");
+    std::vector<float> output(initial.values.size());
+    download(b, output, initial.bytes(), "read cached output");
+    verify_storage(output, expected, &logical, "cached graph output");
+}
+
+void run_kernel_cache_acceptance() {
+    Handle handle;
+    Stream stream;
+    check(cudnnSetStream(handle.value, stream.value), "set kernel-cache stream");
+    auto cache = std::make_shared<fe::KernelCache>();
+    auto expect_cache = [&](int64_t expected_size, int64_t expected_revision) {
+        int64_t size = -1;
+        int64_t revision = -1;
+        check(cache->size(size), "read kernel cache size");
+        check(cache->revision(revision), "read kernel cache revision");
+        if (size != expected_size || revision != expected_revision)
+            throw std::runtime_error("unexpected cache size or revision: " +
+                                     std::to_string(size) + "/" + std::to_string(revision));
+    };
+
+    run_cached_pointwise(handle.value, stream.value, cache, 3, 5, 5, false);
+    expect_cache(1, 1);
+    run_cached_pointwise(handle.value, stream.value, cache, 7, 9, 9, true);
+    expect_cache(1, 1);
+    std::puts("PASS cuDNN kernel cache reuses dense kernels across separately built shapes");
+    run_cached_pointwise(handle.value, stream.value, cache, 4, 6, 9, false);
+    expect_cache(2, 2);
+    run_cached_pointwise(handle.value, stream.value, cache, 8, 11, 14, true);
+    expect_cache(2, 2);
+    run_cached_pointwise(handle.value, stream.value, cache, 3, 5, 5, true);
+    expect_cache(2, 2);
+    std::puts("PASS cuDNN kernel cache separates pitched dispatch and reuses both variants");
+
+    const auto build_on_worker = [&](int worker) {
+        check(cudaSetDevice(0), "select cache worker CUDA device");
+        Handle worker_handle;
+        Stream worker_stream;
+        check(cudnnSetStream(worker_handle.value, worker_stream.value), "set worker cache stream");
+        run_cached_pointwise(worker_handle.value, worker_stream.value, cache,
+                             5 + worker, 7, 7 + worker, true);
+    };
+    auto first = std::async(std::launch::async, build_on_worker, 0);
+    auto second = std::async(std::launch::async, build_on_worker, 1);
+    first.get();
+    second.get();
+    expect_cache(2, 2);
+    std::puts("PASS two host threads share a finalized CUDA-context kernel cache");
 }
 }  // namespace
 
@@ -559,6 +715,7 @@ int main() {
     try {
         open_libraries();
         run_dynamic_shape_acceptance();
+        run_kernel_cache_acceptance();
         if (fe::cudnn_dlhandle) {
             (void)dlclose(fe::cudnn_dlhandle);
             fe::cudnn_dlhandle = nullptr;

@@ -27,6 +27,7 @@ typedef struct nvk_compiled_graph {
     cudnnBackendDescriptor_t descriptor;
     cudnnHandle_t handle;
     CUcontext context;
+    bool dynamic_shape_enabled;
     bool override_shape_enabled;
     size_t node_count;
     nvk_cudnn_graph_node_view *nodes;
@@ -35,11 +36,14 @@ typedef struct nvk_compiled_graph {
     int64_t *virtual_uids;
 } nvk_compiled_graph;
 
+typedef struct nvk_compiled_kernel_cache nvk_compiled_kernel_cache;
+
 typedef struct nvk_compiled_plan {
     nvk_compiled_graph *graph;
     cudnnHandle_t handle;
     CUcontext context;
     cudnnBackendDescriptor_t kernel_cache_descriptor;
+    nvk_compiled_kernel_cache *kernel_cache;
     size_t workspace_size;
     size_t computed_count;
     int64_t *computed_uids;
@@ -47,11 +51,16 @@ typedef struct nvk_compiled_plan {
     int64_t *run_only_uids;
 } nvk_compiled_plan;
 
-typedef struct nvk_compiled_kernel_cache {
+struct nvk_compiled_kernel_cache {
     cudnnBackendDescriptor_t graph_descriptor;
     nvk_compiled_graph *graph;
     CUcontext context;
-} nvk_compiled_kernel_cache;
+    unsigned long long context_id;
+    unsigned kernel_mask;
+    int64_t revision;
+    int64_t entry_count;
+    nvk_cudnn_pointwise_kernel kernels[NVK_CUDNN_POINTWISE_KERNEL_COUNT];
+};
 
 typedef struct nvk_heuristics_state {
     cudnnBackendDescriptor_t graph_descriptor;
@@ -4144,8 +4153,8 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
     status = get_optional_boolean(
         descriptor, CUDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED,
         false, &dynamic_shape);
-    if (status != CUDNN_STATUS_SUCCESS || dynamic_shape)
-        return CUDNN_STATUS_NOT_SUPPORTED;
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
     bool override_shape_enabled = false;
     status = get_optional_boolean(
         descriptor, CUDNN_ATTR_OPERATIONGRAPH_IS_OVERRIDE_SHAPE_ENABLED,
@@ -4586,6 +4595,7 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
     compiled->descriptor = descriptor;
     compiled->handle = candidate.handle;
     compiled->context = candidate.context;
+    compiled->dynamic_shape_enabled = dynamic_shape;
     compiled->override_shape_enabled = override_shape_enabled;
     compiled->node_count = candidate.node_count;
     compiled->nodes = calloc(candidate.node_count, sizeof(*compiled->nodes));
@@ -4811,6 +4821,11 @@ static cudnnStatus_t finalize_kernel_cache(
     cache->graph_descriptor = graph_descriptor;
     cache->graph = graph_entry->implementation_data;
     cache->context = graph_entry->context;
+    if (cache->graph && cache->graph->dynamic_shape_enabled &&
+        cuCtxGetId(cache->context, &cache->context_id) != CUDA_SUCCESS) {
+        free(cache);
+        return CUDNN_STATUS_NOT_INITIALIZED;
+    }
 
     /* A standalone graph binds its prebuilt plan. A finalized score mask
        subgraph has an empty cache and uses its enclosing SDPA plan. */
@@ -4820,6 +4835,45 @@ static cudnnStatus_t finalize_kernel_cache(
         return status;
     }
     entry->implementation_data = cache;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t kernel_cache_check_graph(
+    const nvk_compiled_kernel_cache *cache,
+    cudnnBackendDescriptor_t graph_descriptor, const nvk_compiled_graph *graph)
+{
+    if (graph->context != cache->context)
+        return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+    if (!cache->context_id || !graph->dynamic_shape_enabled) {
+        return cache->graph_descriptor == graph_descriptor && cache->graph == graph
+            ? CUDNN_STATUS_SUCCESS : CUDNN_STATUS_BAD_PARAM;
+    }
+    unsigned long long context_id = 0;
+    if (cuCtxGetId(graph->context, &context_id) != CUDA_SUCCESS ||
+        context_id != cache->context_id)
+        return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t prepare_kernel_cache_insertions(
+    const nvk_compiled_kernel_cache *cache, const nvk_compiled_graph *graph,
+    nvk_cudnn_pointwise_kernel kernels[], unsigned *insertions)
+{
+    unsigned mask;
+    bool fully_cacheable;
+    cudnnStatus_t status = nvk_cudnn_graph_kernel_mask(
+        graph->nodes, graph->node_count, &mask, &fully_cacheable);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+    *insertions = mask & ~cache->kernel_mask;
+    for (unsigned kind = 0; kind < NVK_CUDNN_POINTWISE_KERNEL_COUNT; ++kind) {
+        if (!(*insertions & (1u << kind)))
+            continue;
+        status = nvk_cudnn_resolve_pointwise_kernel(
+            (nvk_cudnn_pointwise_kernel_kind)kind, &kernels[kind]);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+    }
     return CUDNN_STATUS_SUCCESS;
 }
 
@@ -4884,6 +4938,7 @@ static cudnnStatus_t finalize_execution_plan(
         return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
 
     cudnnBackendDescriptor_t kernel_cache_descriptor = NULL;
+    nvk_compiled_kernel_cache *cache = NULL;
     const void *kernel_cache_values = NULL;
     int64_t kernel_cache_count = 0;
     status = nvk_cudnn_backend_get_attribute_data(
@@ -4903,14 +4958,12 @@ static cudnnStatus_t finalize_execution_plan(
             return status;
         if (cache_entry->context != context)
             return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
-        nvk_compiled_kernel_cache *cache = cache_entry->implementation_data;
+        cache = cache_entry->implementation_data;
         if (!cache)
             return CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED;
-        if (cache->graph_descriptor != graph_descriptor ||
-            cache->graph != graph || cache->context != context)
-            return CUDNN_STATUS_BAD_PARAM;
-        /* Reuse the exact graph view and prebuilt kernel path held by cache. */
-        graph = cache->graph;
+        status = kernel_cache_check_graph(cache, graph_descriptor, graph);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
     } else if (status != CUDNN_STATUS_NOT_SUPPORTED &&
                status != CUDNN_STATUS_BAD_PARAM) {
         return status;
@@ -4946,6 +4999,7 @@ static cudnnStatus_t finalize_execution_plan(
     plan->handle = handle;
     plan->context = context;
     plan->kernel_cache_descriptor = kernel_cache_descriptor;
+    plan->kernel_cache = cache && cache->context_id ? cache : NULL;
     plan->workspace_size = graph->workspace_size;
     plan->computed_count = graph->virtual_count;
     if (plan->computed_count) {
@@ -5017,12 +5071,29 @@ static cudnnStatus_t finalize_execution_plan(
         return status;
     }
 
-    status = nvk_cudnn_backend_mark_finalized(descriptor);
+    nvk_cudnn_pointwise_kernel kernels[NVK_CUDNN_POINTWISE_KERNEL_COUNT];
+    unsigned insertions = 0;
+    /* Resolve resources before finalization. Publish the new entries only
+       after all of them resolve and the plan has finalized successfully. */
+    if (plan->kernel_cache)
+        status = prepare_kernel_cache_insertions(
+            plan->kernel_cache, graph, kernels, &insertions);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = nvk_cudnn_backend_mark_finalized(descriptor);
     if (status != CUDNN_STATUS_SUCCESS) {
         free(plan->computed_uids);
         free(plan);
         return status;
     }
+    for (unsigned kind = 0; kind < NVK_CUDNN_POINTWISE_KERNEL_COUNT; ++kind) {
+        if (!(insertions & (1u << kind)))
+            continue;
+        cache->kernels[kind] = kernels[kind];
+        ++cache->entry_count;
+        ++cache->revision;
+    }
+    if (plan->kernel_cache)
+        cache->kernel_mask |= insertions;
     entry->implementation_data = plan;
     return CUDNN_STATUS_SUCCESS;
 }
@@ -5223,6 +5294,29 @@ cudnnStatus_t nvk_cudnn_graph_get_attribute(
     if (requested_count < 0)
         return CUDNN_STATUS_BAD_PARAM;
 
+    if (attribute_name == CUDNN_ATTR_KERNEL_CACHE_REVISION ||
+        attribute_name == CUDNN_ATTR_KERNEL_CACHE_ENTRY_COUNT) {
+        if (attribute_type != CUDNN_TYPE_INT64)
+            return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
+        struct cudnnBackendDescriptorStruct *entry = NULL;
+        cudnnStatus_t status = nvk_cudnn_backend_lookup(
+            descriptor, CUDNN_BACKEND_KERNEL_CACHE_DESCRIPTOR, true, &entry);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        const nvk_compiled_kernel_cache *cache = entry->implementation_data;
+        if (!cache)
+            return CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED;
+        if (requested_count) {
+            if (!array_of_elements)
+                return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+            *(int64_t *)array_of_elements =
+                attribute_name == CUDNN_ATTR_KERNEL_CACHE_REVISION
+                    ? cache->revision : cache->entry_count;
+        }
+        *element_count = 1;
+        return CUDNN_STATUS_SUCCESS;
+    }
+
     if (attribute_name == CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE) {
         if (attribute_type != CUDNN_TYPE_INT64)
             return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
@@ -5348,10 +5442,7 @@ cudnnStatus_t nvk_cudnn_graph_get_attribute(
         if (!cache)
             return CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED;
 
-        /* cuDNN's special query contract passes the ENGINECFG descriptor
-         * itself as array_of_elements, then returns the cached result in
-         * element_count. This cache binds graph identity but has no dynamic
-         * shape kernel entries, so a compatible config is not cached. */
+        /* This query takes the ENGINECFG directly as the array argument. */
         cudnnBackendDescriptor_t config =
             (cudnnBackendDescriptor_t)array_of_elements;
         struct cudnnBackendDescriptorStruct *config_entry = NULL;
@@ -5373,12 +5464,18 @@ cudnnStatus_t nvk_cudnn_graph_get_attribute(
         status = get_engine_graph(engine, &graph_descriptor, &graph);
         if (status != CUDNN_STATUS_SUCCESS)
             return status;
-        if (graph_descriptor != cache->graph_descriptor ||
-            graph != cache->graph || graph->context != cache->context)
-            return CUDNN_STATUS_BAD_PARAM;
-
         *element_count = 0;
-        return CUDNN_STATUS_SUCCESS;
+        status = kernel_cache_check_graph(cache, graph_descriptor, graph);
+        if (status != CUDNN_STATUS_SUCCESS || !cache->context_id)
+            return status;
+        unsigned mask;
+        bool fully_cacheable;
+        status = nvk_cudnn_graph_kernel_mask(
+            graph->nodes, graph->node_count, &mask, &fully_cacheable);
+        if (status == CUDNN_STATUS_SUCCESS && fully_cacheable && mask &&
+            (mask & ~cache->kernel_mask) == 0)
+            *element_count = 1;
+        return status;
     }
 
     if (attribute_type != CUDNN_TYPE_BACKEND_DESCRIPTOR)
@@ -5511,6 +5608,11 @@ cudnnStatus_t nvk_cudnn_plan_get_view(
         return CUDNN_STATUS_BAD_PARAM;
     view->specialization = NULL;
     const nvk_compiled_graph *graph = plan->graph;
+    if (plan->kernel_cache) {
+        status = kernel_cache_check_graph(plan->kernel_cache, graph->descriptor, graph);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+    }
     if (overrides && overrides->count) {
         status = specialize_graph(graph, overrides, &view->specialization);
         if (status != CUDNN_STATUS_SUCCESS)
@@ -5521,6 +5623,7 @@ cudnnStatus_t nvk_cudnn_plan_get_view(
     view->node_count = graph->node_count;
     view->workspace_size = graph->workspace_size;
     view->nodes = graph->nodes;
+    view->cached_kernels = plan->kernel_cache ? plan->kernel_cache->kernels : NULL;
     return CUDNN_STATUS_SUCCESS;
 }
 

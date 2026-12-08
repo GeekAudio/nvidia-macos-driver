@@ -2411,7 +2411,7 @@ cudnnAddTensor(cudnnHandle_t candidate, const void *alpha,
     status = prepare_low_precision_add_tensor_pointwise(
         a_desc, a, c_desc, c, alpha_value, beta_value, &pointwise);
     if (status == CUDNN_STATUS_SUCCESS)
-      status = nvk_cudnn_pointwise_execute(&pointwise, true, handle->stream);
+      status = nvk_cudnn_pointwise_execute(&pointwise, true, handle->stream, NULL);
   } else {
     nvk_cudnn_tensor_update_f32_params params;
     status = prepare_tensor_update(a_desc, a, c_desc, c,

@@ -527,11 +527,9 @@ M/K/N = 9/5/7，A/B/Y 行跨度为 8/9/10。同一计划还执行了较小的 3/
 分别提供形状与步幅。三个形状在 RTX 3080 上的结果均与独立 CPU 参考相符。
 
 此路径在构建图时启用 `CUDNN_ATTR_OPERATIONGRAPH_IS_OVERRIDE_SHAPE_ENABLED`
-（属性 805），然后在执行时传入对应张量 UID、形状和步幅。它不同于
-`CUDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED`（属性 803）：属性 803
-用于构建时的动态形状和 kernel cache 模式，目前仍不受支持。NVIDIA 的
-[Dynamic Kernel Cache 文档](https://docs.nvidia.com/deeplearning/cudnn/latest/utilities/dynamic-kernel-cache/)
-说明了两者的区别以及运行时覆盖规则。
+（属性 805），然后在执行时传入对应张量 UID、形状和步幅。NVIDIA 的
+[动态形状和内核缓存文档](https://docs.nvidia.com/cudnn/latest/utilities/dynamic-kernel-cache/)
+分别说明执行时覆盖和构建时动态形状的接口约定。
 
 工作区大小随运行形状变化。计划的静态
 `CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE` 对声明的基础形状报告 1024 字节；
@@ -547,6 +545,21 @@ M/K/N = 9/5/7，A/B/Y 行跨度为 8/9/10。同一计划还执行了较小的 3/
 `CUDNN_FRONTEND_CPPFLAGS` 指定官方 cuDNN Frontend、cuDNN 和 CUDA 头文件后，
 运行 `make -C cuda test-cudnn-dynamic-shape` 复测。
 [测试夹具](../tests/cudnn_dynamic_shape.cpp)
+
+### cuDNN Frontend 动态形状内核缓存
+
+用 `CUDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED` 构建的图可以在同一
+CUDA 上下文中共享显式 Frontend `KernelCache`。计划定稿时从随包 cubin 解析所需的
+逐元素和 Bernoulli 内核句柄，按内核 ABI 缓存。每份计划各自保留张量形状和工作区。
+
+RTX 3080 上，五份独立构建的 FP32 NEG → ReLU 图均匹配 CPU 参考，输出保护区和
+行填充保持完整。两个连续形状共用第一条记录。第一个带额外行跨度的形状新增第二条，
+后续同类布局复用该记录。Backend 的引擎配置查询在插入前报告未命中，插入后报告
+命中。两个线程用各自的 cuDNN 句柄和流，共享同一个已定稿的缓存，修订号保持不变。
+
+整份引擎配置的命中查询适用于全部内核都由该缓存管理的计划。混合图中的逐元素和
+Bernoulli 内核也能复用缓存，其余算子沿用各自的执行路径。缓存 JSON 序列化和运行时
+编译仍待实现。[测试夹具](../tests/cudnn_dynamic_shape.cpp)
 
 <a id="cudnn-legacy-divisive-normalization"></a>
 ### cuDNN 遗留的分裂性正常化

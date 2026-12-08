@@ -84,6 +84,7 @@ typedef struct prepared_graph_node {
   cudnnFilterDescriptor_t w;
   cudnnFilterDescriptor_t dw;
   cudnnConvolutionDescriptor_t convolution;
+  nvk_cudnn_pointwise_kernel kernel;
   union {
     pointwise_arguments pointwise;
     nvk_cudnn_rng_bernoulli_params rng;
@@ -1769,8 +1770,57 @@ static cudnnStatus_t create_convolution_descriptor(
   return status;
 }
 
+static nvk_cudnn_pointwise_kernel_kind pointwise_kernel_kind(
+    const nvk_cudnn_graph_node_view *node, const pointwise_arguments *arguments)
+{
+  if (arguments->predicate)
+    return NVK_CUDNN_POINTWISE_PREDICATE_KERNEL;
+  if (node->pointwise_safe_softmax)
+    return NVK_CUDNN_POINTWISE_SOFTMAX_KERNEL;
+  if (arguments->host_value)
+    return NVK_CUDNN_POINTWISE_HOST_VALUE_KERNEL;
+  return arguments->strided ? NVK_CUDNN_POINTWISE_STRIDED_KERNEL
+                            : NVK_CUDNN_POINTWISE_DENSE_KERNEL;
+}
+
+cudnnStatus_t nvk_cudnn_graph_kernel_mask(
+    const nvk_cudnn_graph_node_view *nodes, size_t count, unsigned *mask,
+    bool *fully_cacheable)
+{
+  *mask = 0;
+  *fully_cacheable = count != 0;
+  for (size_t index = 0; index < count; ++index) {
+    const nvk_cudnn_graph_node_view *node = &nodes[index];
+    if (node->op_kind == NVK_CUDNN_GRAPH_POINTWISE) {
+      pointwise_arguments arguments;
+      cudnnStatus_t status = make_pointwise_arguments(node, &arguments);
+      if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+      *mask |= 1u << pointwise_kernel_kind(node, &arguments);
+    } else if (node->op_kind == NVK_CUDNN_GRAPH_RNG) {
+      *mask |= 1u << NVK_CUDNN_POINTWISE_BERNOULLI_KERNEL;
+    } else {
+      *fully_cacheable = false;
+    }
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t prepare_graph_kernel(
+    nvk_cudnn_pointwise_kernel_kind kind,
+    const nvk_cudnn_pointwise_kernel *cached_kernels,
+    nvk_cudnn_pointwise_kernel *kernel)
+{
+  if (cached_kernels && cached_kernels[kind].function) {
+    *kernel = cached_kernels[kind];
+    return CUDNN_STATUS_SUCCESS;
+  }
+  return nvk_cudnn_resolve_pointwise_kernel(kind, kernel);
+}
+
 static cudnnStatus_t prepare_node(cudnnHandle_t handle,
                                  const nvk_cudnn_graph_node_view *node,
+                                 const nvk_cudnn_pointwise_kernel *cached_kernels,
                                  prepared_graph_node *prepared)
 {
   cudnnStatus_t status;
@@ -1839,18 +1889,16 @@ static cudnnStatus_t prepare_node(cudnnHandle_t handle,
     status = make_pointwise_arguments(node, &prepared->pointwise);
     if (status != CUDNN_STATUS_SUCCESS)
       return status;
-    if (prepared->pointwise.predicate)
-      return nvk_cudnn_pointwise_predicate_prepare();
-    return nvk_cudnn_pointwise_prepare(prepared->pointwise.strided,
-                                      prepared->pointwise.host_value,
-                                      node->pointwise_safe_softmax);
+    return prepare_graph_kernel(pointwise_kernel_kind(node, &prepared->pointwise),
+                                cached_kernels, &prepared->kernel);
   case NVK_CUDNN_GRAPH_RNG:
     if (node->workspace_size != 0)
       return CUDNN_STATUS_NOT_SUPPORTED;
     status = make_rng_arguments(node, &prepared->rng);
     if (status != CUDNN_STATUS_SUCCESS)
       return status;
-    return nvk_cudnn_rng_bernoulli_prepare();
+    return prepare_graph_kernel(NVK_CUDNN_POINTWISE_BERNOULLI_KERNEL,
+                                cached_kernels, &prepared->kernel);
   case NVK_CUDNN_GRAPH_REDUCTION:
     return node->workspace_size == 0 ? CUDNN_STATUS_SUCCESS
                                      : CUDNN_STATUS_NOT_SUPPORTED;
@@ -2147,13 +2195,14 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
       p.b = values[1];
       p.t = (uintptr_t)resolve_tensor(bindings, binding_count, &node->pointwise_t);
       p.z = output;
-      return nvk_cudnn_pointwise_predicate_execute(&p, stream);
+      return nvk_cudnn_pointwise_predicate_execute(&p, stream, &prepared->kernel);
     }
     nvk_cudnn_pointwise_params p = prepared->pointwise.params;
     p.x = values[0];
     p.b = values[1];
     p.z = output;
-    return nvk_cudnn_pointwise_execute(&p, prepared->pointwise.strided, stream);
+    return nvk_cudnn_pointwise_execute(&p, prepared->pointwise.strided, stream,
+                                       &prepared->kernel);
   }
   case NVK_CUDNN_GRAPH_RNG: {
     nvk_cudnn_rng_bernoulli_params p = prepared->rng;
@@ -2161,7 +2210,7 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
       p.seed = (uintptr_t)resolve_tensor(bindings, binding_count, &node->sdpa_dropout_seed);
     p.offset = (uintptr_t)resolve_tensor(bindings, binding_count, &node->sdpa_dropout_offset);
     p.y = (uintptr_t)resolve_tensor(bindings, binding_count, &node->y);
-    return nvk_cudnn_rng_bernoulli_execute(&p, stream);
+    return nvk_cudnn_rng_bernoulli_execute(&p, stream, &prepared->kernel);
   }
   case NVK_CUDNN_GRAPH_SOFTMAX_FORWARD:
     return execute_graph_softmax(handle, node, bindings, binding_count);
@@ -2309,7 +2358,7 @@ static cudnnStatus_t execute_graph_view(
   }
   for (size_t index = 0; index < view->node_count; ++index) {
     const nvk_cudnn_graph_node_view *node = &view->nodes[index];
-    status = prepare_node(handle, node, &prepared[index]);
+    status = prepare_node(handle, node, view->cached_kernels, &prepared[index]);
     if (status != CUDNN_STATUS_SUCCESS)
       goto cleanup;
     if (node->epsilon.present) {

@@ -4,6 +4,7 @@
 #include "kernels/cudnn/conv3d_abi.h"
 #include "include/cudnn_backend.h"
 #include "cuda_subset.h"
+#include "cudnn_pointwise_internal.h"
 #include "kernels/cudnn/batchnorm_graph_f32_abi.h"
 #include "kernels/cudnn/batchnorm_training_f32_abi.h"
 #include "kernels/cudnn/pooling_f32_abi.h"
@@ -253,8 +254,13 @@ typedef struct nvk_cudnn_graph_plan_view {
     size_t node_count;
     size_t workspace_size;
     const nvk_cudnn_graph_node_view *nodes;
+    const nvk_cudnn_pointwise_kernel *cached_kernels;
     struct nvk_compiled_graph *specialization;
 } nvk_cudnn_graph_plan_view;
+
+cudnnStatus_t nvk_cudnn_graph_kernel_mask(
+    const nvk_cudnn_graph_node_view *nodes, size_t count, unsigned *mask,
+    bool *fully_cacheable);
 
 cudnnStatus_t nvk_cudnn_plan_get_view(
     cudnnBackendDescriptor_t plan, const struct nvk_cudnn_shape_overrides *overrides,

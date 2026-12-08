@@ -4,16 +4,24 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 source = (root / 'kexts/NVRMFB/fb/nvrm-fb.cpp').read_text()
-begin = source.index('IOReturn NVRMNVDAFramebuffer::writeDdcBrightness(')
-end = source.index('\n}\n', begin) + 3
+def function(signature):
+    start = source.index(signature + '(')
+    return source[start:source.index('\n}\n', start) + 3]
+
+methods = ''.join(function(signature) for signature in (
+    'bool NVRMNVDAFramebuffer::queueDdcBrightness', 'IOReturn NVRMNVDAFramebuffer::writeDdcBrightness',
+    'bool NVRMNVDAFramebuffer::currentDdcBrightnessCheck', 'void NVRMNVDAFramebuffer::armDdcBrightnessCheck',
+    'void NVRMNVDAFramebuffer::checkDdcBrightness',
+))
 fixture = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include "nvrm_ddc_brightness_check.h"
 using UInt64 = uint64_t; using UInt32 = uint32_t; using IOReturn = int;
 using IOInterruptState = int;
-enum {kIOReturnSuccess, kIOReturnOffline, kIOReturnCannotLock, kNvrmDdcWrite, kMillisecondScale};
+enum {kIOReturnSuccess, kIOReturnOffline, kIOReturnCannotLock, kNvrmDdcWrite, kMillisecondScale, kIOReturnIOError, kIOReturnNotResponding};
 static int sinkLock;
 static uint64_t now = 100;
 static int OSAddAtomic(int, int* value) {return *value;}
@@ -33,7 +41,46 @@ struct NVRMDisplayGate {
     explicit NVRMDisplayGate(void *lock) { assert(lock == &sinkLock); }
     bool valid() const {return true;}
 };
+static constexpr unsigned kNVRMDdcProbeReplyMs = 80;
+struct TestGate {
+    unsigned reports = 0;
+    bool busy = false;
+    template<typename Fn> IOReturn attemptAction(Fn, void *, void *) {
+        if (busy) return kIOReturnCannotLock;
+        ++reports;
+        return kIOReturnSuccess;
+    }
+};
+#define OSMemberFunctionCast(type, object, method) method
 struct NVRMNVDAFramebuffer {
+    NVRMBrightnessCheck fDdcCheck;
+    UInt64 fDdcGeneration = 1, fDdcBatchUntil = 0, checkAt = 0;
+    int fDdcCheckCall = 1;
+    unsigned panel = 44, lastSent = 0, reads = 0, dropped = 0, busyReads = 0, arrival = 0;
+    UInt32 readback = UINT32_MAX, verifyStatus = UINT32_MAX;
+    TestGate gate;
+    TestGate *fDdcBrightnessGate = &gate;
+    NVRMNVDAFramebuffer() { fDdcCheck.link = fDdcGeneration; }
+    bool currentDdcBrightnessCheck(UInt64 serial) const;
+    void armDdcBrightnessCheck(UInt64 serial);
+    void checkDdcBrightness();
+    IOReturn reconcileBrightnessGated(void *, void *, void *, void *) { return 0; }
+    bool queueDdcBrightness(UInt32, UInt32);
+    bool input(UInt32 value) { return queueDdcBrightness(value, fDdcSinkGeneration); }
+    bool readDdcBrightness(UInt32 &value, UInt32 &max, UInt32 &generation, unsigned wait) {
+        return read(value, max, generation, wait);
+    }
+    bool read(UInt32 &value, UInt32 &max, UInt32 &generation, unsigned wait) {
+        assert(wait == 80);
+        ++reads;
+        generation = fDdcSinkGeneration;
+        value = panel;
+        max = 100;
+        if (arrival) { unsigned next = arrival; arrival = 0; input(next); }
+        if (busyReads) { --busyReads; return false; }
+        return true;
+    }
+
     int fStopping = 0, fDdcBrightnessCall = 0;
     bool fDpyLost = false, fEdidSwapped = false, fHidden = false;
     bool fDdcPowered = true, fDdcInFlight = false, gpuReady = true;
@@ -47,14 +94,22 @@ struct NVRMNVDAFramebuffer {
     IOReturn writeDdcBrightness();
     IOReturn ddcTransfer(unsigned op, unsigned addr, unsigned char* msg, unsigned count) {
         assert(op == kNvrmDdcWrite && addr == 0x37 && count == 7);
-        const unsigned char expected[] = {0x51, 0x84, 0x03, 0x10, 0, 23, 0xbf};
-        assert(!std::memcmp(msg, expected, count));
+        assert(nvrmDdcSetsBrightness(msg, count));
+        lastSent = (unsigned(msg[4]) << 8) | msg[5];
+        if (dropped) --dropped;
+        else panel = lastSent;
         ++writes;
         now += 22;
         return kIOReturnSuccess;
     }
-    void scheduleCall(int, UInt64 deadline) {scheduled = deadline;}
-    void setProperty(const char*, UInt32, int) {}
+    void scheduleCall(int call, UInt64 deadline) {
+        if (call == fDdcCheckCall) checkAt = deadline;
+        else scheduled = deadline;
+    }
+    void setProperty(const char *key, UInt32 value, int) {
+        if (!std::strcmp(key, "NVRMExternalBrightnessReadback")) readback = value;
+        if (!std::strcmp(key, "NVRMExternalBrightnessVerifyStatus")) verifyStatus = value;
+    }
     void setProperty(const char *key, void *data, size_t size) {
         assert(!std::strcmp(key, "NVRMExternalBrightnessWriteTiming") && size == sizeof timing);
         std::memcpy(timing, data, size);
@@ -62,7 +117,89 @@ struct NVRMNVDAFramebuffer {
 };
 '''
 checks = r'''
+static void testKeyboardAndReadback() {
+    NVRMNVDAFramebuffer fb;
+    now = 1000;
+    assert(fb.input(45));
+    const UInt64 firstSlot = fb.scheduled;
+    for (unsigned value = 46; value <= 50; ++value) {
+        ++now;
+        assert(fb.input(value) && fb.scheduled == firstSlot);
+        assert(fb.writeDdcBrightness() == kIOReturnSuccess && fb.writes == 0);
+    }
+    now = firstSlot;
+    assert(fb.writeDdcBrightness() == kIOReturnSuccess && fb.writes == 1 && fb.lastSent == 50);
+    fb.checkDdcBrightness();
+    assert(fb.reads == 0);
+    now = fb.checkAt;
+    fb.checkDdcBrightness();
+    fb.checkDdcBrightness();
+    assert(fb.reads == 1 && fb.readback == 50 && fb.verifyStatus == kIOReturnSuccess);
+
+    fb.panel = 30;
+    fb.dropped = 1;
+    assert(fb.input(39));
+    now = fb.scheduled;
+    fb.writeDdcBrightness();
+    assert(fb.panel == 30);
+    now = fb.checkAt;
+    fb.checkDdcBrightness();
+    assert(fb.fDdcPending && fb.readback == 30);
+    fb.writeDdcBrightness();
+    now = fb.checkAt;
+    fb.checkDdcBrightness();
+    assert(fb.panel == 39 && fb.readback == 39 && !fb.fDdcPending && !fb.fDdcCheck.deadline);
+
+    fb.dropped = 3;
+    fb.gate.busy = true;
+    assert(fb.input(0));
+    now = fb.scheduled;
+    fb.writeDdcBrightness();
+    now = fb.checkAt;
+    fb.checkDdcBrightness();
+    fb.writeDdcBrightness();
+    now = fb.checkAt;
+    fb.checkDdcBrightness();
+    assert(fb.gate.reports == 0 && fb.fDdcCheck.deadline && !fb.fDdcPending);
+    fb.gate.busy = false;
+    now = fb.checkAt;
+    fb.checkDdcBrightness();
+    assert(fb.verifyStatus == kIOReturnIOError && fb.readback == 39 && fb.gate.reports == 1 && !fb.fDdcPending);
+    assert(fb.dropped == 1);
+
+    assert(fb.input(60));
+    now = fb.scheduled;
+    fb.writeDdcBrightness();
+    now = fb.checkAt;
+    fb.arrival = 60;
+    fb.checkDdcBrightness();
+    assert(fb.fDdcPending && !fb.fDdcCheck.resent && fb.gate.reports == 1);
+    now = fb.scheduled;
+    fb.writeDdcBrightness();
+    now = fb.checkAt;
+    const unsigned readsBeforeSleep = fb.reads;
+    ++fb.fDdcGeneration;
+    fb.checkDdcBrightness();
+    assert(fb.reads == readsBeforeSleep && !fb.fDdcPending);
+    assert(fb.input(100));
+    now = fb.scheduled;
+    fb.writeDdcBrightness();
+    now = fb.checkAt;
+    ++fb.fDdcSinkGeneration;
+    fb.checkDdcBrightness();
+    assert(fb.reads == readsBeforeSleep);
+
+    assert(fb.input(55));
+    now = fb.scheduled;
+    fb.writeDdcBrightness();
+    if (fb.fDdcPending) { now = fb.scheduled; fb.writeDdcBrightness(); }
+    fb.busyReads = 5;
+    for (int n = 0; n < 4; ++n) { now = fb.checkAt; fb.checkDdcBrightness(); }
+    assert(fb.busyReads == 2 && fb.verifyStatus == kIOReturnNotResponding && !fb.fDdcPending);
+}
 int main() {
+    testKeyboardAndReadback();
+    now = 100;
     NVRMNVDAFramebuffer fb;
     auto fire = [&]{return fb.writeDdcBrightness();};
     fb.fDdcPending = (UInt64(1) << 32) | 24; // old monitor
@@ -96,6 +233,6 @@ int main() {
 with tempfile.TemporaryDirectory() as name:
     src = Path(name) / 'native.cpp'
     exe = Path(name) / 'native'
-    src.write_text(fixture + source[begin:end] + checks)
-    subprocess.run(['clang++', '-std=c++17', '-Wall', '-Werror', str(src), '-o', str(exe)], check=True)
+    src.write_text(fixture + methods + checks)
+    subprocess.run(['clang++', '-std=c++17', f'-I{root / "kexts/NVRMFB"}', '-Wall', '-Werror', str(src), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

@@ -47,6 +47,7 @@ struct OSData : OSObject {
 #define OSSafeReleaseNULL(ptr) do { if (ptr) ptr->release(); ptr = nullptr; } while (0)
 #define BLLOG(...) do {} while (0)
 struct IODisplay {
+    UInt64 getRegistryEntryID() const { return 73; }
     OSDictionary *params = nullptr;
     OSObject *capability = nullptr;
     bool allowParams = true;
@@ -88,7 +89,7 @@ struct NVRMExternalBrightness {
     UInt32 fGeneration = 0, fMaximum = 0;
     unsigned fRetriesLeft = 0, fRetryDelayMs = 0;
     UInt32 fAttachBrightness = 0, fAttachMaximum = 0, fAttachGeneration = 0;
-    UInt64 fAttachDeadline = 0;
+    UInt64 fAttachDeadline = 0, fBrightnessDisplayID = 0;
     void probeBeforeDisplayMatch();
     bool readBrightness(UInt32 &, UInt32 &, UInt32 &, unsigned);
     bool publishParameters(IODisplay *, bool &);

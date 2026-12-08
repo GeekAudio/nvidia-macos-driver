@@ -1302,6 +1302,43 @@ in-place scaling. The version query
 
 The x86_64 library exports all 239 public C functions declared in the six audited cuDNN 9.28.1 component headers. Supported operations, data types and layouts are described below. [Export audit](../tests/audit-cudnn-exports.py)
 
+### cuDNN Frontend execute-time shape overrides
+
+The NVIDIA cuDNN Frontend v1.33.0 fixture builds one FP32 operation graph at
+base dimensions M/K/N = 9/5/7, with A/B/Y row pitches 8/9/10. It reuses that
+plan at M/K/N = 3/4/5 with pitches 6/7/6 and M/K/N = 18/6/8 with pitches 9/11/12.
+The graph is matmul → bias add → ReLU. The override set supplies dimensions
+and strides for the graph inputs, virtual intermediates, bias, and output.
+All three shapes matched an independent CPU reference on the RTX 3080.
+
+This path enables `CUDNN_ATTR_OPERATIONGRAPH_IS_OVERRIDE_SHAPE_ENABLED`
+(attribute 805) on the graph, then passes the selected tensor UIDs, dimensions,
+and strides at execution time. It is distinct from
+`CUDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED` (attribute 803), the
+build-time dynamic-shape mode used for kernel-cache behavior; attribute 803
+remains unsupported. NVIDIA describes the distinction and the runtime contract
+in its [Dynamic Kernel Cache documentation](https://docs.nvidia.com/deeplearning/cudnn/latest/utilities/dynamic-kernel-cache/).
+
+Workspace is specialization-specific. The plan's static
+`CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE` reports 1024 bytes for the declared
+base shape, while the Frontend runtime workspace query for the smaller override
+returns 512 bytes. The larger override needs 2048 bytes. The no-override
+base-shape query and replay return 1024 bytes again. Query and allocate workspace
+for the shape used in each invocation.
+
+The smaller shape was captured into a three-node CUDA Graph and replayed twice.
+For the second replay, another stream updated the input matrix and the graph
+stream waited on its CUDA event. Both replays matched independent CPU results
+and preserved output guards and row padding. The captured graph keeps its
+geometry across replays.
+
+Unknown and duplicate override UIDs, mismatched shape and stride ranks, and a
+workspace one byte too small were rejected before the output changed. These
+results cover this FP32 graph and the tested RTX 3080 (`sm_86`).
+Run `make -C cuda test-cudnn-dynamic-shape` with `CUDNN_FRONTEND_CPPFLAGS` set
+for the official cuDNN Frontend, cuDNN, and CUDA headers.
+[Fixture](../tests/cudnn_dynamic_shape.cpp)
+
 ### cuDNN legacy divisive normalization
 
 `cudnnDivisiveNormalizationForward` and

@@ -908,6 +908,7 @@ copy_source cuda/cudnn_reduce.c cuda/cudnn_reduce.c
 copy_source cuda/cudnn_reduce_internal.h cuda/cudnn_reduce_internal.h
 copy_source cuda/cudnn_dropout.c cuda/cudnn_dropout.c
 copy_source cuda/tests/cudnn_frontend.cpp tests/cudnn_frontend.cpp
+copy_source cuda/tests/cudnn_dynamic_shape.cpp tests/cudnn_dynamic_shape.cpp
 copy_source cuda/tests/cudnn_norm_frontend.cpp tests/cudnn_norm_frontend.cpp
 copy_source cuda/tests/cudnn_norm_backward_frontend.cpp tests/cudnn_norm_backward_frontend.cpp
 copy_source cuda/tests/cudnn_test_float16.h tests/cudnn_test_float16.h

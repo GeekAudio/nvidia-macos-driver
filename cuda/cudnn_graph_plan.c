@@ -24,8 +24,10 @@ typedef struct nvk_graph_node {
 } nvk_graph_node;
 
 typedef struct nvk_compiled_graph {
+    cudnnBackendDescriptor_t descriptor;
     cudnnHandle_t handle;
     CUcontext context;
+    bool override_shape_enabled;
     size_t node_count;
     nvk_cudnn_graph_node_view *nodes;
     size_t workspace_size;
@@ -65,6 +67,51 @@ typedef struct nvk_execution_candidate {
     cudnnHandle_t handle;
     CUcontext context;
 } nvk_execution_candidate;
+
+typedef struct nvk_graph_shape_binding {
+    const nvk_cudnn_shape_overrides *overrides;
+    bool *used;
+    size_t remaining;
+} nvk_graph_shape_binding;
+
+/* Tensor readers are shared with nested SDPA graphs and composite matching.
+ * Scope substitutions to one synchronous lowering without changing any
+ * finalized tensor descriptor. */
+static _Thread_local nvk_graph_shape_binding *graph_shape_binding;
+
+static cudnnStatus_t apply_shape_override(nvk_cudnn_tensor_view *tensor)
+{
+    nvk_graph_shape_binding *binding = graph_shape_binding;
+    if (!binding)
+        return CUDNN_STATUS_SUCCESS;
+    const nvk_cudnn_shape_overrides *overrides = binding->overrides;
+    for (size_t i = 0; i < overrides->count; ++i) {
+        if (overrides->uids[i] != tensor->uid)
+            continue;
+        const nvk_cudnn_shape_row *shape = &overrides->shapes[i];
+        const nvk_cudnn_shape_row *stride = &overrides->strides[i];
+        if (shape->rank != tensor->rank || stride->rank != tensor->rank)
+            return CUDNN_STATUS_NOT_SUPPORTED_INVALID_DYNAMIC_SHAPE;
+        size_t bytes = (size_t)tensor->rank * sizeof(int64_t);
+        memcpy(tensor->dimensions, shape->values, bytes);
+        memcpy(tensor->strides, stride->values, bytes);
+        if (!binding->used[i]) {
+            binding->used[i] = true;
+            --binding->remaining;
+        }
+        break;
+    }
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static void free_compiled_graph(nvk_compiled_graph *graph)
+{
+    if (graph) {
+        free(graph->nodes);
+        free(graph->virtual_uids);
+        free(graph);
+    }
+}
 
 static cudnnStatus_t set_read_only(cudnnBackendDescriptor_t descriptor,
                                    cudnnBackendAttributeName_t name,
@@ -396,6 +443,9 @@ static cudnnStatus_t read_tensor_internal(cudnnBackendDescriptor_t descriptor,
     if (status != CUDNN_STATUS_SUCCESS || count != tensor->rank)
         return CUDNN_STATUS_BAD_PARAM;
     memcpy(tensor->strides, values, (size_t)count * sizeof(int64_t));
+    status = apply_shape_override(tensor);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
 
     int64_t byte_alignment = 1;
     status = get_optional_int64(descriptor, CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT,
@@ -4096,6 +4146,12 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
         false, &dynamic_shape);
     if (status != CUDNN_STATUS_SUCCESS || dynamic_shape)
         return CUDNN_STATUS_NOT_SUPPORTED;
+    bool override_shape_enabled = false;
+    status = get_optional_boolean(
+        descriptor, CUDNN_ATTR_OPERATIONGRAPH_IS_OVERRIDE_SHAPE_ENABLED,
+        false, &override_shape_enabled);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
 
     status = get_required_attribute(descriptor, CUDNN_ATTR_OPERATIONGRAPH_OPS,
                                     CUDNN_TYPE_BACKEND_DESCRIPTOR,
@@ -4107,7 +4163,7 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
     nvk_execution_candidate candidate = {0};
     candidate.node_count = (size_t)count;
     candidate.nodes = calloc(candidate.node_count, sizeof(*candidate.nodes));
-    candidate.tensors = calloc(NVK_GRAPH_MAX_TENSORS,
+    candidate.tensors = calloc(candidate.node_count * NVK_CUDNN_GRAPH_TENSOR_ROLES,
                                sizeof(*candidate.tensors));
     if (!candidate.nodes || !candidate.tensors) {
         free(candidate.nodes);
@@ -4527,8 +4583,10 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
         status = CUDNN_STATUS_ALLOC_FAILED;
         goto cleanup_graph;
     }
+    compiled->descriptor = descriptor;
     compiled->handle = candidate.handle;
     compiled->context = candidate.context;
+    compiled->override_shape_enabled = override_shape_enabled;
     compiled->node_count = candidate.node_count;
     compiled->nodes = calloc(candidate.node_count, sizeof(*compiled->nodes));
     compiled->workspace_size = workspace_cursor;
@@ -4536,9 +4594,7 @@ static cudnnStatus_t build_graph(cudnnBackendDescriptor_t descriptor,
     compiled->virtual_uids = calloc(virtual_count ? virtual_count : 1u,
                                     sizeof(*compiled->virtual_uids));
     if (!compiled->nodes || !compiled->virtual_uids) {
-        free(compiled->nodes);
-        free(compiled->virtual_uids);
-        free(compiled);
+        free_compiled_graph(compiled);
         status = CUDNN_STATUS_ALLOC_FAILED;
         goto cleanup_graph;
     }
@@ -5014,9 +5070,7 @@ cudnnStatus_t nvk_cudnn_graph_finalize_descriptor(
         if (status == CUDNN_STATUS_SUCCESS)
             status = nvk_cudnn_backend_mark_finalized(descriptor);
         if (status != CUDNN_STATUS_SUCCESS) {
-            free(graph->nodes);
-            free(graph->virtual_uids);
-            free(graph);
+            free_compiled_graph(graph);
             return status;
         }
         entry->implementation_data = graph;
@@ -5384,13 +5438,9 @@ cudnnStatus_t nvk_cudnn_graph_destroy_descriptor(
     if (!entry->implementation_data)
         return CUDNN_STATUS_SUCCESS;
     switch (entry->type) {
-    case CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR: {
-        nvk_compiled_graph *graph = entry->implementation_data;
-        free(graph->nodes);
-        free(graph->virtual_uids);
-        free(graph);
+    case CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR:
+        free_compiled_graph(entry->implementation_data);
         break;
-    }
     case CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR: {
         nvk_compiled_plan *plan = entry->implementation_data;
         free(plan->computed_uids);
@@ -5411,8 +5461,43 @@ cudnnStatus_t nvk_cudnn_graph_destroy_descriptor(
     return CUDNN_STATUS_SUCCESS;
 }
 
-cudnnStatus_t nvk_cudnn_plan_get_view(cudnnBackendDescriptor_t descriptor,
-                                      nvk_cudnn_graph_plan_view *view)
+static cudnnStatus_t specialize_graph(
+    const nvk_compiled_graph *base, const nvk_cudnn_shape_overrides *overrides,
+    nvk_compiled_graph **specialization)
+{
+    if (!base->override_shape_enabled || overrides->count > NVK_GRAPH_MAX_TENSORS)
+        return CUDNN_STATUS_NOT_SUPPORTED_INVALID_DYNAMIC_SHAPE;
+
+    struct cudnnBackendDescriptorStruct *entry = NULL;
+    cudnnStatus_t status = nvk_cudnn_backend_lookup(
+        base->descriptor, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, true, &entry);
+    if (status != CUDNN_STATUS_SUCCESS)
+        return status;
+
+    bool *used = calloc(overrides->count, sizeof(*used));
+    if (!used)
+        return CUDNN_STATUS_ALLOC_FAILED;
+    nvk_graph_shape_binding binding = {overrides, used, overrides->count};
+    nvk_graph_shape_binding *previous = graph_shape_binding;
+    graph_shape_binding = &binding;
+    nvk_compiled_graph *graph = NULL;
+    status = build_graph(base->descriptor, entry, &graph);
+    graph_shape_binding = previous;
+    free(used);
+    if (status == CUDNN_STATUS_SUCCESS &&
+        (binding.remaining || graph->workspace_size > (size_t)INT64_MAX))
+        status = CUDNN_STATUS_NOT_SUPPORTED_INVALID_DYNAMIC_SHAPE;
+    if (status != CUDNN_STATUS_SUCCESS) {
+        free_compiled_graph(graph);
+        return status;
+    }
+    *specialization = graph;
+    return CUDNN_STATUS_SUCCESS;
+}
+
+cudnnStatus_t nvk_cudnn_plan_get_view(
+    cudnnBackendDescriptor_t descriptor, const nvk_cudnn_shape_overrides *overrides,
+    nvk_cudnn_graph_plan_view *view)
 {
     if (!view)
         return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
@@ -5424,15 +5509,24 @@ cudnnStatus_t nvk_cudnn_plan_get_view(cudnnBackendDescriptor_t descriptor,
     nvk_compiled_plan *plan = entry->implementation_data;
     if (!plan)
         return CUDNN_STATUS_BAD_PARAM;
-    view->handle = plan->handle;
+    view->specialization = NULL;
+    const nvk_compiled_graph *graph = plan->graph;
+    if (overrides && overrides->count) {
+        status = specialize_graph(graph, overrides, &view->specialization);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        graph = view->specialization;
+    }
     view->context = plan->context;
-    view->node_count = plan->graph->node_count;
-    view->workspace_size = plan->workspace_size;
-    view->computed_intermediate_count = plan->computed_count;
-    view->computed_intermediate_uids = plan->computed_uids;
-    view->run_only_intermediate_count = plan->run_only_count;
-    view->run_only_intermediate_uids = plan->run_only_uids;
+    view->node_count = graph->node_count;
+    view->workspace_size = graph->workspace_size;
+    view->nodes = graph->nodes;
     return CUDNN_STATUS_SUCCESS;
+}
+
+void nvk_cudnn_plan_release_view(nvk_cudnn_graph_plan_view *view)
+{
+    free_compiled_graph(view->specialization);
 }
 
 cudnnStatus_t nvk_cudnn_plan_validate_handle(
@@ -5452,22 +5546,4 @@ cudnnStatus_t nvk_cudnn_plan_validate_handle(
         return status;
     return context == plan->context ? CUDNN_STATUS_SUCCESS
                                     : CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
-}
-
-cudnnStatus_t nvk_cudnn_plan_get_node(cudnnBackendDescriptor_t descriptor,
-                                      size_t index,
-                                      nvk_cudnn_graph_node_view *view)
-{
-    if (!view)
-        return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
-    struct cudnnBackendDescriptorStruct *entry = NULL;
-    cudnnStatus_t status = nvk_cudnn_backend_lookup(
-        descriptor, CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR, true, &entry);
-    if (status != CUDNN_STATUS_SUCCESS)
-        return status;
-    nvk_compiled_plan *plan = entry->implementation_data;
-    if (!plan || index >= plan->graph->node_count)
-        return CUDNN_STATUS_BAD_PARAM;
-    *view = plan->graph->nodes[index];
-    return CUDNN_STATUS_SUCCESS;
 }

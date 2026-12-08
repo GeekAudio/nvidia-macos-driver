@@ -518,6 +518,36 @@ FP32 OpTensor 遗留路径在控管流上运行 ADD、MUL、MIN、MAX、SQRT和N
 
 x86_64 库全部导出 239 6项审计中宣布的公共职能 cuDNN 9.28.1 支持的操作、数据类型和布局说明如下。 [出口审计](../tests/audit-cudnn-exports.py)
 
+### cuDNN Frontend 执行时形状覆盖
+
+NVIDIA cuDNN Frontend v1.33.0 测试使用 FP32 构建一张操作图，声明形状为
+M/K/N = 9/5/7，A/B/Y 行跨度为 8/9/10。同一计划还执行了较小的 3/4/5
+形状（行跨度 6/7/6）和较大的 18/6/8 形状（行跨度 9/11/12）。
+图的计算为矩阵乘法 → 加偏置 → ReLU。覆盖参数为图输入、虚拟中间张量、偏置和输出
+分别提供形状与步幅。三个形状在 RTX 3080 上的结果均与独立 CPU 参考相符。
+
+此路径在构建图时启用 `CUDNN_ATTR_OPERATIONGRAPH_IS_OVERRIDE_SHAPE_ENABLED`
+（属性 805），然后在执行时传入对应张量 UID、形状和步幅。它不同于
+`CUDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED`（属性 803）：属性 803
+用于构建时的动态形状和 kernel cache 模式，目前仍不受支持。NVIDIA 的
+[Dynamic Kernel Cache 文档](https://docs.nvidia.com/deeplearning/cudnn/latest/utilities/dynamic-kernel-cache/)
+说明了两者的区别以及运行时覆盖规则。
+
+工作区大小随运行形状变化。计划的静态
+`CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE` 对声明的基础形状报告 1024 字节；
+较小形状需要 512 字节，较大形状需要 2048 字节。取消覆盖后，基础形状的查询和
+执行恢复为 1024 字节。每次调用都应按实际形状查询并分配工作区。
+
+较小形状捕获为包含三个节点的 CUDA Graph，并重放两次。第二次重放由另一条流更新
+输入矩阵，图所在的流等待 CUDA 事件后再执行。两次重放均匹配各自的 CPU 参考结果，
+输出保护区及行填充保持完整。重放沿用捕获时的形状。
+
+未知或重复的 UID、维数或步幅的秩不匹配，以及少 1 字节的工作区均在修改输出前被拒绝。
+结果覆盖 RTX 3080（`sm_86`）上的这个 FP32 图。通过
+`CUDNN_FRONTEND_CPPFLAGS` 指定官方 cuDNN Frontend、cuDNN 和 CUDA 头文件后，
+运行 `make -C cuda test-cudnn-dynamic-shape` 复测。
+[测试夹具](../tests/cudnn_dynamic_shape.cpp)
+
 <a id="cudnn-legacy-divisive-normalization"></a>
 ### cuDNN 遗留的分裂性正常化
 

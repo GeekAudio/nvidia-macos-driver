@@ -245,24 +245,23 @@ static inline nvk_cudnn_tensor_view *nvk_cudnn_graph_tensor_at(
     return roles[role];
 }
 
+struct nvk_compiled_graph;
+struct nvk_cudnn_shape_overrides;
+
 typedef struct nvk_cudnn_graph_plan_view {
-    cudnnHandle_t handle;
     CUcontext context;
     size_t node_count;
     size_t workspace_size;
-    size_t computed_intermediate_count;
-    const int64_t *computed_intermediate_uids;
-    size_t run_only_intermediate_count;
-    const int64_t *run_only_intermediate_uids;
+    const nvk_cudnn_graph_node_view *nodes;
+    struct nvk_compiled_graph *specialization;
 } nvk_cudnn_graph_plan_view;
 
-cudnnStatus_t nvk_cudnn_plan_get_view(cudnnBackendDescriptor_t plan,
-                                      nvk_cudnn_graph_plan_view *view);
+cudnnStatus_t nvk_cudnn_plan_get_view(
+    cudnnBackendDescriptor_t plan, const struct nvk_cudnn_shape_overrides *overrides,
+    nvk_cudnn_graph_plan_view *view);
+void nvk_cudnn_plan_release_view(nvk_cudnn_graph_plan_view *view);
 cudnnStatus_t nvk_cudnn_plan_validate_handle(cudnnBackendDescriptor_t plan,
                                              cudnnHandle_t handle);
-cudnnStatus_t nvk_cudnn_plan_get_node(cudnnBackendDescriptor_t plan,
-                                      size_t index,
-                                      nvk_cudnn_graph_node_view *view);
 
 bool nvk_cudnn_convolution_filter_format(const nvk_cudnn_tensor_view *tensor,
                                         cudnnTensorFormat_t *format);

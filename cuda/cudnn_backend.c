@@ -79,14 +79,17 @@ static bool descriptor_has_attribute(cudnnBackendDescriptorType_t type,
     return name >= CUDNN_ATTR_OPERATION_POINTWISE_PW_DESCRIPTOR &&
            name <= CUDNN_ATTR_OPERATION_POINTWISE_TDESC;
   case CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR:
-    return name >= CUDNN_ATTR_OPERATIONGRAPH_HANDLE &&
-           name <= CUDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED;
+    return (name >= CUDNN_ATTR_OPERATIONGRAPH_HANDLE &&
+            name <= CUDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED) ||
+           name == CUDNN_ATTR_OPERATIONGRAPH_IS_OVERRIDE_SHAPE_ENABLED;
   case CUDNN_BACKEND_TENSOR_DESCRIPTOR:
     return name >= CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT &&
            name <= CUDNN_ATTR_TENSOR_RAGGED_OFFSET_MULTIPLIER;
   case CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR:
-    return name >= CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS &&
-           name <= CUDNN_ATTR_VARIANT_PACK_WORKSPACE;
+    return (name >= CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS &&
+            name <= CUDNN_ATTR_VARIANT_PACK_WORKSPACE) ||
+           (name >= CUDNN_ATTR_VARIANT_PACK_OVERRIDE_UNIQUE_IDS &&
+            name <= CUDNN_ATTR_VARIANT_PACK_OVERRIDE_STRIDES);
   case CUDNN_BACKEND_KNOB_INFO_DESCRIPTOR:
     return name >= CUDNN_ATTR_KNOB_INFO_TYPE &&
            name <= CUDNN_ATTR_KNOB_INFO_STRIDE;
@@ -450,6 +453,7 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
   case CUDNN_ATTR_OPERATION_SOFTMAX_STATS_LOG2:
   case CUDNN_ATTR_TENSOR_IS_BY_VALUE:
   case CUDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED:
+  case CUDNN_ATTR_OPERATIONGRAPH_IS_OVERRIDE_SHAPE_ENABLED:
   case CUDNN_ATTR_REDUCTION_IS_DETERMINISTIC:
     schema->type = CUDNN_TYPE_BOOLEAN;
     break;
@@ -473,9 +477,14 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
     schema->maximum_count = INT64_MAX;
     break;
   case CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS:
+  case CUDNN_ATTR_VARIANT_PACK_OVERRIDE_UNIQUE_IDS:
     schema->type = CUDNN_TYPE_INT64;
     schema->minimum_count = 0;
     schema->maximum_count = INT64_MAX;
+    break;
+  case CUDNN_ATTR_VARIANT_PACK_OVERRIDE_SHAPES:
+  case CUDNN_ATTR_VARIANT_PACK_OVERRIDE_STRIDES:
+    schema->type = CUDNN_TYPE_VOID_PTR;
     break;
   case CUDNN_ATTR_EXECUTION_PLAN_COMPUTED_INTERMEDIATE_UIDS:
   case CUDNN_ATTR_EXECUTION_PLAN_RUN_ONLY_INTERMEDIATE_UIDS:
@@ -779,8 +788,59 @@ cudnnStatus_t nvk_cudnn_backend_get_attribute_data(
     return CUDNN_STATUS_NOT_SUPPORTED;
   if (attribute->type != attribute_type)
     return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
+  /* Frontend supplies these as opaque C++ vector objects. cuDNN 9.28.1's
+   * documented Backend getter ABI does not define a readable representation. */
+  if (attribute_name == CUDNN_ATTR_VARIANT_PACK_OVERRIDE_SHAPES ||
+      attribute_name == CUDNN_ATTR_VARIANT_PACK_OVERRIDE_STRIDES)
+    return CUDNN_STATUS_NOT_SUPPORTED;
   *values_out = attribute->values;
   *count_out = attribute->count;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+cudnnStatus_t nvk_cudnn_backend_get_shape_overrides(
+    cudnnBackendDescriptor_t pack, nvk_cudnn_shape_overrides *out)
+{
+  if (!out)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+  memset(out, 0, sizeof(*out));
+
+  struct cudnnBackendDescriptorStruct *entry = NULL;
+  cudnnStatus_t status = nvk_cudnn_backend_lookup(
+      pack, CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR, true, &entry);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  const nvk_cudnn_backend_attribute *uids = find_attribute(
+      entry, CUDNN_ATTR_VARIANT_PACK_OVERRIDE_UNIQUE_IDS);
+  const nvk_cudnn_backend_attribute *shape_attr = find_attribute(
+      entry, CUDNN_ATTR_VARIANT_PACK_OVERRIDE_SHAPES);
+  const nvk_cudnn_backend_attribute *stride_attr = find_attribute(
+      entry, CUDNN_ATTR_VARIANT_PACK_OVERRIDE_STRIDES);
+  if (!uids && !shape_attr && !stride_attr)
+    return CUDNN_STATUS_SUCCESS;
+  if (!uids || !shape_attr || !stride_attr)
+    return CUDNN_STATUS_BAD_PARAM;
+  if (uids->type != CUDNN_TYPE_INT64)
+    return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
+  if (shape_attr->type != CUDNN_TYPE_VOID_PTR ||
+      stride_attr->type != CUDNN_TYPE_VOID_PTR)
+    return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
+  if (uids->count < 0 || (uids->count > 0 && !uids->values) ||
+      shape_attr->count != 1 || stride_attr->count != 1 ||
+      !shape_attr->values || !stride_attr->values)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  const nvk_cudnn_shape_override_storage *shapes = shape_attr->values;
+  const nvk_cudnn_shape_override_storage *strides = stride_attr->values;
+  if (shapes->count != (size_t)uids->count ||
+      strides->count != (size_t)uids->count)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  out->count = (size_t)uids->count;
+  out->uids = uids->values;
+  out->shapes = out->count ? nvk_cudnn_shape_override_rows_const(shapes) : NULL;
+  out->strides = out->count ? nvk_cudnn_shape_override_rows_const(strides) : NULL;
   return CUDNN_STATUS_SUCCESS;
 }
 
@@ -924,7 +984,19 @@ static cudnnStatus_t set_attribute(
     return CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND;
   size_t byte_count = (size_t)element_count * element_size;
   void *new_values = NULL;
-  if (byte_count) {
+  if (attribute_name == CUDNN_ATTR_VARIANT_PACK_OVERRIDE_SHAPES ||
+      attribute_name == CUDNN_ATTR_VARIANT_PACK_OVERRIDE_STRIDES) {
+    size_t row_count = 0;
+    status = nvk_cudnn_snapshot_shape_rows(array_of_elements, &new_values,
+                                            &row_count);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
+    const nvk_cudnn_shape_override_storage *snapshot = new_values;
+    if (!snapshot || snapshot->count != row_count) {
+      free(new_values);
+      return CUDNN_STATUS_INTERNAL_ERROR;
+    }
+  } else if (byte_count) {
     new_values = malloc(byte_count);
     if (!new_values)
       return CUDNN_STATUS_INTERNAL_ERROR_HOST_ALLOCATION_FAILED;
@@ -1121,6 +1193,73 @@ static cudnnStatus_t validate_sdpa_dropout(struct cudnnBackendDescriptorStruct *
   return CUDNN_STATUS_SUCCESS;
 }
 
+static cudnnStatus_t validate_variant_pack_shape_overrides(
+    struct cudnnBackendDescriptorStruct *entry)
+{
+  const nvk_cudnn_backend_attribute *base_uids = find_attribute(
+      entry, CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS);
+  const nvk_cudnn_backend_attribute *base_pointers = find_attribute(
+      entry, CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS);
+  const nvk_cudnn_backend_attribute *override_uids = find_attribute(
+      entry, CUDNN_ATTR_VARIANT_PACK_OVERRIDE_UNIQUE_IDS);
+  const nvk_cudnn_backend_attribute *shape_attr = find_attribute(
+      entry, CUDNN_ATTR_VARIANT_PACK_OVERRIDE_SHAPES);
+  const nvk_cudnn_backend_attribute *stride_attr = find_attribute(
+      entry, CUDNN_ATTR_VARIANT_PACK_OVERRIDE_STRIDES);
+  const bool has_base_uids = base_uids != NULL;
+  const bool has_base_pointers = base_pointers != NULL;
+  const bool has_override_uids = override_uids != NULL;
+  const bool has_shapes = shape_attr != NULL;
+  const bool has_strides = stride_attr != NULL;
+  const bool has_any_override =
+      has_override_uids || has_shapes || has_strides;
+  const bool has_all_overrides =
+      has_override_uids && has_shapes && has_strides;
+
+  if (has_base_uids != has_base_pointers ||
+      (has_any_override && !has_all_overrides))
+    return CUDNN_STATUS_BAD_PARAM;
+
+  /* The official Frontend workspace query finalizes a shape-only variant
+   * pack. Ordinary execution packs still need the normal UID/pointer pair. */
+  if (!has_base_uids && !has_all_overrides)
+    return CUDNN_STATUS_BAD_PARAM;
+  if (!has_all_overrides)
+    return CUDNN_STATUS_SUCCESS;
+
+  if (override_uids->type != CUDNN_TYPE_INT64)
+    return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
+  if (shape_attr->type != CUDNN_TYPE_VOID_PTR ||
+      stride_attr->type != CUDNN_TYPE_VOID_PTR)
+    return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
+  if (override_uids->count < 0 ||
+      (override_uids->count > 0 && !override_uids->values) ||
+      shape_attr->count != 1 || stride_attr->count != 1 ||
+      !shape_attr->values || !stride_attr->values)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  const nvk_cudnn_shape_override_storage *shapes = shape_attr->values;
+  const nvk_cudnn_shape_override_storage *strides = stride_attr->values;
+  const size_t override_count = (size_t)override_uids->count;
+  if (shapes->count != override_count || strides->count != override_count)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  const int64_t *uids = override_uids->values;
+  const nvk_cudnn_shape_row *shape_rows =
+      nvk_cudnn_shape_override_rows_const(shapes);
+  const nvk_cudnn_shape_row *stride_rows =
+      nvk_cudnn_shape_override_rows_const(strides);
+  for (size_t index = 0; index < override_count; ++index) {
+    if (shape_rows[index].rank != stride_rows[index].rank)
+      return CUDNN_STATUS_BAD_PARAM_SHAPE_MISMATCH;
+    for (size_t prior = 0; prior < index; ++prior) {
+      if (uids[prior] == uids[index])
+        return CUDNN_STATUS_BAD_PARAM_DUPLICATED_ENTRIES;
+    }
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
 static cudnnStatus_t validate_required_attributes(
     struct cudnnBackendDescriptorStruct *entry)
 {
@@ -1198,10 +1337,12 @@ static cudnnStatus_t validate_required_attributes(
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_POINTWISE_YDESC);
     REQUIRE_ATTR(CUDNN_ATTR_OPERATION_POINTWISE_ALPHA1);
     break;
-  case CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR:
-    REQUIRE_ATTR(CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS);
-    REQUIRE_ATTR(CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS);
+  case CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR: {
+    cudnnStatus_t status = validate_variant_pack_shape_overrides(entry);
+    if (status != CUDNN_STATUS_SUCCESS)
+      return status;
     break;
+  }
   case CUDNN_BACKEND_MATMUL_DESCRIPTOR:
     REQUIRE_ATTR(CUDNN_ATTR_MATMUL_COMP_TYPE);
     {

@@ -20,10 +20,12 @@
 #include <string.h>
 
 typedef struct graph_variant_pack {
+  nvk_cudnn_shape_overrides overrides;
   const int64_t *uids;
   void *const *data_pointers;
   int64_t count;
   void *workspace;
+  bool has_bindings;
   bool has_workspace;
 } graph_variant_pack;
 
@@ -132,25 +134,32 @@ static cudnnStatus_t read_variant_pack(cudnnBackendDescriptor_t descriptor,
       descriptor, CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR, entry);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
+  status = nvk_cudnn_backend_get_shape_overrides(descriptor, &pack->overrides);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
 
   const void *uids = NULL;
   const void *pointers = NULL;
   int64_t uid_count = 0;
   int64_t pointer_count = 0;
-  status = get_attribute(descriptor, CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS,
-                         CUDNN_TYPE_INT64, &uids, &uid_count);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  status = get_attribute(descriptor, CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS,
-                         CUDNN_TYPE_VOID_PTR, &pointers, &pointer_count);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  if (uid_count < 0 || pointer_count != uid_count ||
-      (uid_count != 0 && (!uids || !pointers)))
-    return CUDNN_STATUS_BAD_PARAM;
-  pack->uids = uids;
-  pack->data_pointers = pointers;
-  pack->count = uid_count;
+  cudnnStatus_t uid_status = get_attribute(
+      descriptor, CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64,
+      &uids, &uid_count);
+  cudnnStatus_t pointer_status = get_attribute(
+      descriptor, CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR,
+      &pointers, &pointer_count);
+  if (uid_status == CUDNN_STATUS_SUCCESS && pointer_status == CUDNN_STATUS_SUCCESS) {
+    if (uid_count < 0 || pointer_count != uid_count ||
+        (uid_count != 0 && (!uids || !pointers)))
+      return CUDNN_STATUS_BAD_PARAM;
+    pack->uids = uids;
+    pack->data_pointers = pointers;
+    pack->count = uid_count;
+    pack->has_bindings = true;
+  } else if (uid_status != CUDNN_STATUS_NOT_SUPPORTED ||
+             pointer_status != CUDNN_STATUS_NOT_SUPPORTED) {
+    return uid_status != CUDNN_STATUS_SUCCESS ? uid_status : pointer_status;
+  }
 
   const void *workspace = NULL;
   int64_t workspace_count = 0;
@@ -166,7 +175,7 @@ static cudnnStatus_t read_variant_pack(cudnnBackendDescriptor_t descriptor,
     return status;
   }
 
-  for (int64_t index = 0; index < uid_count; ++index) {
+  for (int64_t index = 0; index < pack->count; ++index) {
     if (!pack->data_pointers[index])
       return CUDNN_STATUS_BAD_PARAM;
     for (int64_t prior = 0; prior < index; ++prior) {
@@ -252,8 +261,7 @@ static cudnnStatus_t append_tensor(graph_tensor_binding *bindings,
   return CUDNN_STATUS_SUCCESS;
 }
 
-static cudnnStatus_t collect_bindings(cudnnBackendDescriptor_t plan,
-                                      const nvk_cudnn_graph_plan_view *view,
+static cudnnStatus_t collect_bindings(const nvk_cudnn_graph_plan_view *view,
                                       graph_tensor_binding **bindings_out,
                                       size_t *binding_count_out)
 {
@@ -267,15 +275,10 @@ static cudnnStatus_t collect_bindings(cudnnBackendDescriptor_t plan,
 
   size_t count = 0;
   for (size_t index = 0; index < view->node_count; ++index) {
-    nvk_cudnn_graph_node_view node;
-    cudnnStatus_t status = nvk_cudnn_plan_get_node(plan, index, &node);
-    if (status != CUDNN_STATUS_SUCCESS) {
-      free(bindings);
-      return status;
-    }
+    nvk_cudnn_graph_node_view node = view->nodes[index];
     for (size_t role = 0; role < NVK_CUDNN_GRAPH_TENSOR_ROLES; ++role) {
-      status = append_tensor(bindings, &count, capacity,
-                             nvk_cudnn_graph_tensor_at(&node, role));
+      cudnnStatus_t status = append_tensor(
+          bindings, &count, capacity, nvk_cudnn_graph_tensor_at(&node, role));
       if (status != CUDNN_STATUS_SUCCESS) {
         free(bindings);
         return status;
@@ -1894,61 +1897,58 @@ static void destroy_prepared_node(prepared_graph_node *prepared)
   memset(prepared, 0, sizeof(*prepared));
 }
 
-static cudnnStatus_t prepare_graph_modules(cudnnBackendDescriptor_t plan,
-                                          const nvk_cudnn_graph_plan_view *view,
+static cudnnStatus_t prepare_graph_modules(const nvk_cudnn_graph_plan_view *view,
                                           cudnnHandle_t handle,
                                           cublasHandle_t *blas_out)
 {
   bool needs_blas = false;
   for (size_t index = 0; index < view->node_count; ++index) {
-    nvk_cudnn_graph_node_view node;
-    cudnnStatus_t status = nvk_cudnn_plan_get_node(plan, index, &node);
-    if (status != CUDNN_STATUS_SUCCESS)
-      return status;
-    if (node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE) {
+    const nvk_cudnn_graph_node_view *node = &view->nodes[index];
+    cudnnStatus_t status;
+    if (node->op_kind == NVK_CUDNN_GRAPH_BATCHNORM_INFERENCE) {
       status = nvk_cudnn_graph_batchnorm_prepare(handle);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
-    if (node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING ||
-        node.op_kind == NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD) {
+    if (node->op_kind == NVK_CUDNN_GRAPH_BATCHNORM_TRAINING ||
+        node->op_kind == NVK_CUDNN_GRAPH_BATCHNORM_BACKWARD) {
       status = nvk_cudnn_batchnorm_training_prepare(handle);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
-    if (node.op_kind == NVK_CUDNN_GRAPH_SDPA_BACKWARD) {
-      status = nvk_cudnn_graph_sdpa_backward_prepare(handle, node.sdpa_bias.present,
-                                                    node.sdpa_dbias.present, node.sdpa_dsink.present);
+    if (node->op_kind == NVK_CUDNN_GRAPH_SDPA_BACKWARD) {
+      status = nvk_cudnn_graph_sdpa_backward_prepare(handle, node->sdpa_bias.present,
+                                                    node->sdpa_dbias.present, node->sdpa_dsink.present);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
-    if (node.op_kind == NVK_CUDNN_GRAPH_SDPA_FORWARD) {
+    if (node->op_kind == NVK_CUDNN_GRAPH_SDPA_FORWARD) {
       status = nvk_cudnn_graph_sdpa_forward_prepare(
-          handle, node.sdpa_bias.present, node.sdpa_sink.present);
+          handle, node->sdpa_bias.present, node->sdpa_sink.present);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
-    if (node.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD) {
+    if (node->op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD) {
       status = nvk_cudnn_graph_norm_forward_prepare(handle);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
-    if (node.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD) {
+    if (node->op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD) {
       status = nvk_cudnn_graph_norm_backward_prepare(handle);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
-    if (node.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_FORWARD ||
-        node.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD) {
-      cudnnDataType_t type = node.op_kind == NVK_CUDNN_GRAPH_RESAMPLE_FORWARD
-          ? node.x.data_type : node.dx.data_type;
-      status = nvk_cudnn_graph_resample_prepare(handle, type, node.resample.spatial_rank == 3);
+    if (node->op_kind == NVK_CUDNN_GRAPH_RESAMPLE_FORWARD ||
+        node->op_kind == NVK_CUDNN_GRAPH_RESAMPLE_BACKWARD) {
+      cudnnDataType_t type = node->op_kind == NVK_CUDNN_GRAPH_RESAMPLE_FORWARD
+          ? node->x.data_type : node->dx.data_type;
+      status = nvk_cudnn_graph_resample_prepare(handle, type, node->resample.spatial_rank == 3);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
     }
-    if (node.op_kind == NVK_CUDNN_GRAPH_MATMUL)
+    if (node->op_kind == NVK_CUDNN_GRAPH_MATMUL)
       needs_blas = true;
-    if (node.op_kind == NVK_CUDNN_GRAPH_REDUCTION) {
+    if (node->op_kind == NVK_CUDNN_GRAPH_REDUCTION) {
       status = nvk_cudnn_reduce_graph_prepare(handle);
       if (status != CUDNN_STATUS_SUCCESS)
         return status;
@@ -2202,6 +2202,28 @@ static cudnnStatus_t execute_node(cudnnHandle_t handle,
   }
 }
 
+static cudnnStatus_t get_graph_execution_view(
+    cudnnHandle_t handle, cudnnBackendDescriptor_t plan,
+    cudnnBackendDescriptor_t variant_pack, bool require_bindings,
+    nvk_cudnn_graph_plan_view *view, graph_variant_pack *pack)
+{
+  cudnnStatus_t status = nvk_cudnn_plan_validate_handle(plan, handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  struct cudnnBackendDescriptorStruct *pack_entry = NULL;
+  status = read_variant_pack(variant_pack, pack, &pack_entry);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (require_bindings && !pack->has_bindings)
+    return CUDNN_STATUS_BAD_PARAM;
+  status = nvk_cudnn_plan_get_view(plan, &pack->overrides, view);
+  if (status == CUDNN_STATUS_SUCCESS && pack_entry->context != view->context) {
+    nvk_cudnn_plan_release_view(view);
+    return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+  }
+  return status;
+}
+
 static cudnnStatus_t nvk_cudnn_get_execution_plan_workspace_size_impl(
     cudnnHandle_t handle, cudnnBackendDescriptor_t execution_plan,
     cudnnBackendDescriptor_t variant_pack, size_t *workspace_size_out)
@@ -2210,35 +2232,23 @@ static cudnnStatus_t nvk_cudnn_get_execution_plan_workspace_size_impl(
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
   *workspace_size_out = 0;
   nvk_cudnn_graph_plan_view view;
-  cudnnStatus_t status = nvk_cudnn_plan_get_view(execution_plan, &view);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  status = nvk_cudnn_plan_validate_handle(execution_plan, handle);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  cudaStream_t stream = NULL;
-  status = cudnnGetStream(handle, &stream);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
   graph_variant_pack pack;
-  struct cudnnBackendDescriptorStruct *pack_entry = NULL;
-  status = read_variant_pack(variant_pack, &pack, &pack_entry);
+  cudnnStatus_t status = get_graph_execution_view(
+      handle, execution_plan, variant_pack, false, &view, &pack);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  if (pack_entry->context != view.context)
-    return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
-  graph_tensor_binding *bindings = NULL;
-  size_t binding_count = 0;
-  status = collect_bindings(execution_plan, &view, &bindings,
-                            &binding_count);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  status = validate_uid_coverage(bindings, binding_count, &pack);
-  free(bindings);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  *workspace_size_out = view.workspace_size;
-  return CUDNN_STATUS_SUCCESS;
+  if (pack.has_bindings) {
+    graph_tensor_binding *bindings = NULL;
+    size_t binding_count = 0;
+    status = collect_bindings(&view, &bindings, &binding_count);
+    if (status == CUDNN_STATUS_SUCCESS)
+      status = validate_uid_coverage(bindings, binding_count, &pack);
+    free(bindings);
+  }
+  if (status == CUDNN_STATUS_SUCCESS)
+    *workspace_size_out = view.workspace_size;
+  nvk_cudnn_plan_release_view(&view);
+  return status;
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetExecutionPlanWorkspaceSize(
@@ -2252,66 +2262,40 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnGetExecutionPlanWorkspaceSize(
   return status;
 }
 
-static cudnnStatus_t nvk_cudnn_backend_execute_impl(
-    cudnnHandle_t handle, cudnnBackendDescriptor_t execution_plan,
-    cudnnBackendDescriptor_t variant_pack, bool modules_prepared,
+static cudnnStatus_t execute_graph_view(
+    cudnnHandle_t handle, const nvk_cudnn_graph_plan_view *view,
+    const graph_variant_pack *pack, cudaStream_t stream, bool modules_prepared,
     cublasHandle_t prepared_blas)
 {
-  nvk_cudnn_graph_plan_view view;
-  cudnnStatus_t status = nvk_cudnn_plan_get_view(execution_plan, &view);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  status = nvk_cudnn_plan_validate_handle(execution_plan, handle);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-
-  cudaStream_t stream = NULL;
-  status = cudnnGetStream(handle, &stream);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  CUcontext current_context = NULL;
-  CUresult driver_result = cuCtxGetCurrent(&current_context);
-  if (driver_result != CUDA_SUCCESS || current_context != view.context)
-    return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
-
-  graph_variant_pack pack;
-  struct cudnnBackendDescriptorStruct *pack_entry = NULL;
-  status = read_variant_pack(variant_pack, &pack, &pack_entry);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  if (pack_entry->context != view.context)
-    return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
-
   graph_tensor_binding *bindings = NULL;
   size_t binding_count = 0;
-  status = collect_bindings(execution_plan, &view, &bindings,
-                            &binding_count);
+  cudnnStatus_t status = collect_bindings(view, &bindings, &binding_count);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  status = validate_uid_coverage(bindings, binding_count, &pack);
+  status = validate_uid_coverage(bindings, binding_count, pack);
   if (status != CUDNN_STATUS_SUCCESS) {
     free(bindings);
     return status;
   }
 
-  if (view.workspace_size != 0 &&
-      (!pack.has_workspace || !pack.workspace)) {
+  if (view->workspace_size != 0 &&
+      (!pack->has_workspace || !pack->workspace)) {
     free(bindings);
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
   }
-  status = bind_and_validate_tensors(bindings, binding_count, &pack,
-                                     pack.workspace, view.workspace_size,
-                                     view.context);
+  status = bind_and_validate_tensors(bindings, binding_count, pack,
+                                     pack->workspace, view->workspace_size,
+                                     view->context);
   if (status != CUDNN_STATUS_SUCCESS) {
     free(bindings);
     return status;
   }
 
-  if (view.node_count > SIZE_MAX / sizeof(prepared_graph_node)) {
+  if (view->node_count > SIZE_MAX / sizeof(prepared_graph_node)) {
     free(bindings);
     return CUDNN_STATUS_NOT_SUPPORTED;
   }
-  prepared_graph_node *prepared = calloc(view.node_count, sizeof(*prepared));
+  prepared_graph_node *prepared = calloc(view->node_count, sizeof(*prepared));
   if (!prepared) {
     free(bindings);
     return CUDNN_STATUS_INTERNAL_ERROR_HOST_ALLOCATION_FAILED;
@@ -2319,22 +2303,19 @@ static cudnnStatus_t nvk_cudnn_backend_execute_impl(
 
   cublasHandle_t blas = prepared_blas;
   if (!modules_prepared) {
-    status = prepare_graph_modules(execution_plan, &view, handle, &blas);
+    status = prepare_graph_modules(view, handle, &blas);
     if (status != CUDNN_STATUS_SUCCESS)
       goto cleanup;
   }
-  for (size_t index = 0; index < view.node_count; ++index) {
-    nvk_cudnn_graph_node_view node;
-    status = nvk_cudnn_plan_get_node(execution_plan, index, &node);
+  for (size_t index = 0; index < view->node_count; ++index) {
+    const nvk_cudnn_graph_node_view *node = &view->nodes[index];
+    status = prepare_node(handle, node, &prepared[index]);
     if (status != CUDNN_STATUS_SUCCESS)
       goto cleanup;
-    status = prepare_node(handle, &node, &prepared[index]);
-    if (status != CUDNN_STATUS_SUCCESS)
-      goto cleanup;
-    if (node.epsilon.present) {
-      float epsilon = resolve_host_scalar(bindings, binding_count, &node.epsilon);
-      float momentum = node.momentum.present
-          ? resolve_host_scalar(bindings, binding_count, &node.momentum) : 0.0f;
+    if (node->epsilon.present) {
+      float epsilon = resolve_host_scalar(bindings, binding_count, &node->epsilon);
+      float momentum = node->momentum.present
+          ? resolve_host_scalar(bindings, binding_count, &node->momentum) : 0.0f;
       if (!(epsilon >= 0.0f) || !isfinite(epsilon) ||
           !(momentum >= 0.0f && momentum <= 1.0f)) {
         status = CUDNN_STATUS_BAD_PARAM;
@@ -2343,60 +2324,57 @@ static cudnnStatus_t nvk_cudnn_backend_execute_impl(
       prepared[index].epsilon = epsilon;
       prepared[index].momentum = momentum;
     }
-    if (node.op_kind == NVK_CUDNN_GRAPH_SDPA_BACKWARD) {
+    if (node->op_kind == NVK_CUDNN_GRAPH_SDPA_BACKWARD) {
       nvk_cudnn_sdpa_backward_sink_params *arguments = &prepared[index].sdpa_backward;
-      status = prepare_sdpa_backward_arguments(&node, bindings, binding_count,
+      status = prepare_sdpa_backward_arguments(node, bindings, binding_count,
                                                 &arguments->base);
       if (status != CUDNN_STATUS_SUCCESS)
         goto cleanup;
-      if (node.sdpa_dsink.present) {
-        arguments->sink_address = (uintptr_t)resolve_tensor(bindings, binding_count, &node.sdpa_sink);
-        arguments->sink_head_stride = (uint64_t)node.sdpa_sink.strides[1];
-        arguments->dsink_address = (uintptr_t)resolve_tensor(bindings, binding_count, &node.sdpa_dsink);
-        arguments->dsink_head_stride = (uint64_t)node.sdpa_dsink.strides[1];
+      if (node->sdpa_dsink.present) {
+        arguments->sink_address = (uintptr_t)resolve_tensor(bindings, binding_count, &node->sdpa_sink);
+        arguments->sink_head_stride = (uint64_t)node->sdpa_sink.strides[1];
+        arguments->dsink_address = (uintptr_t)resolve_tensor(bindings, binding_count, &node->sdpa_dsink);
+        arguments->dsink_head_stride = (uint64_t)node->sdpa_dsink.strides[1];
         /* The explicit Frontend Composite graph reduces a positive product.
          * The native backward descriptor returns the softmax VJP. */
-        arguments->dsink_scale = node.sdpa_composite_one.present ? 1.0f : -1.0f;
+        arguments->dsink_scale = node->sdpa_composite_one.present ? 1.0f : -1.0f;
       }
     }
-    if (node.op_kind == NVK_CUDNN_GRAPH_SDPA_FORWARD) {
+    if (node->op_kind == NVK_CUDNN_GRAPH_SDPA_FORWARD) {
       nvk_cudnn_sdpa_forward_sink_params *arguments = &prepared[index].sdpa_forward;
-      status = prepare_sdpa_arguments(&node, bindings, binding_count, &arguments->base.base);
+      status = prepare_sdpa_arguments(node, bindings, binding_count, &arguments->base.base);
       if (status != CUDNN_STATUS_SUCCESS)
         goto cleanup;
-      prepare_sdpa_bias(&node.sdpa_bias, bindings, binding_count, &arguments->base.bias);
-      arguments->sink_address = (uintptr_t)resolve_tensor(bindings, binding_count, &node.sdpa_sink);
-      arguments->sink_head_stride = (uint64_t)node.sdpa_sink.strides[1];
+      prepare_sdpa_bias(&node->sdpa_bias, bindings, binding_count, &arguments->base.bias);
+      arguments->sink_address = (uintptr_t)resolve_tensor(bindings, binding_count, &node->sdpa_sink);
+      arguments->sink_head_stride = (uint64_t)node->sdpa_sink.strides[1];
     }
-    if (node.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD) {
+    if (node->op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_FORWARD) {
       status = prepare_norm_forward_arguments(
-          &node, bindings, binding_count, &prepared[index].norm_forward);
+          node, bindings, binding_count, &prepared[index].norm_forward);
       if (status != CUDNN_STATUS_SUCCESS)
         goto cleanup;
       prepared[index].norm_forward.epsilon =
           (float)prepared[index].epsilon;
     }
-    if (node.op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD) {
+    if (node->op_kind == NVK_CUDNN_GRAPH_FEATURE_NORM_BACKWARD) {
       status = prepare_norm_backward_arguments(
-          &node, bindings, binding_count, &prepared[index].norm_backward);
+          node, bindings, binding_count, &prepared[index].norm_backward);
       if (status != CUDNN_STATUS_SUCCESS)
         goto cleanup;
     }
   }
 
-  for (size_t index = 0; index < view.node_count; ++index) {
-    nvk_cudnn_graph_node_view node;
-    status = nvk_cudnn_plan_get_node(execution_plan, index, &node);
-    if (status != CUDNN_STATUS_SUCCESS)
-      goto cleanup;
-    status = execute_node(handle, &node, &prepared[index], bindings,
+  for (size_t index = 0; index < view->node_count; ++index) {
+    const nvk_cudnn_graph_node_view *node = &view->nodes[index];
+    status = execute_node(handle, node, &prepared[index], bindings,
                           binding_count, stream, blas);
     if (status != CUDNN_STATUS_SUCCESS)
       goto cleanup;
   }
 
 cleanup:
-  for (size_t index = 0; index < view.node_count; ++index)
+  for (size_t index = 0; index < view->node_count; ++index)
     destroy_prepared_node(&prepared[index]);
   free(prepared);
   free(bindings);
@@ -2408,8 +2386,17 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBackendExecute(
     cudnnBackendDescriptor_t variant_pack)
 {
   NVK_CUDNN_API_GUARD();
-  cudnnStatus_t status = nvk_cudnn_backend_execute_impl(
-      handle, execution_plan, variant_pack, false, NULL);
+  nvk_cudnn_graph_plan_view view;
+  graph_variant_pack pack;
+  cudnnStatus_t status = get_graph_execution_view(
+      handle, execution_plan, variant_pack, true, &view, &pack);
+  if (status == CUDNN_STATUS_SUCCESS) {
+    cudaStream_t stream = NULL;
+    status = cudnnGetStream(handle, &stream);
+    if (status == CUDNN_STATUS_SUCCESS)
+      status = execute_graph_view(handle, &view, &pack, stream, false, NULL);
+    nvk_cudnn_plan_release_view(&view);
+  }
   nvk_cudnn_error_record(status, "cudnnBackendExecute", NULL);
   return status;
 }
@@ -2469,8 +2456,8 @@ static cudnnStatus_t get_plan_graph_retention(
 }
 
 static cudnnStatus_t capture_graph_plan(
-    cudnnHandle_t handle, cudnnBackendDescriptor_t plan,
-    cudnnBackendDescriptor_t pack, const nvk_cudnn_graph_plan_view *view,
+    cudnnHandle_t handle, const nvk_cudnn_graph_plan_view *view,
+    const graph_variant_pack *pack,
     cudaStream_t stream, CUgraph *captured)
 {
   CUstream temporary = NULL;
@@ -2491,12 +2478,13 @@ static cudnnStatus_t capture_graph_plan(
   /* Resolve modules before entering capture. The execution path validates
    * the variant pack and all node arguments before recording work. */
   cublasHandle_t blas = NULL;
-  status = prepare_graph_modules(plan, view, handle, &blas);
+  status = prepare_graph_modules(view, handle, &blas);
   if (status == CUDNN_STATUS_SUCCESS) {
     CUresult result = cuStreamBeginCapture_v2(capture_stream, CU_STREAM_CAPTURE_MODE_RELAXED);
     status = graph_driver_status(result);
     if (status == CUDNN_STATUS_SUCCESS) {
-      status = nvk_cudnn_backend_execute_impl(handle, plan, pack, true, blas);
+      status = execute_graph_view(handle, view, pack, (cudaStream_t)capture_stream,
+                                  true, blas);
       result = cuStreamEndCapture(capture_stream, captured);
       if (status == CUDNN_STATUS_SUCCESS)
         status = graph_driver_status(result);
@@ -2522,27 +2510,15 @@ static cudnnStatus_t populate_or_update_cuda_graph(
   if (!graph_handle)
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
 
-  nvk_cudnn_graph_plan_view view;
-  cudnnStatus_t status = nvk_cudnn_plan_get_view(execution_plan, &view);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-  status = nvk_cudnn_plan_validate_handle(execution_plan, handle);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
-
   CUresult driver_result = nvk_cuda_graph_validate_replace(
       (CUgraph)graph_handle, update_existing, execution_plan);
   if (driver_result != CUDA_SUCCESS)
     return graph_driver_status(driver_result);
 
   cudaStream_t stream = NULL;
-  status = cudnnGetStream(handle, &stream);
+  cudnnStatus_t status = cudnnGetStream(handle, &stream);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  CUcontext current_context = NULL;
-  driver_result = cuCtxGetCurrent(&current_context);
-  if (driver_result != CUDA_SUCCESS || current_context != view.context)
-    return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
 
   CUstreamCaptureStatus capture_status = CU_STREAM_CAPTURE_STATUS_NONE;
   driver_result = cuStreamGetCaptureInfo_v2(
@@ -2560,8 +2536,15 @@ static cudnnStatus_t populate_or_update_cuda_graph(
                     ? (void *)execution_plan
                     : NULL;
 
+  nvk_cudnn_graph_plan_view view;
+  graph_variant_pack pack;
+  status = get_graph_execution_view(
+      handle, execution_plan, variant_pack, true, &view, &pack);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
   CUgraph captured = NULL;
-  status = capture_graph_plan(handle, execution_plan, variant_pack, &view, stream, &captured);
+  status = capture_graph_plan(handle, &view, &pack, stream, &captured);
+  nvk_cudnn_plan_release_view(&view);
   if (status != CUDNN_STATUS_SUCCESS) {
     if (captured)
       (void)cuGraphDestroy(captured);

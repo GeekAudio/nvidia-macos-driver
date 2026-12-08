@@ -141,6 +141,10 @@ DNN_SOURCES += cudnn_subquadratic_ops.c cudnn_b2b_causal_conv1d_fwd.c
 DNN_SOURCES += cudnn_fft_causal_conv1d_fwd.c
 DNN_SOURCES += cudnn_fft_causal_conv1d_bwd.c cudnn_legacy_fusedops.c
 DNN_SOURCES += cudnn_longfft_causal_conv1d.c
+DNN_SOURCES += cudnn_shape_override_bridge.cpp
+DNN_C_SOURCES = $(filter %.c,$(DNN_SOURCES))
+DNN_CPP_SOURCES = $(filter %.cpp,$(DNN_SOURCES))
+DNN_OBJECTS = $(addprefix $(OUT)/,$(patsubst %.c,%.o,$(DNN_C_SOURCES)) $(patsubst %.cpp,%.o,$(DNN_CPP_SOURCES)))
 DNN_HEADERS = include/cudnn.h include/cudnn_backend.h include/cudnn_graph.h include/cublas_v2.h include/library_types.h cudnn_backend_internal.h cudnn_error_internal.h cudnn_graph_plan.h cudnn_reduce_internal.h cudnn_matmul_internal.h cudnn_pointwise_internal.h cudnn_pooling_internal.h kernels/cudnn/pointwise_abi.h kernels/cudnn/batchnorm_inference_f32_abi.h kernels/cudnn/batchnorm_training_f32_abi.h kernels/cudnn/batchnorm_graph_f32_abi.h kernels/cudnn/norm_forward_abi.h kernels/cudnn/tensor_fill_f32_abi.h kernels/cudnn/tensor_update_f32_abi.h kernels/cudnn/op_tensor_f32_abi.h kernels/cudnn/sdpa_forward_abi.h kernels/cudnn/sdpa_backward_abi.h kernels/cudnn/norm_backward_abi.h kernels/cudnn/activation_f32_abi.h kernels/cudnn/pooling_f32_abi.h
 DNN_HEADERS += kernels/cudnn/transform_tensor_abi.h kernels/cudnn/lrn_f32_abi.h kernels/cudnn/divnorm_f32_abi.h kernels/cudnn/reduce_f32_abi.h
 DNN_HEADERS += kernels/cudnn/conv2d_backward_fft_f32_abi.h
@@ -163,6 +167,8 @@ DNN_HEADERS += kernels/cudnn/rnn_lstm_f32_abi.h
 DNN_HEADERS += kernels/cudnn/rnn_tanh_f32_abi.h
 DNN_HEADERS += include/nvrtc.h kernels/cudnn/rnn_dynamic_tanh_f32_abi.h
 DNN_HEADERS += cudnn_rnn_tanh_training_internal.h kernels/cudnn/rnn_tanh_training_f32_abi.h
+DNN_HEADERS += include/cuda_runtime_api.h cuda_subset.h kernels/cudnn/conv2d_f32_abi.h
+DNN_HEADERS += kernels/cudnn/conv3d_abi.h kernels/cudnn/conv_bias_abi.h kernels/cudnn/softmax_f32_abi.h
 DNN_HEADERS += kernels/cudnn/rnn_lstm_training_f32_abi.h kernels/cudnn/rnn_lstm_backward_f32_abi.h
 DNN_HEADERS += cudnn_reorder_internal.h
 DNN_HEADERS += include/cudnn_subquadratic_ops.h kernels/cudnn/causal_conv1d_f32_abi.h
@@ -326,10 +332,16 @@ $(BLASLT): Makefile cublaslt_desc.c cublaslt_matmul.c cublaslt_internal.h cublas
 $(OUT)/libcublasLt.dylib: $(BLASLT)
 	ln -sfn libcublasLt_nvk.dylib "$@"
 
-$(DNN): $(FFT) $(DNN_BACKWARD_FFT_KERNEL) Makefile $(DNN_SOURCES) $(DNN_HEADERS) include/cuda_runtime_api.h kernels/cudnn/conv2d_f32_abi.h kernels/cudnn/conv3d_abi.h kernels/cudnn/conv_bias_abi.h kernels/cudnn/softmax_f32_abi.h kernels/cudnn/activation_f32_abi.h cuda_subset.h $(BLAS) $(RUNTIME) $(LIB) $(NVRTC)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
+$(OUT)/cudnn_%.o: cudnn_%.c Makefile $(DNN_HEADERS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -c "$<" -o "$@"
+
+$(OUT)/cudnn_%.o: cudnn_%.cpp Makefile $(DNN_HEADERS) | $(OUT)
+	$(CXX) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c++17 $(WARNINGS) -c "$<" -o "$@"
+
+$(DNN): $(FFT) $(DNN_BACKWARD_FFT_KERNEL) $(DNN_OBJECTS) $(BLAS) $(RUNTIME) $(LIB) $(NVRTC)
+	$(CXX) $(CPPFLAGS) $(CFLAGS) -Iinclude $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcudnn_nvk.dylib '-Wl,-exported_symbol,_cudnn*' \
-	    $(DNN_SOURCES) $(LOCAL_LINK) -lcufft_nvk -lcublas_nvk -lnvrtc_nvk -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
+	    $(DNN_OBJECTS) $(LOCAL_LINK) -lcufft_nvk -lcublas_nvk -lnvrtc_nvk -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
 $(FFT): Makefile cufft_api.c cufft_rank3_internal.c cufft_rank3_internal.h cufft_estimate_internal.c cufft_estimate_internal.h kernels/cufft/fft32_abi.h kernels/cufft/fft64_abi.h kernels/cufft/fft_embedded_abi.h include/cufft.h include/cufftXt.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
@@ -1793,6 +1805,15 @@ test-cudnn-frontend: $(DNN) $(RUNTIME) $(DNN_KERNEL) $(DNN_BACKWARD_KERNEL) $(DN
 	$(CXX) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -std=c++17 $(CUDNN_FRONTEND_CPPFLAGS) tests/cudnn_frontend.cpp \
 	    $(LOCAL_LINK) -lcudnn_nvk -lcudart_nvk $(LDFLAGS) -o "$(OUT)/cudnn_frontend"
 	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" NVK_CUDNN_CONV3D_CUBIN="$(abspath $(DNN_CONV3D_KERNEL))" NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" NVK_CUDNN_BATCHNORM_GRAPH_CUBIN="$(abspath $(DNN_BATCHNORM_GRAPH_KERNEL))" NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" NVK_CUDNN_RESAMPLE_CUBIN="$(abspath $(DNN_RESAMPLE_KERNEL))" NVK_CUDNN_RESAMPLE3D_CUBIN="$(abspath $(DNN_RESAMPLE3D_KERNEL))" NVK_CUDNN_REDUCE_CUBIN="$(abspath $(DNN_REDUCE_KERNEL))" "$(OUT)/cudnn_frontend"
+
+.PHONY: test-cudnn-dynamic-shape
+test-cudnn-dynamic-shape: $(OUT)/cudnn_dynamic_shape $(BLAS_KERNEL) $(DNN_KERNEL) $(DNN_POINTWISE_KERNEL)
+	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" \
+	    NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" "$(OUT)/cudnn_dynamic_shape"
+
+$(OUT)/cudnn_dynamic_shape: tests/cudnn_dynamic_shape.cpp $(DNN) $(RUNTIME)
+	$(CXX) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -std=c++17 $(CUDNN_FRONTEND_CPPFLAGS) "$<" \
+	    $(LOCAL_LINK) -lcudnn_nvk -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
 # Requires the official NVIDIA cuDNN Frontend, cuDNN and CUDA headers via CUDNN_FRONTEND_CPPFLAGS.
 test-cudnn-norm-frontend: $(DNN) $(RUNTIME) $(DNN_NORM_KERNEL) tests/cudnn_norm_frontend.cpp tests/cudnn_test_float16.h $(DNN_HEADERS)

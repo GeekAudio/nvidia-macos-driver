@@ -10,8 +10,44 @@
 #include "kernels/cudnn/softmax_f32_abi.h"
 
 #include <pthread.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
+
+#define NVK_CUDNN_SHAPE_OVERRIDE_MAX_RANK 5
+
+typedef struct nvk_cudnn_shape_row {
+  int rank;
+  int64_t values[NVK_CUDNN_SHAPE_OVERRIDE_MAX_RANK];
+} nvk_cudnn_shape_row;
+
+typedef struct nvk_cudnn_shape_overrides {
+  size_t count;
+  const int64_t *uids;
+  const nvk_cudnn_shape_row *shapes;
+  const nvk_cudnn_shape_row *strides;
+} nvk_cudnn_shape_overrides;
+
+/* Private storage for the Frontend vector-of-vectors attributes. The rows
+ * follow this aligned header in the same allocation. These opaque attributes
+ * are write-only through cudnnBackendGetAttribute(). */
+typedef struct nvk_cudnn_shape_override_storage {
+  size_t count;
+  max_align_t row_alignment;
+} nvk_cudnn_shape_override_storage;
+
+static inline nvk_cudnn_shape_row *nvk_cudnn_shape_override_rows(
+    nvk_cudnn_shape_override_storage *storage)
+{
+  return (nvk_cudnn_shape_row *)((unsigned char *)storage + sizeof(*storage));
+}
+
+static inline const nvk_cudnn_shape_row *nvk_cudnn_shape_override_rows_const(
+    const nvk_cudnn_shape_override_storage *storage)
+{
+  return (const nvk_cudnn_shape_row *)((const unsigned char *)storage +
+                                       sizeof(*storage));
+}
 
 typedef struct nvk_cudnn_backend_attribute {
   cudnnBackendAttributeName_t name;
@@ -52,6 +88,18 @@ cudnnStatus_t nvk_cudnn_backend_get_attribute_data(
     cudnnBackendAttributeName_t attribute_name,
     cudnnBackendAttributeType_t attribute_type, const void **values_out,
     int64_t *count_out);
+cudnnStatus_t nvk_cudnn_backend_get_shape_overrides(
+    cudnnBackendDescriptor_t pack, nvk_cudnn_shape_overrides *out);
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+cudnnStatus_t nvk_cudnn_snapshot_shape_rows(
+    const void *frontend_vector_address, void **storage_out,
+    size_t *row_count_out);
+#ifdef __cplusplus
+}
+#endif
 cudnnStatus_t nvk_cudnn_backend_create_internal(
     cudnnBackendDescriptorType_t descriptor_type,
     cudnnBackendDescriptor_t *descriptor_out);

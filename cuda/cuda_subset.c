@@ -19,6 +19,7 @@
 #include "ptx_loader.h"
 #include "module_image_internal.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -5917,9 +5918,12 @@ unsigned nvk_cuda_module_sm(void)
     return sm ? sm : 86;
 }
 
-CUresult cuModuleLoad(CUmodule *module, const char *path)
+static CUresult load_module_file(CUmodule *module, const char *path,
+                                 unsigned char *digest)
 {
     NVK_CUDA_DRIVER_GUARD();
+    _Static_assert(NVK_CUDA_MODULE_SHA256_SIZE == CC_SHA256_DIGEST_LENGTH,
+                   "CUDA module digest size");
     uint8_t *image = NULL;
     size_t image_size = 0;
     CUresult init_result = require_initialized();
@@ -5932,7 +5936,8 @@ CUresult cuModuleLoad(CUmodule *module, const char *path)
         return context_result;
 
     CUresult result = read_module_image_file(path, &image, &image_size);
-    if (result == CUDA_ERROR_INVALID_IMAGE) {
+    bool compiled_ptx = result == CUDA_ERROR_INVALID_IMAGE;
+    if (compiled_ptx) {
         char error[512] = {0};
         if (nvk_ptx_compile_file(path, nvk_cuda_module_sm(), &image, &image_size,
                                  error, sizeof(error)) != 0) {
@@ -5940,19 +5945,38 @@ CUresult cuModuleLoad(CUmodule *module, const char *path)
                 fprintf(stderr, "cuda_subset: PTX compilation failed: %s\n", error);
             return CUDA_ERROR_INVALID_IMAGE;
         }
-        result = nvkCuModuleLoadCubin(module, image, image_size);
-        free(image);
-        return result;
+        result = CUDA_SUCCESS;
     }
     if (result != CUDA_SUCCESS)
         return result;
 
-    if (read_u32_le(image) == CUDA_FATBIN_MAGIC)
+    unsigned char image_digest[NVK_CUDA_MODULE_SHA256_SIZE];
+    if (digest && (image_size > UINT32_MAX ||
+                   !CC_SHA256(image, (CC_LONG)image_size, image_digest))) {
+        free(image);
+        return CUDA_ERROR_INVALID_IMAGE;
+    }
+    if (!compiled_ptx && read_u32_le(image) == CUDA_FATBIN_MAGIC)
         result = nvk_cu_module_load_fatbin_file_data(module, image, image_size);
     else
         result = nvkCuModuleLoadCubin(module, image, image_size);
     free(image);
+    if (result == CUDA_SUCCESS && digest)
+        memcpy(digest, image_digest, sizeof(image_digest));
     return result;
+}
+
+CUresult cuModuleLoad(CUmodule *module, const char *path)
+{
+    return load_module_file(module, path, NULL);
+}
+
+CUresult nvkCuModuleLoadFileWithDigest(
+    CUmodule *module, const char *path, unsigned char digest[NVK_CUDA_MODULE_SHA256_SIZE])
+{
+    if (!digest)
+        return CUDA_ERROR_INVALID_VALUE;
+    return load_module_file(module, path, digest);
 }
 
 /* The NVK binary importer enumerates STB_GLOBAL functions. NVIDIA emits

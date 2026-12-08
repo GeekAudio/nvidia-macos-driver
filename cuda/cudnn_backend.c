@@ -470,11 +470,14 @@ static bool get_attribute_schema(cudnnBackendAttributeName_t name,
     schema->type = CUDNN_TYPE_INT64;
     break;
   case CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION:
-  case CUDNN_ATTR_KERNEL_CACHE_JSON_REPRESENTATION:
   case CUDNN_ATTR_DEVICEPROP_JSON_REPRESENTATION:
     schema->type = CUDNN_TYPE_CHAR;
     schema->minimum_count = 0;
     schema->maximum_count = INT64_MAX;
+    break;
+  case CUDNN_ATTR_KERNEL_CACHE_JSON_REPRESENTATION:
+    schema->type = CUDNN_TYPE_CHAR;
+    schema->maximum_count = 512;
     break;
   case CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS:
   case CUDNN_ATTR_VARIANT_PACK_OVERRIDE_UNIQUE_IDS:
@@ -1900,6 +1903,7 @@ static cudnnStatus_t backend_get_attribute_impl(
       engine_note_query ||
       attributeName == CUDNN_ATTR_ENGINECFG_WORKSPACE_SIZE ||
       attributeName == CUDNN_ATTR_ENGINECFG_SHARED_MEMORY_USED ||
+      attributeName == CUDNN_ATTR_KERNEL_CACHE_JSON_REPRESENTATION ||
       attributeName == CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE;
   if (graph_attribute) {
     count = (!arrayOfElements && !cache_query_input)

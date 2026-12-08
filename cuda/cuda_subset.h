@@ -1039,6 +1039,9 @@ CUresult cuLinkDestroy(CUlinkState state);
  * selector returns a compact allocation owned by the caller in image->storage. */
 struct nvk_fatbin_module_image;
 CUresult nvkCuModuleLoadCubin(CUmodule *module, const void *image, size_t image_size);
+#define NVK_CUDA_MODULE_SHA256_SIZE 32u
+CUresult nvkCuModuleLoadFileWithDigest(
+    CUmodule *module, const char *path, unsigned char digest[NVK_CUDA_MODULE_SHA256_SIZE]);
 CUresult nvkCuSelectFatbinImage(const void *wrapper, struct nvk_fatbin_module_image *image);
 CUresult nvkCuModuleLoadFatbinImage(CUmodule *module,
                                     const struct nvk_fatbin_module_image *image);

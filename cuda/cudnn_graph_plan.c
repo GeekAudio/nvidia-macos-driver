@@ -56,9 +56,12 @@ struct nvk_compiled_kernel_cache {
     nvk_compiled_graph *graph;
     CUcontext context;
     unsigned long long context_id;
+    bool dynamic;
+    bool pending_restore;
     unsigned kernel_mask;
     int64_t revision;
     int64_t entry_count;
+    unsigned char image_digest[NVK_CUDA_MODULE_SHA256_SIZE];
     nvk_cudnn_pointwise_kernel kernels[NVK_CUDNN_POINTWISE_KERNEL_COUNT];
 };
 
@@ -4785,6 +4788,143 @@ static cudnnStatus_t finalize_engine_heuristics(
     return CUDNN_STATUS_SUCCESS;
 }
 
+/* The value encodes a one-byte kernel ABI mask followed by the image SHA-256.
+   Keep the bit assignments stable within this cache format version. */
+static const char cache_json_key[] = "\"nvk-cudnn-kernel-cache-v1\"";
+static const char cache_hex[] = "0123456789abcdef";
+
+static bool cache_json_consume(const char **position, const char *end,
+                               const char *token)
+{
+    while (*position != end && **position && strchr(" \t\n\r", **position))
+        ++*position;
+    size_t length = strlen(token);
+    if ((size_t)(end - *position) < length || memcmp(*position, token, length))
+        return false;
+    *position += length;
+    return true;
+}
+
+static cudnnStatus_t parse_kernel_cache_json(
+    nvk_compiled_kernel_cache *cache, const char *json, size_t length)
+{
+    _Static_assert(NVK_CUDNN_POINTWISE_KERNEL_COUNT <= CHAR_BIT,
+                   "cache format stores one byte of kernel kinds");
+    if (!json || !length)
+        return CUDNN_STATUS_INVALID_VALUE;
+    const char *end = json + length;
+    if (end[-1] == '\0')
+        --end;
+    if (!cache_json_consume(&json, end, "{"))
+        return CUDNN_STATUS_INVALID_VALUE;
+    if (!cache_json_consume(&json, end, cache_json_key))
+        return CUDNN_STATUS_SERIALIZATION_VERSION_MISMATCH;
+    if (!cache_json_consume(&json, end, ":") ||
+        !cache_json_consume(&json, end, "\""))
+        return CUDNN_STATUS_INVALID_VALUE;
+
+    unsigned char record[1 + NVK_CUDA_MODULE_SHA256_SIZE];
+    if ((size_t)(end - json) < 2 * sizeof(record))
+        return CUDNN_STATUS_INVALID_VALUE;
+    for (size_t i = 0; i < sizeof(record); ++i) {
+        const char *high = memchr(cache_hex, *json++, 16);
+        const char *low = memchr(cache_hex, *json++, 16);
+        if (!high || !low)
+            return CUDNN_STATUS_INVALID_VALUE;
+        record[i] = (unsigned char)(((high - cache_hex) << 4) | (low - cache_hex));
+    }
+    if (json == end || *json++ != '"' || !cache_json_consume(&json, end, "}") ||
+        !cache_json_consume(&json, end, "") || json != end)
+        return CUDNN_STATUS_INVALID_VALUE;
+    const unsigned mask = record[0];
+    if (mask >= (1u << NVK_CUDNN_POINTWISE_KERNEL_COUNT))
+        return CUDNN_STATUS_SERIALIZATION_VERSION_MISMATCH;
+    if (!mask) {
+        for (size_t i = 1; i < sizeof(record); ++i)
+            if (record[i] != 0)
+                return CUDNN_STATUS_INVALID_VALUE;
+    }
+
+    cache->kernel_mask = mask;
+    cache->entry_count = __builtin_popcount(mask);
+    cache->pending_restore = mask != 0;
+    memcpy(cache->image_digest, record + 1, sizeof(cache->image_digest));
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t get_kernel_cache_json(
+    const nvk_compiled_kernel_cache *cache, int64_t *element_count, void *output)
+{
+    const int64_t capacity = *element_count;
+    char json[sizeof(cache_json_key) + 5 + 2 * (1 + NVK_CUDA_MODULE_SHA256_SIZE)];
+    char *cursor = json;
+    *cursor++ = '{';
+    memcpy(cursor, cache_json_key, sizeof(cache_json_key) - 1);
+    cursor += sizeof(cache_json_key) - 1;
+    *cursor++ = ':';
+    *cursor++ = '"';
+    *cursor++ = cache_hex[cache->kernel_mask >> 4];
+    *cursor++ = cache_hex[cache->kernel_mask & 15];
+    for (size_t i = 0; i < sizeof(cache->image_digest); ++i) {
+        unsigned char byte = cache->image_digest[i];
+        *cursor++ = cache_hex[byte >> 4];
+        *cursor++ = cache_hex[byte & 15];
+    }
+    *cursor++ = '"';
+    *cursor++ = '}';
+    *element_count = cursor - json;
+    if (!capacity)
+        return CUDNN_STATUS_SUCCESS;
+    if (!output)
+        return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+    if (capacity < *element_count)
+        return CUDNN_STATUS_BAD_PARAM_SIZE_INSUFFICIENT;
+    memcpy(output, json, (size_t)*element_count);
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t resolve_kernel_cache_mask(
+    unsigned mask, nvk_cudnn_pointwise_kernel kernels[])
+{
+    for (unsigned kind = 0; kind < NVK_CUDNN_POINTWISE_KERNEL_COUNT; ++kind) {
+        if (!(mask & (1u << kind)))
+            continue;
+        cudnnStatus_t status = nvk_cudnn_resolve_pointwise_kernel(
+            (nvk_cudnn_pointwise_kernel_kind)kind, &kernels[kind]);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+    }
+    return CUDNN_STATUS_SUCCESS;
+}
+
+static cudnnStatus_t bind_dynamic_kernel_cache(
+    nvk_compiled_kernel_cache *cache, CUcontext context)
+{
+    unsigned long long context_id = 0;
+    if (cuCtxGetId(context, &context_id) != CUDA_SUCCESS)
+        return CUDNN_STATUS_NOT_INITIALIZED;
+    if ((cache->context && cache->context != context) ||
+        (cache->context_id && cache->context_id != context_id))
+        return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+    if (cache->pending_restore) {
+        unsigned char digest[NVK_CUDA_MODULE_SHA256_SIZE];
+        cudnnStatus_t status = nvk_cudnn_pointwise_image_digest(digest);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        if (memcmp(digest, cache->image_digest, sizeof(digest)))
+            return CUDNN_STATUS_SERIALIZATION_VERSION_MISMATCH;
+        nvk_cudnn_pointwise_kernel kernels[NVK_CUDNN_POINTWISE_KERNEL_COUNT] = {0};
+        status = resolve_kernel_cache_mask(cache->kernel_mask, kernels);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        memcpy(cache->kernels, kernels, sizeof(kernels));
+        cache->pending_restore = false;
+    }
+    cache->context = context;
+    cache->context_id = context_id;
+    return CUDNN_STATUS_SUCCESS;
+}
+
 static cudnnStatus_t finalize_kernel_cache(
     cudnnBackendDescriptor_t descriptor,
     struct cudnnBackendDescriptorStruct *entry)
@@ -4794,42 +4934,44 @@ static cudnnStatus_t finalize_kernel_cache(
     cudnnStatus_t status = nvk_cudnn_backend_get_attribute_data(
         descriptor, CUDNN_ATTR_KERNEL_CACHE_JSON_REPRESENTATION,
         CUDNN_TYPE_CHAR, &json_values, &json_count);
-    if (status == CUDNN_STATUS_SUCCESS)
-        return CUDNN_STATUS_NOT_SUPPORTED;
-    if (status != CUDNN_STATUS_NOT_SUPPORTED &&
-        status != CUDNN_STATUS_BAD_PARAM)
+    const bool restore = status == CUDNN_STATUS_SUCCESS;
+    if (!restore && status != CUDNN_STATUS_NOT_SUPPORTED)
         return status;
 
     cudnnBackendDescriptor_t graph_descriptor = NULL;
+    nvk_compiled_graph *graph = NULL;
     status = get_one_descriptor(descriptor,
                                 CUDNN_ATTR_KERNEL_CACHE_OPERATION_GRAPH,
                                 &graph_descriptor);
-    if (status != CUDNN_STATUS_SUCCESS)
+    if (status == CUDNN_STATUS_SUCCESS) {
+        struct cudnnBackendDescriptorStruct *graph_entry = NULL;
+        status = nvk_cudnn_backend_lookup(
+            graph_descriptor, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, true,
+            &graph_entry);
+        if (status != CUDNN_STATUS_SUCCESS)
+            return status;
+        if (entry->context != graph_entry->context)
+            return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+        graph = graph_entry->implementation_data;
+        if (restore && (!graph || !graph->dynamic_shape_enabled))
+            return CUDNN_STATUS_BAD_PARAM;
+    } else if (!restore || status != CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED) {
         return status;
-    struct cudnnBackendDescriptorStruct *graph_entry = NULL;
-    status = nvk_cudnn_backend_lookup(
-        graph_descriptor, CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, true,
-        &graph_entry);
-    if (status != CUDNN_STATUS_SUCCESS)
-        return status;
-    if (entry->context != graph_entry->context)
-        return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
+    }
 
     nvk_compiled_kernel_cache *cache = calloc(1, sizeof(*cache));
     if (!cache)
         return CUDNN_STATUS_ALLOC_FAILED;
     cache->graph_descriptor = graph_descriptor;
-    cache->graph = graph_entry->implementation_data;
-    cache->context = graph_entry->context;
-    if (cache->graph && cache->graph->dynamic_shape_enabled &&
-        cuCtxGetId(cache->context, &cache->context_id) != CUDA_SUCCESS) {
-        free(cache);
-        return CUDNN_STATUS_NOT_INITIALIZED;
-    }
-
-    /* A standalone graph binds its prebuilt plan. A finalized score mask
-       subgraph has an empty cache and uses its enclosing SDPA plan. */
-    status = nvk_cudnn_backend_mark_finalized(descriptor);
+    cache->graph = graph;
+    cache->context = entry->context;
+    cache->dynamic = restore || (graph && graph->dynamic_shape_enabled);
+    status = restore ? parse_kernel_cache_json(cache, json_values, (size_t)json_count)
+                     : CUDNN_STATUS_SUCCESS;
+    if (status == CUDNN_STATUS_SUCCESS && cache->dynamic && cache->context)
+        status = bind_dynamic_kernel_cache(cache, cache->context);
+    if (status == CUDNN_STATUS_SUCCESS)
+        status = nvk_cudnn_backend_mark_finalized(descriptor);
     if (status != CUDNN_STATUS_SUCCESS) {
         free(cache);
         return status;
@@ -4839,20 +4981,16 @@ static cudnnStatus_t finalize_kernel_cache(
 }
 
 static cudnnStatus_t kernel_cache_check_graph(
-    const nvk_compiled_kernel_cache *cache,
+    nvk_compiled_kernel_cache *cache,
     cudnnBackendDescriptor_t graph_descriptor, const nvk_compiled_graph *graph)
 {
-    if (graph->context != cache->context)
+    if (cache->context && graph->context != cache->context)
         return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
-    if (!cache->context_id || !graph->dynamic_shape_enabled) {
+    if (!cache->dynamic || !graph->dynamic_shape_enabled) {
         return cache->graph_descriptor == graph_descriptor && cache->graph == graph
             ? CUDNN_STATUS_SUCCESS : CUDNN_STATUS_BAD_PARAM;
     }
-    unsigned long long context_id = 0;
-    if (cuCtxGetId(graph->context, &context_id) != CUDA_SUCCESS ||
-        context_id != cache->context_id)
-        return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
-    return CUDNN_STATUS_SUCCESS;
+    return bind_dynamic_kernel_cache(cache, graph->context);
 }
 
 static cudnnStatus_t prepare_kernel_cache_insertions(
@@ -4866,15 +5004,7 @@ static cudnnStatus_t prepare_kernel_cache_insertions(
     if (status != CUDNN_STATUS_SUCCESS)
         return status;
     *insertions = mask & ~cache->kernel_mask;
-    for (unsigned kind = 0; kind < NVK_CUDNN_POINTWISE_KERNEL_COUNT; ++kind) {
-        if (!(*insertions & (1u << kind)))
-            continue;
-        status = nvk_cudnn_resolve_pointwise_kernel(
-            (nvk_cudnn_pointwise_kernel_kind)kind, &kernels[kind]);
-        if (status != CUDNN_STATUS_SUCCESS)
-            return status;
-    }
-    return CUDNN_STATUS_SUCCESS;
+    return resolve_kernel_cache_mask(*insertions, kernels);
 }
 
 static cudnnStatus_t finalize_execution_plan(
@@ -4999,7 +5129,7 @@ static cudnnStatus_t finalize_execution_plan(
     plan->handle = handle;
     plan->context = context;
     plan->kernel_cache_descriptor = kernel_cache_descriptor;
-    plan->kernel_cache = cache && cache->context_id ? cache : NULL;
+    plan->kernel_cache = cache && cache->dynamic ? cache : NULL;
     plan->workspace_size = graph->workspace_size;
     plan->computed_count = graph->virtual_count;
     if (plan->computed_count) {
@@ -5078,6 +5208,9 @@ static cudnnStatus_t finalize_execution_plan(
     if (plan->kernel_cache)
         status = prepare_kernel_cache_insertions(
             plan->kernel_cache, graph, kernels, &insertions);
+    unsigned char image_digest[NVK_CUDA_MODULE_SHA256_SIZE];
+    if (status == CUDNN_STATUS_SUCCESS && insertions && !cache->kernel_mask)
+        status = nvk_cudnn_pointwise_image_digest(image_digest);
     if (status == CUDNN_STATUS_SUCCESS)
         status = nvk_cudnn_backend_mark_finalized(descriptor);
     if (status != CUDNN_STATUS_SUCCESS) {
@@ -5092,6 +5225,8 @@ static cudnnStatus_t finalize_execution_plan(
         ++cache->entry_count;
         ++cache->revision;
     }
+    if (insertions && !cache->kernel_mask)
+        memcpy(cache->image_digest, image_digest, sizeof(image_digest));
     if (plan->kernel_cache)
         cache->kernel_mask |= insertions;
     entry->implementation_data = plan;
@@ -5295,8 +5430,10 @@ cudnnStatus_t nvk_cudnn_graph_get_attribute(
         return CUDNN_STATUS_BAD_PARAM;
 
     if (attribute_name == CUDNN_ATTR_KERNEL_CACHE_REVISION ||
-        attribute_name == CUDNN_ATTR_KERNEL_CACHE_ENTRY_COUNT) {
-        if (attribute_type != CUDNN_TYPE_INT64)
+        attribute_name == CUDNN_ATTR_KERNEL_CACHE_ENTRY_COUNT ||
+        attribute_name == CUDNN_ATTR_KERNEL_CACHE_JSON_REPRESENTATION) {
+        const bool json = attribute_name == CUDNN_ATTR_KERNEL_CACHE_JSON_REPRESENTATION;
+        if (attribute_type != (json ? CUDNN_TYPE_CHAR : CUDNN_TYPE_INT64))
             return CUDNN_STATUS_BAD_PARAM_ATTRIBUTE_TYPE;
         struct cudnnBackendDescriptorStruct *entry = NULL;
         cudnnStatus_t status = nvk_cudnn_backend_lookup(
@@ -5306,6 +5443,8 @@ cudnnStatus_t nvk_cudnn_graph_get_attribute(
         const nvk_compiled_kernel_cache *cache = entry->implementation_data;
         if (!cache)
             return CUDNN_STATUS_BAD_PARAM_NOT_FINALIZED;
+        if (json)
+            return get_kernel_cache_json(cache, element_count, array_of_elements);
         if (requested_count) {
             if (!array_of_elements)
                 return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
@@ -5451,7 +5590,7 @@ cudnnStatus_t nvk_cudnn_graph_get_attribute(
             &config_entry);
         if (status != CUDNN_STATUS_SUCCESS)
             return status;
-        if (config_entry->context != cache->context)
+        if (cache->context && config_entry->context != cache->context)
             return CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH;
 
         cudnnBackendDescriptor_t engine = NULL;
@@ -5466,7 +5605,7 @@ cudnnStatus_t nvk_cudnn_graph_get_attribute(
             return status;
         *element_count = 0;
         status = kernel_cache_check_graph(cache, graph_descriptor, graph);
-        if (status != CUDNN_STATUS_SUCCESS || !cache->context_id)
+        if (status != CUDNN_STATUS_SUCCESS || !cache->dynamic)
             return status;
         unsigned mask;
         bool fully_cacheable;

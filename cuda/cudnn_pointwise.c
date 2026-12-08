@@ -18,6 +18,7 @@ struct PointwiseModuleCache {
   CUcontext context;
   unsigned long long context_id;
   CUmodule module;
+  unsigned char image_digest[NVK_CUDA_MODULE_SHA256_SIZE];
   CUfunction functions[NVK_CUDNN_POINTWISE_KERNEL_COUNT];
   uint32_t max_grid_x;
   struct PointwiseModuleCache *next;
@@ -177,7 +178,7 @@ static cudnnStatus_t ensure_kernel(struct PointwiseModuleCache **cache_out)
   struct PointwiseModuleCache *entry = calloc(1, sizeof(*entry));
   if (!entry)
     return CUDNN_STATUS_INTERNAL_ERROR_HOST_ALLOCATION_FAILED;
-  result = cuModuleLoad(&entry->module, path);
+  result = nvkCuModuleLoadFileWithDigest(&entry->module, path, entry->image_digest);
   if (result != CUDA_SUCCESS)
     goto module_load_failed;
   result = cuModuleGetFunction(&entry->functions[NVK_CUDNN_POINTWISE_DENSE_KERNEL], entry->module,
@@ -199,6 +200,16 @@ module_load_failed: {
   free(entry);
   return status;
 }
+}
+
+cudnnStatus_t nvk_cudnn_pointwise_image_digest(
+    unsigned char digest[NVK_CUDA_MODULE_SHA256_SIZE])
+{
+  struct PointwiseModuleCache *entry = NULL;
+  cudnnStatus_t status = ensure_kernel(&entry);
+  if (status == CUDNN_STATUS_SUCCESS)
+    memcpy(digest, entry->image_digest, sizeof(entry->image_digest));
+  return status;
 }
 
 static cudnnStatus_t load_packed_kernel(CUmodule module, const char *name,

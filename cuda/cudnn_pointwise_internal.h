@@ -24,6 +24,8 @@ typedef struct nvk_cudnn_pointwise_kernel {
 
 cudnnStatus_t nvk_cudnn_resolve_pointwise_kernel(
     nvk_cudnn_pointwise_kernel_kind kind, nvk_cudnn_pointwise_kernel *kernel);
+cudnnStatus_t nvk_cudnn_pointwise_image_digest(
+    unsigned char digest[NVK_CUDA_MODULE_SHA256_SIZE]);
 cudnnStatus_t nvk_cudnn_pointwise_execute(nvk_cudnn_pointwise_params *params,
                                         bool strided, cudaStream_t stream,
                                         const nvk_cudnn_pointwise_kernel *kernel);

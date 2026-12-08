@@ -283,6 +283,7 @@ $(LIB): Makefile $(DRIVER_SOURCES) $(ZSTD_SOURCES) $(ZSTD_HEADERS) driver_state_
 	$(CC) $(CPPFLAGS) -I"$(VULKAN_HEADERS)" $(CFLAGS) -std=c11 $(WARNINGS) -DZSTD_DISABLE_ASM \
 	    -dynamiclib -Wl,-install_name,@rpath/libcuda_nvk.dylib \
 	    '-Wl,-exported_symbol,_cu[A-Z]*' '-Wl,-exported_symbol,_nvkCuModuleLoadCubin' \
+	    '-Wl,-exported_symbol,_nvkCuModuleLoadFileWithDigest' \
 	    '-Wl,-exported_symbol,_nvkCuSelectFatbinImage' \
 	    '-Wl,-exported_symbol,_nvkCuModuleLoadFatbinImage' \
 	    '-Wl,-exported_symbol,_nvkCuMemsetPitched' \
@@ -1808,8 +1809,14 @@ test-cudnn-frontend: $(DNN) $(RUNTIME) $(DNN_KERNEL) $(DNN_BACKWARD_KERNEL) $(DN
 
 .PHONY: test-cudnn-dynamic-shape
 test-cudnn-dynamic-shape: $(OUT)/cudnn_dynamic_shape $(BLAS_KERNEL) $(DNN_KERNEL) $(DNN_POINTWISE_KERNEL)
-	NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" \
-	    NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))" "$(OUT)/cudnn_dynamic_shape"
+	@set -e; cache_file=$$(mktemp "$(OUT)/cudnn-cache.XXXXXXXX"); \
+	    trap 'unlink "$$cache_file"' EXIT; \
+	    export NVK_CUDA_GEMM_CUBIN="$(abspath $(BLAS_KERNEL))" \
+	        NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" \
+	        NVK_CUDNN_POINTWISE_CUBIN="$(abspath $(DNN_POINTWISE_KERNEL))"; \
+	    "$(OUT)/cudnn_dynamic_shape"; \
+	    "$(OUT)/cudnn_dynamic_shape" --save-cache "$$cache_file"; \
+	    "$(OUT)/cudnn_dynamic_shape" --restore-cache "$$cache_file"
 
 $(OUT)/cudnn_dynamic_shape: tests/cudnn_dynamic_shape.cpp $(DNN) $(RUNTIME)
 	$(CXX) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -std=c++17 $(CUDNN_FRONTEND_CPPFLAGS) "$<" \

@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <stdexcept>
@@ -666,32 +667,33 @@ void run_cached_pointwise(cudnnHandle_t handle, cudaStream_t stream,
     verify_storage(output, expected, &logical, "cached graph output");
 }
 
+void expect_cache(const fe::KernelCache &cache, int64_t expected_size,
+                  int64_t expected_revision) {
+    int64_t size = -1;
+    int64_t revision = -1;
+    check(cache.size(size), "read kernel cache size");
+    check(cache.revision(revision), "read kernel cache revision");
+    if (size != expected_size || revision != expected_revision)
+        throw std::runtime_error("unexpected cache size or revision: " +
+                                 std::to_string(size) + "/" + std::to_string(revision));
+}
+
 void run_kernel_cache_acceptance() {
     Handle handle;
     Stream stream;
     check(cudnnSetStream(handle.value, stream.value), "set kernel-cache stream");
     auto cache = std::make_shared<fe::KernelCache>();
-    auto expect_cache = [&](int64_t expected_size, int64_t expected_revision) {
-        int64_t size = -1;
-        int64_t revision = -1;
-        check(cache->size(size), "read kernel cache size");
-        check(cache->revision(revision), "read kernel cache revision");
-        if (size != expected_size || revision != expected_revision)
-            throw std::runtime_error("unexpected cache size or revision: " +
-                                     std::to_string(size) + "/" + std::to_string(revision));
-    };
-
     run_cached_pointwise(handle.value, stream.value, cache, 3, 5, 5, false);
-    expect_cache(1, 1);
+    expect_cache(*cache, 1, 1);
     run_cached_pointwise(handle.value, stream.value, cache, 7, 9, 9, true);
-    expect_cache(1, 1);
+    expect_cache(*cache, 1, 1);
     std::puts("PASS cuDNN kernel cache reuses dense kernels across separately built shapes");
     run_cached_pointwise(handle.value, stream.value, cache, 4, 6, 9, false);
-    expect_cache(2, 2);
+    expect_cache(*cache, 2, 2);
     run_cached_pointwise(handle.value, stream.value, cache, 8, 11, 14, true);
-    expect_cache(2, 2);
+    expect_cache(*cache, 2, 2);
     run_cached_pointwise(handle.value, stream.value, cache, 3, 5, 5, true);
-    expect_cache(2, 2);
+    expect_cache(*cache, 2, 2);
     std::puts("PASS cuDNN kernel cache separates pitched dispatch and reuses both variants");
 
     const auto build_on_worker = [&](int worker) {
@@ -706,16 +708,105 @@ void run_kernel_cache_acceptance() {
     auto second = std::async(std::launch::async, build_on_worker, 1);
     first.get();
     second.get();
-    expect_cache(2, 2);
+    expect_cache(*cache, 2, 2);
     std::puts("PASS two host threads share a finalized CUDA-context kernel cache");
+}
+
+void expect_restore_rejection(const std::string &record, cudnnStatus_t expected) {
+    BackendDescriptor cache(CUDNN_BACKEND_KERNEL_CACHE_DESCRIPTOR);
+    check(cudnnBackendSetAttribute(cache.value, CUDNN_ATTR_KERNEL_CACHE_JSON_REPRESENTATION,
+                                   CUDNN_TYPE_CHAR, static_cast<int64_t>(record.size()), record.data()),
+          "set negative-test kernel cache JSON");
+    if (cudnnBackendFinalize(cache.value) != expected)
+        throw std::runtime_error("invalid kernel cache record returned the wrong status");
+}
+
+void save_kernel_cache(const char *path) {
+    Handle handle;
+    Stream stream;
+    check(cudnnSetStream(handle.value, stream.value), "set save stream");
+    auto cache = std::make_shared<fe::KernelCache>();
+    run_cached_pointwise(handle.value, stream.value, cache, 3, 5, 5, false);
+    expect_cache(*cache, 1, 1);
+    std::string record;
+    check(cache->to_json(record), "serialize resolved cache");
+
+    std::vector<char> short_buffer(record.size(), 'Q');
+    int64_t required = -1;
+    if (cudnnBackendGetAttribute(cache->get_ptr(), CUDNN_ATTR_KERNEL_CACHE_JSON_REPRESENTATION,
+                                 CUDNN_TYPE_CHAR, static_cast<int64_t>(record.size()) - 1,
+                                 &required, short_buffer.data()) != CUDNN_STATUS_BAD_PARAM_SIZE_INSUFFICIENT ||
+        required != static_cast<int64_t>(record.size()) ||
+        !std::all_of(short_buffer.begin(), short_buffer.end(), [](char c) { return c == 'Q'; }))
+        throw std::runtime_error("short cache JSON read did not report required capacity without writing");
+
+    std::ofstream file(path, std::ios::binary);
+    file.write(record.data(), static_cast<std::streamsize>(record.size()));
+    file.close();
+    if (!file)
+        throw std::runtime_error("could not write cache JSON");
+    std::puts("PASS saved cache JSON and verified short-buffer rejection");
+}
+
+void restore_kernel_cache(const char *path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file || file.tellg() <= 0 || file.tellg() > 512)
+        throw std::runtime_error("invalid cache JSON file size");
+    std::string record(static_cast<size_t>(file.tellg()), '\0');
+    file.seekg(0);
+    if (!file.read(record.data(), static_cast<std::streamsize>(record.size())))
+        throw std::runtime_error("could not read cache JSON");
+
+    auto cache = std::make_shared<fe::KernelCache>();
+    check(cache->from_json(record), "read cache JSON in new process");
+    check(cache->build(nullptr), "finalize cache before creating a CUDA handle");
+    expect_cache(*cache, 1, 0);
+
+    Handle handle;
+    Stream stream;
+    check(cudnnSetStream(handle.value, stream.value), "set restore stream");
+    run_cached_pointwise(handle.value, stream.value, cache, 7, 9, 9, true);
+    expect_cache(*cache, 1, 0);
+    run_cached_pointwise(handle.value, stream.value, cache, 4, 6, 9, false);
+    expect_cache(*cache, 2, 1);
+    std::puts("PASS restored kernels hit in a fresh process and new entries advance local revision");
+
+    std::string extended;
+    check(cache->to_json(extended), "serialize extended restored cache");
+    if (extended == record)
+        throw std::runtime_error("new cache entry did not change serialized bytes");
+    auto reread = std::make_shared<fe::KernelCache>();
+    check(reread->from_json(extended), "read extended cache");
+    check(reread->build(nullptr), "finalize extended cache");
+    expect_cache(*reread, 2, 0);
+    run_cached_pointwise(handle.value, stream.value, reread, 8, 11, 14, true);
+    std::puts("PASS extended cache reserializes both live entries");
+
+    expect_restore_rejection(record.substr(0, record.size() - 1), CUDNN_STATUS_INVALID_VALUE);
+    std::string other_version = record;
+    other_version.at(other_version.find("-v1") + 2) = '2';
+    expect_restore_rejection(other_version, CUDNN_STATUS_SERIALIZATION_VERSION_MISMATCH);
+    std::string wrong_digest = record;
+    char &digit = wrong_digest.at(wrong_digest.size() - 3);
+    digit = digit == '0' ? '1' : '0';
+    expect_restore_rejection(wrong_digest, CUDNN_STATUS_SERIALIZATION_VERSION_MISMATCH);
+    std::puts("PASS malformed JSON, unknown format, and wrong cubin digest rejected");
 }
 }  // namespace
 
-int main() {
+int main(int argc, char *argv[]) {
     try {
         open_libraries();
-        run_dynamic_shape_acceptance();
-        run_kernel_cache_acceptance();
+        if (argc == 1) {
+            run_dynamic_shape_acceptance();
+            run_kernel_cache_acceptance();
+        } else if (argc == 3 && std::strcmp(argv[1], "--save-cache") == 0) {
+            save_kernel_cache(argv[2]);
+        } else if (argc == 3 && std::strcmp(argv[1], "--restore-cache") == 0) {
+            restore_kernel_cache(argv[2]);
+        } else {
+            throw std::runtime_error("usage: cudnn_dynamic_shape [--save-cache PATH | --restore-cache PATH]");
+        }
         if (fe::cudnn_dlhandle) {
             (void)dlclose(fe::cudnn_dlhandle);
             fe::cudnn_dlhandle = nullptr;

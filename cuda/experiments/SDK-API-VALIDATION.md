@@ -1355,8 +1355,22 @@ changing its revision.
 
 The full-engine hit query covers plans whose kernels all use this cache.
 Mixed graphs can use the cached pointwise or Bernoulli kernels alongside
-the other operators' execution paths. Cache JSON serialization and
-runtime compilation remain outside this implementation.
+the other operators' execution paths.
+
+The official Frontend `KernelCache::to_json()` and `from_json()` use a
+versioned NVK cache record. The record stores kernel ABI identifiers and
+the SHA-256 of the module image actually passed to the CUDA loader. A new
+process can finalize the restored descriptor before creating a CUDA handle,
+then bind the saved entries to the current context when building a plan.
+The Backend reports the required buffer size on a short read and rejects
+malformed JSON, an unknown format version and an image digest mismatch.
+
+The RTX 3080 round-trip test saved a dense entry, restored it in a new
+process, and matched CPU output on a cache hit for a different shape.
+The restored cache started at revision 0. Inserting a pitched entry
+advanced it to 1, and a second round trip retained both entries. The NVK
+format covers the shipped kernels described here. NVIDIA-specific cache
+files and runtime compilation are outside this implementation.
 [Fixture](../tests/cudnn_dynamic_shape.cpp)
 
 ### cuDNN legacy divisive normalization

@@ -10,6 +10,7 @@ The negative control runs the same check on the pre-fix sources (git HEAD~ or a 
 import subprocess
 import sys
 from pathlib import Path
+from rotation.test_support import method
 
 ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
 FILES = {"NMIntelFB": "kexts/NMIntelFB/intelfb.cpp", "NMGopFB": "kexts/NMGopFB/gopfb.cpp"}
@@ -101,9 +102,13 @@ arm("negative control: removing the map guard is caught", not map_before_publish
 arm("negative control: mapping after worker publication is caught",
     not map_before_publish('armVbl();\n' + panel))
 nvfb = (ROOT / "kexts/NVRMFB/fb/nvrm-fb.cpp").read_text(encoding="utf-8")
-arm("NVRMFB still sets its dependent ID before super::start (the reference order)",
-    nvfb.index('if (!configureControllerIdentity(provider))') < nvfb.index("if (!super::start(provider)) {")
-    and 'setProperty("IOFBDependentID", group, 64)' in nvfb)
+
+nvfb_start = method(nvfb, "bool NVRMNVDAFramebuffer::start(IOService *provider)")
+identity = method(nvfb, "bool NVRMNVDAFramebuffer::configureControllerIdentity(")
+arm("NVRMFB publishes its controller identity before super::start (the reference order)",
+    nvfb_start.index("configureControllerIdentity(provider)") < nvfb_start.index("if (!super::start(provider)) {")
+    and 'setProperty("IOFBDependentID", group, 64)' in identity
+    and 'setProperty("IOFBDependentIndex", (unsigned long long)local, 32)' in identity)
 
 # Negative control: the 2.9 order (properties after start) must be caught by the same check.
 old_tree = Path(sys.argv[2]) if len(sys.argv) > 2 else None

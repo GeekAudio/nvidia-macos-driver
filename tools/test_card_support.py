@@ -96,6 +96,14 @@ static const char *program;
 static const char *fixture_program(void) { return program; }
 #define getprogname fixture_program
 #define MTLCommandBufferStatusError 5
+static BOOL nvmtl_compositor_wait_trace_enabled(void) { return NO; }
+static uint64_t mach_absolute_time(void) { return 1; }
+static uint64_t nvmtl_global_trace_id(id object) { (void)object; return 1; }
+static void nvmtl_compositor_wait_trace_cpu(uint64_t cbToken, uint64_t entryMach,
+                                             uint64_t commitReturnMach, uint64_t waitEndMach,
+                                             const char *waitMode) {
+    (void)cbToken; (void)entryMach; (void)commitReturnMach; (void)waitEndMach; (void)waitMode;
+}
 // an NVAccel without frame marks: WindowServer keeps its own wait for each composite
 static BOOL nvmtl_ws_kernel_waits(void) { return NO; }
 static BOOL nvmtl_ws_waits_for_gpu_completion(void) {

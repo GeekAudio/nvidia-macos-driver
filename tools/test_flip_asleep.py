@@ -67,6 +67,7 @@ fixture = r'''
 
 typedef int IOReturn;
 typedef unsigned long long UInt64;
+typedef unsigned int UInt32;
 enum {
     kIOReturnSuccess = 0,
     kIOReturnBusy = 1,
@@ -143,13 +144,15 @@ public:
     bool fScan30 = false, fScanWant30 = false, fScanConsole = false;
     bool fSurActive = false, fHidden = false, fConsoleAperture = false;
     bool fHdrEnabled = false, fHdrFrameReady = false;
+    bool requiresScanoutCopy() const { return false; }
+    bool canFlipL10r() const { return false; }
     int fStopping = 0;
     UInt64 fScanoutGeneration = 1;
     bool managesScanoutCopy() const { return fHdrEnabled; }
     UInt64 fScanLogPhys = 0;
     unsigned fScanLogW = 0, fScanLogH = 0, fScanLogPitch = 0;
 
-    IOReturn presentFlipRequest(NVRMFlipRequest *f, bool pureRequest);
+    IOReturn presentFlipRequest(NVRMFlipRequest *f, bool pureRequest, bool l10r = false);
     IOReturn callPlatformFunction(const FakeSymbol *functionName, void *param1) {
 ''' + routes + r'''
         return kIOReturnUnsupported;
@@ -159,11 +162,15 @@ public:
         return kIOReturnUnsupported;
     }
     bool flipToMemory(NvKmsKapiMemory *mem, unsigned, unsigned, unsigned,
-                      int *rcOut, bool pure, UInt64, unsigned, unsigned, UInt64) {
+                      int *rcOut, bool pure, UInt64, UInt32, UInt32, UInt64,
+                      bool waitForLatch, int scanoutBpc, bool l10r) {
         assert(gGateHeld);  // the shared display gate must span submission
         ++flipCalls;
         lastMemory = mem;
         lastPure = pure;
+        (void)waitForLatch;
+        (void)scanoutBpc;
+        (void)l10r;
         if (rcOut) *rcOut = fakeFlipResult;
         if (sleepDuringFlip) fHeadSlept = true;
         return fakeFlipSucceeds;

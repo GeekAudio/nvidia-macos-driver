@@ -10,15 +10,13 @@ pre-fix loop (first validated mode) and must pick the small raster."""
 import pathlib
 import subprocess
 import tempfile
+from rotation.test_support import method
 
 root = pathlib.Path(__file__).resolve().parents[1]
 source = (root / 'kexts/NVRMFB/fb/nvrm-fb.cpp').read_text()
 
-anchor = 'bool have = false; NvU64 bestArea = 0; NvU32 bestClock = 0;'
-start = source.index(anchor)
-end = source.index('if (!have) { FBLOG("no valid mode"); return false; }', start)
-end = source.index('\n', end)
-region = source[start:end]
+signature = 'bool NVRMNVDAFramebuffer::selectInitialMode('
+region = method(source, signature).split("{", 1)[1].rsplit("}", 1)[0]
 assert 'area > bestArea' in region, 'the boot-raster pick no longer prefers the native (largest) raster'
 
 # Pre-fix loop: first validated mode wins, upgraded only on a preferred flag.
@@ -30,7 +28,8 @@ control = r'''    bool have = false;
         if (r == 0 || !valid) continue;
         if (!have || preferred) { fMode = m; have = true; }
         if (preferred) break;
-    }'''
+    }
+    return have;'''
 
 fixture = r'''
 #include <cassert>
@@ -38,10 +37,11 @@ fixture = r'''
 #include <cstdio>
 #include <vector>
 #include "nvrm-fb-safety.h"
-using NvU32=uint32_t; using NvU64=uint64_t; using NvBool=bool;
+using NvU32=uint32_t; using NvU64=uint64_t; using NvBool=bool; using NvKmsKapiDisplay=unsigned;
 enum { NV_TRUE=1, NV_FALSE=0 };
 #define FBLOG(...) ((void)0)
 #define FBLOGV(...) ((void)0)
+static bool nvrmfb_scanout_fits(NvU32, NvU32, unsigned, NvU64) { return true; }
 struct NvKmsKapiDisplayModeTimings { NvU32 pixelClockHz=0,hVisible=0,vVisible=0,hTotal=0,vTotal=0,refreshRate=0; };
 struct NvKmsKapiDisplayMode { NvKmsKapiDisplayModeTimings timings; };
 struct Row { NvKmsKapiDisplayMode m; bool valid; bool preferred; };
@@ -56,8 +56,11 @@ struct FB {
     Kms *fKms=nullptr; void *fDev=this; unsigned fDisplay=1;
     NvKmsKapiDisplayMode fMode{};
     bool pick() {
+        NvKmsKapiDisplay display = fDisplay;
+        NvU64 bytes = 0;
+        unsigned alignment = 1;
+        auto &mode = fMode;
 SELECTION
-        return true;
     }
 };
 static NvKmsKapiDisplayMode mode(NvU32 w, NvU32 h, NvU32 hz) {

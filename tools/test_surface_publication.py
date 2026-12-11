@@ -137,10 +137,16 @@ static int nvmtl_vk_image_read_host(void *q, Image *img, void *base, size_t row,
 // Keep that diagnostic path disabled here so this test still isolates surface
 // publication ordering without introducing a kernel/sysctl dependency.
 static int nvmtl_frame_trace_on(void) { return 0; }
+#define VK_NULL_HANDLE ((void *)0)
 static BOOL nvmtl_p010_windowserver_texture(NVMTLTexture *texture) { (void)texture; return NO; }
 static void nvmtl_frame_p010_upload(NVMTLTexture *texture, uint32_t seed,
-        nvmtl_surface_upload_plane plane, const char *route, uint32_t yGeneration, uint32_t uvGeneration) {
-    (void)texture; (void)seed; (void)plane; (void)route; (void)yGeneration; (void)uvGeneration;
+        nvmtl_surface_upload_plane plane, const char *route, const uint32_t generations[2],
+        const char *stage) {
+    (void)texture; (void)seed; (void)plane; (void)route; (void)generations; (void)stage;
+}
+static void nvmtl_frame_p010_cache_use(NVMTLTexture *texture, uint32_t seed, BOOL pair,
+        const char *route, const char *stage) {
+    (void)texture; (void)seed; (void)pair; (void)route; (void)stage;
 }
 @implementation NVMTLTexture
 - (BOOL)nvmtlSurfaceCopyable { return YES; }

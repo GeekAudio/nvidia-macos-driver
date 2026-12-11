@@ -11,7 +11,7 @@ from test_support import method
 
 source = (root / 'plugin/nvmtl_vk.c').read_text()
 body = method(source, 'static int nvmtl_host_page_span(')
-pair = method(source, 'int nvmtl_vk_image_write_host_pair(')
+pair = method(source, 'static int nvmtl_vk_image_write_host_pair_impl(')
 owner_check = method((root / 'plugin/NVMTLObjects.m').read_text(), 'static bool nvmtl_surface_host_importable(')
 fixture = r'''
 #include <assert.h>
@@ -31,6 +31,7 @@ typedef struct { int begun; } nvk_cmdbuf;
 typedef int nvk_buffer;
 typedef int nvk_queue;
 typedef struct { nvk_image *image; void *plane; size_t row_bytes; } nvmtl_host_plane;
+typedef struct { int unused; } nvmtl_p010_fence_context;
 static unsigned imports, begins, copies, waits, releases;
 static unsigned component_bytes = 1;
 static int refuse_import, refuse_begin, refuse_wait;
@@ -55,11 +56,20 @@ static int nvmtl_vk_submit_wait_at(nvk_cmdbuf *cmd, const char *who) {
     waits++;
     return refuse_wait ? -1 : 0;
 }
+static int nvmtl_vk_submit_wait_context_at(nvk_cmdbuf *cmd, const char *who,
+                                           const nvmtl_p010_fence_context *trace) {
+    (void)trace;
+    return nvmtl_vk_submit_wait_at(cmd, who);
+}
 static void nvmtl_host_pages_done(nvk_buffer *cache, nvk_buffer *host) {
     assert(cache == host);
     releases++;
 }
 @@PAIR@@
+static int nvmtl_vk_image_write_host_pair(nvk_queue *q, const nvmtl_host_plane planes[2],
+                                          void *base, size_t bytes, nvk_buffer *cache) {
+    return nvmtl_vk_image_write_host_pair_impl(q, planes, base, bytes, cache, NULL);
+}
 static int span(uintptr_t address, size_t bytes, size_t bpp, size_t row, uint32_t w, uint32_t h) {
     void *base=(void *)address; size_t size=bytes, offset=SIZE_MAX;
     int result=nvmtl_host_page_span(&base,&size,bpp,row,w,h,&offset);

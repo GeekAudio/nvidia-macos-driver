@@ -15,7 +15,7 @@ def function(text, signature):
 trace_submit=function(objects,'void nvmtl_frame_trace_submit(')
 ahead=source[source.index('- (BOOL)nvmtlSubmitAhead'):source.index('- (BOOL)nvmtlAdvancePart')]
 idx=ahead.index('const NSUInteger submitPartIndex = _nextSubmit;')
-submit=ahead.index('const int r = nvmtl_vk_submit_begin',idx)
+submit=ahead.index('const int r = nvmtl_compositor_wait_trace_enabled()',idx)
 advance=ahead.index('_nextSubmit++;',submit)
 trace=ahead.index('nvmtl_frame_trace_submit(self, submitPartIndex, part->commands.fx_seq)',advance)
 assert idx < submit < advance < trace, 'ahead trace registry must retain the selected part index across _nextSubmit++'
@@ -31,11 +31,11 @@ fixture=r'''
 #include <stdlib.h>
 #include <time.h>
 #include <pthread.h>
-// the process is WindowServer; the kernel's answer to the marks is markAnswer (-1 = an accelerator without them, the
-// default for the first arms; 0 = taken), and every mark is logged as "id:pending"
+#include <sys/sysctl.h>
+// the process is WindowServer; the kernel accepts the marks and every mark is logged as "id:pending"
 static const char *test_progname(void){return "WindowServer";}
 #define getprogname() test_progname()
-static int markAnswer=-1; static NSMutableArray *markLog;
+static int markAnswer=0; static NSMutableArray *markLog;
 // whether NVAccel publishes NVAccelSurfaceWait (its page-off waits for a pending surface): KERNEL_HALF=1 or 0
 static int nvmtl_vk_accel_surface_wait(void){return getenv("KERNEL_HALF")&&!strcmp(getenv("KERNEL_HALF"),"1");}
 static int nvmtl_vk_surface_gpu_mark(uint32_t sid,int pending){if(sid&&markLog)[markLog addObject:[NSString stringWithFormat:@"%u:%d",sid,pending]];return markAnswer;}
@@ -306,4 +306,6 @@ with tempfile.TemporaryDirectory() as d:
  subprocess.run(['clang','-fobjc-arc','-framework','Foundation','-I',str(root/'plugin'),
                  '-I',str(root/'kexts/NVRM'),str(p/'test.m'),'-o',str(p/'test')],check=True)
  import os
- for half in ('1','0'): subprocess.run([str(p/'test')],check=True,env=dict(os.environ,KERNEL_HALF=half))
+ for half in ('1','0'):
+  env=dict(os.environ,KERNEL_HALF=half);env.pop('NVMTL_WS_WAIT_COMPLETION',None)
+  subprocess.run([str(p/'test')],check=True,env=env)

@@ -7,12 +7,28 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <mach/vm_map.h>
+#include <dlfcn.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 
 static _Thread_local cudaError_t g_last_error = cudaSuccess;
 static _Thread_local int g_current_device = 0;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wframe-address"
+static void log_unsupported_error(const char *path, cudaError_t error)
+{
+    if (error != cudaErrorNotSupported)
+        return;
+    Dl_info caller = {0};
+    void *address = __builtin_return_address(1);
+    if (address && dladdr(address, &caller) && caller.dli_sname)
+        fprintf(stderr, "cuda_subset diagnostic: %s remembered %s from %s\n",
+                path, cudaGetErrorName(error), caller.dli_sname);
+}
+#pragma clang diagnostic pop
 
 static bool runtime_device_flags_valid(unsigned int flags)
 {
@@ -30,6 +46,7 @@ static bool runtime_device_flags_valid(unsigned int flags)
 
 static cudaError_t remember_error(cudaError_t error)
 {
+    log_unsupported_error("remember_error", error);
     if (error != cudaSuccess)
         g_last_error = error;
     return error;
@@ -37,6 +54,7 @@ static cudaError_t remember_error(cudaError_t error)
 
 cudaError_t nvkCudaRuntimeSetLastError(cudaError_t error)
 {
+    log_unsupported_error("set_last_error", error);
     if (error != cudaSuccess)
         g_last_error = error;
     return error;

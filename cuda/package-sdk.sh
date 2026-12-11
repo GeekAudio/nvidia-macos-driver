@@ -2484,10 +2484,21 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     fail 'cuDNN im2col PTX/cubin ABI verification failed'
 
 spatial_fixture="$REPO_ROOT/cuda/kernels/cudnn/spatial_transformer_f32"
-verify_sha256 "$spatial_fixture.ptx" ea307e016964b7b5cb74ec77b6199ec82a6da224dfbb274e1d18e3c7483212a3
-verify_sha256 "$spatial_fixture.sm_86.cubin" a2ceea81ff517dc720adc3469203a6c8b083ac0ee6306770b8bfbe7e8127fcc0
-for spec in grid_forward:32 grid_backward:32 sampler_forward:80 sampler_backward_init:120 sampler_backward:120; do
-    entry="nvk_cudnn_st_${spec%%:*}_f32_v1"
+verify_sha256 "$spatial_fixture.ptx" 608a9674201f121fe74e43d05c4b51b7f4e7c402fdf410749a7c820df5f5490a
+verify_sha256 "$spatial_fixture.sm_86.cubin" ab5bc1bb0464800ccc8942e31d1d9308c1a1657db2e2a1197e535dc494b47360
+for spec in \
+    grid_forward_f32_v1:32 \
+    grid_backward_f32_v1:32 \
+    sampler_forward_f32_v1:80 \
+    sampler_forward_f16_v1:80 \
+    sampler_forward_bf16_v1:80 \
+    sampler_backward_init_f32_v1:120 \
+    sampler_backward_f32_v1:120 \
+    sampler_backward_f16_v1:120 \
+    sampler_backward_bf16_v1:120 \
+    sampler_backward_dx_f16_v1:120 \
+    sampler_backward_dx_bf16_v1:120; do
+    entry="nvk_cudnn_st_${spec%%:*}"
     verify_nvptx_fixture "$spatial_fixture.ptx" "$entry"
     python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
         --entry "$entry" --parameter-size "${spec##*:}" \

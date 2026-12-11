@@ -35,8 +35,14 @@ struct st_module_cache {
   CUfunction grid_forward;
   CUfunction grid_backward;
   CUfunction sampler_forward;
+  CUfunction sampler_forward_f16;
+  CUfunction sampler_forward_bf16;
   CUfunction sampler_backward_init;
   CUfunction sampler_backward;
+  CUfunction sampler_backward_f16;
+  CUfunction sampler_backward_bf16;
+  CUfunction sampler_backward_dx_f16;
+  CUfunction sampler_backward_dx_bf16;
   uint32_t max_grid_x;
   uint32_t max_threads_per_block;
   struct st_module_cache *next;
@@ -243,10 +249,27 @@ static cudnnStatus_t st_ensure_kernels(struct st_module_cache **cache_out) {
                   sizeof(nvk_cudnn_st_grid_params));
   ST_GET_FUNCTION(sampler_forward, "nvk_cudnn_st_sampler_forward_f32_v1",
                   sizeof(nvk_cudnn_st_sampler_forward_params));
+  ST_GET_FUNCTION(sampler_forward_f16, "nvk_cudnn_st_sampler_forward_f16_v1",
+                  sizeof(nvk_cudnn_st_sampler_forward_params));
+  ST_GET_FUNCTION(sampler_forward_bf16,
+                  "nvk_cudnn_st_sampler_forward_bf16_v1",
+                  sizeof(nvk_cudnn_st_sampler_forward_params));
   ST_GET_FUNCTION(sampler_backward_init,
                   "nvk_cudnn_st_sampler_backward_init_f32_v1",
                   sizeof(nvk_cudnn_st_sampler_backward_params));
   ST_GET_FUNCTION(sampler_backward, "nvk_cudnn_st_sampler_backward_f32_v1",
+                  sizeof(nvk_cudnn_st_sampler_backward_params));
+  ST_GET_FUNCTION(sampler_backward_f16,
+                  "nvk_cudnn_st_sampler_backward_f16_v1",
+                  sizeof(nvk_cudnn_st_sampler_backward_params));
+  ST_GET_FUNCTION(sampler_backward_bf16,
+                  "nvk_cudnn_st_sampler_backward_bf16_v1",
+                  sizeof(nvk_cudnn_st_sampler_backward_params));
+  ST_GET_FUNCTION(sampler_backward_dx_f16,
+                  "nvk_cudnn_st_sampler_backward_dx_f16_v1",
+                  sizeof(nvk_cudnn_st_sampler_backward_params));
+  ST_GET_FUNCTION(sampler_backward_dx_bf16,
+                  "nvk_cudnn_st_sampler_backward_dx_bf16_v1",
                   sizeof(nvk_cudnn_st_sampler_backward_params));
 #undef ST_GET_FUNCTION
 
@@ -302,11 +325,16 @@ static bool st_checked_elements(uint64_t a, uint64_t b, uint64_t c,
          *out <= SIZE_MAX / sizeof(float);
 }
 
-static bool st_checked_bytes(uint64_t elements, size_t *bytes) {
-  if (!bytes || elements > SIZE_MAX / sizeof(float))
+static bool st_checked_bytes(uint64_t elements, size_t element_bytes,
+                             size_t *bytes) {
+  if (!bytes || !element_bytes || elements > SIZE_MAX / element_bytes)
     return false;
-  *bytes = (size_t)elements * sizeof(float);
+  *bytes = (size_t)elements * element_bytes;
   return true;
+}
+
+static size_t st_data_type_bytes(cudnnDataType_t type) {
+  return nvk_cudnn_float_storage_bytes(type);
 }
 
 static bool st_valid_data_type(cudnnDataType_t type) {
@@ -342,15 +370,15 @@ static bool st_valid_data_type(cudnnDataType_t type) {
 }
 
 static cudnnStatus_t st_validate_tensor(
-    cudnnTensorDescriptor_t desc, nvk_cudnn_pooling_tensor_view *view,
-    size_t *span) {
+    cudnnTensorDescriptor_t desc, cudnnDataType_t expected_type,
+    nvk_cudnn_pooling_tensor_view *view, size_t *span) {
   cudnnStatus_t status =
       nvk_cudnn_pooling_internal_tensor_view(desc, view);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   if (view->rank != 4)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-  if (view->data_type != CUDNN_DATA_FLOAT)
+  if (view->data_type != expected_type)
     return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
   if (view->format != CUDNN_TENSOR_NCHW &&
       view->format != CUDNN_TENSOR_NHWC)
@@ -376,10 +404,11 @@ static bool st_tensor_dims_equal(const nvk_cudnn_pooling_tensor_view *view,
          view->dimensions[3] == h && view->dimensions[4] == w;
 }
 
-static cudnnStatus_t st_validate_pointer(const void *pointer, size_t bytes) {
+static cudnnStatus_t st_validate_pointer(const void *pointer, size_t bytes,
+                                         size_t alignment) {
   if (!pointer)
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
-  if (((uintptr_t)pointer & (sizeof(float) - 1u)) != 0)
+  if (!alignment || ((uintptr_t)pointer % alignment) != 0)
     return CUDNN_STATUS_BAD_PARAM_MISALIGNED_POINTER;
   return nvk_cudnn_pooling_internal_validate_device_span(pointer, bytes);
 }
@@ -452,7 +481,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetSpatialTransformerNdDescriptor(
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (data_type != CUDNN_DATA_FLOAT) {
+  if (data_type != CUDNN_DATA_FLOAT && data_type != CUDNN_DATA_HALF &&
+      data_type != CUDNN_DATA_BFLOAT16) {
     status = CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
     goto done;
   }
@@ -541,15 +571,15 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSpatialTfGridGeneratorForward(
   }
   size_t theta_bytes = 0, grid_bytes = 0;
   if (!st_checked_bytes((uint64_t)(uint32_t)descriptor->n * 6u,
-                        &theta_bytes) ||
-      !st_checked_bytes(pixel_count * 2u, &grid_bytes)) {
+                        sizeof(float), &theta_bytes) ||
+      !st_checked_bytes(pixel_count * 2u, sizeof(float), &grid_bytes)) {
     status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
     goto done;
   }
-  status = st_validate_pointer(theta, theta_bytes);
+  status = st_validate_pointer(theta, theta_bytes, sizeof(float));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = st_validate_pointer(grid, grid_bytes);
+  status = st_validate_pointer(grid, grid_bytes, sizeof(float));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   if (nvk_cudnn_pooling_internal_ranges_overlap(theta, theta_bytes, grid,
@@ -599,16 +629,16 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSpatialTfGridGeneratorBackward(
     goto done;
   }
   size_t dgrid_bytes = 0, dtheta_bytes = 0;
-  if (!st_checked_bytes(pixel_count * 2u, &dgrid_bytes) ||
+  if (!st_checked_bytes(pixel_count * 2u, sizeof(float), &dgrid_bytes) ||
       !st_checked_bytes((uint64_t)(uint32_t)descriptor->n * 6u,
-                        &dtheta_bytes)) {
+                        sizeof(float), &dtheta_bytes)) {
     status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
     goto done;
   }
-  status = st_validate_pointer(dgrid, dgrid_bytes);
+  status = st_validate_pointer(dgrid, dgrid_bytes, sizeof(float));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = st_validate_pointer(dtheta, dtheta_bytes);
+  status = st_validate_pointer(dtheta, dtheta_bytes, sizeof(float));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   if (nvk_cudnn_pooling_internal_ranges_overlap(dgrid, dgrid_bytes, dtheta,
@@ -658,11 +688,11 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSpatialTfSamplerForward(
 
   nvk_cudnn_pooling_tensor_view x_view, y_view;
   size_t x_span = 0, y_span = 0;
-  status = st_validate_tensor((cudnnTensorDescriptor_t)x_desc, &x_view,
-                              &x_span);
+  status = st_validate_tensor((cudnnTensorDescriptor_t)x_desc,
+                              descriptor->data_type, &x_view, &x_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = st_validate_tensor(y_desc, &y_view, &y_span);
+  status = st_validate_tensor(y_desc, descriptor->data_type, &y_view, &y_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   if (!st_tensor_dims_equal(&x_view, descriptor->n, descriptor->c,
@@ -685,17 +715,19 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSpatialTfSamplerForward(
     goto done;
   }
   size_t grid_bytes = 0;
-  if (!st_checked_bytes(pixels * 2u, &grid_bytes)) {
+  if (!st_checked_bytes(pixels * 2u, sizeof(float), &grid_bytes)) {
     status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
     goto done;
   }
-  status = st_validate_pointer(x, x_span);
+  status = st_validate_pointer(x, x_span,
+                               st_data_type_bytes(descriptor->data_type));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = st_validate_pointer(y, y_span);
+  status = st_validate_pointer(y, y_span,
+                               st_data_type_bytes(descriptor->data_type));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = st_validate_pointer(grid, grid_bytes);
+  status = st_validate_pointer(grid, grid_bytes, sizeof(float));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   if (st_overlaps_any(y, y_span, (const void *const[]){x, grid},
@@ -721,7 +753,12 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSpatialTfSamplerForward(
   st_copy_strides(params.y_strides, &y_view);
   params.alpha = alpha_value;
   params.beta = beta_value;
-  status = st_launch(cache, cache->sampler_forward, &params, elements, stream);
+  CUfunction sampler_forward = cache->sampler_forward;
+  if (descriptor->data_type == CUDNN_DATA_HALF)
+    sampler_forward = cache->sampler_forward_f16;
+  else if (descriptor->data_type == CUDNN_DATA_BFLOAT16)
+    sampler_forward = cache->sampler_forward_bf16;
+  status = st_launch(cache, sampler_forward, &params, elements, stream);
 done:
   nvk_cudnn_error_record(status, "cudnnSpatialTfSamplerForward", NULL);
   return status;
@@ -760,15 +797,16 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSpatialTfSamplerBackward(
 
   nvk_cudnn_pooling_tensor_view x_view, dx_view, dy_view;
   size_t x_span = 0, dx_span = 0, dy_span = 0;
-  status = st_validate_tensor((cudnnTensorDescriptor_t)x_desc, &x_view,
-                              &x_span);
+  status = st_validate_tensor((cudnnTensorDescriptor_t)x_desc,
+                              descriptor->data_type, &x_view, &x_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = st_validate_tensor(dx_desc, &dx_view, &dx_span);
+  status = st_validate_tensor(dx_desc, descriptor->data_type, &dx_view,
+                              &dx_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = st_validate_tensor((cudnnTensorDescriptor_t)dy_desc, &dy_view,
-                              &dy_span);
+  status = st_validate_tensor((cudnnTensorDescriptor_t)dy_desc,
+                              descriptor->data_type, &dy_view, &dy_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   if (!st_tensor_dims_equal(&x_view, descriptor->n, descriptor->c,
@@ -793,23 +831,26 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSpatialTfSamplerBackward(
     goto done;
   }
   size_t grid_bytes = 0;
-  if (!st_checked_bytes(pixels * 2u, &grid_bytes)) {
+  if (!st_checked_bytes(pixels * 2u, sizeof(float), &grid_bytes)) {
     status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
     goto done;
   }
-  status = st_validate_pointer(x, x_span);
+  status = st_validate_pointer(x, x_span,
+                               st_data_type_bytes(descriptor->data_type));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = st_validate_pointer(dx, dx_span);
+  status = st_validate_pointer(dx, dx_span,
+                               st_data_type_bytes(descriptor->data_type));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = st_validate_pointer(dy, dy_span);
+  status = st_validate_pointer(dy, dy_span,
+                               st_data_type_bytes(descriptor->data_type));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = st_validate_pointer(grid, grid_bytes);
+  status = st_validate_pointer(grid, grid_bytes, sizeof(float));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = st_validate_pointer(dgrid, grid_bytes);
+  status = st_validate_pointer(dgrid, grid_bytes, sizeof(float));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   const void *inputs[] = {x, dy, grid};
@@ -844,11 +885,25 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSpatialTfSamplerBackward(
   params.beta_dx = beta_dx_value;
   params.alpha_dgrid = alpha_dgrid_value;
   params.beta_dgrid = beta_dgrid_value;
-  status = st_launch(cache, cache->sampler_backward_init, &params, elements,
-                     stream);
-  if (status != CUDNN_STATUS_SUCCESS)
-    goto done;
-  status = st_launch(cache, cache->sampler_backward, &params, pixels, stream);
+  if (descriptor->data_type == CUDNN_DATA_FLOAT) {
+    status = st_launch(cache, cache->sampler_backward_init, &params, elements,
+                       stream);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+    status = st_launch(cache, cache->sampler_backward, &params, pixels,
+                       stream);
+  } else {
+    CUfunction sampler_backward = descriptor->data_type == CUDNN_DATA_HALF
+                                      ? cache->sampler_backward_f16
+                                      : cache->sampler_backward_bf16;
+    CUfunction sampler_backward_dx = descriptor->data_type == CUDNN_DATA_HALF
+                                         ? cache->sampler_backward_dx_f16
+                                         : cache->sampler_backward_dx_bf16;
+    status = st_launch(cache, sampler_backward_dx, &params, elements, stream);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+    status = st_launch(cache, sampler_backward, &params, pixels, stream);
+  }
 done:
   nvk_cudnn_error_record(status, "cudnnSpatialTfSamplerBackward", NULL);
   return status;

@@ -349,11 +349,11 @@ static int test_cuda_host_alloc_device_mapping(const char *cubin_path)
         fprintf(stderr, "host-mapped test could not allocate readback memory\n");
         goto done;
     }
-    if (!expect_cuda(cudaHostAlloc((void **)&a, bytes, cudaHostAllocDefault),
+    if (!expect_cuda(cudaHostAlloc((void **)&a, bytes, cudaHostAllocMapped),
                      cudaSuccess, "allocate pinned host input A") ||
-        !expect_cuda(cudaHostAlloc((void **)&b, bytes, cudaHostAllocDefault),
+        !expect_cuda(cudaHostAlloc((void **)&b, bytes, cudaHostAllocMapped),
                      cudaSuccess, "allocate pinned host input B") ||
-        !expect_cuda(cudaHostAlloc((void **)&out, bytes, cudaHostAllocDefault),
+        !expect_cuda(cudaHostAlloc((void **)&out, bytes, cudaHostAllocMapped),
                      cudaSuccess, "allocate pinned host output"))
         goto done;
     if (!expect_cuda(cudaHostRegister(a, bytes, cudaHostRegisterPortable),

@@ -24,9 +24,27 @@ python3 "$VERIFY" \
     --entry nvk_cudnn_st_sampler_forward_f32_v1 --parameter-size 80 \
     --ptx "$PTX_INPUT" --cubin "$OUTPUT"
 python3 "$VERIFY" \
+    --entry nvk_cudnn_st_sampler_forward_f16_v1 --parameter-size 80 \
+    --ptx "$PTX_INPUT" --cubin "$OUTPUT"
+python3 "$VERIFY" \
+    --entry nvk_cudnn_st_sampler_forward_bf16_v1 --parameter-size 80 \
+    --ptx "$PTX_INPUT" --cubin "$OUTPUT"
+python3 "$VERIFY" \
     --entry nvk_cudnn_st_sampler_backward_init_f32_v1 --parameter-size 120 \
     --ptx "$PTX_INPUT" --cubin "$OUTPUT"
 python3 "$VERIFY" \
     --entry nvk_cudnn_st_sampler_backward_f32_v1 --parameter-size 120 \
+    --ptx "$PTX_INPUT" --cubin "$OUTPUT"
+python3 "$VERIFY" \
+    --entry nvk_cudnn_st_sampler_backward_f16_v1 --parameter-size 120 \
+    --ptx "$PTX_INPUT" --cubin "$OUTPUT"
+python3 "$VERIFY" \
+    --entry nvk_cudnn_st_sampler_backward_bf16_v1 --parameter-size 120 \
+    --ptx "$PTX_INPUT" --cubin "$OUTPUT"
+python3 "$VERIFY" \
+    --entry nvk_cudnn_st_sampler_backward_dx_f16_v1 --parameter-size 120 \
+    --ptx "$PTX_INPUT" --cubin "$OUTPUT"
+python3 "$VERIFY" \
+    --entry nvk_cudnn_st_sampler_backward_dx_bf16_v1 --parameter-size 120 \
     --ptx "$PTX_INPUT" --cubin "$OUTPUT"
 shasum -a 256 "$OUTPUT"

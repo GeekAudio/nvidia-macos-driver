@@ -302,8 +302,25 @@ static bool valid_context_flags(unsigned int flags)
            schedule == CU_CTX_SCHED_BLOCKING_SYNC;
 }
 
+static int configured_wait_mode(void)
+{
+    const char *value = getenv("NVK_CUDA_WAIT_MODE");
+    if (!value || !*value)
+        return 0;
+    if (strcmp(value, "spin") == 0)
+        return CUDA_VK_WAIT_SPIN;
+    if (strcmp(value, "yield") == 0)
+        return CUDA_VK_WAIT_YIELD;
+    if (strcmp(value, "blocking") == 0)
+        return CUDA_VK_WAIT_BLOCKING;
+    return 0;
+}
+
 static int context_wait_mode(CUcontext context)
 {
+    int configured = configured_wait_mode();
+    if (configured)
+        return configured;
     switch (context->flags & CU_CTX_SCHED_MASK) {
     case CU_CTX_SCHED_SPIN:
         return CUDA_VK_WAIT_SPIN;
@@ -3321,6 +3338,15 @@ CUresult cuEventRecord(CUevent candidate, CUstream stream_candidate)
     return cuEventRecordWithFlags(candidate, stream_candidate, CU_EVENT_RECORD_DEFAULT);
 }
 
+static CUresult flush_gpu_kernel_batch(CUcontext context)
+{
+    char error[512] = {0};
+    if (cuda_vk_flush_kernel_batch(context->vk, error, sizeof(error)) == 0)
+        return CUDA_SUCCESS;
+    fprintf(stderr, "cuda_subset: grouped kernel submission failed: %s\n", error);
+    return CUDA_ERROR_UNKNOWN;
+}
+
 CUresult cuEventRecordWithFlags(CUevent candidate, CUstream stream_candidate,
                                  unsigned int flags)
 {
@@ -3345,6 +3371,11 @@ CUresult cuEventRecordWithFlags(CUevent candidate, CUstream stream_candidate,
     result = nvk_graph_record_event(context->handle, stream_candidate, candidate,
                                     flags == CU_EVENT_RECORD_EXTERNAL, &captured);
     if (result != CUDA_SUCCESS || captured)
+        return result;
+    /* Even an event without a Vulkan timestamp must finish its command
+     * group here. Later launches must not become part of its fence. */
+    result = flush_gpu_kernel_batch(context);
+    if (result != CUDA_SUCCESS)
         return result;
     uint64_t serial = 0;
     if ((event->flags & CU_EVENT_DISABLE_TIMING) == 0 &&
@@ -3504,6 +3535,14 @@ CUresult nvk_graph_stream_last_submission(CUcontext handle, CUstream stream,
     if (!context)
         return CUDA_ERROR_INVALID_CONTEXT;
     return stream_get_last_submission(stream, context, serial);
+}
+
+CUresult nvk_graph_flush_launches(CUcontext handle)
+{
+    CUcontext context = find_context_by_handle(handle);
+    if (!context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    return flush_gpu_kernel_batch(context);
 }
 
 /* Callers have already validated the handle under the Driver state lock.
@@ -4680,13 +4719,16 @@ CUresult cuMemHostAlloc(void **pointer, size_t bytes, unsigned int flags)
                                  CU_MEMHOSTALLOC_DEVICEMAP |
                                  CU_MEMHOSTALLOC_WRITECOMBINED)) != 0)
         return CUDA_ERROR_INVALID_VALUE;
-    if ((flags & ~(unsigned int)CU_MEMHOSTALLOC_PORTABLE) != 0)
+    if ((flags & ~(unsigned int)(CU_MEMHOSTALLOC_PORTABLE |
+                                 CU_MEMHOSTALLOC_DEVICEMAP)) != 0)
         return CUDA_ERROR_NOT_SUPPORTED;
 
     struct CudaHostAllocation *allocation = calloc(1, sizeof(*allocation));
     if (!allocation)
         return CUDA_ERROR_OUT_OF_MEMORY;
-    if (cuda_vk_buffer_create_pinned(context->vk, bytes, &buffer, &mapped,
+    if (cuda_vk_buffer_create_pinned(context->vk, bytes,
+                                     (flags & CU_MEMHOSTALLOC_DEVICEMAP) != 0,
+                                     &buffer, &mapped,
                                      error, sizeof(error)) != 0) {
         fprintf(stderr, "cuda_subset: pinned host allocation failed: %s\n",
                 error[0] ? error : "unknown Vulkan backend error");
@@ -6895,6 +6937,7 @@ static CUresult cu_launch_kernel_impl(
                              live_function->parameter_count,
                              (const void *const *)kernel_parameters,
                              trace_info_pointer,
+                             phase == GRAPH_REPLAY_ENQUEUE,
                              &serial, error, sizeof(error)) != 0) {
         fprintf(stderr, "cuda_subset: kernel launch failed: %s\n",
                 error[0] ? error : "unknown NVK backend error");

@@ -113,9 +113,12 @@ int cuda_vk_launch_async(CudaVkFunction *function,
                          size_t parameter_count,
                          const void *const *params,
                          const struct CudaVkKernelTraceInfo *trace_info,
+                         int graph_replay,
                          uint64_t *submission_serial,
                          char *error,
                          size_t error_capacity);
+int cuda_vk_flush_kernel_batch(CudaVkContext *context, char *error,
+                                size_t error_capacity);
 int cuda_vk_kernel_trace_supported(const CudaVkContext *context);
 int cuda_vk_kernel_trace_enabled(const CudaVkContext *context);
 uint64_t cuda_vk_monotonic_time_ns(void);
@@ -204,6 +207,7 @@ int cuda_vk_buffer_create(CudaVkContext *context,
  * transfer endpoints and remain valid until cuda_vk_buffer_destroy. */
 int cuda_vk_buffer_create_pinned(CudaVkContext *context,
                                  size_t size,
+                                 int require_non_device_local,
                                  CudaVkBuffer **out,
                                  void **mapped,
                                  char *error,
@@ -228,7 +232,7 @@ uint64_t cuda_vk_submitted_serial(const CudaVkContext *context);
 uint64_t cuda_vk_buffer_address(const CudaVkBuffer *buffer);
 size_t cuda_vk_buffer_size(const CudaVkBuffer *buffer);
 int cuda_vk_buffer_is_host_pinned(const CudaVkBuffer *buffer);
-/* Pageable uploads copy into an owned, mapped staging buffer before returning.
+/* Pageable uploads copy through bounded mapped staging buffers before returning.
  * Asynchronous downloads require a pinned endpoint so the backend never retains
  * a caller-owned pageable destination pointer. All transfers share the kernel
  * queue and serial space. */

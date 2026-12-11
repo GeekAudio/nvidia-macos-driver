@@ -3713,6 +3713,14 @@ static CUresult replay_exec_snapshot(CUgraphExec exec, CUstream stream)
         const size_t index = exec->order[i];
         if (exec->node_enabled && !exec->node_enabled[index])
             continue;
+        /* Publish the serial before an event, copy, callback or allocation
+         * can observe the graph's completion so far. */
+        if (replay_phase == GRAPH_REPLAY_ENQUEUE &&
+            exec->nodes[index]->type != CU_GRAPH_NODE_TYPE_KERNEL) {
+            CUresult result = nvk_graph_flush_launches(exec->context);
+            if (result != CUDA_SUCCESS)
+                return result;
+        }
         CUresult result;
         if (exec->children && exec->children[index])
             result = replay_exec_snapshot(exec->children[index], stream);
@@ -3845,9 +3853,14 @@ CUresult cuGraphLaunch(CUgraphExec handle, CUstream stream)
     DeferredUserObjectLease *lease = NULL;
     if (result == CUDA_SUCCESS)
         result = create_user_object_launch_lease(exec, context, &lease);
+    if (result == CUDA_SUCCESS)
+        result = nvk_graph_flush_launches(context);
     if (result == CUDA_SUCCESS) {
         replay_phase = GRAPH_REPLAY_ENQUEUE;
         result = replay_exec_snapshot(exec, stream);
+        CUresult submit_result = nvk_graph_flush_launches(context);
+        if (result == CUDA_SUCCESS)
+            result = submit_result;
     }
     replay_phase = GRAPH_REPLAY_NONE;
     if (lease) {

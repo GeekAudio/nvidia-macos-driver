@@ -7,6 +7,7 @@
 
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -523,14 +524,28 @@ static cudaError_t resolve_kernel_function_locked(CudaRegistration *registration
     CUmodule module;
     cudaError_t error = resolve_registration_module_locked(registration, current,
                                                            &module);
-    if (error != cudaSuccess)
+    if (error != cudaSuccess) {
+        const char *example =
+            registration->kernels ? registration->kernels->device_function : "(none)";
+        fprintf(stderr,
+                "cuda_subset diagnostic: module resolve failed for kernel '%s' "
+                "(module example '%s', image %zu bytes): %s\n",
+                kernel->device_function, example, registration->image.size,
+                cudaGetErrorString(error));
         return error;
+    }
 
     CUfunction function;
     result = cuModuleGetFunction(&function, module, kernel->device_function);
     if (result == CUDA_SUCCESS) {
         kernel->context = current;
         kernel->function = function;
+    } else {
+        fprintf(stderr,
+                "cuda_subset diagnostic: module function lookup failed for kernel "
+                "'%s' (image %zu bytes): %s\n",
+                kernel->device_function, registration->image.size,
+                cudaGetErrorString(map_driver_error(result)));
     }
     return map_driver_error(result);
 }

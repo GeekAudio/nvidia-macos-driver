@@ -399,6 +399,147 @@ cleanup:
     return passed;
 }
 
+bool test_graph_raw_kernel_chain_event_boundary()
+{
+    constexpr unsigned int visible_kernel_count = 9;
+    constexpr unsigned int tail_kernel_count = 3;
+    constexpr unsigned int total_kernel_count =
+        visible_kernel_count + tail_kernel_count;
+    constexpr size_t storage_words = count + 2;
+    constexpr size_t storage_bytes = storage_words * sizeof(unsigned int);
+    unsigned int host_initial[storage_words];
+    unsigned int host_delta[storage_words];
+    unsigned int actual[storage_words] = {};
+    unsigned int *device_accumulator = nullptr;
+    unsigned int *device_delta = nullptr;
+    unsigned int *pinned_mid = nullptr;
+    cudaStream_t stream = nullptr;
+    cudaEvent_t mid_event = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    bool capture_active = false;
+    bool passed = false;
+
+    for (size_t index = 0; index < storage_words; ++index) {
+        host_initial[index] = word_guard;
+        host_delta[index] = word_guard;
+    }
+    for (unsigned int index = 0; index < count; ++index) {
+        host_initial[index + 1] = 100u + index;
+        host_delta[index + 1] = 1u + (index % 7u);
+    }
+
+    do {
+        TRY(cudaHostAlloc(reinterpret_cast<void **>(&pinned_mid), storage_bytes,
+                          cudaHostAllocDefault));
+        std::memset(pinned_mid, 0, storage_bytes);
+        pinned_mid[0] = word_guard;
+        pinned_mid[count + 1] = word_guard;
+        TRY(cudaMalloc(reinterpret_cast<void **>(&device_accumulator), storage_bytes));
+        TRY(cudaMalloc(reinterpret_cast<void **>(&device_delta), storage_bytes));
+        TRY(cudaMemcpy(device_accumulator, host_initial, storage_bytes,
+                       cudaMemcpyHostToDevice));
+        TRY(cudaMemcpy(device_delta, host_delta, storage_bytes,
+                       cudaMemcpyHostToDevice));
+        TRY(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        TRY(cudaEventCreateWithFlags(&mid_event, cudaEventDisableTiming));
+
+        TRY(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        capture_active = true;
+        for (unsigned int index = 0; index < visible_kernel_count; ++index) {
+            vector_add<<<dim3((count + block_size - 1) / block_size),
+                         dim3(block_size), 0, stream>>>(
+                device_accumulator + 1, device_delta + 1,
+                device_accumulator + 1, count);
+            TRY(cudaGetLastError());
+        }
+
+        /* The pinned D2H and event expose the first RAW-dependent segment
+         * before the graph's extra tail kernels execute. */
+        TRY(cudaMemcpyAsync(pinned_mid + 1, device_accumulator + 1,
+                            count * sizeof(unsigned int),
+                            cudaMemcpyDeviceToHost, stream));
+        TRY(cudaEventRecordWithFlags(mid_event, stream,
+                                     cudaEventRecordExternal));
+        for (unsigned int index = 0; index < tail_kernel_count; ++index) {
+            vector_add<<<dim3((count + block_size - 1) / block_size),
+                         dim3(block_size), 0, stream>>>(
+                device_accumulator + 1, device_delta + 1,
+                device_accumulator + 1, count);
+            TRY(cudaGetLastError());
+        }
+        TRY(cudaStreamEndCapture(stream, &graph));
+        capture_active = false;
+        if (!graph) {
+            std::fprintf(stderr, "graph capture returned no graph\n");
+            goto cleanup;
+        }
+        TRY(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+        TRY(cudaGraphLaunch(exec, stream));
+
+        /* Check host visibility at the event boundary before synchronizing
+         * the later tail kernels or reading the final accumulator. */
+        TRY(cudaEventSynchronize(mid_event));
+        if (pinned_mid[0] != word_guard ||
+            pinned_mid[count + 1] != word_guard) {
+            std::fprintf(stderr, "graph event D2H changed a pinned guard\n");
+            goto cleanup;
+        }
+        for (unsigned int index = 0; index < count; ++index) {
+            const unsigned int expected = host_initial[index + 1] +
+                visible_kernel_count * host_delta[index + 1];
+            if (pinned_mid[index + 1] != expected) {
+                std::fprintf(stderr,
+                             "graph event result at %u: expected %08x, got %08x\n",
+                             index, expected, pinned_mid[index + 1]);
+                goto cleanup;
+            }
+        }
+
+        TRY(cudaStreamSynchronize(stream));
+        TRY(cudaMemcpy(actual, device_accumulator, storage_bytes,
+                       cudaMemcpyDeviceToHost));
+        if (actual[0] != word_guard || actual[count + 1] != word_guard) {
+            std::fprintf(stderr, "graph tail kernels changed a device guard\n");
+            goto cleanup;
+        }
+        for (unsigned int index = 0; index < count; ++index) {
+            const unsigned int expected = host_initial[index + 1] +
+                total_kernel_count * host_delta[index + 1];
+            if (actual[index + 1] != expected) {
+                std::fprintf(stderr,
+                             "graph tail result at %u: expected %08x, got %08x\n",
+                             index, expected, actual[index + 1]);
+                goto cleanup;
+            }
+        }
+        passed = true;
+    } while (false);
+
+    if (passed)
+        std::printf("PASS CUDA graph RAW chain: %u dependent kernels, "
+                    "pinned event boundary after %u and %u tail kernels\n",
+                    total_kernel_count, visible_kernel_count,
+                    tail_kernel_count);
+
+cleanup:
+    if (capture_active && stream) {
+        cudaGraph_t incomplete_graph = nullptr;
+        (void)cudaStreamEndCapture(stream, &incomplete_graph);
+        if (incomplete_graph)
+            (void)cudaGraphDestroy(incomplete_graph);
+    }
+    if (stream) (void)cudaStreamSynchronize(stream);
+    if (exec) (void)cudaGraphExecDestroy(exec);
+    if (graph) (void)cudaGraphDestroy(graph);
+    if (mid_event) (void)cudaEventDestroy(mid_event);
+    if (stream) (void)cudaStreamDestroy(stream);
+    if (device_delta) (void)cudaFree(device_delta);
+    if (device_accumulator) (void)cudaFree(device_accumulator);
+    if (pinned_mid) (void)cudaFreeHost(pinned_mid);
+    return passed;
+}
+
 bool test_unaligned_byte_copies_and_fills()
 {
     constexpr size_t buffer_size = 127;
@@ -640,6 +781,53 @@ cleanup:
     if (nonblocking) (void)cudaStreamDestroy(nonblocking);
     if (device) (void)cudaFree(device);
     if (pinned) (void)cudaFreeHost(pinned);
+    return passed;
+}
+
+bool test_large_pageable_upload()
+{
+    // Cross two staging boundaries and finish with an unaligned tail.
+    constexpr size_t payload = 129u * 1024u * 1024u + 31u;
+    constexpr size_t guard = 13;
+    constexpr size_t bytes = payload + 2 * guard;
+    auto *source = static_cast<unsigned char *>(std::malloc(payload));
+    auto *readback = static_cast<unsigned char *>(std::malloc(bytes));
+    unsigned char *device = nullptr;
+    cudaStream_t stream = nullptr;
+    bool passed = false;
+
+    if (!source || !readback) {
+        std::fprintf(stderr, "large pageable copy test could not allocate its host buffers\n");
+        goto cleanup;
+    }
+    for (size_t i = 0; i < payload; ++i)
+        source[i] = static_cast<unsigned char>(i * 19u ^ (i >> 14) ^ (i >> 23));
+
+    TRY(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    TRY(cudaMalloc(&device, bytes));
+    TRY(cudaMemsetAsync(device, byte_guard, bytes, stream));
+    TRY(cudaMemcpyAsync(device + guard, source, payload, cudaMemcpyHostToDevice, stream));
+    TRY(cudaStreamSynchronize(stream));
+    TRY(cudaMemcpy(readback, device, bytes, cudaMemcpyDeviceToHost));
+    if (std::memcmp(readback + guard, source, payload) != 0) {
+        std::fprintf(stderr, "large pageable copy data differs\n");
+        goto cleanup;
+    }
+    for (size_t i = 0; i < guard; ++i) {
+        if (readback[i] != byte_guard || readback[guard + payload + i] != byte_guard) {
+            std::fprintf(stderr, "large pageable copy changed a guard\n");
+            goto cleanup;
+        }
+    }
+    std::printf("PASS large pageable async upload across staging boundaries\n");
+    passed = true;
+
+cleanup:
+    if (stream) (void)cudaStreamSynchronize(stream);
+    if (stream) (void)cudaStreamDestroy(stream);
+    if (device) (void)cudaFree(device);
+    std::free(readback);
+    std::free(source);
     return passed;
 }
 
@@ -1171,11 +1359,43 @@ bool test_pinned_allocation_contract()
 {
     unsigned char stack_memory[32] = {};
     void *allocation = nullptr;
+    void *device_alias = nullptr;
     bool passed = false;
 
     if (!expect(cudaHostAlloc(&allocation, sizeof(stack_memory),
                               cudaHostAllocMapped),
-                cudaErrorNotSupported, "unsupported mapped host flag"))
+                cudaSuccess, "mapped host allocation"))
+        goto cleanup;
+    if (!allocation) {
+        std::fprintf(stderr, "mapped cudaHostAlloc returned a null pointer\n");
+        goto cleanup;
+    }
+    if (!expect(cudaHostGetDevicePointer(&device_alias, allocation, 0),
+                cudaSuccess, "mapped host device alias") || !device_alias) {
+        std::fprintf(stderr, "mapped host allocation has no device alias\n");
+        goto cleanup;
+    }
+    if (!expect(cudaFreeHost(allocation), cudaSuccess,
+                "free mapped pinned base"))
+        goto cleanup;
+    allocation = nullptr;
+
+    if (!expect(cudaHostAlloc(&allocation, sizeof(stack_memory),
+                              cudaHostAllocMapped | cudaHostAllocPortable),
+                cudaSuccess, "portable mapped host allocation"))
+        goto cleanup;
+    if (!allocation) {
+        std::fprintf(stderr, "portable mapped cudaHostAlloc returned a null pointer\n");
+        goto cleanup;
+    }
+    if (!expect(cudaFreeHost(allocation), cudaSuccess,
+                "free portable mapped pinned base"))
+        goto cleanup;
+    allocation = nullptr;
+
+    if (!expect(cudaHostAlloc(&allocation, sizeof(stack_memory),
+                              cudaHostAllocWriteCombined),
+                cudaErrorNotSupported, "unsupported write-combined host flag"))
         goto cleanup;
     if (allocation != nullptr) {
         std::fprintf(stderr, "failed cudaHostAlloc returned a host pointer\n");
@@ -1221,9 +1441,13 @@ int main()
         return 1;
     if (!test_copy_kernel_chain())
         return 1;
+    if (!test_graph_raw_kernel_chain_event_boundary())
+        return 1;
     if (!test_unaligned_byte_copies_and_fills())
         return 1;
     if (!test_default_stream_and_pageable_staging())
+        return 1;
+    if (!test_large_pageable_upload())
         return 1;
     if (!test_ptds_copy_and_fill())
         return 1;

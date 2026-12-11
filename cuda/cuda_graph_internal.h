@@ -140,6 +140,7 @@ void nvk_graph_destroy_event(CUcontext context, CUevent event);
 void nvk_graph_destroy_context(CUcontext context);
 CUresult nvk_graph_stream_last_submission(CUcontext context, CUstream stream,
                                           uint64_t *serial);
+CUresult nvk_graph_flush_launches(CUcontext context);
 void nvk_graph_reap_user_object_leases(CUcontext context,
                                       uint64_t completed_serial);
 void nvk_graph_reap_completed_user_objects(CUcontext context);

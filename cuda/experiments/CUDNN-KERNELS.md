@@ -200,13 +200,15 @@ SHA-256:
 ## Legacy batch normalization inference
 
 `nvk_cudnn_batchnorm_inference_f32`, `nvk_cudnn_batchnorm_inference_f16_v1`,
-and `nvk_cudnn_batchnorm_inference_bf16_v1` use one 128-byte parameter block.
-Each thread normalizes one value using device-resident scale, bias, mean and
-variance. The narrow entries compute in FP32 and round the output to its
-storage type. The FP16 entry reads FP32 affine parameters and statistics; the
-BF16 entry reads BF16 affine parameters and statistics, following the cuDNN
-9.28.1 legacy inference type configurations. Parameter strides broadcast the
-statistics over the batch and, in spatial mode, over height and width.
+and `nvk_cudnn_batchnorm_inference_bf16_v1` use one 128-byte parameter block
+for rank-4 tensors. The `_v2` entries use a 144-byte parameter block for
+rank-5 tensors. Each thread normalizes one value using device-resident scale,
+bias, mean and variance. The narrow entries compute in FP32 and round the
+output to its storage type. The FP16 entry reads FP32 affine parameters and
+statistics; the BF16 entry reads BF16 affine parameters and statistics,
+following the cuDNN 9.28.1 legacy inference type configurations. Parameter
+strides broadcast the statistics over the batch and, in spatial mode, over
+depth, height and width.
 `NVK_CUDNN_BATCHNORM_CUBIN` overrides the bundled image. Rebuild it with LLVM
 21 and nvJitLink 12.9.86:
 

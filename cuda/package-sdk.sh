@@ -1540,11 +1540,12 @@ copy_source cuda/tests/cudnn_batchnorm.c tests/cudnn_batchnorm.c
 copy_source cuda/tests/cudnn_batchnorm_ex.c tests/cudnn_batchnorm_ex.c
 copy_source cuda/tests/cudnn_batchnorm_training_mixed_gpu.c tests/cudnn_batchnorm_training_mixed_gpu.c
 copy_source cuda/tests/cudnn_batchnorm_inference_mixed_gpu.c tests/cudnn_batchnorm_inference_mixed_gpu.c
+copy_source cuda/tests/cudnn_batchnorm_inference_rank5_gpu.c tests/cudnn_batchnorm_inference_rank5_gpu.c
 copy_source cuda/tests/cudnn_batchnorm_inference_mixed_oracle.h tests/cudnn_batchnorm_inference_mixed_oracle.h
 copy_source cuda/tests/cudnn_batchnorm_inference_mixed_oracle_test.c tests/cudnn_batchnorm_inference_mixed_oracle_test.c
 copy_source cuda/tests/cudnn_batchnorm_inference_official_abi.c tests/cudnn_batchnorm_inference_official_abi.c
 copy_source cuda/tests/run_cudnn_batchnorm_inference_static_fixtures.sh tests/run_cudnn_batchnorm_inference_static_fixtures.sh
-for file in batchnorm_inference_f32_abi.h batchnorm_inference_f32.cu batchnorm_inference_f32.ptx batchnorm_inference_f32.sm_86.cubin \
+for file in batchnorm_inference_f32_abi.h batchnorm_inference_rank5_abi.h batchnorm_inference_f32.cu batchnorm_inference_f32.ptx batchnorm_inference_f32.sm_86.cubin \
     batchnorm_training_f32_abi.h batchnorm_training_f32.cu batchnorm_training_f32.ptx batchnorm_training_f32.sm_86.cubin \
     batchnorm_graph_f32_abi.h batchnorm_graph_f32.cu batchnorm_graph_f32.ptx batchnorm_graph_f32.sm_86.cubin; do
     copy_source "cuda/kernels/cudnn/$file" "cuda/kernels/cudnn/$file"
@@ -2317,8 +2318,8 @@ for format in f32 f16 bf16; do
 done
 
 bn_fixture="$REPO_ROOT/cuda/kernels/cudnn/batchnorm_inference_f32"
-verify_sha256 "$bn_fixture.ptx" 069269f6b56a66455506eb9fadc84dfacd2f5d2e11e6354d09bbc5b39f9c674a
-verify_sha256 "$bn_fixture.sm_86.cubin" a3342c934da48b8865630df805c90f3932a2935752de606a5a6dc83b446ecf80
+verify_sha256 "$bn_fixture.ptx" b7817d32fc7673244647eadd479464a2a86d0aad97c79938aa23c2b73e775f00
+verify_sha256 "$bn_fixture.sm_86.cubin" cb7f27909711674fb9edf303cbd0b03fb6cabae01e6051c3c71a1d5ec0647e9a
 for bn_entry in nvk_cudnn_batchnorm_inference_f32 \
                 nvk_cudnn_batchnorm_inference_f16_v1 \
                 nvk_cudnn_batchnorm_inference_bf16_v1; do
@@ -2327,6 +2328,15 @@ for bn_entry in nvk_cudnn_batchnorm_inference_f32 \
         --entry "$bn_entry" --parameter-size 128 \
         --ptx "$bn_fixture.ptx" --cubin "$bn_fixture.sm_86.cubin" ||
         fail "cuDNN BatchNorm inference PTX/cubin ABI verification failed: $bn_entry"
+done
+for bn_entry in nvk_cudnn_batchnorm_inference_f32_v2 \
+                nvk_cudnn_batchnorm_inference_f16_v2 \
+                nvk_cudnn_batchnorm_inference_bf16_v2; do
+    verify_nvptx_fixture "$bn_fixture.ptx" "$bn_entry"
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$bn_entry" --parameter-size 144 \
+        --ptx "$bn_fixture.ptx" --cubin "$bn_fixture.sm_86.cubin" ||
+        fail "cuDNN BatchNorm rank-5 inference PTX/cubin ABI verification failed: $bn_entry"
 done
 
 bn_training_fixture="$REPO_ROOT/cuda/kernels/cudnn/batchnorm_training_f32"
@@ -3906,6 +3916,7 @@ for relative_file in \
     bin/cudnn_batchnorm_ex \
     bin/cudnn_batchnorm_training_mixed_gpu \
     bin/cudnn_batchnorm_rank5_gpu \
+    bin/cudnn_batchnorm_inference_rank5_gpu \
     bin/cudnn_batchnorm_inference_mixed_gpu \
     bin/cudnn_convolution_bias_activation \
     include/cudnn_graph.h \
@@ -4264,6 +4275,7 @@ for relative_file in \
     tests/cudnn_batchnorm_ex.c \
     tests/cudnn_batchnorm_training_mixed_gpu.c \
     tests/cudnn_batchnorm_inference_mixed_gpu.c \
+    tests/cudnn_batchnorm_inference_rank5_gpu.c \
     tests/cudnn_batchnorm_inference_mixed_oracle.h \
     tests/cudnn_batchnorm_inference_mixed_oracle_test.c \
     tests/cudnn_batchnorm_inference_official_abi.c \
@@ -4272,6 +4284,7 @@ for relative_file in \
     cuda/kernels/cudnn/batchnorm_inference_f32.ptx \
     cuda/kernels/cudnn/batchnorm_inference_f32.sm_86.cubin \
     cuda/kernels/cudnn/batchnorm_inference_f32_abi.h \
+    cuda/kernels/cudnn/batchnorm_inference_rank5_abi.h \
     cuda/kernels/cudnn/batchnorm_training_f32.cu \
     cuda/kernels/cudnn/batchnorm_training_f32.ptx \
     cuda/kernels/cudnn/batchnorm_training_f32.sm_86.cubin \

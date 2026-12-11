@@ -25,6 +25,13 @@ if [ "$base" = batchnorm_inference_f32 ]; then
       --entry "$entry" --parameter-size "$size" \
       --ptx "$tmp/$base.ptx" --cubin "$tmp/$base.sm_86.cubin"
   done
+  for entry in nvk_cudnn_batchnorm_inference_f32_v2 \
+              nvk_cudnn_batchnorm_inference_f16_v2 \
+              nvk_cudnn_batchnorm_inference_bf16_v2; do
+    python3 "$script_dir/../cublaslt/verify_cubin.py" \
+      --entry "$entry" --parameter-size 144 \
+      --ptx "$tmp/$base.ptx" --cubin "$tmp/$base.sm_86.cubin"
+  done
 fi
 if [ "$base" = batchnorm_training_f32 ]; then
   for entry in nvk_cudnn_batchnorm_training_f16_v1 nvk_cudnn_batchnorm_training_bf16_v1; do

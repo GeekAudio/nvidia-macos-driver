@@ -150,7 +150,7 @@ SHA - 256 :
 <a id="legacy-batch-normalization-inference"></a>
 ## 遗留批次正常化推断
 
-`nvk_cudnn_batchnorm_inference_f32` , `nvk_cudnn_batchnorm_inference_f16_v1` ,并 `nvk_cudnn_batchnorm_inference_bf16_v1` 使用一个 128-byte 参数块。每个线程使用设备- 驻留比例、 偏差、 平均值和差异使一个值正常化。 FP32 并绕着输出到其存储类型。 FP16 条目读取 FP32 近似参数和统计； BF16 条目读取 BF16 和统计 cuDNN 9.28.1 遗留的推理类型配置。 参数长于批量，以空间模式，覆盖高度和宽度。 `NVK_CUDNN_BATCHNORM_CUBIN` 覆盖已捆绑的镜像。 LLVM 21 和 nvJitLink 12.9.86 :
+`nvk_cudnn_batchnorm_inference_f32`、`nvk_cudnn_batchnorm_inference_f16_v1` 和 `nvk_cudnn_batchnorm_inference_bf16_v1` 为 rank-4 张量使用 128-byte 参数块。`_v2` 入口为 rank-5 张量使用 144-byte 参数块。每个线程使用设备端的 scale、bias、mean 和 variance 归一化一个值。窄存储入口使用 FP32 计算并按目标存储类型舍入。FP16 入口读取 FP32 仿射参数和统计量，BF16 入口读取 BF16 仿射参数和统计量，遵循 cuDNN 9.28.1 的传统推理类型约定。参数步长让统计量沿 batch 广播，空间模式下还沿 depth、height 和 width 广播。`NVK_CUDNN_BATCHNORM_CUBIN` 可覆盖内置镜像。重建使用 LLVM 21 和 nvJitLink 12.9.86：
 
 ```sh
 CLANG=clang LLC=llc PTXJIT=./cuda/build/ptxjit NVJITLINK=/path/to/libnvJitLink.so.12 \

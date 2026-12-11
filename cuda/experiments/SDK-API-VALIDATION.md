@@ -1628,13 +1628,13 @@ severity masking and reentry without a renderer. [Callback test](../tests/cudnn_
 
 The legacy 2D pooling descriptors support max, deterministic max, average including padding and average excluding padding. Forward and backward ran on rank-4 FP32 tensors with NCHW and padded NHWC strides. Eight numerical cases on the RTX 3080 included overlapping windows, stride two, a rectangular window and cropping with negative padding. The maximum absolute difference from the CPU reference was 4.77e−7 (rounded up). Additional cases checked the two max NaN policies and event ordering. Windows must intersect the input. The input and output buffers must have disjoint address ranges. Both invalid-shape calls left their output intact.
 
-Legacy batch normalization inference uses supplied estimates of the mean and variance for rank-4 FP32 tensors. The RTX 3080 test covers spatial, spatial-persistent and per-activation modes, padded NCHW/NHWC data, derived and explicit parameter strides, alpha/beta accumulation, zero epsilon with positive variance, zero variance with positive epsilon and in-place execution. Six cases with 210 outputs each matched a double-precision CPU formula with maximum absolute error below 4.77e−7. The test checks holes, guard values and input buffers. Invalid parameters, undersized buffers and unsafe overlaps are rejected before writing. These results cover inference using the legacy C API. [FP32 hardware test](../tests/cudnn_batchnorm.c)
+Legacy batch normalization inference uses supplied estimates of the mean and variance for rank-4 and rank-5 FP32 tensors. The RTX 3080 test covers spatial, spatial-persistent and per-activation modes, padded NCHW/NHWC data, derived and explicit parameter strides, alpha/beta accumulation, zero epsilon with positive variance, zero variance with positive epsilon and in-place execution. Six rank-4 cases with 210 outputs each matched a double-precision CPU formula with maximum absolute error below 4.77e−7. The new rank-5 regression covers NCDHW data and derived 1xCx1x1x1 parameters for FP32, FP16 and BF16, with guard regions and storage-aware comparisons. Invalid parameters, undersized buffers and unsafe overlaps are rejected before writing. These results cover inference using the legacy C API. [FP32 hardware test](../tests/cudnn_batchnorm.c) · [Rank-5 hardware test](../tests/cudnn_batchnorm_inference_rank5_gpu.c)
 
-Rank-4 BatchNorm inference also supports FP16 data with FP32 parameters
-and BF16 data with BF16 parameters. The computation and host scaling
-use FP32, and output is rounded to the data type. The RTX 3080 regression
-checks spatial and per-activation modes, distinct padded strides,
-in-place and out-of-place buffers, and rejection of a mismatched output
+Rank-4 and rank-5 BatchNorm inference supports FP16 data with FP32 parameters
+and BF16 data with BF16 parameters. The computation and host scaling use FP32,
+and output is rounded to the data type. The RTX 3080 regression checks rank-4
+spatial and per-activation modes plus rank-5 spatial mode, distinct padded
+strides, in-place and out-of-place buffers, and rejection of a mismatched output
 descriptor. [Mixed inference regression](../tests/cudnn_batchnorm_inference_mixed_gpu.c)
 
 Backend Resample forward and backward support FP32, FP16, and BF16 rank-4 tensors with positive nonoverlapping strides, integer window and stride, and separate pre- and post-padding. The three modes are max pooling and average pooling with either divisor convention. For training, max pooling writes signed 8-, 32- or 64-bit window-relative indices and uses them in backward, or recomputes the winner from the forward input. Equal maxima select the first input in row-major scan order. The index tensor follows the output shape with its own strides. Fraction-valued descriptor attributes are supported when they represent integers.

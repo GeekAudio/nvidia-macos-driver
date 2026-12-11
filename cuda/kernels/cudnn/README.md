@@ -9,7 +9,7 @@ supported release workload and hardware.
 | Fixture | Forward path |
 | --- | --- |
 | `conv2d_f32`, `conv3d` | Implicit-GEMM convolution with the tensor and filter layouts exercised by the numerical tests. |
-| `batchnorm_inference_f32` | Legacy rank-4 BatchNorm with supplied statistics. FP16 data use FP32 parameters. BF16 data use BF16 parameters. |
+| `batchnorm_inference_f32` | Legacy rank-4 and rank-5 BatchNorm with supplied statistics. The original entries keep the rank-4 ABI, and `_v2` entries carry the rank-5 ABI. FP16 data use FP32 parameters. BF16 data use BF16 parameters. |
 | `softmax_f32`, `activation_f32`, `resample_f32`, `resample3d_f32` | Softmax, activation and pooling cases covered by the SDK's forward tests. |
 | `sdpa_forward` | Scaled dot-product attention with the tested masks, broadcast additive bias, attention sinks, and CUDA Graph replay. |
 
@@ -24,7 +24,7 @@ for launch layouts, rebuild commands, hashes, and experimental operations.
 | 测试镜像 | 前向路径 |
 | --- | --- |
 | `conv2d_f32`、`conv3d` | 隐式 GEMM 卷积，覆盖数值测试使用的张量和滤波器布局。 |
-| `batchnorm_inference_f32` | 使用给定统计量的传统四维 BatchNorm。FP16 数据配 FP32 参数，BF16 数据配 BF16 参数。 |
+| `batchnorm_inference_f32` | 使用给定统计量的传统四维和五维 BatchNorm。原有入口保留四维 ABI，`_v2` 入口使用五维 ABI。FP16 数据配 FP32 参数，BF16 数据配 BF16 参数。 |
 | `softmax_f32`、`activation_f32`、`resample_f32`、`resample3d_f32` | SDK 前向测试覆盖的 Softmax、激活和池化。 |
 | `sdpa_forward` | 缩放点积注意力，覆盖实测掩码、广播加性偏置、attention sink 和 CUDA Graph 回放。 |
 

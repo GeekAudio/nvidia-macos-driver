@@ -12,6 +12,7 @@
 #include "cudnn_reorder_internal.h"
 #include "kernels/cudnn/activation_f32_abi.h"
 #include "kernels/cudnn/batchnorm_inference_f32_abi.h"
+#include "kernels/cudnn/batchnorm_inference_rank5_abi.h"
 #include "kernels/cudnn/batchnorm_training_f32_abi.h"
 #include "kernels/cudnn/conv2d_f32_abi.h"
 #include "kernels/cudnn/conv3d_abi.h"
@@ -3886,6 +3887,30 @@ static cudnnStatus_t ensure_bn_inference_typed_state(
   return CUDNN_STATUS_SUCCESS;
 }
 
+static cudnnStatus_t ensure_bn_inference_rank5_state(
+    cudnnHandle_t handle, cudnnDataType_t data_type, CUfunction *function) {
+  cudnnStatus_t status = ensure_bn_inference_state(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  const char *entry = NULL;
+  switch (data_type) {
+  case CUDNN_DATA_FLOAT:
+    entry = "nvk_cudnn_batchnorm_inference_f32_v2";
+    break;
+  case CUDNN_DATA_HALF:
+    entry = "nvk_cudnn_batchnorm_inference_f16_v2";
+    break;
+  case CUDNN_DATA_BFLOAT16:
+    entry = "nvk_cudnn_batchnorm_inference_bf16_v2";
+    break;
+  default:
+    return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+  }
+  CUresult result = cuModuleGetFunction(function, handle->bn_inference_module,
+                                         entry);
+  return result == CUDA_SUCCESS ? CUDNN_STATUS_SUCCESS : map_driver_error(result);
+}
+
 cudnnStatus_t nvk_cudnn_batchnorm_training_prepare(cudnnHandle_t candidate) {
   cudnnHandle_t handle;
   cudnnStatus_t status = validate_handle(candidate, &handle);
@@ -4916,12 +4941,18 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardInference(
   cudnnTensorDescriptor_t param = find_tensor(parameter_desc);
   if (!xd || !xd->configured || !yd || !yd->configured || !param || !param->configured ||
       !batchnorm_valid_mode(mode) || !(epsilon >= CUDNN_BN_MIN_EPSILON) ||
-      !alpha || !beta || !softmax_dimensions_equal(xd, yd)) {
+      !alpha || !beta || !batchnorm_dimensions_equal(xd, yd)) {
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
+  if (xd->rank != 4 && xd->rank != 5) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    goto done;
+  }
   bool per_activation = mode == CUDNN_BATCHNORM_PER_ACTIVATION;
-  if (param->n != 1 || param->c != xd->c || param->h != (per_activation ? xd->h : 1) ||
+  if (param->rank != xd->rank || param->n != 1 || param->c != xd->c ||
+      (param->rank == 5 && param->d != (per_activation ? xd->d : 1)) ||
+      param->h != (per_activation ? xd->h : 1) ||
       param->w != (per_activation ? xd->w : 1)) {
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
@@ -4944,13 +4975,16 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardInference(
     goto done;
   }
   size_t x_span, y_span, param_span;
-  status = tensor4d_span_bytes(xd, false, &x_span);
+  status = xd->rank == 5 ? tensor_span_bytes(xd, false, &x_span)
+                         : tensor4d_span_bytes(xd, false, &x_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = tensor4d_span_bytes(yd, true, &y_span);
+  status = yd->rank == 5 ? tensor_span_bytes(yd, true, &y_span)
+                         : tensor4d_span_bytes(yd, true, &y_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = tensor4d_span_bytes(param, false, &param_span);
+  status = param->rank == 5 ? tensor_span_bytes(param, false, &param_span)
+                            : tensor4d_span_bytes(param, false, &param_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
 
@@ -4970,32 +5004,56 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationForwardInference(
     if (status != CUDNN_STATUS_SUCCESS)
       goto done;
     if (i != 1 && device_ranges_overlap(buffers[i], spans[i], y, y_span) &&
-        !(i == 0 && x == y && softmax_strides_equal(xd, yd))) {
+        !(i == 0 && x == y && batchnorm_strides_equal(xd, yd))) {
       status = CUDNN_STATUS_BAD_PARAM;
       goto done;
     }
   }
   CUfunction function = NULL;
-  status = ensure_bn_inference_typed_state(handle, xd->data_type, &function);
+  status = xd->rank == 5
+      ? ensure_bn_inference_rank5_state(handle, xd->data_type, &function)
+      : ensure_bn_inference_typed_state(handle, xd->data_type, &function);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  nvk_cudnn_bn_inference_params p = {
-      .x = (uintptr_t)x, .y = (uintptr_t)y, .scale = (uintptr_t)scale,
-      .bias = (uintptr_t)bias, .mean = (uintptr_t)mean, .variance = (uintptr_t)variance,
-      .epsilon = (float)epsilon, .storage_type = storage_type};
-  memcpy(&p.alpha, alpha, sizeof(p.alpha));
-  memcpy(&p.beta, beta, sizeof(p.beta));
-  tensor_copy_dimensions(xd, p.dimensions);
-  tensor_copy_strides(xd, p.x_stride);
-  tensor_copy_strides(yd, p.y_stride);
-  tensor_copy_strides(param, p.parameter_stride);
-  if (!per_activation)
-    p.parameter_stride[2] = p.parameter_stride[3] = 0;
-  uint64_t count = (uint64_t)xd->n * xd->c * xd->h * xd->w;
-  void *args[] = {&p};
-  status = map_driver_error(cuLaunchKernel(function,
-      (unsigned)((count + 127) / 128), 1, 1, 128, 1, 1, 0,
-      (CUstream)handle->stream, args, NULL));
+  if (xd->rank == 5) {
+    nvk_cudnn_bn_inference_rank5_params p = {
+        .x = (uintptr_t)x, .y = (uintptr_t)y, .scale = (uintptr_t)scale,
+        .bias = (uintptr_t)bias, .mean = (uintptr_t)mean,
+        .variance = (uintptr_t)variance, .epsilon = (float)epsilon,
+        .storage_type = storage_type};
+    memcpy(&p.alpha, alpha, sizeof(p.alpha));
+    memcpy(&p.beta, beta, sizeof(p.beta));
+    batchnorm_copy_dimensions(xd, p.dimensions);
+    batchnorm_copy_strides(xd, p.x_stride);
+    batchnorm_copy_strides(yd, p.y_stride);
+    batchnorm_copy_strides(param, p.parameter_stride);
+    if (!per_activation)
+      p.parameter_stride[2] = p.parameter_stride[3] = p.parameter_stride[4] = 0;
+    uint64_t count = (uint64_t)xd->n * xd->c * xd->d * xd->h * xd->w;
+    void *args[] = {&p};
+    status = map_driver_error(cuLaunchKernel(function,
+        (unsigned)((count + 127) / 128), 1, 1, 128, 1, 1, 0,
+        (CUstream)handle->stream, args, NULL));
+  } else {
+    nvk_cudnn_bn_inference_params p = {
+        .x = (uintptr_t)x, .y = (uintptr_t)y, .scale = (uintptr_t)scale,
+        .bias = (uintptr_t)bias, .mean = (uintptr_t)mean,
+        .variance = (uintptr_t)variance, .epsilon = (float)epsilon,
+        .storage_type = storage_type};
+    memcpy(&p.alpha, alpha, sizeof(p.alpha));
+    memcpy(&p.beta, beta, sizeof(p.beta));
+    tensor_copy_dimensions(xd, p.dimensions);
+    tensor_copy_strides(xd, p.x_stride);
+    tensor_copy_strides(yd, p.y_stride);
+    tensor_copy_strides(param, p.parameter_stride);
+    if (!per_activation)
+      p.parameter_stride[2] = p.parameter_stride[3] = 0;
+    uint64_t count = (uint64_t)xd->n * xd->c * xd->h * xd->w;
+    void *args[] = {&p};
+    status = map_driver_error(cuLaunchKernel(function,
+        (unsigned)((count + 127) / 128), 1, 1, 128, 1, 1, 0,
+        (CUstream)handle->stream, args, NULL));
+  }
 done:
   nvk_cudnn_error_record(status, "cudnnBatchNormalizationForwardInference", NULL);
   return status;

@@ -15,6 +15,8 @@
 
 #define NVK_CUDNN_IM2COL_KERNEL_ENV "NVK_CUDNN_IM2COL_CUBIN"
 #define NVK_CUDNN_IM2COL_KERNEL_NAME "nvk_cudnn_im2col_f32_v1"
+#define NVK_CUDNN_IM2COL_F16_KERNEL_NAME "nvk_cudnn_im2col_f16_v1"
+#define NVK_CUDNN_IM2COL_BF16_KERNEL_NAME "nvk_cudnn_im2col_bf16_v1"
 #define NVK_CUDNN_IM2COL_MAX_ELEMENTS UINT64_C(0x80000000)
 
 struct im2col_module_cache {
@@ -22,12 +24,40 @@ struct im2col_module_cache {
   unsigned long long context_id;
   CUmodule module;
   CUfunction function;
+  CUfunction function_f16;
+  CUfunction function_bf16;
   uint32_t max_grid_x;
   uint32_t max_threads_per_block;
   struct im2col_module_cache *next;
 };
 
 static struct im2col_module_cache *g_im2col_modules;
+
+static bool validate_im2col_kernel_abi(CUfunction function,
+                                       size_t expected_size) {
+  if (!function)
+    return false;
+  uint32_t parameter_count = 0;
+  size_t parameter_offset = 0;
+  size_t parameter_size = 0;
+  CUresult result = nvkCuFunctionGetParameterCount(function, &parameter_count);
+  if (result != CUDA_SUCCESS || parameter_count != 1)
+    return false;
+  result = cuFuncGetParamInfo(function, 0, &parameter_offset, &parameter_size);
+  return result == CUDA_SUCCESS && parameter_offset == 0 &&
+         parameter_size == expected_size;
+}
+
+static void try_load_typed_im2col_kernel(CUmodule module, const char *name,
+                                         CUfunction *function_out) {
+  *function_out = NULL;
+  CUfunction function = NULL;
+  if (cuModuleGetFunction(&function, module, name) != CUDA_SUCCESS)
+    return;
+  if (validate_im2col_kernel_abi(function,
+                                 sizeof(nvk_cudnn_im2col_storage_params)))
+    *function_out = function;
+}
 
 static cudnnStatus_t map_driver_error(CUresult result) {
   switch (result) {
@@ -164,19 +194,18 @@ static cudnnStatus_t ensure_im2col_kernel(
     (void)cuModuleUnload(entry->module);
     goto module_load_failed;
   }
-  uint32_t parameter_count = 0;
-  size_t parameter_offset = 0, parameter_size = 0;
-  result = nvkCuFunctionGetParameterCount(entry->function, &parameter_count);
-  if (result == CUDA_SUCCESS && parameter_count == 1)
-    result = cuFuncGetParamInfo(entry->function, 0, &parameter_offset,
-                                &parameter_size);
-  if (result != CUDA_SUCCESS || parameter_count != 1 || parameter_offset != 0 ||
-      parameter_size != sizeof(nvk_cudnn_im2col_f32_params)) {
-    if (result == CUDA_SUCCESS)
-      result = CUDA_ERROR_INVALID_IMAGE;
+  if (!validate_im2col_kernel_abi(
+          entry->function, sizeof(nvk_cudnn_im2col_f32_params))) {
+    result = CUDA_ERROR_INVALID_IMAGE;
     (void)cuModuleUnload(entry->module);
     goto module_load_failed;
   }
+  /* Typed entries are optional so an older FP32-only CUBIN remains usable. */
+  try_load_typed_im2col_kernel(entry->module, NVK_CUDNN_IM2COL_F16_KERNEL_NAME,
+                               &entry->function_f16);
+  try_load_typed_im2col_kernel(entry->module,
+                               NVK_CUDNN_IM2COL_BF16_KERNEL_NAME,
+                               &entry->function_bf16);
 
   entry->context = context;
   entry->context_id = context_id;
@@ -195,22 +224,39 @@ module_load_failed: {
 }
 
 static cudnnStatus_t launch_im2col(
-    struct im2col_module_cache *cache,
-    const nvk_cudnn_im2col_f32_params *params, cudaStream_t stream) {
-  if (!cache || !cache->function || !params || !params->output_elements)
+    struct im2col_module_cache *cache, CUfunction function,
+    const void *params, uint32_t output_elements, cudaStream_t stream) {
+  if (!cache || !function || !params || !output_elements)
     return CUDNN_STATUS_BAD_PARAM;
   if (cache->max_threads_per_block < NVK_CUDNN_IM2COL_BLOCK_SIZE)
     return CUDNN_STATUS_NOT_SUPPORTED;
   const uint64_t blocks =
-      ((uint64_t)params->output_elements + NVK_CUDNN_IM2COL_BLOCK_SIZE - 1u) /
+      ((uint64_t)output_elements + NVK_CUDNN_IM2COL_BLOCK_SIZE - 1u) /
       NVK_CUDNN_IM2COL_BLOCK_SIZE;
   if (blocks == 0 || blocks > cache->max_grid_x)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
 
   void *arguments[] = {(void *)params};
   return map_driver_error(cuLaunchKernel(
-      cache->function, (unsigned int)blocks, 1, 1,
+      function, (unsigned int)blocks, 1, 1,
       NVK_CUDNN_IM2COL_BLOCK_SIZE, 1, 1, 0, (CUstream)stream, arguments, NULL));
+}
+
+static size_t im2col_storage_bytes(cudnnDataType_t type) {
+  return nvk_cudnn_float_storage_bytes(type);
+}
+
+static uint32_t im2col_storage_type(cudnnDataType_t type) {
+  switch (type) {
+  case CUDNN_DATA_FLOAT:
+    return NVK_CUDNN_IM2COL_STORAGE_F32;
+  case CUDNN_DATA_HALF:
+    return NVK_CUDNN_IM2COL_STORAGE_F16;
+  case CUDNN_DATA_BFLOAT16:
+    return NVK_CUDNN_IM2COL_STORAGE_BF16;
+  default:
+    return UINT32_MAX;
+  }
 }
 
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnIm2Col(
@@ -239,7 +285,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnIm2Col(
     status = CUDNN_STATUS_NOT_SUPPORTED_LAYOUT;
     goto done;
   }
-  if (x_view.data_type != CUDNN_DATA_FLOAT) {
+  const uint32_t storage_type = im2col_storage_type(x_view.data_type);
+  if (storage_type == UINT32_MAX) {
     status = CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
     goto done;
   }
@@ -252,7 +299,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnIm2Col(
                                       &filter_w);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  if (filter_type != CUDNN_DATA_FLOAT) {
+  if (filter_type != x_view.data_type) {
     status = CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
     goto done;
   }
@@ -327,21 +374,23 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnIm2Col(
     goto done;
   }
   const uint64_t output_elements = row_count * column_width;
+  const size_t element_bytes = im2col_storage_bytes(x_view.data_type);
   if (output_elements == 0 ||
       output_elements > NVK_CUDNN_IM2COL_MAX_ELEMENTS ||
-      output_elements > UINT32_MAX || output_elements > SIZE_MAX / sizeof(float)) {
+      output_elements > UINT32_MAX || !element_bytes ||
+      output_elements > SIZE_MAX / element_bytes) {
     status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
     goto done;
   }
-  const size_t output_bytes = (size_t)output_elements * sizeof(float);
+  const size_t output_bytes = (size_t)output_elements * element_bytes;
 
   size_t x_span = 0;
   status = nvk_cudnn_pooling_internal_tensor_span(
       (cudnnTensorDescriptor_t)x_desc, true, &x_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  if (((uintptr_t)x & (sizeof(float) - 1u)) != 0 ||
-      ((uintptr_t)col_buffer & (sizeof(float) - 1u)) != 0) {
+  if (((uintptr_t)x % element_bytes) != 0 ||
+      ((uintptr_t)col_buffer % element_bytes) != 0) {
     status = CUDNN_STATUS_BAD_PARAM_MISALIGNED_POINTER;
     goto done;
   }
@@ -367,9 +416,9 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnIm2Col(
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
 
-  nvk_cudnn_im2col_f32_params params = {0};
-  params.x = (uint64_t)(uintptr_t)x;
-  params.col = (uint64_t)(uintptr_t)col_buffer;
+  nvk_cudnn_im2col_storage_params storage_params = {0};
+  storage_params.x = (uint64_t)(uintptr_t)x;
+  storage_params.col = (uint64_t)(uintptr_t)col_buffer;
   static const uint32_t kRank4Axes[4] = {0u, 1u, 3u, 4u};
   for (size_t axis = 0; axis < 4u; ++axis) {
     const int stride = x_view.strides[kRank4Axes[axis]];
@@ -377,25 +426,41 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnIm2Col(
       status = CUDNN_STATUS_BAD_PARAM;
       goto done;
     }
-    params.x_strides[axis] = (uint32_t)stride;
+    storage_params.x_strides[axis] = (uint32_t)stride;
   }
-  params.n = (uint32_t)n;
-  params.c = (uint32_t)c;
-  params.h = (uint32_t)h;
-  params.w = (uint32_t)w;
-  params.filter_h = (uint32_t)filter_h;
-  params.filter_w = (uint32_t)filter_w;
-  params.out_h = (uint32_t)output_h;
-  params.out_w = (uint32_t)output_w;
-  params.stride_h = (uint32_t)stride_h;
-  params.stride_w = (uint32_t)stride_w;
-  params.dilation_h = (uint32_t)dilation_h;
-  params.dilation_w = (uint32_t)dilation_w;
-  params.pad_h = pad_h;
-  params.pad_w = pad_w;
-  params.mode = mode == CUDNN_CONVOLUTION ? 1u : 0u;
-  params.output_elements = (uint32_t)output_elements;
-  status = launch_im2col(cache, &params, stream);
+  storage_params.n = (uint32_t)n;
+  storage_params.c = (uint32_t)c;
+  storage_params.h = (uint32_t)h;
+  storage_params.w = (uint32_t)w;
+  storage_params.filter_h = (uint32_t)filter_h;
+  storage_params.filter_w = (uint32_t)filter_w;
+  storage_params.out_h = (uint32_t)output_h;
+  storage_params.out_w = (uint32_t)output_w;
+  storage_params.stride_h = (uint32_t)stride_h;
+  storage_params.stride_w = (uint32_t)stride_w;
+  storage_params.dilation_h = (uint32_t)dilation_h;
+  storage_params.dilation_w = (uint32_t)dilation_w;
+  storage_params.pad_h = pad_h;
+  storage_params.pad_w = pad_w;
+  storage_params.mode = mode == CUDNN_CONVOLUTION ? 1u : 0u;
+  storage_params.output_elements = (uint32_t)output_elements;
+  storage_params.storage_type = storage_type;
+  if (storage_type == NVK_CUDNN_IM2COL_STORAGE_F32) {
+    nvk_cudnn_im2col_f32_params params;
+    memcpy(&params, &storage_params, sizeof(params));
+    status = launch_im2col(cache, cache->function, &params,
+                           (uint32_t)output_elements, stream);
+  } else {
+    CUfunction function = storage_type == NVK_CUDNN_IM2COL_STORAGE_F16
+                              ? cache->function_f16
+                              : cache->function_bf16;
+    if (!function) {
+      status = CUDNN_STATUS_NOT_SUPPORTED_RUNTIME_PREREQUISITE_MISSING;
+      goto done;
+    }
+    status = launch_im2col(cache, function, &storage_params,
+                           (uint32_t)output_elements, stream);
+  }
 
 done:
   nvk_cudnn_error_record(status, "cudnnIm2Col", NULL);

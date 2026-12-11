@@ -624,7 +624,7 @@ LSTM 推断和训练支助 FP32 ,一个层，一个方向，双向偏移，没�
 
 历史变迁支持 rank-4 FP32 , FP16 和 BF16 独立进展， alpha/beta 缩放。 跨频道 LRN 运行 FP32 rank-4 前向和后向独立加插布局奇特甚至窗口。 FP32 rank-4 熔化用途 `IMPLICIT_GEMM` 和 ReLU 具有单独的残留物或以别名表示输出的残留物。 NVIDIA cuDNN 前端测试也练习后端 TANH , SIGMOID , ELU 和 SWISH 与混合储存。 [电流变换](../tests/cudnn_transform_tensor.c) · [LRN](../tests/cudnn_lrn_reference.c) · [混乱的演变](../tests/cudnn_convolution_bias_activation.c) · [前端](../tests/cudnn_frontend.cpp)
 
-`cudnnIm2Col` 接受未分组 rank-4 FP32 NCHW 具有独立正输入进步的数以万计。 它写了一个包装的矩阵，每行一行 batch/output 位置和每个输入一列 channel/filter 位置。 RTX 3080 回归范围包括矩形过滤器、垫板、斜线、推弧、变形模式和 CUDA Graph重放。 它比较矩阵 CPU 及其包装成册的产品 OIHW 供应商-库字节对等性仍未得到核实。 [Im2col 测试](../tests/cudnn_im2col.c) · [NVIDIA cuDNN im2col API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.1/api/cudnn-cnn-library.html#cudnnim2col)
+`cudnnIm2Col` 支持未分组的 rank-4 NCHW 张量。输入和滤波器可以使用匹配的 FP32、FP16 或 BF16 存储类型，输入步长可以独立设置，卷积计算类型为 FP32。函数按照输入存储类型写出紧凑矩阵，每行对应一个 batch/输出位置，每列对应一个输入通道和滤波器位置。RTX 3080 回归测试覆盖矩形滤波器、填充、步长、膨胀、两种卷积模式，以及三种存储类型的 CUDA Graph 捕获和重放。测试将矩阵与 CPU 参考实现比较，并将使用紧凑 OIHW 滤波器的矩阵乘积与独立直接卷积比较。尚未完成与厂商库的逐字节一致性验证。[Im2col 测试](../tests/cudnn_im2col.c) · [NVIDIA cuDNN im2col API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.1/api/cudnn-cnn-library.html#cudnnim2col)
 
 遗留的 ReduceTensor 支持 rank-4/5 ADD, MUL, MIN, MAX, AMAX, AVG, NORM1和NORM2, 使用零工作区，FP32计算，FP32 或 FP16 输入和输出存储。 在添加前一个输出的倍数之前，缩放以alpha乘以减少的结果。 MIN / MAX 从非缩放输入中选择索引。RTX 3080 测试覆盖 FP16 - to-FP32 和 FP32 - to-FP16 转换，FP16 - to-FP16 输出，负alpha和稳妥的步态。 后端削减继续使用 FP32 存储。 [混合减少试验](../tests/cudnn_reduce_half_float.c)
 

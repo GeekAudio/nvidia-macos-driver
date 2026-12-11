@@ -1,9 +1,11 @@
 #include "im2col_f32_abi.h"
+#include "../cublaslt/gemm_device_helpers.h"
 
 #include <stdint.h>
 
-extern "C" __global__ void nvk_cudnn_im2col_f32_v1(
-    const nvk_cudnn_im2col_f32_params params) {
+template <typename Params>
+static __attribute__((device, always_inline)) inline void
+nvk_cudnn_im2col_storage(const Params params, uint32_t storage_type) {
   const uint32_t output_index =
       (uint32_t)blockIdx.x * (uint32_t)blockDim.x + (uint32_t)threadIdx.x;
   if (output_index >= params.output_elements)
@@ -23,7 +25,6 @@ extern "C" __global__ void nvk_cudnn_im2col_f32_v1(
   const uint32_t filter_position = k % filter_plane;
   const uint32_t filter_h = filter_position / params.filter_w;
   const uint32_t filter_w = filter_position % params.filter_w;
-
   const uint32_t sample_h = params.mode
                                 ? params.filter_h - 1u - filter_h
                                 : filter_h;
@@ -43,8 +44,22 @@ extern "C" __global__ void nvk_cudnn_im2col_f32_v1(
         (uint64_t)c * params.x_strides[1] +
         (uint64_t)input_h * params.x_strides[2] +
         (uint64_t)input_w * params.x_strides[3];
-    value = ((const float *)(uintptr_t)params.x)[source_offset];
+    value = nvk_gemm_load(params.x, source_offset, storage_type);
   }
+  nvk_gemm_store(params.col, output_index, storage_type, value);
+}
 
-  ((float *)(uintptr_t)params.col)[output_index] = value;
+extern "C" __global__ void nvk_cudnn_im2col_f32_v1(
+    const nvk_cudnn_im2col_f32_params params) {
+  nvk_cudnn_im2col_storage(params, NVK_CUDNN_IM2COL_STORAGE_F32);
+}
+
+extern "C" __global__ void nvk_cudnn_im2col_f16_v1(
+    const nvk_cudnn_im2col_storage_params params) {
+  nvk_cudnn_im2col_storage(params, NVK_CUDNN_IM2COL_STORAGE_F16);
+}
+
+extern "C" __global__ void nvk_cudnn_im2col_bf16_v1(
+    const nvk_cudnn_im2col_storage_params params) {
+  nvk_cudnn_im2col_storage(params, NVK_CUDNN_IM2COL_STORAGE_BF16);
 }

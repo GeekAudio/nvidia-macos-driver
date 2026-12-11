@@ -2476,12 +2476,20 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
 
 im2col_fixture="$REPO_ROOT/cuda/kernels/cudnn/im2col_f32"
 verify_nvptx_fixture "$im2col_fixture.ptx" nvk_cudnn_im2col_f32_v1
-verify_sha256 "$im2col_fixture.ptx" d142329369582575e6d7597f8f0a82cbdc6038273bb8ef3987aa06d3315513e9
-verify_sha256 "$im2col_fixture.sm_86.cubin" 5100a0df2864dd2ecdac33694d8c4e3459ca1be98d87ec3501d2e4105d52a046
+verify_nvptx_fixture "$im2col_fixture.ptx" nvk_cudnn_im2col_f16_v1
+verify_nvptx_fixture "$im2col_fixture.ptx" nvk_cudnn_im2col_bf16_v1
+verify_sha256 "$im2col_fixture.ptx" a44bd68bd58fa20132bc434007847d5526f3fd1a8b5213707219aac0de7a68fa
+verify_sha256 "$im2col_fixture.sm_86.cubin" fb3ea145ffab17e58c204afa666c8f96d0c9677b9b857291a79a40a819f880fd
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_im2col_f32_v1 --parameter-size 96 \
     --ptx "$im2col_fixture.ptx" --cubin "$im2col_fixture.sm_86.cubin" ||
     fail 'cuDNN im2col PTX/cubin ABI verification failed'
+for entry in nvk_cudnn_im2col_f16_v1 nvk_cudnn_im2col_bf16_v1; do
+    python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+        --entry "$entry" --parameter-size 104 \
+        --ptx "$im2col_fixture.ptx" --cubin "$im2col_fixture.sm_86.cubin" ||
+        fail "cuDNN typed im2col PTX/cubin ABI verification failed: $entry"
+done
 
 spatial_fixture="$REPO_ROOT/cuda/kernels/cudnn/spatial_transformer_f32"
 verify_sha256 "$spatial_fixture.ptx" 608a9674201f121fe74e43d05c4b51b7f4e7c402fdf410749a7c820df5f5490a

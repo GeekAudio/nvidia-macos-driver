@@ -1,6 +1,8 @@
 #include <cuda_runtime_api.h>
 #include <cudnn.h>
 
+#include "cudnn_test_float16.h"
+
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -44,6 +46,13 @@ typedef struct GuardedBuffer {
   float *host_allocation;
   size_t data_elements;
 } GuardedBuffer;
+
+typedef struct GuardedBuffer16 {
+  uint16_t *device_allocation;
+  uint16_t *device_data;
+  uint16_t *host_allocation;
+  size_t data_elements;
+} GuardedBuffer16;
 
 #define CHECK(condition, message)                                              \
   do {                                                                         \
@@ -305,6 +314,248 @@ static int check_all_canary(const GuardedBuffer *buffer, const char *label) {
   return 1;
 }
 
+static const uint16_t kCanary16 = UINT16_C(0x7bcd);
+
+static int buffer16_create(GuardedBuffer16 *buffer, size_t data_elements) {
+  const size_t total = data_elements + 2u * kGuard;
+  memset(buffer, 0, sizeof(*buffer));
+  buffer->data_elements = data_elements;
+  buffer->host_allocation = (uint16_t *)malloc(total * sizeof(uint16_t));
+  if (!buffer->host_allocation)
+    return 0;
+  for (size_t i = 0; i < total; ++i)
+    buffer->host_allocation[i] = kCanary16;
+  if (cudaMalloc((void **)&buffer->device_allocation,
+                 total * sizeof(uint16_t)) != cudaSuccess)
+    return 0;
+  buffer->device_data = buffer->device_allocation + kGuard;
+  return cudaMemcpy(buffer->device_allocation, buffer->host_allocation,
+                    total * sizeof(uint16_t), cudaMemcpyHostToDevice) ==
+         cudaSuccess;
+}
+
+static void buffer16_destroy(GuardedBuffer16 *buffer) {
+  if (buffer->device_allocation)
+    (void)cudaFree(buffer->device_allocation);
+  free(buffer->host_allocation);
+  memset(buffer, 0, sizeof(*buffer));
+}
+
+static size_t buffer16_total_elements(const GuardedBuffer16 *buffer) {
+  return buffer->data_elements + 2u * kGuard;
+}
+
+static void buffer16_reset(GuardedBuffer16 *buffer) {
+  for (size_t i = 0; i < buffer16_total_elements(buffer); ++i)
+    buffer->host_allocation[i] = kCanary16;
+}
+
+static int buffer16_upload(const GuardedBuffer16 *buffer) {
+  return cudaMemcpy(buffer->device_allocation, buffer->host_allocation,
+                    buffer16_total_elements(buffer) * sizeof(uint16_t),
+                    cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+static int buffer16_read(GuardedBuffer16 *buffer) {
+  return cudaMemcpy(buffer->host_allocation, buffer->device_allocation,
+                    buffer16_total_elements(buffer) * sizeof(uint16_t),
+                    cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+static int buffer16_guards_match(const GuardedBuffer16 *buffer,
+                                 const char *label) {
+  const size_t trailing = kGuard + buffer->data_elements;
+  for (size_t i = 0; i < kGuard; ++i) {
+    if (buffer->host_allocation[i] != kCanary16 ||
+        buffer->host_allocation[trailing + i] != kCanary16) {
+      fprintf(stderr, "%s outer guard changed at %zu\n", label, i);
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int fill_source16(GuardedBuffer16 *source, cudnnDataType_t type) {
+  buffer16_reset(source);
+  uint16_t *data = source->host_allocation + kGuard;
+  for (int n = 0; n < kN; ++n)
+    for (int c = 0; c < kC; ++c)
+      for (int h = 0; h < kH; ++h)
+        for (int w = 0; w < kW; ++w)
+          data[source_offset(n, c, h, w)] =
+              cudnn_test_encode16(type, input_value(n, c, h, w));
+  return buffer16_upload(source);
+}
+
+static int source16_is_unchanged(const GuardedBuffer16 *source,
+                                 cudnnDataType_t type) {
+  const uint16_t *data = source->host_allocation + kGuard;
+  bool occupied[kInputCapacity] = {false};
+  for (int n = 0; n < kN; ++n)
+    for (int c = 0; c < kC; ++c)
+      for (int h = 0; h < kH; ++h)
+        for (int w = 0; w < kW; ++w) {
+          const size_t offset = source_offset(n, c, h, w);
+          occupied[offset] = true;
+          const uint16_t expected =
+              cudnn_test_encode16(type, input_value(n, c, h, w));
+          if (data[offset] != expected) {
+            fprintf(stderr, "typed source changed at logical offset %zu\n",
+                    offset);
+            return 0;
+          }
+        }
+  for (size_t i = 0; i < kInputCapacity; ++i) {
+    if (!occupied[i] && data[i] != kCanary16) {
+      fprintf(stderr, "typed source stride gap/tail changed at offset %zu\n",
+              i);
+      return 0;
+    }
+  }
+  return buffer16_guards_match(source, "typed source");
+}
+
+static void cpu_im2col16(const GuardedBuffer16 *source, cudnnDataType_t type,
+                         int convolution_mode,
+                         float output[kOutputElements]) {
+  const uint16_t *data = source->host_allocation + kGuard;
+  for (int n = 0; n < kN; ++n)
+    for (int oh = 0; oh < kOH; ++oh)
+      for (int ow = 0; ow < kOW; ++ow)
+        for (int c = 0; c < kC; ++c)
+          for (int fh = 0; fh < kFH; ++fh)
+            for (int fw = 0; fw < kFW; ++fw) {
+              const int sample_fh = convolution_mode ? kFH - 1 - fh : fh;
+              const int sample_fw = convolution_mode ? kFW - 1 - fw : fw;
+              const int ih = oh * 2 - 1 + sample_fh * 2;
+              const int iw = ow * 2 - 1 + sample_fw;
+              float value = 0.0f;
+              if (ih >= 0 && ih < kH && iw >= 0 && iw < kW) {
+                value = cudnn_test_decode16(
+                    type, data[source_offset(n, c, ih, iw)]);
+              }
+              output[output_offset(n, oh, ow, c, fh, fw)] = value;
+            }
+}
+
+static int check_columns16(const GuardedBuffer16 *columns,
+                           const float reference[kOutputElements],
+                           cudnnDataType_t type) {
+  const float tolerance = type == CUDNN_DATA_HALF ? 0.001f : 0.02f;
+  const uint16_t *actual = columns->host_allocation + kGuard;
+  for (size_t i = 0; i < kOutputElements; ++i) {
+    const float value = cudnn_test_decode16(type, actual[i]);
+    if (fabsf(value - reference[i]) > tolerance) {
+      fprintf(stderr,
+              "typed im2col differs at packed element %zu: expected %.9g "
+              "got %.9g\n",
+              i, (double)reference[i], (double)value);
+      return 0;
+    }
+  }
+  for (size_t i = kOutputElements; i < columns->data_elements; ++i) {
+    if (actual[i] != kCanary16) {
+      fprintf(stderr, "typed output tail canary changed at %zu\n", i);
+      return 0;
+    }
+  }
+  return buffer16_guards_match(columns, "typed column buffer");
+}
+
+static int run_im2col_storage_case(cudnnHandle_t handle, cudaStream_t stream,
+                                   cudnnDataType_t type) {
+  cudnnTensorDescriptor_t x_desc = NULL;
+  cudnnFilterDescriptor_t w_desc = NULL;
+  cudnnConvolutionDescriptor_t conv_desc = NULL;
+  cudaGraph_t graph = NULL;
+  cudaGraphExec_t graph_exec = NULL;
+  GuardedBuffer16 source = {0};
+  GuardedBuffer16 columns = {0};
+  float reference[kOutputElements];
+  int passed = 0;
+  const char *name = type == CUDNN_DATA_HALF ? "FP16" : "BF16";
+
+  CHECK_CUDNN(cudnnCreateTensorDescriptor(&x_desc));
+  CHECK_CUDNN(cudnnCreateFilterDescriptor(&w_desc));
+  CHECK_CUDNN(cudnnCreateConvolutionDescriptor(&conv_desc));
+  CHECK_CUDNN(cudnnSetTensorNdDescriptor(x_desc, type, 4, kDimensions,
+                                         kStrides));
+  CHECK_CUDNN(cudnnSetFilter4dDescriptor(w_desc, type, CUDNN_TENSOR_NCHW, 3,
+                                         kC, kFH, kFW));
+  CHECK_CUDNN(cudnnSetConvolution2dDescriptor(
+      conv_desc, 1, 1, 2, 2, 2, 1, CUDNN_CROSS_CORRELATION,
+      CUDNN_DATA_FLOAT));
+  CHECK_CUDNN(cudnnSetConvolutionGroupCount(conv_desc, 1));
+  CHECK(buffer16_create(&source, kInputCapacity), "allocate typed source");
+  CHECK(buffer16_create(&columns, kOutputElements + kOutputTail),
+        "allocate typed im2col output");
+  CHECK(fill_source16(&source, type), "upload typed source with stride gaps");
+
+  const cudnnConvolutionMode_t modes[2] = {
+      CUDNN_CROSS_CORRELATION, CUDNN_CONVOLUTION};
+  const char *mode_names[2] = {"cross-correlation", "convolution"};
+  for (size_t mode_index = 0; mode_index < 2; ++mode_index) {
+    const int convolution_mode = modes[mode_index] == CUDNN_CONVOLUTION;
+    CHECK_CUDNN(cudnnSetConvolution2dDescriptor(
+        conv_desc, 1, 1, 2, 2, 2, 1, modes[mode_index], CUDNN_DATA_FLOAT));
+    buffer16_reset(&columns);
+    CHECK(buffer16_upload(&columns), "upload typed output canaries");
+    CHECK_CUDNN(cudnnIm2Col(handle, x_desc, source.device_data, w_desc,
+                            conv_desc, columns.device_data));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK(buffer16_read(&source), "read typed source after im2col");
+    CHECK(buffer16_read(&columns), "read typed im2col output");
+    cpu_im2col16(&source, type, convolution_mode, reference);
+    CHECK(check_columns16(&columns, reference, type),
+          "typed packed im2col CPU reference");
+    CHECK(source16_is_unchanged(&source, type),
+          "typed source and stride gaps preserved");
+    fprintf(stdout, "PASS: rank-4 NCHW %s %s im2col\n", name,
+            mode_names[mode_index]);
+  }
+
+  buffer16_reset(&columns);
+  CHECK(buffer16_upload(&columns), "upload typed canaries before graph capture");
+  CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+  CHECK_CUDNN(cudnnIm2Col(handle, x_desc, source.device_data, w_desc,
+                          conv_desc, columns.device_data));
+  CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
+  CHECK(buffer16_read(&columns), "read typed output after capture");
+  CHECK(buffer16_guards_match(&columns, "typed capture output"),
+        "typed capture leaves guards intact");
+  for (size_t i = 0; i < columns.data_elements + 2u * kGuard; ++i)
+    CHECK(columns.host_allocation[i] == kCanary16,
+          "typed capture defers writing");
+  CHECK_CUDA(cudaGraphInstantiateWithFlags(&graph_exec, graph, 0));
+  CHECK_CUDA(cudaGraphLaunch(graph_exec, stream));
+  CHECK_CUDA(cudaStreamSynchronize(stream));
+  CHECK(buffer16_read(&columns), "read typed output after graph replay");
+  cpu_im2col16(&source, type, true, reference);
+  CHECK(check_columns16(&columns, reference, type),
+        "typed graph replay matches CPU im2col");
+  fprintf(stdout, "PASS: cudnnIm2Col %s CUDA Graph capture and replay\n", name);
+  passed = 1;
+
+cleanup:
+  if (stream)
+    (void)cudaStreamSynchronize(stream);
+  if (graph_exec)
+    (void)cudaGraphExecDestroy(graph_exec);
+  if (graph)
+    (void)cudaGraphDestroy(graph);
+  if (conv_desc)
+    (void)cudnnDestroyConvolutionDescriptor(conv_desc);
+  if (w_desc)
+    (void)cudnnDestroyFilterDescriptor(w_desc);
+  if (x_desc)
+    (void)cudnnDestroyTensorDescriptor(x_desc);
+  buffer16_destroy(&columns);
+  buffer16_destroy(&source);
+  if (passed)
+    fprintf(stdout, "PASS: cudnnIm2Col %s storage regression\n", name);
+  return passed;
+}
+
 int main(void) {
   cudnnHandle_t handle = NULL;
   cudaStream_t stream = NULL;
@@ -382,6 +633,11 @@ int main(void) {
   CHECK(buffer_read(&columns), "read output after graph replay");
   CHECK(check_columns(&columns, reference), "graph replay matches CPU im2col");
   puts("PASS: cudnnIm2Col CUDA Graph capture and replay");
+
+  CHECK(run_im2col_storage_case(handle, stream, CUDNN_DATA_HALF),
+        "FP16 im2col storage regression");
+  CHECK(run_im2col_storage_case(handle, stream, CUDNN_DATA_BFLOAT16),
+        "BF16 im2col storage regression");
 
   /* Officially unsupported groups must fail before touching col_buffer. */
   CHECK_CUDNN(cudnnSetConvolutionGroupCount(conv_desc, 2));

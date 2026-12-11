@@ -169,7 +169,12 @@ class StagePackage(unittest.TestCase):
         args = tuple(str(a) for a in args)
         self.calls.append(args)
         tool, status, stdout = args[0], 0, ""
-        if tool == "git":
+        if tool == "/bin/bash" and len(args) >= 2 and args[1].endswith("/tools/display-brightness-sync/build.sh"):
+            self.assertEqual(len(args), 3)
+            output = Path(args[2])
+            output.write_bytes(b"display brightness helper")
+            output.chmod(0o755)
+        elif tool == "git":
             stdout = "feed123\n"
         elif tool == "lipo":
             self.assertEqual(args[2:], ("-verify_arch", "x86_64"))

@@ -181,6 +181,11 @@ cuDeviceGetAttribute(int *value, CUdevice_attribute attribute, CUdevice device)
         /* The single Vulkan submission queue has no priority levels. */
         *value = 0;
         return CUDA_SUCCESS;
+    case CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING:
+        /* Device and host allocations do not share one GPU-addressable
+         * pointer space in the NVK backend. */
+        *value = 0;
+        return CUDA_SUCCESS;
     case CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH:
         /* Cooperative kernel launch is not implemented by this backend. */
         *value = 0;
@@ -243,6 +248,15 @@ cuDeviceGetAttribute(int *value, CUdevice_attribute attribute, CUdevice device)
         if (!optin_limit)
             return CUDA_ERROR_NOT_SUPPORTED;
         *value = (int)optin_limit;
+        return CUDA_SUCCESS;
+    }
+    case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: {
+        const unsigned sm = nvk_cuda_device_sm(properties.vendorID, properties.deviceID);
+        const uint32_t shared_limit =
+            nvk_cuda_device_shared_memory_per_sm(sm, limits->maxComputeSharedMemorySize);
+        if (!shared_limit)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        *value = (int)shared_limit;
         return CUDA_SUCCESS;
     }
     case CU_DEVICE_ATTRIBUTE_WARP_SIZE:
@@ -460,11 +474,17 @@ nvkCuDeviceGetRuntimeProperties(struct cudaDeviceProp *output, int device)
      * shared with cudaDevAttrCooperativeLaunch. */
     properties.cooperativeLaunch = 0;
     properties.memoryPoolsSupported = 1;
-    if (vk_properties.deviceID == 0x2206) {
+    const unsigned sm = nvk_cuda_device_sm(vk_properties.vendorID,
+                                           vk_properties.deviceID);
+    if (sm != 0) {
+        properties.sharedMemPerMultiprocessor =
+            nvk_cuda_device_shared_memory_per_sm(
+                sm, properties.sharedMemPerBlock);
+    }
+    if (sm == 86) {
         properties.regsPerBlock = 65536;
         properties.regsPerMultiprocessor = 65536;
         properties.maxThreadsPerMultiProcessor = 1536;
-        properties.sharedMemPerMultiprocessor = 100u * 1024u;
         properties.maxBlocksPerMultiProcessor = 16;
         /* NVK exposes no extra per-block shared-memory reservation to the
          * Runtime. Per-block opt-in remains capped by this backend's current

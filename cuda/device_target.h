@@ -29,4 +29,19 @@ static inline uint32_t nvk_cuda_device_optin_shared_limit(
     return backend_limit < architectural_limit ? backend_limit : architectural_limit;
 }
 
+/* The supported NVIDIA architectures allocate 100 KiB of shared memory
+ * to each SM. Unknown identities retain the backend's workgroup limit. */
+static inline uint32_t nvk_cuda_device_shared_memory_per_sm(
+    unsigned sm, uint32_t backend_limit)
+{
+    switch (sm) {
+    case 86:
+    case 89:
+    case 120:
+        return 100u * 1024u;
+    default:
+        return backend_limit;
+    }
+}
+
 #endif

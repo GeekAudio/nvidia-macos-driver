@@ -1917,6 +1917,43 @@ static bool host_allocation_context_matches(
              (allocation->flags & CU_MEMHOSTALLOC_PORTABLE) != 0));
 }
 
+/*
+ * CUDA's unified addressing makes a pinned host pointer usable as a kernel
+ * argument. NVK maps that allocation at a separate device address, so kernel
+ * parameters that contain the host virtual address must be rebased before the
+ * Vulkan launch. The metadata exposes the argument sizes but not their C
+ * types. A 64-bit value that falls inside a live pinned allocation identifies
+ * a pointer argument without treating ordinary integers as addresses.
+ */
+static void resolve_host_kernel_parameters(
+    CUcontext context, const struct CUfunc_st *function,
+    void **arguments, void **resolved_arguments,
+    uint64_t *resolved_values)
+{
+    for (uint32_t index = 0; index < function->parameter_count; ++index) {
+        resolved_arguments[index] = arguments[index];
+        if (function->parameters[index].size != sizeof(uint64_t))
+            continue;
+
+        uint64_t host_address = 0;
+        memcpy(&host_address, arguments[index], sizeof(host_address));
+        struct CudaHostAllocation *allocation =
+            find_host_range((const void *)(uintptr_t)host_address, 1, NULL);
+        if (!allocation || !allocation->vk ||
+            !host_allocation_context_matches(allocation, context))
+            continue;
+
+        uint64_t device_address = cuda_vk_buffer_address(allocation->vk);
+        uint64_t offset = host_address - (uintptr_t)allocation->pointer;
+        if (!device_address || offset >= allocation->size ||
+            offset > UINT64_MAX - device_address)
+            continue;
+
+        resolved_values[index] = device_address + offset;
+        resolved_arguments[index] = &resolved_values[index];
+    }
+}
+
 static bool host_range_has_protection(const void *pointer,
                                       size_t bytes,
                                       vm_prot_t required_protection)
@@ -6735,6 +6772,8 @@ static CUresult cu_launch_kernel_impl(
     CUcontext context;
     CUfunction live_function;
     void *packed_parameters[CUDA_KERNEL_MAX_PARAMETERS];
+    void *resolved_parameters[CUDA_KERNEL_MAX_PARAMETERS];
+    uint64_t resolved_values[CUDA_KERNEL_MAX_PARAMETERS];
     char error[512] = {0};
     uint64_t serial = 0;
     CUresult init_result = require_initialized();
@@ -6815,6 +6854,10 @@ static CUresult cu_launch_kernel_impl(
     }
     if (phase == GRAPH_REPLAY_VALIDATE)
         return CUDA_SUCCESS;
+
+    resolve_host_kernel_parameters(context, live_function, kernel_parameters,
+                                   resolved_parameters, resolved_values);
+    kernel_parameters = resolved_parameters;
 
     struct CudaVkKernelTraceInfo trace_info = {0};
     const struct CudaVkKernelTraceInfo *trace_info_pointer = NULL;

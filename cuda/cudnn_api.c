@@ -4754,6 +4754,45 @@ static void tensor_copy_dimensions(const cudnnTensorDescriptor_t desc,
   dimensions[3] = (uint32_t)desc->w;
 }
 
+static void batchnorm_copy_dimensions(const cudnnTensorDescriptor_t desc,
+                                      uint32_t dimensions[5]) {
+  dimensions[0] = (uint32_t)desc->n;
+  dimensions[1] = (uint32_t)desc->c;
+  dimensions[2] = desc->rank == 5 ? (uint32_t)desc->d : 1u;
+  dimensions[3] = (uint32_t)desc->h;
+  dimensions[4] = (uint32_t)desc->w;
+}
+
+static void batchnorm_copy_strides(const cudnnTensorDescriptor_t desc,
+                                   uint32_t strides[5]) {
+  strides[0] = (uint32_t)desc->n_stride;
+  strides[1] = (uint32_t)desc->c_stride;
+  strides[2] = desc->rank == 5 ? (uint32_t)desc->d_stride : 0u;
+  strides[3] = (uint32_t)desc->h_stride;
+  strides[4] = (uint32_t)desc->w_stride;
+}
+
+static bool batchnorm_dimensions_equal(const cudnnTensorDescriptor_t left,
+                                       const cudnnTensorDescriptor_t right) {
+  if (!left || !right || left->rank != right->rank ||
+      (left->rank != 4 && left->rank != 5))
+    return false;
+  return left->n == right->n && left->c == right->c &&
+         (left->rank != 5 || left->d == right->d) &&
+         left->h == right->h && left->w == right->w;
+}
+
+static bool batchnorm_strides_equal(const cudnnTensorDescriptor_t left,
+                                    const cudnnTensorDescriptor_t right) {
+  if (!batchnorm_dimensions_equal(left, right))
+    return false;
+  return left->n_stride == right->n_stride &&
+         left->c_stride == right->c_stride &&
+         (left->rank != 5 || left->d_stride == right->d_stride) &&
+         left->h_stride == right->h_stride &&
+         left->w_stride == right->w_stride;
+}
+
 static bool batchnorm_valid_mode(cudnnBatchNormMode_t mode) {
   return mode == CUDNN_BATCHNORM_PER_ACTIVATION || mode == CUDNN_BATCHNORM_SPATIAL ||
          mode == CUDNN_BATCHNORM_SPATIAL_PERSISTENT;
@@ -4771,7 +4810,11 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDeriveBNTensorDescriptor(
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (x->rank != 4 || x->data_type != CUDNN_DATA_FLOAT) {
+  if (x->rank != 4 && x->rank != 5) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    goto done;
+  }
+  if (!nvk_cudnn_float_storage_bytes(x->data_type)) {
     status = CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
     goto done;
   }
@@ -4781,9 +4824,20 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDeriveBNTensorDescriptor(
   // storage for a packed per-activation parameter tensor.
   if (x->c_stride == 1 && x->w_stride >= x->c)
     format = CUDNN_TENSOR_NHWC;
-  status = cudnnSetTensor4dDescriptor(derived, format, x->data_type, 1, x->c,
-                                      per_activation ? x->h : 1,
-                                      per_activation ? x->w : 1);
+  int dimensions[5] = {1, x->c, 1, 1, 1};
+  int rank = x->rank;
+  if (rank == 5) {
+    dimensions[2] = per_activation ? x->d : 1;
+    dimensions[3] = per_activation ? x->h : 1;
+    dimensions[4] = per_activation ? x->w : 1;
+  } else {
+    dimensions[2] = per_activation ? x->h : 1;
+    dimensions[3] = per_activation ? x->w : 1;
+  }
+  const cudnnDataType_t parameter_type =
+      x->data_type == CUDNN_DATA_HALF ? CUDNN_DATA_FLOAT : x->data_type;
+  status = cudnnSetTensorNdDescriptorEx(derived, format, parameter_type, rank,
+                                        dimensions);
 done:
   nvk_cudnn_error_record(status, "cudnnDeriveBNTensorDescriptor", NULL);
   return status;
@@ -4993,9 +5047,12 @@ static cudnnStatus_t batchnorm_training_descriptors(
     size_t *x_span, size_t *output_span, size_t *dy_span, size_t *parameter_span) {
   if (!batchnorm_valid_mode(mode) || !x || !output || !parameter ||
       !x->configured || !output->configured || !parameter->configured ||
-      !softmax_dimensions_equal(x, output) ||
-      (p->backward && (!dy || !dy->configured || !softmax_dimensions_equal(x, dy))))
+      !batchnorm_dimensions_equal(x, output) ||
+      (p->backward &&
+       (!dy || !dy->configured || !batchnorm_dimensions_equal(x, dy))))
     return CUDNN_STATUS_BAD_PARAM;
+  if (x->rank != 4 && x->rank != 5)
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
   if (!batchnorm_training_storage_supported(x->data_type) ||
       output->data_type != x->data_type ||
       parameter->data_type != CUDNN_DATA_FLOAT ||
@@ -5003,27 +5060,33 @@ static cudnnStatus_t batchnorm_training_descriptors(
     return CUDNN_STATUS_NOT_SUPPORTED;
 
   p->spatial = mode != CUDNN_BATCHNORM_PER_ACTIVATION;
-  if (parameter->n != 1 || parameter->c != x->c ||
+  if (parameter->rank != x->rank || parameter->n != 1 ||
+      parameter->c != x->c ||
+      (parameter->rank == 5 &&
+       parameter->d != (p->spatial ? 1 : x->d)) ||
       parameter->h != (p->spatial ? 1 : x->h) ||
       parameter->w != (p->spatial ? 1 : x->w))
     return CUDNN_STATUS_BAD_PARAM;
 
-  cudnnStatus_t status = tensor4d_span_bytes(x, false, x_span);
+  cudnnStatus_t status = x->rank == 5 ? tensor_span_bytes(x, false, x_span)
+                                     : tensor4d_span_bytes(x, false, x_span);
   if (status == CUDNN_STATUS_SUCCESS)
-    status = tensor4d_span_bytes(output, true, output_span);
+    status = x->rank == 5 ? tensor_span_bytes(output, true, output_span)
+                          : tensor4d_span_bytes(output, true, output_span);
   if (status == CUDNN_STATUS_SUCCESS)
-    status = tensor4d_span_bytes(parameter, true, parameter_span);
+    status = x->rank == 5 ? tensor_span_bytes(parameter, true, parameter_span)
+                          : tensor4d_span_bytes(parameter, true, parameter_span);
   if (status == CUDNN_STATUS_SUCCESS && dy)
-    status = tensor4d_span_bytes(dy, false, dy_span);
+    status = x->rank == 5 ? tensor_span_bytes(dy, false, dy_span)
+                          : tensor4d_span_bytes(dy, false, dy_span);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  tensor_copy_dimensions(x, p->dimensions);
-  p->dimensions[4] = 1;
-  tensor_copy_strides(x, p->x_stride);
-  tensor_copy_strides(output, p->output_stride);
-  tensor_copy_strides(parameter, p->parameter_stride);
+  batchnorm_copy_dimensions(x, p->dimensions);
+  batchnorm_copy_strides(x, p->x_stride);
+  batchnorm_copy_strides(output, p->output_stride);
+  batchnorm_copy_strides(parameter, p->parameter_stride);
   if (dy)
-    tensor_copy_strides(dy, p->dy_stride);
+    batchnorm_copy_strides(dy, p->dy_stride);
   return CUDNN_STATUS_SUCCESS;
 }
 
@@ -5099,7 +5162,7 @@ static cudnnStatus_t batchnorm_forward_training_impl(
       {saved_mean, ps, sizeof(float), true},
       {saved_inverse, ps, sizeof(float), true}};
   status = batchnorm_check_buffers(buffers, sizeof(buffers) / sizeof(buffers[0]),
-                                  x == y && softmax_strides_equal(xd, yd));
+                                  x == y && batchnorm_strides_equal(xd, yd));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   memcpy(&p.alpha_data, alpha, sizeof(float));
@@ -5171,7 +5234,7 @@ static cudnnStatus_t batchnorm_backward_impl(
       {saved_mean, ps, sizeof(float), false},
       {saved_inverse, ps, sizeof(float), false}};
   status = batchnorm_check_buffers(buffers, sizeof(buffers) / sizeof(buffers[0]),
-                                  dx == dy && softmax_strides_equal(dx_view, dy_view));
+                                  dx == dy && batchnorm_strides_equal(dx_view, dy_view));
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   memcpy(&p.alpha_data, alpha_data, sizeof(float));
@@ -5317,7 +5380,7 @@ cudnnGetBatchNormalizationTrainingExReserveSpaceSize(
       !batchnorm_training_storage_supported(x->data_type))
     status = CUDNN_STATUS_NOT_SUPPORTED;
   if (status == CUDNN_STATUS_SUCCESS)
-    status = tensor4d_span_bytes(x, false, &x_span);
+    status = tensor_span_bytes(x, false, &x_span);
   (void)x_span;
   if (status == CUDNN_STATUS_SUCCESS)
     *size_in_bytes = result;

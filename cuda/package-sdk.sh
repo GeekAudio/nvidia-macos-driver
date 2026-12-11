@@ -876,6 +876,7 @@ copy_source cuda/tests/probes/cudnn_folded_conv_backward_data_official_abi.c tes
 copy_source cuda/tests/probes/cudnn_backward_data_polyphase_cpu_oracle.c tests/probes/cudnn_backward_data_polyphase_cpu_oracle.c
 copy_source cuda/tests/probes/cudnn_backward_data_polyphase_cpu_oracle.py tests/probes/cudnn_backward_data_polyphase_cpu_oracle.py
 copy_source cuda/tests/cudnn_im2col.c tests/cudnn_im2col.c
+copy_source cuda/tests/cudnn_batchnorm_rank5_gpu.c tests/cudnn_batchnorm_rank5_gpu.c
 copy_source cuda/tests/cudnn_normalization.c tests/cudnn_normalization.c
 copy_source cuda/tests/cudnn_lrn_reference.c tests/cudnn_lrn_reference.c
 copy_source cuda/tests/cudnn_lrn_abi.c tests/cudnn_lrn_abi.c
@@ -3904,6 +3905,7 @@ for relative_file in \
     bin/cudnn_dropout \
     bin/cudnn_batchnorm_ex \
     bin/cudnn_batchnorm_training_mixed_gpu \
+    bin/cudnn_batchnorm_rank5_gpu \
     bin/cudnn_batchnorm_inference_mixed_gpu \
     bin/cudnn_convolution_bias_activation \
     include/cudnn_graph.h \

@@ -226,7 +226,7 @@ all: $(OUT)/cufft_rank3_cpu $(OUT)/cufft_rank3_real_cpu $(OUT)/cufft_plan3d_abi 
 all: $(OUT)/cufft_rank3_real64_cpu $(OUT)/cufft_rank3_real64_abi.o $(OUT)/cufft_plan3d_real64_gpu $(OUT)/cufft_plan3d_padded_gpu
 all: $(OUT)/cufft_estimate_cpu $(OUT)/cufft_embedded_complex_gpu
 all: $(OUT)/stream_metadata_identity_gpu $(OUT)/stream_metadata_identity_gpu_ptds
-all: $(OUT)/cuda_jit_flags_gpu $(OUT)/driver_link_max_registers_gpu $(OUT)/cudnn_batchnorm_training_mixed_gpu
+all: $(OUT)/cuda_jit_flags_gpu $(OUT)/driver_link_max_registers_gpu $(OUT)/cudnn_batchnorm_training_mixed_gpu $(OUT)/cudnn_batchnorm_rank5_gpu
 all: $(OUT)/pitched_memset $(OUT)/pitched_memset_ptds
 all: $(OUT)/driver_memset_16_32 $(OUT)/driver_memset_16_32_ptds
 all: $(OUT)/cuda_graph_memset_nodes
@@ -1272,6 +1272,10 @@ $(OUT)/cudnn_batchnorm_training_mixed_gpu: tests/cudnn_batchnorm_training_mixed_
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudnn_nvk -lcudart_nvk $(LDFLAGS) -o "$@"
 
+$(OUT)/cudnn_batchnorm_rank5_gpu: tests/cudnn_batchnorm_rank5_gpu.c tests/cudnn_test_float16.h $(DNN_HEADERS) include/cuda_runtime_api.h $(OUT)/libcudnn.dylib $(OUT)/libcudart.dylib $(DNN_BATCHNORM_TRAINING_KERNEL)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
+	    $(LOCAL_LINK) -lcudnn_nvk -lcudart_nvk $(LDFLAGS) -o "$@"
+
 $(OUT)/cudnn_batchnorm_inference_mixed_gpu: tests/cudnn_batchnorm_inference_mixed_oracle.h tests/cudnn_test_float16.h
 $(OUT)/cudnn_norm: $(DNN_NORM_KERNEL) $(DNN_POINTWISE_KERNEL)
 $(OUT)/cudnn_norm_backward: $(DNN_NORM_BACKWARD_KERNEL)
@@ -1639,6 +1643,7 @@ test: test-calibrated-clock-cpu test-kernel-trace-queue-cpu test-trace-correlati
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BATCHNORM_CUBIN="$(abspath $(DNN_BATCHNORM_KERNEL))" NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" "$(OUT)/cudnn_batchnorm"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" "$(OUT)/cudnn_batchnorm_ex"
 	NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" "$(OUT)/cudnn_batchnorm_training_mixed_gpu"
+	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BATCHNORM_TRAINING_CUBIN="$(abspath $(DNN_BATCHNORM_TRAINING_KERNEL))" "$(OUT)/cudnn_batchnorm_rank5_gpu"
 	NVK_CUDNN_BATCHNORM_CUBIN="$(abspath $(DNN_BATCHNORM_KERNEL))" "$(OUT)/cudnn_batchnorm_inference_mixed_gpu"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_POOLING_CUBIN="$(abspath $(DNN_POOLING_KERNEL))" NVK_CUDNN_RESAMPLE_CUBIN="$(abspath $(DNN_RESAMPLE_KERNEL))" "$(OUT)/cudnn_pooling"
 	NVK_CUDNN_CUBIN="$(abspath $(DNN_KERNEL))" NVK_CUDNN_BACKWARD_CUBIN="$(abspath $(DNN_BACKWARD_KERNEL))" "$(OUT)/cudnn_backward"

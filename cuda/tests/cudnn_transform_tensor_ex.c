@@ -1,6 +1,8 @@
 #include <cuda_runtime_api.h>
 #include <cudnn.h>
 
+#include "cudnn_test_float16.h"
+
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -718,6 +720,166 @@ cleanup:
   return passed;
 }
 
+static int run_rank5_folding_mixed(cudnnHandle_t handle,
+                                   cudnnDataType_t data_type,
+                                   const char *name) {
+  enum { kRank = 5, kSourceStorage = 24, kDestinationStorage = 16 };
+  const int source_dimensions[kRank] = {1, 1, 2, 2, 2};
+  const int source_strides[kRank] = {24, 24, 16, 4, 1};
+  const int destination_dimensions[kRank] = {1, 8, 1, 1, 1};
+  const int destination_strides[kRank] = {16, 2, 2, 1, 1};
+  const uint32_t fold[kRank - 2] = {2, 2, 2};
+  uint16_t source_host[kSourceStorage];
+  uint16_t destination_host[kDestinationStorage];
+  uint16_t source_initial[kSourceStorage];
+  uint16_t destination_initial[kDestinationStorage];
+  uint16_t roundtrip_initial[kSourceStorage];
+  cudnnTensorDescriptor_t source_desc = NULL, destination_desc = NULL;
+  cudnnTensorTransformDescriptor_t transform = NULL;
+  uint16_t *source_data = NULL, *destination_data = NULL,
+           *roundtrip_data = NULL;
+  const float one = 1.0f, zero = 0.0f, canary = -5200.0f;
+  const uint16_t canary_bits = cudnn_test_encode16(data_type, canary);
+  int passed = 0;
+
+  for (size_t i = 0; i < kSourceStorage; ++i)
+    source_host[i] = canary_bits;
+  for (size_t i = 0; i < kDestinationStorage; ++i)
+    destination_host[i] = canary_bits;
+  for (int d = 0; d < source_dimensions[2]; ++d)
+    for (int h = 0; h < source_dimensions[3]; ++h)
+      for (int w = 0; w < source_dimensions[4]; ++w) {
+        const size_t offset = (size_t)d * source_strides[2] +
+            (size_t)h * source_strides[3] + (size_t)w * source_strides[4];
+        source_host[offset] = cudnn_test_encode16(
+            data_type, (float)(100 * d + 10 * h + w));
+      }
+  memcpy(source_initial, source_host, sizeof(source_host));
+  memcpy(destination_initial, destination_host, sizeof(destination_host));
+  memcpy(roundtrip_initial, source_host, sizeof(roundtrip_initial));
+  for (size_t i = 0; i < kSourceStorage; ++i)
+    roundtrip_initial[i] = canary_bits;
+
+  CHECK(cudnnCreateTensorDescriptor(&source_desc) == CUDNN_STATUS_SUCCESS,
+        "create mixed rank-5 folding source descriptor");
+  CHECK(cudnnCreateTensorDescriptor(&destination_desc) == CUDNN_STATUS_SUCCESS,
+        "create mixed rank-5 folding destination descriptor");
+  CHECK(cudnnSetTensorNdDescriptor(source_desc, data_type, kRank,
+                                   source_dimensions, source_strides) ==
+            CUDNN_STATUS_SUCCESS,
+        "configure mixed rank-5 folding source descriptor");
+  CHECK(cudnnSetTensorNdDescriptor(destination_desc, data_type, kRank,
+                                   destination_dimensions, destination_strides) ==
+            CUDNN_STATUS_SUCCESS,
+        "configure mixed rank-5 folding destination descriptor");
+  CHECK(cudnnCreateTensorTransformDescriptor(&transform) ==
+            CUDNN_STATUS_SUCCESS,
+        "create mixed rank-5 folding transform descriptor");
+  CHECK(cudnnSetTensorTransformDescriptor(
+            transform, kRank, CUDNN_TENSOR_NCHW, NULL, NULL, fold,
+            CUDNN_TRANSFORM_FOLD) == CUDNN_STATUS_SUCCESS,
+        "configure mixed rank-5 folding transform");
+  CHECK(cudaMalloc((void **)&source_data, sizeof(source_host)) == cudaSuccess,
+        "allocate mixed rank-5 folding source");
+  CHECK(cudaMalloc((void **)&destination_data, sizeof(destination_host)) ==
+            cudaSuccess,
+        "allocate mixed rank-5 folding destination");
+  CHECK(cudaMemcpy(source_data, source_host, sizeof(source_host),
+                   cudaMemcpyHostToDevice) == cudaSuccess &&
+            cudaMemcpy(destination_data, destination_host,
+                       sizeof(destination_host), cudaMemcpyHostToDevice) ==
+                cudaSuccess,
+        "upload mixed rank-5 folding buffers");
+  {
+    const cudnnStatus_t status = cudnnTransformTensorEx(
+        handle, transform, &one, source_desc, source_data, &zero,
+        destination_desc, destination_data);
+    if (status != CUDNN_STATUS_SUCCESS)
+      fprintf(stderr, "mixed fold %s status=%d %s\n", name, (int)status,
+              cudnnGetErrorString(status));
+    CHECK(status == CUDNN_STATUS_SUCCESS,
+          "launch mixed rank-5 folding transform");
+  }
+  CHECK(cudaDeviceSynchronize() == cudaSuccess &&
+            cudaMemcpy(source_host, source_data, sizeof(source_host),
+                       cudaMemcpyDeviceToHost) == cudaSuccess &&
+            cudaMemcpy(destination_host, destination_data,
+                       sizeof(destination_host), cudaMemcpyDeviceToHost) ==
+                cudaSuccess,
+        "read mixed rank-5 folding buffers");
+  CHECK(memcmp(source_host, source_initial, sizeof(source_host)) == 0,
+        "mixed rank-5 folding source remains unchanged");
+  for (int c = 0; c < destination_dimensions[1]; ++c) {
+    const int source_d = c / 4;
+    const int phase = c % 4;
+    const int source_h = phase / 2;
+    const int source_w = phase % 2;
+    const size_t destination_offset = (size_t)c * destination_strides[1];
+    const size_t source_offset = (size_t)source_d * source_strides[2] +
+        (size_t)source_h * source_strides[3] +
+        (size_t)source_w * source_strides[4];
+    CHECK(destination_host[destination_offset] == source_initial[source_offset],
+          "mixed rank-5 folding logical output");
+  }
+  for (size_t i = 0; i < kDestinationStorage; ++i) {
+    bool logical = false;
+    for (int c = 0; c < destination_dimensions[1]; ++c) {
+      if ((size_t)c * destination_strides[1] == i) {
+        logical = true;
+        break;
+      }
+    }
+    CHECK(logical || destination_host[i] == destination_initial[i],
+          "mixed rank-5 folding destination stride gap");
+  }
+
+  CHECK(cudnnSetTensorTransformDescriptor(
+            transform, kRank, CUDNN_TENSOR_NCHW, NULL, NULL, fold,
+            CUDNN_TRANSFORM_UNFOLD) == CUDNN_STATUS_SUCCESS,
+        "configure mixed rank-5 unfolding transform");
+  CHECK(cudaMalloc((void **)&roundtrip_data, sizeof(roundtrip_initial)) ==
+            cudaSuccess,
+        "allocate mixed rank-5 unfolding destination");
+  CHECK(cudaMemcpy(roundtrip_data, roundtrip_initial,
+                   sizeof(roundtrip_initial), cudaMemcpyHostToDevice) ==
+            cudaSuccess,
+        "initialize mixed rank-5 unfolding destination");
+  CHECK(cudnnTransformTensorEx(handle, transform, &one, destination_desc,
+                               destination_data, &zero, source_desc,
+                               roundtrip_data) == CUDNN_STATUS_SUCCESS,
+        "launch mixed rank-5 unfolding transform");
+  CHECK(cudaDeviceSynchronize() == cudaSuccess &&
+            cudaMemcpy(source_host, roundtrip_data, sizeof(source_host),
+                       cudaMemcpyDeviceToHost) == cudaSuccess,
+        "read mixed rank-5 unfolding destination");
+  for (int d = 0; d < source_dimensions[2]; ++d)
+    for (int h = 0; h < source_dimensions[3]; ++h)
+      for (int w = 0; w < source_dimensions[4]; ++w) {
+        const size_t offset = (size_t)d * source_strides[2] +
+            (size_t)h * source_strides[3] + (size_t)w * source_strides[4];
+        CHECK(source_host[offset] == source_initial[offset],
+              "mixed rank-5 unfolding logical output");
+      }
+  printf("PASS cudnnTransformTensorEx %s rank-5 D/H/W folding and unfolding\n",
+         name);
+  passed = 1;
+
+cleanup:
+  if (roundtrip_data)
+    (void)cudaFree(roundtrip_data);
+  if (destination_data)
+    (void)cudaFree(destination_data);
+  if (source_data)
+    (void)cudaFree(source_data);
+  if (transform)
+    (void)cudnnDestroyTensorTransformDescriptor(transform);
+  if (destination_desc)
+    (void)cudnnDestroyTensorDescriptor(destination_desc);
+  if (source_desc)
+    (void)cudnnDestroyTensorDescriptor(source_desc);
+  return passed;
+}
+
 int main(void) {
   cudnnHandle_t handle = NULL;
   cudaStream_t stream = NULL;
@@ -858,6 +1020,10 @@ int main(void) {
         "rank-5 mixed pad/crop reference and stride gaps");
   CHECK(run_rank5_folding(handle),
         "rank-5 H/W folding reference and stride gaps");
+  CHECK(run_rank5_folding_mixed(handle, CUDNN_DATA_HALF, "FP16"),
+        "rank-5 FP16 D/H/W folding and stride gaps");
+  CHECK(run_rank5_folding_mixed(handle, CUDNN_DATA_BFLOAT16, "BF16"),
+        "rank-5 BF16 D/H/W folding and stride gaps");
   passed = 1;
 
 cleanup:

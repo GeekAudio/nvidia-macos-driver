@@ -327,10 +327,11 @@ static bool transform_unfold_axis_source_range(
 }
 
 static bool transform_element_offset_bytes(uint64_t elements,
+                                           size_t element_bytes,
                                            size_t *bytes) {
-  if (!bytes || elements > SIZE_MAX / sizeof(float))
+  if (!bytes || element_bytes == 0 || elements > SIZE_MAX / element_bytes)
     return false;
-  *bytes = (size_t)elements * sizeof(float);
+  *bytes = (size_t)elements * element_bytes;
   return true;
 }
 
@@ -515,8 +516,12 @@ static cudnnStatus_t transform_tensor_fold_unfold(
       size_t src_offset_bytes = 0;
       size_t dest_offset_bytes = 0;
       if (!transform_element_offset_bytes(src_offset_elements,
+                                          nvk_cudnn_float_storage_bytes(
+                                              src_view->data_type),
                                           &src_offset_bytes) ||
           !transform_element_offset_bytes(dest_offset_elements,
+                                          nvk_cudnn_float_storage_bytes(
+                                              dest_view->data_type),
                                           &dest_offset_bytes) ||
           src_offset_bytes > src_span || dest_offset_bytes > dest_span) {
         status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
@@ -586,13 +591,15 @@ static cudnnStatus_t transform_tensor_fold_unfold_rank5(
     const cudnnTensorDescriptor_t dest_desc, void *dest_data,
     const nvk_cudnn_pooling_tensor_view *src_view,
     const nvk_cudnn_pooling_tensor_view *dest_view) {
-  if (src_view->data_type != CUDNN_DATA_FLOAT ||
-      dest_view->data_type != CUDNN_DATA_FLOAT)
+  if (src_view->data_type != dest_view->data_type ||
+      nvk_cudnn_float_storage_bytes(src_view->data_type) == 0)
     return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
   if (!src_data || !dest_data)
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
-  if (((uintptr_t)src_data % sizeof(float)) != 0 ||
-      ((uintptr_t)dest_data % sizeof(float)) != 0)
+  const size_t storage_bytes =
+      nvk_cudnn_float_storage_bytes(src_view->data_type);
+  if (((uintptr_t)src_data % storage_bytes) != 0 ||
+      ((uintptr_t)dest_data % storage_bytes) != 0)
     return CUDNN_STATUS_BAD_PARAM_MISALIGNED_POINTER;
 
   int expected_dims[5] = {0};
@@ -635,9 +642,17 @@ static cudnnStatus_t transform_tensor_fold_unfold_rank5(
 
   const float zero = 0.0f;
   if (transform->direction == CUDNN_TRANSFORM_FOLD) {
-    status = cudnnSetTensor(handle, dest_desc, dest_data, &zero);
+    if (src_view->data_type == CUDNN_DATA_FLOAT)
+      status = cudnnSetTensor(handle, dest_desc, dest_data, &zero);
+    else
+      status = cudnnAddTensor(handle, &zero, dest_desc, dest_data, &zero,
+                              dest_desc, dest_data);
   } else if (beta_value == 0.0f) {
-    status = cudnnSetTensor(handle, dest_desc, dest_data, &zero);
+    if (src_view->data_type == CUDNN_DATA_FLOAT)
+      status = cudnnSetTensor(handle, dest_desc, dest_data, &zero);
+    else
+      status = cudnnAddTensor(handle, &zero, dest_desc, dest_data, &zero,
+                              dest_desc, dest_data);
   } else {
     status = cudnnScaleTensor(handle, dest_desc, dest_data, &beta_value);
   }
@@ -785,8 +800,12 @@ static cudnnStatus_t transform_tensor_fold_unfold_rank5(
       size_t src_offset_bytes = 0;
       size_t dest_offset_bytes = 0;
       if (!transform_element_offset_bytes(src_offset_elements,
+                                          nvk_cudnn_float_storage_bytes(
+                                              src_view->data_type),
                                           &src_offset_bytes) ||
           !transform_element_offset_bytes(dest_offset_elements,
+                                          nvk_cudnn_float_storage_bytes(
+                                              dest_view->data_type),
                                           &dest_offset_bytes) ||
           src_offset_bytes > src_span || dest_offset_bytes > dest_span) {
         status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
@@ -800,11 +819,11 @@ static cudnnStatus_t transform_tensor_fold_unfold_rank5(
         goto cleanup;
       }
 
-      status = cudnnSetTensorNdDescriptor(src_subview, CUDNN_DATA_FLOAT, 5,
+      status = cudnnSetTensorNdDescriptor(src_subview, src_view->data_type, 5,
                                            dims, src_strides);
       if (status != CUDNN_STATUS_SUCCESS)
         goto cleanup;
-      status = cudnnSetTensorNdDescriptor(dest_subview, CUDNN_DATA_FLOAT, 5,
+      status = cudnnSetTensorNdDescriptor(dest_subview, dest_view->data_type, 5,
                                            dims, dest_strides);
       if (status != CUDNN_STATUS_SUCCESS)
         goto cleanup;

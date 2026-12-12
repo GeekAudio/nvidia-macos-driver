@@ -689,9 +689,10 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSpatialTfSamplerBackward(
     const void *beta, const cudnnTensorDescriptor_t dx_desc, void *dx,
     const void *alpha_dgrid, const cudnnTensorDescriptor_t dy_desc,
     const void *dy, const void *grid, const void *beta_dgrid, void *dgrid);
-/* Legacy transform subset: rank-4 FP32/FP16/BF16 tensors with matching
- * dimensions and data type. Source/destination strides may differ, but their
- * device-memory ranges must not overlap. Scaling parameters are host floats. */
+/* Legacy transform subset: rank-4 and rank-5 FP32/FP16/BF16 tensors with
+ * matching dimensions and data type. Source/destination strides may differ,
+ * but their device-memory ranges must not overlap. Scaling parameters are
+ * host floats. */
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensor(
     cudnnHandle_t handle, const void *alpha,
     const cudnnTensorDescriptor_t xDesc, const void *x, const void *beta,
@@ -736,9 +737,10 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnScaleTensor(
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnSetTensor(
     cudnnHandle_t handle, const cudnnTensorDescriptor_t y_desc, void *y,
     const void *value);
-/* Legacy transform subset: rank-4 FP32/FP16/BF16 tensors with matching
- * dimensions and data type. Source/destination strides may differ, but their
- * device-memory ranges must not overlap. Scaling parameters are host floats. */
+/* Legacy transform subset: rank-4 and rank-5 FP32/FP16/BF16 tensors with
+ * matching dimensions and data type. Source/destination strides may differ,
+ * but their device-memory ranges must not overlap. Scaling parameters are
+ * host floats. */
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensor(
     cudnnHandle_t handle, const void *alpha,
     const cudnnTensorDescriptor_t xDesc, const void *x, const void *beta,

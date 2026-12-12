@@ -673,7 +673,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnInitTransformDest(
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (transform->nb_dims != 4u) {
+  if (transform->nb_dims != 4u && transform->nb_dims != 5u) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
@@ -682,20 +682,21 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnInitTransformDest(
   status = nvk_cudnn_pooling_internal_tensor_view(src_desc, &src_view);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  if (src_view.rank != 4) {
+  if (src_view.rank != (int)transform->nb_dims) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
 
-  int dimensions[4];
-  int strides[4];
+  int dimensions[NVK_CUDNN_TRANSFORM_MAX_DIMS] = {0};
+  int strides[NVK_CUDNN_TRANSFORM_MAX_DIMS] = {0};
   int rank = 0;
   cudnnDataType_t data_type = CUDNN_DATA_FLOAT;
-  status = cudnnGetTensorNdDescriptor(src_desc, 4, &data_type, &rank,
+  status = cudnnGetTensorNdDescriptor(src_desc,
+                                      NVK_CUDNN_TRANSFORM_MAX_DIMS, &data_type, &rank,
                                       dimensions, strides);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  if (rank != 4) {
+  if (rank != (int)transform->nb_dims) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
@@ -712,7 +713,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnInitTransformDest(
     }
     memcpy(dimensions, folded_dimensions, sizeof(folded_dimensions));
   } else {
-    for (uint32_t axis = 0; axis < 4u; ++axis) {
+    for (uint32_t axis = 0; axis < transform->nb_dims; ++axis) {
       const int64_t padded = (int64_t)dimensions[axis] +
                              transform->pad_before[axis] +
                              transform->pad_after[axis];
@@ -728,7 +729,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnInitTransformDest(
   }
 
   status = cudnnSetTensorNdDescriptorEx(dest_desc, transform->dest_format,
-                                        data_type, 4, dimensions);
+                                        data_type, rank, dimensions);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   status = cudnnGetTensorSizeInBytes(dest_desc, dest_size_in_bytes);
@@ -753,7 +754,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensorEx(
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (transform->nb_dims != 4u) {
+  if (transform->nb_dims != 4u && transform->nb_dims != 5u) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
@@ -770,7 +771,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensorEx(
   status = nvk_cudnn_pooling_internal_tensor_view(dest_desc, &dest_view);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  if (src_view.rank != 4 || dest_view.rank != 4) {
+  if (src_view.rank != (int)transform->nb_dims ||
+      dest_view.rank != (int)transform->nb_dims) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
@@ -782,6 +784,10 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensorEx(
   }
 
   if (transform_has_folding(transform)) {
+    if (transform->nb_dims != 4u) {
+      status = CUDNN_STATUS_NOT_SUPPORTED;
+      goto done;
+    }
     status = transform_tensor_fold_unfold(
         handle, transform, alpha, src_desc, src_data, beta, dest_desc,
         dest_data, &src_view, &dest_view);
@@ -789,9 +795,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensorEx(
   }
 
   bool shape_matches_without_padding = true;
-  for (uint32_t axis = 0; axis < 4u; ++axis) {
-    if (transform_rank4_dimension(&src_view, axis) !=
-        transform_rank4_dimension(&dest_view, axis))
+  for (uint32_t axis = 0; axis < transform->nb_dims; ++axis) {
+    if (src_view.dimensions[axis] != dest_view.dimensions[axis])
       shape_matches_without_padding = false;
   }
   if (!transform_has_padding(transform)) {
@@ -801,6 +806,11 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensorEx(
     }
     status = cudnnTransformTensor(handle, alpha, src_desc, src_data, beta,
                                   dest_desc, dest_data);
+    goto done;
+  }
+
+  if (transform->nb_dims != 4u) {
+    status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
 

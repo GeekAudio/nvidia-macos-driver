@@ -151,6 +151,8 @@ Legacy BatchNorm inference and training support rank-4 and rank-5 data tensors. 
 
 `cudnnTransformTensor` supports rank-4 and rank-5 FP32, FP16 and BF16 tensors with independent positive strides and alpha/beta scaling. Rank-4 calls use the original 80-byte kernel ABI. Rank-5 calls use a 96-byte ABI and preserve source data while writing the destination layout. The `bin/cudnn_transform_tensor` and `bin/cudnn_transform_tensor_rank5_gpu` tests cover padded layouts, storage guards and beta-zero behavior. `NVK_CUDNN_TRANSFORM_TENSOR_CUBIN` overrides the bundled sm_86 image.
 
+`cudnnTransformTensorEx` adds the rank-4 zero-padding and cropping path with alpha=1 and beta=0, plus rank-5 no-padding calls that reuse the Tensor Transform alpha/beta path. Rank-5 Ex folding and padded layouts remain unsupported. The `bin/cudnn_transform_tensor_ex` regression covers both ranks and rejects invalid calls before writing.
+
 ### cuDNN 2D pooling
 
 For rank-4 FP32 tensors, `cudnnPoolingForward` and `cudnnPoolingBackward` support max, deterministic max and average pooling with padding included or excluded from the divisor. The SDK handles positive tensor strides, padding, overlapping windows and alpha/beta scaling. The packaged `bin/cudnn_pooling` test compares the results with a CPU reference and checks event ordering and guards. Use `NVK_CUDNN_POOLING_CUBIN` to override the kernel image.

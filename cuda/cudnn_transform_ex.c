@@ -199,10 +199,9 @@ static bool transform_expected_fold_shape(
 static bool transform_expected_fold_shape_rank5(
     const cudnnTensorTransformDescriptor_t transform,
     const nvk_cudnn_pooling_tensor_view *src, int dimensions[5]) {
-  if (!transform || !src || src->rank != 5 || transform->fold[0] > 1u ||
+  if (!transform || !src || src->rank != 5 ||
       transform->pad_before[0] != 0 || transform->pad_after[0] != 0 ||
-      transform->pad_before[1] != 0 || transform->pad_after[1] != 0 ||
-      transform->pad_before[2] != 0 || transform->pad_after[2] != 0)
+      transform->pad_before[1] != 0 || transform->pad_after[1] != 0)
     return false;
 
   const int64_t n = src->dimensions[0];
@@ -210,30 +209,41 @@ static bool transform_expected_fold_shape_rank5(
   const int64_t d = src->dimensions[2];
   const int64_t h = src->dimensions[3];
   const int64_t w = src->dimensions[4];
+  const int64_t fold_d = transform->fold[0] > 1u ? transform->fold[0] : 1u;
   const int64_t fold_h = transform->fold[1] > 1u ? transform->fold[1] : 1u;
   const int64_t fold_w = transform->fold[2] > 1u ? transform->fold[2] : 1u;
-  const int64_t phases = fold_h * fold_w;
+  if (fold_d > INT_MAX || fold_h > INT_MAX || fold_w > INT_MAX ||
+      fold_d > INT64_MAX / fold_h || fold_d * fold_h > INT64_MAX / fold_w)
+    return false;
+  const int64_t phases = fold_d * fold_h * fold_w;
   if (n <= 0 || c <= 0 || d <= 0 || h <= 0 || w <= 0 ||
       fold_h > INT_MAX || fold_w > INT_MAX)
     return false;
 
   int64_t dest_c = 0;
+  int64_t dest_d = 0;
   int64_t dest_h = 0;
   int64_t dest_w = 0;
   if (transform->direction == CUDNN_TRANSFORM_FOLD) {
+    const int64_t padded_d = d + transform->pad_before[2] +
+                             transform->pad_after[2];
     const int64_t padded_h = h + transform->pad_before[3] +
                              transform->pad_after[3];
     const int64_t padded_w = w + transform->pad_before[4] +
                              transform->pad_after[4];
-    if (padded_h <= 0 || padded_w <= 0 || phases > INT_MAX / c)
+    if (padded_d <= 0 || padded_h <= 0 || padded_w <= 0 ||
+        phases > INT_MAX / c)
       return false;
     dest_c = c * phases;
+    dest_d = transform_ceil_div_positive(padded_d, fold_d);
     dest_h = transform_ceil_div_positive(padded_h, fold_h);
     dest_w = transform_ceil_div_positive(padded_w, fold_w);
   } else if (transform->direction == CUDNN_TRANSFORM_UNFOLD) {
     if (c % phases != 0)
       return false;
     dest_c = c / phases;
+    dest_d = d * fold_d + transform->pad_before[2] +
+             transform->pad_after[2];
     dest_h = h * fold_h + transform->pad_before[3] +
              transform->pad_after[3];
     dest_w = w * fold_w + transform->pad_before[4] +
@@ -241,12 +251,13 @@ static bool transform_expected_fold_shape_rank5(
   } else {
     return false;
   }
-  if (dest_c <= 0 || dest_h <= 0 || dest_w <= 0 || dest_c > INT_MAX ||
+  if (dest_c <= 0 || dest_d <= 0 || dest_h <= 0 || dest_w <= 0 ||
+      dest_c > INT_MAX || dest_d > INT_MAX ||
       dest_h > INT_MAX || dest_w > INT_MAX || n > INT_MAX || d > INT_MAX)
     return false;
   dimensions[0] = (int)n;
   dimensions[1] = (int)dest_c;
-  dimensions[2] = (int)d;
+  dimensions[2] = (int)dest_d;
   dimensions[3] = (int)dest_h;
   dimensions[4] = (int)dest_w;
   return true;
@@ -642,13 +653,15 @@ static cudnnStatus_t transform_tensor_fold_unfold_rank5(
   if (status != CUDNN_STATUS_SUCCESS)
     goto cleanup;
 
+  const uint32_t fold_d = transform->fold[0] > 1u ? transform->fold[0] : 1u;
   const uint32_t fold_h = transform->fold[1] > 1u ? transform->fold[1] : 1u;
   const uint32_t fold_w = transform->fold[2] > 1u ? transform->fold[2] : 1u;
-  const uint64_t phase_count = (uint64_t)fold_h * fold_w;
+  const uint64_t phase_count = (uint64_t)fold_d * fold_h * fold_w;
   const int src_n = src_view->dimensions[0];
   const int src_c = src_view->dimensions[1];
   const int src_d = src_view->dimensions[2];
   const int dest_c = dest_view->dimensions[1];
+  const int dest_d = dest_view->dimensions[2];
   const int src_h = src_view->dimensions[3];
   const int src_w = src_view->dimensions[4];
   const int dest_h = dest_view->dimensions[3];
@@ -665,14 +678,21 @@ static cudnnStatus_t transform_tensor_fold_unfold_rank5(
   const int dest_w_stride = dest_view->strides[4];
   const float one = 1.0f;
 
-  for (uint32_t phase_h = 0; phase_h < fold_h; ++phase_h) {
-    for (uint32_t phase_w = 0; phase_w < fold_w; ++phase_w) {
-      const uint64_t phase = (uint64_t)phase_h * fold_w + phase_w;
+  for (uint32_t phase_d = 0; phase_d < fold_d; ++phase_d) {
+    for (uint32_t phase_h = 0; phase_h < fold_h; ++phase_h) {
+      for (uint32_t phase_w = 0; phase_w < fold_w; ++phase_w) {
+      const uint64_t phase =
+          ((uint64_t)phase_d * fold_h + phase_h) * fold_w + phase_w;
+      int src_start_d = 0, dest_start_d = 0, count_d = 0;
       int src_start_h = 0, dest_start_h = 0, count_h = 0;
       int src_start_w = 0, dest_start_w = 0, count_w = 0;
       bool range_ok = false;
       if (transform->direction == CUDNN_TRANSFORM_FOLD) {
         range_ok = transform_fold_axis_source_range(
+                       src_d, transform->pad_before[2],
+                       transform->pad_after[2], fold_d, phase_d,
+                       &src_start_d, &dest_start_d, &count_d) &&
+                   transform_fold_axis_source_range(
                        src_h, transform->pad_before[3],
                        transform->pad_after[3], fold_h, phase_h,
                        &src_start_h, &dest_start_h, &count_h) &&
@@ -682,6 +702,9 @@ static cudnnStatus_t transform_tensor_fold_unfold_rank5(
                        &src_start_w, &dest_start_w, &count_w);
       } else {
         range_ok = transform_unfold_axis_source_range(
+                       src_d, dest_d, transform->pad_before[2], fold_d,
+                       phase_d, &src_start_d, &dest_start_d, &count_d) &&
+                   transform_unfold_axis_source_range(
                        src_h, dest_h, transform->pad_before[3], fold_h,
                        phase_h, &src_start_h, &dest_start_h, &count_h) &&
                    transform_unfold_axis_source_range(
@@ -692,58 +715,70 @@ static cudnnStatus_t transform_tensor_fold_unfold_rank5(
         status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
         goto cleanup;
       }
-      if (count_h == 0 || count_w == 0)
+      if (count_d == 0 || count_h == 0 || count_w == 0)
         continue;
 
       int dims[5] = {src_n, transform->direction == CUDNN_TRANSFORM_FOLD
                                 ? src_c
                                 : dest_c,
-                     src_d, count_h, count_w};
-      int src_strides[5] = {src_n_stride, 0, src_d_stride, 0, 0};
-      int dest_strides[5] = {dest_n_stride, 0, dest_d_stride, 0, 0};
+                     count_d, count_h, count_w};
+      int src_strides[5] = {src_n_stride, 0, 0, 0, 0};
+      int dest_strides[5] = {dest_n_stride, 0, 0, 0, 0};
       uint64_t src_offset_elements = 0;
       uint64_t dest_offset_elements = 0;
       if (transform->direction == CUDNN_TRANSFORM_FOLD) {
         const int64_t dest_view_c_stride =
             (int64_t)dest_c_stride * (int64_t)phase_count;
+        const int64_t src_view_d_stride = (int64_t)src_d_stride * fold_d;
         const int64_t src_view_h_stride = (int64_t)src_h_stride * fold_h;
         const int64_t src_view_w_stride = (int64_t)src_w_stride * fold_w;
-        if (dest_view_c_stride > INT_MAX || src_view_h_stride > INT_MAX ||
+        if (dest_view_c_stride > INT_MAX || src_view_d_stride > INT_MAX ||
+            src_view_h_stride > INT_MAX ||
             src_view_w_stride > INT_MAX) {
           status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
           goto cleanup;
         }
         src_strides[1] = src_c_stride;
+        src_strides[2] = (int)src_view_d_stride;
         src_strides[3] = (int)src_view_h_stride;
         src_strides[4] = (int)src_view_w_stride;
         dest_strides[1] = (int)dest_view_c_stride;
+        dest_strides[2] = dest_d_stride;
         dest_strides[3] = dest_h_stride;
         dest_strides[4] = dest_w_stride;
-        src_offset_elements = (uint64_t)src_start_h * src_h_stride +
+        src_offset_elements = (uint64_t)src_start_d * src_d_stride +
+                              (uint64_t)src_start_h * src_h_stride +
                               (uint64_t)src_start_w * src_w_stride;
         dest_offset_elements = phase * (uint64_t)dest_c_stride +
+                               (uint64_t)dest_start_d * dest_d_stride +
                                (uint64_t)dest_start_h * dest_h_stride +
                                (uint64_t)dest_start_w * dest_w_stride;
       } else {
         const int64_t src_view_c_stride =
             (int64_t)src_c_stride * (int64_t)phase_count;
+        const int64_t dest_view_d_stride = (int64_t)dest_d_stride * fold_d;
         const int64_t dest_view_h_stride = (int64_t)dest_h_stride * fold_h;
         const int64_t dest_view_w_stride = (int64_t)dest_w_stride * fold_w;
-        if (src_view_c_stride > INT_MAX || dest_view_h_stride > INT_MAX ||
+        if (src_view_c_stride > INT_MAX || dest_view_d_stride > INT_MAX ||
+            dest_view_h_stride > INT_MAX ||
             dest_view_w_stride > INT_MAX) {
           status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
           goto cleanup;
         }
         src_strides[1] = (int)src_view_c_stride;
+        src_strides[2] = src_d_stride;
         src_strides[3] = src_h_stride;
         src_strides[4] = src_w_stride;
         dest_strides[1] = dest_c_stride;
+        dest_strides[2] = (int)dest_view_d_stride;
         dest_strides[3] = (int)dest_view_h_stride;
         dest_strides[4] = (int)dest_view_w_stride;
         src_offset_elements = phase * (uint64_t)src_c_stride +
+                              (uint64_t)src_start_d * src_d_stride +
                               (uint64_t)src_start_h * src_h_stride +
                               (uint64_t)src_start_w * src_w_stride;
-        dest_offset_elements = (uint64_t)dest_start_h * dest_h_stride +
+        dest_offset_elements = (uint64_t)dest_start_d * dest_d_stride +
+                               (uint64_t)dest_start_h * dest_h_stride +
                                (uint64_t)dest_start_w * dest_w_stride;
       }
 
@@ -795,6 +830,7 @@ static cudnnStatus_t transform_tensor_fold_unfold_rank5(
           dest_subview, (void *)(dest_address + dest_offset_bytes));
       if (status != CUDNN_STATUS_SUCCESS)
         goto cleanup;
+      }
     }
   }
 

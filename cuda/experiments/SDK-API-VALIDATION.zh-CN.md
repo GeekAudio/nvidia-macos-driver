@@ -636,7 +636,7 @@ BatchNorm Ex 训练和反向接口支持 `CUDNN_BATCHNORM_OPS_BN`，覆盖 rank-
 
 6 个遗留归一化函数支持 rank-4 和 rank-5 FP32 数据，使用标准归一化算法和一个分组。Scale/bias 与 mean/variance 描述符必须具有匹配的形状和步幅。3 个大小查询均返回零工作区和零保留空间。依据 9.28.1 官方头文件编译的测试覆盖按通道和按激活推理，以及按通道训练和反向，并在 RTX 3080 上对比 CPU 参考结果，包含 NCDHW rank-5 描述符。[归一化测试](../tests/cudnn_normalization.c) · [NVIDIA cuDNN 归一化 API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.1/api/cudnn-ops-library.html#cudnnnormalizationforwardtraining)
 
-3–8 维 Tensor Transform 描述符保存布局和变换参数。源 rank 匹配时，`cudnnInitTransformDest` 可生成 packed rank-4 或 rank-5 目标描述符。`cudnnTransformTensorEx` 支持 FP32 rank-4 和 rank-5 零填充与裁剪（alpha=1、beta=0），并支持沿用 Tensor Transform alpha/beta 缩放的 rank-5 无填充调用。rank-5 支持 FP32 数据的 H/W folding，D 轴 fold factor 必须为 1。RTX 3080 测试覆盖 rank-4 和 rank-5 混合填充/裁剪、独立步幅、缩放、rank-5 H/W folding，以及写入前拒绝无效调用。rank-5 D 轴 fold factor 大于 1 仍未支持。负填充按 SDK 裁剪处理，仍需与厂商库比较。[Tensor Transform Ex 测试](../tests/cudnn_transform_tensor_ex.c)
+3–8 维 Tensor Transform 描述符保存布局和变换参数。源 rank 匹配时，`cudnnInitTransformDest` 可生成 packed rank-4 或 rank-5 目标描述符。`cudnnTransformTensorEx` 支持 FP32 rank-4 和 rank-5 零填充与裁剪（alpha=1、beta=0），并支持沿用 Tensor Transform alpha/beta 缩放的 rank-5 无填充调用。rank-5 支持带独立正步幅的 FP32 D/H/W folding 和 unfolding。RTX 3080 测试覆盖 rank-4 和 rank-5 混合填充/裁剪、独立步幅、缩放、rank-5 D/H/W folding 与 unfolding，以及写入前拒绝无效调用。负填充按 SDK 裁剪处理，仍需与厂商库比较。[Tensor Transform Ex 测试](../tests/cudnn_transform_tensor_ex.c)
 
 四个序列的描述符函数运行在主机和四轴版式和批量主轴长度的圆曲上。回归运行在无效的制导器路径中，并检查无效的长度和重复的轴使描述符完好无损。 [序列描述测试](../tests/cudnn_seq_data.c)
 

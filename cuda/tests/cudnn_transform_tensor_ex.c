@@ -545,12 +545,12 @@ cleanup:
 }
 
 static int run_rank5_folding(cudnnHandle_t handle) {
-  enum { kRank = 5, kSourceStorage = 40, kDestinationStorage = 32 };
+  enum { kRank = 5, kSourceStorage = 40, kDestinationStorage = 64 };
   const int source_dimensions[kRank] = {1, 1, 2, 2, 2};
   const int source_strides[kRank] = {40, 40, 20, 5, 1};
-  const int destination_dimensions[kRank] = {1, 4, 2, 1, 1};
-  const int destination_strides[kRank] = {32, 8, 4, 1, 1};
-  const uint32_t fold[kRank - 2] = {0, 2, 2};
+  const int destination_dimensions[kRank] = {1, 8, 1, 1, 1};
+  const int destination_strides[kRank] = {64, 8, 8, 1, 1};
+  const uint32_t fold[kRank - 2] = {2, 2, 2};
   float source_host[kSourceStorage], destination_host[kDestinationStorage];
   float source_initial[kSourceStorage], destination_initial[kDestinationStorage];
   float roundtrip_initial[kSourceStorage];
@@ -614,7 +614,7 @@ static int run_rank5_folding(cudnnHandle_t handle) {
   CHECK(packed_type == CUDNN_DATA_FLOAT && packed_rank == kRank &&
             memcmp(packed_dimensions, destination_dimensions,
                    sizeof(destination_dimensions)) == 0 &&
-            packed_size == (size_t)1 * 4 * 2 * sizeof(float),
+            packed_size == (size_t)1 * 8 * sizeof(float),
         "rank-5 folding packed descriptor geometry");
 
   CHECK(cudaMalloc((void **)&source_data, sizeof(source_host)) == cudaSuccess,
@@ -645,9 +645,11 @@ static int run_rank5_folding(cudnnHandle_t handle) {
     for (int d = 0; d < destination_dimensions[2]; ++d) {
       const size_t destination_offset = (size_t)c * destination_strides[1] +
           (size_t)d * destination_strides[2];
-      const int source_h = c / 2;
-      const int source_w = c % 2;
-      const size_t source_offset = (size_t)d * source_strides[2] +
+      const int source_d = c / 4;
+      const int phase = c % 4;
+      const int source_h = phase / 2;
+      const int source_w = phase % 2;
+      const size_t source_offset = (size_t)source_d * source_strides[2] +
           (size_t)source_h * source_strides[3] +
           (size_t)source_w * source_strides[4];
       CHECK(destination_host[destination_offset] == source_initial[source_offset],

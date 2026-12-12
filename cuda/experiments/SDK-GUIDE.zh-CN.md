@@ -136,7 +136,7 @@ python3 tests/verify_jit_lto_sample.py /path/to/jitLto.cpp
 
 `cudnnTransformTensor` 支持 rank-4 和 rank-5 的 FP32、FP16、BF16 张量，接受独立正步幅与 alpha/beta 缩放。四维调用使用原有 80-byte ABI，五维调用使用 96-byte ABI 并保持源数据不变。`bin/cudnn_transform_tensor` 和 `bin/cudnn_transform_tensor_rank5_gpu` 覆盖填充布局、存储保护区和 beta 为零的写入行为。`NVK_CUDNN_TRANSFORM_TENSOR_CUBIN` 可覆盖内置 sm_86 镜像。
 
-`cudnnTransformTensorEx` 增加 rank-4 和 rank-5 的零填充与裁剪路径，要求 alpha=1、beta=0，同时保留复用 Tensor Transform alpha/beta 路径的 rank-5 无填充调用。Ex folding 仍未支持。`bin/cudnn_transform_tensor_ex` 回归测试覆盖两种 rank、独立步幅和带保护区的混合填充/裁剪，并在写入前拒绝无效调用。
+`cudnnTransformTensorEx` 增加 rank-4 和 rank-5 的零填充与裁剪路径，要求 alpha=1、beta=0，同时保留复用 Tensor Transform alpha/beta 路径的 rank-5 无填充调用。rank-5 支持 FP32 数据的 H/W folding，D 轴 fold factor 必须为 1。`bin/cudnn_transform_tensor_ex` 回归测试覆盖两种 rank、独立步幅、带保护区的混合填充/裁剪和 rank-5 H/W folding，并在写入前拒绝无效调用。
 
 <a id="cudnn-2d-pooling"></a>
 ### cuDNN 2D 池塘

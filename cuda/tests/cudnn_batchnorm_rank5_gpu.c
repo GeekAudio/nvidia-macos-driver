@@ -270,7 +270,50 @@ static int run_case(cudnnDataType_t type, const char *name) {
       goto cleanup;
     }
   }
-  printf("PASS cuDNN %s rank-5 BatchNorm forward/backward\n", name);
+
+  size_t workspace_size = 123, reserve_size = 123;
+  REQUIRE_CUDNN(cudnnGetBatchNormalizationForwardTrainingExWorkspaceSize(
+      handle, CUDNN_BATCHNORM_SPATIAL, CUDNN_BATCHNORM_OPS_BN, x_desc, NULL,
+      y_desc, parameter_desc, NULL, &workspace_size));
+  REQUIRE_CUDNN(cudnnGetBatchNormalizationTrainingExReserveSpaceSize(
+      handle, CUDNN_BATCHNORM_SPATIAL, CUDNN_BATCHNORM_OPS_BN, NULL, x_desc,
+      &reserve_size));
+  if (workspace_size != 0 || reserve_size != 0) {
+    fail("rank-5 BatchNorm Ex size queries", -1);
+    goto cleanup;
+  }
+  REQUIRE_CUDNN(cudnnBatchNormalizationForwardTrainingEx(
+      handle, CUDNN_BATCHNORM_SPATIAL, CUDNN_BATCHNORM_OPS_BN, &alpha_data,
+      &beta_data, x_desc, x.data, NULL, NULL, y_desc, y.data, parameter_desc,
+      scale, bias, 1.0, NULL, NULL, epsilon, saved_mean, saved_inverse, NULL,
+      NULL, 0, NULL, 0));
+  REQUIRE_CUDA(cudaDeviceSynchronize());
+  if (!compare_data(&y, type, expected_y, tolerance, "rank-5 Ex forward") ||
+      !guards_are_intact(&y)) {
+    fail("rank-5 Ex forward result", -1);
+    goto cleanup;
+  }
+  workspace_size = 123;
+  REQUIRE_CUDNN(cudnnGetBatchNormalizationBackwardExWorkspaceSize(
+      handle, CUDNN_BATCHNORM_SPATIAL, CUDNN_BATCHNORM_OPS_BN, x_desc, y_desc,
+      dy_desc, NULL, dx_desc, parameter_desc, NULL, &workspace_size));
+  if (workspace_size != 0) {
+    fail("rank-5 BatchNorm Ex backward size query", -1);
+    goto cleanup;
+  }
+  REQUIRE_CUDNN(cudnnBatchNormalizationBackwardEx(
+      handle, CUDNN_BATCHNORM_SPATIAL, CUDNN_BATCHNORM_OPS_BN, &alpha_data,
+      &beta_data, &alpha_data, &beta_data, x_desc, x.data, y_desc, y.data,
+      dy_desc, dy.data, NULL, NULL, dx_desc, dx.data, parameter_desc, scale,
+      bias, dscale, dbias, epsilon, saved_mean, saved_inverse, NULL, NULL, 0,
+      NULL, 0));
+  REQUIRE_CUDA(cudaDeviceSynchronize());
+  if (!compare_data(&dx, type, expected_dx, tolerance, "rank-5 Ex backward") ||
+      !guards_are_intact(&dx) || !guards_are_intact(&dy)) {
+    fail("rank-5 Ex backward result", -1);
+    goto cleanup;
+  }
+  printf("PASS cuDNN %s rank-5 BatchNorm forward/backward and Ex\n", name);
   result = 0;
 
 cleanup:

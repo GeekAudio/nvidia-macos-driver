@@ -2573,6 +2573,13 @@ cudnnScaleTensor(cudnnHandle_t candidate,
     goto done;
   }
 
+  if (y_desc->data_type == CUDNN_DATA_HALF ||
+      y_desc->data_type == CUDNN_DATA_BFLOAT16) {
+    const float zero = 0.0f;
+    status = cudnnAddTensor(candidate, alpha, y_desc, y, &zero, y_desc, y);
+    goto done;
+  }
+
   float alpha_value;
   memcpy(&alpha_value, alpha, sizeof(alpha_value));
   nvk_cudnn_tensor_update_f32_params params;

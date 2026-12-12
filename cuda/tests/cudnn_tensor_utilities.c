@@ -153,6 +153,7 @@ static int run_low_precision_set_case(cudnnHandle_t handle, cudaStream_t stream,
   uint16_t host_y[kOutputStorage], actual[kOutputStorage];
   uint16_t *device_y = NULL;
   const float value = 1.75f;
+  const float scale = -0.5f;
   const uint16_t guard = cudnn_test_encode16(type, -9127.5f);
   const uint16_t expected_value = cudnn_test_encode16(type, value);
   int passed = 0;
@@ -185,7 +186,28 @@ static int run_low_precision_set_case(cudnnHandle_t handle, cudaStream_t stream,
       goto cleanup;
     }
   }
-  printf("PASS cudnnSetTensor %s low-precision strided fill and guards\n",
+  for (int n = 0; n < kN; ++n)
+    for (int c = 0; c < kC; ++c)
+      for (int h = 0; h < kH; ++h)
+        for (int w = 0; w < kW; ++w) {
+          const size_t offset = offset4(kYStrides, n, c, h, w);
+          host_y[offset] = cudnn_test_encode16(
+              type, scale * cudnn_test_decode16(type, host_y[offset]));
+        }
+  if (cudnnScaleTensor(handle, y_desc, device_y, &scale) !=
+          CUDNN_STATUS_SUCCESS ||
+      cudaMemcpyAsync(actual, device_y, sizeof(actual),
+                      cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+      cudaStreamSynchronize(stream) != cudaSuccess)
+    goto cleanup;
+  for (size_t i = 0; i < kOutputStorage; ++i) {
+    if (actual[i] != host_y[i]) {
+      fprintf(stderr, "%s cudnnScaleTensor mismatch at storage %zu\n", name,
+              i);
+      goto cleanup;
+    }
+  }
+  printf("PASS cudnnSetTensor and cudnnScaleTensor %s low-precision strides and guards\n",
          name);
   passed = 1;
 
@@ -243,7 +265,7 @@ int main(void) {
           CUDNN_STATUS_BAD_PARAM ||
       cudnnSetTensor(handle, y_desc, NULL, &set_value) != CUDNN_STATUS_BAD_PARAM ||
       cudnnScaleTensor(handle, unsupported_desc, &host_y[0], &scale_alpha) !=
-          CUDNN_STATUS_NOT_SUPPORTED ||
+          CUDNN_STATUS_BAD_PARAM ||
       cudnnAddTensor(handle, &add_alpha, unsupported_desc, &host_a[0],
                      &add_beta_zero, y_desc, &host_y[0]) !=
           CUDNN_STATUS_BAD_PARAM)

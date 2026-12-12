@@ -153,7 +153,7 @@ Legacy BatchNorm inference and training support rank-4 and rank-5 data tensors. 
 
 `cudnnTransformTensorEx` adds rank-4 and rank-5 zero-padding and cropping paths with alpha=1 and beta=0, plus rank-5 no-padding calls that reuse the Tensor Transform alpha/beta path. Rank-5 FP32, FP16 and BF16 D/H/W folding and unfolding support independent positive strides. The `bin/cudnn_transform_tensor_ex` regression covers both ranks, independent strides, guarded mixed padding/cropping and rank-5 D/H/W folding and unfolding in all three storage formats, and rejects invalid calls before writing.
 
-Legacy `cudnnSetTensor` also fills strided FP16 and BF16 tensors from an FP32 host scalar through the pointwise host-value kernel. The Tensor Utilities regression checks both low-precision formats with untouched stride gaps and guards.
+Legacy `cudnnScaleTensor` performs in-place FP16 and BF16 scaling through the low-precision pointwise path. `cudnnSetTensor` fills strided FP16 and BF16 tensors from an FP32 host scalar through the pointwise host-value kernel. The Tensor Utilities regression checks both low-precision formats with untouched stride gaps and guards.
 
 ### cuDNN 2D pooling
 

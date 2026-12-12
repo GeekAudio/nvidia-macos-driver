@@ -1294,8 +1294,9 @@ handle stream, with strided rank-4 and rank-5 tensors and broadcast
 dimensions. RTX 3080 checks cover all six operations and alpha/beta scaling.
 The legacy AddTensor, ScaleTensor and SetTensor paths run strided FP32
 updates on the handle stream. AddTensor accepts matching FP16 or BF16 inputs
-with FP32 arithmetic, and SetTensor fills FP16 or BF16 output with an FP32
-host scalar through the pointwise host-value path. Rank-4 RTX 3080 tests cover
+with FP32 arithmetic. ScaleTensor performs in-place FP16 or BF16 scaling through
+the same low-precision path, and SetTensor fills FP16 or BF16 output with an
+FP32 host scalar through the pointwise host-value path. Rank-4 RTX 3080 tests cover
 strided broadcast, bit-exact output rounding against a CPU reference, guard
 values, and zero beta with a non-finite old C. FP32 tests also cover pitched
 output and in-place scaling. The version query

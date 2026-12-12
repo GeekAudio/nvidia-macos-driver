@@ -130,7 +130,7 @@ python3 tests/verify_jit_lto_sample.py /path/to/jitLto.cpp
 
 遗留 BatchNorm 推理和训练支持 rank-4、rank-5 数据张量。推理支持 FP32 数据配 FP32 参数、FP16 数据配 FP32 参数，以及 BF16 数据配 BF16 参数。训练使用设备端批量归约。Spatial 模式按通道分组，Per-activation 模式按通道和空间坐标分组。`cudnnDeriveBNTensorDescriptor` 提供参数形状。训练路径支持可选运行均值和样本方差、可选保存统计量，以及输入和参数梯度的独立混合系数。BatchNorm Ex 接口支持 `CUDNN_BATCHNORM_OPS_BN`，使用零工作区和零保留空间并复用训练内核。`bin/cudnn_batchnorm` 测试覆盖带填充的 rank-4 张量、别名、CPU 有限差分和流间同步。`bin/cudnn_batchnorm_rank5_gpu` 测试覆盖 NCDHW 的 FP32、FP16、BF16 前向、反向和 Ex 调用。[批量归一化覆盖率](SDK-API-VALIDATION.md#cudnn-api-coverage)
 
-`cudnnActivationForward` 和 `cudnnActivationBackward` 执行 FP32 类固醇、 ReLU、 tanh、 剪切的 ReLU、 ELU 和 Swish 用于正向的 rank-4 10个。 Cllipped ReLU 使用描述符天花板，ELU 使用其alpha。 Swish beta 有单独的抓取和设置功能，默认为 1。 两种呼叫都支持 alpha/beta 积累和匹配在前方或 dy/dx 后方。 Zero beta 跳过目标读取。 独立 IDENTITY 不支持。`bin/cudnn_activation` 测试检查混合了 NCHW / NHWC 步、 独立的 CPU 前方值和有限差异梯度。 `NVK_CUDNN_ACTIVATION_CUBIN` 覆盖了捆绑的 sm_86 镜像。
+`cudnnActivationForward` 和 `cudnnActivationBackward` 支持正步幅 rank-4 和 rank-5 张量的 FP32、FP16、BF16 sigmoid、tanh、ReLU、Clipped ReLU、ELU 和 Swish，并使用 FP32 计算。Clipped ReLU 使用描述符上限，ELU 使用 alpha，Swish beta 默认值为 1。两个接口支持 alpha/beta 累积，以及匹配布局的原地前向或 dy/dx 反向调用。独立 IDENTITY 不支持。`bin/cudnn_activation` 检查 rank-4 混合 NCHW/NHWC 步幅，`bin/cudnn_activation_rank5_gpu` 检查 NCDHW 的六种模式与三种存储类型，共 18 个前向和反向组合。`NVK_CUDNN_ACTIVATION_CUBIN` 可覆盖内置 sm_86 镜像。
 
 ### cuDNN Tensor Transform
 

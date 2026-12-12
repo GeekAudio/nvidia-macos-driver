@@ -76,7 +76,53 @@ static int guards_are_intact(const GuardedBuffer *buffer) {
   return valid;
 }
 
-static int run_case(cudnnDataType_t type, const char *name) {
+static float activation_reference(cudnnActivationMode_t mode, float x,
+                                  float parameter) {
+  switch (mode) {
+  case CUDNN_ACTIVATION_SIGMOID:
+    return 1.0f / (1.0f + expf(-x));
+  case CUDNN_ACTIVATION_TANH:
+    return tanhf(x);
+  case CUDNN_ACTIVATION_RELU:
+    return x > 0.0f ? x : 0.0f;
+  case CUDNN_ACTIVATION_CLIPPED_RELU:
+    return x > 0.0f ? fminf(x, parameter) : 0.0f;
+  case CUDNN_ACTIVATION_ELU:
+    return x >= 0.0f ? x : parameter * expm1f(x);
+  case CUDNN_ACTIVATION_SWISH:
+    return x / (1.0f + expf(-parameter * x));
+  default:
+    return NAN;
+  }
+}
+
+static float activation_backward_reference(cudnnActivationMode_t mode,
+                                            float x, float y, float dy,
+                                            float parameter) {
+  switch (mode) {
+  case CUDNN_ACTIVATION_SIGMOID:
+    return y * (1.0f - y) * dy;
+  case CUDNN_ACTIVATION_TANH:
+    return (1.0f - y * y) * dy;
+  case CUDNN_ACTIVATION_RELU:
+    return x > 0.0f ? dy : 0.0f;
+  case CUDNN_ACTIVATION_CLIPPED_RELU:
+    return x > 0.0f && x < parameter ? dy : 0.0f;
+  case CUDNN_ACTIVATION_ELU:
+    return x >= 0.0f ? dy : parameter * expf(x) * dy;
+  case CUDNN_ACTIVATION_SWISH: {
+    const float z = parameter * x;
+    const float sigmoid = 1.0f / (1.0f + expf(-z));
+    return (sigmoid + z * sigmoid * (1.0f - sigmoid)) * dy;
+  }
+  default:
+    return NAN;
+  }
+}
+
+static int run_case(cudnnDataType_t type, const char *name,
+                    cudnnActivationMode_t mode, float parameter,
+                    const char *mode_name) {
   int result = 1;
   cudnnHandle_t handle = NULL;
   cudnnActivationDescriptor_t activation = NULL;
@@ -93,16 +139,17 @@ static int run_case(cudnnDataType_t type, const char *name) {
   float expected_y[kElements] = {0};
   float expected_dx[kElements] = {0};
   const float tolerance = type == CUDNN_DATA_FLOAT
-                              ? 1.0e-6f
-                              : type == CUDNN_DATA_HALF ? 0.003f : 0.025f;
+                              ? 2.0e-4f
+                              : type == CUDNN_DATA_HALF ? 0.01f : 0.05f;
 
   for (size_t i = 0; i < kElements; ++i) {
     const float value = (float)((int)(i % 7u) - 3) * 0.375f;
     const float upstream = (float)((int)(i % 5u) - 2) * 0.25f;
     store_value(host_x, type, i, value);
     store_value(host_dy, type, i, upstream);
-    expected_y[i] = value > 0.0f ? value : 0.0f;
-    expected_dx[i] = value > 0.0f ? upstream : 0.0f;
+    expected_y[i] = activation_reference(mode, value, parameter);
+    expected_dx[i] = activation_backward_reference(
+        mode, value, expected_y[i], upstream, parameter);
   }
 
 #define REQUIRE_CUDA(call)                                                     \
@@ -127,7 +174,10 @@ static int run_case(cudnnDataType_t type, const char *name) {
   REQUIRE_CUDNN(cudnnCreate(&handle));
   REQUIRE_CUDNN(cudnnCreateActivationDescriptor(&activation));
   REQUIRE_CUDNN(cudnnSetActivationDescriptor(
-      activation, CUDNN_ACTIVATION_RELU, CUDNN_NOT_PROPAGATE_NAN, 0.0));
+      activation, mode, CUDNN_NOT_PROPAGATE_NAN, parameter));
+  if (mode == CUDNN_ACTIVATION_SWISH)
+    REQUIRE_CUDNN(cudnnSetActivationDescriptorSwishBeta(
+        activation, parameter));
   REQUIRE_CUDNN(cudnnCreateTensorDescriptor(&x_desc));
   REQUIRE_CUDNN(cudnnCreateTensorDescriptor(&y_desc));
   REQUIRE_CUDNN(cudnnCreateTensorDescriptor(&dy_desc));
@@ -158,8 +208,8 @@ static int run_case(cudnnDataType_t type, const char *name) {
   }
   for (size_t i = 0; i < kElements; ++i) {
     if (fabsf(load_value(host_output, type, i) - expected_y[i]) > tolerance) {
-      fprintf(stderr, "%s rank-5 activation forward differs at %zu\n", name,
-              i);
+      fprintf(stderr, "%s %s rank-5 activation forward differs at %zu\n",
+              name, mode_name, i);
       free(host_output);
       goto cleanup;
     }
@@ -180,8 +230,8 @@ static int run_case(cudnnDataType_t type, const char *name) {
   }
   for (size_t i = 0; i < kElements; ++i) {
     if (fabsf(load_value(host_output, type, i) - expected_dx[i]) > tolerance) {
-      fprintf(stderr, "%s rank-5 activation backward differs at %zu\n", name,
-              i);
+      fprintf(stderr, "%s %s rank-5 activation backward differs at %zu\n",
+              name, mode_name, i);
       free(host_output);
       goto cleanup;
     }
@@ -189,7 +239,8 @@ static int run_case(cudnnDataType_t type, const char *name) {
   free(host_output);
   if (!guards_are_intact(&dy) || !guards_are_intact(&dx))
     goto cleanup;
-  printf("PASS cuDNN %s rank-5 Activation forward/backward\n", name);
+  printf("PASS cuDNN %s rank-5 %s Activation forward/backward\n", name,
+         mode_name);
   result = 0;
 
 cleanup:
@@ -213,7 +264,26 @@ cleanup:
 }
 
 int main(void) {
-  return run_case(CUDNN_DATA_FLOAT, "FP32") ||
-         run_case(CUDNN_DATA_HALF, "FP16") ||
-         run_case(CUDNN_DATA_BFLOAT16, "BF16");
+  const struct {
+    cudnnActivationMode_t mode;
+    float parameter;
+    const char *name;
+  } cases[] = {
+      {CUDNN_ACTIVATION_SIGMOID, 0.0f, "Sigmoid"},
+      {CUDNN_ACTIVATION_TANH, 0.0f, "Tanh"},
+      {CUDNN_ACTIVATION_RELU, 0.0f, "ReLU"},
+      {CUDNN_ACTIVATION_CLIPPED_RELU, 1.25f, "ClippedReLU"},
+      {CUDNN_ACTIVATION_ELU, 1.5f, "ELU"},
+      {CUDNN_ACTIVATION_SWISH, 1.0f, "Swish"},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    if (run_case(CUDNN_DATA_FLOAT, "FP32", cases[i].mode,
+                 cases[i].parameter, cases[i].name) ||
+        run_case(CUDNN_DATA_HALF, "FP16", cases[i].mode,
+                 cases[i].parameter, cases[i].name) ||
+        run_case(CUDNN_DATA_BFLOAT16, "BF16", cases[i].mode,
+                 cases[i].parameter, cases[i].name))
+      return EXIT_FAILURE;
+  }
+  return EXIT_SUCCESS;
 }

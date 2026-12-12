@@ -379,6 +379,171 @@ cleanup:
   return passed;
 }
 
+static int run_rank5_padding(cudnnHandle_t handle) {
+  enum { kRank = 5, kSourceStorage = 40, kDestinationStorage = 48 };
+  const int source_dimensions[kRank] = {1, 2, 2, 2, 2};
+  const int source_strides[kRank] = {40, 20, 10, 3, 1};
+  const int destination_dimensions[kRank] = {1, 2, 2, 3, 2};
+  const int destination_strides[kRank] = {48, 24, 12, 3, 1};
+  const int32_t pad_before[kRank] = {0, 0, 1, 0, -1};
+  const int32_t pad_after[kRank] = {0, 0, -1, 1, 1};
+  float source_host[kSourceStorage], destination_host[kDestinationStorage];
+  float source_initial[kSourceStorage], destination_initial[kDestinationStorage];
+  cudnnTensorDescriptor_t source_desc = NULL, destination_desc = NULL;
+  cudnnTensorDescriptor_t packed_desc = NULL;
+  cudnnTensorTransformDescriptor_t transform = NULL;
+  float *source_data = NULL, *destination_data = NULL;
+  const float one = 1.0f, zero = 0.0f, canary = -4100.0f;
+  int passed = 0;
+
+  for (size_t i = 0; i < kSourceStorage; ++i)
+    source_host[i] = canary;
+  for (size_t i = 0; i < kDestinationStorage; ++i)
+    destination_host[i] = canary + 1.0f;
+  for (int n = 0; n < source_dimensions[0]; ++n)
+    for (int c = 0; c < source_dimensions[1]; ++c)
+      for (int d = 0; d < source_dimensions[2]; ++d)
+        for (int h = 0; h < source_dimensions[3]; ++h)
+          for (int w = 0; w < source_dimensions[4]; ++w) {
+            const size_t offset = (size_t)n * source_strides[0] +
+                (size_t)c * source_strides[1] + (size_t)d * source_strides[2] +
+                (size_t)h * source_strides[3] + (size_t)w * source_strides[4];
+            source_host[offset] = (float)(1000 * c + 100 * d + 10 * h + w);
+          }
+  memcpy(source_initial, source_host, sizeof(source_host));
+  memcpy(destination_initial, destination_host, sizeof(destination_host));
+
+  CHECK(cudnnCreateTensorDescriptor(&source_desc) == CUDNN_STATUS_SUCCESS,
+        "create rank-5 padded Ex source descriptor");
+  CHECK(cudnnCreateTensorDescriptor(&destination_desc) == CUDNN_STATUS_SUCCESS,
+        "create rank-5 padded Ex destination descriptor");
+  CHECK(cudnnCreateTensorDescriptor(&packed_desc) == CUDNN_STATUS_SUCCESS,
+        "create rank-5 padded Ex packed descriptor");
+  CHECK(cudnnSetTensorNdDescriptor(source_desc, CUDNN_DATA_FLOAT, kRank,
+                                   source_dimensions, source_strides) ==
+            CUDNN_STATUS_SUCCESS,
+        "configure rank-5 padded Ex source descriptor");
+  CHECK(cudnnSetTensorNdDescriptor(destination_desc, CUDNN_DATA_FLOAT, kRank,
+                                   destination_dimensions, destination_strides) ==
+            CUDNN_STATUS_SUCCESS,
+        "configure rank-5 padded Ex destination descriptor");
+  CHECK(cudnnCreateTensorTransformDescriptor(&transform) ==
+            CUDNN_STATUS_SUCCESS,
+        "create rank-5 padded Ex transform descriptor");
+  CHECK(cudnnSetTensorTransformDescriptor(
+            transform, kRank, CUDNN_TENSOR_NCHW, pad_before, pad_after, NULL,
+            CUDNN_TRANSFORM_UNFOLD) == CUDNN_STATUS_SUCCESS,
+        "configure rank-5 padded Ex transform");
+
+  size_t packed_size = 0;
+  CHECK(cudnnInitTransformDest(transform, source_desc, packed_desc,
+                               &packed_size) == CUDNN_STATUS_SUCCESS,
+        "initialize rank-5 padded Ex destination descriptor");
+  int packed_dimensions[kRank] = {0}, packed_strides[kRank] = {0};
+  cudnnDataType_t packed_type = CUDNN_DATA_DOUBLE;
+  int packed_rank = 0;
+  CHECK(cudnnGetTensorNdDescriptor(packed_desc, kRank, &packed_type,
+                                   &packed_rank, packed_dimensions,
+                                   packed_strides) == CUDNN_STATUS_SUCCESS,
+        "query rank-5 padded Ex packed descriptor");
+  CHECK(packed_type == CUDNN_DATA_FLOAT && packed_rank == kRank &&
+            memcmp(packed_dimensions, destination_dimensions,
+                   sizeof(destination_dimensions)) == 0 &&
+            packed_size == (size_t)1 * 2 * 2 * 3 * 2 * sizeof(float),
+        "rank-5 padded Ex packed descriptor geometry");
+
+  CHECK(cudaMalloc((void **)&source_data, sizeof(source_host)) == cudaSuccess,
+        "allocate rank-5 padded Ex source");
+  CHECK(cudaMalloc((void **)&destination_data, sizeof(destination_host)) ==
+            cudaSuccess,
+        "allocate rank-5 padded Ex destination");
+  CHECK(cudaMemcpy(source_data, source_host, sizeof(source_host),
+                   cudaMemcpyHostToDevice) == cudaSuccess,
+        "upload rank-5 padded Ex source");
+  CHECK(cudaMemcpy(destination_data, destination_host, sizeof(destination_host),
+                   cudaMemcpyHostToDevice) == cudaSuccess,
+        "upload rank-5 padded Ex destination");
+  CHECK(cudnnTransformTensorEx(handle, transform, &one, source_desc,
+                               source_data, &zero, destination_desc,
+                               destination_data) == CUDNN_STATUS_SUCCESS,
+        "launch rank-5 padded Ex transform");
+  CHECK(cudaDeviceSynchronize() == cudaSuccess,
+        "synchronize rank-5 padded Ex transform");
+  CHECK(cudaMemcpy(source_host, source_data, sizeof(source_host),
+                   cudaMemcpyDeviceToHost) == cudaSuccess &&
+            cudaMemcpy(destination_host, destination_data,
+                       sizeof(destination_host), cudaMemcpyDeviceToHost) ==
+                cudaSuccess,
+        "read rank-5 padded Ex buffers");
+
+  CHECK(memcmp(source_host, source_initial, sizeof(source_host)) == 0,
+        "rank-5 padded Ex source remains unchanged");
+  for (int n = 0; n < destination_dimensions[0]; ++n)
+    for (int c = 0; c < destination_dimensions[1]; ++c)
+      for (int d = 0; d < destination_dimensions[2]; ++d)
+        for (int h = 0; h < destination_dimensions[3]; ++h)
+          for (int w = 0; w < destination_dimensions[4]; ++w) {
+            const size_t destination_offset = (size_t)n * destination_strides[0] +
+                (size_t)c * destination_strides[1] +
+                (size_t)d * destination_strides[2] +
+                (size_t)h * destination_strides[3] +
+                (size_t)w * destination_strides[4];
+            const int source_d = d - pad_before[2];
+            const int source_h = h - pad_before[3];
+            const int source_w = w - pad_before[4];
+            float expected = 0.0f;
+            if (source_d >= 0 && source_d < source_dimensions[2] &&
+                source_h >= 0 && source_h < source_dimensions[3] &&
+                source_w >= 0 && source_w < source_dimensions[4]) {
+              const size_t source_offset = (size_t)n * source_strides[0] +
+                  (size_t)c * source_strides[1] +
+                  (size_t)source_d * source_strides[2] +
+                  (size_t)source_h * source_strides[3] +
+                  (size_t)source_w * source_strides[4];
+              expected = source_initial[source_offset];
+            }
+            CHECK(destination_host[destination_offset] == expected,
+                  "rank-5 padded Ex logical output");
+          }
+  for (size_t i = 0; i < kDestinationStorage; ++i) {
+    bool logical = false;
+    for (int n = 0; n < destination_dimensions[0] && !logical; ++n)
+      for (int c = 0; c < destination_dimensions[1] && !logical; ++c)
+        for (int d = 0; d < destination_dimensions[2] && !logical; ++d)
+          for (int h = 0; h < destination_dimensions[3] && !logical; ++h)
+            for (int w = 0; w < destination_dimensions[4]; ++w) {
+              const size_t offset = (size_t)n * destination_strides[0] +
+                  (size_t)c * destination_strides[1] +
+                  (size_t)d * destination_strides[2] +
+                  (size_t)h * destination_strides[3] +
+                  (size_t)w * destination_strides[4];
+              if (offset == i) {
+                logical = true;
+                break;
+              }
+            }
+    CHECK(logical || destination_host[i] == destination_initial[i],
+          "rank-5 padded Ex destination stride gap");
+  }
+  puts("PASS cudnnTransformTensorEx rank-5 mixed pad/crop and strides");
+  passed = 1;
+
+cleanup:
+  if (destination_data)
+    (void)cudaFree(destination_data);
+  if (source_data)
+    (void)cudaFree(source_data);
+  if (transform)
+    (void)cudnnDestroyTensorTransformDescriptor(transform);
+  if (packed_desc)
+    (void)cudnnDestroyTensorDescriptor(packed_desc);
+  if (destination_desc)
+    (void)cudnnDestroyTensorDescriptor(destination_desc);
+  if (source_desc)
+    (void)cudnnDestroyTensorDescriptor(source_desc);
+  return passed;
+}
+
 int main(void) {
   cudnnHandle_t handle = NULL;
   cudaStream_t stream = NULL;
@@ -448,10 +613,13 @@ int main(void) {
             check_entire_buffer_canary(&dest, "rejected output"),
         "unsupported transform leaves every output byte unchanged");
 
-  CHECK(kTransformTensorExABI(handle, transform, &one, src_desc, src.device_data,
-                              &zero, dest_desc, dest.device_data) ==
-            CUDNN_STATUS_SUCCESS,
-        "launch rank-4 FP32 transform with mixed pad/crop and strides");
+  {
+    const cudnnStatus_t rank4_status = kTransformTensorExABI(
+        handle, transform, &one, src_desc, src.device_data, &zero, dest_desc,
+        dest.device_data);
+    CHECK(rank4_status == CUDNN_STATUS_SUCCESS,
+          "launch rank-4 FP32 transform with mixed pad/crop and strides");
+  }
   CHECK(cudaStreamSynchronize(stream) == cudaSuccess && buffer_read(&src) &&
             buffer_read(&dest),
         "synchronize and read pad/crop result");
@@ -512,6 +680,8 @@ int main(void) {
   puts("PASS cudnnTransformTensorEx no-padding alpha/beta path");
   CHECK(run_rank5_no_padding(handle),
         "rank-5 no-padding alpha/beta reference and stride gaps");
+  CHECK(run_rank5_padding(handle),
+        "rank-5 mixed pad/crop reference and stride gaps");
   passed = 1;
 
 cleanup:

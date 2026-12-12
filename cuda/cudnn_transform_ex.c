@@ -739,6 +739,167 @@ done:
   return status;
 }
 
+static bool transform_rank5_checked_offset_bytes(
+    const cudnnTensorTransformDescriptor_t descriptor,
+    const nvk_cudnn_pooling_tensor_view *tensor, bool source,
+    size_t *offset_bytes) {
+  uint64_t offset_elements = 0;
+  for (uint32_t axis = 0; axis < 5u; ++axis) {
+    const uint64_t start = source
+                               ? transform_crop_before(descriptor, axis)
+                               : transform_positive_pad_before(descriptor,
+                                                               axis);
+    const uint64_t stride = (uint32_t)tensor->strides[axis];
+    if (stride != 0 && start > (UINT64_MAX - offset_elements) / stride)
+      return false;
+    offset_elements += start * stride;
+  }
+  if (offset_elements > SIZE_MAX / sizeof(float))
+    return false;
+  *offset_bytes = (size_t)offset_elements * sizeof(float);
+  return true;
+}
+
+static cudnnStatus_t transform_tensor_padding_rank5(
+    cudnnHandle_t handle,
+    const cudnnTensorTransformDescriptor_t transform, const void *alpha,
+    const cudnnTensorDescriptor_t src_desc, const void *src_data,
+    const void *beta, const cudnnTensorDescriptor_t dest_desc,
+    void *dest_data, const nvk_cudnn_pooling_tensor_view *src_view,
+    const nvk_cudnn_pooling_tensor_view *dest_view) {
+  if (src_view->data_type != CUDNN_DATA_FLOAT ||
+      dest_view->data_type != CUDNN_DATA_FLOAT)
+    return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
+  if (!src_data || !dest_data)
+    return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
+
+  float alpha_value = 0.0f;
+  float beta_value = 0.0f;
+  memcpy(&alpha_value, alpha, sizeof(alpha_value));
+  memcpy(&beta_value, beta, sizeof(beta_value));
+  if (alpha_value != 1.0f || beta_value != 0.0f)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+
+  for (uint32_t axis = 0; axis < 5u; ++axis) {
+    const int64_t expected = (int64_t)src_view->dimensions[axis] +
+                             transform->pad_before[axis] +
+                             transform->pad_after[axis];
+    if (expected != dest_view->dimensions[axis])
+      return CUDNN_STATUS_BAD_PARAM;
+    const uint64_t crop = transform_crop_before(transform, axis) +
+                          transform_crop_after(transform, axis);
+    if (crop >= (uint64_t)src_view->dimensions[axis])
+      return CUDNN_STATUS_BAD_PARAM;
+  }
+
+  size_t src_span = 0;
+  size_t dest_span = 0;
+  cudnnStatus_t status = nvk_cudnn_pooling_internal_tensor_span(
+      src_desc, false, &src_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = nvk_cudnn_pooling_internal_tensor_span(dest_desc, true,
+                                                   &dest_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (nvk_cudnn_pooling_internal_ranges_overlap(src_data, src_span, dest_data,
+                                                 dest_span))
+    return CUDNN_STATUS_BAD_PARAM;
+  if (((uintptr_t)src_data % sizeof(float)) != 0 ||
+      ((uintptr_t)dest_data % sizeof(float)) != 0)
+    return CUDNN_STATUS_BAD_PARAM_MISALIGNED_POINTER;
+  status = nvk_cudnn_pooling_internal_validate_device_span(src_data, src_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  status = nvk_cudnn_pooling_internal_validate_device_span(dest_data,
+                                                            dest_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  size_t src_offset_bytes = 0;
+  size_t dest_offset_bytes = 0;
+  if (!transform_rank5_checked_offset_bytes(transform, src_view, true,
+                                            &src_offset_bytes) ||
+      !transform_rank5_checked_offset_bytes(transform, dest_view, false,
+                                            &dest_offset_bytes) ||
+      src_offset_bytes > src_span || dest_offset_bytes > dest_span)
+    return CUDNN_STATUS_BAD_PARAM;
+  const uintptr_t src_address = (uintptr_t)src_data;
+  const uintptr_t dest_address = (uintptr_t)dest_data;
+  if (src_offset_bytes > UINTPTR_MAX - src_address ||
+      dest_offset_bytes > UINTPTR_MAX - dest_address)
+    return CUDNN_STATUS_BAD_PARAM;
+
+  int copy_dimensions[5] = {0};
+  int copy_src_strides[5] = {0};
+  int copy_strides[5] = {0};
+  for (uint32_t axis = 0; axis < 5u; ++axis) {
+    const int64_t retained = (int64_t)src_view->dimensions[axis] -
+                             (int64_t)transform_crop_before(transform, axis) -
+                             (int64_t)transform_crop_after(transform, axis);
+    if (retained <= 0 || retained > INT_MAX)
+      return CUDNN_STATUS_BAD_PARAM;
+    copy_dimensions[axis] = (int)retained;
+    copy_src_strides[axis] = src_view->strides[axis];
+    copy_strides[axis] = dest_view->strides[axis];
+  }
+
+  cudnnTensorDescriptor_t copy_src_desc = NULL;
+  cudnnTensorDescriptor_t copy_dest_desc = NULL;
+  status = cudnnCreateTensorDescriptor(&copy_src_desc);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto cleanup;
+  status = cudnnSetTensorNdDescriptor(copy_src_desc, CUDNN_DATA_FLOAT, 5,
+                                      copy_dimensions, copy_src_strides);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto cleanup;
+  status = cudnnCreateTensorDescriptor(&copy_dest_desc);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto cleanup;
+  status = cudnnSetTensorNdDescriptor(copy_dest_desc, CUDNN_DATA_FLOAT, 5,
+                                      copy_dimensions, copy_strides);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto cleanup;
+
+  size_t copy_src_span = 0;
+  size_t copy_dest_span = 0;
+  status = cudnnGetTensorSizeInBytes(copy_src_desc, &copy_src_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto cleanup;
+  status = cudnnGetTensorSizeInBytes(copy_dest_desc, &copy_dest_span);
+  if (status != CUDNN_STATUS_SUCCESS)
+    goto cleanup;
+  if (copy_src_span > src_span - src_offset_bytes ||
+      copy_dest_span > dest_span - dest_offset_bytes) {
+    status = CUDNN_STATUS_BAD_PARAM;
+    goto cleanup;
+  }
+
+  {
+    const float one = 1.0f;
+    const float zero = 0.0f;
+    status = cudnnSetTensor(handle, dest_desc, dest_data, &zero);
+    if (status == CUDNN_STATUS_SUCCESS)
+      status = cudnnTransformTensor(
+          handle, &one, copy_src_desc,
+          (const void *)(src_address + src_offset_bytes), &zero,
+          copy_dest_desc, (void *)(dest_address + dest_offset_bytes));
+  }
+
+cleanup:
+  if (copy_dest_desc) {
+    cudnnStatus_t destroy_status = cudnnDestroyTensorDescriptor(copy_dest_desc);
+    if (status == CUDNN_STATUS_SUCCESS)
+      status = destroy_status;
+  }
+  if (copy_src_desc) {
+    cudnnStatus_t destroy_status = cudnnDestroyTensorDescriptor(copy_src_desc);
+    if (status == CUDNN_STATUS_SUCCESS)
+      status = destroy_status;
+  }
+  return status;
+}
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensorEx(
     cudnnHandle_t handle,
     const cudnnTensorTransformDescriptor_t candidate, const void *alpha,
@@ -806,6 +967,13 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensorEx(
     }
     status = cudnnTransformTensor(handle, alpha, src_desc, src_data, beta,
                                   dest_desc, dest_data);
+    goto done;
+  }
+
+  if (transform->nb_dims == 5u) {
+    status = transform_tensor_padding_rank5(
+        handle, transform, alpha, src_desc, src_data, beta, dest_desc,
+        dest_data, &src_view, &dest_view);
     goto done;
   }
 

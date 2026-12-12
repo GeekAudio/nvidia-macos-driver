@@ -634,7 +634,7 @@ LSTM 推断和训练支助 FP32 ,一个层，一个方向，双向偏移，没�
 
 BatchNorm Ex 训练和反向接口支持 `CUDNN_BATCHNORM_OPS_BN`，覆盖 rank-4 和 rank-5 的 FP32、FP16、BF16 数据张量。仿射参数、运行统计量和参数梯度使用 FP32 存储。实现复用现有训练内核，工作区和保留空间查询均返回零。RTX 3080 检查了两种 rank 的三个大小查询、前向输出、运行统计量，以及输入、scale 和 bias 梯度。融合激活和残差模式仍未实现。[BatchNorm Ex 测试](../tests/cudnn_batchnorm_ex.c) · [rank-5 回归测试](../tests/cudnn_batchnorm_rank5_gpu.c)
 
-6个遗留正常化函数支持 rank-4 FP32 数据，使用标准正常化算法和一个组。 Scale/bias 和 mean/variance 描述符必须具有匹配的形状和步态。 3个大小查询报告工作区和保留空间为零。 根据 9.28.1 官方标题汇编的测试覆盖了每个频道和每个激活率的推导和每个频道的训练，并落后于 CPU RTX 3080. [正常化测试](../tests/cudnn_normalization.c) - [NVIDIA cuDNN 正常化 API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.1/api/cudnn-ops-library.html#cudnnnormalizationforwardtraining)
+6 个遗留归一化函数支持 rank-4 和 rank-5 FP32 数据，使用标准归一化算法和一个分组。Scale/bias 与 mean/variance 描述符必须具有匹配的形状和步幅。3 个大小查询均返回零工作区和零保留空间。依据 9.28.1 官方头文件编译的测试覆盖按通道和按激活推理，以及按通道训练和反向，并在 RTX 3080 上对比 CPU 参考结果，包含 NCDHW rank-5 描述符。[归一化测试](../tests/cudnn_normalization.c) · [NVIDIA cuDNN 归一化 API](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.28.1/api/cudnn-ops-library.html#cudnnnormalizationforwardtraining)
 
 3 - 8. `cudnnInitTransformDest` 级的电压转换描述器布局和转换参数构建了一个包装的 rank-4 输出描述器。 `cudnnTransformTensorEx` 支持 FP32 rank-4 零铺设和裁剪，使用 Alpha= 1 和 beta = 0 ; 不铺设路径使用现有的电压变换。 RTX 3080 测试覆盖了混合铺设和裁剪、独立进步、缩放和拒绝无效调用等内容。大于1的折叠系数仍然没有支持。 负折叠执行 SDK 裁剪，但仍需要供应商- 库比较。 [电流变换Ex 测试](../tests/cudnn_transform_tensor_ex.c)
 

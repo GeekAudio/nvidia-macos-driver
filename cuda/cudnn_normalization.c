@@ -57,14 +57,15 @@ static cudnnStatus_t normalization_read_tensor(
       &view->rank, view->dimensions, view->strides);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  if (view->rank != 4)
+  if (view->rank != 4 && view->rank != 5)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
   return CUDNN_STATUS_SUCCESS;
 }
 
 /* The mapped BatchNorm kernel uses one parameter stride for scale, bias,
  * running/saved statistics, and their gradients. Preserve correctness by
- * admitting only identical rank-4 descriptors for the Norm parameter sets. */
+ * admitting only identical rank-4 or rank-5 descriptors for the Norm
+ * parameter sets. */
 static cudnnStatus_t normalization_check_parameter_descriptors(
     const cudnnTensorDescriptor_t scale_bias_desc,
     const cudnnTensorDescriptor_t mean_var_desc) {
@@ -76,7 +77,9 @@ static cudnnStatus_t normalization_check_parameter_descriptors(
     return status;
   if (scale_bias.data_type != mean_var.data_type)
     return CUDNN_STATUS_NOT_SUPPORTED;
-  for (int axis = 0; axis < 4; ++axis) {
+  if (scale_bias.rank != mean_var.rank)
+    return CUDNN_STATUS_BAD_PARAM;
+  for (int axis = 0; axis < scale_bias.rank; ++axis) {
     if (scale_bias.dimensions[axis] != mean_var.dimensions[axis])
       return CUDNN_STATUS_BAD_PARAM;
     if (scale_bias.strides[axis] != mean_var.strides[axis])

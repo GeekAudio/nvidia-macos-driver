@@ -839,9 +839,9 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnBatchNormalizationBackward(
     const cudnnTensorDescriptor_t parameter_desc, const void *scale, void *dscale,
     void *dbias, double epsilon, const void *saved_mean, const void *saved_inverse);
 
-/* Legacy Ex BatchNorm currently supports BN-only FP32 rank-4 tensors through
- * the same kernels as the non-Ex training and backward APIs. The other ops
- * modes return CUDNN_STATUS_NOT_SUPPORTED. */
+/* Legacy Ex BatchNorm currently supports BN-only FP32, FP16 and BF16 rank-4
+ * and rank-5 tensors through the same kernels as the non-Ex training and
+ * backward APIs. The other ops modes return CUDNN_STATUS_NOT_SUPPORTED. */
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnGetBatchNormalizationForwardTrainingExWorkspaceSize(
     cudnnHandle_t handle, cudnnBatchNormMode_t mode, cudnnBatchNormOps_t bn_ops,
@@ -930,8 +930,9 @@ cudnnFusedOpsExecute(cudnnHandle_t handle, const cudnnFusedOpsPlan_t plan,
                      cudnnFusedOpsVariantParamPack_t varPack);
 
 /* Legacy Normalization currently maps only the standard, normalization-only
- * FP32 rank-4 configuration to the verified BatchNorm kernels. Parameter and
- * mean/variance descriptors must have identical dimensions and strides. */
+ * FP32 rank-4 and rank-5 configurations to the verified BatchNorm kernels.
+ * Parameter and mean/variance descriptors must have identical dimensions and
+ * strides. */
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnNormalizationForwardInference(
     cudnnHandle_t handle, cudnnNormMode_t mode, cudnnNormOps_t norm_ops,
     cudnnNormAlgo_t algo, const void *alpha, const void *beta,

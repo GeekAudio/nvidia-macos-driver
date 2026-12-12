@@ -1293,11 +1293,12 @@ The FP32 legacy OpTensor path runs ADD, MUL, MIN, MAX, SQRT and NOT on the
 handle stream, with strided rank-4 and rank-5 tensors and broadcast
 dimensions. RTX 3080 checks cover all six operations and alpha/beta scaling.
 The legacy AddTensor, ScaleTensor and SetTensor paths run strided FP32
-updates on the handle stream. AddTensor also accepts matching FP16 or BF16
-inputs with FP32 arithmetic. Rank-4 RTX 3080 tests cover strided broadcast,
-bit-exact output rounding against a CPU reference, guard values, and zero
-beta with a non-finite old C. FP32 tests also cover pitched output and
-in-place scaling. The version query
+updates on the handle stream. AddTensor accepts matching FP16 or BF16 inputs
+with FP32 arithmetic, and SetTensor fills FP16 or BF16 output with an FP32
+host scalar through the pointwise host-value path. Rank-4 RTX 3080 tests cover
+strided broadcast, bit-exact output rounding against a CPU reference, guard
+values, and zero beta with a non-finite old C. FP32 tests also cover pitched
+output and in-place scaling. The version query
 `cudnnGetCudartVersion` returns the linked Runtime version.
 [OpTensor test](../tests/cudnn_op_tensor.c) · [Tensor utilities](../tests/cudnn_tensor_utilities.c)
 

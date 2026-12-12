@@ -138,6 +138,8 @@ python3 tests/verify_jit_lto_sample.py /path/to/jitLto.cpp
 
 `cudnnTransformTensorEx` 增加 rank-4 和 rank-5 的零填充与裁剪路径，要求 alpha=1、beta=0，同时保留复用 Tensor Transform alpha/beta 路径的 rank-5 无填充调用。rank-5 支持带独立正步幅的 FP32、FP16 和 BF16 D/H/W folding 与 unfolding。`bin/cudnn_transform_tensor_ex` 回归测试覆盖两种 rank、独立步幅、带保护区的混合填充/裁剪和三种存储格式的 rank-5 D/H/W folding 与 unfolding，并在写入前拒绝无效调用。
 
+遗留 `cudnnSetTensor` 还可以通过 pointwise 主机标量内核，用 FP32 主机标量填充带独立步幅的 FP16 和 BF16 张量。Tensor Utilities 回归测试覆盖两种低精度格式，并检查步幅空隙和保护区保持不变。
+
 <a id="cudnn-2d-pooling"></a>
 ### cuDNN 2D 池塘
 

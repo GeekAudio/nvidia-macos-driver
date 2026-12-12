@@ -147,6 +147,56 @@ cleanup:
   return passed;
 }
 
+static int run_low_precision_set_case(cudnnHandle_t handle, cudaStream_t stream,
+                                      cudnnDataType_t type, const char *name) {
+  cudnnTensorDescriptor_t y_desc = NULL;
+  uint16_t host_y[kOutputStorage], actual[kOutputStorage];
+  uint16_t *device_y = NULL;
+  const float value = 1.75f;
+  const uint16_t guard = cudnn_test_encode16(type, -9127.5f);
+  const uint16_t expected_value = cudnn_test_encode16(type, value);
+  int passed = 0;
+
+  if (!make_tensor(&y_desc, 4, kYDims, kYStrides, type))
+    goto cleanup;
+  for (size_t i = 0; i < kOutputStorage; ++i)
+    host_y[i] = guard;
+  for (int n = 0; n < kN; ++n)
+    for (int c = 0; c < kC; ++c)
+      for (int h = 0; h < kH; ++h)
+        for (int w = 0; w < kW; ++w)
+          host_y[offset4(kYStrides, n, c, h, w)] = expected_value;
+
+  if (cudaMalloc((void **)&device_y, sizeof(host_y)) != cudaSuccess)
+    goto cleanup;
+  if (cudaMemcpyAsync(device_y, host_y, sizeof(host_y),
+                      cudaMemcpyHostToDevice, stream) != cudaSuccess)
+    goto cleanup;
+  if (cudnnSetTensor(handle, y_desc, device_y, &value) != CUDNN_STATUS_SUCCESS)
+    goto cleanup;
+  if (cudaMemcpyAsync(actual, device_y, sizeof(actual),
+                      cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+      cudaStreamSynchronize(stream) != cudaSuccess)
+    goto cleanup;
+  for (size_t i = 0; i < kOutputStorage; ++i) {
+    if (actual[i] != host_y[i]) {
+      fprintf(stderr, "%s cudnnSetTensor mismatch at storage %zu\n", name,
+              i);
+      goto cleanup;
+    }
+  }
+  printf("PASS cudnnSetTensor %s low-precision strided fill and guards\n",
+         name);
+  passed = 1;
+
+cleanup:
+  if (device_y)
+    cudaFree(device_y);
+  if (y_desc)
+    cudnnDestroyTensorDescriptor(y_desc);
+  return passed;
+}
+
 static int check_storage(const float actual[kOutputStorage],
                          const float expected[kOutputStorage],
                          const char *operation) {
@@ -196,9 +246,7 @@ int main(void) {
           CUDNN_STATUS_NOT_SUPPORTED ||
       cudnnAddTensor(handle, &add_alpha, unsupported_desc, &host_a[0],
                      &add_beta_zero, y_desc, &host_y[0]) !=
-          CUDNN_STATUS_BAD_PARAM ||
-      cudnnSetTensor(handle, unsupported_desc, &host_y[0], &set_value) !=
-          CUDNN_STATUS_NOT_SUPPORTED)
+          CUDNN_STATUS_BAD_PARAM)
     goto cleanup;
 
   CHECK_CUDA(cudaStreamCreate(&stream));
@@ -279,7 +327,9 @@ int main(void) {
     goto cleanup;
 
   if (!run_low_precision_add_case(handle, stream, CUDNN_DATA_HALF, "FP16") ||
-      !run_low_precision_add_case(handle, stream, CUDNN_DATA_BFLOAT16, "BF16"))
+      !run_low_precision_add_case(handle, stream, CUDNN_DATA_BFLOAT16, "BF16") ||
+      !run_low_precision_set_case(handle, stream, CUDNN_DATA_HALF, "FP16") ||
+      !run_low_precision_set_case(handle, stream, CUDNN_DATA_BFLOAT16, "BF16"))
     goto cleanup;
 
   passed = 1;

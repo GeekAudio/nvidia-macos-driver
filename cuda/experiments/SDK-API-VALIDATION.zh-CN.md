@@ -511,7 +511,7 @@ RTX 3080 测试比较了 dSink 和 dQ/dK/dV 与 CPU 引用的路径和重播所�
 <a id="cudnn-legacy-optensor"></a>
 ### cuDNN遗产 OpTensor
 
-FP32 OpTensor 遗留路径在控管流上运行 ADD、MUL、MIN、MAX、SQRT和NOT, 并有rank-4和rank-5 张量和广播维度。 RTX 3080 检查覆盖了所有6个操作和alpha/beta 缩放。 AddTensor、ScaleTensor和SetTensor 遗留路径在控管流上运行了FP32 更新。AddTensor 也接受匹配 FP16 或 BF16 输入为 FP32 算术。 Rank-4 RTX 3080 测试覆盖已覆盖的广播、比特精度输出与 CPU 参考值、 保护值和 0 beta的无限制旧 C。 FP32 测试还覆盖投出输出和本地缩放。 版本查询 `cudnnGetCudartVersion` 返回链接的 Runtime 版本。 [OpTensor 测试](../tests/cudnn_op_tensor.c) · [电源公用事业](../tests/cudnn_tensor_utilities.c)
+FP32 OpTensor 遗留路径在控管流上运行 ADD、MUL、MIN、MAX、SQRT和NOT, 并有rank-4和rank-5 张量和广播维度。 RTX 3080 检查覆盖了所有6个操作和alpha/beta 缩放。 AddTensor、ScaleTensor和SetTensor 遗留路径在控管流上运行了FP32 更新。AddTensor 也接受匹配 FP16 或 BF16 输入为 FP32 算术，SetTensor 使用 FP32 主机标量填充 FP16 或 BF16 输出。 Rank-4 RTX 3080 测试覆盖已覆盖的广播、比特精度输出与 CPU 参考值、 保护值和 0 beta的无限制旧 C。FP16 和 BF16 测试还覆盖 SetTensor 的独立步幅和保护区。 FP32 测试还覆盖投出输出和本地缩放。 版本查询 `cudnnGetCudartVersion` 返回链接的 Runtime 版本。 [OpTensor 测试](../tests/cudnn_op_tensor.c) · [电源公用事业](../tests/cudnn_tensor_utilities.c)
 
 <a id="cudnn-api-coverage"></a>
 ### cuDNN API覆盖率

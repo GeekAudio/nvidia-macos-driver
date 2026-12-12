@@ -2601,7 +2601,9 @@ cudnnSetTensor(cudnnHandle_t candidate,
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (y_desc->data_type != CUDNN_DATA_FLOAT) {
+  if (y_desc->data_type != CUDNN_DATA_FLOAT &&
+      y_desc->data_type != CUDNN_DATA_HALF &&
+      y_desc->data_type != CUDNN_DATA_BFLOAT16) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
@@ -2630,6 +2632,30 @@ cudnnSetTensor(cudnnHandle_t candidate,
       goto done;
     }
     elements *= (size_t)dimensions[axis];
+  }
+  if (elements > UINT32_MAX) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    goto done;
+  }
+
+  if (y_desc->data_type == CUDNN_DATA_HALF ||
+      y_desc->data_type == CUDNN_DATA_BFLOAT16) {
+    uint32_t scalar_bits = 0;
+    memcpy(&scalar_bits, value, sizeof(scalar_bits));
+    nvk_cudnn_pointwise_params params = {0};
+    params.x = scalar_bits;
+    params.z = (uint64_t)(uintptr_t)y;
+    params.count = (uint32_t)elements;
+    params.kind = NVK_CUDNN_POINTWISE_IDENTITY;
+    params.x_type = NVK_CUDNN_POINTWISE_HOST_VALUE_F32;
+    params.z_type = transform_tensor_storage_type(y_desc->data_type);
+    params.alpha1 = 1.0f;
+    for (int axis = 0; axis < y_desc->rank; ++axis) {
+      params.dimensions[axis] = (uint32_t)dimensions[axis];
+      params.z_strides[axis] = (uint32_t)strides[axis];
+    }
+    status = nvk_cudnn_pointwise_execute(&params, true, handle->stream, NULL);
+    goto done;
   }
 
   nvk_cudnn_tensor_fill_f32_params params = {0};

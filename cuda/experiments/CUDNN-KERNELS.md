@@ -165,7 +165,9 @@ CLANG=clang LLC=llc ./cuda/kernels/cudnn/build_pointwise_ptx.sh
 ## Legacy activation forward and backward
 
 `cudnnActivationForward` and `cudnnActivationBackward` execute sigmoid,
-ReLU, tanh, clipped ReLU, ELU and Swish on positive-stride rank-4 tensors.
+ReLU, tanh, clipped ReLU, ELU and Swish on positive-stride rank-4 and rank-5
+tensors. Rank-5 calls use NCDHW-style five-axis descriptors and the same
+storage-type rules as rank-4 calls.
 FP32, FP16 and BF16 tensors use FP32 arithmetic, with round-to-nearest-even
 when writing FP16 or BF16.
 Clipped ReLU uses the descriptor's ceiling, ELU uses its alpha, and Swish
@@ -178,8 +180,10 @@ derivative at zero. Standalone IDENTITY remains unsupported.
 
 The `nvk_cudnn_activation_v3` entry takes one 144-byte parameter block by
 value, uses a flat 128-thread launch, and computes offsets from the four
-descriptor strides. Rebuild its sm_86 image with the NVPTX backend and
-nvJitLink:
+descriptor strides. It remains the rank-4 ABI. The `nvk_cudnn_activation_v4`
+entry takes a 160-byte parameter block and computes five-axis offsets for
+rank-5 descriptors. Both entries share the sm_86 image and the same 128-thread
+launch. Rebuild the image with the NVPTX backend and nvJitLink:
 
 ```sh
 CLANG=clang LLC=llc ./cuda/kernels/cudnn/build_activation_ptx.sh
@@ -192,10 +196,11 @@ numerical validation is recorded separately in the compatibility report.
 
 SHA-256:
 
-- Activation CUDA C: `1e178675d9ecd8ad772a0e2b4f872699e0ae060ed46a12bb2c47c08082d45149`
-- Activation PTX: `773b199c3414c468477a264db267eecd5f77d3efff9f0aae14077307962274a9`
-- Activation sm_86 cubin: `37e1a22d852310427656965f095fb7c76029d07b380241919c683dc5335f6e02`
+- Activation CUDA C: `960913d6e0eac96654b4049c35550f3f5818d961a8b2685e3b4e904cb06c58a5`
+- Activation PTX: `5c4d924d7e87065baae84bae90d105ce8ffd11f18d7d6646f14f679ff15436d2`
+- Activation sm_86 cubin: `074df03dbf9f62c356b7e6f2b094f1394a587c6d4e9c07cfd847a035d4c0da16`
 - Activation ABI header: `0e533c739ad007b57c91c7aa813976b29db6d9cca99f090f6c40f134b0793ec0`
+- Rank-5 activation ABI header: `093d5985ce5549a2f94ba62c37afa2253bb31992fffa45c5760ca3cccb9a9764`
 
 ## Legacy batch normalization inference
 

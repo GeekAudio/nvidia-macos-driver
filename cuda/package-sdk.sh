@@ -877,6 +877,7 @@ copy_source cuda/tests/probes/cudnn_backward_data_polyphase_cpu_oracle.c tests/p
 copy_source cuda/tests/probes/cudnn_backward_data_polyphase_cpu_oracle.py tests/probes/cudnn_backward_data_polyphase_cpu_oracle.py
 copy_source cuda/tests/cudnn_im2col.c tests/cudnn_im2col.c
 copy_source cuda/tests/cudnn_batchnorm_rank5_gpu.c tests/cudnn_batchnorm_rank5_gpu.c
+copy_source cuda/tests/cudnn_activation_rank5_gpu.c tests/cudnn_activation_rank5_gpu.c
 copy_source cuda/tests/cudnn_normalization.c tests/cudnn_normalization.c
 copy_source cuda/tests/cudnn_lrn_reference.c tests/cudnn_lrn_reference.c
 copy_source cuda/tests/cudnn_lrn_abi.c tests/cudnn_lrn_abi.c
@@ -1473,7 +1474,7 @@ done
 for softmax_script in build_softmax_ptx.sh build_softmax_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$softmax_script" "cuda/kernels/cudnn/$softmax_script" 755
 done
-for activation_file in activation_f32.cu activation_f32.ptx activation_f32.sm_86.cubin activation_f32_abi.h; do
+for activation_file in activation_f32.cu activation_f32.ptx activation_f32.sm_86.cubin activation_f32_abi.h activation_rank5_abi.h; do
     copy_source "cuda/kernels/cudnn/$activation_file" "cuda/kernels/cudnn/$activation_file"
 done
 for activation_script in build_activation_ptx.sh build_activation_cubin.sh; do
@@ -2466,15 +2467,22 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
 
 verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
     nvk_cudnn_activation_v3 7
+verify_nvptx_fixture "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
+    nvk_cudnn_activation_v4 7
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
-    773b199c3414c468477a264db267eecd5f77d3efff9f0aae14077307962274a9
+    5c4d924d7e87065baae84bae90d105ce8ffd11f18d7d6646f14f679ff15436d2
 verify_sha256 "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.sm_86.cubin" \
-    37e1a22d852310427656965f095fb7c76029d07b380241919c683dc5335f6e02
+    074df03dbf9f62c356b7e6f2b094f1394a587c6d4e9c07cfd847a035d4c0da16
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_activation_v3 --parameter-size 144 \
     --ptx "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
     --cubin "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.sm_86.cubin" ||
     fail 'cuDNN activation PTX/cubin ABI verification failed'
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_activation_v4 --parameter-size 160 \
+    --ptx "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.ptx" \
+    --cubin "$REPO_ROOT/cuda/kernels/cudnn/activation_f32.sm_86.cubin" ||
+    fail 'cuDNN rank-5 activation PTX/cubin ABI verification failed'
 
 transform_fixture="$REPO_ROOT/cuda/kernels/cudnn/transform_tensor_f32"
 verify_nvptx_fixture "$transform_fixture.ptx" nvk_cudnn_transform_tensor_v1
@@ -3917,6 +3925,7 @@ for relative_file in \
     bin/cudnn_batchnorm_training_mixed_gpu \
     bin/cudnn_batchnorm_rank5_gpu \
     bin/cudnn_batchnorm_inference_rank5_gpu \
+    bin/cudnn_activation_rank5_gpu \
     bin/cudnn_batchnorm_inference_mixed_gpu \
     bin/cudnn_convolution_bias_activation \
     include/cudnn_graph.h \
@@ -4274,8 +4283,10 @@ for relative_file in \
     tests/cudnn_batchnorm.c \
     tests/cudnn_batchnorm_ex.c \
     tests/cudnn_batchnorm_training_mixed_gpu.c \
+    tests/cudnn_batchnorm_rank5_gpu.c \
     tests/cudnn_batchnorm_inference_mixed_gpu.c \
     tests/cudnn_batchnorm_inference_rank5_gpu.c \
+    tests/cudnn_activation_rank5_gpu.c \
     tests/cudnn_batchnorm_inference_mixed_oracle.h \
     tests/cudnn_batchnorm_inference_mixed_oracle_test.c \
     tests/cudnn_batchnorm_inference_official_abi.c \
@@ -4494,6 +4505,7 @@ for relative_file in \
     cuda/kernels/cudnn/activation_f32.ptx \
     cuda/kernels/cudnn/activation_f32.sm_86.cubin \
     cuda/kernels/cudnn/activation_f32_abi.h \
+    cuda/kernels/cudnn/activation_rank5_abi.h \
     cuda/kernels/cudnn/build_activation_ptx.sh \
     cuda/kernels/cudnn/build_activation_cubin.sh; do
     if ! grep -Fqx "$package_name/$relative_file" "$stage/archive-files.txt"; then

@@ -11,6 +11,7 @@
 #include "cudnn_pointwise_internal.h"
 #include "cudnn_reorder_internal.h"
 #include "kernels/cudnn/activation_f32_abi.h"
+#include "kernels/cudnn/activation_rank5_abi.h"
 #include "kernels/cudnn/batchnorm_inference_f32_abi.h"
 #include "kernels/cudnn/batchnorm_inference_rank5_abi.h"
 #include "kernels/cudnn/batchnorm_training_f32_abi.h"
@@ -187,6 +188,7 @@ struct cudnnContext {
   CUfunction graph_softmax_sink_function;
   CUmodule activation_module;
   CUfunction activation_function;
+  CUfunction activation_rank5_function;
   CUmodule pooling_module;
   CUfunction pooling_function;
   CUmodule op_tensor_module;
@@ -493,6 +495,59 @@ static bool softmax_descriptors_equal(const cudnnTensorDescriptor_t left,
   return softmax_dimensions_equal(left, right) &&
          softmax_strides_equal(left, right) &&
          left->data_type == right->data_type && left->format == right->format;
+}
+
+static bool activation_dimensions_equal(const cudnnTensorDescriptor_t left,
+                                        const cudnnTensorDescriptor_t right) {
+  if (!left || !right || left->rank != right->rank ||
+      (left->rank != 4 && left->rank != 5))
+    return false;
+  return left->n == right->n && left->c == right->c &&
+         (left->rank != 5 || left->d == right->d) &&
+         left->h == right->h && left->w == right->w;
+}
+
+static bool activation_strides_equal(const cudnnTensorDescriptor_t left,
+                                     const cudnnTensorDescriptor_t right) {
+  if (!activation_dimensions_equal(left, right))
+    return false;
+  return left->n_stride == right->n_stride &&
+         left->c_stride == right->c_stride &&
+         (left->rank != 5 || left->d_stride == right->d_stride) &&
+         left->h_stride == right->h_stride &&
+         left->w_stride == right->w_stride &&
+         left->data_type == right->data_type && left->format == right->format;
+}
+
+static void activation_copy_dimensions(const cudnnTensorDescriptor_t desc,
+                                       uint32_t dimensions[5]) {
+  dimensions[0] = (uint32_t)desc->n;
+  dimensions[1] = (uint32_t)desc->c;
+  dimensions[2] = desc->rank == 5 ? (uint32_t)desc->d : 1u;
+  dimensions[3] = (uint32_t)desc->h;
+  dimensions[4] = (uint32_t)desc->w;
+}
+
+static void activation_copy_strides(const cudnnTensorDescriptor_t desc,
+                                    uint32_t strides[5]) {
+  strides[0] = (uint32_t)desc->n_stride;
+  strides[1] = (uint32_t)desc->c_stride;
+  strides[2] = desc->rank == 5 ? (uint32_t)desc->d_stride : 0u;
+  strides[3] = (uint32_t)desc->h_stride;
+  strides[4] = (uint32_t)desc->w_stride;
+}
+
+static bool activation_element_count(const cudnnTensorDescriptor_t desc,
+                                     size_t *elements) {
+  if (!desc || !elements)
+    return false;
+  uint64_t count = (uint64_t)desc->n * (uint64_t)desc->c *
+                   (uint64_t)(desc->rank == 5 ? desc->d : 1) *
+                   (uint64_t)desc->h * (uint64_t)desc->w;
+  if (count == 0 || count > SIZE_MAX)
+    return false;
+  *elements = (size_t)count;
+  return true;
 }
 
 static cudnnStatus_t tensor_span_bytes(
@@ -5541,6 +5596,35 @@ static cudnnStatus_t activation_launch(cudnnHandle_t handle,
   return map_driver_error(result);
 }
 
+static cudnnStatus_t activation_rank5_launch(
+    cudnnHandle_t handle, nvk_cudnn_activation_rank5_params *params,
+    size_t elements, const struct cudnnActivationStruct *activation) {
+  params->mode = (uint32_t)activation->mode;
+  params->parameter = (float)(activation->mode == CUDNN_ACTIVATION_SWISH
+                                  ? activation->swish_beta : activation->coef);
+  cudnnStatus_t status = ensure_activation_state(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  if (!handle->activation_rank5_function) {
+    CUresult result = cuModuleGetFunction(
+        &handle->activation_rank5_function, handle->activation_module,
+        "nvk_cudnn_activation_v4");
+    if (result != CUDA_SUCCESS)
+      return map_driver_error(result);
+  }
+  uint64_t blocks =
+      ((uint64_t)elements + NVK_CUDNN_ACTIVATION_BLOCK_SIZE - 1u) /
+      NVK_CUDNN_ACTIVATION_BLOCK_SIZE;
+  if (blocks == 0 || blocks > UINT32_MAX)
+    return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+  void *kernel_params[] = {params};
+  CUresult result = cuLaunchKernel(
+      handle->activation_rank5_function, (unsigned int)blocks, 1, 1,
+      NVK_CUDNN_ACTIVATION_BLOCK_SIZE, 1, 1, 0, (CUstream)handle->stream,
+      kernel_params, NULL);
+  return map_driver_error(result);
+}
+
 static uint32_t activation_storage_type(cudnnDataType_t data_type) {
   switch (data_type) {
   case CUDNN_DATA_FLOAT: return NVK_ACTIVATION_F32;
@@ -5574,7 +5658,7 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationForward(
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
-  if (!softmax_dimensions_equal(xd, yd) || xd->data_type != yd->data_type) {
+  if (!activation_dimensions_equal(xd, yd) || xd->data_type != yd->data_type) {
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
@@ -5584,18 +5668,20 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationForward(
   }
 
   size_t x_span = 0, y_span = 0, elements = 0;
-  status = tensor4d_span_bytes(xd, false, &x_span);
+  status = xd->rank == 5 ? tensor_span_bytes(xd, false, &x_span)
+                         : tensor4d_span_bytes(xd, false, &x_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = tensor4d_span_bytes(yd, true, &y_span);
+  status = yd->rank == 5 ? tensor_span_bytes(yd, true, &y_span)
+                         : tensor4d_span_bytes(yd, true, &y_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  if (!checked_tensor_elements(xd->n, xd->c, xd->h, xd->w, &elements)) {
+  if (!activation_element_count(xd, &elements)) {
     status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
     goto done;
   }
   if (x == y) {
-    if (!softmax_descriptors_equal(xd, yd)) {
+    if (!activation_strides_equal(xd, yd)) {
       status = CUDNN_STATUS_BAD_PARAM;
       goto done;
     }
@@ -5613,21 +5699,37 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationForward(
   float alpha_value = 0.0f, beta_value = 0.0f;
   memcpy(&alpha_value, alpha, sizeof(alpha_value));
   memcpy(&beta_value, beta, sizeof(beta_value));
-  nvk_cudnn_activation_params params;
-  memset(&params, 0, sizeof(params));
-  params.x = (uint64_t)(uintptr_t)x;
-  params.y = (uint64_t)(uintptr_t)y;
-  params.dst = (uint64_t)(uintptr_t)y;
-  tensor_copy_dimensions(xd, params.dimensions);
-  tensor_copy_strides(xd, params.x_strides);
-  tensor_copy_strides(yd, params.dst_strides);
-  params.direction = NVK_CUDNN_ACTIVATION_FORWARD;
-  params.nan_propagation =
-      activation->nan_propagation == CUDNN_PROPAGATE_NAN;
-  params.alpha = alpha_value;
-  params.beta = beta_value;
-  params.storage_type = activation_storage_type(xd->data_type);
-  status = activation_launch(handle, &params, elements, activation);
+  if (xd->rank == 5) {
+    nvk_cudnn_activation_rank5_params params;
+    memset(&params, 0, sizeof(params));
+    params.x = (uint64_t)(uintptr_t)x;
+    params.y = (uint64_t)(uintptr_t)y;
+    params.dst = (uint64_t)(uintptr_t)y;
+    activation_copy_dimensions(xd, params.dimensions);
+    activation_copy_strides(xd, params.x_strides);
+    activation_copy_strides(yd, params.dst_strides);
+    params.direction = NVK_CUDNN_ACTIVATION_FORWARD;
+    params.nan_propagation = activation->nan_propagation == CUDNN_PROPAGATE_NAN;
+    params.alpha = alpha_value;
+    params.beta = beta_value;
+    params.storage_type = activation_storage_type(xd->data_type);
+    status = activation_rank5_launch(handle, &params, elements, activation);
+  } else {
+    nvk_cudnn_activation_params params;
+    memset(&params, 0, sizeof(params));
+    params.x = (uint64_t)(uintptr_t)x;
+    params.y = (uint64_t)(uintptr_t)y;
+    params.dst = (uint64_t)(uintptr_t)y;
+    tensor_copy_dimensions(xd, params.dimensions);
+    tensor_copy_strides(xd, params.x_strides);
+    tensor_copy_strides(yd, params.dst_strides);
+    params.direction = NVK_CUDNN_ACTIVATION_FORWARD;
+    params.nan_propagation = activation->nan_propagation == CUDNN_PROPAGATE_NAN;
+    params.alpha = alpha_value;
+    params.beta = beta_value;
+    params.storage_type = activation_storage_type(xd->data_type);
+    status = activation_launch(handle, &params, elements, activation);
+  }
 done:
   nvk_cudnn_error_record(status, "cudnnActivationForward", NULL);
   return status;
@@ -5664,9 +5766,9 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationBackward(
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
-  if (!softmax_dimensions_equal(yd, dyd) ||
-      !softmax_dimensions_equal(yd, xd) ||
-      !softmax_dimensions_equal(yd, dxd)) {
+  if (!activation_dimensions_equal(yd, dyd) ||
+      !activation_dimensions_equal(yd, xd) ||
+      !activation_dimensions_equal(yd, dxd)) {
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
@@ -5681,25 +5783,29 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationBackward(
   }
 
   size_t y_span = 0, dy_span = 0, x_span = 0, dx_span = 0, elements = 0;
-  status = tensor4d_span_bytes(yd, false, &y_span);
+  status = yd->rank == 5 ? tensor_span_bytes(yd, false, &y_span)
+                         : tensor4d_span_bytes(yd, false, &y_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = tensor4d_span_bytes(dyd, false, &dy_span);
+  status = dyd->rank == 5 ? tensor_span_bytes(dyd, false, &dy_span)
+                          : tensor4d_span_bytes(dyd, false, &dy_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = tensor4d_span_bytes(xd, false, &x_span);
+  status = xd->rank == 5 ? tensor_span_bytes(xd, false, &x_span)
+                         : tensor4d_span_bytes(xd, false, &x_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = tensor4d_span_bytes(dxd, true, &dx_span);
+  status = dxd->rank == 5 ? tensor_span_bytes(dxd, true, &dx_span)
+                          : tensor4d_span_bytes(dxd, true, &dx_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  if (!checked_tensor_elements(xd->n, xd->c, xd->h, xd->w, &elements)) {
+  if (!activation_element_count(xd, &elements)) {
     status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
     goto done;
   }
 
   if (dy == dx) {
-    if (!softmax_descriptors_equal(dyd, dxd)) {
+    if (!activation_strides_equal(dyd, dxd)) {
       status = CUDNN_STATUS_BAD_PARAM;
       goto done;
     }
@@ -5726,24 +5832,43 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnActivationBackward(
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
 
-  nvk_cudnn_activation_params params;
-  memset(&params, 0, sizeof(params));
-  params.x = (uint64_t)(uintptr_t)x;
-  params.y = (uint64_t)(uintptr_t)y;
-  params.dy = (uint64_t)(uintptr_t)dy;
-  params.dst = (uint64_t)(uintptr_t)dx;
-  tensor_copy_dimensions(xd, params.dimensions);
-  tensor_copy_strides(xd, params.x_strides);
-  tensor_copy_strides(yd, params.y_strides);
-  tensor_copy_strides(dyd, params.dy_strides);
-  tensor_copy_strides(dxd, params.dst_strides);
-  params.direction = NVK_CUDNN_ACTIVATION_BACKWARD;
-  params.nan_propagation =
-      activation->nan_propagation == CUDNN_PROPAGATE_NAN;
-  memcpy(&params.alpha, alpha, sizeof(params.alpha));
-  memcpy(&params.beta, beta, sizeof(params.beta));
-  params.storage_type = activation_storage_type(yd->data_type);
-  status = activation_launch(handle, &params, elements, activation);
+  if (yd->rank == 5) {
+    nvk_cudnn_activation_rank5_params params;
+    memset(&params, 0, sizeof(params));
+    params.x = (uint64_t)(uintptr_t)x;
+    params.y = (uint64_t)(uintptr_t)y;
+    params.dy = (uint64_t)(uintptr_t)dy;
+    params.dst = (uint64_t)(uintptr_t)dx;
+    activation_copy_dimensions(xd, params.dimensions);
+    activation_copy_strides(xd, params.x_strides);
+    activation_copy_strides(yd, params.y_strides);
+    activation_copy_strides(dyd, params.dy_strides);
+    activation_copy_strides(dxd, params.dst_strides);
+    params.direction = NVK_CUDNN_ACTIVATION_BACKWARD;
+    params.nan_propagation = activation->nan_propagation == CUDNN_PROPAGATE_NAN;
+    memcpy(&params.alpha, alpha, sizeof(params.alpha));
+    memcpy(&params.beta, beta, sizeof(params.beta));
+    params.storage_type = activation_storage_type(yd->data_type);
+    status = activation_rank5_launch(handle, &params, elements, activation);
+  } else {
+    nvk_cudnn_activation_params params;
+    memset(&params, 0, sizeof(params));
+    params.x = (uint64_t)(uintptr_t)x;
+    params.y = (uint64_t)(uintptr_t)y;
+    params.dy = (uint64_t)(uintptr_t)dy;
+    params.dst = (uint64_t)(uintptr_t)dx;
+    tensor_copy_dimensions(xd, params.dimensions);
+    tensor_copy_strides(xd, params.x_strides);
+    tensor_copy_strides(yd, params.y_strides);
+    tensor_copy_strides(dyd, params.dy_strides);
+    tensor_copy_strides(dxd, params.dst_strides);
+    params.direction = NVK_CUDNN_ACTIVATION_BACKWARD;
+    params.nan_propagation = activation->nan_propagation == CUDNN_PROPAGATE_NAN;
+    memcpy(&params.alpha, alpha, sizeof(params.alpha));
+    memcpy(&params.beta, beta, sizeof(params.beta));
+    params.storage_type = activation_storage_type(yd->data_type);
+    status = activation_launch(handle, &params, elements, activation);
+  }
 done:
   nvk_cudnn_error_record(status, "cudnnActivationBackward", NULL);
   return status;

@@ -1,4 +1,5 @@
 #include "activation_f32_abi.h"
+#include "activation_rank5_abi.h"
 #include "../cublaslt/gemm_device_helpers.h"
 
 #include <stdint.h>
@@ -26,7 +27,8 @@ DEVICE_INLINE float sigmoid(float x) {
   return (x < 0.0f ? e : 1.0f) / (1.0f + e);
 }
 
-DEVICE_INLINE float activate(const nvk_cudnn_activation_params *p, float x) {
+template <typename Params>
+DEVICE_INLINE float activate(const Params *p, float x) {
   switch (p->mode) {
   case NVK_ACT_SIGMOID:
     return sigmoid(x);
@@ -59,8 +61,9 @@ DEVICE_INLINE float activate(const nvk_cudnn_activation_params *p, float x) {
   }
 }
 
-DEVICE_INLINE float backward(const nvk_cudnn_activation_params *p,
-                             float x, float dy, uint64_t y_offset) {
+template <typename Params>
+DEVICE_INLINE float backward(const Params *p, float x, float dy,
+                             uint64_t y_offset) {
   switch (p->mode) {
   case NVK_ACT_SIGMOID: {
     const float v = nvk_gemm_load(p->y, y_offset, p->storage_type);
@@ -148,4 +151,68 @@ nvk_cudnn_activation_v3(nvk_cudnn_activation_params args) {
     result = params->alpha * gradient + old_gradient;
     nvk_gemm_store(params->dst, dst_offset, storage_type, result);
   }
+}
+
+DEVICE_INLINE uint64_t activation_rank5_offset(const uint32_t stride[5],
+                                               uint64_t n, uint64_t c,
+                                               uint64_t d, uint64_t h,
+                                               uint64_t w) {
+  return n * stride[0] + c * stride[1] + d * stride[2] +
+         h * stride[3] + w * stride[4];
+}
+
+extern "C" __global__ void
+nvk_cudnn_activation_v4(nvk_cudnn_activation_rank5_params args) {
+  const nvk_cudnn_activation_rank5_params *params = &args;
+  const uint64_t count = (uint64_t)params->dimensions[0] *
+                         params->dimensions[1] * params->dimensions[2] *
+                         params->dimensions[3] * params->dimensions[4];
+  const uint64_t index = (uint64_t)blockIdx.x * (uint64_t)blockDim.x +
+                         (uint64_t)threadIdx.x;
+  if (index >= count)
+    return;
+
+  const uint32_t width = params->dimensions[4];
+  uint64_t remaining = index;
+  const uint32_t w = (uint32_t)(remaining % width);
+  remaining /= width;
+  const uint32_t height = params->dimensions[3];
+  const uint32_t h = (uint32_t)(remaining % height);
+  remaining /= height;
+  const uint32_t depth = params->dimensions[2];
+  const uint32_t d = (uint32_t)(remaining % depth);
+  remaining /= depth;
+  const uint32_t channels = params->dimensions[1];
+  const uint32_t c = (uint32_t)(remaining % channels);
+  const uint32_t n = (uint32_t)(remaining / channels);
+
+  const uint64_t x_offset = activation_rank5_offset(
+      params->x_strides, n, c, d, h, w);
+  const uint64_t dst_offset = activation_rank5_offset(
+      params->dst_strides, n, c, d, h, w);
+  const uint32_t storage_type = params->storage_type;
+  float result;
+
+  if (params->direction == NVK_CUDNN_ACTIVATION_FORWARD) {
+    const float input = nvk_gemm_load(params->x, x_offset, storage_type);
+    const float activated = activate(params, input);
+    const float old_output = params->beta == 0.0f
+        ? 0.0f : params->beta * nvk_gemm_load(params->dst, dst_offset,
+                                               storage_type);
+    result = params->alpha * activated + old_output;
+  } else {
+    const uint64_t dy_offset = activation_rank5_offset(
+        params->dy_strides, n, c, d, h, w);
+    const float input = nvk_gemm_load(params->x, x_offset, storage_type);
+    const uint64_t y_offset = activation_rank5_offset(
+        params->y_strides, n, c, d, h, w);
+    const float gradient = backward(
+        params, input, nvk_gemm_load(params->dy, dy_offset, storage_type),
+        y_offset);
+    const float old_gradient = params->beta == 0.0f
+        ? 0.0f : params->beta * nvk_gemm_load(params->dst, dst_offset,
+                                               storage_type);
+    result = params->alpha * gradient + old_gradient;
+  }
+  nvk_gemm_store(params->dst, dst_offset, storage_type, result);
 }

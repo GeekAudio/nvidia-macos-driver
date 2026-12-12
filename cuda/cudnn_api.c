@@ -28,6 +28,7 @@
 #include "kernels/cudnn/tensor_fill_f32_abi.h"
 #include "kernels/cudnn/tensor_update_f32_abi.h"
 #include "kernels/cudnn/transform_tensor_abi.h"
+#include "kernels/cudnn/transform_tensor_rank5_abi.h"
 #include "kernels/cudnn/conv2d_backward_fft_f32_abi.h"
 
 #include <dlfcn.h>
@@ -67,6 +68,7 @@ enum { NVK_CUDNN_VERSION_MAJOR = 9, NVK_CUDNN_VERSION_MINOR = 28,
 #define CUDNN_TENSOR_FILL_KERNEL_NAME "nvk_cudnn_tensor_fill_f32"
 #define CUDNN_TENSOR_UPDATE_KERNEL_NAME "nvk_cudnn_tensor_update_f32"
 #define CUDNN_TRANSFORM_TENSOR_KERNEL_NAME "nvk_cudnn_transform_tensor_v1"
+#define CUDNN_TRANSFORM_TENSOR_RANK5_KERNEL_NAME "nvk_cudnn_transform_tensor_v2"
 #define CUDNN_TRANSFORM_TENSOR_KERNEL_ENV "NVK_CUDNN_TRANSFORM_TENSOR_CUBIN"
 #define CUDNN_BACKWARD_FFT_KERNEL_ENV "NVK_CUDNN_BACKWARD_FFT_CUBIN"
 #define CUDNN_BACKWARD_FFT_TILE_DIM 32u
@@ -197,6 +199,7 @@ struct cudnnContext {
   CUfunction tensor_update_function;
   CUmodule transform_tensor_module;
   CUfunction transform_tensor_function;
+  CUfunction transform_tensor_rank5_function;
   CUmodule resample_modules[2];
   CUfunction resample_functions[2][3];
   CUmodule bn_inference_module;
@@ -1363,6 +1366,22 @@ static cudnnStatus_t ensure_transform_tensor_kernel(cudnnHandle_t handle) {
   return CUDNN_STATUS_SUCCESS;
 }
 
+static cudnnStatus_t ensure_transform_tensor_rank5_kernel(
+    cudnnHandle_t handle) {
+  if (handle->transform_tensor_rank5_function)
+    return CUDNN_STATUS_SUCCESS;
+  cudnnStatus_t status = ensure_transform_tensor_kernel(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  CUresult result = load_single_parameter_kernel(
+      handle->transform_tensor_module, CUDNN_TRANSFORM_TENSOR_RANK5_KERNEL_NAME,
+      sizeof(nvk_cudnn_transform_tensor_rank5_params),
+      &handle->transform_tensor_rank5_function);
+  if (result == CUDA_ERROR_NOT_FOUND)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  return result == CUDA_SUCCESS ? CUDNN_STATUS_SUCCESS : map_driver_error(result);
+}
+
 static void unlink_handle(cudnnHandle_t handle) {
   cudnnHandle_t *link = &g_handles;
   while (*link && *link != handle)
@@ -2262,6 +2281,44 @@ static cudnnStatus_t launch_transform_tensor(
       128, 1, 1, 0, (CUstream)handle->stream, kernel_params, NULL));
 }
 
+static cudnnStatus_t launch_transform_tensor_rank5(
+    cudnnHandle_t handle,
+    const nvk_cudnn_transform_tensor_rank5_params *params) {
+  cudnnStatus_t status = ensure_transform_tensor_rank5_kernel(handle);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  CUdevice device = 0;
+  CUresult result = cuCtxGetDevice(&device);
+  int max_grid_x = 0;
+  int max_threads = 0;
+  if (result == CUDA_SUCCESS)
+    result = cuDeviceGetAttribute(&max_grid_x,
+                                  CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X, device);
+  if (result == CUDA_SUCCESS)
+    result = cuDeviceGetAttribute(
+        &max_threads, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, device);
+  if (result != CUDA_SUCCESS)
+    return map_driver_error(result);
+
+  const uint64_t blocks = ((uint64_t)params->count + 127u) / 128u;
+  if (max_grid_x <= 0 || blocks > (uint32_t)max_grid_x || max_threads < 128)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  int function_threads = 0;
+  result = cuFuncGetAttribute(&function_threads,
+                              CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                              handle->transform_tensor_rank5_function);
+  if (result == CUDA_SUCCESS && function_threads < 128)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  if (result != CUDA_SUCCESS && result != CUDA_ERROR_NOT_SUPPORTED)
+    return map_driver_error(result);
+
+  void *kernel_params[] = {(void *)params};
+  return map_driver_error(cuLaunchKernel(
+      handle->transform_tensor_rank5_function, (unsigned int)blocks, 1, 1,
+      128, 1, 1, 0, (CUstream)handle->stream, kernel_params, NULL));
+}
+
 CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensor(
     cudnnHandle_t candidate, const void *alpha,
     const cudnnTensorDescriptor_t x_candidate, const void *x,
@@ -2281,13 +2338,22 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensor(
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
-  if (x_desc->rank != 4 || y_desc->rank != 4) {
+  if ((x_desc->rank != 4 && x_desc->rank != 5) ||
+      y_desc->rank != x_desc->rank) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
-  if (x_desc->n != y_desc->n || x_desc->c != y_desc->c ||
-      x_desc->h != y_desc->h || x_desc->w != y_desc->w ||
-      x_desc->data_type != y_desc->data_type) {
+  int x_dimensions[5] = {0}, y_dimensions[5] = {0};
+  int x_strides[5] = {0}, y_strides[5] = {0};
+  tensor_shape(x_desc, x_dimensions, x_strides);
+  tensor_shape(y_desc, y_dimensions, y_strides);
+  for (int axis = 0; axis < x_desc->rank; ++axis) {
+    if (x_dimensions[axis] != y_dimensions[axis]) {
+      status = CUDNN_STATUS_BAD_PARAM;
+      goto done;
+    }
+  }
+  if (x_desc->data_type != y_desc->data_type) {
     status = CUDNN_STATUS_BAD_PARAM;
     goto done;
   }
@@ -2300,19 +2366,20 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensor(
   }
 
   size_t elements = 0;
-  if (!checked_tensor_elements(x_desc->n, x_desc->c, x_desc->h, x_desc->w,
-                               &elements) ||
-      elements > CUDNN_TENSOR_MAX_ELEMENTS) {
+  if (!checked_elements(x_desc->rank, x_dimensions, &elements) ||
+      elements > UINT32_MAX) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
 
   size_t x_span = 0;
   size_t y_span = 0;
-  status = tensor4d_span_bytes(x_desc, false, &x_span);
+  status = x_desc->rank == 5 ? tensor_span_bytes(x_desc, false, &x_span)
+                             : tensor4d_span_bytes(x_desc, false, &x_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  status = tensor4d_span_bytes(y_desc, true, &y_span);
+  status = y_desc->rank == 5 ? tensor_span_bytes(y_desc, true, &y_span)
+                             : tensor4d_span_bytes(y_desc, true, &y_span);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
 
@@ -2334,26 +2401,35 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnTransformTensor(
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
 
-  nvk_cudnn_transform_tensor_params params = {0};
-  params.x = (uint64_t)(uintptr_t)x;
-  params.y = (uint64_t)(uintptr_t)y;
-  params.dimensions[0] = (uint32_t)x_desc->n;
-  params.dimensions[1] = (uint32_t)x_desc->c;
-  params.dimensions[2] = (uint32_t)x_desc->h;
-  params.dimensions[3] = (uint32_t)x_desc->w;
-  params.x_strides[0] = (uint32_t)x_desc->n_stride;
-  params.x_strides[1] = (uint32_t)x_desc->c_stride;
-  params.x_strides[2] = (uint32_t)x_desc->h_stride;
-  params.x_strides[3] = (uint32_t)x_desc->w_stride;
-  params.y_strides[0] = (uint32_t)y_desc->n_stride;
-  params.y_strides[1] = (uint32_t)y_desc->c_stride;
-  params.y_strides[2] = (uint32_t)y_desc->h_stride;
-  params.y_strides[3] = (uint32_t)y_desc->w_stride;
-  params.count = (uint32_t)elements;
-  params.storage_type = storage_type;
-  memcpy(&params.alpha, alpha, sizeof(params.alpha));
-  memcpy(&params.beta, beta, sizeof(params.beta));
-  status = launch_transform_tensor(handle, &params);
+  if (x_desc->rank == 5) {
+    nvk_cudnn_transform_tensor_rank5_params params = {0};
+    params.x = (uint64_t)(uintptr_t)x;
+    params.y = (uint64_t)(uintptr_t)y;
+    for (int axis = 0; axis < 5; ++axis) {
+      params.dimensions[axis] = (uint32_t)x_dimensions[axis];
+      params.x_strides[axis] = (uint32_t)x_strides[axis];
+      params.y_strides[axis] = (uint32_t)y_strides[axis];
+    }
+    params.count = (uint32_t)elements;
+    params.storage_type = storage_type;
+    memcpy(&params.alpha, alpha, sizeof(params.alpha));
+    memcpy(&params.beta, beta, sizeof(params.beta));
+    status = launch_transform_tensor_rank5(handle, &params);
+  } else {
+    nvk_cudnn_transform_tensor_params params = {0};
+    params.x = (uint64_t)(uintptr_t)x;
+    params.y = (uint64_t)(uintptr_t)y;
+    for (int axis = 0; axis < 4; ++axis) {
+      params.dimensions[axis] = (uint32_t)x_dimensions[axis];
+      params.x_strides[axis] = (uint32_t)x_strides[axis];
+      params.y_strides[axis] = (uint32_t)y_strides[axis];
+    }
+    params.count = (uint32_t)elements;
+    params.storage_type = storage_type;
+    memcpy(&params.alpha, alpha, sizeof(params.alpha));
+    memcpy(&params.beta, beta, sizeof(params.beta));
+    status = launch_transform_tensor(handle, &params);
+  }
 
 done:
   nvk_cudnn_error_record(status, "cudnnTransformTensor", NULL);

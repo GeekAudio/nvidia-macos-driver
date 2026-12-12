@@ -132,6 +132,10 @@ BatchNorm级遗传推断使用提供的统计数据，并用FP32参数支持FP32
 
 `cudnnActivationForward` 和 `cudnnActivationBackward` 执行 FP32 类固醇、 ReLU、 tanh、 剪切的 ReLU、 ELU 和 Swish 用于正向的 rank-4 10个。 Cllipped ReLU 使用描述符天花板，ELU 使用其alpha。 Swish beta 有单独的抓取和设置功能，默认为 1。 两种呼叫都支持 alpha/beta 积累和匹配在前方或 dy/dx 后方。 Zero beta 跳过目标读取。 独立 IDENTITY 不支持。`bin/cudnn_activation` 测试检查混合了 NCHW / NHWC 步、 独立的 CPU 前方值和有限差异梯度。 `NVK_CUDNN_ACTIVATION_CUBIN` 覆盖了捆绑的 sm_86 镜像。
 
+### cuDNN Tensor Transform
+
+`cudnnTransformTensor` 支持 rank-4 和 rank-5 的 FP32、FP16、BF16 张量，接受独立正步幅与 alpha/beta 缩放。四维调用使用原有 80-byte ABI，五维调用使用 96-byte ABI 并保持源数据不变。`bin/cudnn_transform_tensor` 和 `bin/cudnn_transform_tensor_rank5_gpu` 覆盖填充布局、存储保护区和 beta 为零的写入行为。`NVK_CUDNN_TRANSFORM_TENSOR_CUBIN` 可覆盖内置 sm_86 镜像。
+
 <a id="cudnn-2d-pooling"></a>
 ### cuDNN 2D 池塘
 

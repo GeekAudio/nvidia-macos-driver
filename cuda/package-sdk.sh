@@ -868,6 +868,7 @@ copy_source cuda/tests/cudnn_causal_conv1d_version_test.c tests/cudnn_causal_con
 copy_source cuda/tests/cudnn_seq_data.c tests/cudnn_seq_data.c
 copy_source cuda/tests/cudnn_error_callback.c tests/cudnn_error_callback.c
 copy_source cuda/tests/cudnn_transform_tensor.c tests/cudnn_transform_tensor.c
+copy_source cuda/tests/cudnn_transform_tensor_rank5_gpu.c tests/cudnn_transform_tensor_rank5_gpu.c
 copy_source cuda/tests/cudnn_transform_tensor_ex.c tests/cudnn_transform_tensor_ex.c
 copy_source cuda/tests/cudnn_derive_filter_regression.c tests/cudnn_derive_filter_regression.c
 copy_source cuda/tests/cudnn_conv2d_backward_fft_gpu.c tests/cudnn_conv2d_backward_fft_gpu.c
@@ -1514,7 +1515,7 @@ done
 for pointwise_script in build_pointwise_ptx.sh build_pointwise_cubin.sh; do
     copy_source "cuda/kernels/cudnn/$pointwise_script" "cuda/kernels/cudnn/$pointwise_script" 755
 done
-for transform_file in transform_tensor_f32.cu transform_tensor_f32.ptx transform_tensor_f32.sm_86.cubin transform_tensor_abi.h; do
+for transform_file in transform_tensor_f32.cu transform_tensor_f32.ptx transform_tensor_f32.sm_86.cubin transform_tensor_abi.h transform_tensor_rank5_abi.h; do
     copy_source "cuda/kernels/cudnn/$transform_file" "cuda/kernels/cudnn/$transform_file"
 done
 for transform_script in build_transform_tensor_ptx.sh build_transform_tensor_cubin.sh; do
@@ -2486,12 +2487,17 @@ python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
 
 transform_fixture="$REPO_ROOT/cuda/kernels/cudnn/transform_tensor_f32"
 verify_nvptx_fixture "$transform_fixture.ptx" nvk_cudnn_transform_tensor_v1
-verify_sha256 "$transform_fixture.ptx" e9be3db585315e153f5c8feae4d2b051e6421b6581d9c5b24902eec73cd68768
-verify_sha256 "$transform_fixture.sm_86.cubin" e418b7b2b0bc9f60888eaab47c8f60c22237211c2e52c0ab572b9a271e3e2ce1
+verify_nvptx_fixture "$transform_fixture.ptx" nvk_cudnn_transform_tensor_v2
+verify_sha256 "$transform_fixture.ptx" f63514a1ddb0879bb9c6c96bc78d93b4d94449040d344ca13c247040edcb9f57
+verify_sha256 "$transform_fixture.sm_86.cubin" 3c0fd0560669a6dc2e00d39b8af7f777d7a39f1c4e0891edb18ed6602d8ba372
 python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
     --entry nvk_cudnn_transform_tensor_v1 --parameter-size 80 \
     --ptx "$transform_fixture.ptx" --cubin "$transform_fixture.sm_86.cubin" ||
     fail 'cuDNN tensor transform PTX/cubin ABI verification failed'
+python3 "$REPO_ROOT/cuda/kernels/cublaslt/verify_cubin.py" \
+    --entry nvk_cudnn_transform_tensor_v2 --parameter-size 96 \
+    --ptx "$transform_fixture.ptx" --cubin "$transform_fixture.sm_86.cubin" ||
+    fail 'cuDNN rank-5 tensor transform PTX/cubin ABI verification failed'
 
 im2col_fixture="$REPO_ROOT/cuda/kernels/cudnn/im2col_f32"
 verify_nvptx_fixture "$im2col_fixture.ptx" nvk_cudnn_im2col_f32_v1
@@ -3910,6 +3916,7 @@ for relative_file in \
     bin/cudnn_error_callback \
     bin/cudnn_transform_tensor \
     bin/cudnn_transform_tensor_ex \
+    bin/cudnn_transform_tensor_rank5_gpu \
     bin/cudnn_derive_filter_regression \
     bin/cudnn_folded_conv_backward_data_probe \
     bin/cudnn_conv2d_backward_fft_gpu \
@@ -4245,6 +4252,7 @@ for relative_file in \
     tests/cudnn_error_callback.c \
     tests/cudnn_transform_tensor.c \
     tests/cudnn_transform_tensor_ex.c \
+    tests/cudnn_transform_tensor_rank5_gpu.c \
     tests/cudnn_derive_filter_regression.c \
     tests/cudnn_conv2d_backward_fft_gpu.c \
     tests/probes/cudnn_folded_conv_backward_data_probe.c \
@@ -4274,6 +4282,7 @@ for relative_file in \
     tests/cudnn_dropout.c \
     tests/cudnn_convolution_bias_activation.c \
     cuda/kernels/cudnn/transform_tensor_f32.sm_86.cubin \
+    cuda/kernels/cudnn/transform_tensor_rank5_abi.h \
     cuda/kernels/cudnn/im2col_f32.sm_86.cubin \
     cuda/kernels/cudnn/lrn_f32.sm_86.cubin \
     cuda/kernels/cudnn/reduce_f32.sm_86.cubin \

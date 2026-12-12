@@ -16,4 +16,6 @@ VERIFY="$SCRIPT_DIR/../cublaslt/verify_cubin.py"
 "$PTXJIT" "$NVJITLINK" "$PTX_INPUT" "$OUTPUT"
 python3 "$VERIFY" --entry nvk_cudnn_transform_tensor_v1 \
     --parameter-size 80 --ptx "$PTX_INPUT" --cubin "$OUTPUT"
+python3 "$VERIFY" --entry nvk_cudnn_transform_tensor_v2 \
+    --parameter-size 96 --ptx "$PTX_INPUT" --cubin "$OUTPUT"
 shasum -a 256 "$OUTPUT"

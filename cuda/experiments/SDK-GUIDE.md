@@ -147,6 +147,10 @@ Legacy BatchNorm inference uses supplied statistics and supports FP32, FP16 data
 
 `cudnnActivationForward` and `cudnnActivationBackward` implement FP32 sigmoid, ReLU, tanh, clipped ReLU, ELU and Swish for positive-stride rank-4 and rank-5 tensors. Clipped ReLU uses the descriptor ceiling and ELU uses its alpha. Swish beta has separate getter and setter functions and defaults to 1. Both calls support alpha/beta accumulation and matching-layout in-place forward or dy/dx backward. Zero beta skips the destination read. Standalone IDENTITY is unsupported. The `bin/cudnn_activation` test checks mixed NCHW/NHWC strides, independent CPU forward values and finite-difference gradients. The `bin/cudnn_activation_rank5_gpu` test checks NCDHW ReLU forward and backward for FP32, FP16 and BF16. `NVK_CUDNN_ACTIVATION_CUBIN` overrides the bundled sm_86 image.
 
+### cuDNN Tensor Transform
+
+`cudnnTransformTensor` supports rank-4 and rank-5 FP32, FP16 and BF16 tensors with independent positive strides and alpha/beta scaling. Rank-4 calls use the original 80-byte kernel ABI. Rank-5 calls use a 96-byte ABI and preserve source data while writing the destination layout. The `bin/cudnn_transform_tensor` and `bin/cudnn_transform_tensor_rank5_gpu` tests cover padded layouts, storage guards and beta-zero behavior. `NVK_CUDNN_TRANSFORM_TENSOR_CUBIN` overrides the bundled sm_86 image.
+
 ### cuDNN 2D pooling
 
 For rank-4 FP32 tensors, `cudnnPoolingForward` and `cudnnPoolingBackward` support max, deterministic max and average pooling with padding included or excluded from the divisor. The SDK handles positive tensor strides, padding, overlapping windows and alpha/beta scaling. The packaged `bin/cudnn_pooling` test compares the results with a CPU reference and checks event ordering and guards. Use `NVK_CUDNN_POOLING_CUBIN` to override the kernel image.

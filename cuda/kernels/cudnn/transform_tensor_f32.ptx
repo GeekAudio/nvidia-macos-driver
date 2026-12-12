@@ -149,3 +149,155 @@ $L__BB0_18:
 	ret;
                                         // -- End function
 }
+	// .globl	nvk_cudnn_transform_tensor_v2 // -- Begin function nvk_cudnn_transform_tensor_v2
+.visible .entry nvk_cudnn_transform_tensor_v2(
+	.param .align 8 .b8 nvk_cudnn_transform_tensor_v2_param_0[96]
+)                                       // @nvk_cudnn_transform_tensor_v2
+{
+	.reg .pred 	%p<10>;
+	.reg .b16 	%rs<7>;
+	.reg .b32 	%r<63>;
+	.reg .b64 	%rd<45>;
+
+// %bb.0:
+	mov.u32 	%r15, %ctaid.x;
+	mov.u32 	%r16, %ntid.x;
+	mov.u32 	%r17, %tid.x;
+	mad.lo.s32 	%r1, %r15, %r16, %r17;
+	ld.param.b32 	%r18, [nvk_cudnn_transform_tensor_v2_param_0+76];
+	setp.ge.u32 	%p1, %r1, %r18;
+	@%p1 bra 	$L__BB1_18;
+// %bb.1:
+	mov.b64 	%rd1, nvk_cudnn_transform_tensor_v2_param_0;
+	ld.param.v2.b32 	{%r19, %r20}, [%rd1+32];
+	div.u32 	%r23, %r1, %r19;
+	mul.lo.s32 	%r24, %r23, %r19;
+	sub.s32 	%r25, %r1, %r24;
+	ld.param.v2.b32 	{%r26, %r27}, [%rd1+48];
+	mul.wide.u32 	%rd7, %r27, %r25;
+	ld.param.b32 	%r28, [%rd1+72];
+	mul.wide.u32 	%rd8, %r28, %r25;
+	ld.param.v2.b32 	{%r29, %r30}, [%rd1+24];
+	div.u32 	%r33, %r23, %r30;
+	mul.lo.s32 	%r34, %r33, %r30;
+	sub.s32 	%r35, %r23, %r34;
+	mul.wide.u32 	%rd9, %r26, %r35;
+	add.s64 	%rd10, %rd9, %rd7;
+	ld.param.v2.b32 	{%r36, %r37}, [%rd1+64];
+	mul.wide.u32 	%rd11, %r37, %r35;
+	add.s64 	%rd12, %rd11, %rd8;
+	div.u32 	%r38, %r33, %r29;
+	mul.lo.s32 	%r39, %r38, %r29;
+	sub.s32 	%r40, %r33, %r39;
+	ld.param.v2.b32 	{%r41, %r42}, [%rd1+40];
+	mul.wide.u32 	%rd13, %r42, %r40;
+	add.s64 	%rd14, %rd13, %rd10;
+	mul.wide.u32 	%rd15, %r36, %r40;
+	add.s64 	%rd16, %rd15, %rd12;
+	ld.param.v2.b32 	{%r43, %r44}, [%rd1+16];
+	div.u32 	%r47, %r38, %r44;
+	mul.lo.s32 	%r48, %r47, %r44;
+	sub.s32 	%r49, %r38, %r48;
+	mul.wide.u32 	%rd17, %r41, %r49;
+	add.s64 	%rd18, %rd17, %rd14;
+	ld.param.v2.b32 	{%r50, %r51}, [%rd1+56];
+	mul.wide.u32 	%rd19, %r51, %r49;
+	add.s64 	%rd20, %rd19, %rd16;
+	rem.u32 	%r52, %r47, %r43;
+	mul.wide.u32 	%rd21, %r20, %r52;
+	add.s64 	%rd2, %rd21, %rd18;
+	mul.wide.u32 	%rd22, %r50, %r52;
+	ld.param.b64 	%rd23, [%rd1];
+	ld.param.b32 	%r2, [%rd1+80];
+	cvta.to.global.u64 	%rd4, %rd23;
+	setp.eq.b32 	%p2, %r2, 1;
+	setp.ne.b32 	%p9, %r2, 0;
+	@%p2 bra 	$L__BB1_4;
+// %bb.2:
+	@%p9 bra 	$L__BB1_5;
+// %bb.3:
+	shl.b64 	%rd26, %rd2, 2;
+	add.s64 	%rd27, %rd4, %rd26;
+	ld.global.b32 	%r60, [%rd27];
+	bra.uni 	$L__BB1_6;
+$L__BB1_4:
+	shl.b64 	%rd24, %rd2, 1;
+	add.s64 	%rd25, %rd4, %rd24;
+	ld.global.b16 	%rs1, [%rd25];
+	// begin inline asm
+	cvt.f32.f16 %r60, %rs1;
+	// end inline asm
+	bra.uni 	$L__BB1_6;
+$L__BB1_5:
+	shl.b64 	%rd28, %rd2, 1;
+	add.s64 	%rd29, %rd4, %rd28;
+	ld.global.b16 	%rs2, [%rd29];
+	// begin inline asm
+	cvt.f32.bf16 %r60, %rs2;
+	// end inline asm
+$L__BB1_6:
+	add.s64 	%rd3, %rd22, %rd20;
+	ld.param.b32 	%r55, [%rd1+84];
+	mul.f32 	%r14, %r60, %r55;
+	ld.param.b32 	%r8, [%rd1+88];
+	setp.eq.f32 	%p4, %r8, 0f00000000;
+	ld.param.b64 	%rd5, [%rd1+8];
+	@%p4 bra 	$L__BB1_13;
+// %bb.7:
+	cvta.to.global.u64 	%rd6, %rd5;
+	@%p2 bra 	$L__BB1_10;
+// %bb.8:
+	@%p9 bra 	$L__BB1_11;
+// %bb.9:
+	shl.b64 	%rd32, %rd3, 2;
+	add.s64 	%rd33, %rd6, %rd32;
+	ld.global.b32 	%r61, [%rd33];
+	bra.uni 	$L__BB1_12;
+$L__BB1_10:
+	shl.b64 	%rd30, %rd3, 1;
+	add.s64 	%rd31, %rd6, %rd30;
+	ld.global.b16 	%rs3, [%rd31];
+	// begin inline asm
+	cvt.f32.f16 %r61, %rs3;
+	// end inline asm
+	bra.uni 	$L__BB1_12;
+$L__BB1_11:
+	shl.b64 	%rd34, %rd3, 1;
+	add.s64 	%rd35, %rd6, %rd34;
+	ld.global.b16 	%rs4, [%rd35];
+	// begin inline asm
+	cvt.f32.bf16 %r61, %rs4;
+	// end inline asm
+$L__BB1_12:
+	fma.rn.f32 	%r14, %r8, %r61, %r14;
+$L__BB1_13:
+	@%p2 bra 	$L__BB1_16;
+// %bb.14:
+	@%p9 bra 	$L__BB1_17;
+// %bb.15:
+	cvta.to.global.u64 	%rd39, %rd5;
+	shl.b64 	%rd40, %rd3, 2;
+	add.s64 	%rd41, %rd39, %rd40;
+	st.global.b32 	[%rd41], %r14;
+	bra.uni 	$L__BB1_18;
+$L__BB1_16:
+	// begin inline asm
+	cvt.rn.f16.f32 %rs5, %r14;
+	// end inline asm
+	cvta.to.global.u64 	%rd36, %rd5;
+	shl.b64 	%rd37, %rd3, 1;
+	add.s64 	%rd38, %rd36, %rd37;
+	st.global.b16 	[%rd38], %rs5;
+	bra.uni 	$L__BB1_18;
+$L__BB1_17:
+	// begin inline asm
+	cvt.rn.bf16.f32 %rs6, %r14;
+	// end inline asm
+	cvta.to.global.u64 	%rd42, %rd5;
+	shl.b64 	%rd43, %rd3, 1;
+	add.s64 	%rd44, %rd42, %rd43;
+	st.global.b16 	[%rd44], %rs6;
+$L__BB1_18:
+	ret;
+                                        // -- End function
+}

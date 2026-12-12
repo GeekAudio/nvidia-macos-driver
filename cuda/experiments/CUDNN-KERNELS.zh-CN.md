@@ -148,6 +148,19 @@ SHA - 256 :
 - 激活 ABI 头文件：`0e533c739ad007b57c91c7aa813976b29db6d9cca99f090f6c40f134b0793ec0`
 - rank-5 激活 ABI 头文件：`093d5985ce5549a2f94ba62c37afa2253bb31992fffa45c5760ca3cccb9a9764`
 
+## 遗留 Tensor Transform
+
+`cudnnTransformTensor` 保留原有的 `nvk_cudnn_transform_tensor_v1` 四维入口，参数块为 80-byte。新增的 `nvk_cudnn_transform_tensor_v2` 使用 96-byte 参数块处理五维张量。两个入口都使用 128-thread 启动、正步幅、FP32 计算以及 FP32、FP16 或 BF16 存储。目标支持 alpha/beta 累积，提交前会检查源和目标的地址范围。
+
+两个入口共用 sm_86 镜像，重建命令与上面的激活内核相同。
+
+SHA-256：
+
+- Tensor transform CUDA C：`3b0873ea3c12dd57ebdb68e7bb3dfabf89dbf4fd8ff3a410421ee3b96a46bb72`
+- Tensor transform PTX：`f63514a1ddb0879bb9c6c96bc78d93b4d94449040d344ca13c247040edcb9f57`
+- Tensor transform sm_86 cubin：`3c0fd0560669a6dc2e00d39b8af7f777d7a39f1c4e0891edb18ed6602d8ba372`
+- rank-5 Tensor Transform ABI 头文件：`373fff6f227383f503f1661e7b93fef1f41be7859f0df604cecfbf5ca561dd74`
+
 <a id="legacy-batch-normalization-inference"></a>
 ## 遗留批次正常化推断
 

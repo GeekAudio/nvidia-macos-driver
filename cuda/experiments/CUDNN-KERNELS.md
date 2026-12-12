@@ -202,6 +202,26 @@ SHA-256:
 - Activation ABI header: `0e533c739ad007b57c91c7aa813976b29db6d9cca99f090f6c40f134b0793ec0`
 - Rank-5 activation ABI header: `093d5985ce5549a2f94ba62c37afa2253bb31992fffa45c5760ca3cccb9a9764`
 
+## Legacy tensor transform
+
+`cudnnTransformTensor` keeps the original `nvk_cudnn_transform_tensor_v1`
+entry for rank-4 tensors with an 80-byte parameter block. The new
+`nvk_cudnn_transform_tensor_v2` entry accepts rank-5 tensors with a 96-byte
+parameter block. Both entries use a flat 128-thread launch, positive
+descriptor strides, FP32 arithmetic and FP32, FP16 or BF16 storage. The
+destination supports alpha/beta accumulation and source and destination
+spans are checked before submission.
+
+The two entries share the sm_86 image. Rebuild it with the NVPTX backend and
+nvJitLink using the same commands as the activation fixture above.
+
+SHA-256:
+
+- Tensor transform CUDA C: `3b0873ea3c12dd57ebdb68e7bb3dfabf89dbf4fd8ff3a410421ee3b96a46bb72`
+- Tensor transform PTX: `f63514a1ddb0879bb9c6c96bc78d93b4d94449040d344ca13c247040edcb9f57`
+- Tensor transform sm_86 cubin: `3c0fd0560669a6dc2e00d39b8af7f777d7a39f1c4e0891edb18ed6602d8ba372`
+- Rank-5 tensor transform ABI header: `373fff6f227383f503f1661e7b93fef1f41be7859f0df604cecfbf5ca561dd74`
+
 ## Legacy batch normalization inference
 
 `nvk_cudnn_batchnorm_inference_f32`, `nvk_cudnn_batchnorm_inference_f16_v1`,

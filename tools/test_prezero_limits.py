@@ -1,4 +1,3 @@
-import re
 import subprocess
 import sys
 import tempfile
@@ -7,54 +6,89 @@ from pathlib import Path
 root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
 source = (root / "kexts/NVRMFB/fb/nvrm-fb.cpp").read_text(encoding="utf-8")
 
-block = re.search(r"    enum \{\n        kPrezeroMaxBucketsCap.*?\n    struct NVPrezeroSlot \{", source, re.S)
-assert block, "prezero limit block not found"
-limits = block[0][: -len("    struct NVPrezeroSlot {")]
+begin = source.index("    enum {\n        kPrezeroMaxBuckets =")
+fields = source[begin:source.index("    bool prezeroDrain(", begin)]
+begin = source.index("bool NVRMNVDAFramebuffer::prezeroIsHotSizeLocked(")
+methods = source[begin:source.index("bool NVRMNVDAFramebuffer::prezeroDrain(", begin)]
 
 fixture = r"""
-#include <cstdio>
-typedef unsigned long long NvU64;
-struct Fb {
-    NvU64 fBarLen;
-@@LIMITS@@
+#include <cassert>
+#include <cstdint>
+using NvU64 = unsigned long long;
+using SInt32 = int;
+using SInt64 = long long;
+using IOLock = void;
+using IORecursiveLock = void;
+using thread_call_t = void *;
+using thread_call_param_t = void *;
+static int gVramPrezero = 1;
+static SInt64 gCntPrezeroBlocked, gLastPrezeroBlockedColdSlots, gLastPrezeroBlockedColdBytes;
+static SInt64 gCntPrezeroBlockedZeroCold, gPrezeroPoolSlots, gPrezeroPoolBytes;
+static int OSAddAtomic(int n, volatile SInt32 *p) { return __atomic_fetch_add(p, n, __ATOMIC_RELAXED); }
+static void OSAddAtomic64(SInt64 n, SInt64 *p) { *p += n; }
+struct NVRMNVDAFramebuffer {
+    SInt32 fStopping = 0;
+@@FIELDS@@
 };
-static int failures;
-static void expect(NvU64 bar, unsigned buckets, unsigned per, unsigned slots, NvU64 block, NvU64 bytes) {
-    Fb fb{bar};
-    if (fb.prezeroMaxBuckets() != buckets || fb.prezeroPerBucket() != per || fb.prezeroMaxSlots() != slots ||
-        fb.prezeroMaxBlock() != block || fb.prezeroMaxBytes() != bytes) {
-        std::fprintf(stderr, "FAIL: BAR1 %llu MiB -> %u %u %u %llu %llu\n", bar >> 20, fb.prezeroMaxBuckets(),
-                     fb.prezeroPerBucket(), fb.prezeroMaxSlots(), fb.prezeroMaxBlock() >> 20, fb.prezeroMaxBytes() >> 20);
-        failures++;
-    }
-    if (fb.prezeroMaxBuckets() > Fb::kPrezeroMaxBucketsCap || fb.prezeroMaxSlots() > Fb::kPrezeroMaxSlotsCap) {
-        std::fprintf(stderr, "FAIL: BAR1 %llu MiB exceeds the array caps\n", bar >> 20);
-        failures++;
+@@METHODS@@
+using Fb = NVRMNVDAFramebuffer;
+constexpr NvU64 MiB = 1ull << 20;
+static_assert(Fb::kPrezeroMinBar1 == 512 * MiB);
+static_assert(Fb::kPrezeroMaxBlock == 8 * MiB && Fb::kPrezeroMaxBytes == 64 * MiB);
+static_assert(Fb::kPrezeroMaxBuckets == 8 && Fb::kPrezeroPerBucket == 4 && Fb::kPrezeroMaxSlots == 32);
+static void fill(Fb &fb, unsigned count, NvU64 size) {
+    while (count--) {
+        fb.fPrezeroSlots[fb.fPrezeroCount++].size = size;
+        fb.fPrezeroBytes += size;
+        ++gPrezeroPoolSlots;
+        gPrezeroPoolBytes += size;
     }
 }
 int main() {
-    const NvU64 MiB = 1ull << 20;
-    expect(256 * MiB, 8, 4, 32, 8 * MiB, 64 * MiB);
-    expect(512 * MiB, 8, 4, 32, 8 * MiB, 64 * MiB);
-    expect(2047 * MiB, 8, 4, 32, 8 * MiB, 64 * MiB);
-    expect(2048 * MiB, 12, 6, 64, 36 * MiB, 64 * MiB);
-    expect(4096 * MiB, 12, 6, 64, 36 * MiB, 128 * MiB);
-    expect(8192 * MiB, 12, 6, 64, 36 * MiB, 256 * MiB);
-    expect(32768 * MiB, 12, 6, 64, 36 * MiB, 256 * MiB);
-    return failures ? 1 : 0;
+    bool evict = false;
+    Fb fb;
+    fb.fPrezeroBuckets[7] = {8 * MiB, 1};
+    fb.fPrezeroBuckets[0] = {8 * MiB + 1, 2};
+    fb.fPrezeroBuckets[1] = {36 * MiB, 3};
+    assert(fb.prezeroPickNextLocked(&evict, true) == 8 * MiB && !evict);
+    fb.fPrezeroSuspended = true;
+    assert(fb.prezeroPickNextLocked(&evict, true) == 0);
+    fb.fPrezeroSuspended = false;
+    gVramPrezero = 0;
+    assert(fb.prezeroPickNextLocked(&evict, true) == 0);
+    gVramPrezero = 1;
+    fill(fb, 4, 8 * MiB);
+    assert(fb.prezeroPickNextLocked(&evict, true) == 0 && !evict);
+    Fb bytes;
+    bytes.fPrezeroBuckets[0] = {8 * MiB, 1};
+    fill(bytes, 8, 7 * MiB);
+    assert(bytes.prezeroPickNextLocked(&evict, true) == 8 * MiB && !evict);
+    fill(bytes, 1, 8 * MiB);
+    assert(bytes.prezeroPickNextLocked(&evict, true) == 0 && evict);
+    Fb::NVPrezeroSlot victim{};
+    assert(bytes.prezeroEvictOneLocked(&victim) && victim.size == 7 * MiB);
+    assert(bytes.fPrezeroBytes == 57 * MiB);
+    Fb slots;
+    slots.fPrezeroBuckets[0] = {2 * MiB, 1};
+    fill(slots, 32, MiB);
+    assert(slots.prezeroPickNextLocked(&evict, true) == 0 && evict);
+    assert(slots.prezeroEvictOneLocked(&victim) && slots.fPrezeroCount == 31);
+    assert(slots.prezeroPickNextLocked(&evict, true) == 2 * MiB && !evict);
 }
 """
 
 with tempfile.TemporaryDirectory(prefix="prezero-limits-") as tmp:
     cpp = Path(tmp) / "limits.cpp"
     binary = Path(tmp) / "limits"
-    cpp.write_text(fixture.replace("@@LIMITS@@", limits))
+    cpp.write_text(fixture.replace("@@FIELDS@@", fields).replace("@@METHODS@@", methods))
     subprocess.run(["xcrun", "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(binary)],
                    check=True)
-    result = subprocess.run([str(binary)], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
+    subprocess.run([str(binary)], check=True)
 
-assert "NVPrezeroSlot fPrezeroSlots[kPrezeroMaxSlotsCap]" in source
-assert "NVPrezeroBucket fPrezeroBuckets[kPrezeroMaxBucketsCap]" in source
-assert "NVPrezeroSlot gone[kPrezeroMaxSlotsCap];" in source
-print("PASS: prezero pool limits per BAR1 size stay within the slot and bucket arrays")
+assert "static int gVramPrezero = 1;" in source
+assert "fBarLen >= kPrezeroMinBar1 && want <= kPrezeroMaxBlock" in source
+assert "NVPrezeroSlot fPrezeroSlots[kPrezeroMaxSlots]" in source
+assert "NVPrezeroBucket fPrezeroBuckets[kPrezeroMaxBuckets]" in source
+assert "NVPrezeroSlot gone[kPrezeroMaxSlots];" in source
+assert "kPrezeroLargeBar1" not in source
+print("PASS: fixed r4 prezero limits, bucket selection, suspension, byte and slot eviction")

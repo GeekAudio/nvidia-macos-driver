@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The fork enables the ANGLE Metal rule by default for all apps, including Electron.
+"""Verify the general ANGLE Metal default and the QQNT viewer exception.
 
 Lift the production constructor into a fixture with stubs to check the default and
 NVMTL_ANGLE_METAL overrides without a GPU or a browser. Keep this historical filename
@@ -14,10 +14,11 @@ source = (ROOT / "plugin/NVMTLDevice.m").read_text()
 
 start = source.index("__attribute__((constructor)) static void nvmtl_angle_allow_nvidia(void)")
 end = source.index('\n}\n', start) + 3
-region = source[start:end].replace("__attribute__((constructor)) ", "")
+region = source[source.index("static bool nvmtl_is_qqnt_viewer_host("):end].replace("__attribute__((constructor)) ", "")
 
 fixture = r"""
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -72,7 +73,7 @@ int main() {
     run("Google Chrome Helper (Aperitif)", nullptr, nullptr, "disableMetalOnNvidia");
     run("Chromium", nullptr, nullptr, "disableMetalOnNvidia");
     run("Chromium Helper (GPU)", nullptr, nullptr, "disableMetalOnNvidia");
-    // The fork keeps all apps on by default, including Edge and Electron helpers.
+    // Keep Edge and unrelated Electron helpers on the usual path.
     run("Microsoft Edge", nullptr, nullptr, "disableMetalOnNvidia");
     run("Microsoft Edge Helper (GPU)", nullptr, nullptr, "disableMetalOnNvidia");
     run("Electron", nullptr, nullptr, "disableMetalOnNvidia");
@@ -91,6 +92,43 @@ int main() {
     run("Google Chrome", nullptr, "foo", "foo:disableMetalOnNvidia");
     run("Google Chrome", nullptr, "disableMetalOnNvidia", "disableMetalOnNvidia", 0);
     run("Discord Helper (GPU)", nullptr, "foo:disableMetalOnNvidia", "foo:disableMetalOnNvidia", 0);
+    g_images[0] = "/Applications/QQ.app/Contents/MacOS/QQ";
+    g_images[1] = "/Applications/QQ.app/Contents/Frameworks/QQNT.framework/Versions/A/QQNT";
+    run("QQ", nullptr, nullptr, "", 0);
+    run("QQ", nullptr, "disableMetalOnNvidia", "", 0);
+    run("QQ", nullptr, "keep", "keep", 0);
+    run("QQ", nullptr, "keep:disableMetalOnNvidia", "keep:disableMetalOnNvidia", 0);
+    run("QQ", "0", "disableMetalOnNvidia", "", 0);
+    run("QQ", "1", "keep", "keep:disableMetalOnNvidia");
+    run("QQ", "1", "disableMetalOnNvidia", "disableMetalOnNvidia", 0);
+    run("QQMusic", nullptr, nullptr, "disableMetalOnNvidia");
+    g_images[0] = "/Applications/QQ.app/Contents/Frameworks/QQ Helper.app/Contents/MacOS/QQ Helper";
+    run("QQ Helper", nullptr, nullptr, "", 0);
+    run("QQ Helper", nullptr, "disableMetalOnNvidia", "", 0);
+    run("QQ Helper", "1", nullptr, "disableMetalOnNvidia");
+    run("QQ Helper (GPU)", nullptr, nullptr, "disableMetalOnNvidia");
+    g_images[0] = "/Applications/QQ.app/Contents/Frameworks/QQ Helper (GPU).app/Contents/MacOS/QQ Helper (GPU)";
+    run("QQ Helper (GPU)", nullptr, nullptr, "", 0);
+    g_images[1] = "/Other/QQ.app/Contents/Frameworks/QQNT.framework/Versions/A/QQNT";
+    run("QQ Helper (GPU)", nullptr, nullptr, "disableMetalOnNvidia");
+    g_images[0] = "/Applications/FakeQQ.app/Contents/MacOS/QQ";
+    g_images[1] = "/Applications/FakeQQ.app/Contents/Frameworks/QQNT.framework/Versions/A/QQNT";
+    run("QQ", nullptr, nullptr, "disableMetalOnNvidia");
+    g_images[0] = "/Other/QQ.app/Contents/MacOS/QQ";
+    g_images[1] = "/Other/QQ.app/Contents/Frameworks/QQNT.framework/Versions/Current/QQNT";
+    run("QQ", nullptr, nullptr, "", 0);
+    g_images[1] = "/Other/QQ.app/Contents/Frameworks/QQNT.framework/QQNT";
+    run("QQ", nullptr, nullptr, "", 0);
+    g_images[1] = "/Other/QQ.app/Contents/Frameworks/QQNT.framework/QQNT2";
+    run("QQ", nullptr, nullptr, "disableMetalOnNvidia");
+    g_images[1] = nullptr;
+    run("QQ", nullptr, nullptr, "disableMetalOnNvidia");
+    g_images[0] = nullptr;
+    run("QQ", nullptr, nullptr, "disableMetalOnNvidia");
+    run("QQLive", nullptr, nullptr, "disableMetalOnNvidia");
+    run("WindowServer", nullptr, nullptr, "disableMetalOnNvidia");
+    run("Douyin", nullptr, nullptr, "disableMetalOnNvidia");
+    run("抖音 Helper (GPU)", nullptr, nullptr, "disableMetalOnNvidia");
     printf("ok\n");
     return 0;
 }
@@ -106,4 +144,4 @@ with tempfile.TemporaryDirectory() as tmp:
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok", result.stdout
 
-print("ok: ANGLE enabled for all apps, Electron/Edge defaults, opt-out, existing overrides and activation logging")
+print("ok: ANGLE defaults, exact QQNT host and helper, opt-in, inheritance, unrelated apps and overrides")

@@ -913,17 +913,48 @@ static void nvmtl_nvenc_hevc_register(void)
               st ? "NOT registered" : "REGISTERED", me, (int)st, path);
     });
 }
+static bool nvmtl_is_qqnt_viewer_host(const char *name)
+{
+    if (!name) return false;
+    const char *suffix = NULL;
+    if (!strcmp(name, "QQ")) suffix = "/MacOS/QQ";
+    else if (!strcmp(name, "QQ Helper")) suffix = "/Frameworks/QQ Helper.app/Contents/MacOS/QQ Helper";
+    else if (!strcmp(name, "QQ Helper (GPU)")) suffix = "/Frameworks/QQ Helper (GPU).app/Contents/MacOS/QQ Helper (GPU)";
+    else return false;
+
+    const uint32_t count = _dyld_image_count();
+    const char *exe = count ? _dyld_get_image_name(0) : NULL;
+    if (!exe || exe[0] != '/') return false;
+    const char bundle[] = "/QQ.app/Contents";
+    const size_t length = strlen(exe), tail = strlen(suffix);
+    if (length < tail + sizeof bundle - 1 || strcmp(exe + length - tail, suffix)) return false;
+    const size_t root = length - tail;
+    if (memcmp(exe + root - (sizeof bundle - 1), bundle, sizeof bundle - 1)) return false;
+    for (uint32_t i = 1; i < count; ++i) {
+        const char *image = _dyld_get_image_name(i);
+        if (!image || strncmp(image, exe, root)) continue;
+        if (!strcmp(image + root, "/Frameworks/QQNT.framework/Versions/A/QQNT") ||
+            !strcmp(image + root, "/Frameworks/QQNT.framework/Versions/Current/QQNT") ||
+            !strcmp(image + root, "/Frameworks/QQNT.framework/QQNT")) return true;
+    }
+    return false;
+}
+
 // ANGLE refuses Metal on NVIDIA (disableMetalOnNvidia), and Chromium on macOS has no other GL backend, so without this
 // the GPU process exits at start-up and Chrome, Edge and Electron apps draw everything on the CPU.
-// This fork keeps the working GPU path enabled by default. NVMTL_ANGLE_METAL=0 disables it
-// for applications that need the fallback. Existing overrides and sandbox settings are preserved.
+// QQNT retains its bundled backend unless explicitly opted into Metal. NVMTL_ANGLE_METAL=0 disables the rule
+// for applications that need the fallback. Mixed overrides and sandbox settings are preserved.
 __attribute__((constructor)) static void nvmtl_angle_allow_nvidia(void)
 {
     const char *opt = getenv("NVMTL_ANGLE_METAL");
-    if (opt && !strcmp(opt, "0")) return;
     const char *me = getprogname();
     const char *key = "ANGLE_FEATURE_OVERRIDES_DISABLED", *rule = "disableMetalOnNvidia";
     const char *cur = getenv(key);
+    if ((!opt || strcmp(opt, "1")) && nvmtl_is_qqnt_viewer_host(me)) {
+        if (cur && !strcmp(cur, rule)) setenv(key, "", 1);
+        return;
+    }
+    if (opt && !strcmp(opt, "0")) return;
     if (cur && strstr(cur, rule)) return;
     // One line per process, outside nvlog's release failure filter: a field report must show whether the rule was
     // active in this process.

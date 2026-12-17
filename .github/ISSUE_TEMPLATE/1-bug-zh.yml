@@ -1,0 +1,55 @@
+name: "故障报告 · 中文"
+description: "启动异常、黑屏、休眠唤醒、播放卡顿、应用崩溃或其他驱动问题。"
+title: "[故障] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "此处为公开的 GeekAudio 驱动反馈区。请先搜索已有反馈，用自己的话描述。分享截图或日志前，请移除序列号、设备标识、用户名和私人内容。请勿上传整份 EFI。"
+  - type: textarea
+    id: symptom
+    attributes:
+      label: "实际现象与预期结果"
+      description: "从哪一步开始异常？启动失败时请记录最后可见的一行或错误信息。"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: "复现步骤与频率"
+      description: "列出操作、复现次数和最近正常的版本。涉及应用时写明名称与版本。播放问题请附视频格式、帧率、时长和丢帧统计来源。"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: "系统与驱动版本"
+      description: "请填写 macOS 版本及构建号、GeekAudio 修订号。自行编译时请附提交号。"
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: "硬件与显示器"
+      description: "显卡型号及显存、CPU 和主板。显示问题请逐屏写明接口、分辨率、刷新率、缩放及 HDR 状态。"
+    validations:
+      required: true
+  - type: dropdown
+    id: vtd
+    attributes:
+      label: "本次启动的 AppleVTD 状态"
+      description: "可参考 NVControl 系统页。仅知道 BIOS 选项时请选择不确定。"
+      options:
+        - "已检测到"
+        - "未检测到"
+        - "不确定"
+  - type: textarea
+    id: changes
+    attributes:
+      label: "最近改动与对照"
+      description: "可选填引导参数、驱动设置、硬件变化以及已经做过的对照。"
+  - type: textarea
+    id: evidence
+    attributes:
+      label: "脱敏日志或截图"
+      description: "只附出错时刻附近的片段。已有报告编号也可以填写。"

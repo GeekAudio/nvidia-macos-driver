@@ -1,17 +1,42 @@
-name: It works on my machine
-description: Tell us a machine that reached the desktop, so 1401 sets it up the same way for everyone with it.
-title: "[Works] <CPU> + <GPU> + <board or laptop>"
-labels: [works]
+name: "Working configurations · English"
+description: "Share hardware, tested features and limitations."
+title: "[Works] "
 body:
-  - type: input
-    id: report
+  - type: markdown
     attributes:
-      label: Send logs report ID from the working Mac
-      placeholder: NM-
+      value: "This is the public GeekAudio driver tracker. Search existing issues first and describe your own experience. Remove serial numbers, unique device IDs, usernames and private content from screenshots and logs. Do not upload your entire EFI."
+  - type: input
+    id: version
+    attributes:
+      label: "System and driver versions"
+      description: "Include the macOS version and build, the GeekAudio revision and the commit for custom builds."
     validations:
       required: true
   - type: textarea
-    id: notes
+    id: hardware
     attributes:
-      label: Anything you had to do that 1401 did not do for you
-      description: BIOS settings, boot-args, kexts. This is what we build into 1401 next.
+      label: "Hardware and displays"
+      description: "List GPU and VRAM, CPU and motherboard. For display issues include the port, resolution, refresh rate, scaling and HDR for each screen."
+    validations:
+      required: true
+  - type: dropdown
+    id: vtd
+    attributes:
+      label: "AppleVTD on this boot"
+      description: "Check the NVControl System page. Choose Unsure if you only know the BIOS setting."
+      options:
+        - "Detected"
+        - "Not detected"
+        - "Unsure"
+  - type: textarea
+    id: tested
+    attributes:
+      label: "What you tested"
+      description: "Describe actions, duration, results, remaining limitations and untested features."
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: "Required settings"
+      description: "List changes that made a difference."

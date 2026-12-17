@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Every known problem and what to do
-    url: https://nullmothsystems.com/help
-    about: Check here first - most problems have a one-step fix.
-  - name: Send logs without opening an issue
-    url: https://nullmothsystems.com/#send
-    about: Upload logs from a PC or Mac that cannot run the apps.
+  - name: "NVControl · 控制面板反馈 / App feedback"
+    url: https://github.com/GeekAudio/NVControl/issues/new/choose
+    about: "面板显示、配置保存与导出问题 / UI, saving settings and exporting diagnostics"
+  - name: "驱动发行版 / Driver releases"
+    url: https://github.com/GeekAudio/nvidia-macos-driver/releases
+    about: "查看修订号、安装说明与校验文件 / Check revisions, installation notes and checksums"

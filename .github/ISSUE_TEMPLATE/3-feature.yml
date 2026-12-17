@@ -1,11 +1,26 @@
-name: Feature request
-description: Something the driver or the apps should do.
-title: "[Feature] <what you want>"
+name: "Feature request · English"
+description: "Describe your use case and the driver behavior you would like to improve."
+title: "[Feature] "
 labels: [enhancement]
 body:
-  - type: textarea
-    id: want
+  - type: markdown
     attributes:
-      label: What should it do, and why does it matter to you?
+      value: "This is the public GeekAudio driver tracker. Search existing issues first and describe your own experience. Remove serial numbers, unique device IDs, usernames and private content from screenshots and logs. Do not upload your entire EFI."
+  - type: textarea
+    id: use-case
+    attributes:
+      label: "Use case and current limitation"
+      description: "Which hardware and applications are involved, and what gets in your way?"
     validations:
       required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: "Expected behavior and validation"
+      description: "Give an example that would show the feature works."
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: "Alternatives tried"

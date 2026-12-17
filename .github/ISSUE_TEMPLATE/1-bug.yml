@@ -1,57 +1,55 @@
-name: Something is broken
-description: Boot stops, black screen, flicker, an app crashes, or something else does not work.
-title: "[Bug] <what happens>"
+name: "Bug report · English"
+description: "Report startup, display, sleep, playback, application or other driver problems."
+title: "[Bug] "
 labels: [bug]
 body:
   - type: markdown
     attributes:
-      value: |
-        **First press Send logs** (1401 on Windows, or the 1401 Mac app). It sends your hardware, BIOS settings, OpenCore config and logs, with your name and serial numbers removed, and gives you a report ID. Flicker? Use **Record the flicker** in the Mac app while it happens.
-  - type: input
-    id: report
+      value: "This is the public GeekAudio driver tracker. Search existing issues first and describe your own experience. Remove serial numbers, unique device IDs, usernames and private content from screenshots and logs. Do not upload your entire EFI."
+  - type: textarea
+    id: symptom
     attributes:
-      label: Send logs report ID
-      description: Looks like NM-ABCD1234. Several are fine, separated by commas.
-      placeholder: NM-
+      label: "Observed and expected behavior"
+      description: "When does the failure start? For a boot failure, include the last visible line or error."
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: "Steps and frequency"
+      description: "List steps, frequency, last working version and relevant app versions. For playback include format, frame rate, duration and where the drop count came from."
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: "System and driver versions"
+      description: "Include the macOS version and build, the GeekAudio revision and the commit for custom builds."
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: "Hardware and displays"
+      description: "List GPU and VRAM, CPU and motherboard. For display issues include the port, resolution, refresh rate, scaling and HDR for each screen."
     validations:
       required: true
   - type: dropdown
-    id: stage
+    id: vtd
     attributes:
-      label: Where does it go wrong?
+      label: "AppleVTD on this boot"
+      description: "Check the NVControl System page. Choose Unsure if you only know the BIOS setting."
       options:
-        - Building or writing the USB stick (1401 on Windows)
-        - Before the OpenCore picker / no picker
-        - After picking the installer (Apple logo, prohibited sign, text stops)
-        - During the macOS install
-        - Installing the NVIDIA driver (Mac app)
-        - Booting macOS after the driver (black / grey screen, restarts)
-        - On the desktop (flicker, lag, displays, sleep)
-        - An app or game
-        - Something else
-    validations:
-      required: true
+        - "Detected"
+        - "Not detected"
+        - "Unsure"
   - type: textarea
-    id: what
+    id: changes
     attributes:
-      label: What happens
-      description: What you see, and the last line on screen if it stops. A photo of the screen helps.
-    validations:
-      required: true
-  - type: checkboxes
-    id: own-words
-    attributes:
-      label: Written by you
-      options:
-        - label: I wrote this report myself. AI-written issues are closed without review (see CONTRIBUTING.md).
-          required: true
-  - type: input
-    id: app
-    attributes:
-      label: App or game (if it is one)
-      placeholder: name and version
+      label: "Recent changes and comparisons"
+      description: "Include relevant boot arguments, driver settings, hardware changes and any comparisons you already made."
   - type: textarea
-    id: changed
+    id: evidence
     attributes:
-      label: Did you change anything yourself?
-      description: Extra boot-args, kexts or settings from a guide, a forum, an AI assistant or someone else's EFI. "No" is a fine answer.
+      label: "Redacted logs or screenshots"
+      description: "Attach only the relevant excerpt near the failure. Include an existing report ID if available."

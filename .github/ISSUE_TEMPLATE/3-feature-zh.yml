@@ -1,0 +1,26 @@
+name: "功能建议 · 中文"
+description: "说明实际使用场景和想改善的驱动行为。"
+title: "[建议] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: "此处为公开的 GeekAudio 驱动反馈区。请先搜索已有反馈，用自己的话描述。分享截图或日志前，请移除序列号、设备标识、用户名和私人内容。请勿上传整份 EFI。"
+  - type: textarea
+    id: use-case
+    attributes:
+      label: "使用场景与当前限制"
+      description: "你在什么硬件和应用中遇到了什么限制？"
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: "期望行为与验证方法"
+      description: "举一个能判断功能是否可用的例子。"
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: "已试过的办法"

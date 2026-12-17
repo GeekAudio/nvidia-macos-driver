@@ -1,0 +1,42 @@
+name: "兼容性反馈 · 中文"
+description: "分享已经验证的硬件组合、可用功能和限制。"
+title: "[兼容] "
+body:
+  - type: markdown
+    attributes:
+      value: "此处为公开的 GeekAudio 驱动反馈区。请先搜索已有反馈，用自己的话描述。分享截图或日志前，请移除序列号、设备标识、用户名和私人内容。请勿上传整份 EFI。"
+  - type: input
+    id: version
+    attributes:
+      label: "系统与驱动版本"
+      description: "请填写 macOS 版本及构建号、GeekAudio 修订号。自行编译时请附提交号。"
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: "硬件与显示器"
+      description: "显卡型号及显存、CPU 和主板。显示问题请逐屏写明接口、分辨率、刷新率、缩放及 HDR 状态。"
+    validations:
+      required: true
+  - type: dropdown
+    id: vtd
+    attributes:
+      label: "本次启动的 AppleVTD 状态"
+      description: "可参考 NVControl 系统页。仅知道 BIOS 选项时请选择不确定。"
+      options:
+        - "已检测到"
+        - "未检测到"
+        - "不确定"
+  - type: textarea
+    id: tested
+    attributes:
+      label: "实际验证结果"
+      description: "请写出具体操作、持续时间和结果。注明仍有限制或尚未测试的功能。"
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: "必要的配置"
+      description: "只列出影响结果的改动。"

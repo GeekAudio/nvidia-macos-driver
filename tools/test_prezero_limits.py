@@ -34,13 +34,19 @@ static void expect(NvU64 bar, unsigned buckets, unsigned per, unsigned slots, Nv
 }
 int main() {
     const NvU64 MiB = 1ull << 20;
+    static_assert(Fb::kPrezeroMinBar1 == (512ull << 20));
     expect(256 * MiB, 8, 4, 32, 8 * MiB, 64 * MiB);
     expect(512 * MiB, 8, 4, 32, 8 * MiB, 64 * MiB);
     expect(2047 * MiB, 8, 4, 32, 8 * MiB, 64 * MiB);
+#if TEST_R4
+    for (unsigned bar = 2048; bar <= 65536; ++bar)
+        expect(bar * MiB, 8, 4, 32, 8 * MiB, 64 * MiB);
+#else
     expect(2048 * MiB, 12, 6, 64, 36 * MiB, 64 * MiB);
     expect(4096 * MiB, 12, 6, 64, 36 * MiB, 128 * MiB);
     expect(8192 * MiB, 12, 6, 64, 36 * MiB, 256 * MiB);
     expect(32768 * MiB, 12, 6, 64, 36 * MiB, 256 * MiB);
+#endif
     return failures ? 1 : 0;
 }
 """
@@ -49,10 +55,12 @@ with tempfile.TemporaryDirectory(prefix="prezero-limits-") as tmp:
     cpp = Path(tmp) / "limits.cpp"
     binary = Path(tmp) / "limits"
     cpp.write_text(fixture.replace("@@LIMITS@@", limits))
-    subprocess.run(["xcrun", "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(binary)],
-                   check=True)
-    result = subprocess.run([str(binary)], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
+    for fixed in (None, 0, 1):
+        flags = [] if fixed is None else [f"-DNVRMFB_PREZERO_R4_LIMITS={fixed}"]
+        subprocess.run(["xcrun", "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *flags,
+                        f"-DTEST_R4={int(fixed == 1)}", str(cpp), "-o", str(binary)], check=True)
+        result = subprocess.run([str(binary)], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
 
 assert "NVPrezeroSlot fPrezeroSlots[kPrezeroMaxSlotsCap]" in source
 assert "NVPrezeroBucket fPrezeroBuckets[kPrezeroMaxBucketsCap]" in source

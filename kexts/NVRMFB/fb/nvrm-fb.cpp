@@ -1090,23 +1090,24 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
         kPrezeroMaxSlotsCap   = 64,
     };
     static constexpr NvU64 kPrezeroMinBar1   = 512ull << 20;
-    static constexpr NvU64 kPrezeroLargeBar1 = 2048ull << 20;
-    bool prezeroLargePool() const {
 #if defined(NVRMFB_PREZERO_R4_LIMITS) && NVRMFB_PREZERO_R4_LIMITS == 1
-        return false;
+    unsigned prezeroMaxBuckets() const { return 8u; }
+    unsigned prezeroPerBucket() const { return 4u; }
+    unsigned prezeroMaxSlots() const { return 32u; }
+    NvU64 prezeroMaxBlock() const { return 8ull << 20; }
+    NvU64 prezeroMaxBytes() const { return 64ull << 20; }
 #else
-        return fBarLen >= kPrezeroLargeBar1;
-#endif
-    }
-    unsigned prezeroMaxBuckets() const { return prezeroLargePool() ? 12u : 8u; }
-    unsigned prezeroPerBucket() const { return prezeroLargePool() ? 6u : 4u; }
-    unsigned prezeroMaxSlots() const { return prezeroLargePool() ? 64u : 32u; }
-    NvU64 prezeroMaxBlock() const { return prezeroLargePool() ? (36ull << 20) : (8ull << 20); }
+    static constexpr NvU64 kPrezeroLargeBar1 = 2048ull << 20;
+    unsigned prezeroMaxBuckets() const { return fBarLen >= kPrezeroLargeBar1 ? 12u : 8u; }
+    unsigned prezeroPerBucket() const { return fBarLen >= kPrezeroLargeBar1 ? 6u : 4u; }
+    unsigned prezeroMaxSlots() const { return fBarLen >= kPrezeroLargeBar1 ? 64u : 32u; }
+    NvU64 prezeroMaxBlock() const { return fBarLen >= kPrezeroLargeBar1 ? (36ull << 20) : (8ull << 20); }
     NvU64 prezeroMaxBytes() const {
-        if (!prezeroLargePool()) return 64ull << 20;
+        if (fBarLen < kPrezeroLargeBar1) return 64ull << 20;
         const NvU64 scaled = fBarLen / 32ull;
         return scaled < (256ull << 20) ? scaled : (256ull << 20);
     }
+#endif
     struct NVPrezeroSlot {
         struct NvKmsKapiFunctionsTable *kms;
         struct NvKmsKapiDevice *dev;

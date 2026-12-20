@@ -19,6 +19,7 @@ grant = block('bool NVRMNVDAFramebuffer::vramGrant(', '        if (needRefill &&
 assert grant.index('NVRMDisplayGate gate;') < grant.index('IOLockLock(fPrezeroLock)') < grant.index('prezeroNoteDisplayLocked();') < grant.index('IOLockUnlock(fPrezeroLock)')
 assert 'prezeroReplaceableLocked' not in body[body.index('bool NVRMNVDAFramebuffer::prezeroDrainUnderGate('):]
 take = grant[grant.index('        const unsigned maxBuckets = prezeroMaxBuckets();'):]
+eligibility = block('    } else if (fBarLen >= kPrezeroMinBar1', ') {', grant).split('else if (', 1)[1]
 fixture = r'''
 #include <cassert>
 #include <cstdint>
@@ -98,6 +99,7 @@ struct NVRMNVDAFramebuffer {
         assert(false);
     }
     bool take(NvU64 want) {
+        if (!(@@ELIGIBLE@@)) return false;
 @@TAKE@@
         assert(!gotHit || hit.size == want);
 #if NVRMFB_PREZERO_DISPLAY_RESERVE == 2
@@ -110,6 +112,47 @@ struct NVRMNVDAFramebuffer {
 };
 @@BODY@@
 int main() {
+#if defined(NVRMFB_PREZERO_R4_LIMITS) && NVRMFB_PREZERO_R4_LIMITS == 1
+    for (unsigned bar : {256u, 511u, 512u, 2047u, 2048u, 4096u, 8192u, 16384u}) {
+        NVRMNVDAFramebuffer fb;
+        fb.fBarLen = bar * MiB;
+        fb.prezeroNoteDisplayLocked();
+        assert(!fb.fPrezeroDisplayBytes && !fb.take(frame) && !fb.take(8 * MiB + unit));
+        assert(!fb.fPrezeroTick && !fb.fPrezeroCount && !fb.take(8 * MiB));
+        if (bar < 512) {
+            assert(!fb.fPrezeroTick && !fb.fPrezeroCount);
+            continue;
+        }
+        assert(fb.count(8 * MiB) == 4 && fb.take(8 * MiB));
+        fb.take(7 * MiB);
+        fb.take(MiB);
+        assert(fb.fPrezeroBytes == 64 * MiB);
+        assert(fb.prezeroDrainUnderGate(8 * MiB) && fb.fPrezeroBytes <= 56 * MiB);
+        assert(fb.prezeroDrainUnderGate());
+        for (auto &bucket : fb.fPrezeroBuckets) bucket = {};
+        for (unsigned n = 1; n <= 8; ++n) fb.take(n * unit);
+        assert(fb.fPrezeroCount == 32);
+        for (unsigned n = 1; n <= 8; ++n) assert(fb.count(n * unit) == 4);
+        std::mt19937 rng(bar);
+        for (unsigned i = 0; i < 6000; ++i) {
+            const NvU64 size = (1 + rng() % 144) * unit;
+            const auto tick = fb.fPrezeroTick;
+            fb.take(size);
+            assert(fb.fPrezeroTick == tick + (size <= 8 * MiB));
+            assert(!fb.fPrezeroDisplayBytes && !fb.backgroundPrimes && !fb.displayRefills);
+            assert(fb.fPrezeroBytes <= 64 * MiB && fb.fPrezeroCount <= 32);
+            for (unsigned j = 0; j < fb.fPrezeroCount; ++j) assert(fb.fPrezeroSlots[j].size <= 8 * MiB);
+            fb.check();
+        }
+        fb.fStopping = 1;
+        bool evict = true;
+        assert(!fb.prezeroPickNextLocked(&evict, true) && !evict);
+        assert(fb.prezeroDrainUnderGate() && !fb.fPrezeroCount);
+        fb.check();
+    }
+    std::puts("PASS r4 limits with r13 reserve policy, 36000 mixed grants, pressure and drain");
+    return 0;
+#endif
     constexpr bool enabled = NVRMFB_PREZERO_DISPLAY_RESERVE != 0;
     constexpr bool primeMode = NVRMFB_PREZERO_DISPLAY_RESERVE == 2;
     if (primeMode) {
@@ -321,9 +364,11 @@ assert 'if (hit.primed) OSAddAtomic64(1, &gCntPrezeroPrimeHits);' in text
 with tempfile.TemporaryDirectory() as tmp:
     src = Path(tmp) / 'reserve.cpp'
     exe = Path(tmp) / 'reserve'
-    src.write_text(fixture.replace('@@POOL@@', pool).replace('@@BODY@@', body).replace('@@TAKE@@', take))
-    for flag in [0, 1, 2]:
+    src.write_text(fixture.replace('@@POOL@@', pool).replace('@@BODY@@', body).replace('@@TAKE@@', take).replace('@@ELIGIBLE@@', eligibility))
+    for flag, fixed in ((0, False), (1, False), (2, False), (2, True)):
         options = ['-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror', f'-DNVRMFB_PREZERO_DISPLAY_RESERVE={flag}']
+        if fixed:
+            options.append('-DNVRMFB_PREZERO_R4_LIMITS=1')
         if os.environ.get('PREZERO_SANITIZE'):
             options += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
         subprocess.run(['xcrun', 'clang++', *options, str(src), '-o', str(exe)], check=True)

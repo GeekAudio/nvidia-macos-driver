@@ -37,10 +37,23 @@ int main() {
     expect(256 * MiB, 8, 4, 32, 8 * MiB, 64 * MiB);
     expect(512 * MiB, 8, 4, 32, 8 * MiB, 64 * MiB);
     expect(2047 * MiB, 8, 4, 32, 8 * MiB, 64 * MiB);
+#if TEST_BALANCED
+    for (unsigned bar = 2048; bar <= 65536; ++bar)
+        expect(bar * MiB, 12, 6, 48, 36 * MiB, bar < 4608 ? bar * MiB / 32 : 144 * MiB);
+    Fb::PrezeroBatch pixels;
+    if (pixels.consume(0) || pixels.consume(36 * MiB + 1)) ++failures;
+    if (!pixels.consume(36 * MiB) || pixels.consume(1)) ++failures;
+    Fb::PrezeroBatch small;
+    for (unsigned i=0; i < 4; ++i) if (!small.consume(65536)) ++failures;
+    if (small.consume(65536)) ++failures;
+    Fb::PrezeroBatch mixed;
+    if (!mixed.consume(32 * MiB) || mixed.consume(5 * MiB) || !mixed.consume(4 * MiB)) ++failures;
+#else
     expect(2048 * MiB, 12, 6, 64, 36 * MiB, 64 * MiB);
     expect(4096 * MiB, 12, 6, 64, 36 * MiB, 128 * MiB);
     expect(8192 * MiB, 12, 6, 64, 36 * MiB, 256 * MiB);
     expect(32768 * MiB, 12, 6, 64, 36 * MiB, 256 * MiB);
+#endif
     return failures ? 1 : 0;
 }
 """
@@ -49,10 +62,12 @@ with tempfile.TemporaryDirectory(prefix="prezero-limits-") as tmp:
     cpp = Path(tmp) / "limits.cpp"
     binary = Path(tmp) / "limits"
     cpp.write_text(fixture.replace("@@LIMITS@@", limits))
-    subprocess.run(["xcrun", "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(binary)],
-                   check=True)
-    result = subprocess.run([str(binary)], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
+    for balanced in (None, 0, 1):
+        extra = [] if balanced is None else [f"-DNVRMFB_PREZERO_BALANCED={balanced}"]
+        subprocess.run(["xcrun", "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *extra,
+                        f"-DTEST_BALANCED={int(balanced == 1)}", str(cpp), "-o", str(binary)], check=True)
+        result = subprocess.run([str(binary)], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
 
 assert "NVPrezeroSlot fPrezeroSlots[kPrezeroMaxSlotsCap]" in source
 assert "NVPrezeroBucket fPrezeroBuckets[kPrezeroMaxBucketsCap]" in source

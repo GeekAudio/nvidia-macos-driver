@@ -1093,12 +1093,31 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     static constexpr NvU64 kPrezeroLargeBar1 = 2048ull << 20;
     unsigned prezeroMaxBuckets() const { return fBarLen >= kPrezeroLargeBar1 ? 12u : 8u; }
     unsigned prezeroPerBucket() const { return fBarLen >= kPrezeroLargeBar1 ? 6u : 4u; }
+#if defined(NVRMFB_PREZERO_BALANCED) && NVRMFB_PREZERO_BALANCED == 1
+    unsigned prezeroMaxSlots() const { return fBarLen >= kPrezeroLargeBar1 ? 48u : 32u; }
+    struct PrezeroBatch {
+        NvU64 remaining = 36ull << 20;
+        unsigned blocks = 4;
+        bool consume(NvU64 size) {
+            if (!blocks || !size || size > remaining) return false;
+            remaining -= size;
+            --blocks;
+            return true;
+        }
+    };
+#else
     unsigned prezeroMaxSlots() const { return fBarLen >= kPrezeroLargeBar1 ? 64u : 32u; }
+#endif
     NvU64 prezeroMaxBlock() const { return fBarLen >= kPrezeroLargeBar1 ? (36ull << 20) : (8ull << 20); }
     NvU64 prezeroMaxBytes() const {
         if (fBarLen < kPrezeroLargeBar1) return 64ull << 20;
         const NvU64 scaled = fBarLen / 32ull;
+#if defined(NVRMFB_PREZERO_BALANCED) && NVRMFB_PREZERO_BALANCED == 1
+        const NvU64 ceiling = 4 * prezeroMaxBlock();
+        return scaled < ceiling ? scaled : ceiling;
+#else
         return scaled < (256ull << 20) ? scaled : (256ull << 20);
+#endif
     }
     struct NVPrezeroSlot {
         struct NvKmsKapiFunctionsTable *kms;
@@ -6731,10 +6750,17 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
 
     const unsigned maxSlots = me->prezeroMaxSlots();
     const NvU64 maxBytes = me->prezeroMaxBytes();
+#if defined(NVRMFB_PREZERO_BALANCED) && NVRMFB_PREZERO_BALANCED == 1
+    const bool limited = me->fBarLen >= kPrezeroLargeBar1;
+    PrezeroBatch batch;
+#endif
     unsigned evictAttempts = 0;
     bool havePlan = true;
     bool blockedRecorded = needEvict;
     for (unsigned step = 0; step < maxSlots; step++) {
+#if defined(NVRMFB_PREZERO_BALANCED) && NVRMFB_PREZERO_BALANCED == 1
+        if (limited && (!batch.blocks || !batch.remaining)) break;
+#endif
         for (;;) {
             if (!havePlan) {
                 needEvict = false;
@@ -6745,6 +6771,12 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
             }
             havePlan = false;
             if (!needEvict) break;
+#if defined(NVRMFB_PREZERO_BALANCED) && NVRMFB_PREZERO_BALANCED == 1
+            if (limited && (evictAttempts >= 4 || step != 0)) {
+                want = 0;
+                break;
+            }
+#endif
             if (evictAttempts >= maxSlots) {
                 IOLockLock(me->fPrezeroLock);
                 want = me->prezeroPickNextLocked(nullptr, false, &prime);
@@ -6770,7 +6802,9 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
         }
         blockedRecorded = false;
         if (!want) break;
-
+#if defined(NVRMFB_PREZERO_BALANCED) && NVRMFB_PREZERO_BALANCED == 1
+        if (limited && !batch.consume(want)) break;
+#endif
         const NvU64 allocSize = want;
         struct NvKmsKapiFunctionsTable *allocKms = nullptr;
         struct NvKmsKapiDevice *allocDev = nullptr;
